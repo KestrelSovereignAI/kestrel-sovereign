@@ -1217,8 +1217,9 @@ async def test_a_lost_renewal_commit_acknowledgement_fences_and_is_never_retried
         # The registry holds that exact exception, and fenced on it.
         assert registry._terminal_control is control
         assert registry.owner_lifecycle_status == "self_fenced"
-        assert registry.owner_fence_reason == (
-            "epoch 1: original execution control retained by Stop settlement"
+        # Every fence reason ends with the clocks' gaps (#4081).
+        assert registry.owner_fence_reason.startswith(
+            "epoch 1: original execution control retained by Stop settlement; "
         )
         with pytest.raises(InvocationSelfFencedError):
             await asyncio.wait_for(turn, timeout=10)

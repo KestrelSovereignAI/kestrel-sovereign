@@ -800,9 +800,10 @@ and the lapse was noticed late. Then:
   and how long ago the last successful renewal started. A failed attempt alone
   never fences: renewals that succeeded while the loop was blocked still hold
   the lease.
-- `durable generation was lost: the owner heartbeat's renewal found it expired
-  or removed`: a renewal found an in-flight row gone, so another replica may
-  already have reaped it.
+- `durable generation was lost: the owner heartbeat's renewal found it
+  removed`, or `... found it expired and did not revive it: <why>`: a renewal
+  found an in-flight row gone, or past the lease cutoff and not revivable (see
+  the table below), so another replica may already have reaped it.
 - `original execution control retained by Stop settlement`: a renewal raised
   execution control, such as a lost COMMIT acknowledgement
   (`ExecutionCommitOutcomeError`), logged just before by the heartbeat as
@@ -814,6 +815,48 @@ and the lapse was noticed late. Then:
   completion was already waiting for the database: each turn's row is kept as
   unresolved, so a Stop for it returns `unreachable`. Ownership is not
   re-established in that process; it admits work again only after a restart.
+
+Every reason ends with how far the two clocks moved between the last two
+renewals the registry observed: `between the last two observed renewals the
+wall clock moved +W s and the monotonic clock +M s`, followed by `: clock
+discontinuity` when `W` exceeds `M` by a second or more (#4081). The wall clock
+is the Stop database's, read once by each renewal; the monotonic clock is the
+process's own. Before two renewals have been observed the reason says the gaps
+are unknown.
+
+#### Host sleep and other clock discontinuities
+A heartbeat is written and judged by the Stop database's wall clock, while the
+owner judges its own lease by `time.monotonic()`. A host that sleeps stops the
+monotonic clock and not the wall clock, and so does a wall clock stepped
+forward. On macOS this includes a thermal-emergency sleep (`pmset -g log` shows
+`Entering Sleep state due to 'Thermal Emergency Sleep'`), which happens even
+while `caffeinate` holds an assertion. On waking, the next renewal finds every
+in-flight row past the lease cutoff although the owner renewed it moments
+before by its own clock. On 2026-11-28 two such sleeps fenced the prod host,
+and before #4081 each fence cancelled every in-flight turn.
+
+Each renewal now reads all of the owner's rows inside its transaction, locked
+(PostgreSQL `FOR UPDATE`; on SQLite the transaction holds the writer slot), and
+sorts each in-flight row three ways:
+
+| A row the renewal found | What happens |
+|---|---|
+| removed | The owner fences: `found it removed`. A peer reaped or retired the row. |
+| expired (clock discontinuity, revived) | No fence. A row past the cutoff is revived when no Stop marked it, it has no unresolved record, and the owner's monotonic lease holds (no generation the lease protects was last renewed a lease or more ago). The revival is a compare-and-swap on the heartbeat the renewal read, and logs one `WARNING`: `Distributed Stop owner lease revived N expired generation(s) ... Since the heartbeat's previous renewal the wall clock moved +W s and the monotonic clock +M s: clock discontinuity.` |
+| expired (fenced) | The owner fences: `found it expired and did not revive it:` followed by why: `a Stop was requested for it`, `it already has an unresolved record`, `the owner's monotonic lease had lapsed (...)`, `no monotonic lease of its owner vouched for it`, or `its heartbeat changed before it could be revived`. |
+
+When the owner's monotonic lease has lapsed, the reason is the lapse
+(`owner lease not renewed for ...`), never `durable generation was lost`: both
+clocks passed the lease, so this is a genuine stall rather than a clock
+discontinuity. A peer's reap is conditioned on the heartbeat it read, and on
+PostgreSQL it locks the row before it retires it, so a revival and a reap of the
+same row exclude each other: exactly one takes effect.
+
+A revival keeps the fence from cancelling turns; it does not keep a sleeping
+host serving. For the whole sleep the host renews nothing and answers no one,
+and a peer on another host may reap its rows, which then fence as `removed`.
+Keeping the host awake and cool is the operator's remedy; Kestrel's is that
+waking up no longer cancels every in-flight turn.
 
 ### Process exit and the heartbeat thread
 The heartbeat thread is a daemon, and it also stops once the thread that runs

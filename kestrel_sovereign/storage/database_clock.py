@@ -115,18 +115,86 @@ def database_timestamp_bound_text(db: Any, value: datetime) -> str:
         raise TimestampBoundOutOfRange(
             "timestamp bound is later than the latest storable instant"
         )
+    if backend_type == "sqlite":
+        remainder = utc.microsecond % 1000
+        if remainder:
+            utc = utc + timedelta(microseconds=1000 - remainder)
+    return _stored_timestamp_text(backend_type, utc)
+
+
+def _stored_timestamp_text(backend_type: str, utc: datetime) -> str:
+    """Render an instant on the backend's stored tick in its clock's shape.
+
+    ``utc`` must already be UTC and on the backend's tick: microseconds for
+    PostgreSQL, milliseconds for SQLite. An instant between SQLite's ticks
+    raises ``ValueError``: whether it rounds up or down depends on the
+    comparison it bounds, so the caller decides. The text is assembled field
+    by field; see :func:`database_timestamp_bound_text` for why.
+    """
+
     if backend_type == "postgres":
         # Microsecond precision is exactly what a ``datetime`` carries.
         fraction = f"{utc.microsecond:06d}"
     else:
-        remainder = utc.microsecond % 1000
-        if remainder:
-            utc = utc + timedelta(microseconds=1000 - remainder)
+        if utc.microsecond % 1000:
+            raise ValueError("instant is between SQLite's millisecond ticks")
         fraction = f"{utc.microsecond // 1000:03d}"
     return (
         f"{utc.year:04d}-{utc.month:02d}-{utc.day:02d}T"
         f"{utc.hour:02d}:{utc.minute:02d}:{utc.second:02d}.{fraction}+00:00"
     )
+
+
+def database_timestamp_text(db: Any, value: datetime) -> str:
+    """Render a reading of this backend's clock in the text shape it writes.
+
+    For a ``now`` read once with :func:`database_clock` and then written in
+    place of the statement clock, so every statement of a transaction uses
+    the same instant. Nothing is rounded: a reading always falls on the
+    backend's tick, and a value between SQLite's milliseconds raises
+    ``ValueError`` because it was not read from that clock.
+    """
+
+    backend_type = database_backend_type(db)
+    if backend_type not in {"postgres", "sqlite"}:
+        raise RuntimeError("database statement clock is unavailable for this backend")
+    utc = (
+        value.replace(tzinfo=timezone.utc)
+        if value.tzinfo is None
+        else value.astimezone(timezone.utc)
+    )
+    return _stored_timestamp_text(backend_type, utc)
+
+
+def database_lease_cutoff_text(
+    db: Any, now: datetime, lease_seconds: float
+) -> str:
+    """Render the instant ``lease_seconds`` before ``now`` as a cutoff bound.
+
+    The counterpart of :func:`database_lease_cutoff_sql` for a ``now`` read
+    from :func:`database_clock` earlier in the same transaction: a heartbeat
+    is live while it is strictly later than this text, so statements judged
+    against it agree with one another however long the transaction runs.
+
+    Precision the backend does not store is truncated, not rounded up. With
+    stored values on a millisecond grid, ``x > b`` holds exactly when
+    ``x > floor(b)``: a heartbeat stored at ``.501`` is later than a cutoff of
+    ``.5004``, and must stay later than the rendered bound.
+    """
+
+    backend_type = database_backend_type(db)
+    if backend_type not in {"postgres", "sqlite"}:
+        raise RuntimeError("database lease clock is unavailable for this backend")
+    if lease_seconds <= 0:
+        raise ValueError("a lease cutoff needs a positive lease")
+    utc = (
+        now.replace(tzinfo=timezone.utc)
+        if now.tzinfo is None
+        else now.astimezone(timezone.utc)
+    ) - timedelta(seconds=lease_seconds)
+    if backend_type == "sqlite":
+        utc = utc - timedelta(microseconds=utc.microsecond % 1000)
+    return _stored_timestamp_text(backend_type, utc)
 
 
 async def database_clock(db: Any) -> datetime:
@@ -173,6 +241,8 @@ __all__ = [
     "database_backend_type",
     "database_clock",
     "database_lease_cutoff_sql",
+    "database_lease_cutoff_text",
     "database_now_sql",
     "database_timestamp_bound_text",
+    "database_timestamp_text",
 ]
