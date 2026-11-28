@@ -180,22 +180,31 @@ def _graph(feature):
     return feature.agent._test_graph
 
 
-async def _feature(tmp_path, *, graph=None, strategy=None):
+async def _feature(tmp_path, *, graph=None, strategy=None, governed=True):
     """The feature over a real agent store behind the real privacy wrapper.
 
     recall_patterns / recall_blockers read through the generic recall read
     (#4155), which needs PrivacyEnforcingStorage and the canonical assertion
     the ledger projection writes. ``graph`` stays swappable: most tests here
     are about the strategy index, and poke the double directly (``_graph``).
+
+    ``governed=False`` hands the feature the same store without the wrapper:
+    a raw AsyncStorage, which has no assertion producer, so nothing is
+    projected as an assertion. That is for the tests of the migration and of
+    ``strategy_search`` over a few hundred rows, which read neither the recall
+    nor an assertion. Validating every row of such a fixture took 21-32s
+    locally and over the 60s timeout on CI (#4254); at the merge base the
+    mock storage's producer failed on its first await, so they never paid it.
     """
     agent = MagicMock()
     agent.agent_id = AGENT
     agent.agent_data_dir = str(tmp_path)
     agent._test_graph = graph if graph is not None else _FakeGraph()
-    agent.storage, raw = await open_governed_storage(
+    wrapper, raw = await open_governed_storage(
         ":memory:", AGENT, graph=agent._test_graph
     )
     _OPEN_STORES.append(raw)
+    agent.storage = wrapper if governed else raw
     if strategy is not None:
         (tmp_path / "STRATEGY.yaml").write_text(
             _yaml.dump(strategy), encoding="utf-8"
@@ -241,7 +250,11 @@ class TestTheLedgerIsNotABootstrapFile:
         path.write_text(_yaml.dump(bulky), encoding="utf-8")
         assert len(path.read_text(encoding="utf-8")) > DEFAULT_MAX_CHARS_PER_FILE
 
-        await _feature(tmp_path)
+        feature = await _feature(tmp_path, governed=False)
+        # The premise of governed=False: no producer, so no row is validated.
+        assert getattr(
+            feature.agent.storage, "project_strategy_ledger_assertions", None
+        ) is None
 
         after = path.read_text(encoding="utf-8")
         assert len(after) < DEFAULT_MAX_CHARS_PER_FILE, (
@@ -255,6 +268,7 @@ class TestTheLedgerIsNotABootstrapFile:
     async def test_migration_moves_every_row_without_loss(self, tmp_path):
         await _feature(
             tmp_path,
+            governed=False,
             strategy={
                 "version": 1,
                 PATTERNS_KEY: [{"pattern": f"p{i}"} for i in range(297)],
@@ -750,6 +764,7 @@ class TestQueryLayer:
     ):
         feature = await _feature(
             tmp_path,
+            governed=False,
             strategy={
                 "version": 1,
                 PATTERNS_KEY: [{"pattern": f"filler {i}"} for i in range(400)]
