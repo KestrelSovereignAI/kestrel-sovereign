@@ -35,7 +35,8 @@ What every read does, in order:
    conversation row it stands for is live; an ``action_item`` or
    ``decision`` only while the message it was extracted from is. Live means
    present and not in Trash. An archived row is live (the consolidator's
-   decay archives it).
+   decay archives it). An ``action_item`` or ``decision`` that names no
+   source message is served, for the reason :class:`SourceCheck` gives.
 6. **Home and projection.** Every row names its canonical home and whether
    the graph node is the original or a projection.
 
@@ -51,6 +52,13 @@ model-visible before it. Other types stay off until each is reviewed: some
 hold operator configuration, possibly API keys (``feature_config``), some
 are projections of tables whose trash or erasure state this read does not
 consult.
+
+Those five tools are aliases of this read until :data:`ALIAS_REMOVAL_RELEASE`
+(:data:`FIXED_RECALL_ALIASES`, rv-4155-1). Each reads through
+:func:`read_page`, narrowed by its own filters, except
+``recall_interactions``, which reads :func:`read_linked_page`: the messages
+with a ``mentions`` edge to one person concept, found from that concept's
+in-edges rather than by scanning every message node.
 """
 
 from __future__ import annotations
@@ -59,11 +67,12 @@ import base64
 import binascii
 import importlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from kestrel_sdk.tools.result import ToolResult
 from kestrel_sovereign.features.storage_access import (
     config_hides_persisted_user_content,
 )
@@ -73,7 +82,7 @@ from kestrel_sovereign.features.strategic_memory.ledger_index import (
     PATTERN_NODE_TYPE,
     PROJECTION_SOURCE,
 )
-from kestrel_sovereign.storage.async_graph_store import GraphNode, NodePagePosition
+from kestrel_sovereign.storage.async_graph_store import Edge, GraphNode, NodePagePosition
 from kestrel_sovereign.storage.conversation_ids import coerce_persistent_message_id
 from kestrel_sovereign.storage.node_type_registry import (
     DECISION_NODE_TYPE,
@@ -109,6 +118,17 @@ SOURCE_MESSAGE_PROPERTY = "source_message_id"
 MESSAGE_NODE_TYPE = "message"
 ACTION_ITEM_NODE_TYPE = "action_item"
 
+#: The edge a message node names a concept it mentions by (``associative_linker``
+#: writes it; ``schema_router`` adds a person's interaction properties to it).
+MENTIONS_EDGE = "mentions"
+
+#: The edge property a linked read orders by, newest first.
+LINK_ORDER_PROPERTY = "recorded_at"
+
+#: The release that removes the five fixed recall tools (rv-4155-1). Until then
+#: each is an alias of this read (:data:`FIXED_RECALL_ALIASES`).
+ALIAS_REMOVAL_RELEASE = "0.67.0"
+
 #: The attribute a governed type's bounded producer module exposes to map its
 #: graph nodes to their assertions: ``(tenant_id, nodes) -> {node_id: id}``.
 ASSERTION_MAPPER = "graph_node_assertion_ids"
@@ -121,7 +141,8 @@ WITHHELD_REASONS: Mapping[str, str] = MappingProxyType(
     {
         "foreign": (
             "it is another agent's or another node type's, or another writer's "
-            "row of the type rather than its producer's"
+            "row of the type rather than its producer's, or an edge names it "
+            "and the agent's graph holds no node of the type by that id"
         ),
         "retired": "it is superseded or resolved; include_retired=True returns it",
         "canonical_inactive": (
@@ -176,7 +197,20 @@ class SourceCheck(str, Enum):
     #: (``{node_type}:{agent_id}:{row id}``), which must be live.
     OWN_ROW = "own_row"
     #: ``properties.source_message_id``, when set, names a row that must be
-    #: live. A row with none was not extracted from a message and is served.
+    #: live; a value that is not a conversation row id is withheld
+    #: (``source_unverifiable``).
+    #:
+    #: A row that names no source message is served (#4254). Trash and purge
+    #: are states of a conversation row, and such a row stands on none. Its
+    #: writer, ``SchemaRouter``, leaves ``source_message_id`` unset only when
+    #: it is given no persisted message id; it then mints a random node id
+    #: and writes no ``records_*`` edge from a message node, so no stored
+    #: message is linked to the row and none can be trashed out from under it.
+    #: Since #2314 the router's one caller always passes the persisted row id.
+    #: The row's canonical home is the graph itself, so withholding it would
+    #: hide a row that no Trash state applies to, while a missing id is no
+    #: evidence that a message was trashed. The fixed tools served such rows
+    #: too.
     SOURCE_MESSAGE_ID = "source_message_id"
 
 
@@ -395,6 +429,8 @@ class RecallRow:
     node: GraphNode
     entry: NodeTypeEntry
     canonical_status: Optional[str] = None
+    #: The edge a linked read (:func:`read_linked_page`) reached the node by.
+    edge: Optional[Edge] = None
 
     def home(self) -> Dict[str, Any]:
         return {
@@ -535,19 +571,33 @@ def clamp_limit(limit: Any) -> int:
     return max(1, min(value, MAX_PAGE_SIZE))
 
 
-def encode_cursor(node_types: Sequence[str], node: GraphNode) -> str:
-    position = NodePagePosition.after(node)
-    payload = {
+def encode_cursor(
+    node_types: Sequence[str],
+    position: NodePagePosition,
+    narrowing: Mapping[str, Any] = _EMPTY,
+) -> str:
+    """A cursor for the page that ends at ``position``.
+
+    ``narrowing`` is what narrowed the read past its node types (an alias's
+    property filters, a linked read's edge). It is bound into the cursor, so
+    the cursor continues only a read narrowed the same way. A time window is
+    not bound: a later call computes it afresh, and the position stays valid.
+    """
+    payload: Dict[str, Any] = {
         "v": 1,
         "types": sorted(node_types),
         "c": position.created_at,
         "n": position.node_id,
     }
+    if narrowing:
+        payload["f"] = dict(narrowing)
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii")
 
 
-def decode_cursor(node_types: Sequence[str], cursor: Any) -> NodePagePosition:
+def decode_cursor(
+    node_types: Sequence[str], cursor: Any, narrowing: Mapping[str, Any] = _EMPTY
+) -> NodePagePosition:
     if not isinstance(cursor, str):
         raise RecallRefused("bad_cursor", "cursor is not one this read issued")
     try:
@@ -560,6 +610,11 @@ def decode_cursor(node_types: Sequence[str], cursor: Any) -> NodePagePosition:
     if payload.get("types") != sorted(node_types):
         raise RecallRefused(
             "bad_cursor", "cursor was issued for another node_type; start again without it"
+        )
+    if payload.get("f", {}) != json.loads(json.dumps(dict(narrowing))):
+        raise RecallRefused(
+            "bad_cursor",
+            "cursor was issued for a read narrowed another way; start again without it",
         )
     try:
         return NodePagePosition(created_at=payload.get("c"), node_id=payload.get("n"))
@@ -657,6 +712,33 @@ def _common_sql_filters(
     return first
 
 
+def _narrowed_sql_filters(
+    sql_filters: Mapping[str, Any], filters: Optional[Mapping[str, Any]]
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """``(the SQL filters with a caller's narrowing, the narrowing a cursor binds)``.
+
+    A caller narrows by exact string properties of its own; it cannot replace
+    a filter the read itself applies (the scope carrier, a projection's
+    marker, a current read's status).
+    """
+    merged = dict(sql_filters)
+    if filters is None:
+        return merged, {}
+    if not isinstance(filters, Mapping):
+        raise RecallRefused("bad_request", "filters must map property names to values")
+    narrowing: Dict[str, str] = {}
+    for key, value in filters.items():
+        if not isinstance(key, str) or not key or not isinstance(value, str):
+            raise RecallRefused("bad_request", "a filter names a property and a string value")
+        if key in merged:
+            raise RecallRefused(
+                "bad_request", f"{key!r} is a filter the read applies itself"
+            )
+        narrowing[key] = value
+    merged.update(narrowing)
+    return merged, ({"filters": narrowing} if narrowing else {})
+
+
 def _require_mode_can_check_canonical(
     storage: PrivacyEnforcingStorage, node_types: Sequence[str]
 ) -> None:
@@ -727,6 +809,8 @@ def _source_row_id(
     if declaration.source is SourceCheck.SOURCE_MESSAGE_ID:
         named = (node.properties or {}).get(SOURCE_MESSAGE_PROPERTY)
         if named is None:
+            # Names no message, so it stands on none: served, for the reason
+            # SourceCheck.SOURCE_MESSAGE_ID gives (#4254).
             return False, None
         return True, coerce_persistent_message_id(named)
     return False, None
@@ -893,6 +977,8 @@ async def read_page(
     limit: Any = DEFAULT_PAGE_SIZE,
     cursor: Optional[str] = None,
     include_retired: bool = False,
+    filters: Optional[Mapping[str, str]] = None,
+    created_since: Optional[str] = None,
 ) -> RecallPage:
     """One page of registered nodes, newest first.
 
@@ -902,6 +988,9 @@ async def read_page(
     to :data:`MAX_SCAN_QUERIES` times, and ``withheld`` counts every row it
     passed over. ``next_cursor`` is set unless the type ran out;
     :attr:`RecallPage.stopped_short` says a short page stopped at the bound.
+    ``filters`` (exact string properties) and ``created_since`` (an ISO-8601
+    lower bound on ``created_at``) narrow the query in SQL, for an alias
+    whose tool takes them; they never replace a filter the read applies.
     Raises :class:`RecallRefused` for a read refused before any row.
     """
     node_types = tuple(node_types)
@@ -913,9 +1002,13 @@ async def read_page(
         conversation_store=conversation_store,
         include_retired=include_retired,
     )
-    sql_filters = _common_sql_filters(agent_id, node_types, include_retired)
+    if created_since is not None and not isinstance(created_since, str):
+        raise RecallRefused("bad_request", "created_since must be an ISO-8601 string")
+    sql_filters, narrowing = _narrowed_sql_filters(
+        _common_sql_filters(agent_id, node_types, include_retired), filters
+    )
     page_limit = clamp_limit(limit)
-    position = decode_cursor(node_types, cursor) if cursor else None
+    position = decode_cursor(node_types, cursor, narrowing) if cursor else None
 
     rows: List[RecallRow] = []
     withheld: Dict[str, int] = {}
@@ -927,6 +1020,7 @@ async def read_page(
             await graph.query_nodes_by_type_and_property(
                 node_types if len(node_types) > 1 else node_types[0],
                 filters=sql_filters,
+                created_since=created_since,
                 order_by_created=True,
                 keyset=True,
                 limit=requested,
@@ -956,10 +1050,152 @@ async def read_page(
     return RecallPage(
         node_types=node_types,
         rows=tuple(rows),
-        next_cursor=None if exhausted or last is None else encode_cursor(node_types, last),
+        next_cursor=(
+            None
+            if exhausted or last is None
+            else encode_cursor(node_types, NodePagePosition.after(last), narrowing)
+        ),
         limit=page_limit,
         limit_requested=limit,
         include_retired=include_retired,
+        withheld=withheld,
+    )
+
+
+def _link_stamp(edge: Edge) -> Optional[str]:
+    stamp = (edge.properties or {}).get(LINK_ORDER_PROPERTY)
+    return stamp if isinstance(stamp, str) else None
+
+
+def _link_order(edges: Sequence[Edge]) -> List[Edge]:
+    """Newest :data:`LINK_ORDER_PROPERTY` first, unstamped last, then by source id."""
+    by_source = sorted(edges, key=lambda edge: edge.source_id)
+    stamped = [edge for edge in by_source if _link_stamp(edge) is not None]
+    # A stable sort, so equal stamps keep the source-id order.
+    stamped.sort(key=_link_stamp, reverse=True)
+    return stamped + [edge for edge in by_source if _link_stamp(edge) is None]
+
+
+def _link_is_after(edge: Edge, position: NodePagePosition) -> bool:
+    """Whether ``edge`` comes strictly after ``position`` in :func:`_link_order`."""
+    stamp = _link_stamp(edge)
+    if position.created_at is None:
+        return stamp is None and edge.source_id > position.node_id
+    return (
+        stamp is None
+        or stamp < position.created_at
+        or (stamp == position.created_at and edge.source_id > position.node_id)
+    )
+
+
+async def read_linked_page(
+    *,
+    storage: Any,
+    registry_db: Any,
+    agent_id: str,
+    node_type: str,
+    edge_label: str,
+    target_id: str,
+    conversation_store: Any = None,
+    limit: Any = DEFAULT_PAGE_SIZE,
+    cursor: Optional[str] = None,
+) -> RecallPage:
+    """One page of a served type's nodes with an ``edge_label`` edge to ``target_id``.
+
+    The candidates are the target's in-edges, one indexed lookup, rather than
+    a scan of every node of the type (#4155, finding 8). They are ordered
+    newest edge first by :data:`LINK_ORDER_PROPERTY`, unstamped edges last,
+    then by source node id. Each candidate's node is fetched through the bound
+    graph, a batch per bounded query, and admitted by the same gates and
+    checks as :func:`read_page`. A candidate whose node the graph does not
+    return for the type is withheld as ``foreign``. The page fills past
+    withheld candidates up to :data:`MAX_SCAN_QUERIES` batches, as
+    :func:`read_page`'s does, and each row carries the edge.
+    """
+    for name, value in (("edge_label", edge_label), ("target_id", target_id)):
+        if not isinstance(value, str) or not value:
+            raise RecallRefused("bad_request", f"{name} must be a non-empty string")
+    node_types = (node_type,)
+    graph, entries = await _gate(
+        storage=storage,
+        registry_db=registry_db,
+        agent_id=agent_id,
+        node_types=node_types,
+        conversation_store=conversation_store,
+        include_retired=False,
+    )
+    sql_filters = _common_sql_filters(agent_id, node_types, False)
+    narrowing = {"link": [edge_label, target_id]}
+    page_limit = clamp_limit(limit)
+    position = decode_cursor(node_types, cursor, narrowing) if cursor else None
+
+    linked = [
+        edge
+        for edge in await graph.get_edges(target_id, direction="in") or []
+        if edge.label == edge_label and edge.target_id == target_id
+    ]
+    candidates = [
+        edge for edge in _link_order(linked)
+        if position is None or _link_is_after(edge, position)
+    ]
+
+    rows: List[RecallRow] = []
+    withheld: Dict[str, int] = {}
+    last: Optional[Edge] = None
+    taken = 0
+    for query_index in range(MAX_SCAN_QUERIES):
+        requested = page_limit if query_index == 0 else MAX_PAGE_SIZE
+        batch = candidates[taken:taken + requested]
+        if not batch:
+            break
+        nodes = await graph.query_nodes_by_type_and_property(
+            node_type,
+            filters=sql_filters,
+            node_ids=[edge.source_id for edge in batch],
+            order_by_created=False,
+            limit=len(batch),
+        ) or []
+        by_id = {node.node_id: node for node in nodes if node.node_type == node_type}
+        outcomes = {
+            outcome.node.node_id: outcome
+            for outcome in await _admit(
+                storage,
+                conversation_store,
+                agent_id,
+                [by_id[edge.source_id] for edge in batch if edge.source_id in by_id],
+                entries,
+                False,
+            )
+        }
+        for edge in batch:
+            if len(rows) == page_limit:
+                break
+            taken += 1
+            last = edge
+            outcome = outcomes.get(edge.source_id)
+            if outcome is not None and outcome.row is not None:
+                rows.append(replace(outcome.row, edge=edge))
+                continue
+            reason = "foreign" if outcome is None else outcome.withheld
+            withheld[reason] = withheld.get(reason, 0) + 1
+        if len(rows) == page_limit:
+            break
+    exhausted = taken == len(candidates)
+    return RecallPage(
+        node_types=node_types,
+        rows=tuple(rows),
+        next_cursor=(
+            None
+            if exhausted or last is None
+            else encode_cursor(
+                node_types,
+                NodePagePosition(created_at=_link_stamp(last), node_id=last.source_id),
+                narrowing,
+            )
+        ),
+        limit=page_limit,
+        limit_requested=limit,
+        include_retired=False,
         withheld=withheld,
     )
 
@@ -1006,3 +1242,124 @@ async def read_node(
         storage, conversation_store, agent_id, (node,), entries, include_retired
     )
     return RecallLookup(row=outcome.row, missing=outcome.withheld)
+
+
+# ---------------------------------------------------------------------------
+# The fixed recall tools, kept as aliases of this read (rv-4155-1)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FixedRecallAlias:
+    """A fixed recall tool that reads through the generic read until its removal."""
+
+    tool: str
+    feature: str
+    #: The node types it reads, as ``recall(node_type=...)`` names them.
+    node_types: Tuple[str, ...]
+    #: What replaces it once it is removed.
+    replacement: str
+    removal_release: str = ALIAS_REMOVAL_RELEASE
+
+    def notice(self) -> Dict[str, Any]:
+        return {
+            "tool": self.tool,
+            "alias_of": self.replacement,
+            "removal_release": self.removal_release,
+        }
+
+
+FIXED_RECALL_ALIASES: Tuple[FixedRecallAlias, ...] = (
+    FixedRecallAlias(
+        "recall_action_items",
+        "MemoryFeature",
+        (ACTION_ITEM_NODE_TYPE,),
+        "recall(node_type='action_item')",
+    ),
+    FixedRecallAlias(
+        "recall_decisions",
+        "MemoryFeature",
+        (DECISION_NODE_TYPE, STRATEGY_DECISION_NODE_TYPE),
+        "recall(node_type='decision,strategy_decision')",
+    ),
+    FixedRecallAlias(
+        "recall_interactions",
+        "MemoryFeature",
+        (MESSAGE_NODE_TYPE,),
+        "recall(node_type='message'), narrowed to the messages that mention "
+        "the person concept",
+    ),
+    FixedRecallAlias(
+        "recall_patterns",
+        "StrategicMemoryFeature",
+        (PATTERN_NODE_TYPE,),
+        "recall(node_type='strategy_pattern')",
+    ),
+    FixedRecallAlias(
+        "recall_blockers",
+        "StrategicMemoryFeature",
+        (BLOCKER_NODE_TYPE,),
+        "recall(node_type='strategy_blocker')",
+    ),
+)
+
+_ALIASES_BY_TOOL: Mapping[str, FixedRecallAlias] = MappingProxyType(
+    {alias.tool: alias for alias in FIXED_RECALL_ALIASES}
+)
+
+
+def fixed_recall_alias(tool: str) -> FixedRecallAlias:
+    return _ALIASES_BY_TOOL[tool]
+
+
+def alias_refused(alias: FixedRecallAlias, error: RecallRefused, **data: Any) -> ToolResult:
+    """An alias's answer when the generic read refused it."""
+    return ToolResult.failed(
+        str(error),
+        data={**data, "refused": error.reason, "deprecated_alias": alias.notice()},
+    )
+
+
+def alias_data(alias: FixedRecallAlias, page: RecallPage) -> Dict[str, Any]:
+    """What every alias result carries besides its own rows."""
+    return {**page.withheld_data(), "deprecated_alias": alias.notice()}
+
+
+def withheld_clause(page: RecallPage) -> str:
+    """`` (withheld 2 source_trashed)``, or empty when the page withheld nothing."""
+    if not page.withheld:
+        return ""
+    counts = ", ".join(f"{count} {reason}" for reason, count in sorted(page.withheld.items()))
+    return f" (withheld {counts})"
+
+
+def withheld_note(page: RecallPage) -> Optional[str]:
+    """What the page withheld and why, and where it stopped short, or ``None``."""
+    notes = [
+        f"{count} row(s) were withheld: {WITHHELD_REASONS[reason]}."
+        for reason, count in sorted(page.withheld.items())
+    ]
+    short = page.stopped_short_note()
+    if short is not None:
+        notes.append(short)
+    return " ".join(notes) or None
+
+
+def alias_result(
+    alias: FixedRecallAlias,
+    page: RecallPage,
+    *,
+    confirmation: str,
+    data: Dict[str, Any],
+) -> ToolResult:
+    """An alias's answer: its own rows, what the read withheld, and its notice.
+
+    Partial when the page stopped at the scan bound before it was full, as
+    ``recall(node_type=...)`` is.
+    """
+    data = {**data, **alias_data(alias, page)}
+    confirmation = f"{confirmation}{withheld_clause(page)}"
+    short = page.stopped_short_note()
+    if short is not None:
+        return ToolResult.partial(confirmation=confirmation, error=short, data=data)
+    return ToolResult.ok(confirmation=confirmation, data=data)

@@ -1843,6 +1843,7 @@ class AsyncGraphStore:
         limit: int = 200,
         keyset: bool = False,
         after: Optional[NodePagePosition] = None,
+        node_ids: Optional[Sequence[str]] = None,
     ) -> List[GraphNode]:
         """Query graph nodes by type with property-level SQL filters.
 
@@ -1869,6 +1870,9 @@ class AsyncGraphStore:
                 only a paged read asks for it. Requires ``order_by_created``.
             after: Start strictly after this position in the keyset order.
                 Requires ``keyset``.
+            node_ids: Only these node ids, so a read that already knows which
+                nodes it wants (the ones a node's edges name, #4155) fetches
+                them in one bounded query. An empty sequence matches nothing.
 
         Returns:
             List of matching :class:`GraphNode` instances.
@@ -1881,6 +1885,14 @@ class AsyncGraphStore:
         node_types = (node_type,) if isinstance(node_type, str) else tuple(node_type)
         if not node_types or not all(isinstance(value, str) for value in node_types):
             raise ValueError("node_type must be a node type or a non-empty sequence of them")
+        if node_ids is not None:
+            if isinstance(node_ids, str):
+                raise ValueError("node_ids is a sequence of node ids, not one id")
+            node_ids = tuple(node_ids)
+            if not all(isinstance(value, str) for value in node_ids):
+                raise ValueError("node_ids must be node id strings")
+            if not node_ids:
+                return []
         if len(node_types) == 1:
             clauses: List[str] = ["node_type = ?"]
         else:
@@ -1890,6 +1902,10 @@ class AsyncGraphStore:
         scope, scope_params = self._node_scope()
         clauses.append(scope)
         params.extend(scope_params)
+
+        if node_ids is not None:
+            clauses.append(f"node_id IN ({', '.join('?' for _ in node_ids)})")
+            params.extend(node_ids)
 
         for key, value in (filters or {}).items():
             clauses.append(f"{self._json_extract('properties', key)} = ?")

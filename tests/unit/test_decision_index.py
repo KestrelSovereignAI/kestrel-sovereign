@@ -764,12 +764,15 @@ class TestSupersessionThroughTheGraphPath:
             (DECISION_NODE_TYPE, STRATEGY_DECISION_NODE_TYPE),
         )
         for index, (text, created_at) in enumerate(self._EXTRACTED):
+            # The message it was extracted from is a live conversation row:
+            # recall_decisions withholds a decision whose source is gone (#4254).
+            source = await raw.add_conversation("user", f"I decided to {text}")
             await raw.graph.add_node(GraphNode(
                 node_id=self._extracted_id(index),
                 node_type=DECISION_NODE_TYPE,
                 label=text,
                 properties={"text": text, "agent_id": AGENT, "confidence": 0.8,
-                            "source_message_id": str(index), "created_at": created_at},
+                            "source_message_id": str(source), "created_at": created_at},
             ))
         return stack, raw, agent, strategy_path
 

@@ -22,7 +22,10 @@ from kestrel_sdk.tools.result import ToolResultStatus
 from kestrel_sovereign.a2a.task_manager import TaskManager
 from kestrel_sovereign.execution_custody import ExecutionAuthorityError
 from kestrel_sovereign.features import registered_recall
+from kestrel_sovereign.features.memory.feature import MemoryFeature
 from kestrel_sovereign.features.registered_recall import (
+    ALIAS_REMOVAL_RELEASE,
+    FIXED_RECALL_ALIASES,
     MAX_PAGE_SIZE,
     WITHHELD_REASONS,
     RecallRefused,
@@ -47,6 +50,7 @@ from kestrel_sovereign.storage.node_type_registry import (
     derive_governance,
     list_node_types,
 )
+from tests.utils import merge_base_recall
 from tests.utils.recall_storage import governed_storage
 
 AGENT = "did:test:recall-agent"
@@ -1058,3 +1062,439 @@ def test_no_knowledge_prefixed_tools():
     assert names, "the inventory found no tools at all"
     assert [name for name in names if name.startswith("knowledge_")] == []
     assert "recall_types" in names
+
+
+# ---------------------------------------------------------------------------
+# The five fixed recall tools, aliases of the generic read (#4254, rv-4155-1)
+# ---------------------------------------------------------------------------
+
+
+CONCEPT = f"concept:{AGENT}:alice"
+
+
+def _memory(agent) -> MemoryFeature:
+    feature = MemoryFeature.__new__(MemoryFeature)
+    feature.agent = agent
+    feature.agent_id = AGENT
+    return feature
+
+
+def _extracted(index, node_type, *, created_at, source=None, **extra):
+    """An action item or decision as ``schema_router`` writes one."""
+    if source is not None:
+        extra["source_message_id"] = str(source)
+    return _decision(index, created_at=created_at, node_type=node_type, **extra)
+
+
+async def _concept(raw):
+    await raw.graph.add_node(GraphNode(
+        node_id=CONCEPT, node_type="concept", label="alice",
+        properties={"agent_id": AGENT, "category": "proper_noun"},
+    ))
+
+
+async def _mentioning(storage, raw, text, *, recorded_at, stamp_agent=False):
+    """A message that mentions ``CONCEPT``, as the linker and router leave it.
+
+    ``recorded_at=None`` is the linker's bare ``mentions`` edge, which the
+    router never enriched.
+    """
+    row_id, node_id = await _message_with_node(storage, raw, text, stamp_agent=stamp_agent)
+    properties = (
+        None if recorded_at is None
+        else {"sentiment": "positive", "topics": ["weekend"], "recorded_at": recorded_at}
+    )
+    await raw.graph.add_edge(node_id, CONCEPT, "mentions", properties=properties)
+    return row_id, node_id
+
+
+def _stamp(minute):
+    return (_EPOCH + timedelta(minutes=minute)).isoformat()
+
+
+async def _legacy_world(storage, raw, tmp_path):
+    """Rows of all five tools' types as older writers left them.
+
+    Message nodes carry no ``agent_id`` property (before #2649), and one
+    ``mentions`` edge is the linker's bare edge. Extracted rows carry no
+    epistemic fields, or some; one names no source message. A STRATEGY.yaml
+    decision is still typed ``decision`` (before #4248). Every source message
+    is live, so every difference from the merge-base tool would be a
+    regression.
+    """
+    agent = _agent(storage, tmp_path)
+    strategic = await _strategic(agent)
+    await _concept(raw)
+    for minute, text in ((3, "lunch with alice"), (1, "alice called"), (2, "alice again")):
+        await _mentioning(storage, raw, text, recorded_at=_stamp(minute))
+    await _mentioning(storage, raw, "alice, unenriched", recorded_at=None)
+
+    sources = [await storage.add_conversation("user", f"source {n}") for n in range(4)]
+    rows = [
+        _extracted(1, "action_item", created_at="2026-07-01T00:00:00+00:00",
+                   source=sources[0], status="pending"),
+        _extracted(2, "action_item", created_at="2026-07-02T00:00:00+00:00",
+                   source=sources[1], status="done", claim_certainty=0.9,
+                   claim_source="direct", assignee_concept_id=CONCEPT),
+        _extracted(3, "action_item", created_at="2026-07-03T00:00:00+00:00",
+                   source=sources[2], status="pending", superseded_by="action_item:x"),
+        _extracted(4, "action_item", created_at="2026-07-04T00:00:00+00:00",
+                   status="cancelled", source_message_id=None),
+        _extracted(5, "action_item", created_at=None, source=sources[3], status="pending"),
+        _extracted(1, "decision", created_at="2026-07-01T12:00:00+00:00", source=sources[0]),
+        _extracted(2, "decision", created_at="2026-07-02T12:00:00+00:00"),
+        _extracted(3, "decision", created_at="2026-07-03T12:00:00+00:00",
+                   source=sources[1], superseded_by="decision:x"),
+    ]
+    for node in rows:
+        await raw.graph.add_node(node)
+    await strategic.strategy_add_decision(decision="adopt durable leases", rationale="cron drops them")
+    await strategic.strategy_add_decision(decision="keep one ledger", rationale="one source of truth")
+    projected = (await raw.graph.query_nodes_by_type_and_property(
+        "strategy_decision", filters={"agent_id": AGENT}
+    ))[0]
+    # Both STRATEGY.yaml decisions are stamped today. The merge-base query left
+    # the order of equal stamps to the database and the keyset read breaks the
+    # tie by node id, so the pre-split row gets a stamp of its own.
+    await raw.db.execute(
+        "UPDATE graph_nodes SET node_type = 'decision', "
+        "properties = json_set(properties, '$.created_at', '2026-07-05T00:00:00+00:00') "
+        "WHERE node_id = ?",
+        (projected.node_id,),
+    )
+
+    first = await strategic.strategy_add_pattern(pattern="reviews find real defects")
+    await strategic.strategy_add_pattern(pattern="small diffs merge faster")
+    await strategic.strategy_supersede_pattern(
+        pattern_id=first.data["pattern_id"], reason="re-measured"
+    )
+    blocker = await strategic.strategy_add_blocker(issue="#7", title="waiting on infra")
+    await strategic.strategy_add_blocker(issue="#8", title="CI runner wedged", severity="high")
+    await strategic.strategy_resolve_blocker(issue=blocker.data["blocker_id"], resolution="landed")
+    return agent, strategic, _memory(agent)
+
+
+def _alias_rows(result, key):
+    """An alias's rows without the fields it adds (``home``, ``canonical_status``)."""
+    assert result.status is ToolResultStatus.OK, result
+    assert result.data["deprecated_alias"]["removal_release"] == ALIAS_REMOVAL_RELEASE
+    assert all(row.pop("home")["registered_type"] for row in result.data[key])
+    for row in result.data[key]:
+        row.pop("canonical_status", None)
+    return result.data[key]
+
+
+async def test_alias_parity(stores, tmp_path):
+    """rv-4155-1: each alias returns what the fixed tool at the merge base did.
+
+    Measured against frozen copies of the merge-base tools
+    (``tests/utils/merge_base_recall.py``), not against the aliases or the
+    generic read, on legacy-shaped rows.
+    """
+    storage, raw = stores
+    agent, strategic, memory = await _legacy_world(storage, raw, tmp_path)
+    graph = storage.graph
+    checked = 0
+
+    for kwargs in (
+        {}, {"include_superseded": True}, {"status": "done"}, {"status": "pending"},
+        {"assignee_concept_id": CONCEPT}, {"days": 3650},
+    ):
+        expected = await merge_base_recall.recall_action_items(graph, AGENT, **kwargs)
+        got = _alias_rows(await memory.recall_action_items(**kwargs), "action_items")
+        assert got == expected, kwargs
+        checked += len(got)
+    for kwargs in ({}, {"include_superseded": True}):
+        expected = await merge_base_recall.recall_decisions(graph, AGENT, **kwargs)
+        got = _alias_rows(await memory.recall_decisions(**kwargs), "decisions")
+        assert got == expected, kwargs
+        checked += len(got)
+    for kwargs in ({}, {"limit": 2}):
+        expected = await merge_base_recall.recall_interactions(
+            graph, AGENT, person_concept_id=CONCEPT, **kwargs
+        )
+        got = _alias_rows(
+            await memory.recall_interactions(person_concept_id=CONCEPT, **kwargs), "interactions"
+        )
+        assert got == expected, kwargs
+        checked += len(got)
+    for tool, key, node_type, flag in (
+        (strategic.recall_patterns, "patterns", "strategy_pattern", "include_superseded"),
+        (strategic.recall_blockers, "blockers", "strategy_blocker", "include_resolved"),
+    ):
+        for retired in (False, True):
+            expected = await merge_base_recall.recall_ledger_rows(
+                graph, AGENT, node_type, include_retired=retired
+            )
+            got = _alias_rows(await tool(**{flag: retired}), key)
+            assert got == expected, (node_type, retired)
+            checked += len(got)
+    # Every check compared real rows, not two empty lists.
+    assert checked == 37
+
+
+@pytest.mark.parametrize(
+    ("tool", "node_type", "key"),
+    [("recall_action_items", "action_item", "action_items"),
+     ("recall_decisions", "decision", "decisions")],
+)
+async def test_an_alias_withholds_a_row_whose_source_message_is_gone(
+    stores, tmp_path, tool, node_type, key
+):
+    """Finding 5: the fixed tools served rows whose source message was in Trash.
+
+    The merge-base tool returns every row below. The alias returns the same
+    rows less exactly the ones whose source message is in Trash or purged,
+    or names a message by an id that is not a conversation row (the UUIDs
+    written before #2314), and counts each as withheld.
+    """
+    storage, raw = stores
+    memory = _memory(_agent(storage, tmp_path))
+    names = ("live", "archived", "trashed", "purged")
+    sources = {name: await storage.add_conversation("user", f"call my lawyer ({name})")
+               for name in names}
+    nodes = {
+        name: _extracted(index, node_type, created_at=f"2026-07-0{index}T00:00:00+00:00",
+                         source=sources[name])
+        for index, name in enumerate(names, start=1)
+    }
+    nodes["uuid"] = _extracted(5, node_type, created_at="2026-07-05T00:00:00+00:00",
+                               source="5b1e2a9c-6f0d-4c1b-9d7e-0a1b2c3d4e5f")
+    for node in nodes.values():
+        await raw.graph.add_node(node)
+    await raw.db.execute(
+        "UPDATE conversation_history SET archived_at = ? WHERE id = ?",
+        (_EPOCH.isoformat(), sources["archived"]),
+    )
+    assert await storage.delete_conversation_message(sources["trashed"], AGENT) is True
+    assert await storage.purge_conversation_message(sources["purged"], AGENT) is True
+
+    oracle = getattr(merge_base_recall, tool)
+    before = [row["id"] for row in await oracle(storage.graph, AGENT)]
+    result = await getattr(memory, tool)()
+
+    assert result.status is ToolResultStatus.OK, result
+    gone = {nodes[name].node_id for name in ("trashed", "purged", "uuid")}
+    assert set(before) >= gone, "the merge-base tool returned them"
+    assert [row["id"] for row in result.data[key]] == [i for i in before if i not in gone]
+    assert result.data["withheld"] == {"source_trashed": 2, "source_unverifiable": 1}
+    assert result.data["withheld_reasons"]["source_trashed"] == WITHHELD_REASONS["source_trashed"]
+    assert "withheld 2 source_trashed, 1 source_unverifiable" in result.confirmation
+
+
+@pytest.mark.parametrize("node_type", ["action_item", "decision"])
+async def test_a_row_that_names_no_source_message_is_served(stores, tmp_path, node_type):
+    """The no-source_message_id policy (#4254), pinned.
+
+    Trash and purge are states of a conversation row. A row that names no
+    source message stands on none: ``SchemaRouter`` writes one only when it
+    is given no persisted message id, with a random node id and no
+    ``records_*`` edge, so no stored message can be trashed out from under
+    it. It is served by the generic read and the alias even when every
+    conversation row is in Trash. Naming a message by an unreadable id is the
+    other case, and is withheld.
+    """
+    storage, raw = stores
+    agent = _agent(storage, tmp_path)
+    for n in range(3):
+        row = await storage.add_conversation("user", f"message {n}")
+        assert await storage.delete_conversation_message(row, AGENT) is True
+    absent = _extracted(1, node_type, created_at="2026-07-01T00:00:00+00:00")
+    null = _extracted(2, node_type, created_at="2026-07-02T00:00:00+00:00",
+                      source_message_id=None)
+    empty = _extracted(3, node_type, created_at="2026-07-03T00:00:00+00:00",
+                       source_message_id="")
+    assert "source_message_id" not in absent.properties
+    for node in (absent, null, empty):
+        await raw.graph.add_node(node)
+
+    generic = await _recall(await _save(agent), node_type=node_type)
+    tool = "recall_action_items" if node_type == "action_item" else "recall_decisions"
+    alias = await getattr(_memory(agent), tool)()
+
+    served = {null.node_id, absent.node_id}
+    assert set(_ids(generic)) == served
+    assert generic["withheld"] == {"source_unverifiable": 1}
+    key = "action_items" if node_type == "action_item" else "decisions"
+    assert {row["id"] for row in alias.data[key]} == served
+    assert alias.data["withheld"] == {"source_unverifiable": 1}
+
+
+async def test_recall_interactions_fills_its_page_past_trashed_messages(stores, tmp_path):
+    """Attempt-1 P1-a: the limit counts only messages the read returns.
+
+    30 messages mention the person and the 10 newest are in Trash. The alias
+    returns the 10 newest live ones, says it withheld 10, and pages on to the
+    rest through its cursor.
+    """
+    storage, raw = stores
+    await _concept(raw)
+    made = [
+        await _mentioning(storage, raw, f"alice {n}", recorded_at=_stamp(n)) for n in range(30)
+    ]
+    for row_id, _ in made[20:]:
+        assert await storage.delete_conversation_message(row_id, AGENT) is True
+    live = [node_id for _, node_id in reversed(made[:20])]
+    memory = _memory(_agent(storage, tmp_path))
+
+    first = await memory.recall_interactions(person_concept_id=CONCEPT, limit=10)
+    rest = await memory.recall_interactions(
+        person_concept_id=CONCEPT, limit=10, cursor=first.data["next_cursor"]
+    )
+
+    assert first.status is ToolResultStatus.OK, first
+    assert [i["message_node_id"] for i in first.data["interactions"]] == live[:10]
+    assert first.data["withheld"] == {"source_trashed": 10}
+    assert first.data["next_cursor"]
+    assert first.data["stopped_short"] is False
+    assert [i["message_node_id"] for i in rest.data["interactions"]] == live[10:]
+    assert rest.data["withheld"] == {}
+    assert rest.data["next_cursor"] is None
+    assert first.data["interactions"][0]["properties"]["sentiment"] == "positive"
+
+
+async def test_recall_interactions_reads_the_concepts_edges_not_every_message(
+    stores, tmp_path, monkeypatch
+):
+    """Finding 8: the candidates are the concept's in-edges.
+
+    Fifty messages mention nobody. The alias fetches only the three message
+    nodes whose edges name the concept, by id, and never queries the type
+    unnarrowed. A cursor issued for one concept does not continue another's.
+    """
+    storage, raw = stores
+    await _concept(raw)
+    for n in range(50):
+        await _message_with_node(storage, raw, f"unrelated {n}")
+    mentioning = {
+        (await _mentioning(storage, raw, f"alice {n}", recorded_at=_stamp(n)))[1]
+        for n in range(3)
+    }
+    calls = []
+    original = AsyncGraphStore.query_nodes_by_type_and_property
+
+    async def recording(self, node_type, filters=None, **kwargs):
+        calls.append((node_type, kwargs.get("node_ids")))
+        return await original(self, node_type, filters, **kwargs)
+
+    monkeypatch.setattr(AsyncGraphStore, "query_nodes_by_type_and_property", recording)
+    memory = _memory(_agent(storage, tmp_path))
+
+    result = await memory.recall_interactions(person_concept_id=CONCEPT, limit=2)
+
+    assert {i["message_node_id"] for i in result.data["interactions"]} <= mentioning
+    message_calls = [ids for node_type, ids in calls if node_type == "message"]
+    assert message_calls and all(ids is not None for ids in message_calls)
+    assert {node_id for ids in message_calls for node_id in ids} <= mentioning
+    refused = await memory.recall_interactions(
+        person_concept_id=f"concept:{AGENT}:bob", cursor=result.data["next_cursor"]
+    )
+    assert refused.status is ToolResultStatus.ERROR
+    assert refused.data["refused"] == "bad_cursor"
+
+
+async def test_an_alias_pages_within_its_own_filters(stores, tmp_path):
+    """An alias's cursor continues only a read narrowed the same way."""
+    storage, raw = stores
+    for index in range(1, 21):
+        await raw.graph.add_node(_extracted(
+            index, "action_item", created_at=_stamp(index),
+            status="done" if index % 2 else "pending",
+        ))
+    memory = _memory(_agent(storage, tmp_path))
+
+    seen, cursor = [], ""
+    while True:
+        page = await memory.recall_action_items(status="done", limit=3, cursor=cursor)
+        assert page.status is ToolResultStatus.OK, page
+        seen.extend(row["id"] for row in page.data["action_items"])
+        cursor = page.data["next_cursor"] or ""
+        if not cursor:
+            break
+    first = await memory.recall_action_items(status="done", limit=3)
+    other = await memory.recall_action_items(status="pending", cursor=first.data["next_cursor"])
+    generic = await (await _save(memory.agent)).recall(
+        node_type="action_item", cursor=first.data["next_cursor"]
+    )
+
+    assert len(seen) == len(set(seen)) == 10
+    assert {row["status"] for row in [n.properties for n in [
+        await raw.graph.get_node(node_id) for node_id in seen
+    ]]} == {"done"}
+    assert other.data["refused"] == "bad_cursor"
+    assert generic.data["refused"] == "bad_cursor"
+
+
+async def test_an_alias_filter_cannot_replace_the_reads_own(stores, tmp_path):
+    storage, raw = stores
+    with pytest.raises(RecallRefused) as refused:
+        await read_page(
+            storage=storage,
+            registry_db=raw.db,
+            agent_id=AGENT,
+            node_types=("strategy_pattern",),
+            filters={"status": "superseded"},
+        )
+    assert refused.value.reason == "bad_request"
+    with pytest.raises(RecallRefused):
+        await read_page(
+            storage=storage,
+            registry_db=raw.db,
+            agent_id=AGENT,
+            node_types=("decision",),
+            conversation_store=raw.conversation,
+            filters={"agent_id": OTHER},
+        )
+
+
+async def test_recall_patterns_and_blockers_follow_the_generic_reads_anonymous_rule(
+    stores, tmp_path
+):
+    """Attempt-1 P1-b, the fixed-tool side: as recall(node_type=...) behaves.
+
+    ANONYMOUS writes no canonical assertions, so both aliases are refused
+    there, naming the mode. A pattern added in it is withheld as
+    ``canonical_absent`` by a later read, and the note names that cause, not
+    a hand edit of the ledger.
+    """
+    storage, raw = stores
+    agent = _agent(storage, tmp_path)
+    strategic = await _strategic(agent)
+    await strategic.strategy_add_pattern(pattern="written with its assertion")
+    storage.set_privacy_mode(PrivacyMode.ANONYMOUS)
+
+    for tool in (strategic.recall_patterns, strategic.recall_blockers):
+        refused = await tool()
+        assert refused.status is ToolResultStatus.ERROR, tool
+        assert refused.data["refused"] == "privacy"
+        assert "anonymous" in refused.error
+        assert refused.data["deprecated_alias"]["removal_release"] == ALIAS_REMOVAL_RELEASE
+    added = await strategic.strategy_add_pattern(pattern="learned while anonymous")
+    assert added.status is ToolResultStatus.OK, added
+    storage.set_privacy_mode(PrivacyMode.NORMAL)
+
+    result = await strategic.recall_patterns()
+
+    assert result.status is ToolResultStatus.PARTIAL, result
+    assert [row["text"] for row in result.data["patterns"]] == ["written with its assertion"]
+    assert result.data["withheld"] == {"canonical_absent": 1}
+    assert WITHHELD_REASONS["canonical_absent"] in result.error
+    assert "anonymous" in result.error
+    assert "by hand" not in result.error
+    assert result.data["completeness_checked"] is True
+
+
+def test_fixed_tools_are_marked_deprecated_with_their_removal_release():
+    owners = {"MemoryFeature": MemoryFeature, "StrategicMemoryFeature": StrategicMemoryFeature}
+    assert {alias.tool for alias in FIXED_RECALL_ALIASES} == {
+        "recall_decisions",
+        "recall_action_items",
+        "recall_patterns",
+        "recall_blockers",
+        "recall_interactions",
+    }
+    for alias in FIXED_RECALL_ALIASES:
+        assert alias.removal_release == ALIAS_REMOVAL_RELEASE
+        description = getattr(owners[alias.feature], alias.tool)._tool_schema["description"]
+        assert description.startswith("Deprecated alias of recall("), alias.tool
+        assert f"removed in {ALIAS_REMOVAL_RELEASE}" in description, alias.tool

@@ -214,3 +214,28 @@ async def test_keyset_pages_read_every_row_once_in_created_order(db_backend):
     assert seen == [n.node_id for n in whole], "pages concatenate to the whole order"
     assert sorted(seen) == sorted(expected) and len(seen) == len(set(seen))
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.dual_backend
+async def test_node_ids_narrow_a_query_to_those_nodes(db_backend):
+    """A linked read fetches the nodes its edges name in one query (#4254)."""
+    db = await _database(db_backend)
+    agent = f"did:test:ids-{uuid.uuid4().hex}"
+    node_type = f"ids_{uuid.uuid4().hex[:8]}"
+    graph = AsyncGraphStore(db, agent_id=agent)
+    for name in ("a", "b", "c"):
+        await graph.add_node(_node(agent, f"{agent}:{name}", node_type))
+    other = AsyncGraphStore(db, agent_id=f"{agent}-other")
+    await other.add_node(_node(f"{agent}-other", f"{agent}:theirs", node_type))
+
+    found = await graph.query_nodes_by_type_and_property(
+        node_type,
+        node_ids=[f"{agent}:a", f"{agent}:c", f"{agent}:theirs", f"{agent}:missing"],
+        order_by_created=False,
+    )
+
+    assert sorted(n.node_id.rsplit(":", 1)[1] for n in found) == ["a", "c"]
+    assert await graph.query_nodes_by_type_and_property(node_type, node_ids=[]) == []
+    with pytest.raises(ValueError, match="sequence"):
+        await graph.query_nodes_by_type_and_property(node_type, node_ids=f"{agent}:a")

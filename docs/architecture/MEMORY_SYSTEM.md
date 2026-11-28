@@ -279,6 +279,9 @@ projection, governed). The read lives in
   that names a `source_message_id` is returned only while that message is
   live. Trashing a message leaves its graph node and the nodes extracted
   from it in place, so without this check they would still be reachable.
+  A row that names no source message stands on none and is served: its
+  writer, `SchemaRouter`, leaves the field unset only when given no
+  persisted message, and then links the row to no message node (#4254).
 - A declared check that cannot be made at read time refuses the type with
   a named reason.
 - Each row carries `home`: its canonical home and whether it is the
@@ -287,9 +290,22 @@ projection, governed). The read lives in
 It serves `action_item`, `decision`, `strategy_decision`,
 `strategy_pattern`, `strategy_blocker` and `message`, the types the fixed
 recall tools already expose. `recall_types` gives the reason each other
-type is withheld. The fixed tools (`recall_decisions`,
-`recall_action_items`, `recall_interactions`, `recall_patterns`,
-`recall_blockers`) are unchanged by it.
+type is withheld.
+
+The fixed tools (`recall_decisions`, `recall_action_items`,
+`recall_interactions`, `recall_patterns`, `recall_blockers`) are deprecated
+aliases of this read until 0.67.0 (#4254). They keep their arguments and
+row shapes, add a `cursor`, and return the read's `withheld`,
+`next_cursor`, `stopped_short` and a `deprecated_alias` notice, so they
+withhold what the generic read withholds: an action item or decision whose
+source message is in Trash, a governed row without an admitted assertion,
+and in ANONYMOUS mode `recall_patterns` / `recall_blockers` are refused.
+`recall_action_items` narrows the read in SQL by its own filters.
+`recall_interactions` reads the person concept's `mentions` in-edges, newest
+`recorded_at` first, and admits each message by the `message` read, so its
+limit counts only live messages. `tests/unit/test_registered_recall.py::
+test_alias_parity` compares each alias with a frozen copy of the tool as it
+was before, kept in the test utilities as `merge_base_recall`.
 
 ### Why everything in the graph
 
