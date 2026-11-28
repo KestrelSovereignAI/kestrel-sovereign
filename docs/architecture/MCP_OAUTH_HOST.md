@@ -15,10 +15,9 @@ privacy: public
 # MCP OAuth host boundary
 
 This Core contract is part of [epic #3679](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/3679).
-It is dormant without a separately installed feature runtime. Core does not
-acquire vendor grants, refresh tokens, mount OAuth tools, or provide the Connect
-panel in this change. Published MCP feature 0.12.0 does not attach this runtime.
-Production vendor acceptance remains an epic release gate.
+The installed MCP feature runtime acquires vendor grants, refreshes tokens,
+mounts OAuth tools and supplies the Connect panel. Core owns Console identity,
+operation admission and credential leases.
 
 ## Installation identity
 
@@ -33,15 +32,26 @@ An unconfigured host has no MCP OAuth identity. Invalid identity or budget
 configuration fails at startup. The public Console origin must serve callback
 assets. A host-managed child may have `KESTREL_SERVE_UI=false` while inheriting
 the public parent's identity; the parent serves the callback page and assets.
-`KESTREL_MCP_OAUTH_POLICY` optionally supplies a strict JSON object of budgets
-and `client_name`. The origin belongs only in its dedicated variable. Unknown
-fields, secrets, replacement client IDs, and conflicting origins are rejected.
-The policy schema in `kestrel_sovereign/mcp_oauth.py` owns all defaults and limits.
+`KESTREL_MCP_OAUTH_POLICY` optionally supplies budgets, `client_name`, and
+`registered_clients`. Each registration binds a public client ID to an exact
+issuer, authorization endpoint and set of server URLs. Core checks the returned
+resource, client ID and redirect parameters against that registration.
+The provider profile can specify whether its authorization URL uses the
+`resource` parameter. Keep client secrets in the feature's secret custody.
+The origin belongs only in its dedicated variable. The policy schema in
+`kestrel_sovereign/mcp_oauth.py` owns the defaults and limits.
+
+A loopback-bound Console can set `loopback_registered_only` and choose an
+explicit `http://localhost:<port>` origin when its vendor allows that redirect.
+This mode requires an operator-configured registration for each authorization.
+The host accepts OAuth HTTP requests only on the exact origin from a loopback
+peer. Register that same callback and bind the Console to loopback.
 
 `GET /oauth/mcp/client-metadata.json` serves the public Client ID Metadata
 Document with `application_type=web`, public token authentication (`none`),
 the exact callback, and code/refresh grants. It contains no vendor scopes or
-secrets. The configured origin determines identity; request Host headers do not.
+secrets. The configured origin determines identity. Registered-only localhost
+serves the callback and omits the public client document.
 
 `GET /oauth/mcp/callback` serves a fixed public page. This navigation grants no
 authority. Its module captures the callback, strips the query before imports

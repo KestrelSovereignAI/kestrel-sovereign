@@ -64,8 +64,13 @@ class MCPOAuthRegisteredClient(BaseModel):
     client_id: str = Field(min_length=1, max_length=512)
     issuer: str
     authorization_endpoint: str
-    server_urls: list[str] = Field(min_length=1, max_length=32)
+    server_urls: tuple[str, ...] = Field(min_length=1, max_length=32)
     resource_parameter: bool = True
+
+    @field_validator("server_urls", mode="before")
+    @classmethod
+    def freeze_server_urls(cls, urls):
+        return tuple(urls) if isinstance(urls, list) else urls
 
     @model_validator(mode="after")
     def exact_registration(self) -> Self:
@@ -102,13 +107,22 @@ class MCPOAuthHostPolicy(BaseModel):
     max_token_bytes: int = Field(default=16_384, gt=0, le=1_048_576)
     max_request_bytes: int = Field(default=16_384, gt=0, le=1_048_576)
     lease_seconds: float = Field(default=900.0, gt=0, le=3600)
-    registered_clients: list[MCPOAuthRegisteredClient] = Field(default_factory=list, max_length=16)
+    registered_clients: tuple[MCPOAuthRegisteredClient, ...] = Field(default=(), max_length=16)
+    loopback_registered_only: bool = False
+
+    @field_validator("registered_clients", mode="before")
+    @classmethod
+    def freeze_registrations(cls, registrations):
+        return tuple(registrations) if isinstance(registrations, list) else registrations
 
     @field_validator("console_origin")
     @classmethod
     def public_console_origin(cls, value: str) -> str:
         if value != value.strip() or any(ord(char) < 32 or ord(char) == 127 for char in value):
             raise ValueError("MCP OAuth console origin must be a control-free HTTPS origin")
+        loopback = re.fullmatch(r"http://localhost:([1-9][0-9]{0,4})", value)
+        if loopback and int(loopback[1]) <= 65535:
+            return value  # The complete policy must explicitly select registered-only loopback.
         try:
             url = AnyHttpUrl(value)
         except ValidationError:
@@ -143,7 +157,18 @@ class MCPOAuthHostPolicy(BaseModel):
         endpoints = [url for client in self.registered_clients for url in client.server_urls]
         if len(set(endpoints)) != len(endpoints):
             raise ValueError("An MCP OAuth endpoint can use only one registered client")
+        if self.console_origin.startswith("http://") != self.loopback_registered_only:
+            raise ValueError("MCP OAuth loopback requires an explicit registered-only localhost origin")
+        if self.loopback_registered_only and not endpoints:
+            raise ValueError("MCP OAuth loopback requires a registered client")
         return self
+
+    def accepts_request(self, request: Request) -> bool:
+        if not self.loopback_registered_only:
+            return True
+        url = request.url
+        return (request.client is not None and request.client.host in {"127.0.0.1", "::1"}
+                and f"{url.scheme}://{url.netloc}" == self.console_origin)
 
     def registered_client(self, server_url: str) -> MCPOAuthRegisteredClient | None:
         return next((client for client in self.registered_clients if server_url in client.server_urls), None)
@@ -665,6 +690,8 @@ class MCPOAuthHost:
                 raise HostCapabilityAccessDenied("original MCP OAuth host identity changed")
         if not isinstance(policy, MCPOAuthHostPolicy):
             raise HostCapabilityAccessDenied("MCP OAuth host identity is not configured")
+        if request is not None and not policy.accepts_request(request):
+            raise HostCapabilityAccessDenied("original MCP OAuth loopback origin is required")
         if self._policy is not None and self._policy is not policy:
             raise HostCapabilityAccessDenied("original MCP OAuth host identity changed")
         self._policy = policy
@@ -1035,6 +1062,8 @@ class MCPOAuthHost:
             raise ValueError("MCP OAuth authorization changed its scope or PKCE binding")
 
     async def _begin(self, context, check, value: MCPOAuthAuthorizationRequest):
+        if self._policy.loopback_registered_only and self._policy.registered_client(value.server_url) is None:
+            raise MCPOAuthRequestError(400, "mcp_oauth_registration_required")
         active = [pending for pending in self._pending.values() if not pending.finished]
         if (len(active) >= self._policy.max_operations
                 or sum(pending.principal_id == context.principal_id for pending in active)
