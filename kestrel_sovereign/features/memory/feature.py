@@ -39,6 +39,15 @@ from kestrel_sovereign.features.storage_access import (
     resolve_feature_database,
 )
 from kestrel_sovereign.features.memory.reflection_hook import ReflectionSleepHook
+from kestrel_sovereign.features.registered_recall import (
+    MENTIONS_EDGE,
+    RecallRefused,
+    alias_refused,
+    alias_result,
+    fixed_recall_alias,
+    read_linked_page,
+    read_page,
+)
 from kestrel_sovereign.features.memory.search_results import (
     bounded_echo,
     fit_search_result,
@@ -1817,9 +1826,22 @@ class MemoryFeature(Feature):
     # routing never ran.
     # ------------------------------------------------------------------
 
+    def _alias_read(self) -> Dict[str, Any]:
+        """What every fixed alias passes the generic recall read (#4155)."""
+        return {
+            "storage": getattr(self.agent, "storage", None),
+            "registry_db": resolve_feature_database(self.agent),
+            "conversation_store": resolve_feature_conversation_store(self.agent),
+            "agent_id": self.agent_id,
+        }
+
+    async def _alias_page(self, alias, **read: Any):
+        """One page of the generic recall read of ``alias``'s node types."""
+        return await read_page(**self._alias_read(), node_types=alias.node_types, **read)
+
     @tool(
         name="recall_action_items",
-        description="Retrieve action items the user committed to. Filters: status, creation-date window (days), assignee. Superseded items are excluded by default; pass include_superseded=True to see them.",
+        description="Deprecated alias of recall(node_type='action_item'), removed in 0.67.0. Retrieve action items the user committed to. Filters: status, creation-date window (days), assignee. Superseded items, and items whose source message is in Trash, are left out; pass include_superseded=True to see superseded ones. Pass the returned next_cursor as cursor for the next page.",
         category=ToolCategory.MEMORY,
         command_prefix="!memory actions",
     )
@@ -1830,13 +1852,14 @@ class MemoryFeature(Feature):
         assignee_concept_id: Optional[str] = None,
         limit: int = 25,
         include_superseded: bool = False,
+        cursor: str = "",
     ) -> ToolResult:
-        """Query action_item graph nodes with optional property filters.
+        """Action items, newest first: an alias of the generic recall read (#4155).
 
-        Action items live as graph nodes of type `action_item` (no
-        separate SQL table). The graph's `node_type` index makes the
-        initial scan fast; remaining filters run in memory over
-        at-most a few thousand nodes per agent.
+        The rows are ``recall(node_type='action_item')``'s, narrowed in SQL by
+        the filters below, so the limit counts only rows the read returns. An
+        item whose source message is in Trash or purged is withheld, and the
+        result says how many were (``withheld``).
 
         Args:
             status: Filter by status ("pending", "done", "cancelled").
@@ -1849,16 +1872,13 @@ class MemoryFeature(Feature):
             limit: Max rows returned (1-200, default 25).
             include_superseded: If False (default), excludes items that
                 have been superseded by a newer claim.
+            cursor: The next_cursor of the previous page, for the same filters.
         """
         if not isinstance(include_superseded, bool):
             return ToolResult.failed(
                 "include_superseded must be a boolean, "
                 f"got {type(include_superseded).__name__}={include_superseded!r}"
             )
-
-        storage = getattr(self.agent, "storage", None)
-        if storage is None or not hasattr(storage, "graph"):
-            return ToolResult.failed("Graph store not available")
 
         limit_val, err = _coerce_int(limit, "limit", lo=1, hi=200)
         if err:
@@ -1879,29 +1899,34 @@ class MemoryFeature(Feature):
             from datetime import datetime, timezone, timedelta
             since = (datetime.now(timezone.utc) - timedelta(days=days_val)).isoformat()
 
-        filters: dict = {"agent_id": self.agent_id}
+        filters: Dict[str, str] = {}
         if status is not None:
             filters["status"] = status
         if assignee_concept_id is not None:
             filters["assignee_concept_id"] = assignee_concept_id
 
+        alias = fixed_recall_alias("recall_action_items")
         try:
-            nodes = await storage.graph.query_nodes_by_type_and_property(
-                "action_item",
+            page = await self._alias_page(
+                alias,
+                limit=limit_val,
+                cursor=cursor or None,
+                include_retired=include_superseded,
                 filters=filters,
                 created_since=since,
-                order_by_created=True,
-                limit=limit_val,
             )
+        except RecallRefused as e:
+            return alias_refused(alias, e)
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.error("recall_action_items query failed: %s", e)
             return ToolResult.failed(str(e))
 
         matching = []
-        for n in nodes:
+        for row in page.rows:
+            n = row.node
             props = n.properties or {}
-            if not include_superseded and props.get("superseded_by"):
-                continue
             matching.append({
                 "id": n.node_id,
                 "source_message_id": props.get("source_message_id"),
@@ -1915,6 +1940,7 @@ class MemoryFeature(Feature):
                 "claim_source": props.get("claim_source"),
                 "temporal_validity": props.get("temporal_validity"),
                 "superseded_by": props.get("superseded_by"),
+                "home": row.home(),
             })
 
         filter_clause = ""
@@ -1924,7 +1950,9 @@ class MemoryFeature(Feature):
             filter_clause += f" within last {days_val}d"
         if assignee_concept_id:
             filter_clause += f" assignee={assignee_concept_id}"
-        return ToolResult.ok(
+        return alias_result(
+            alias,
+            page,
             confirmation=(
                 f"Retrieved {len(matching)} action item(s){filter_clause} "
                 f"(limit requested: {limit_val})"
@@ -2019,7 +2047,7 @@ class MemoryFeature(Feature):
 
     @tool(
         name="recall_decisions",
-        description="Retrieve recorded decisions, newest first: graph nodes of type 'decision' (extracted from conversation) and 'strategy_decision' (from STRATEGY.yaml). Superseded decisions are excluded by default; pass include_superseded=True to see them.",
+        description="Deprecated alias of recall(node_type='decision,strategy_decision'), removed in 0.67.0. Retrieve recorded decisions, newest first: graph nodes of type 'decision' (extracted from conversation) and 'strategy_decision' (from STRATEGY.yaml). Superseded decisions, and decisions whose source message is in Trash, are left out; pass include_superseded=True to see superseded ones. Pass the returned next_cursor as cursor for the next page.",
         category=ToolCategory.MEMORY,
         command_prefix="!memory decisions",
     )
@@ -2027,44 +2055,45 @@ class MemoryFeature(Feature):
         self,
         limit: int = 25,
         include_superseded: bool = False,
+        cursor: str = "",
     ) -> ToolResult:
-        """List decisions from the graph, of both decision types (rv-4244-1).
+        """Decisions of both types (rv-4244-1): an alias of the generic recall read (#4155).
 
-        One query over both, so the order and the limit are the ones a query
-        over the single type gave before ``decision`` was split.
+        One bounded query over both, so the order and the limit are the ones a
+        query over the single type gave before ``decision`` was split. A
+        decision whose source message is in Trash or purged is withheld, and
+        the result says how many were (``withheld``).
         """
-        from kestrel_sovereign.storage.schema_router import DECISION_NODE_TYPES
-
         if not isinstance(include_superseded, bool):
             return ToolResult.failed(
                 "include_superseded must be a boolean, "
                 f"got {type(include_superseded).__name__}={include_superseded!r}"
             )
 
-        storage = getattr(self.agent, "storage", None)
-        if storage is None or not hasattr(storage, "graph"):
-            return ToolResult.failed("Graph store not available")
-
         limit_val, err = _coerce_int(limit, "limit", lo=1, hi=200)
         if err:
             return ToolResult.failed(err)
 
+        alias = fixed_recall_alias("recall_decisions")
         try:
-            nodes = await storage.graph.query_nodes_by_type_and_property(
-                DECISION_NODE_TYPES,
-                filters={"agent_id": self.agent_id},
-                order_by_created=True,
+            page = await self._alias_page(
+                alias,
                 limit=limit_val,
+                cursor=cursor or None,
+                include_retired=include_superseded,
             )
+        except RecallRefused as e:
+            return alias_refused(alias, e)
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.error("recall_decisions failed: %s", e)
             return ToolResult.failed(str(e))
 
         own = []
-        for n in nodes:
+        for row in page.rows:
+            n = row.node
             props = n.properties or {}
-            if not include_superseded and props.get("superseded_by"):
-                continue
             own.append({
                 "id": n.node_id,
                 "label": n.label,
@@ -2076,8 +2105,11 @@ class MemoryFeature(Feature):
                 "claim_source": props.get("claim_source"),
                 "temporal_validity": props.get("temporal_validity"),
                 "superseded_by": props.get("superseded_by"),
+                "home": row.home(),
             })
-        return ToolResult.ok(
+        return alias_result(
+            alias,
+            page,
             confirmation=(
                 f"Retrieved {len(own)} decision(s) "
                 f"(limit requested: {limit_val})"
@@ -2092,7 +2124,7 @@ class MemoryFeature(Feature):
 
     @tool(
         name="recall_interactions",
-        description="List recent message→person interactions for a given person concept, with sentiment and topics.",
+        description="Deprecated alias of recall(node_type='message') narrowed to messages that mention a person, removed in 0.67.0. List recent message→person interactions for a given person concept, with sentiment and topics; a message in Trash is left out. Pass the returned next_cursor as cursor for the next page.",
         category=ToolCategory.MEMORY,
         command_prefix="!memory interactions",
     )
@@ -2100,47 +2132,59 @@ class MemoryFeature(Feature):
         self,
         person_concept_id: str,
         limit: int = 25,
+        cursor: str = "",
     ) -> ToolResult:
-        """Return recent mentions edges pointing at a person concept."""
-        storage = getattr(self.agent, "storage", None)
-        if storage is None or not hasattr(storage, "graph"):
-            return ToolResult.failed("Graph store not available")
+        """Messages that mention a person concept: an alias of the generic recall read (#4155).
 
+        The candidates are the concept's ``mentions`` in-edges, newest
+        ``recorded_at`` first, and each message is admitted by the read of
+        ``message`` nodes: scoped to this agent and live, not in Trash. The
+        limit counts only messages the read returns, so a page whose newest
+        messages are in Trash fills from older ones, and the result names what
+        it withheld (``withheld``) and where to go on (``next_cursor``).
+        """
         limit_val, err = _coerce_int(limit, "limit", lo=1, hi=200)
         if err:
             return ToolResult.failed(err)
+        if not isinstance(person_concept_id, str) or not person_concept_id:
+            return ToolResult.failed("person_concept_id must be a non-empty string")
 
+        alias = fixed_recall_alias("recall_interactions")
         try:
-            edges = await storage.graph.get_edges(person_concept_id, direction="in")
+            page = await read_linked_page(
+                **self._alias_read(),
+                node_type=alias.node_types[0],
+                edge_label=MENTIONS_EDGE,
+                target_id=person_concept_id,
+                limit=limit_val,
+                cursor=cursor or None,
+            )
+        except RecallRefused as e:
+            return alias_refused(alias, e, person_concept_id=person_concept_id)
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.error("recall_interactions failed: %s", e)
             return ToolResult.failed(str(e))
 
-        # Message nodes are namespaced by agent id: `message:{agent_id}:{msg}`.
-        # Without this guard, a caller passing a shared concept id could
-        # retrieve edges from other agents' messages.
-        agent_prefix = f"message:{self.agent_id}:"
         interactions = [
             {
-                "message_node_id": e.source_id,
-                "properties": e.properties or {},
+                "message_node_id": row.node.node_id,
+                "properties": dict(row.edge.properties or {}),
+                "home": row.home(),
             }
-            for e in edges
-            if e.label == "mentions" and e.source_id.startswith(agent_prefix)
+            for row in page.rows
         ]
-        interactions.sort(
-            key=lambda i: (i.get("properties") or {}).get("recorded_at") or "",
-            reverse=True,
-        )
-        truncated = interactions[:limit_val]
-        return ToolResult.ok(
+        return alias_result(
+            alias,
+            page,
             confirmation=(
-                f"Retrieved {len(truncated)} interaction(s) for "
+                f"Retrieved {len(interactions)} interaction(s) for "
                 f"{person_concept_id} (limit requested: {limit_val})"
             ),
             data={
-                "interactions": truncated,
-                "count": len(truncated),
+                "interactions": interactions,
+                "count": len(interactions),
                 "person_concept_id": person_concept_id,
                 "limit_requested": limit_val,
             },

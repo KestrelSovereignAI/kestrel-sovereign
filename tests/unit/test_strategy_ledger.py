@@ -46,9 +46,32 @@ from kestrel_sovereign.features.strategic_memory.ledger_index import (
     search_rows,
 )
 from tests.utils.ledger_storage import without_row_attestations
+from kestrel_sovereign.features.registered_recall import WITHHELD_REASONS
+from tests.utils.recall_storage import open_governed_storage
 
 
 AGENT = "did:test:ledger"
+
+
+class _Desc(str):
+    """A string that sorts in reverse, for the double's newest-first order."""
+
+    def __lt__(self, other):
+        return str.__gt__(self, other)
+
+    def __gt__(self, other):
+        return str.__lt__(self, other)
+
+
+#: Raw stores ``_feature`` opened, closed after each test.
+_OPEN_STORES = []
+
+
+@pytest.fixture(autouse=True)
+async def _close_feature_stores():
+    yield
+    while _OPEN_STORES:
+        await _OPEN_STORES.pop().close()
 
 
 class _FakeGraph:
@@ -60,7 +83,9 @@ class _FakeGraph:
     production.
     """
 
-    def __init__(self, *, fail_on=None, fail_read_on=None, fail_query_on=None):
+    def __init__(self, *, fail_on=None, fail_read_on=None, fail_query_on=None, agent_id=AGENT):
+        # The generic recall read (#4155) reads only a graph bound to the agent.
+        self.agent_id = agent_id
         self.nodes = {}
         self.writes = 0
         self.deleted = []
@@ -113,17 +138,21 @@ class _FakeGraph:
 
     async def query_nodes_by_type_and_property(
         self, node_type, filters=None, *, created_since=None,
-        order_by_created=True, limit=200,
+        order_by_created=True, limit=200, keyset=False, after=None, node_ids=None,
     ):
-        """Mirrors AsyncGraphStore: equality filters, created_at DESC, limit.
+        """Mirrors AsyncGraphStore: equality filters, created_at DESC NULLS
+        LAST, with node_id as a tiebreak under ``keyset``, a keyset ``after``,
+        limit.
 
         ``TestRecallAgainstRealGraphStore`` below runs the same consumer
         against the real store, so this double is a convenience rather than
         the only thing the recall path is ever proven against.
         """
-        if self._fail_query_on and self._fail_query_on in node_type:
+        types = (node_type,) if isinstance(node_type, str) else tuple(node_type)
+        if self._fail_query_on and any(self._fail_query_on in t for t in types):
             raise RuntimeError("graph query refused")
-        rows = [n for n in self.nodes.values() if n.node_type == node_type]
+        assert node_ids is None, "the strategy index never reads nodes by id"
+        rows = [n for n in self.nodes.values() if n.node_type in types]
         for key, value in (filters or {}).items():
             rows = [n for n in rows if (n.properties or {}).get(key) == value]
         if created_since is not None:
@@ -131,20 +160,51 @@ class _FakeGraph:
                 n for n in rows
                 if str((n.properties or {}).get("created_at") or "") >= created_since
             ]
+
+        def key(n):
+            stamp = (n.properties or {}).get("created_at")
+            # Newest first, unstamped last, then node id: one total order.
+            return (stamp is None, _Desc(stamp or ""), n.node_id)
+
+        assert keyset or after is None, "a page position needs the keyset order"
         if order_by_created:
-            rows.sort(
-                key=lambda n: str((n.properties or {}).get("created_at") or ""),
-                reverse=True,
-            )
+            rows.sort(key=key)
+            if after is not None:
+                position = (after.created_at is None, _Desc(after.created_at or ""), after.node_id)
+                rows = [n for n in rows if key(n) > position]
         return rows[: max(1, min(int(limit), 10000))]
 
 
-async def _feature(tmp_path, *, graph=None, strategy=None):
+def _graph(feature):
+    """The graph store ``_feature`` gave the agent, not the wrapper's view of it."""
+    return feature.agent._test_graph
+
+
+async def _feature(tmp_path, *, graph=None, strategy=None, governed=True):
+    """The feature over a real agent store behind the real privacy wrapper.
+
+    recall_patterns / recall_blockers read through the generic recall read
+    (#4155), which needs PrivacyEnforcingStorage and the canonical assertion
+    the ledger projection writes. ``graph`` stays swappable: most tests here
+    are about the strategy index, and poke the double directly (``_graph``).
+
+    ``governed=False`` hands the feature the same store without the wrapper:
+    a raw AsyncStorage, which has no assertion producer, so nothing is
+    projected as an assertion. That is for the tests of the migration and of
+    ``strategy_search`` over a few hundred rows, which read neither the recall
+    nor an assertion. Validating every row of such a fixture took 21-32s
+    locally and over the 60s timeout on CI (#4254); at the merge base the
+    mock storage's producer failed on its first await, so they never paid it.
+    """
     agent = MagicMock()
     agent.agent_id = AGENT
     agent.agent_data_dir = str(tmp_path)
-    agent.storage = without_row_attestations(MagicMock())
-    agent.storage.graph = graph if graph is not None else _FakeGraph()
+    agent._test_graph = graph if graph is not None else _FakeGraph()
+    wrapper, raw = await open_governed_storage(
+        ":memory:", AGENT, graph=agent._test_graph
+    )
+    _OPEN_STORES.append(raw)
+    agent.storage = wrapper if governed else raw
     if strategy is not None:
         (tmp_path / "STRATEGY.yaml").write_text(
             _yaml.dump(strategy), encoding="utf-8"
@@ -190,7 +250,11 @@ class TestTheLedgerIsNotABootstrapFile:
         path.write_text(_yaml.dump(bulky), encoding="utf-8")
         assert len(path.read_text(encoding="utf-8")) > DEFAULT_MAX_CHARS_PER_FILE
 
-        await _feature(tmp_path)
+        feature = await _feature(tmp_path, governed=False)
+        # The premise of governed=False: no producer, so no row is validated.
+        assert getattr(
+            feature.agent.storage, "project_strategy_ledger_assertions", None
+        ) is None
 
         after = path.read_text(encoding="utf-8")
         assert len(after) < DEFAULT_MAX_CHARS_PER_FILE, (
@@ -204,6 +268,7 @@ class TestTheLedgerIsNotABootstrapFile:
     async def test_migration_moves_every_row_without_loss(self, tmp_path):
         await _feature(
             tmp_path,
+            governed=False,
             strategy={
                 "version": 1,
                 PATTERNS_KEY: [{"pattern": f"p{i}"} for i in range(297)],
@@ -699,6 +764,7 @@ class TestQueryLayer:
     ):
         feature = await _feature(
             tmp_path,
+            governed=False,
             strategy={
                 "version": 1,
                 PATTERNS_KEY: [{"pattern": f"filler {i}"} for i in range(400)]
@@ -1028,7 +1094,7 @@ class TestTheIndexHasAConsumer:
         """The index is a genuine second copy, not a view over the loaded file."""
         feature = await _feature(tmp_path)
         await feature.strategy_add_pattern(pattern="a durable observation")
-        graph = feature.agent.storage.graph
+        graph = _graph(feature)
 
         # Empty the in-memory ledger. A reader that had been going to YAML all
         # along would now report zero.
@@ -1146,7 +1212,7 @@ class TestTheIndexHasAConsumer:
         await feature.strategy_add_pattern(pattern="canonical but unindexed")
         # Lose the index without touching the canonical file — a database
         # restore from before the projection, or a projection that never ran.
-        feature.agent.storage.graph.nodes.clear()
+        _graph(feature).nodes.clear()
 
         result = await feature.recall_patterns()
 
@@ -1168,7 +1234,7 @@ class TestTheIndexHasAConsumer:
         feature = await _feature(tmp_path)
         await feature.strategy_add_pattern(pattern="the first observation")
         await feature.strategy_add_pattern(pattern="the second observation")
-        graph = feature.agent.storage.graph
+        graph = _graph(feature)
         # Drop exactly one projected node. The ledger still holds both.
         victim = next(
             node_id
@@ -1195,7 +1261,7 @@ class TestTheIndexHasAConsumer:
         """
         feature = await _feature(tmp_path)
         await feature.strategy_add_pattern(pattern="the canonical observation")
-        graph = feature.agent.storage.graph
+        graph = _graph(feature)
         victim, node = next(
             (nid, n)
             for nid, n in graph.nodes.items()
@@ -1209,9 +1275,13 @@ class TestTheIndexHasAConsumer:
 
         result = await feature.recall_patterns()
 
-        assert result.data["count"] == 1
+        # The stranger node stands for no canonical row, so it has no
+        # assertion and the generic read withholds it as absent (#4155).
+        assert result.data["count"] == 0
+        assert result.data["withheld"] == {"canonical_absent": 1}
         assert result.status.value == "partial"
         assert result.data["missing_count"] == 1
+        assert result.data["orphaned_count"] == 1
 
     @pytest.mark.asyncio
     async def test_a_retired_row_still_answering_as_current_is_a_divergence(
@@ -1227,7 +1297,7 @@ class TestTheIndexHasAConsumer:
         """
         feature = await _feature(tmp_path)
         added = await feature.strategy_add_pattern(pattern="old guidance")
-        graph = feature.agent.storage.graph
+        graph = _graph(feature)
         # The projection of the supersession fails. The canonical file records
         # it; the index still answers with the active row.
         graph._fail_on = PATTERN_NODE_TYPE
@@ -1237,7 +1307,10 @@ class TestTheIndexHasAConsumer:
 
         result = await feature.recall_patterns()
 
-        assert result.data["count"] == 1, "the stale node is still returned"
+        # The graph write failed but the assertion was retracted, so the stale
+        # node is withheld rather than returned as current (rv-4135-1, #4155).
+        assert result.data["count"] == 0, "a retracted row is not returned"
+        assert result.data["withheld"] == {"canonical_inactive": 1}
         assert result.data["canonical_expected"] == 0
         assert result.status.value == "partial", (
             "an index answering with a row the ledger retired is not ok"
@@ -1273,10 +1346,14 @@ class TestTheIndexHasAConsumer:
 
         result = await feature.recall_patterns()
 
-        assert result.data["count"] == 1
-        assert result.status.value == "ok"
-        assert result.data["completeness_checked"] is True
-
+        # The index follows the file, but the row's assertion stays retracted:
+        # retraction is terminal for the ledger's assertions. The generic read
+        # therefore withholds it (#4155), and says why rather than certifying
+        # an empty page as clean -- the defect this test was written for (#3064).
+        assert result.data["count"] == 0
+        assert result.data["withheld"] == {"canonical_inactive": 1}
+        assert result.status.value == "partial"
+        assert WITHHELD_REASONS["canonical_inactive"] in (result.error or "")
         assert result.data["completeness_checked"] is True
 
     @pytest.mark.asyncio
@@ -1290,7 +1367,7 @@ class TestTheIndexHasAConsumer:
         feature = await _feature(tmp_path)
         for n in range(3):
             await feature.strategy_add_pattern(pattern=f"observation {n}")
-        graph = feature.agent.storage.graph
+        graph = _graph(feature)
         node = next(
             n for n in graph.nodes.values() if n.node_type == PATTERN_NODE_TYPE
         )
@@ -1298,7 +1375,10 @@ class TestTheIndexHasAConsumer:
 
         result = await feature.recall_patterns(limit=2)
 
-        assert result.data["count"] == 2, "the page itself is still bounded"
+        # The stranger is withheld (it has no assertion) and the read queries
+        # on to fill the page: two of the three rows, never more.
+        assert result.data["count"] == 2, "the page is full and still bounded"
+        assert result.data["withheld"] in ({}, {"canonical_absent": 1})
         assert result.status.value == "partial"
         assert result.data["index_stale"] is True
         assert result.data["completeness_checked"] is True, (
@@ -1321,7 +1401,7 @@ class TestTheIndexHasAConsumer:
         await feature.strategy_supersede_pattern(
             pattern_id=added.data["pattern_id"], reason="no longer holds"
         )
-        feature.agent.storage.graph.nodes.clear()
+        _graph(feature).nodes.clear()
 
         result = await feature.recall_patterns(include_superseded=True)
 
@@ -1353,7 +1433,7 @@ class TestTheIndexHasAConsumer:
             row["superseded_at"] = "2026-01-01"
             row["superseded_reason"] = "no longer holds"
         feature._ledger.save()
-        feature.agent.storage.graph.nodes.clear()
+        _graph(feature).nodes.clear()
 
         active = await feature.recall_patterns()
         assert active.data["canonical_expected"] == 0, (
@@ -1407,7 +1487,7 @@ class TestTheIndexHasAConsumer:
         await feature.strategy_add_blocker(
             issue="#42", title="wedged", severity="high", repo="owner/repo"
         )
-        feature.agent.storage.graph._fail_on = BLOCKER_NODE_TYPE
+        _graph(feature)._fail_on = BLOCKER_NODE_TYPE
         for row in feature._ledger.data[BLOCKERS_KEY]:
             row["repo"] = "someone-else/other"
             row["severity"] = "critical"
@@ -1437,7 +1517,7 @@ class TestTheIndexHasAConsumer:
         rows = feature._ledger.data[PATTERNS_KEY]
         rows[0]["id"] = "  " + rows[0]["id"] + "  "
         feature._ledger.save()
-        feature.agent.storage.graph.nodes.clear()
+        _graph(feature).nodes.clear()
         await feature._reindex_ledger()
 
         result = await feature.recall_patterns()
@@ -1463,7 +1543,7 @@ class TestTheIndexHasAConsumer:
         await feature.strategy_supersede_pattern(
             pattern_id=added.data["pattern_id"], reason="original reason"
         )
-        feature.agent.storage.graph._fail_on = PATTERN_NODE_TYPE
+        _graph(feature)._fail_on = PATTERN_NODE_TYPE
         for row in feature._ledger.data[PATTERNS_KEY]:
             row["superseded_reason"] = "a corrected reason"
         feature._ledger.save()
@@ -1485,7 +1565,7 @@ class TestTheIndexHasAConsumer:
         await feature.strategy_add_pattern(pattern="an active row")
         node = next(
             n
-            for n in feature.agent.storage.graph.nodes.values()
+            for n in _graph(feature).nodes.values()
             if n.node_type == PATTERN_NODE_TYPE
         )
         node.properties["status"] = "mangled"
@@ -1525,7 +1605,7 @@ class TestTheIndexHasAConsumer:
         """And the advice must not disappear for the case a restart fixes."""
         feature = await _feature(tmp_path)
         await feature.strategy_add_pattern(pattern="canonical but unindexed")
-        feature.agent.storage.graph.nodes.clear()
+        _graph(feature).nodes.clear()
 
         result = await feature.recall_patterns()
 
@@ -1570,7 +1650,7 @@ class TestTheIndexHasAConsumer:
         row_id = feature._ledger.data[BLOCKERS_KEY][0]["id"]
         await feature.strategy_resolve_blocker(issue=row_id, resolution="fixed")
         # Reopened by hand, and the reprojection cannot land.
-        feature.agent.storage.graph._fail_on = BLOCKER_NODE_TYPE
+        _graph(feature)._fail_on = BLOCKER_NODE_TYPE
         for row in feature._ledger.data[BLOCKERS_KEY]:
             row.pop("resolved_at", None)
             row.pop("resolution", None)
@@ -1626,7 +1706,7 @@ class TestTheIndexHasAConsumer:
         """
         feature = await _feature(tmp_path)
         await feature.strategy_add_pattern(pattern="the first observation")
-        graph = feature.agent.storage.graph
+        graph = _graph(feature)
         original = graph.query_nodes_by_type_and_property
         state = {"reads": 0}
 
@@ -1660,7 +1740,7 @@ class TestTheIndexHasAConsumer:
         pattern's text under an id the row carries explicitly used to leave
         GraphNode.label holding the old wording forever. /api/memories reads
         ``label`` directly, so a second consumer served text the ledger no
-        longer contained. Deriving a fresh label in recall_nodes alone would
+        longer contained. Deriving a fresh label in recalled_row alone would
         have made ONE surface honest and left the other lying -- so the
         projection updates the stored label, and the recall's derived value
         agrees with it rather than covering for it.
@@ -1674,7 +1754,7 @@ class TestTheIndexHasAConsumer:
 
         node = next(
             n
-            for n in feature.agent.storage.graph.nodes.values()
+            for n in _graph(feature).nodes.values()
             if n.node_type == PATTERN_NODE_TYPE
         )
         assert node.label == "the corrected wording", (
@@ -1701,7 +1781,7 @@ class TestTheIndexHasAConsumer:
         """
         feature = await _feature(tmp_path)
         await feature.strategy_add_pattern(pattern="the original wording")
-        graph = feature.agent.storage.graph
+        graph = _graph(feature)
         node = next(
             n for n in graph.nodes.values() if n.node_type == PATTERN_NODE_TYPE
         )
@@ -1742,7 +1822,7 @@ class TestTheIndexHasAConsumer:
 
         feature = await _feature(tmp_path)
         await feature.strategy_add_pattern(pattern="unchanged wording")
-        graph = feature.agent.storage.graph
+        graph = _graph(feature)
         node = next(
             n for n in graph.nodes.values() if n.node_type == PATTERN_NODE_TYPE
         )
@@ -1788,7 +1868,7 @@ class TestTheIndexHasAConsumer:
         """
         feature = await _feature(tmp_path)
         await feature.strategy_add_pattern(pattern="an indexed observation")
-        graph = feature.agent.storage.graph
+        graph = _graph(feature)
         original = graph.query_nodes_by_type_and_property
         state = {"membership_reads": 0}
 
@@ -1844,7 +1924,7 @@ class TestTheIndexHasAConsumer:
     ):
         """Membership describes what THIS projection wrote, nothing else.
 
-        recall_nodes already filters on source so a hand-written node of the
+        The recall read already filters on source so a hand-written node of the
         same type stays out of an answer claiming to describe the ledger. The
         membership read has to apply the same boundary, or someone else's node
         becomes a permanent orphan this feature reports and cannot fix.
@@ -1853,7 +1933,7 @@ class TestTheIndexHasAConsumer:
 
         feature = await _feature(tmp_path)
         await feature.strategy_add_pattern(pattern="a real observation")
-        graph = feature.agent.storage.graph
+        graph = _graph(feature)
         node_id = f"{PATTERN_NODE_TYPE}:{AGENT}:hand_written"
         graph.nodes[node_id] = GraphNode(
             node_id=node_id,
@@ -1884,7 +1964,7 @@ class TestTheIndexHasAConsumer:
         """
         feature = await _feature(tmp_path)
         await feature.strategy_add_pattern(pattern="an indexed observation")
-        graph = feature.agent.storage.graph
+        graph = _graph(feature)
         original = graph.query_nodes_by_type_and_property
 
         async def _refuse_membership(node_type, filters=None, **kwargs):
@@ -1981,7 +2061,7 @@ class TestTheIndexHasAConsumer:
 
         feature = await _feature(tmp_path)
         await feature.strategy_add_pattern(pattern="mine")
-        graph = feature.agent.storage.graph
+        graph = _graph(feature)
         graph.nodes["strategy_pattern:did:other:x"] = GraphNode(
             node_id="strategy_pattern:did:other:x",
             node_type=PATTERN_NODE_TYPE,
@@ -2005,7 +2085,7 @@ class TestTheIndexHasAConsumer:
 
         feature = await _feature(tmp_path)
         await feature.strategy_add_pattern(pattern="projected")
-        graph = feature.agent.storage.graph
+        graph = _graph(feature)
         graph.nodes["strategy_pattern:handwritten"] = GraphNode(
             node_id="strategy_pattern:handwritten",
             node_type=PATTERN_NODE_TYPE,
@@ -2061,7 +2141,7 @@ class TestRecallAgainstRealGraphStore:
 
         database = await AsyncDatabase.sqlite(str(tmp_path / "graph.db"))
         try:
-            graph = AsyncGraphStore(database)
+            graph = AsyncGraphStore(database, agent_id=AGENT)
             feature = await _feature(tmp_path, graph=graph)
 
             await feature.strategy_add_pattern(
@@ -2093,7 +2173,7 @@ class TestRecallAgainstRealGraphStore:
 
         database = await AsyncDatabase.sqlite(str(tmp_path / "graph.db"))
         try:
-            graph = AsyncGraphStore(database)
+            graph = AsyncGraphStore(database, agent_id=AGENT)
             feature = await _feature(tmp_path, graph=graph)
             added = await feature.strategy_add_pattern(pattern="true until it wasn't")
 
@@ -2119,11 +2199,13 @@ class TestRecallAgainstRealGraphStore:
 
         database = await AsyncDatabase.sqlite(str(tmp_path / "graph.db"))
         try:
-            graph = AsyncGraphStore(database)
+            graph = AsyncGraphStore(database, agent_id=AGENT)
             feature = await _feature(tmp_path, graph=graph)
             await feature.strategy_add_pattern(pattern="mine")
 
-            await graph.add_node(GraphNode(
+            # Owned by the stranger, as another tenant's row in a shared DB is.
+            stranger = AsyncGraphStore(database, agent_id="did:test:stranger")
+            await stranger.add_node(GraphNode(
                 node_id="strategy_pattern:did:test:stranger:z",
                 node_type=PATTERN_NODE_TYPE,
                 label="theirs",
@@ -2381,7 +2463,7 @@ class TestRecallLimitIsNotUnderReported:
         database = await AsyncDatabase.sqlite(str(tmp_path / "graph.db"))
         try:
             feature = await self._with_retired_newest(
-                tmp_path, AsyncGraphStore(database)
+                tmp_path, AsyncGraphStore(database, agent_id=AGENT)
             )
 
             result = await feature.recall_patterns(limit=3)
@@ -2409,7 +2491,7 @@ class TestRecallLimitIsNotUnderReported:
         database = await AsyncDatabase.sqlite(str(tmp_path / "graph.db"))
         try:
             feature = await _feature(
-                tmp_path, graph=AsyncGraphStore(database)
+                tmp_path, graph=AsyncGraphStore(database, agent_id=AGENT)
             )
             await feature.strategy_add_pattern(pattern="the original wording")
             rows = feature._ledger.data[PATTERNS_KEY]
@@ -2418,7 +2500,7 @@ class TestRecallLimitIsNotUnderReported:
             feature._ledger.save()
             await feature._reindex_ledger()
 
-            node = await feature.agent.storage.graph.get_node(
+            node = await _graph(feature).get_node(
                 ledger_node_id(PATTERN_NODE_TYPE, AGENT, row_id)
             )
             assert node is not None

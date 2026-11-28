@@ -466,7 +466,8 @@
         "kestrel_sovereign/storage/schema_router.py",
         "kestrel_sovereign/storage/temporal_analyzer.py",
         "scripts/benchmark_memory_quality.py",
-        "tests/fixtures/memory_quality_eval.json"
+        "tests/fixtures/memory_quality_eval.json",
+        "tests/unit/test_registered_recall.py"
       ],
       "findings": [],
       "missing_code_refs": [],

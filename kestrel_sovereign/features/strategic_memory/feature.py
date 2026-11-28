@@ -102,7 +102,7 @@ from .ledger_index import (
     LedgerSection,
     index_membership,
     project_ledger,
-    recall_nodes,
+    recalled_row,
     search_rows,
 )
 from .morning_signal import generate_morning_signal
@@ -2066,9 +2066,11 @@ class StrategicMemoryFeature(Feature):
 
     async def _recall_ledger(
         self,
+        tool_name: str,
         section: LedgerSection,
         limit: Any,
         include_retired: bool,
+        cursor: Any = "",
     ) -> ToolResult:
         """Shared body for :meth:`recall_patterns` / :meth:`recall_blockers`.
 
@@ -2078,7 +2080,28 @@ class StrategicMemoryFeature(Feature):
         consumer was itself, and the gap was invisible because every reader
         went to YAML. Routing these two tools through the index means a
         projection that stops working fails a query instead of going quiet.
+
+        The read is the generic recall read's (#4155): through the privacy
+        wrapper, agent-scoped, bounded, and a row only while its canonical
+        assertion is in an admitted state. A mode that writes no canonical
+        assertions (anonymous) is refused, as ``recall(node_type=...)`` is,
+        and a row written in one is withheld as ``canonical_absent`` later.
         """
+        # registered_recall imports this package's ledger_index, and the
+        # package's __init__ imports this module, so a module-level import
+        # would be circular.
+        from kestrel_sovereign.features.registered_recall import (
+            RecallRefused,
+            alias_data,
+            alias_refused,
+            fixed_recall_alias,
+            read_page,
+            withheld_clause,
+            withheld_note,
+        )
+        from kestrel_sovereign.features.storage_access import resolve_feature_database
+
+        alias = fixed_recall_alias(tool_name)
         noun = section.noun
         if not isinstance(include_retired, bool):
             return ToolResult.failed(
@@ -2128,14 +2151,20 @@ class StrategicMemoryFeature(Feature):
                 e,
             )
         try:
-            rows = await recall_nodes(
-                graph_store,
-                agent_id,
-                section.node_type,
-                include_retired=include_retired,
+            page = await read_page(
+                storage=storage,
+                registry_db=resolve_feature_database(self.agent),
+                agent_id=agent_id,
+                node_types=alias.node_types,
                 limit=limit_val,
+                cursor=cursor or None,
+                include_retired=include_retired,
             )
+        except RecallRefused as e:
+            return alias_refused(alias, e, node_type=section.node_type, count=0)
         except Exception as e:  # noqa: BLE001
+            if is_execution_control_error(e):
+                raise
             # A query failure is not an empty result. Reporting zero here is
             # the precise lie this ticket was filed on.
             logger.error(
@@ -2145,17 +2174,35 @@ class StrategicMemoryFeature(Feature):
                 f"Could not read the strategy index: {e}",
                 data={"node_type": section.node_type, "count": 0},
             )
+        rows = [
+            {
+                **recalled_row(row.node),
+                "home": row.home(),
+                "canonical_status": row.canonical_status,
+            }
+            for row in page.rows
+        ]
 
         data: Dict[str, Any] = {
             "count": len(rows),
             "limit_requested": limit_val,
             section.include_flag_name: include_retired,
             noun: rows,
+            **alias_data(alias, page),
         }
         confirmation = (
             f"Retrieved {len(rows)} {noun[:-1] if len(rows) == 1 else noun} "
             f"from the strategy index (limit requested: {limit_val})"
+            f"{withheld_clause(page)}"
         )
+        # Rows the index holds that the read withheld: never silent, and named
+        # for what they are (an absent assertion is not a hand edit).
+        withheld = withheld_note(page)
+
+        def unchecked(reason: str, explanation: str) -> ToolResult:
+            if withheld is not None:
+                explanation = f"{explanation} {withheld}"
+            return self._unchecked_recall(confirmation, data, reason, explanation)
 
         # The divergence check runs on EVERY result, not only the empty one.
         # #3064: a non-empty answer was taken as proof the index was complete,
@@ -2166,9 +2213,7 @@ class StrategicMemoryFeature(Feature):
             # An unreadable ledger gives no trustworthy membership to compare
             # against, so the check has nothing to say -- and says so rather
             # than letting silence read as agreement.
-            return self._unchecked_recall(
-                confirmation,
-                data,
+            return unchecked(
                 "ledger_unreadable",
                 f"{LEDGER_FILENAME} could not be read, so whether this list "
                 "is the whole of it was not checked.",
@@ -2189,9 +2234,7 @@ class StrategicMemoryFeature(Feature):
                 # The FIRST read failed, which is not the same as the index
                 # moving -- reporting a reprojection that was never observed
                 # sends an operator looking for the wrong thing.
-                return self._unchecked_recall(
-                    confirmation,
-                    data,
+                return unchecked(
                     "index_membership_unavailable",
                     "The strategy index could not be read in full, so whether "
                     "this list is the whole of it was not checked.",
@@ -2200,9 +2243,7 @@ class StrategicMemoryFeature(Feature):
                 # The index moved under the read, so the page and this
                 # membership describe different states and comparing them
                 # would certify or accuse the wrong one.
-                return self._unchecked_recall(
-                    confirmation,
-                    data,
+                return unchecked(
                     "index_changed_during_read",
                     "The strategy index was reprojected while this list was "
                     "being read, so whether the list is the whole of it was "
@@ -2216,18 +2257,14 @@ class StrategicMemoryFeature(Feature):
                 section.node_type,
                 e,
             )
-            return self._unchecked_recall(
-                confirmation,
-                data,
+            return unchecked(
                 "index_membership_unavailable",
                 "The strategy index could not be read in full, so whether "
                 "this list is the whole of it was not checked.",
             )
 
         if not membership_complete:
-            return self._unchecked_recall(
-                confirmation,
-                data,
+            return unchecked(
                 "index_exceeds_membership_cap",
                 f"The strategy index holds at least {MEMBERSHIP_READ_CAP} "
                 f"{noun}, which is as far as one membership read can see, so "
@@ -2276,8 +2313,24 @@ class StrategicMemoryFeature(Feature):
             ):
                 drifted.add(row_id)
 
+        fallback = "strategy_search"
+        if include_retired:
+            # The advice has to name a path that can actually return the rows
+            # it is about: strategy_search excludes retired rows unless told
+            # otherwise, so recommending it bare for a retired-mode recall
+            # promises a fallback that structurally cannot answer (#3064).
+            fallback = "strategy_search(..., include_retired=True)"
+
         if not (missing or orphaned or misfiled or colliding or drifted):
-            return ToolResult.ok(confirmation=confirmation, data=data)
+            if withheld is None:
+                return ToolResult.ok(confirmation=confirmation, data=data)
+            # The index agrees with the file, but the page left rows of it out:
+            # a short or empty page over rows the file holds is not clean.
+            return ToolResult.partial(
+                confirmation=confirmation,
+                error=f"{withheld} Use {fallback} to read the canonical file.",
+                data=data,
+            )
 
         data["index_stale"] = True
         divergences = []
@@ -2312,13 +2365,6 @@ class StrategicMemoryFeature(Feature):
                 "the index can hold only one of each -- reprojecting cannot "
                 f"fix that, {LEDGER_FILENAME} needs the duplicate ids resolved"
             )
-        fallback = "strategy_search"
-        if include_retired:
-            # The advice has to name a path that can actually return the rows
-            # it is about: strategy_search excludes retired rows unless told
-            # otherwise, so recommending it bare for a retired-mode recall
-            # promises a fallback that structurally cannot answer (#3064).
-            fallback = "strategy_search(..., include_retired=True)"
         if missing or orphaned or misfiled or drifted:
             remedy = (
                 "The index is stale or was never built -- restart the agent "
@@ -2341,6 +2387,7 @@ class StrategicMemoryFeature(Feature):
                 + ", and ".join(divergences)
                 + ". "
                 + remedy
+                + (f" {withheld}" if withheld is not None else "")
             ),
             data=data,
         )
@@ -2348,15 +2395,18 @@ class StrategicMemoryFeature(Feature):
     @tool(
         name="recall_patterns",
         description=(
+            "Deprecated alias of recall(node_type='strategy_pattern'), removed "
+            "in 0.67.0. "
             "Recall learned patterns from the strategy index (graph nodes of "
             "type 'strategy_pattern'). Superseded patterns are excluded by "
-            "default; pass include_superseded=True to see them."
+            "default; pass include_superseded=True to see them. Pass the "
+            "returned next_cursor as cursor for the next page."
         ),
         category=ToolCategory.MEMORY,
         command_prefix="!patterns",
     )
     async def recall_patterns(
-        self, limit: int = 25, include_superseded: bool = False
+        self, limit: int = 25, include_superseded: bool = False, cursor: str = ""
     ) -> ToolResult:
         """
         Recall learned patterns through the graph index.
@@ -2364,25 +2414,31 @@ class StrategicMemoryFeature(Feature):
         Args:
             limit: Maximum patterns to return (1-200, default 25)
             include_superseded: Include patterns that have been retired
+            cursor: The next_cursor of the previous page
         """
         return await self._recall_ledger(
+            tool_name="recall_patterns",
             section=PATTERN_SECTION,
             limit=limit,
             include_retired=include_superseded,
+            cursor=cursor,
         )
 
     @tool(
         name="recall_blockers",
         description=(
+            "Deprecated alias of recall(node_type='strategy_blocker'), removed "
+            "in 0.67.0. "
             "Recall blockers from the strategy index (graph nodes of type "
             "'strategy_blocker'). Resolved blockers are excluded by default; "
-            "pass include_resolved=True to see them."
+            "pass include_resolved=True to see them. Pass the returned "
+            "next_cursor as cursor for the next page."
         ),
         category=ToolCategory.MEMORY,
         command_prefix="!blockers",
     )
     async def recall_blockers(
-        self, limit: int = 25, include_resolved: bool = False
+        self, limit: int = 25, include_resolved: bool = False, cursor: str = ""
     ) -> ToolResult:
         """
         Recall blockers through the graph index.
@@ -2390,11 +2446,14 @@ class StrategicMemoryFeature(Feature):
         Args:
             limit: Maximum blockers to return (1-200, default 25)
             include_resolved: Include blockers that have been resolved
+            cursor: The next_cursor of the previous page
         """
         return await self._recall_ledger(
+            tool_name="recall_blockers",
             section=BLOCKER_SECTION,
             limit=limit,
             include_retired=include_resolved,
+            cursor=cursor,
         )
 
     @tool(
