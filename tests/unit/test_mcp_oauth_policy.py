@@ -46,6 +46,20 @@ def test_multiple_clients_cannot_claim_the_same_endpoint():
             registered_clients=[REGISTRATION, REGISTRATION | {"client_id": "other"}])
 
 
+@pytest.mark.parametrize(("origin", "enabled", "registrations"), [
+    ("http://localhost:8897", False, [REGISTRATION]),
+    ("https://console.example", True, [REGISTRATION]),
+    ("http://localhost:8897", True, []),
+    ("http://127.0.0.1:8897", True, [REGISTRATION]),
+    ("http://localhost:0", True, [REGISTRATION]),
+    ("http://localhost:65536", True, [REGISTRATION]),
+])
+def test_loopback_mode_requires_an_exact_localhost_port_and_registration(origin, enabled, registrations):
+    with pytest.raises(ValidationError):
+        MCPOAuthHostPolicy(console_origin=origin, loopback_registered_only=enabled,
+                           registered_clients=registrations)
+
+
 @pytest.mark.parametrize("origin,canonical", [
     ("https://console.example", "https://console.example"),
     ("HTTPS://Console.Example:443/", "https://console.example"),

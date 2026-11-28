@@ -117,12 +117,16 @@ class MCPOAuthHostPolicy(BaseModel):
 
     @field_validator("console_origin")
     @classmethod
-    def public_console_origin(cls, value: str) -> str:
-        if value != value.strip() or any(ord(char) < 32 or ord(char) == 127 for char in value):
-            raise ValueError("MCP OAuth console origin must be a control-free HTTPS origin")
+    def console_origin_policy(cls, value: str) -> str:
         loopback = re.fullmatch(r"http://localhost:([1-9][0-9]{0,4})", value)
         if loopback and int(loopback[1]) <= 65535:
             return value  # The complete policy must explicitly select registered-only loopback.
+        return cls.public_console_origin(value)
+
+    @classmethod
+    def public_console_origin(cls, value: str) -> str:
+        if value != value.strip() or any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("MCP OAuth console origin must be a control-free HTTPS origin")
         try:
             url = AnyHttpUrl(value)
         except ValidationError:

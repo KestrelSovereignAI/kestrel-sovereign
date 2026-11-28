@@ -37,6 +37,7 @@ def test_registered_client_and_origin_keep_their_explicit_identity():
 
 @pytest.mark.parametrize("change", [
     {"console_origin": "http://kestrel.example"},
+    {"console_origin": "http://localhost:8897"},
     {"console_origin": "https://kestrel.example/private"},
     {"console_origin": "https://localhost"},
     {"clients": []},
