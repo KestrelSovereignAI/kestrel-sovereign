@@ -53,6 +53,8 @@ def test_multiple_clients_cannot_claim_the_same_endpoint():
     ("http://127.0.0.1:8897", True, [REGISTRATION]),
     ("http://localhost:0", True, [REGISTRATION]),
     ("http://localhost:65536", True, [REGISTRATION]),
+    ("http://localhost:8897/", True, [REGISTRATION]),
+    ("http://localhost:8897@other.example", True, [REGISTRATION]),
 ])
 def test_loopback_mode_requires_an_exact_localhost_port_and_registration(origin, enabled, registrations):
     with pytest.raises(ValidationError):
