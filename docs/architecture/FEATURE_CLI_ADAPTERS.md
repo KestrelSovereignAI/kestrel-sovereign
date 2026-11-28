@@ -113,11 +113,15 @@ adapter boundary, not only in the `CliFeature` tool method.
 The `git` adapter validates:
 
 - refs as non-empty strings matching a safe ref grammar, rejecting leading `-`,
-  NUL bytes, and revision ranges (`..`)
+  NUL bytes, revision ranges (`..`), and the `^@` and `^-` suffixes, which
+  name several revisions (`X^-` is `X^..X`). A range is two refs, each
+  validated on its own (`base_ref`, `head_ref`); the adapter builds the `..`
+  itself and never accepts it from a caller
 - pathspecs as relative paths without empty, `.`, or `..` segments, and not
   shaped like a command option
 - local repository paths, resolved and constrained to allowed roots (see below)
 - `max_count` as a positive integer, capped before use
+- `git_remote_heads` patterns as plain ref globs: ref-name characters and `*`
 
 New adapters should add equivalent validators for their own command grammar.
 
@@ -212,7 +216,8 @@ approval before process execution.
 Adapters here are for **local** CLI tools. A capability that talks to a remote
 service over the network (GitHub, cloud providers, package indexes) belongs in
 its own feature package that calls the service API directly — not in a `gh`/CLI
-wrapper inside core.
+wrapper inside core. The one network read here is `git_remote_heads`, which
+reads ref names from the repository's own configured `origin` (see below).
 
 ## Test Checklist
 
@@ -243,14 +248,86 @@ repository inspection:
 - `git_log`
 - `git_show_file`
 - `git_merge_base`
+- `git_remote_heads`
 
 These tools validate local repository paths, refs, and pathspecs before
 constructing argv. Pathspecs are separated with `--` where the command grammar
-allows it, and revision ranges are rejected for the initial read-only surface.
+allows it. A caller never passes revision-range syntax: a commit range is two
+refs, each validated as a single ref, and the adapter composes the range.
 The adapter also disables optional git locks and external diff/textconv hooks
 for diff reads. Local repository paths are constrained to the current process
 working directory plus any roots configured through
 `KESTREL_CLI_ALLOWED_REPO_ROOTS`.
+
+### Commit ranges (#4236)
+
+`git_diff` takes `base_ref` and `head_ref` together and runs
+`git diff --no-ext-diff --no-textconv <base_ref> <head_ref> -- [<path>]`. The
+`--` follows the two refs even without a path, so git reads both as revisions
+and never as pathspecs. Without the pair, `git_diff` compares `ref` (or, with
+no ref, the index) with the working tree, as before; giving `ref` and the pair
+is refused. `stat_only` runs `--stat --summary` instead of the patch, so a
+caller can list the changed files first. Plain `--stat` sizes its lines to an
+80-column terminal and shortens a long path to `.../tail`, which a caller
+cannot pass back as `path`, so the adapter gives an explicit name width past
+any path git can hold (a repository's `diff.statNameWidth` cannot narrow it)
+and holds the graph to a fixed width. A rename still prints as git's
+`{old => new}`. `git_diff` is paged exactly like `git_show_file` (below): the
+patch is the text being read, under `content`.
+
+`git_log` takes the same pair and runs
+`git log --no-show-signature --oneline --decorate <base_ref>..<head_ref> --`,
+newest first. `--no-show-signature` overrides a repository's
+`log.showSignature`, which would run its `gpg.program` and print lines that
+are not commits. A range is a closed set, so `max_count` (capped at 100)
+bounds it the way it bounds the recent-history form, and the adapter asks git
+for one commit more: `truncated` is true when the range holds more commits
+than were listed. A `base_ref` ending in `.` is refused, because composing it
+with `..` would produce `...`, the symmetric difference.
+
+### Origin branch heads
+
+`git_remote_heads` runs `git ls-remote --heads -- <origin URL> <pattern>`.
+Only the repository's first `remote.origin.url` is read, never another remote
+or a caller-supplied URL (`remote` must be `origin`), and that URL must be a
+network URL: `https`, `http`, `ssh` (including the scp-like `user@host:path`
+form) or `git`. A local path or `file://` origin would run `git-upload-pack`
+in a repository the checkout chose, and `<transport>::<address>` runs a remote
+helper, so both are refused. The scheme is compared as written, because git
+matches its own schemes case-sensitively and hands any other spelling
+(`SSH://`) to a `git-remote-<scheme>` helper.
+
+The network read loads no repository configuration. The URL is read with
+`git config --local`, and `ls-remote` then runs in a fresh, empty scratch
+directory with `GIT_CEILING_DIRECTORIES` set to its parent, so git cannot
+discover a repository above it. A hostile checkout's `credential.helper`,
+`remote.origin.uploadpack`, `core.gitProxy`, `protocol.*.allow` or
+`url.*.insteadOf` therefore never applies, while credential helpers and URL
+rewrites from the user's own system and global configuration still do. The
+hardening `-c` prefix every git command carries sets an empty
+`core.sshCommand`, which git treats as set and would run as an empty program,
+so the read sets `GIT_SSH_COMMAND`, which outranks it, to
+`ssh -o BatchMode=yes`. Any `core.sshCommand`, global or the checkout's, is
+therefore ignored; the user's own ssh configuration still applies. The read
+runs with `GIT_TERMINAL_PROMPT=0`, and `BatchMode` stops ssh asking for a
+passphrase or a host-key confirmation, so a missing credential or an unknown
+host fails at once instead of waiting on a terminal.
+
+Like every git command here, the read gets an allowlisted environment, not
+the agent's own. It alone also receives what lets the operator's own
+`git ls-remote origin` reach origin, when set: `SSH_AUTH_SOCK`, so an ssh
+agent still authenticates; curl's proxy variables (`http_proxy`,
+`https_proxy`, `all_proxy`, `no_proxy`, each in either case) and CA-bundle
+variables (`SSL_CERT_FILE`, `SSL_CERT_DIR`, `GIT_SSL_CAINFO`,
+`GIT_SSL_CAPATH`); and the variables that locate the system and global git
+config (`XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`,
+`GIT_CONFIG_NOSYSTEM`). The local commands never receive them.
+
+The command is `READ_ONLY`: it reads ref names and cannot
+choose where to connect. Git matches the pattern locally and sends origin only
+the `refs/heads/` prefix (a packet trace of git 2.50 shows `ref-prefix
+refs/heads/` and no pattern). The output, one `<sha>\t<ref>` line per head, is
+paged like `git_show_file`.
 
 `git_show_file` returns a file in ranged chunks (#3740). It takes optional
 `offset` and `limit`, counted in characters, and returns as much as fits the

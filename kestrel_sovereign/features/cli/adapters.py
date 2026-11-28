@@ -4,20 +4,42 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .terminal import (
     CliCommandDefinition,
     CliRisk,
     CliToolDeclaration,
     TerminalCommandRequest,
+    TerminalCommandResult,
     TerminalExecutionService,
 )
 
 
 _GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@~^+-]{0,255}$")
+# A ``git ls-remote`` pattern: ref-name characters plus the ``*`` wildcard.
+_GIT_REF_GLOB_RE = re.compile(r"^[A-Za-z0-9*][A-Za-z0-9._/*+-]{0,255}$")
+_MAX_LOG_COUNT = 100
+_ORIGIN_REMOTE = "origin"
+# Git's own known-safe protocols (``protocol.allow``), plus ssh's aliases.
+_NETWORK_URL_SCHEMES = frozenset({"https", "http", "ssh", "git", "git+ssh", "ssh+git"})
+# ``[user@]host:path``, git's scp-like ssh form. A host of at least two
+# characters keeps a drive letter (``C:path``) out.
+_SCP_LIKE_URL_RE = re.compile(r"^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9.-]+:\S+$")
+# ``--stat`` sizes its lines to an 80-column terminal and shortens a long path
+# to ``.../tail``, which a caller cannot pass back as ``path``. An explicit
+# name width of a filesystem's longest path (PATH_MAX is 4096), which a
+# repository's ``diff.statNameWidth`` cannot narrow, and a fixed graph width
+# print whole every path a checkout can hold; a rename prints as git's
+# ``{old => new}``.
+_DIFF_STAT_ARGS = ("--stat=4200,4096", "--stat-graph-width=40", "--summary")
+# ``<rev>^@`` (every parent) and ``<rev>^-`` (``<rev>^..<rev>``) each name
+# several revisions; no ref name may contain ``^``.
+_MULTI_REVISION_SUFFIX_RE = re.compile(r"\^[@-]")
 _GIT_ENV_KEYS = (
     "PATH",
     "HOME",
@@ -27,6 +49,36 @@ _GIT_ENV_KEYS = (
     "SYSTEMROOT",
     "WINDIR",
 )
+# ``git_remote_heads``, the one command that leaves the machine, also gets what
+# lets the operator's own ``git ls-remote origin`` reach origin: the ssh agent,
+# curl's proxy and CA-bundle variables (lower- and upper-case, as curl reads
+# them), and the variables that locate the system and global git config. The
+# local commands never see these.
+_GIT_NETWORK_ENV_KEYS = (
+    "SSH_AUTH_SOCK",
+    "http_proxy",
+    "HTTP_PROXY",
+    "https_proxy",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "GIT_SSL_CAINFO",
+    "GIT_SSL_CAPATH",
+    "XDG_CONFIG_HOME",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+)
+# The ssh command of the network read. The hardening prefix sets an empty
+# ``core.sshCommand``, which git treats as set: it would run an empty program
+# rather than ``ssh``. ``GIT_SSH_COMMAND`` outranks ``core.sshCommand``, and
+# ``BatchMode`` makes a missing key or an unknown host key fail at once instead
+# of prompting on the terminal.
+_NETWORK_GIT_SSH_COMMAND = "ssh -o BatchMode=yes"
 
 # Command-line ``-c`` overrides take precedence over a repo-local ``.git/config``,
 # so prepend these to neutralize config that can execute arbitrary programs even
@@ -120,6 +172,13 @@ class GitCliAdapter(FeatureCliAdapter):
             CliRisk.READ_ONLY,
             ("git",),
         ),
+        CliCommandDefinition(
+            "git.remote_heads",
+            "Read the branch heads of the repository's configured origin "
+            "remote using `git ls-remote --heads`.",
+            CliRisk.READ_ONLY,
+            ("git",),
+        ),
     )
 
     async def status(self, *, repo_path: str = ".") -> dict[str, Any]:
@@ -139,16 +198,37 @@ class GitCliAdapter(FeatureCliAdapter):
         repo_path: str = ".",
         ref: str = "",
         path: str = "",
+        base_ref: str = "",
+        head_ref: str = "",
+        stat_only: bool = False,
     ) -> dict[str, Any]:
-        argv = ["diff", "--no-ext-diff", "--no-textconv"]
-        safe_ref = ""
-        if ref:
+        if not isinstance(stat_only, bool):
+            raise CliAdapterError("stat_only must be a boolean")
+        safe_ref = safe_base = safe_head = ""
+        if base_ref or head_ref:
+            if ref:
+                raise CliAdapterError(
+                    "give either ref or base_ref and head_ref, not both"
+                )
+            safe_base, safe_head = _validate_git_ref_pair(base_ref, head_ref)
+            revisions = [safe_base, safe_head]
+        elif ref:
             safe_ref = _validate_git_ref(ref, name="ref")
-            argv.append(safe_ref)
-        safe_path = ""
-        if path:
-            safe_path = _validate_git_pathspec(path)
-            argv.extend(["--", safe_path])
+            revisions = [safe_ref]
+        else:
+            revisions = []
+        safe_path = _validate_git_pathspec(path) if path else ""
+
+        argv = ["diff", "--no-ext-diff", "--no-textconv"]
+        if stat_only:
+            argv.extend(_DIFF_STAT_ARGS)
+        argv.extend(revisions)
+        # Two refs end with ``--`` so git takes both as revisions: without it a
+        # head_ref that names a file, and no revision, is read as a pathspec.
+        if safe_path or len(revisions) == 2:
+            argv.append("--")
+        if safe_path:
+            argv.append(safe_path)
 
         result = await self._run_text(
             repo_path=repo_path,
@@ -158,7 +238,10 @@ class GitCliAdapter(FeatureCliAdapter):
         return {
             "repo_path": str(_validate_local_repo_path(repo_path)),
             "ref": safe_ref,
+            "base_ref": safe_base,
+            "head_ref": safe_head,
             "path": safe_path,
+            "stat_only": stat_only,
             "diff": result,
         }
 
@@ -167,11 +250,20 @@ class GitCliAdapter(FeatureCliAdapter):
         *,
         repo_path: str = ".",
         max_count: int = 20,
+        base_ref: str = "",
+        head_ref: str = "",
     ) -> dict[str, Any]:
         # The @tool schema now advertises max_count as an integer (SDK 0.29
         # annotation resolution), so the model sends an int; _validate_positive_int
         # remains as the bounds guard (rejects < 1 / non-canonical values).
-        count = _validate_positive_int(max_count, "max_count")
+        count = min(_validate_positive_int(max_count, "max_count"), _MAX_LOG_COUNT)
+        if base_ref or head_ref:
+            return await self._log_range(
+                repo_path=repo_path,
+                count=count,
+                base_ref=base_ref,
+                head_ref=head_ref,
+            )
         result = await self._run_text(
             repo_path=repo_path,
             argv=[
@@ -179,14 +271,60 @@ class GitCliAdapter(FeatureCliAdapter):
                 "--oneline",
                 "--decorate",
                 "--max-count",
-                str(min(count, 100)),
+                str(count),
             ],
             command_id="git.log",
         )
         return {
             "repo_path": str(_validate_local_repo_path(repo_path)),
-            "max_count": min(count, 100),
+            "max_count": count,
             "log": result,
+        }
+
+    async def _log_range(
+        self,
+        *,
+        repo_path: str,
+        count: int,
+        base_ref: str,
+        head_ref: str,
+    ) -> dict[str, Any]:
+        """The commits in ``base_ref..head_ref``, newest first.
+
+        A range is a closed set, so a caller must be able to tell all of it
+        from its newest ``count`` commits: git is asked for one more, and
+        ``truncated`` says whether it had one. ``--no-show-signature``
+        overrides a repository's ``log.showSignature``, which would run its
+        ``gpg.program`` and print lines that are not commits.
+        """
+        safe_base, safe_head = _validate_git_ref_pair(base_ref, head_ref)
+        revision_range = _git_revision_range(safe_base, safe_head)
+        result = await self._run_text(
+            repo_path=repo_path,
+            argv=[
+                "log",
+                "--no-show-signature",
+                "--oneline",
+                "--decorate",
+                "--max-count",
+                str(count + 1),
+                revision_range,
+                "--",
+            ],
+            command_id="git.log",
+        )
+        # ``--oneline`` writes each commit as one line ending in "\n"; a
+        # subject is the first paragraph joined into one line.
+        commits = result.split("\n")
+        if commits[-1] == "":
+            commits.pop()
+        return {
+            "repo_path": str(_validate_local_repo_path(repo_path)),
+            "max_count": count,
+            "base_ref": safe_base,
+            "head_ref": safe_head,
+            "log": "".join(f"{commit}\n" for commit in commits[:count]),
+            "truncated": len(commits) > count,
         }
 
     async def show_file(
@@ -231,6 +369,72 @@ class GitCliAdapter(FeatureCliAdapter):
             "merge_base": result.strip(),
         }
 
+    async def remote_heads(
+        self,
+        *,
+        repo_path: str = ".",
+        pattern: str,
+        remote: str = _ORIGIN_REMOTE,
+    ) -> dict[str, Any]:
+        """The branch heads of the repository's configured origin that match
+        ``pattern``, as ``git ls-remote --heads`` prints them.
+
+        Only ``remote.origin.url`` is read from the repository, and it must be
+        a network URL. ``ls-remote`` then runs in an empty scratch directory
+        that git cannot climb out of, so it loads no repository's config: a
+        hostile checkout's ``credential.helper``, ``remote.origin.uploadpack``,
+        ``core.gitProxy``, ``protocol.*.allow`` or ``url.*.insteadOf`` never
+        applies to the network read. Credential helpers and URL rewrites from
+        the user's own system and global config still do, and ssh runs as
+        ``ssh -o BatchMode=yes`` (see ``_isolated_network_git_env``).
+        """
+        if remote != _ORIGIN_REMOTE:
+            raise CliAdapterError(
+                "remote must be 'origin': only the repository's configured "
+                "origin is read, never another remote or a URL"
+            )
+        safe_pattern = _validate_git_ref_glob(pattern)
+        safe_repo_path = _validate_local_repo_path(repo_path)
+        origin_url = await self._origin_url(safe_repo_path)
+        with tempfile.TemporaryDirectory(prefix="kestrel-git-ls-remote-") as raw:
+            scratch = Path(raw).resolve()
+            result = await self._run_git(
+                directory=scratch,
+                argv=["ls-remote", "--heads", "--", origin_url, safe_pattern],
+                command_id="git.remote_heads",
+                env=_isolated_network_git_env(scratch),
+            )
+        _require_complete(result)
+        return {
+            "repo_path": str(safe_repo_path),
+            "remote": _ORIGIN_REMOTE,
+            "pattern": safe_pattern,
+            "heads": result.redacted_stdout,
+        }
+
+    async def _origin_url(self, repo: Path) -> str:
+        """The first ``remote.origin.url``, the one git fetches from."""
+        result = await self._run_git(
+            directory=repo,
+            argv=["config", "--local", "--get-all", "remote.origin.url"],
+            command_id="git.remote_heads",
+            env=_git_env(),
+        )
+        # ``git config --get-all`` exits 1, silently, when the key is unset.
+        if result.returncode == 1 and not result.timed_out and not result.stderr.strip():
+            raise CliAdapterError(
+                "the repository has no origin remote (remote.origin.url is not set)"
+            )
+        _require_complete(result)
+        # The raw value: redaction would break a URL that embeds a token, and
+        # the URL is only passed to git, never returned.
+        urls = [line for line in result.stdout.split("\n") if line]
+        if not urls:
+            raise CliAdapterError(
+                "the repository has no origin remote (remote.origin.url is not set)"
+            )
+        return _validate_origin_url(urls[0])
+
     async def _run_text(
         self,
         *,
@@ -238,23 +442,41 @@ class GitCliAdapter(FeatureCliAdapter):
         argv: list[str],
         command_id: str,
     ) -> str:
-        safe_repo_path = _validate_local_repo_path(repo_path)
-        result = await self.terminal.run(
+        result = await self._run_git(
+            directory=_validate_local_repo_path(repo_path),
+            argv=argv,
+            command_id=command_id,
+            env=_git_env(),
+        )
+        _require_complete(result)
+        return result.redacted_stdout
+
+    async def _run_git(
+        self,
+        *,
+        directory: Path,
+        argv: list[str],
+        command_id: str,
+        env: dict[str, str],
+    ) -> TerminalCommandResult:
+        return await self.terminal.run(
             TerminalCommandRequest(
-                argv=["git", *_GIT_HARDENING_ARGS, "-C", str(safe_repo_path), *argv],
-                env=_git_env(),
+                argv=["git", *_GIT_HARDENING_ARGS, "-C", str(directory), *argv],
+                env=env,
                 timeout=60,
                 risk=CliRisk.READ_ONLY,
                 command_id=command_id,
             )
         )
-        if not result.ok:
-            raise CliAdapterError(
-                result.redacted_stderr or f"git command exited {result.returncode}"
-            )
-        if result.truncated_stdout or result.truncated_stderr:
-            raise CliAdapterError("git command output exceeded the capture limit")
-        return result.redacted_stdout
+
+
+def _require_complete(result: TerminalCommandResult) -> None:
+    if not result.ok:
+        raise CliAdapterError(
+            result.redacted_stderr or f"git command exited {result.returncode}"
+        )
+    if result.truncated_stdout or result.truncated_stderr:
+        raise CliAdapterError("git command output exceeded the capture limit")
 
 
 def _validate_positive_int(value: int | str, name: str) -> int:
@@ -308,6 +530,31 @@ def _git_env() -> dict[str, str]:
     return env
 
 
+def _isolated_network_git_env(scratch: Path) -> dict[str, str]:
+    env = _git_env()
+    # Iterate the environment rather than look each name up: on Windows the
+    # lookup is case-insensitive, and ``http_proxy`` and ``HTTP_PROXY`` would
+    # both name the one variable.
+    env.update(
+        {
+            key: value
+            for key, value in os.environ.items()
+            if key in _GIT_NETWORK_ENV_KEYS and value
+        }
+    )
+    env.update(
+        {
+            # Repository discovery stops at the scratch directory, which holds
+            # no repository, so git reads only system and global config.
+            "GIT_CEILING_DIRECTORIES": str(scratch.parent),
+            # Fail on missing credentials rather than wait on a terminal.
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_SSH_COMMAND": _NETWORK_GIT_SSH_COMMAND,
+        }
+    )
+    return env
+
+
 def _validate_git_ref(ref: str, *, name: str) -> str:
     if not isinstance(ref, str) or not ref.strip() or "\x00" in ref:
         raise CliAdapterError(f"{name} must be a non-empty git ref")
@@ -316,7 +563,89 @@ def _validate_git_ref(ref: str, *, name: str) -> str:
         raise CliAdapterError(f"{name} is not a safe git ref")
     if ".." in safe_ref:
         raise CliAdapterError(f"{name} must not contain revision ranges")
+    if _MULTI_REVISION_SUFFIX_RE.search(safe_ref):
+        raise CliAdapterError(
+            f"{name} must name a single revision: '^@' and '^-' name several"
+        )
     return safe_ref
+
+
+def _validate_git_ref_pair(base_ref: str, head_ref: str) -> tuple[str, str]:
+    if not base_ref or not head_ref:
+        raise CliAdapterError("base_ref and head_ref must be given together")
+    return (
+        _validate_git_ref(base_ref, name="base_ref"),
+        _validate_git_ref(head_ref, name="head_ref"),
+    )
+
+
+def _git_revision_range(base_ref: str, head_ref: str) -> str:
+    """``base_ref..head_ref`` from two refs each validated as a single ref.
+
+    The ``..`` is built here, never taken from a caller. A base ending in
+    ``.`` would turn it into ``...``, the symmetric difference, so it is
+    refused; ``_validate_git_ref`` already refuses a leading ``.`` in head.
+    """
+    if base_ref.endswith("."):
+        raise CliAdapterError("base_ref must not end with '.'")
+    return f"{base_ref}..{head_ref}"
+
+
+def _validate_git_ref_glob(pattern: str) -> str:
+    if not isinstance(pattern, str) or not pattern.strip() or "\x00" in pattern:
+        raise CliAdapterError("pattern must be a non-empty ref glob")
+    safe_pattern = pattern.strip()
+    if (
+        not _GIT_REF_GLOB_RE.fullmatch(safe_pattern)
+        or ".." in safe_pattern
+        or "//" in safe_pattern
+        or safe_pattern.endswith("/")
+    ):
+        raise CliAdapterError(
+            "pattern must be a plain ref glob: ref-name characters and '*' only"
+        )
+    return safe_pattern
+
+
+def _validate_origin_url(url: str) -> str:
+    """``url`` when it is a network URL that git reaches without running a
+    program of the repository's choosing; otherwise refused.
+
+    A local path or ``file://`` URL runs ``git-upload-pack`` in a repository
+    the checkout chose, and ``<transport>::<address>`` runs a remote helper.
+    The refusal does not echo the URL, which may embed a credential.
+    """
+    refusal = CliAdapterError(
+        "origin is not a network remote: only an https, http, ssh or git "
+        "origin is read, never a local path or a remote helper"
+    )
+    if (
+        url.startswith("-")
+        or "::" in url
+        or any(char.isspace() or not char.isprintable() for char in url)
+    ):
+        raise refusal
+    if "://" in url:
+        try:
+            parts = urlsplit(url)
+            parts.port  # a port that is not a number raises ValueError
+        except ValueError as exc:
+            raise refusal from exc
+        hostname = parts.hostname or ""
+        # Git matches its built-in schemes case-sensitively and hands any
+        # other (``SSH://``) to a ``git-remote-<scheme>`` helper, so the
+        # scheme is compared as written; ``urlsplit`` lowercases it.
+        if (
+            url.split("://", 1)[0] not in _NETWORK_URL_SCHEMES
+            or not hostname
+            or hostname.startswith("-")
+            or (parts.username or "").startswith("-")
+        ):
+            raise refusal
+        return url
+    if _SCP_LIKE_URL_RE.fullmatch(url):
+        return url
+    raise refusal
 
 
 def _validate_git_pathspec(path: str) -> str:

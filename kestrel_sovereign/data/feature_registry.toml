@@ -193,10 +193,11 @@ core = true
 [cli.skills]
 cli_status = { description = "Show CLI adapter tool availability", category = "system", tags = ["cli", "tools"] }
 git_status = { description = "Read local repository status", category = "data_access", tags = ["git", "local"] }
-git_diff = { description = "Read local repository diff", category = "data_access", tags = ["git", "local", "diff"] }
-git_log = { description = "Read recent local repository commits", category = "data_access", tags = ["git", "local", "history"] }
+git_diff = { description = "Read local repository diff, or the diff between two refs", category = "data_access", tags = ["git", "local", "diff"] }
+git_log = { description = "Read recent local repository commits, or the commits between two refs", category = "data_access", tags = ["git", "local", "history"] }
 git_show_file = { description = "Read a local repository file from a git ref", category = "data_access", tags = ["git", "local", "ref"] }
 git_merge_base = { description = "Read the merge-base for two local git refs", category = "data_access", tags = ["git", "local", "ref"] }
+git_remote_heads = { description = "Read the branch heads on the repository's configured origin remote", category = "data_access", tags = ["git", "remote", "ref"] }
 
 [tasks]
 boundary = "bundled"

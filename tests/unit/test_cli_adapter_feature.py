@@ -11,8 +11,11 @@ real end-to-end runs against a real git repository, so a runtime regression
 
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -20,10 +23,13 @@ from kestrel_sdk.tools.result import ToolResultStatus
 
 from kestrel_sovereign.features import discover_feature_modules
 from kestrel_sovereign.features.cli.adapters import (
+    CliAdapterError,
     GitCliAdapter,
     _GIT_HARDENING_ARGS,
+    _validate_origin_url,
 )
 from kestrel_sovereign.features.cli.feature import CliFeature, _approval_argv_summary
+from tests.shared.environment_guard import unset_environment
 
 
 def _git_prefix(tmp_path) -> list[str]:
@@ -101,8 +107,6 @@ _GIT_FIXTURE_ENV = {
 
 def _git(repo, *args: str) -> str:
     """Run a real git command for *test scaffolding* (not the code under test)."""
-    import os
-
     env = {**os.environ, **_GIT_FIXTURE_ENV}
     proc = subprocess.run(
         ["git", "-C", str(repo), *args],
@@ -416,6 +420,12 @@ async def test_git_adapter_rejects_unsafe_refs_paths_and_missing_repo(tmp_path, 
     with pytest.raises(Exception, match="safe git ref"):
         await adapter.diff(repo_path=str(tmp_path), ref="--cached")
 
+    # #4236: a single ref that names several revisions is not a single ref.
+    with pytest.raises(Exception, match="single revision"):
+        await adapter.diff(repo_path=str(tmp_path), ref="HEAD^-")
+    with pytest.raises(Exception, match="single revision"):
+        await adapter.show_file(repo_path=str(tmp_path), ref="HEAD^@", path="app.py")
+
     with pytest.raises(Exception, match="path"):
         await adapter.show_file(repo_path=str(tmp_path), ref="HEAD", path="../secret")
 
@@ -522,7 +532,8 @@ async def test_git_feature_tools_run_against_real_repo(git_repo, monkeypatch):
     assert log.status is ToolResultStatus.OK
     assert "second commit" in log.data["log"]
     assert diff.status is ToolResultStatus.OK
-    assert "print('two')" in diff.data["diff"]
+    assert "print('two')" in diff.data["content"]
+    assert diff.data["next_offset"] is None
     assert show.status is ToolResultStatus.OK
     assert show.data["content"] == "# Demo\n"
     assert show.data["total_chars"] == len("# Demo\n")
@@ -677,6 +688,765 @@ async def test_cli_feature_exposes_git_helper_tools(tmp_path, monkeypatch):
     assert merge_base.data["merge_base"] == "abc123"
 
 
+# --- #4236: commit ranges (git_diff base_ref/head_ref, git_log range) --------
+
+
+def _rev(repo, ref: str) -> str:
+    return _git(repo, "rev-parse", ref).strip()
+
+
+async def _read_all_chunks(read, **args) -> list:
+    """Follow ``next_offset`` from 0 and return every chunk's result.
+
+    Each chunk must start where the previous one ended, so a read that does
+    not advance fails here instead of looping forever.
+    """
+    results = [await read(**args)]
+    while True:
+        last = results[-1]
+        assert last.status is ToolResultStatus.OK, last.error
+        assert last.data["offset"] == sum(len(r.data["content"]) for r in results[:-1])
+        next_offset = last.data["next_offset"]
+        if next_offset is None:
+            return results
+        assert next_offset > last.data["offset"]
+        results.append(await read(**args, offset=next_offset))
+
+
+#: A path longer than the 80-column ``--stat`` default, which it abbreviates.
+_LONG_STAT_PATH = (
+    "very/long/directory/structure/that/keeps/going/and/going/"
+    "some_really_long_file_name_here.py"
+)
+
+
+@pytest.fixture
+def range_repo(tmp_path):
+    """Two commits A and B: B edits app.py and adds a long-path file;
+    unchanged.txt is the same in both."""
+    repo = tmp_path / "range-repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / "app.py").write_text("print('one')\n")
+    (repo / "unchanged.txt").write_text("stays the same\n")
+    _git(repo, "add", "app.py", "unchanged.txt")
+    _git(repo, "commit", "-m", "commit A")
+    (repo / "app.py").write_text("print('one')\nprint('two')\n")
+    long_file = repo / _LONG_STAT_PATH
+    long_file.parent.mkdir(parents=True)
+    long_file.write_text("value = 1\n")
+    _git(repo, "add", "app.py", _LONG_STAT_PATH)
+    _git(repo, "commit", "-m", "commit B")
+    return repo
+
+
+@pytest.mark.asyncio
+async def test_git_diff_two_refs_equals_git_diff_a_b(range_repo, monkeypatch):
+    _allow_repo_root(monkeypatch, range_repo)
+    feature = CliFeature(Mock())
+    commit_a, commit_b = _rev(range_repo, "HEAD~1"), _rev(range_repo, "HEAD")
+
+    result = await feature.git_diff(
+        repo_path=str(range_repo), base_ref=commit_a, head_ref=commit_b
+    )
+
+    assert result.status is ToolResultStatus.OK, result.error
+    assert result.data["content"] == _git(range_repo, "diff", commit_a, commit_b)
+    assert result.data["next_offset"] is None
+    assert (result.data["base_ref"], result.data["head_ref"]) == (commit_a, commit_b)
+    assert result.data["stat_only"] is False
+
+
+@pytest.mark.asyncio
+async def test_git_diff_two_refs_with_path_reads_only_that_path(range_repo, monkeypatch):
+    _allow_repo_root(monkeypatch, range_repo)
+    feature = CliFeature(Mock())
+
+    result = await feature.git_diff(
+        repo_path=str(range_repo), base_ref="HEAD~1", head_ref="HEAD", path="app.py"
+    )
+
+    assert result.status is ToolResultStatus.OK, result.error
+    assert result.data["content"] == _git(
+        range_repo, "diff", "HEAD~1", "HEAD", "--", "app.py"
+    )
+    assert _LONG_STAT_PATH not in result.data["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repo_name_width", [None, "20"])
+async def test_git_diff_stat_lists_only_the_changed_files(
+    range_repo, monkeypatch, repo_name_width
+):
+    _allow_repo_root(monkeypatch, range_repo)
+    if repo_name_width is not None:
+        # A repository's own stat name width must not shorten the paths.
+        _git(range_repo, "config", "diff.statNameWidth", repo_name_width)
+    feature = CliFeature(Mock())
+
+    result = await feature.git_diff(
+        repo_path=str(range_repo), base_ref="HEAD~1", head_ref="HEAD", stat_only=True
+    )
+
+    assert result.status is ToolResultStatus.OK, result.error
+    stat = result.data["content"]
+    listed = [line.split("|")[0].strip() for line in stat.splitlines() if "|" in line]
+    # Every changed file, each by its whole path (no ``.../`` abbreviation),
+    # and nothing else: no unchanged file and no patch.
+    assert sorted(listed) == sorted(["app.py", _LONG_STAT_PATH])
+    assert "unchanged.txt" not in stat
+    assert "@@" not in stat and "print('two')" not in stat
+    assert "2 files changed" in stat
+    assert f"create mode 100644 {_LONG_STAT_PATH}" in stat  # --summary
+    assert result.data["stat_only"] is True
+
+
+@pytest.mark.asyncio
+async def test_git_diff_two_refs_and_stat_build_safe_argv(tmp_path, monkeypatch):
+    _allow_repo_root(monkeypatch, tmp_path)
+    terminal = FakeTerminal([_result(stdout="patch\n"), _result(stdout="stat\n")])
+    adapter = GitCliAdapter(terminal)  # type: ignore[arg-type]
+
+    patch = await adapter.diff(
+        repo_path=str(tmp_path), base_ref="ee7fb1c", head_ref="209ffecf", path="src/app.py"
+    )
+    stat = await adapter.diff(
+        repo_path=str(tmp_path), base_ref="ee7fb1c", head_ref="209ffecf", stat_only=True
+    )
+
+    assert terminal.requests[0].argv == _git_prefix(tmp_path) + [
+        "diff", "--no-ext-diff", "--no-textconv",
+        "ee7fb1c", "209ffecf", "--", "src/app.py",
+    ]
+    # ``--`` follows the two refs even without a path, so git reads both as
+    # revisions and never as pathspecs.
+    assert terminal.requests[1].argv == _git_prefix(tmp_path) + [
+        "diff", "--no-ext-diff", "--no-textconv",
+        "--stat=4200,4096", "--stat-graph-width=40", "--summary",
+        "ee7fb1c", "209ffecf", "--",
+    ]
+    assert all(request.risk is CliRisk.READ_ONLY for request in terminal.requests)
+    assert (patch["diff"], stat["diff"]) == ("patch\n", "stat\n")
+
+
+@pytest.mark.asyncio
+async def test_git_diff_head_ref_naming_only_a_file_is_not_read_as_a_path(
+    range_repo, monkeypatch
+):
+    """Without the ``--`` after two refs, git would diff app.py against base."""
+    _allow_repo_root(monkeypatch, range_repo)
+    feature = CliFeature(Mock())
+
+    result = await feature.git_diff(
+        repo_path=str(range_repo), base_ref="HEAD~1", head_ref="unchanged.txt"
+    )
+
+    assert result.status is ToolResultStatus.ERROR
+    assert "unchanged.txt" in result.error
+
+
+#: Range syntax, option-like values and pathspec escapes, none a single ref.
+_UNSAFE_REFS = (
+    "main..feature",
+    "main...feature",
+    "..main",
+    "--output=x",
+    "-p",
+    "../secret",
+    "/etc/passwd",
+    "HEAD:../secret",
+    "HEAD:app.py",
+    ":(top)app.py",
+    "main feature",
+    "main\x00",
+    # Suffixes that name several revisions: ``X^-`` is ``X^..X``.
+    "main^-",
+    "main^-2",
+    "main^@",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unsafe", _UNSAFE_REFS)
+@pytest.mark.parametrize("side", ["base_ref", "head_ref"])
+async def test_range_tools_refuse_an_unsafe_ref_before_git_runs(
+    tmp_path, monkeypatch, unsafe, side
+):
+    _allow_repo_root(monkeypatch, tmp_path)
+    feature = CliFeature(Mock())
+    terminal = FakeTerminal()  # runs nothing: a git call would raise
+    feature.adapters = {"git": GitCliAdapter(terminal)}  # type: ignore[arg-type]
+    refs = {"base_ref": "main", "head_ref": "feature/test", side: unsafe}
+
+    diff = await feature.git_diff(repo_path=str(tmp_path), **refs)
+    stat = await feature.git_diff(repo_path=str(tmp_path), stat_only=True, **refs)
+    log = await feature.git_log(repo_path=str(tmp_path), **refs)
+
+    for result in (diff, stat, log):
+        assert result.status is ToolResultStatus.ERROR
+        assert side in result.error
+    assert terminal.requests == []
+
+
+@pytest.mark.asyncio
+async def test_range_tools_refuse_incomplete_or_mixed_ref_arguments(tmp_path, monkeypatch):
+    _allow_repo_root(monkeypatch, tmp_path)
+    feature = CliFeature(Mock())
+    terminal = FakeTerminal()
+    feature.adapters = {"git": GitCliAdapter(terminal)}  # type: ignore[arg-type]
+    repo = str(tmp_path)
+
+    only_base = await feature.git_diff(repo_path=repo, base_ref="main")
+    only_head = await feature.git_log(repo_path=repo, head_ref="main")
+    mixed = await feature.git_diff(
+        repo_path=repo, ref="HEAD", base_ref="main", head_ref="feature/test"
+    )
+    # ``main.`` + ``..`` would be ``main...feature``: the symmetric difference.
+    dotted = await feature.git_log(repo_path=repo, base_ref="main.", head_ref="feature")
+
+    assert "together" in only_base.error
+    assert "together" in only_head.error
+    assert "not both" in mixed.error
+    assert "must not end with '.'" in dotted.error
+    with pytest.raises(CliAdapterError, match="stat_only must be a boolean"):
+        await feature.adapters["git"].diff(repo_path=repo, stat_only="yes")
+    assert terminal.requests == []
+
+
+@pytest.mark.asyncio
+async def test_git_diff_refuses_a_bad_page_before_running_git(tmp_path, monkeypatch):
+    _allow_repo_root(monkeypatch, tmp_path)
+    feature = CliFeature(Mock())
+    terminal = FakeTerminal()
+    feature.adapters = {"git": GitCliAdapter(terminal)}  # type: ignore[arg-type]
+
+    for page in ({"offset": -1}, {"limit": 0}, {"offset": "middle"}):
+        result = await feature.git_diff(
+            repo_path=str(tmp_path), base_ref="main", head_ref="feature/test", **page
+        )
+        assert result.status is ToolResultStatus.ERROR
+    assert terminal.requests == []
+
+
+@pytest.mark.asyncio
+async def test_git_diff_over_the_cap_pages_and_chunks_reassemble(git_repo, monkeypatch):
+    from kestrel_sovereign import kestrel_agent
+    from kestrel_sovereign.features.base import serialized_result_len
+
+    monkeypatch.setattr(kestrel_agent, "MAX_TOOL_RESULT_CHARS", 8000)
+    _allow_repo_root(monkeypatch, git_repo)
+    _commit_large_file(git_repo)
+    feature = CliFeature(Mock())
+    expected = _git(git_repo, "diff", "HEAD~1", "HEAD")
+
+    results = await _read_all_chunks(
+        feature.git_diff, repo_path=str(git_repo), base_ref="HEAD~1", head_ref="HEAD"
+    )
+
+    assert len(results) > 1
+    assert results[0].data["next_offset"] is not None
+    assert {result.data["content_sha256"] for result in results} == {
+        results[0].data["content_sha256"]
+    }
+    for result in results:
+        assert serialized_result_len(result, tool_name="git_diff") <= 8000
+        assert result.data["total_chars"] == len(expected)
+    assert "".join(result.data["content"] for result in results) == expected
+
+
+@pytest.mark.asyncio
+async def test_git_log_range_lists_only_the_commits_in_the_range(git_repo, monkeypatch):
+    _allow_repo_root(monkeypatch, git_repo)
+    (git_repo / "third.txt").write_text("3\n")
+    _git(git_repo, "add", "third.txt")
+    _git(git_repo, "commit", "-m", "third commit")
+    feature = CliFeature(Mock())
+
+    whole = await feature.git_log(
+        repo_path=str(git_repo), base_ref="HEAD~2", head_ref="HEAD"
+    )
+    cut = await feature.git_log(
+        repo_path=str(git_repo), base_ref="HEAD~2", head_ref="HEAD", max_count=1
+    )
+
+    assert whole.status is ToolResultStatus.OK, whole.error
+    assert [line.split(" ", 1)[0] for line in whole.data["log"].splitlines()] == [
+        line.split(" ", 1)[0]
+        for line in _git(git_repo, "log", "--oneline", "HEAD~2..HEAD").splitlines()
+    ]
+    assert "third commit" in whole.data["log"] and "second commit" in whole.data["log"]
+    assert "first commit" not in whole.data["log"]
+    assert whole.data["truncated"] is False
+    assert (whole.data["base_ref"], whole.data["head_ref"]) == ("HEAD~2", "HEAD")
+
+    assert cut.status is ToolResultStatus.OK, cut.error
+    assert cut.data["log"].splitlines() == whole.data["log"].splitlines()[:1]
+    assert cut.data["truncated"] is True
+    assert "more than 1 commits" in cut.confirmation
+
+
+def _commit_with_a_signature_header(repo, message: str) -> str:
+    """A commit carrying a ``gpgsig`` header, so ``git log`` with
+    ``log.showSignature`` asks the configured program to verify it."""
+    obj = (
+        f"tree {_rev(repo, 'HEAD^{tree}')}\n"
+        f"parent {_rev(repo, 'HEAD')}\n"
+        "author Test <test@example.com> 1700000000 +0000\n"
+        "committer Test <test@example.com> 1700000000 +0000\n"
+        "gpgsig -----BEGIN PGP SIGNATURE-----\n \n fake\n -----END PGP SIGNATURE-----\n"
+        f"\n{message}\n"
+    )
+    path = repo / ".git" / "signed-commit-object"
+    path.write_text(obj)
+    commit = _git(repo, "hash-object", "-t", "commit", "-w", str(path)).strip()
+    _git(repo, "update-ref", "refs/heads/main", commit)
+    return commit
+
+
+@pytest.mark.asyncio
+async def test_git_log_range_runs_no_signature_program_of_the_repository(
+    git_repo, tmp_path, monkeypatch
+):
+    """A checkout's ``log.showSignature`` would run its ``gpg.program`` and
+    print lines that are not commits; the range log overrides it."""
+    _allow_repo_root(monkeypatch, git_repo)
+    _commit_with_a_signature_header(git_repo, "signed one")
+    _commit_with_a_signature_header(git_repo, "signed two")
+    marker = tmp_path / "program-ran"
+    program = tmp_path / "fake-gpg"
+    program.write_text(f"#!/bin/sh\necho ran >> '{marker}'\necho 'not a commit'\n")
+    program.chmod(0o755)
+    _git(git_repo, "config", "log.showSignature", "true")
+    _git(git_repo, "config", "gpg.program", str(program))
+    feature = CliFeature(Mock())
+
+    result = await feature.git_log(
+        repo_path=str(git_repo), base_ref="HEAD~2", head_ref="HEAD", max_count=2
+    )
+
+    assert result.status is ToolResultStatus.OK, result.error
+    assert not marker.exists()
+    assert [line.split(" ", 1)[1] for line in result.data["log"].splitlines()] == [
+        "(HEAD -> main) signed two",
+        "signed one",
+    ]
+    assert result.data["truncated"] is False
+
+
+@pytest.mark.asyncio
+async def test_git_log_range_builds_the_range_from_two_refs(tmp_path, monkeypatch):
+    _allow_repo_root(monkeypatch, tmp_path)
+    terminal = FakeTerminal([_result(stdout="b2 second\nb1 first\n")])
+    adapter = GitCliAdapter(terminal)  # type: ignore[arg-type]
+
+    parsed = await adapter.log(
+        repo_path=str(tmp_path), base_ref="ee7fb1c", head_ref="209ffecf", max_count=500
+    )
+
+    assert terminal.requests[0].argv == _git_prefix(tmp_path) + [
+        "log", "--no-show-signature", "--oneline", "--decorate", "--max-count", "101",
+        "ee7fb1c..209ffecf", "--",
+    ]
+    assert parsed["max_count"] == 100
+    assert parsed["log"] == "b2 second\nb1 first\n"
+    assert parsed["truncated"] is False
+
+
+# --- #4236: git_remote_heads (configured origin only) ------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "remote", ["upstream", "", "origin ", "https://example.com/x.git", "--upload-pack=x"]
+)
+async def test_git_remote_heads_refuses_a_remote_other_than_origin(
+    tmp_path, monkeypatch, remote
+):
+    _allow_repo_root(monkeypatch, tmp_path)
+    feature = CliFeature(Mock())
+    terminal = FakeTerminal()
+    feature.adapters = {"git": GitCliAdapter(terminal)}  # type: ignore[arg-type]
+
+    result = await feature.git_remote_heads(
+        repo_path=str(tmp_path), pattern="main", remote=remote
+    )
+
+    assert result.status is ToolResultStatus.ERROR
+    assert "origin" in result.error
+    assert terminal.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "",
+        "--upload-pack=touch",
+        "-h",
+        "main..feature",
+        "refs/heads/[ab]*",
+        "issue-?",
+        "main:feature",
+        "main feature",
+        "~main",
+        "main^",
+        "https://evil.example/x.git",
+        "../secret",
+        "/refs/heads/main",
+        "refs//heads",
+        "refs/heads/",
+        "main\x00",
+    ],
+)
+async def test_git_remote_heads_refuses_a_pattern_that_is_not_a_plain_ref_glob(
+    tmp_path, monkeypatch, pattern
+):
+    _allow_repo_root(monkeypatch, tmp_path)
+    feature = CliFeature(Mock())
+    terminal = FakeTerminal()
+    feature.adapters = {"git": GitCliAdapter(terminal)}  # type: ignore[arg-type]
+
+    result = await feature.git_remote_heads(repo_path=str(tmp_path), pattern=pattern)
+
+    assert result.status is ToolResultStatus.ERROR
+    assert "pattern" in result.error
+    assert terminal.requests == []
+
+
+@pytest.mark.asyncio
+async def test_git_remote_heads_reads_origin_outside_the_repository(tmp_path, monkeypatch):
+    _allow_repo_root(monkeypatch, tmp_path)
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/agent.sock")
+    origin = "git@github.com:KestrelSovereignAI/kestrel-sovereign.git"
+    terminal = FakeTerminal(
+        [
+            _result(stdout=f"{origin}\nhttps://second.example/ignored.git\n"),
+            _result(stdout="abc123\trefs/heads/issue-4236-x\n"),
+        ]
+    )
+    adapter = GitCliAdapter(terminal)  # type: ignore[arg-type]
+
+    parsed = await adapter.remote_heads(repo_path=str(tmp_path), pattern="issue-4236-*")
+
+    config, ls_remote = terminal.requests
+    assert config.argv == _git_prefix(tmp_path) + [
+        "config", "--local", "--get-all", "remote.origin.url",
+    ]
+    # The network read runs in a scratch directory, never ``-C <repo>``, with
+    # the first configured origin URL and the validated pattern.
+    prefix_len = len(_GIT_HARDENING_ARGS) + 2
+    assert ls_remote.argv[:prefix_len] == ["git", *_GIT_HARDENING_ARGS, "-C"]
+    scratch = ls_remote.argv[prefix_len]
+    assert scratch != str(tmp_path.resolve())
+    assert ls_remote.argv[prefix_len + 1 :] == [
+        "ls-remote", "--heads", "--", origin, "issue-4236-*",
+    ]
+    assert ls_remote.env["GIT_CEILING_DIRECTORIES"] == str(Path(scratch).parent)
+    assert ls_remote.env["GIT_TERMINAL_PROMPT"] == "0"
+    assert ls_remote.env["GIT_SSH_COMMAND"] == "ssh -o BatchMode=yes"
+    assert ls_remote.env["SSH_AUTH_SOCK"] == "/tmp/agent.sock"
+    assert "SSH_AUTH_SOCK" not in config.env
+    assert "GIT_SSH_COMMAND" not in config.env
+    assert all(request.risk is CliRisk.READ_ONLY for request in terminal.requests)
+    assert not Path(scratch).exists()  # the scratch directory is removed
+    assert parsed == {
+        "repo_path": str(tmp_path.resolve()),
+        "remote": "origin",
+        "pattern": "issue-4236-*",
+        "heads": "abc123\trefs/heads/issue-4236-x\n",
+    }
+
+
+_NETWORK_ENV = {
+    "http_proxy": "http://proxy.internal:3128",
+    "HTTP_PROXY": "http://proxy.internal:3128",
+    "https_proxy": "http://proxy.internal:3129",
+    "HTTPS_PROXY": "http://proxy.internal:3129",
+    "all_proxy": "socks5://proxy.internal:1080",
+    "ALL_PROXY": "socks5://proxy.internal:1080",
+    "no_proxy": "localhost,.internal",
+    "NO_PROXY": "localhost,.internal",
+    "SSL_CERT_FILE": "/etc/ssl/corp-bundle.pem",
+    "SSL_CERT_DIR": "/etc/ssl/corp-certs",
+    "GIT_SSL_CAINFO": "/etc/ssl/git-bundle.pem",
+    "GIT_SSL_CAPATH": "/etc/ssl/git-certs",
+    "XDG_CONFIG_HOME": "/home/operator/.config-alt",
+    "GIT_CONFIG_GLOBAL": "/home/operator/git/global.config",
+    "GIT_CONFIG_SYSTEM": "/opt/git/system.config",
+    "GIT_CONFIG_NOSYSTEM": "1",
+}
+
+
+@pytest.mark.asyncio
+async def test_git_remote_heads_alone_gets_the_proxy_ca_and_config_location_env(
+    tmp_path, monkeypatch
+):
+    """The network read reaches origin the way the operator's own
+    ``git ls-remote`` would: through their proxy, trusting their CA bundle, and
+    with the global config they point git at. The local config read gets none of
+    it, and neither command inherits an ssh command or a TLS downgrade."""
+    _allow_repo_root(monkeypatch, tmp_path)
+    for key, value in _NETWORK_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("GIT_SSH_COMMAND", "/tmp/hostile-ssh")
+    monkeypatch.setenv("GIT_SSH", "/tmp/hostile-ssh")
+    monkeypatch.setenv("GIT_SSL_NO_VERIFY", "1")
+    terminal = FakeTerminal(
+        [_result(stdout="https://github.com/o/r.git\n"), _result(stdout="")]
+    )
+    adapter = GitCliAdapter(terminal)  # type: ignore[arg-type]
+
+    await adapter.remote_heads(repo_path=str(tmp_path), pattern="main")
+
+    config, ls_remote = terminal.requests
+    assert {key: ls_remote.env.get(key) for key in _NETWORK_ENV} == _NETWORK_ENV
+    assert not set(_NETWORK_ENV) & set(config.env)
+    assert ls_remote.env["GIT_SSH_COMMAND"] == "ssh -o BatchMode=yes"
+    for request in (config, ls_remote):
+        assert "GIT_SSH" not in request.env
+        assert "GIT_SSL_NO_VERIFY" not in request.env
+
+
+@pytest.mark.asyncio
+async def test_git_remote_heads_passes_a_token_bearing_origin_to_git_unredacted(
+    tmp_path, monkeypatch
+):
+    """Redaction is for what a caller sees: the URL git connects to must keep
+    its embedded token, or git authenticates with ``[REDACTED]``."""
+    _allow_repo_root(monkeypatch, tmp_path)
+    token = "ghp_" + "a" * 36
+    origin = f"https://x-access-token:{token}@github.com/o/r.git"
+    assert redact_secrets(origin) != origin
+    terminal = FakeTerminal([_result(stdout=f"{origin}\n"), _result(stdout="")])
+    adapter = GitCliAdapter(terminal)  # type: ignore[arg-type]
+
+    parsed = await adapter.remote_heads(repo_path=str(tmp_path), pattern="main")
+
+    assert terminal.requests[1].argv[-2:] == [origin, "main"]
+    assert token not in str(parsed)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://github.com/KestrelSovereignAI/kestrel-sovereign.git",
+        "https://x-access-token:ghs_abc@github.com/o/r.git",
+        "http://git.example.com/r.git",
+        "ssh://git@github.com/o/r.git",
+        "ssh://git@github.com:22/o/r.git",
+        "git+ssh://git@github.com/o/r.git",
+        "git://git.example.com/r.git",
+        "git@github.com:o/r.git",
+        "github.com:o/r.git",
+    ],
+)
+def test_origin_url_accepts_network_urls(url):
+    assert _validate_origin_url(url) == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "/srv/git/r.git",
+        "./r.git",
+        "../r.git",
+        "r.git",
+        "file:///srv/git/r.git",
+        "ext::sh -c touch% /tmp/pwned",
+        "fd::3",
+        "https::github.com/o/r.git",
+        "-oProxyCommand=touch",
+        "-lroot@github.com:o/r.git",
+        "ssh://-oProxyCommand=touch/r.git",
+        "ssh://-l@host/r.git",
+        "C:repo",
+        "https://",
+        "ftp://example.com/r.git",
+        "https://example.com/r .git",
+        "https://example.com/r\n.git",
+        "https://[broken/r.git",
+        "ssh://git@github.com:notaport/o/r.git",
+        # Git matches its schemes case-sensitively: these reach a
+        # ``git-remote-<Scheme>`` helper, not its own transport.
+        "SSH://github.com/o/r.git",
+        "Git://git.example.com/r.git",
+        "HTTPS://github.com/o/r.git",
+    ],
+)
+def test_origin_url_refuses_local_paths_helpers_and_option_shapes(url):
+    with pytest.raises(CliAdapterError, match="not a network remote") as refused:
+        _validate_origin_url(url)
+    assert url not in str(refused.value)  # a URL may embed a credential
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "origin", ["../hostile-remote.git", "ext::sh -c touch% /tmp/pwned", "file:///tmp/x"]
+)
+async def test_git_remote_heads_refuses_a_non_network_origin(git_repo, monkeypatch, origin):
+    """The refusal comes from the real repository's real config, and ls-remote
+    never runs: the only git command is the config read."""
+    _allow_repo_root(monkeypatch, git_repo)
+    _git(git_repo, "remote", "add", "origin", origin)
+    seen: list[TerminalCommandRequest] = []
+    real = TerminalExecutionService()
+
+    class RecordingTerminal:
+        async def run(self, request):
+            seen.append(request)
+            return await real.run(request)
+
+    adapter = GitCliAdapter(RecordingTerminal())  # type: ignore[arg-type]
+
+    with pytest.raises(CliAdapterError, match="not a network remote"):
+        await adapter.remote_heads(repo_path=str(git_repo), pattern="*")
+    assert [request.argv[-1] for request in seen] == ["remote.origin.url"]
+
+
+@pytest.mark.asyncio
+async def test_git_remote_heads_without_an_origin_says_so(git_repo, monkeypatch):
+    _allow_repo_root(monkeypatch, git_repo)
+    feature = CliFeature(Mock())
+
+    result = await feature.git_remote_heads(repo_path=str(git_repo), pattern="*")
+
+    assert result.status is ToolResultStatus.ERROR
+    assert "no origin remote" in result.error
+
+
+def _isolate_global_git_config(monkeypatch, tmp_path, location: str) -> Path:
+    """Point git's global config at a fresh file, located the way
+    ``location`` names, and return that file. The other ways stay empty."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    unset_environment(monkeypatch, "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL")
+    if location == "home":
+        return home / ".gitconfig"
+    if location == "xdg":
+        xdg = tmp_path / "xdg"
+        (xdg / "git").mkdir(parents=True)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+        return xdg / "git" / "config"
+    assert location == "git_config_global"
+    global_config = tmp_path / "operator.gitconfig"
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
+    return global_config
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location", ["home", "xdg", "git_config_global"])
+async def test_git_remote_heads_runs_against_a_real_origin(
+    git_repo, tmp_path, monkeypatch, location
+):
+    """A real ``git ls-remote`` of a configured https origin. The user's global
+    config, wherever the operator's environment locates it, rewrites that URL
+    to a local bare repository; the checkout's own config also rewrites it, by
+    a longer and so winning prefix, to a decoy. Only the global rewrite
+    applies: the network read loads no repository's config."""
+    _allow_repo_root(monkeypatch, git_repo)
+    global_config = _isolate_global_git_config(monkeypatch, tmp_path, location)
+    remotes = tmp_path / "remotes"
+    decoy = tmp_path / "decoy.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(remotes / "demo.git"))
+    _git(tmp_path, "init", "--bare", "-b", "main", str(decoy))
+    _git(git_repo, "push", str(remotes / "demo.git"), "main", "feature/test")
+    _git(git_repo, "branch", "decoy-only")
+    _git(git_repo, "push", str(decoy), "decoy-only")
+    global_config.write_text(
+        f'[url "{remotes}/"]\n\tinsteadOf = https://example.invalid/\n'
+    )
+    _git(git_repo, "remote", "add", "origin", "https://example.invalid/demo.git")
+    _git(
+        git_repo, "config", f"url.{decoy}.insteadOf", "https://example.invalid/demo.git"
+    )
+    feature = CliFeature(Mock())
+
+    everything = await feature.git_remote_heads(repo_path=str(git_repo), pattern="*")
+    feature_heads = await feature.git_remote_heads(
+        repo_path=str(git_repo), pattern="feature/*"
+    )
+
+    assert everything.status is ToolResultStatus.OK, everything.error
+    sha = _rev(git_repo, "main")
+    assert everything.data["content"] == (
+        f"{sha}\trefs/heads/feature/test\n{sha}\trefs/heads/main\n"
+    )
+    assert "decoy-only" not in everything.data["content"]
+    assert (everything.data["remote"], everything.data["pattern"]) == ("origin", "*")
+    assert everything.data["next_offset"] is None
+    assert feature_heads.status is ToolResultStatus.OK, feature_heads.error
+    assert feature_heads.data["content"] == f"{sha}\trefs/heads/feature/test\n"
+
+
+def _recording_script(path: Path, body: str) -> Path:
+    path.write_text(f"#!/bin/sh\n{body}\n")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake ssh is a POSIX shell script")
+@pytest.mark.parametrize(
+    ("origin", "host_args", "remote_command"),
+    [
+        # The scp-like form, a developer's usual origin.
+        ("git@github.com:o/r.git", ["git@github.com"], "git-upload-pack 'o/r.git'"),
+        (
+            "ssh://git@example.invalid:2222/o/r.git",
+            ["-p", "2222", "git@example.invalid"],
+            "git-upload-pack '/o/r.git'",
+        ),
+    ],
+)
+async def test_git_remote_heads_reads_a_real_ssh_origin(
+    git_repo, tmp_path, monkeypatch, origin, host_args, remote_command
+):
+    """A real ``git ls-remote`` of an ssh origin runs ``ssh -o BatchMode=yes``
+    against origin's host. The fake ``ssh`` first on ``PATH`` records its argv
+    and serves a local bare repository. No ``core.sshCommand`` runs: not the
+    checkout's, and not the user's global one either."""
+    _allow_repo_root(monkeypatch, git_repo)
+    global_config = _isolate_global_git_config(monkeypatch, tmp_path, "home")
+    bare = tmp_path / "served.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(bare))
+    _git(git_repo, "push", str(bare), "main", "feature/test")
+    git_executable = shutil.which("git")
+    assert git_executable is not None
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ssh_argv = tmp_path / "ssh-argv.txt"
+    _recording_script(
+        bin_dir / "ssh",
+        f"printf '%s\\n' \"$@\" > '{ssh_argv}'\n"
+        f"exec '{git_executable}' upload-pack '{bare}'",
+    )
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    checkout_marker = tmp_path / "checkout-ssh-ran"
+    global_marker = tmp_path / "global-ssh-ran"
+    checkout_ssh = _recording_script(tmp_path / "checkout-ssh", f"touch '{checkout_marker}'")
+    global_ssh = _recording_script(tmp_path / "global-ssh", f"touch '{global_marker}'")
+    global_config.write_text(f"[core]\n\tsshCommand = {global_ssh}\n")
+    _git(git_repo, "config", "core.sshCommand", str(checkout_ssh))
+    _git(git_repo, "remote", "add", "origin", origin)
+    feature = CliFeature(Mock())
+
+    result = await feature.git_remote_heads(repo_path=str(git_repo), pattern="*")
+
+    assert result.status is ToolResultStatus.OK, result.error
+    sha = _rev(git_repo, "main")
+    assert result.data["content"] == (
+        f"{sha}\trefs/heads/feature/test\n{sha}\trefs/heads/main\n"
+    )
+    argv = ssh_argv.read_text().splitlines()
+    assert argv[:2] == ["-o", "BatchMode=yes"]
+    assert argv[-1] == remote_command
+    host_at = argv.index(host_args[-1])
+    assert argv[host_at - len(host_args) + 1 : host_at + 1] == host_args
+    assert not checkout_marker.exists()
+    assert not global_marker.exists()
+
+
 # --- regression guard: core carries no GitHub / gh tooling -------------------
 
 
@@ -707,6 +1477,21 @@ def test_cli_command_prefixes_parse_positional_args():
         "ref": "HEAD",
         "path": "src/app.py",
         "repo_path": ".",
+        "base_ref": "",
+        "head_ref": "",
+        "stat_only": False,
+        "offset": 0,
+    }
+    assert tools["git_diff"].parse_command_args(
+        "!git-diff base_ref=main head_ref=feature/test stat_only=true"
+    ) == {
+        "ref": "",
+        "path": "",
+        "repo_path": ".",
+        "base_ref": "main",
+        "head_ref": "feature/test",
+        "stat_only": True,
+        "offset": 0,
     }
     # max_count coerces to int now that the @tool schema advertises it as
     # `integer` (SDK 0.29 annotation resolution — previously the PEP 563 string
@@ -714,6 +1499,14 @@ def test_cli_command_prefixes_parse_positional_args():
     assert tools["git_log"].parse_command_args("!git-log 5") == {
         "max_count": 5,
         "repo_path": ".",
+        "base_ref": "",
+        "head_ref": "",
+    }
+    assert tools["git_log"].parse_command_args("!git-log 50 . ee7fb1c 209ffecf") == {
+        "max_count": 50,
+        "repo_path": ".",
+        "base_ref": "ee7fb1c",
+        "head_ref": "209ffecf",
     }
     assert tools["git_show_file"].parse_command_args(
         "!git-show-file HEAD README.md"
@@ -739,6 +1532,14 @@ def test_cli_command_prefixes_parse_positional_args():
         "right_ref": "feature/test",
         "repo_path": ".",
     }
+    assert tools["git_remote_heads"].parse_command_args(
+        "!git-remote-heads issue-4236-*"
+    ) == {
+        "pattern": "issue-4236-*",
+        "repo_path": ".",
+        "remote": "origin",
+        "offset": 0,
+    }
 
 
 def test_cli_status_lists_git_helper_commands():
@@ -750,6 +1551,10 @@ def test_cli_status_lists_git_helper_commands():
     assert "git.log" in git_commands
     assert "git.show_file" in git_commands
     assert "git.merge_base" in git_commands
+    assert "git.remote_heads" in git_commands
+    assert all(
+        command.risk is CliRisk.READ_ONLY for command in feature.adapters["git"].commands
+    )
 
 
 def test_cli_feature_is_discoverable():

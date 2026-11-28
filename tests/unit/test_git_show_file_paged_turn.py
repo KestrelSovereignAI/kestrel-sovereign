@@ -396,11 +396,22 @@ async def test_a_turn_reads_a_file_whole_under_a_cap_below_1000(
     Paging once sized against a floor of 1,000 that the orchestrator does not
     have: at a cap of 900 the first page of this file was 997 characters, and
     the model was given the orchestrator's preview of it instead.
+
+    The model's window is set here. At this cap every page is mostly
+    envelope, so the read's room in the fallback window shrinks with the
+    length of repo_path (longer under xdist) and with every tool schema the
+    turn offers (#4236 added CLI tools); sizing a read to that room is #3851.
     """
     document = _document()[:SMALL_DOC_CHARS]
 
     _, _, messages = await _read_in_a_turn(
-        tmp_path, monkeypatch, turn, document, batched=batched, cap=SMALL_RESULT_CAP
+        tmp_path,
+        monkeypatch,
+        turn,
+        document,
+        batched=batched,
+        cap=SMALL_RESULT_CAP,
+        context_tokens=MODEL_WINDOW_TOKENS,
     )
 
     assert len(messages) > 1

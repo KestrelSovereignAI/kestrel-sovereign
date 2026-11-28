@@ -285,9 +285,10 @@ Runtime security policy can still deny a discovered tool at call time; static ge
 | Tool | Command | Category | Params | Token cost | State |
 |---|---|---|---|---:|---|
 | `cli_status` | `!cli-status` | `system` |  | 27 | `enabled` |
-| `git_diff` | `!git-diff` | `data_access` | `ref`, `path`, `repo_path` | 109 | `enabled` |
-| `git_log` | `!git-log` | `data_access` | `max_count`, `repo_path` | 79 | `enabled` |
+| `git_diff` | `!git-diff` | `data_access` | `ref`, `path`, `repo_path`, `base_ref`, `head_ref`, `stat_only`, `offset`, `limit` | 285 | `enabled` |
+| `git_log` | `!git-log` | `data_access` | `max_count`, `repo_path`, `base_ref`, `head_ref` | 170 | `enabled` |
 | `git_merge_base` | `!git-merge-base` | `data_access` | `left_ref`, `right_ref`, `repo_path` | 93 | `enabled` |
+| `git_remote_heads` | `!git-remote-heads` | `data_access` | `pattern`, `repo_path`, `remote`, `offset`, `limit` | 210 | `enabled` |
 | `git_show_file` | `!git-show-file` | `data_access` | `ref`, `path`, `repo_path`, `offset`, `limit` | 233 | `enabled` |
 | `git_status` | `!git-status` | `data_access` | `repo_path` | 57 | `enabled` |
 
@@ -1006,9 +1007,10 @@ Runtime security policy can still deny a discovered tool at call time; static ge
 | `!channels list` | `channels` |  | List all connected messaging channels and their current status. |
 | `!channels send` | `channels` | `<channel> <to> <message>` | Send a message to a recipient via a specific messaging channel. |
 | `!cli-status` | `cli` |  | Show platform metadata and registered CLI adapter tool availability. |
-| `!git-diff` | `cli` | `[ref] [path] [repo_path]` | Read local repository diff via `git diff`. ref: single git ref, no ranges/`..`; path: repo-relative pathspec (no leading `/` or `..`); repo_path: within allowed repo roots (default cwd). |
-| `!git-log` | `cli` | `[max_count] [repo_path]` | Read recent local repository commits via `git log`. max_count is capped at 100; repo_path: within allowed repo roots (default cwd). |
+| `!git-diff` | `cli` | `[ref] [path] [repo_path] [base_ref] [head_ref] [stat_only] [offset] [limit]` | Read local repository diff via `git diff`, paged. With base_ref and head_ref, the diff of those two commits; otherwise ref (default: the index) against the working tree. ref, base_ref, head_ref: single git refs, no ranges/`..`; not ref with the pair. stat_only: list the changed files (`--stat --summary`). path: repo-relative pathspec (no leading `/` or `..`); repo_path: within allowed repo roots (default cwd). Paged like git_show_file: offset and limit in characters; read on from next_offset (null at the end). |
+| `!git-log` | `cli` | `[max_count] [repo_path] [base_ref] [head_ref]` | Read local repository commits via `git log --oneline`, newest first: the latest max_count, or with base_ref and head_ref the commits in base_ref..head_ref (single git refs, no `..`; the tool builds the range). max_count is capped at 100 and bounds a range too; truncated means the range holds more. repo_path: within allowed repo roots (default cwd). |
 | `!git-merge-base` | `cli` | `<left_ref> <right_ref> [repo_path]` | Read the merge-base for two local git refs. left_ref/right_ref: single git refs, no ranges/`..`; repo_path: within allowed repo roots (default cwd). |
+| `!git-remote-heads` | `cli` | `<pattern> [repo_path] [remote] [offset] [limit]` | Read the branch heads on the repository's configured origin via `git ls-remote --heads`, one sha and ref per line. pattern: a plain ref glob (ref-name characters and `*`, e.g. `issue-42-*`). remote: `origin` only, never another remote or a URL; origin must be an https, http, ssh or git URL. repo_path: within allowed repo roots (default cwd). Paged like git_show_file: offset and limit in characters; read on from next_offset (null at the end). |
 | `!git-show-file` | `cli` | `<ref> <path> [repo_path] [offset] [limit]` | Read a local repository file from a git ref via `git show`, in ranged chunks. ref: single git ref, no ranges/`..`; path: repo-relative pathspec (no leading `/` or `..`); repo_path: within allowed repo roots (default cwd). Each call returns as much as fits the tool-result cap, starting at offset (characters, default 0); limit caps the chunk. Each chunk reports offset, returned_chars, total_chars and next_offset (null at the end). To read on, call once for each batch_offsets entry with limit=batch_limit, all in one response, or call again with offset=next_offset. |
 | `!git-status` | `cli` | `[repo_path]` | Read local repository status via `git status --short --branch`. repo_path: within allowed repo roots (default cwd). |
 | `!compute-caps` | `compute` |  | Query what compute capabilities are available |
