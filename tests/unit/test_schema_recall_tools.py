@@ -202,6 +202,13 @@ class TestRecallActionItems:
             assert result.status is ToolResultStatus.ERROR
 
     @pytest.mark.asyncio
+    async def test_rejects_a_bool_days(self, feature):
+        """#4261: ``days=True`` is not one day; a bool is not an integer."""
+        result = await feature.recall_action_items(days=True)
+        assert result.status is ToolResultStatus.ERROR
+        assert "days must be an integer, got True" in result.error
+
+    @pytest.mark.asyncio
     async def test_rejects_invalid_limit(self, feature):
         for bad in (0, -5, 500):
             result = await feature.recall_action_items(limit=bad)

@@ -583,15 +583,32 @@ def parse_node_types(value: Any) -> Tuple[str, ...]:
     return names
 
 
-def clamp_limit(limit: Any) -> int:
-    """``limit`` as an int in ``[1, MAX_PAGE_SIZE]``."""
+def _integer_limit(limit: Any) -> int:
+    """``limit`` as an int. A bool is refused: ``True`` is not a page of one."""
     if isinstance(limit, bool):
         raise RecallRefused("bad_limit", f"limit must be an integer, got {limit!r}")
     try:
-        value = int(limit)
+        return int(limit)
     except (TypeError, ValueError):
         raise RecallRefused("bad_limit", f"limit must be an integer, got {limit!r}") from None
-    return max(1, min(value, MAX_PAGE_SIZE))
+
+
+def clamp_limit(limit: Any) -> int:
+    """``limit`` as an int in ``[1, MAX_PAGE_SIZE]``."""
+    return max(1, min(_integer_limit(limit), MAX_PAGE_SIZE))
+
+
+def alias_limit(limit: Any) -> int:
+    """A fixed recall alias's ``limit``, by the generic read's rule (#4261).
+
+    The same value is an integer, or refused as ``bad_limit``, on both
+    surfaces. The alias refuses one outside ``[1, MAX_PAGE_SIZE]`` where the
+    generic read clamps it, as the fixed tools did before they were aliases.
+    """
+    value = _integer_limit(limit)
+    if value < 1 or value > MAX_PAGE_SIZE:
+        raise RecallRefused("bad_limit", f"limit must be in [1, {MAX_PAGE_SIZE}], got {value}")
+    return value
 
 
 def encode_cursor(
