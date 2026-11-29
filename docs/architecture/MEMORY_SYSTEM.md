@@ -266,9 +266,17 @@ projection, governed). The read lives in
   and DEIDENTIFIED deny it.
 - It is scoped by `graph_node_owners` to the agent the graph store is
   bound to, and refuses an unbound store. Each served type also declares
-  its scope carrier: `properties.agent_id`, or for `message` the
-  `message:{agent_id}:` id prefix, since a message node written before
-  #2649 has no `agent_id` property.
+  its scope carrier: `properties.agent_id`, or for `message` its id.
+- A `message` node is scoped by the owner table, its id and liveness only
+  (rv-4255-1). A node the agent does not own is never read. An owned node's
+  id must be exactly `message:{agent_id}:{row}`, where `{row}` is non-empty
+  and holds no `:`; an owned node with any other id is withheld as
+  `foreign`. The agent part is compared whole, never by prefix, because
+  one DID can begin with another (`did:web:example.com` and
+  `did:web:example.com:user:alice`). The node's `properties.agent_id` is
+  descriptive and deprecated: writers may still set it, but neither the page
+  nor `recall_get` reads it, and a caller cannot narrow the type by it. It
+  is not backfilled: a message node written before #2649 has none.
 - It is a bounded keyset page, newest first, at most 200 rows, with a
   `next_cursor`.
 - A type that declares canonical status required (`strategy_pattern`,
