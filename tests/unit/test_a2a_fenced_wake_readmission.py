@@ -45,13 +45,25 @@ RECONCILE = "tool_effect_reconciliation_required"
 
 
 class BlockedTerminalWrite:
-    """Hold the journal's operation row until the fenced terminal write times out."""
+    """Hold the journal's operation row until the fenced terminal write times out.
 
-    def __init__(self, store):
+    ``fenced_turns`` is how many turns are fenced with a blocked terminal
+    write; ``None`` means every turn. Each admission, a re-admission included,
+    captures the store's terminal bound, so the short bound is set before the
+    delivery. Once the last fenced turn's terminal writer has started, that
+    turn holds its bound and the store's ordinary bound is restored: a
+    re-admitted turn that is not fenced closes its operation under the bound
+    production uses, not one meant to expire.
+    """
+
+    BOUND_SECONDS = 0.1
+
+    def __init__(self, store, *, fenced_turns=None):
         self.store = store
         self.release_tasks = []
-        # Each admission captures this bound, so set it before the delivery.
-        store.terminal_timeout_seconds = 0.1
+        self.fenced_turns = fenced_turns
+        self.ordinary_bound = store.terminal_timeout_seconds
+        store.terminal_timeout_seconds = self.BOUND_SECONDS
 
     async def hold(self):
         backend = self.store.backend
@@ -77,12 +89,19 @@ class BlockedTerminalWrite:
                 await transaction.rollback()
                 await connection.close()
 
+        last_fenced = (self.fenced_turns is not None
+                       and len(self.release_tasks) + 1 >= self.fenced_turns)
+
         async def release_after_terminal_deadline():
             try:
                 while not backend._original_result_holds:
                     await asyncio.sleep(0.01)
+                if last_fenced:
+                    # No await between here and the restore: the retry's
+                    # re-admission, a retry delay away, captures this bound.
+                    self.store.terminal_timeout_seconds = self.ordinary_bound
                 # The terminal writer started; let its bound expire while blocked.
-                await asyncio.sleep(self.store.terminal_timeout_seconds * 4)
+                await asyncio.sleep(self.BOUND_SECONDS * 4)
             finally:
                 await release()
 
@@ -90,6 +109,10 @@ class BlockedTerminalWrite:
 
     async def join(self):
         await asyncio.gather(*self.release_tasks)
+
+    def terminal_bound(self, owner):
+        """The bound the current turn's terminal journal write captured at admission."""
+        return current_tool_effect_turn(owner).attempt._terminal._registration.timeout
 
 
 async def fence_current_turn(owner, invocation_id):
@@ -166,13 +189,14 @@ async def close(case, *blocked):
 async def test_fenced_claim_free_wake_reaches_cognition_again(native_feature_case_factory):
     """T1: no claim, fenced, re-claimed without a reboot or a second message."""
     case = await recipient(native_feature_case_factory)
-    blocked = BlockedTerminalWrite(case.agent.tool_effect_store)
-    entered = []
+    blocked = BlockedTerminalWrite(case.agent.tool_effect_store, fenced_turns=1)
+    entered, bounds = [], []
 
     @governed
     async def cognition(owner, user_input, *, invocation_id=None, invocation_provenance=None, **kwargs):
         entered.append((invocation_provenance.operation_key, case.task.id in user_input,
                         invocation_provenance.readmission is not None))
+        bounds.append(blocked.terminal_bound(owner))
         if len(entered) == 1:
             await blocked.hold()
             await fence_current_turn(owner, invocation_id)
@@ -192,6 +216,7 @@ async def test_fenced_claim_free_wake_reaches_cognition_again(native_feature_cas
         _handle, delivery = await deliver(case)
         assert entered == [(case.key, True, False), (case.key, True, True)], (
             "the second turn did not reach cognition with the same task and input revision")
+        assert bounds == [blocked.BOUND_SECONDS, blocked.ordinary_bound]
         assert delivery.status == "acknowledged" and delivery.attempts == 2, delivery.last_error
         assert await journal_rows(case) == ([("CLOSED", 0)], [])
         # No new message: one durable event, and the sender's task never failed.
@@ -209,8 +234,8 @@ async def test_fenced_wake_with_only_not_executed_claims_reaches_cognition_again
 ):
     """T2: a claim refused before dispatch is NOT_EXECUTED and does not fence the retry."""
     case = await recipient(native_feature_case_factory)
-    blocked = BlockedTerminalWrite(case.agent.tool_effect_store)
-    entered, effects = [], []
+    blocked = BlockedTerminalWrite(case.agent.tool_effect_store, fenced_turns=1)
+    entered, effects, bounds = [], [], []
 
     def refuse_before_dispatch():
         raise ResourceConflict("registration withdrawn before dispatch")
@@ -222,6 +247,7 @@ async def test_fenced_wake_with_only_not_executed_claims_reaches_cognition_again
     @governed
     async def cognition(owner, user_input, *, invocation_id=None, invocation_provenance=None, **kwargs):
         entered.append(invocation_provenance.operation_key)
+        bounds.append(blocked.terminal_bound(owner))
         if len(entered) == 1:
             with pytest.raises(ResourceConflict):
                 await execute_tool_effect(owner, registration="withdrawn-tool", arguments={},
@@ -234,6 +260,7 @@ async def test_fenced_wake_with_only_not_executed_claims_reaches_cognition_again
     try:
         _handle, delivery = await deliver(case)
         assert entered == [case.key, case.key], "the second turn did not reach cognition"
+        assert bounds == [blocked.BOUND_SECONDS, blocked.ordinary_bound]
         assert delivery.status == "acknowledged" and delivery.attempts == 2, delivery.last_error
         assert effects == []
         assert await journal_rows(case) == ([("CLOSED", 0)], [("NOT_EXECUTED",)])
