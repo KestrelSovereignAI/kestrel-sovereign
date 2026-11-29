@@ -228,8 +228,13 @@ async def test_health_probe_keeps_native_control_before_restart(tmp_path, monkey
     await backend.execute("CREATE TABLE effects(id INTEGER)")
     original = terminal(kind)
     owned = []
-    monkeypatch.setattr(isolated_runtime, "_HEALTH_PROBE_TIMEOUT", 0.02)
-    monkeypatch.setattr(isolated_runtime, "_HEALTH_PROBE_CANCELLATION_GRACE", 0.2)
+    # Only the timeout lane's deadline is meant to pass, and that lane's probe
+    # writes after it acknowledges the cancellation. Every other budget must
+    # outlast a write on a loaded runner: an immediate probe whose INSERT
+    # outran a 20 ms deadline was cancelled inside the write and came back with
+    # that write's own unknown-outcome error, not ``original``.
+    if lane == "timeout":
+        monkeypatch.setattr(isolated_runtime, "_HEALTH_PROBE_TIMEOUT", 0.02)
 
     async def native_health():
         if lane == "timeout":
