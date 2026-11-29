@@ -783,7 +783,7 @@ async def test_lifespan_reaps_phoenix_after_agent_manager_cancellation(
     monkeypatch.setattr(server, "_mount_feature_routers", lambda _app: None)
     monkeypatch.setattr(server, "_unmount_feature_ui_assets", lambda _app: None)
     monkeypatch.setattr(server, "_unmount_feature_routers", lambda _app: None)
-    monkeypatch.setattr(server, "setup_tracing", lambda _app: None)
+    monkeypatch.setattr(server, "setup_tracing", lambda: None)
     monkeypatch.setattr(hf, "instantiate_host_features", lambda **_k: [])
 
     with pytest.raises(asyncio.CancelledError):
@@ -865,7 +865,7 @@ async def test_host_scheduler_startup_failure_rolls_back_loaded_agents(
     )
     monkeypatch.setattr(server, "_mount_feature_ui_assets", lambda _app: None)
     monkeypatch.setattr(server, "_mount_feature_routers", lambda _app: None)
-    monkeypatch.setattr(server, "setup_tracing", lambda _app: None)
+    monkeypatch.setattr(server, "setup_tracing", lambda: None)
     monkeypatch.setattr(hf, "instantiate_host_features", lambda **_k: [])
 
     app = FastAPI()

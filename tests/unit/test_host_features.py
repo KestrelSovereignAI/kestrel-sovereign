@@ -502,7 +502,7 @@ async def test_server_lifespan_wires_and_closes_host_features(
     monkeypatch.setattr(server, "_mount_feature_routers", lambda app: None)
     monkeypatch.setattr(server, "_unmount_feature_ui_assets", lambda app: None)
     monkeypatch.setattr(server, "_unmount_feature_routers", lambda app: None)
-    monkeypatch.setattr(server, "setup_tracing", lambda app: None)
+    monkeypatch.setattr(server, "setup_tracing", lambda: None)
     monkeypatch.setattr(hf, "instantiate_host_features", lambda **k: [feature])
     monkeypatch.setattr(hf, "build_host_context", build_context)
     async def mount_routers(app, features, supplied_ctx):
@@ -660,7 +660,7 @@ async def test_server_retains_control_context_after_optional_mount_failure(
     monkeypatch.setattr(server, "_mount_feature_routers", lambda _app: None)
     monkeypatch.setattr(server, "_unmount_feature_ui_assets", lambda _app: None)
     monkeypatch.setattr(server, "_unmount_feature_routers", lambda _app: None)
-    monkeypatch.setattr(server, "setup_tracing", lambda _app: None)
+    monkeypatch.setattr(server, "setup_tracing", lambda: None)
     monkeypatch.setattr(hf, "instantiate_host_features", lambda **_kwargs: [feature])
     monkeypatch.setattr(hf, "build_host_context", build_context)
     monkeypatch.setattr(hf, "start_host_features", start_features)
@@ -815,7 +815,7 @@ async def test_a_router_that_does_not_mount_unloads_its_host_feature(
     monkeypatch.setattr(server, "_mount_feature_routers", lambda _app: None)
     monkeypatch.setattr(server, "_unmount_feature_ui_assets", lambda _app: None)
     monkeypatch.setattr(server, "_unmount_feature_routers", lambda _app: None)
-    monkeypatch.setattr(server, "setup_tracing", lambda _app: None)
+    monkeypatch.setattr(server, "setup_tracing", lambda: None)
     monkeypatch.setattr(
         hf,
         "instantiate_host_features",

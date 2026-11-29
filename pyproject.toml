@@ -332,11 +332,13 @@ local = [
 # Observability (OpenTelemetry tracing + Prometheus metrics)
 # Prometheus support comes via the SDK's [metrics] extra; the [tracing] extra
 # (OpenInference LLM spans, #2573) is already pulled by the base dependency, so
-# this extra only adds the FastAPI auto-instrumentor + gRPC OTLP exporter on top.
+# this extra only adds the gRPC OTLP exporter on top. HTTP request spans come
+# from FastAPI's native telemetry (telemetry.fastapi_telemetry_config); the
+# contrib FastAPI instrumentor is deliberately absent, because when installed
+# it displaces that path and its request filter (#4278).
 observability = [
     "opentelemetry-api>=1.20.0",
     "opentelemetry-sdk>=1.20.0",
-    "opentelemetry-instrumentation-fastapi>=0.41b0",
     "opentelemetry-exporter-otlp-proto-grpc>=1.20.0",
     "kestrel-sovereign-sdk[metrics]",
 ]

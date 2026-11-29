@@ -37,7 +37,7 @@ def stub_single_startup(monkeypatch, tmp_path, *, backend="postgres"):
     monkeypatch.setattr(server, "_mount_feature_ui_assets", lambda _app: None)
     monkeypatch.setattr(server, "_mount_feature_routers", lambda _app: None)
     monkeypatch.setattr(server, "_complete_deferred_agent_readiness", AsyncMock())
-    monkeypatch.setattr(server, "setup_tracing", lambda _app: None)
+    monkeypatch.setattr(server, "setup_tracing", lambda: None)
     monkeypatch.setattr(host_features, "instantiate_host_features", lambda **kwargs: [])
     monkeypatch.setattr(demo_isolation, "classify_server_mode", lambda _agents: False)
     return server, FastAPI()
