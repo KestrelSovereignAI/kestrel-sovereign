@@ -15,7 +15,7 @@ from kestrel_sovereign.features.paged_text import (
     paged_text_result,
 )
 
-from .adapters import CliAdapterError, GitCliAdapter
+from .adapters import MAX_LOG_COUNT, CliAdapterError, GitCliAdapter
 from .terminal import CliRisk, TerminalExecutionService, redact_secrets
 
 _APPROVAL_TIMEOUT = 300
@@ -193,7 +193,7 @@ class CliFeature(Feature):
 
     @tool(
         name="git_log",
-        description="Read local repository commits via `git log --oneline`, newest first: the latest max_count, or with base_ref and head_ref the commits in base_ref..head_ref (single git refs, no `..`; the tool builds the range). max_count is capped at 100 and bounds a range too; truncated means the range holds more. repo_path: within allowed repo roots (default cwd).",
+        description="Read local repository commits via `git log --oneline`, newest first: the latest max_count, or with base_ref and head_ref the commits in base_ref..head_ref (single git refs, no `..`; the tool builds the range). max_count is capped at 100 and bounds a range too; truncated means the range holds more, and the oldest are left out: read them with head_ref=next_head_ref, <oldest listed sha>^ (first parent only). repo_path: within allowed repo roots (default cwd).",
         category=ToolCategory.DATA_ACCESS,
         command_prefix="!git-log",
     )
@@ -218,18 +218,7 @@ class CliFeature(Feature):
                 f"Read git log for {payload['repo_path']}.",
                 data=payload,
             )
-        confirmation = (
-            f"Read git log {payload['base_ref']}..{payload['head_ref']} "
-            f"for {payload['repo_path']}."
-        )
-        if payload["truncated"]:
-            confirmation += (
-                f" The range holds more than {payload['max_count']} commits: "
-                f"only the newest {payload['max_count']} are listed. Raise "
-                f"max_count (at most 100) or narrow the range with a later "
-                f"base_ref."
-            )
-        return ToolResult.ok(confirmation, data=payload)
+        return ToolResult.ok(_log_range_confirmation(payload), data=payload)
 
     @tool(
         name="git_show_file",
@@ -325,6 +314,38 @@ class CliFeature(Feature):
             subject=f"origin heads matching {payload['pattern']}",
             data=payload,
         )
+
+
+def _log_range_confirmation(payload: dict[str, Any]) -> str:
+    """The ``git_log`` range confirmation. When the range was cut it says
+    which commits are missing, the oldest, and how to read them."""
+    confirmation = (
+        f"Read git log {payload['base_ref']}..{payload['head_ref']} "
+        f"for {payload['repo_path']}."
+    )
+    if not payload["truncated"]:
+        return confirmation
+    count = payload["max_count"]
+    confirmation += (
+        f" The range holds more than {count} commits: only the newest {count} "
+        f"are listed, and the oldest commits in the range are left out."
+    )
+    if count < MAX_LOG_COUNT:
+        confirmation += (
+            f" Raise max_count (at most {MAX_LOG_COUNT}) to list more, or read "
+            f"the next older page:"
+        )
+    else:
+        confirmation += " To read the next older page,"
+    confirmation += (
+        f" call again with the same base_ref and "
+        f"head_ref={payload['next_head_ref']} (next_head_ref), the parent of "
+        f"the oldest commit listed. ^ follows the first parent, so a range "
+        f"with merges is not paged exactly that way; for an overview of the "
+        f"whole range, call git_diff with the same base_ref and head_ref and "
+        f"stat_only."
+    )
+    return confirmation
 
 
 def _diff_subject(payload: dict[str, Any]) -> str:

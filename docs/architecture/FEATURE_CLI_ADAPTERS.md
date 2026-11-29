@@ -276,14 +276,23 @@ and holds the graph to a fixed width. A rename still prints as git's
 patch is the text being read, under `content`.
 
 `git_log` takes the same pair and runs
-`git log --no-show-signature --oneline --decorate <base_ref>..<head_ref> --`,
+`git log --no-show-signature --no-color --oneline --decorate <base_ref>..<head_ref> --`,
 newest first. `--no-show-signature` overrides a repository's
 `log.showSignature`, which would run its `gpg.program` and print lines that
-are not commits. A range is a closed set, so `max_count` (capped at 100)
+are not commits. `--no-color` overrides its `color.ui=always`, which wraps
+each hash in escape codes even into a pipe. A range is a closed set, so `max_count` (capped at 100)
 bounds it the way it bounds the recent-history form, and the adapter asks git
 for one commit more: `truncated` is true when the range holds more commits
-than were listed. A `base_ref` ending in `.` is refused, because composing it
-with `..` would produce `...`, the symmetric difference.
+than were listed. The list is newest first, so the commits a cut range leaves
+out are its oldest. The confirmation says so and gives the next older page:
+call again with the same `base_ref` and `head_ref=<oldest listed sha>^`, the
+parent of the oldest commit listed, which the result also carries as
+`next_head_ref` (null when the range is listed whole). It advises raising
+`max_count` only while `max_count` is under 100. `^` follows the first parent,
+so a range with merges is not paged exactly that way; `git_diff` with the same
+pair and `stat_only` gives an overview of the whole range. A `base_ref` ending
+in `.` is refused, because composing it with `..` would produce `...`, the
+symmetric difference.
 
 ### Origin branch heads
 
@@ -293,9 +302,22 @@ or a caller-supplied URL (`remote` must be `origin`), and that URL must be a
 network URL: `https`, `http`, `ssh` (including the scp-like `user@host:path`
 form) or `git`. A local path or `file://` origin would run `git-upload-pack`
 in a repository the checkout chose, and `<transport>::<address>` runs a remote
-helper, so both are refused. The scheme is compared as written, because git
-matches its own schemes case-sensitively and hands any other spelling
-(`SSH://`) to a `git-remote-<scheme>` helper.
+helper, so both are refused. Git takes a URL for that helper form when `::`
+follows its leading run of scheme characters, an empty run included (`::x`),
+so only that leading `::` is refused. The scheme is compared as written,
+because git matches its own schemes case-sensitively and hands any other
+spelling (`SSH://`) to a `git-remote-<scheme>` helper.
+
+An IPv6 host is written in brackets: `ssh://git@[2001:db8::1]/r.git`,
+`https://[::1]/r.git`, or the scp-like `git@[2001:db8::1]:r.git`. A URL's
+host, bracketed or not, is checked by the URL parser, as any URL host is. The
+scp-like form reads hostname characters only, and in brackets exactly one more
+shape, a plain IPv6 address with no zone index. Git also reads the scp-like
+`[host:port]:path`, an IPv4 address or a zone index (`%en0`) in brackets, and
+passes what the brackets hold to ssh; any such origin is refused with an error
+naming the bracketed scp-like form, and is read once written as an `ssh://`
+URL. As git does, the scp-like form takes its host from the first `@[`, even
+one in the path, or else from a leading `[`.
 
 The network read loads no repository configuration. The URL is read with
 `git config --local`, and `ls-remote` then runs in a fresh, empty scratch

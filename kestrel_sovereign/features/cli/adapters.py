@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import tempfile
@@ -23,13 +24,26 @@ from .terminal import (
 _GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@~^+-]{0,255}$")
 # A ``git ls-remote`` pattern: ref-name characters plus the ``*`` wildcard.
 _GIT_REF_GLOB_RE = re.compile(r"^[A-Za-z0-9*][A-Za-z0-9._/*+-]{0,255}$")
-_MAX_LOG_COUNT = 100
+MAX_LOG_COUNT = 100
 _ORIGIN_REMOTE = "origin"
 # Git's own known-safe protocols (``protocol.allow``), plus ssh's aliases.
 _NETWORK_URL_SCHEMES = frozenset({"https", "http", "ssh", "git", "git+ssh", "ssh+git"})
 # ``[user@]host:path``, git's scp-like ssh form. A host of at least two
 # characters keeps a drive letter (``C:path``) out.
 _SCP_LIKE_URL_RE = re.compile(r"^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9.-]+:\S+$")
+# The scp-like form with a bracketed host, ``user@[address]:path`` (the
+# ``user@`` optional). Git takes the host out of the brackets and runs ssh on
+# it; only a plain IPv6 address is read in this form.
+_SCP_LIKE_BRACKETED_URL_RE = re.compile(
+    r"^(?:[A-Za-z0-9._-]+@)?\[(?P<address>[^\]]*)\]:\S+$"
+)
+_PLAIN_IPV6_RE = re.compile(r"[0-9A-Fa-f:.]+")
+# ``<transport>::<address>``, git's remote-helper form, decided as git's
+# ``transport_get`` does: ``::`` straight after the URL's leading run of scheme
+# characters (the first alphanumeric) runs ``git-remote-<run>``, an empty run
+# included (``::x`` runs ``git-remote-``). A ``::`` anywhere else, such as in a
+# bracketed IPv6 host, is not a helper.
+_REMOTE_HELPER_URL_RE = re.compile(r"^(?:[A-Za-z0-9][A-Za-z0-9+.-]*)?::")
 # ``--stat`` sizes its lines to an 80-column terminal and shortens a long path
 # to ``.../tail``, which a caller cannot pass back as ``path``. An explicit
 # name width of a filesystem's longest path (PATH_MAX is 4096), which a
@@ -256,7 +270,7 @@ class GitCliAdapter(FeatureCliAdapter):
         # The @tool schema now advertises max_count as an integer (SDK 0.29
         # annotation resolution), so the model sends an int; _validate_positive_int
         # remains as the bounds guard (rejects < 1 / non-canonical values).
-        count = min(_validate_positive_int(max_count, "max_count"), _MAX_LOG_COUNT)
+        count = min(_validate_positive_int(max_count, "max_count"), MAX_LOG_COUNT)
         if base_ref or head_ref:
             return await self._log_range(
                 repo_path=repo_path,
@@ -293,9 +307,15 @@ class GitCliAdapter(FeatureCliAdapter):
 
         A range is a closed set, so a caller must be able to tell all of it
         from its newest ``count`` commits: git is asked for one more, and
-        ``truncated`` says whether it had one. ``--no-show-signature``
+        ``truncated`` says whether it had one. The commits a cut range leaves
+        out are its oldest; ``next_head_ref`` is the head of the next older
+        page, ``<oldest listed hash>^`` (the first parent), with the same base,
+        and ``None`` when the range is listed whole. ``--no-show-signature``
         overrides a repository's ``log.showSignature``, which would run its
-        ``gpg.program`` and print lines that are not commits.
+        ``gpg.program`` and print lines that are not commits. ``--no-color``
+        overrides its ``color.ui=always``, which wraps each hash in escape
+        codes even into a pipe, so the hash taken for ``next_head_ref`` is a
+        ref.
         """
         safe_base, safe_head = _validate_git_ref_pair(base_ref, head_ref)
         revision_range = _git_revision_range(safe_base, safe_head)
@@ -304,6 +324,7 @@ class GitCliAdapter(FeatureCliAdapter):
             argv=[
                 "log",
                 "--no-show-signature",
+                "--no-color",
                 "--oneline",
                 "--decorate",
                 "--max-count",
@@ -313,18 +334,24 @@ class GitCliAdapter(FeatureCliAdapter):
             ],
             command_id="git.log",
         )
-        # ``--oneline`` writes each commit as one line ending in "\n"; a
-        # subject is the first paragraph joined into one line.
+        # ``--oneline`` writes each commit as one line ending in "\n", starting
+        # with its abbreviated hash; a subject is the first paragraph joined
+        # into one line, and may hold other line separators (`` ``).
         commits = result.split("\n")
         if commits[-1] == "":
             commits.pop()
+        listed = commits[:count]
+        truncated = len(commits) > count
         return {
             "repo_path": str(_validate_local_repo_path(repo_path)),
             "max_count": count,
             "base_ref": safe_base,
             "head_ref": safe_head,
-            "log": "".join(f"{commit}\n" for commit in commits[:count]),
-            "truncated": len(commits) > count,
+            "log": "".join(f"{commit}\n" for commit in listed),
+            "truncated": truncated,
+            "next_head_ref": (
+                f"{listed[-1].split(' ', 1)[0]}^" if truncated else None
+            ),
         }
 
     async def show_file(
@@ -613,7 +640,10 @@ def _validate_origin_url(url: str) -> str:
 
     A local path or ``file://`` URL runs ``git-upload-pack`` in a repository
     the checkout chose, and ``<transport>::<address>`` runs a remote helper.
-    The refusal does not echo the URL, which may embed a credential.
+    An IPv6 host is read in brackets: a URL's host, bracketed or not, is
+    checked by ``urlsplit``, and the scp-like form has its own check
+    (``_validate_bracketed_scp_like_url``). A refusal does not echo the URL,
+    which may embed a credential.
     """
     refusal = CliAdapterError(
         "origin is not a network remote: only an https, http, ssh or git "
@@ -621,7 +651,7 @@ def _validate_origin_url(url: str) -> str:
     )
     if (
         url.startswith("-")
-        or "::" in url
+        or _REMOTE_HELPER_URL_RE.match(url)
         or any(char.isspace() or not char.isprintable() for char in url)
     ):
         raise refusal
@@ -629,8 +659,9 @@ def _validate_origin_url(url: str) -> str:
         try:
             parts = urlsplit(url)
             parts.port  # a port that is not a number raises ValueError
-        except ValueError as exc:
-            raise refusal from exc
+        except ValueError:
+            # Not chained: urlsplit's message quotes the host or port.
+            raise refusal from None
         hostname = parts.hostname or ""
         # Git matches its built-in schemes case-sensitively and hands any
         # other (``SSH://``) to a ``git-remote-<scheme>`` helper, so the
@@ -643,9 +674,56 @@ def _validate_origin_url(url: str) -> str:
         ):
             raise refusal
         return url
+    # A bracketed host where git's ``host_end`` finds one in a non-URL: at the
+    # start, or at the first ``@[``.
+    if url.startswith("[") or "@[" in url:
+        return _validate_bracketed_scp_like_url(url)
     if _SCP_LIKE_URL_RE.fullmatch(url):
         return url
     raise refusal
+
+
+def _validate_bracketed_scp_like_url(url: str) -> str:
+    """``url`` when it is the scp-like ``user@[<IPv6 address>]:path`` (the
+    ``user@`` optional); any other bracketed scp-like origin is refused by
+    name.
+
+    The scp-like form reads hostname characters only (``_SCP_LIKE_URL_RE``),
+    and in brackets exactly one more shape, a plain IPv6 address. Git also
+    reads ``[host:port]:path``, ``[user@host:port]:path``, an IPv4 address or
+    a zone index (``%en0``) in brackets, and passes what the brackets hold to
+    ssh; those are refused, and each has an ``ssh://`` spelling. The refusal
+    does not echo the URL.
+    """
+    match = _SCP_LIKE_BRACKETED_URL_RE.fullmatch(url)
+    # Git's ``host_end`` opens the host at the first ``@[``, even one in the
+    # path, and only otherwise at a leading ``[``: the brackets read here must
+    # be the ones git takes the host from.
+    git_bracket = url.find("@[") + 1
+    if (
+        match is None
+        or match.start("address") - 1 != git_bracket
+        or not _is_plain_ipv6_address(match.group("address"))
+    ):
+        raise CliAdapterError(
+            "origin uses git's bracketed scp-like form, which is read only as "
+            "git@[2001:db8::1]:path: an optional user of letters, digits, "
+            "'.', '_' or '-' and '@', a plain IPv6 address with no zone index "
+            "in the brackets, then ':' and a path; write any other host as an "
+            "ssh:// URL (ssh://git@host:22/path)"
+        )
+    return url
+
+
+def _is_plain_ipv6_address(address: str) -> bool:
+    """An IPv6 address of hex digits, ``:`` and ``.`` only (no zone index)."""
+    if not _PLAIN_IPV6_RE.fullmatch(address):
+        return False
+    try:
+        ipaddress.IPv6Address(address)
+    except ValueError:
+        return False
+    return True
 
 
 def _validate_git_pathspec(path: str) -> str:

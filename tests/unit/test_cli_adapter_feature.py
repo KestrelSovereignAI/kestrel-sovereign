@@ -983,6 +983,118 @@ async def test_git_log_range_lists_only_the_commits_in_the_range(git_repo, monke
     assert cut.data["log"].splitlines() == whole.data["log"].splitlines()[:1]
     assert cut.data["truncated"] is True
     assert "more than 1 commits" in cut.confirmation
+    # Newest first, so what a cut range leaves out is its oldest commits; the
+    # hint pages toward them, never toward a later base_ref.
+    oldest_listed = cut.data["log"].splitlines()[-1].split(" ", 1)[0]
+    assert cut.data["next_head_ref"] == f"{oldest_listed}^"
+    assert whole.data["next_head_ref"] is None
+    assert "the oldest commits in the range are left out" in cut.confirmation
+    assert "Raise max_count (at most 100)" in cut.confirmation
+    assert (
+        f"call again with the same base_ref and head_ref={oldest_listed}^"
+        in cut.confirmation
+    )
+    assert "^ follows the first parent" in cut.confirmation
+    assert "git_diff" in cut.confirmation and "stat_only" in cut.confirmation
+    assert "later base_ref" not in cut.confirmation
+
+    # Following the hint reads exactly the commit the cut left out.
+    older = await feature.git_log(
+        repo_path=str(git_repo),
+        base_ref="HEAD~2",
+        head_ref=cut.data["next_head_ref"],
+        max_count=1,
+    )
+    assert older.status is ToolResultStatus.OK, older.error
+    assert older.data["log"].splitlines() == whole.data["log"].splitlines()[1:]
+    assert older.data["truncated"] is False
+    assert older.data["next_head_ref"] is None
+
+
+@pytest.mark.asyncio
+async def test_git_log_range_pages_from_the_hash_whatever_the_subject_holds(
+    git_repo, monkeypatch
+):
+    """``--oneline`` ends each commit with "\\n" only; a subject may hold other
+    line separators. Split on those, a newer commit's subject would push the
+    oldest listed commit out and make a subject word the next head_ref."""
+    _allow_repo_root(monkeypatch, git_repo)
+    _git(git_repo, "commit", "--allow-empty", "-m", "third")
+    _git(git_repo, "commit", "--allow-empty", "-m", "fourth main\x0cmain")
+    feature = CliFeature(Mock())
+
+    cut = await feature.git_log(
+        repo_path=str(git_repo), base_ref="HEAD~3", head_ref="HEAD", max_count=2
+    )
+
+    assert cut.status is ToolResultStatus.OK, cut.error
+    newest, oldest_listed = _git(git_repo, "log", "--format=%h", "-2").split()
+    listed = cut.data["log"].split("\n")
+    assert [line.split(" ", 1)[0] for line in listed[:2]] == [newest, oldest_listed]
+    assert listed[0].endswith("fourth main\x0cmain")
+    assert cut.data["truncated"] is True
+    assert cut.data["next_head_ref"] == f"{oldest_listed}^"
+    assert f"head_ref={oldest_listed}^" in cut.confirmation
+    assert "head_ref=main" not in cut.confirmation
+
+
+@pytest.mark.asyncio
+async def test_git_log_range_pages_from_an_uncoloured_hash(git_repo, monkeypatch):
+    """A checkout's ``color.ui=always`` colours ``git log`` even into a pipe,
+    wrapping each hash in escape codes; the range log asks for none, so its
+    next_head_ref is a ref the next call accepts."""
+    _allow_repo_root(monkeypatch, git_repo)
+    _git(git_repo, "commit", "--allow-empty", "-m", "third")
+    _git(git_repo, "config", "color.ui", "always")
+    feature = CliFeature(Mock())
+
+    cut = await feature.git_log(
+        repo_path=str(git_repo), base_ref="HEAD~2", head_ref="HEAD", max_count=1
+    )
+    older = await feature.git_log(
+        repo_path=str(git_repo),
+        base_ref="HEAD~2",
+        head_ref=cut.data["next_head_ref"],
+        max_count=1,
+    )
+
+    assert cut.status is ToolResultStatus.OK, cut.error
+    assert "\x1b" not in cut.data["log"]
+    assert cut.data["next_head_ref"] == f"{_git(git_repo, 'log', '--format=%h', '-1').strip()}^"
+    assert older.status is ToolResultStatus.OK, older.error
+    assert older.data["log"].split(" ", 1)[0] == (
+        _git(git_repo, "log", "--format=%h", "-1", "HEAD~1").strip()
+    )
+    assert older.data["truncated"] is False
+
+
+@pytest.mark.asyncio
+async def test_git_log_range_cut_at_the_cap_does_not_advise_raising_max_count(
+    tmp_path, monkeypatch
+):
+    """At the 100-commit cap raising max_count lists nothing more: the hint
+    gives only the next older page, from the oldest commit listed."""
+    _allow_repo_root(monkeypatch, tmp_path)
+    lines = "".join(f"c{index:03d} commit {index}\n" for index in range(101))
+    feature = CliFeature(Mock())
+    feature.adapters["git"] = GitCliAdapter(FakeTerminal([_result(stdout=lines)]))  # type: ignore[arg-type]
+
+    result = await feature.git_log(
+        repo_path=str(tmp_path), base_ref="main", head_ref="topic", max_count=100
+    )
+
+    assert result.status is ToolResultStatus.OK, result.error
+    assert result.data["truncated"] is True
+    assert result.data["log"].splitlines()[-1] == "c099 commit 99"
+    assert result.data["next_head_ref"] == "c099^"
+    assert "more than 100 commits" in result.confirmation
+    assert "the oldest commits in the range are left out" in result.confirmation
+    assert "max_count" not in result.confirmation
+    assert (
+        "To read the next older page, call again with the same base_ref and "
+        "head_ref=c099^" in result.confirmation
+    )
+    assert "^ follows the first parent" in result.confirmation
 
 
 def _commit_with_a_signature_header(repo, message: str) -> str:
@@ -1044,12 +1156,14 @@ async def test_git_log_range_builds_the_range_from_two_refs(tmp_path, monkeypatc
     )
 
     assert terminal.requests[0].argv == _git_prefix(tmp_path) + [
-        "log", "--no-show-signature", "--oneline", "--decorate", "--max-count", "101",
+        "log", "--no-show-signature", "--no-color", "--oneline", "--decorate",
+        "--max-count", "101",
         "ee7fb1c..209ffecf", "--",
     ]
     assert parsed["max_count"] == 100
     assert parsed["log"] == "b2 second\nb1 first\n"
     assert parsed["truncated"] is False
+    assert parsed["next_head_ref"] is None
 
 
 # --- #4236: git_remote_heads (configured origin only) ------------------------
@@ -1238,10 +1352,58 @@ async def test_git_remote_heads_passes_a_token_bearing_origin_to_git_unredacted(
         "git://git.example.com/r.git",
         "git@github.com:o/r.git",
         "github.com:o/r.git",
+        # An IPv6 host in brackets: its ``::`` is not git's helper form.
+        "ssh://git@[2001:db8::1]/r.git",
+        "ssh://git@[2001:db8::1]:2222/r.git",
+        "https://[::1]/r.git",
+        "https://[::1]:8443/r.git",
+        "https://[2001:DB8::1]/r.git",
+        "git@[::1]:o/r.git",
+        "[2001:db8::1]:o/r.git",
+        # Git takes the host from the first ``@[``: here, the user's.
+        "git@[::1]:o/r@[x]",
+        # ``::`` after a user, not straight after the leading scheme-character
+        # run: git reads this as ssh to github.com, path ``:o/r.git``.
+        "git@github.com::o/r.git",
     ],
 )
 def test_origin_url_accepts_network_urls(url):
     assert _validate_origin_url(url) == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # Git's own bracketed forms, read here only for a plain IPv6 address.
+        "[git@github.com:22]:o/r.git",
+        "[github.com]:o/r.git",
+        "git@[192.0.2.1]:o/r.git",
+        "git@[fe80::1%en0]:o/r.git",
+        "git@[not-an-address]:o/r.git",
+        "git@[]:o/r.git",
+        # Bracketed, but not the whole form.
+        "git@[::1]",
+        "git@[::1]:",
+        "git@[::1]x:o/r.git",
+        "git@[::1:o/r.git",
+        # A user git reads (ssh gets ``a+b@::1``) but this form does not.
+        "a+b@[::1]:o/r.git",
+        # Git takes the host from the first ``@[``, here in the path: it
+        # reads no bracketed IPv6 host ("no path specified").
+        "[::1]:o/r@[x]",
+        "git@github.com:dir@[x]",
+    ],
+)
+def test_origin_url_refuses_other_bracketed_scp_like_forms_by_name(url):
+    """A bracketed scp-like origin is read, or refused with an error naming
+    the form; it is never left to fall through as an unrecognised origin."""
+    with pytest.raises(CliAdapterError, match="bracketed scp-like form") as refused:
+        _validate_origin_url(url)
+    message = str(refused.value)
+    assert "plain IPv6 address with no zone index" in message
+    assert "then ':' and a path" in message
+    assert "write any other host as an ssh:// URL" in message
+    assert url not in message  # a URL may embed a credential
 
 
 @pytest.mark.parametrize(
@@ -1255,6 +1417,10 @@ def test_origin_url_accepts_network_urls(url):
         "ext::sh -c touch% /tmp/pwned",
         "fd::3",
         "https::github.com/o/r.git",
+        # ``::`` straight after the leading run of scheme characters, empty
+        # included, runs ``git-remote-<run>``.
+        "github.com::o/r.git",
+        "::o/r.git",
         "-oProxyCommand=touch",
         "-lroot@github.com:o/r.git",
         "ssh://-oProxyCommand=touch/r.git",
@@ -1265,6 +1431,8 @@ def test_origin_url_accepts_network_urls(url):
         "https://example.com/r .git",
         "https://example.com/r\n.git",
         "https://[broken/r.git",
+        # Brackets before the host: urlsplit refuses it (3.11.14 and 3.14).
+        "ssh://[::1]@github.com/r.git",
         "ssh://git@github.com:notaport/o/r.git",
         # Git matches its schemes case-sensitively: these reach a
         # ``git-remote-<Scheme>`` helper, not its own transport.
@@ -1277,13 +1445,23 @@ def test_origin_url_refuses_local_paths_helpers_and_option_shapes(url):
     with pytest.raises(CliAdapterError, match="not a network remote") as refused:
         _validate_origin_url(url)
     assert url not in str(refused.value)  # a URL may embed a credential
+    # Not chained to urlsplit's error, whose message quotes the host or port.
+    assert refused.value.__cause__ is None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "origin", ["../hostile-remote.git", "ext::sh -c touch% /tmp/pwned", "file:///tmp/x"]
+    ("origin", "refusal"),
+    [
+        ("../hostile-remote.git", "not a network remote"),
+        ("ext::sh -c touch% /tmp/pwned", "not a network remote"),
+        ("file:///tmp/x", "not a network remote"),
+        ("[git@github.com:22]:o/r.git", "bracketed scp-like form"),
+    ],
 )
-async def test_git_remote_heads_refuses_a_non_network_origin(git_repo, monkeypatch, origin):
+async def test_git_remote_heads_refuses_a_non_network_origin(
+    git_repo, monkeypatch, origin, refusal
+):
     """The refusal comes from the real repository's real config, and ls-remote
     never runs: the only git command is the config read."""
     _allow_repo_root(monkeypatch, git_repo)
@@ -1298,7 +1476,7 @@ async def test_git_remote_heads_refuses_a_non_network_origin(git_repo, monkeypat
 
     adapter = GitCliAdapter(RecordingTerminal())  # type: ignore[arg-type]
 
-    with pytest.raises(CliAdapterError, match="not a network remote"):
+    with pytest.raises(CliAdapterError, match=refusal):
         await adapter.remote_heads(repo_path=str(git_repo), pattern="*")
     assert [request.argv[-1] for request in seen] == ["remote.origin.url"]
 
@@ -1395,6 +1573,13 @@ def _recording_script(path: Path, body: str) -> Path:
         (
             "ssh://git@example.invalid:2222/o/r.git",
             ["-p", "2222", "git@example.invalid"],
+            "git-upload-pack '/o/r.git'",
+        ),
+        # An IPv6 host: git takes it out of the brackets, in either form.
+        ("git@[2001:db8::1]:o/r.git", ["git@2001:db8::1"], "git-upload-pack 'o/r.git'"),
+        (
+            "ssh://git@[2001:db8::1]:2222/o/r.git",
+            ["-p", "2222", "git@2001:db8::1"],
             "git-upload-pack '/o/r.git'",
         ),
     ],
