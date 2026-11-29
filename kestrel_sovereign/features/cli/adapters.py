@@ -98,7 +98,7 @@ _NETWORK_GIT_SSH_COMMAND = "ssh -o BatchMode=yes"
 # Every git command the adapter runs starts ``git <_GIT_HARDENING_ARGS>``; only
 # ``_run_git`` builds an argv. A command-line ``-c`` outranks every config file.
 # What this prefix and the refusal below establish against a checkout's config
-# (F120, #4269), and all they claim:
+# (F120, #4269, #4274), and all they claim:
 #
 # - ``core.fsmonitor`` is empty, so git runs no fsmonitor hook when it
 #   refreshes the index (status, diff).
@@ -110,6 +110,11 @@ _NETWORK_GIT_SSH_COMMAND = "ssh -o BatchMode=yes"
 #   empty program.
 # - A read of the working tree is refused when the repository's effective config
 #   defines a filter driver program (``_refuse_configured_filter_drivers``).
+# - Git colours no read's output (#4274). ``color.ui``, the default of every
+#   ``color.<command>`` key, is never, and so are ``color.status`` and
+#   ``color.diff``, which outrank it for ``status`` and for ``diff``, ``log``
+#   and ``show``. A key set to ``always`` colours output even into a pipe, and
+#   ``status`` takes no ``--no-color``.
 #
 # This is not a claim that no governed read runs a program a checkout chose.
 # Open, known exceptions: #4270 (``core.worktree`` moves a working-tree read
@@ -117,7 +122,7 @@ _NETWORK_GIT_SSH_COMMAND = "ssh -o BatchMode=yes"
 # ``remote.<name>.uploadpack``) and #4272 (``git_show_file`` of a gitlink runs
 # ``diff.<driver>.textconv``).
 #
-# The prefix's other entries are outside that claim. ``core.hooksPath`` points
+# The prefix's other entries are outside these claims. ``core.hooksPath`` points
 # at nothing; ``core.sshCommand`` is empty (see ``_NETWORK_GIT_SSH_COMMAND``);
 # ``diff.external`` is empty (``diff`` also passes ``--no-ext-diff`` and the
 # environment sets ``GIT_EXTERNAL_DIFF`` empty); ``diff.submodule=short`` shows
@@ -126,6 +131,9 @@ _NETWORK_GIT_SSH_COMMAND = "ssh -o BatchMode=yes"
 # sets ``GIT_PAGER=cat`` for git and the git it starts, and
 # ``--no-optional-locks`` keeps a read from writing the index.
 _GIT_HARDENING_ARGS = (
+    "-c", "color.diff=never",
+    "-c", "color.status=never",
+    "-c", "color.ui=never",
     "-c", "core.fsmonitor=",
     "-c", "core.hooksPath=/dev/null",
     "-c", "core.sshCommand=",
@@ -142,8 +150,8 @@ _GIT_HARDENING_ARGS = (
 )
 # The start of every ``log`` form. ``--no-show-signature`` overrides a
 # repository's ``log.showSignature`` (see above), which would also print lines
-# that are not commits. ``--no-color`` overrides its ``color.ui=always``, which
-# wraps each hash in escape codes even into a pipe.
+# that are not commits. ``--no-color`` keeps each hash uncoloured, as the
+# prefix's ``color.*=never`` also does.
 _GIT_LOG_ARGS = ("log", "--no-show-signature", "--no-color", "--oneline", "--decorate")
 # The options of a read of the working tree (``status``, and ``diff`` without a
 # ref pair), after the subcommand. Git otherwise runs ``git status`` inside each
