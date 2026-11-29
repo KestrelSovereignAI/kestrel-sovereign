@@ -15,10 +15,10 @@ import sys
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from datetime import datetime, timezone
 from functools import wraps
-from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, Mapping, TypeVar
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Iterator, Mapping, TypeVar
 from urllib.parse import quote, unquote_to_bytes
 
 from kestrel_sovereign._async_ownership import await_owned_task
@@ -39,6 +39,9 @@ from kestrel_sovereign.execution_custody import (
     require_execution_work,
 )
 from kestrel_sovereign.turn_scope import turn_scoped
+
+if TYPE_CHECKING:
+    from kestrel_sovereign.tool_effect_store import ClaimFreeReadmission
 
 MAX_INVOCATION_ID_LENGTH = 256
 MAX_PROVENANCE_LOCATOR_BYTES = 8192
@@ -99,6 +102,10 @@ class InvocationProvenance:
     received_at: str
     input_digest: str | None = None
     operation_key: str | None = None
+    # Host-minted, single-use authority to re-admit this input's journal key
+    # after a fenced attempt (#4091). Only the durable A2A cognition route
+    # attaches it; ``request_provenance`` cannot.
+    readmission: ClaimFreeReadmission | None = dataclass_field(default=None, compare=False, repr=False)
 
 
 _current_invocation_provenance: ContextVar[InvocationProvenance | None] = ContextVar(

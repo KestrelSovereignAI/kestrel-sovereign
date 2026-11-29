@@ -205,7 +205,8 @@ async def _open_journal_turn(owner, arguments, route):
             turn = await admit_tool_effect_turn(owner, namespace=_operation_namespace(),
                 client_key=(provenance.operation_key if provenance is not None
                             and provenance.operation_key is not None else invocation_id),
-                request=request, invocation_id=invocation_id)
+                request=request, invocation_id=invocation_id,
+                readmission=provenance.readmission if provenance is not None else None)
         if turn is not None:
             turn.generation = generation
     elif turn is not None:
