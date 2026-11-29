@@ -2720,13 +2720,13 @@ class SignalDispatcher:
             if (
                 delivery is not None
                 and delivery.status == RETRY
-                and consumer_id == DURABLE_COGNITION_CONSUMER_ID
                 and consumer_id in self._started_durable_cognition_consumers
             ):
                 # The provider may already have advanced after the initial
                 # durable admission. Wake the dispatcher-owned scanner from
                 # the row's persisted deadline so a later cognition NACK does
-                # not depend on an imaginary provider redelivery.
+                # not depend on an imaginary provider redelivery. One rule for
+                # every started consumer, channel and A2A alike (#4279).
                 next_attempt = delivery.next_attempt_at or datetime.now(timezone.utc)
                 self._schedule_durable_cognition_drain(
                     consumer_id,
