@@ -31,13 +31,18 @@ projects from ``STRATEGY.yaml`` are ``strategy_decision``, and the decisions
 ``schema_router`` extracts from conversation, whose graph row is the original,
 keep ``decision``. :func:`apply_seed_v2` moves a database seeded before the
 split across it.
+
+Architect ruling rv-4156-1 (#4156) corrected ``action_item``'s retire
+behaviour. Like ``decision`` it is a graph original owned by core, so editing
+the graph is routing it to its canonical home: it is superseded in place.
+:func:`apply_seed_v3` moves a database seeded before the correction.
 """
 
 from __future__ import annotations
 
 import importlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -47,13 +52,17 @@ TABLE = "node_type_registry"
 #: ``schema_backfills`` marker of the one-time seeding of :data:`SEED_ENTRIES`.
 #: It registers this release's seeds in a database that has none. A database
 #: seeded by an earlier release is brought forward by a later marker's
-#: migration instead (:data:`SEED_V2_MARKER`); seeding never overwrites an
-#: entry that is already registered.
+#: migration instead (:data:`SEED_V2_MARKER`, :data:`SEED_V3_MARKER`); seeding
+#: never overwrites an entry that is already registered.
 SEED_MARKER = "node_type_registry_seed_v1"
 
 #: ``schema_backfills`` marker of :func:`apply_seed_v2`, the migration that
 #: splits ``decision`` (rv-4244-1 §3).
 SEED_V2_MARKER = "node_type_registry_seed_v2"
+
+#: ``schema_backfills`` marker of :func:`apply_seed_v3`, the migration that
+#: supersedes ``action_item`` in place (rv-4156-1).
+SEED_V3_MARKER = "node_type_registry_seed_v3"
 
 #: The ``owning_feature`` of a type written by core code rather than by a
 #: feature package. Core cannot be unloaded.
@@ -62,6 +71,10 @@ CORE_OWNER = "core"
 #: A decision ``schema_router`` extracts from a user message. Its graph row is
 #: the original (rv-4244-1).
 DECISION_NODE_TYPE = "decision"
+
+#: An action item ``schema_router`` extracts from a user message. Its graph row
+#: is the original (rv-4156-1).
+ACTION_ITEM_NODE_TYPE = "action_item"
 
 #: The graph copy of a ``STRATEGY.yaml`` decision, which strategic memory's
 #: ``decision_index`` projects. Typed ``decision`` before rv-4244-1.
@@ -335,6 +348,23 @@ def _strategy_ledger_row(node_type: str, section: str) -> NodeTypeEntry:
     )
 
 
+#: ``action_item`` exactly as :data:`SEED_MARKER` registered it, and
+#: :data:`SEED_V2_MARKER` left it, before rv-4156-1: retired only by its owning
+#: feature, a mode for permission resolution, not a home. The only stored
+#: ``action_item`` entry :func:`apply_seed_v3` replaces.
+SEED_V2_ACTION_ITEM = NodeTypeEntry(
+    node_type=ACTION_ITEM_NODE_TYPE,
+    owning_feature=CORE_OWNER,
+    canonical_home=CanonicalHome.GRAPH,
+    canonical_location="graph_nodes",
+    writer=("kestrel_sovereign.storage.schema_router",),
+    property_schema=None,
+    retire_behaviour=RetireBehaviour.OWNING_FEATURE,
+    retention=LifecyclePolicy.OWNING_FEATURE,
+    decay=LifecyclePolicy.OWNING_FEATURE,
+    is_projection=False,
+)
+
 #: The entries database initialization registers, per rv-4135-1's Types (d)
 #: table. The ruled types come first. The rest are every type the census finds
 #: an in-tree writer for, with the owner it identifies; the census test fails
@@ -408,7 +438,10 @@ SEED_ENTRIES: Tuple[NodeTypeEntry, ...] = (
         ),
     ),
     _graph_original("SovereignAgent", CORE_OWNER, ("kestrel_sovereign.kestrel_agent",)),
-    _graph_original("action_item", CORE_OWNER, ("kestrel_sovereign.storage.schema_router",)),
+    # A graph original that shares its writer and home with ``decision``, so
+    # it is superseded in place, as ``mark_superseded`` does (rv-4156-1). Only
+    # the retire behaviour changed from the v2 seed.
+    replace(SEED_V2_ACTION_ITEM, retire_behaviour=RetireBehaviour.GRAPH_SUPERSEDE),
     # An extracted claim with a confidence, not a candidate for governance
     # (rv-4244-1). ``mark_superseded`` supersedes it in place. No retention
     # sweep or decay reads it: it is kept until it is erased.
@@ -595,12 +628,20 @@ SEED_V1_DECISION = NodeTypeEntry(
 _SEED_V2_PAGE = 500
 
 
-class SeedV2Refused(RuntimeError):
-    """The v2 seed migration found a registry it will not change.
+class SeedMigrationRefused(RuntimeError):
+    """A seed migration found a registry it will not change.
 
     Raised before it writes anything, so the database is left as it was and
     the migration is tried again at the next open.
     """
+
+
+class SeedV2Refused(SeedMigrationRefused):
+    """The v2 seed migration found a registry it will not change."""
+
+
+class SeedV3Refused(SeedMigrationRefused):
+    """The v3 seed migration found a registry it will not change."""
 
 
 @dataclass(frozen=True)
@@ -619,6 +660,11 @@ class SeedV2Report:
     #: earlier, interrupted run already had.
     decision_entry_replaced: bool
 
+    @property
+    def needs_attention(self) -> bool:
+        """Whether an operator should look: a row was left that looks projected."""
+        return bool(self.id_shape_mismatches)
+
     def describe(self) -> str:
         return (
             f"retyped {self.retyped} projected decision row(s) to "
@@ -634,12 +680,14 @@ def _seeded(node_type: str) -> NodeTypeEntry:
     return next(entry for entry in SEED_ENTRIES if entry.node_type == node_type)
 
 
-async def _stored_entry_or_refuse(db, node_type: str) -> Optional[NodeTypeEntry]:
+async def _stored_entry_or_refuse(
+    db, node_type: str, marker: str, refusal: type[SeedMigrationRefused]
+) -> Optional[NodeTypeEntry]:
     try:
         return await get_node_type(db, node_type)
     except (ValueError, TypeError) as error:
-        raise SeedV2Refused(
-            f"{SEED_V2_MARKER}: the stored {node_type!r} entry is not a valid "
+        raise refusal(
+            f"{marker}: the stored {node_type!r} entry is not a valid "
             f"registry entry ({error}); nothing was changed"
         ) from error
 
@@ -704,7 +752,9 @@ async def apply_seed_v2(db) -> SeedV2Report:
     """
     decision_v2 = _seeded(DECISION_NODE_TYPE)
     strategy_v2 = _seeded(STRATEGY_DECISION_NODE_TYPE)
-    stored_decision = await _stored_entry_or_refuse(db, DECISION_NODE_TYPE)
+    stored_decision = await _stored_entry_or_refuse(
+        db, DECISION_NODE_TYPE, SEED_V2_MARKER, SeedV2Refused
+    )
     if stored_decision not in (SEED_V1_DECISION, decision_v2):
         raise SeedV2Refused(
             f"{SEED_V2_MARKER}: the stored {DECISION_NODE_TYPE!r} entry is neither "
@@ -712,7 +762,9 @@ async def apply_seed_v2(db) -> SeedV2Report:
             f"retyped. Stored: {stored_decision.to_dict() if stored_decision else None}; "
             f"v1 seed: {SEED_V1_DECISION.to_dict()}; v2 seed: {decision_v2.to_dict()}"
         )
-    stored_strategy = await _stored_entry_or_refuse(db, STRATEGY_DECISION_NODE_TYPE)
+    stored_strategy = await _stored_entry_or_refuse(
+        db, STRATEGY_DECISION_NODE_TYPE, SEED_V2_MARKER, SeedV2Refused
+    )
     if stored_strategy not in (None, strategy_v2):
         raise SeedV2Refused(
             f"{SEED_V2_MARKER}: {STRATEGY_DECISION_NODE_TYPE!r} is already registered "
@@ -761,6 +813,56 @@ async def apply_seed_v2(db) -> SeedV2Report:
         id_shape_mismatches=mismatches,
         decision_entry_replaced=decision_entry_replaced,
     )
+
+
+@dataclass(frozen=True)
+class SeedV3Report:
+    """What :func:`apply_seed_v3` did (rv-4156-1)."""
+
+    #: Whether this run replaced the v2 ``action_item`` entry. False when the
+    #: stored entry was already the v3 one.
+    action_item_entry_replaced: bool
+
+    @property
+    def needs_attention(self) -> bool:
+        return False
+
+    def describe(self) -> str:
+        if not self.action_item_entry_replaced:
+            return f"the {ACTION_ITEM_NODE_TYPE} entry was already the v3 entry"
+        return (
+            f"the {ACTION_ITEM_NODE_TYPE} entry was replaced: it retires "
+            f"{RetireBehaviour.GRAPH_SUPERSEDE.value}, not "
+            f"{RetireBehaviour.OWNING_FEATURE.value}"
+        )
+
+
+async def apply_seed_v3(db) -> SeedV3Report:
+    """Supersede ``action_item`` in place in a database seeded before rv-4156-1.
+
+    Replaces the stored ``action_item`` entry with the seeded one when it is
+    :data:`SEED_V2_ACTION_ITEM`; the two differ in their retire behaviour
+    only. No graph row changes, and no other entry. It is one write, so an
+    interrupted run either made it or did not, and a completed run changes
+    nothing when run again. Any other stored ``action_item`` entry, an absent
+    one included, stops the migration before it writes, with
+    :class:`SeedV3Refused`.
+    """
+    action_item_v3 = _seeded(ACTION_ITEM_NODE_TYPE)
+    stored = await _stored_entry_or_refuse(
+        db, ACTION_ITEM_NODE_TYPE, SEED_V3_MARKER, SeedV3Refused
+    )
+    if stored not in (SEED_V2_ACTION_ITEM, action_item_v3):
+        raise SeedV3Refused(
+            f"{SEED_V3_MARKER}: the stored {ACTION_ITEM_NODE_TYPE!r} entry is "
+            f"neither the v2 seed nor the v3 one, so it is not replaced. Stored: "
+            f"{stored.to_dict() if stored else None}; v2 seed: "
+            f"{SEED_V2_ACTION_ITEM.to_dict()}; v3 seed: {action_item_v3.to_dict()}"
+        )
+    replaced = stored == SEED_V2_ACTION_ITEM
+    if replaced:
+        await _replace_entry(db, action_item_v3)
+    return SeedV3Report(action_item_entry_replaced=replaced)
 
 
 @dataclass(frozen=True)

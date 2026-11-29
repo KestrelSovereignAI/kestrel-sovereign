@@ -204,9 +204,18 @@ def _delay_rollbacks_of(monkeypatch, backend: SQLiteBackend, seconds: float):
 
 
 async def _rollback_drained(backend: SQLiteBackend) -> None:
+    """Wait until a handed-off rollback has ended and been reported.
+
+    The drain clears ``_cancelled_write_drain`` in its last step, and the
+    transaction's report is a done-callback of the drain, which the loop runs
+    one iteration later. A caller woken in that same iteration would read the
+    log before the warning was written, so the helper yields once more.
+    """
+
     async with asyncio.timeout(10):
         while backend._cancelled_write_drain is not None:
             await asyncio.sleep(0.01)
+    await asyncio.sleep(0)
 
 
 def _file_is_locked(path: str) -> bool:
@@ -306,8 +315,6 @@ async def test_a_quickly_cancelled_transaction_with_a_quick_rollback_logs_nothin
         with pytest.raises(asyncio.CancelledError):
             await holder
         await _rollback_drained(backend)
-        # The report runs as a done-callback of the rollback; let it run.
-        await asyncio.sleep(0)
         assert _transaction_warnings(caplog) == []
     finally:
         await backend.close()
@@ -346,7 +353,6 @@ async def test_a_transaction_cancelled_waiting_for_the_slot_names_its_rollback(
         await asyncio.sleep(0.1)
         holder.rollback()
         await _rollback_drained(backend)
-        await asyncio.sleep(0)
 
         (match,) = _slow_transactions(caplog).values()
         assert match["task"] == "cancelled-waiter"
@@ -470,8 +476,6 @@ async def test_failed_handed_off_rollback_is_not_reported_as_released(
         with pytest.raises(asyncio.CancelledError):
             await holder
         await _rollback_drained(backend)
-        # The report runs as a done-callback of the drain; let it run.
-        await asyncio.sleep(0)
         assert backend._cancelled_write_drain_error is not None
         assert _file_is_locked(path)
 

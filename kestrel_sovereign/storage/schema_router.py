@@ -34,7 +34,11 @@ from kestrel_sovereign.execution_custody import is_execution_control_error
 
 from .associative_linker import LinkedConcept
 from .async_graph_store import AsyncGraphStore, GraphNode
-from .node_type_registry import DECISION_NODE_TYPE, STRATEGY_DECISION_NODE_TYPE
+from .node_type_registry import (
+    ACTION_ITEM_NODE_TYPE,
+    DECISION_NODE_TYPE,
+    STRATEGY_DECISION_NODE_TYPE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,8 +46,6 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 # Constants
 # =============================================================================
-
-ACTION_ITEM_NODE_TYPE = "action_item"
 
 ACTION_ITEM_STATUSES = ("pending", "done", "cancelled")
 
