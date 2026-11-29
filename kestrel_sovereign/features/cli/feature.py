@@ -15,7 +15,7 @@ from kestrel_sovereign.features.paged_text import (
     paged_text_result,
 )
 
-from .adapters import CliAdapterError, GitCliAdapter
+from .adapters import MAX_LOG_COUNT, CliAdapterError, GitCliAdapter
 from .terminal import CliRisk, TerminalExecutionService, redact_secrets
 
 _APPROVAL_TIMEOUT = 300
@@ -152,7 +152,7 @@ class CliFeature(Feature):
 
     @tool(
         name="git_diff",
-        description="Read local repository diff via `git diff`. ref: single git ref, no ranges/`..`; path: repo-relative pathspec (no leading `/` or `..`); repo_path: within allowed repo roots (default cwd).",
+        description="Read local repository diff via `git diff`, paged. With base_ref and head_ref, the diff of those two commits; otherwise ref (default: the index) against the working tree. ref, base_ref, head_ref: single git refs, no ranges/`..`; not ref with the pair. stat_only: list the changed files (`--stat --summary`). path: repo-relative pathspec (no leading `/` or `..`); repo_path: within allowed repo roots (default cwd). Paged like git_show_file: offset and limit in characters; read on from next_offset (null at the end).",
         category=ToolCategory.DATA_ACCESS,
         command_prefix="!git-diff",
     )
@@ -161,38 +161,64 @@ class CliFeature(Feature):
         ref: str = "",
         path: str = "",
         repo_path: str = ".",
+        base_ref: str = "",
+        head_ref: str = "",
+        stat_only: bool = False,
+        offset: int = 0,
+        limit: Optional[int] = None,
     ) -> ToolResult:
+        try:
+            page = page_request(offset, limit)
+        except PageRequestError as exc:
+            return ToolResult.failed(error=str(exc))
         try:
             payload = await self.adapters["git"].diff(
                 repo_path=repo_path,
                 ref=ref,
                 path=path,
+                base_ref=base_ref,
+                head_ref=head_ref,
+                stat_only=stat_only,
             )
         except (CliAdapterError, ValueError) as exc:
             return ToolResult.failed(error=str(exc))
-        return ToolResult.ok(
-            f"Read git diff for {payload['repo_path']}.",
+        diff = payload.pop("diff")
+        return paged_text_result(
+            diff,
+            page,
+            tool_name="git_diff",
+            subject=_diff_subject(payload),
             data=payload,
         )
 
     @tool(
         name="git_log",
-        description="Read recent local repository commits via `git log`. max_count is capped at 100; repo_path: within allowed repo roots (default cwd).",
+        description="Read local repository commits via `git log --oneline`, newest first: the latest max_count, or with base_ref and head_ref the commits in base_ref..head_ref (single git refs, no `..`; the tool builds the range). max_count is capped at 100 and bounds a range too; truncated means the range holds more, and the oldest are left out: read them with head_ref=next_head_ref, <oldest listed sha>^ (first parent only). repo_path: within allowed repo roots (default cwd).",
         category=ToolCategory.DATA_ACCESS,
         command_prefix="!git-log",
     )
-    async def git_log(self, max_count: int = 20, repo_path: str = ".") -> ToolResult:
+    async def git_log(
+        self,
+        max_count: int = 20,
+        repo_path: str = ".",
+        base_ref: str = "",
+        head_ref: str = "",
+    ) -> ToolResult:
         try:
             payload = await self.adapters["git"].log(
                 repo_path=repo_path,
                 max_count=max_count,
+                base_ref=base_ref,
+                head_ref=head_ref,
             )
         except (CliAdapterError, ValueError) as exc:
             return ToolResult.failed(error=str(exc))
-        return ToolResult.ok(
-            f"Read git log for {payload['repo_path']}.",
-            data=payload,
-        )
+        if "base_ref" not in payload:
+            return ToolResult.ok(
+                f"Read git log for {payload['repo_path']}.",
+                data=payload,
+            )
+        return ToolResult.ok(_log_range_confirmation(payload), data=payload)
 
     @tool(
         name="git_show_file",
@@ -253,6 +279,86 @@ class CliFeature(Feature):
             f"Read git merge-base for {payload['repo_path']}.",
             data=payload,
         )
+
+    @tool(
+        name="git_remote_heads",
+        description="Read the branch heads on the repository's configured origin via `git ls-remote --heads`, one sha and ref per line. pattern: a plain ref glob (ref-name characters and `*`, e.g. `issue-42-*`). remote: `origin` only, never another remote or a URL; origin must be an https, http, ssh or git URL. repo_path: within allowed repo roots (default cwd). Paged like git_show_file: offset and limit in characters; read on from next_offset (null at the end).",
+        category=ToolCategory.DATA_ACCESS,
+        command_prefix="!git-remote-heads",
+    )
+    async def git_remote_heads(
+        self,
+        pattern: str,
+        repo_path: str = ".",
+        remote: str = "origin",
+        offset: int = 0,
+        limit: Optional[int] = None,
+    ) -> ToolResult:
+        try:
+            page = page_request(offset, limit)
+        except PageRequestError as exc:
+            return ToolResult.failed(error=str(exc))
+        try:
+            payload = await self.adapters["git"].remote_heads(
+                repo_path=repo_path,
+                pattern=pattern,
+                remote=remote,
+            )
+        except (CliAdapterError, ValueError) as exc:
+            return ToolResult.failed(error=str(exc))
+        heads = payload.pop("heads")
+        return paged_text_result(
+            heads,
+            page,
+            tool_name="git_remote_heads",
+            subject=f"origin heads matching {payload['pattern']}",
+            data=payload,
+        )
+
+
+def _log_range_confirmation(payload: dict[str, Any]) -> str:
+    """The ``git_log`` range confirmation. When the range was cut it says
+    which commits are missing, the oldest, and how to read them."""
+    confirmation = (
+        f"Read git log {payload['base_ref']}..{payload['head_ref']} "
+        f"for {payload['repo_path']}."
+    )
+    if not payload["truncated"]:
+        return confirmation
+    count = payload["max_count"]
+    confirmation += (
+        f" The range holds more than {count} commits: only the newest {count} "
+        f"are listed, and the oldest commits in the range are left out."
+    )
+    if count < MAX_LOG_COUNT:
+        confirmation += (
+            f" Raise max_count (at most {MAX_LOG_COUNT}) to list more, or read "
+            f"the next older page:"
+        )
+    else:
+        confirmation += " To read the next older page,"
+    confirmation += (
+        f" call again with the same base_ref and "
+        f"head_ref={payload['next_head_ref']} (next_head_ref), the parent of "
+        f"the oldest commit listed. ^ follows the first parent, so a range "
+        f"with merges is not paged exactly that way; for an overview of the "
+        f"whole range, call git_diff with the same base_ref and head_ref and "
+        f"stat_only."
+    )
+    return confirmation
+
+
+def _diff_subject(payload: dict[str, Any]) -> str:
+    """What a ``git_diff`` read compares, for its paged-read messages."""
+    if payload["base_ref"]:
+        compared = f"{payload['base_ref']} to {payload['head_ref']}"
+    elif payload["ref"]:
+        compared = f"{payload['ref']} to the working tree"
+    else:
+        compared = "the index to the working tree"
+    kind = "diff stat" if payload["stat_only"] else "diff"
+    scope = f" for {payload['path']}" if payload["path"] else ""
+    return f"git {kind} of {compared}{scope}"
 
 
 def _approval_argv_summary(argv: list[Any]) -> list[str]:

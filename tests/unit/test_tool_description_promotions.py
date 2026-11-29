@@ -50,6 +50,15 @@ def test_git_tools_document_ref_path_conventions():
     log = _desc(CliFeature.git_log)
     assert "100" in log
 
+    # #4236: a range is two single refs; the tool builds the `..` itself.
+    assert "base_ref" in diff and "head_ref" in diff and "stat_only" in diff
+    assert "next_offset" in diff
+    assert "base_ref" in log and "head_ref" in log and "truncated" in log
+
+    remote_heads = _desc(CliFeature.git_remote_heads)
+    assert "origin" in remote_heads and "ref glob" in remote_heads
+    assert "never another remote or a URL" in remote_heads
+
 
 def test_bootstrap_descriptions_carry_conventions():
     add = _desc(BootstrapFeature.bootstrap_add)
