@@ -22,6 +22,7 @@ import pytest
 from kestrel_sdk.tools.result import ToolResultStatus
 
 from kestrel_sovereign.features import discover_feature_modules
+from kestrel_sovereign.features.cli import adapters as cli_adapters
 from kestrel_sovereign.features.cli.adapters import (
     CliAdapterError,
     GitCliAdapter,
@@ -37,14 +38,19 @@ def _git_prefix(tmp_path) -> list[str]:
     return ["git", *_GIT_HARDENING_ARGS, "-C", str(tmp_path.resolve())]
 
 
-# #4269: a read of the working tree first lists the repository's config, to
-# empty the filter drivers it defines.
-_CONFIG_LIST_ARGV = ["config", "--list", "--null", "--name-only"]
+# #4269: a read of the working tree first lists the repository's effective
+# config, and is refused if it defines a filter driver program.
+_CONFIG_LIST_ARGV = [
+    "config", "--list", "--null", "--name-only", "--show-scope", "--includes",
+]
+_REFUSAL = "working_tree_filter_configured: "
 
 
 def _config_without_filters():
-    """A ``git config --list --null --name-only`` result naming no filter driver."""
-    return _result(stdout="core.bare\0core.filemode\0")
+    """A config listing (scope, key pairs) that defines no filter driver program."""
+    return _result(
+        stdout="local\0core.bare\0local\0filter.x.required\0command\0core.fsmonitor\0"
+    )
 
 
 from kestrel_sovereign.features.cli.terminal import (
@@ -145,6 +151,28 @@ def git_repo(tmp_path):
     _git(repo, "commit", "-m", "second commit")
     _git(repo, "branch", "feature/test")
     return repo
+
+
+@pytest.fixture
+def isolated_git_config(tmp_path, monkeypatch):
+    """The adapter's git loads none of the host's global or system config; the
+    isolated HOME, whose ``.gitconfig`` is the global config, is returned.
+
+    A host with git-lfs set up defines ``filter.lfs`` in global or system
+    config (git-lfs's Debian package runs ``git lfs install --system``), and a
+    read of the working tree is refused there (#4269). A test of what such a
+    read returns must not depend on the host. The adapter passes a local read
+    no ``GIT_CONFIG_NOSYSTEM``, so the test adds it to the variables passed."""
+    home = tmp_path / "isolated-git-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setattr(
+        cli_adapters,
+        "_GIT_ENV_KEYS",
+        (*cli_adapters._GIT_ENV_KEYS, "GIT_CONFIG_NOSYSTEM"),
+    )
+    return home
 
 
 # --- substrate: approval gating ----------------------------------------------
@@ -331,9 +359,9 @@ async def test_git_status_uses_registered_read_only_git_command(tmp_path, monkey
 
 @pytest.mark.asyncio
 async def test_git_argv_neutralizes_hostile_repo_config(tmp_path, monkeypatch):
-    """F120, #4269: every read-only git tool must prepend ``-c`` overrides that
-    neutralize repo-local config able to execute a program, or a hostile
-    checkout can achieve RCE through the "read-only" tools."""
+    """F120, #4269: every read-only git tool prepends the ``-c`` overrides of
+    the shared hardening prefix, ahead of ``-C``, so they outrank the
+    checkout's own config."""
     _allow_repo_root(monkeypatch, tmp_path)
     terminal = FakeTerminal([_config_without_filters(), _result(stdout="")])
     adapter = GitCliAdapter(terminal)  # type: ignore[arg-type]
@@ -511,6 +539,7 @@ async def test_git_adapter_redacts_failures_and_rejects_truncation(tmp_path, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_git_config")
 async def test_git_adapter_runs_against_real_repo(git_repo, monkeypatch):
     """Drive the real TerminalExecutionService + real `git` against a real repo.
 
@@ -545,6 +574,7 @@ async def test_git_adapter_runs_against_real_repo(git_repo, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_git_config")
 async def test_git_feature_tools_run_against_real_repo(git_repo, monkeypatch):
     """End-to-end through the CliFeature @tool surface with a real git repo."""
     _allow_repo_root(monkeypatch, git_repo)
@@ -664,6 +694,7 @@ async def test_git_show_file_refuses_a_bad_page_before_running_git(tmp_path, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_git_config")
 async def test_git_feature_tool_surfaces_real_error(tmp_path, monkeypatch):
     """A real git failure (not a git repo) surfaces as a failed ToolResult."""
     _allow_repo_root(monkeypatch, tmp_path)
@@ -1671,7 +1702,7 @@ async def test_git_remote_heads_reads_a_real_ssh_origin(
     assert not global_marker.exists()
 
 
-# --- #4269: no governed git read runs a program of the checkout's choosing ---
+# --- #4269: programs a checkout's config names ---------------------------------
 
 
 def _subcommand_argv(argv: list[str]) -> list[str]:
@@ -1682,30 +1713,50 @@ def _subcommand_argv(argv: list[str]) -> list[str]:
 class _RoutingTerminal(FakeTerminal):
     """Answers each git command by what it is, so every adapter command runs."""
 
-    def __init__(self, config_list: str):
-        super().__init__()
-        self.config_list = config_list
-
     async def run(self, request: TerminalCommandRequest):
         self.requests.append(request)
         command = _subcommand_argv(request.argv)
         if command == _CONFIG_LIST_ARGV:
-            return _result(stdout=self.config_list)
+            return _config_without_filters()
         if command[:1] == ["config"]:
             return _result(stdout="https://example.invalid/demo.git\n")
         return _result(stdout="")
+
+
+class _RecordingTerminal(TerminalExecutionService):
+    """The real terminal, recording each command it is asked to run."""
+
+    def __init__(self):
+        super().__init__()
+        self.requests: list[TerminalCommandRequest] = []
+
+    async def run(self, request: TerminalCommandRequest):
+        self.requests.append(request)
+        return await super().run(request)
+
+
+def _recording_feature() -> tuple[CliFeature, _RecordingTerminal]:
+    """A ``CliFeature`` on real git whose commands are recorded."""
+    feature = CliFeature(Mock())
+    terminal = _RecordingTerminal()
+    feature.adapters = {"git": GitCliAdapter(terminal)}  # type: ignore[arg-type]
+    return feature, terminal
+
+
+def _commands_run(terminal) -> list[list[str]]:
+    return [_subcommand_argv(request.argv) for request in terminal.requests]
 
 
 @pytest.mark.asyncio
 async def test_every_git_argv_starts_with_the_shared_hardening_prefix(
     tmp_path, monkeypatch
 ):
-    """Every command of every adapter tool starts ``git <_GIT_HARDENING_ARGS>``.
-    Every ``log`` form verifies no signature and writes no colour, and a read
-    of the working tree empties the repository's filter drivers and reads no
-    submodule's work tree."""
+    """Every command of every adapter tool starts ``git <_GIT_HARDENING_ARGS>
+    -C``, with nothing in between. Every ``log`` form verifies no signature and
+    writes no colour. Each read of the working tree follows the config check
+    and reads no submodule's work tree; the commit-to-commit diff runs alone."""
     _allow_repo_root(monkeypatch, tmp_path)
-    terminal = _RoutingTerminal(config_list="filter.lfs.process\0core.bare\0")
+    terminal = _RoutingTerminal()
     adapter = GitCliAdapter(terminal)  # type: ignore[arg-type]
     repo = str(tmp_path)
 
@@ -1725,75 +1776,458 @@ async def test_every_git_argv_starts_with_the_shared_hardening_prefix(
     assert {request.command_id for request in terminal.requests} == {
         command.command_id for command in GitCliAdapter.commands
     }
-    prefix = ["git", *_GIT_HARDENING_ARGS]
-    filter_overrides = [
-        "-c", "filter.lfs.clean=",
-        "-c", "filter.lfs.smudge=",
-        "-c", "filter.lfs.process=",
-        "-c", "filter.lfs.required=false",
-    ]
-    worktree_reads = 0
+    prefix = ["git", *_GIT_HARDENING_ARGS, "-C"]
     for request in terminal.requests:
-        argv = request.argv
-        assert argv[: len(prefix)] == prefix, argv
-        command = _subcommand_argv(argv)
-        between = argv[len(prefix) : argv.index("-C")]
-        if command[0] == "log":
-            assert command[:3] == ["log", "--no-show-signature", "--no-color"]
-        if command[0] == "status" or (
-            command[0] == "diff" and "main" not in command
-        ):
-            worktree_reads += 1
-            assert command[1] == "--ignore-submodules=dirty", argv
-            assert between == filter_overrides, argv
-        else:
-            assert between == [], argv
-    assert worktree_reads == 4
-
-
-@pytest.mark.asyncio
-async def test_filter_driver_overrides_empty_each_driver_the_config_defines(
-    tmp_path, monkeypatch
-):
-    """A driver is everything between ``filter.`` and the last dot, so a name
-    holding dots, or none, is emptied whole; a key with no driver is not one."""
-    _allow_repo_root(monkeypatch, tmp_path)
-    listing = (
-        "filter.lfs.clean\0filter.lfs.process\0filter.my.dotted-driver.clean\0"
-        "filter..smudge\0filter.required\0diff.x.textconv\0"
-    )
-    terminal = FakeTerminal([_result(stdout=listing), _result(stdout="")])
-    adapter = GitCliAdapter(terminal)  # type: ignore[arg-type]
-
-    await adapter.diff(repo_path=str(tmp_path))
-
-    overrides = terminal.requests[1].argv[
-        len(_GIT_HARDENING_ARGS) + 1 : terminal.requests[1].argv.index("-C")
+        assert request.argv[: len(prefix)] == prefix, request.argv
+    commands = _commands_run(terminal)
+    logs = [command for command in commands if command[0] == "log"]
+    assert len(logs) == 2
+    for command in logs:
+        assert command[:3] == ["log", "--no-show-signature", "--no-color"], command
+    worktree_reads = [
+        index
+        for index, command in enumerate(commands)
+        if command[0] == "status" or (command[0] == "diff" and "main" not in command)
     ]
-    expected: list[str] = []
-    for driver in ("lfs", "my.dotted-driver", ""):
-        for key in ("clean=", "smudge=", "process=", "required=false"):
-            expected += ["-c", f"filter.{driver}.{key}"]
-    assert overrides == expected
+    assert len(worktree_reads) == 4
+    for index in worktree_reads:
+        assert commands[index][1] == "--ignore-submodules=dirty", commands[index]
+        assert commands[index - 1] == _CONFIG_LIST_ARGV
+    assert commands.count(_CONFIG_LIST_ARGV) == len(worktree_reads)
+
+
+def _modify_tracked_file_keeping_its_size(path: Path) -> None:
+    """Change a tracked file's content but not its size, and move its mtime,
+    so ``status`` too must convert it to compare it with the index."""
+    original = path.read_text()
+    changed = original.replace("one", "uno", 1)
+    assert changed != original and len(changed) == len(original)
+    path.write_text(changed)
+    os.utime(path, (1_700_000_000, 1_700_000_000))
+
+
+async def _read_worktree(feature: CliFeature, repo: Path, read: str):
+    if read == "status":
+        return await feature.git_status(repo_path=str(repo))
+    if read == "diff_ref":
+        return await feature.git_diff(repo_path=str(repo), ref="HEAD")
+    if read == "diff_ref_path":
+        return await feature.git_diff(repo_path=str(repo), ref="HEAD", path="app.py")
+    if read == "diff_stat":
+        return await feature.git_diff(repo_path=str(repo), stat_only=True)
+    assert read == "diff"
+    return await feature.git_diff(repo_path=str(repo))
+
+
+_WORKTREE_READS = ["diff", "diff_ref", "diff_ref_path", "diff_stat", "status"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "listing", ["filter.a=b.clean\0", "filter.\ufffdx.clean\0"], ids=["equals", "not-utf8"]
+    "key",
+    [
+        "filter.x.clean",
+        "filter.x.smudge",
+        "filter.x.process",
+        "filter..clean",
+        "filter.my.dotted-driver.process",
+        "filter.X.SMUDGE",
+        "filter.a=b.clean",
+        "filter.�x.clean",
+    ],
 )
-async def test_a_filter_driver_no_override_can_name_refuses_the_read(
-    tmp_path, monkeypatch, listing
+async def test_a_filter_driver_program_key_refuses_every_working_tree_read(
+    tmp_path, monkeypatch, key
 ):
+    """Any key ``filter.<driver>.clean``, ``smudge`` or ``process`` refuses
+    the read, whatever the driver's name (empty, dotted, holding ``=``, or
+    not UTF-8, which decodes to U+FFFD), before git reads the working tree."""
     _allow_repo_root(monkeypatch, tmp_path)
     feature = CliFeature(Mock())
+
+    for read in _WORKTREE_READS:
+        terminal = FakeTerminal(
+            [_result(stdout=f"global\0core.bare\0local\0{key}\0command\0core.fsmonitor\0")]
+        )
+        feature.adapters = {"git": GitCliAdapter(terminal)}  # type: ignore[arg-type]
+
+        result = await _read_worktree(feature, tmp_path, read)
+
+        assert result.status is ToolResultStatus.ERROR, read
+        assert result.error.startswith(_REFUSAL), result.error
+        assert "defines filter driver programs" in result.error
+        assert "(local)" in result.error
+        assert _commands_run(terminal) == [_CONFIG_LIST_ARGV], read
+
+
+@pytest.mark.asyncio
+async def test_filter_keys_that_name_no_program_do_not_refuse_the_read(
+    tmp_path, monkeypatch
+):
+    _allow_repo_root(monkeypatch, tmp_path)
+    listing = (
+        "local\0filter.x.required\0local\0filter.clean\0local\0filter.x.cleaner\0"
+        "local\0diff.x.textconv\0local\0core.bare\0command\0core.fsmonitor\0"
+    )
+    terminal = FakeTerminal([_result(stdout=listing), _result(stdout="## main\n")])
+    adapter = GitCliAdapter(terminal)  # type: ignore[arg-type]
+
+    parsed = await adapter.status(repo_path=str(tmp_path))
+
+    assert parsed["status"] == "## main\n"
+    assert [command[0] for command in _commands_run(terminal)] == ["config", "status"]
+
+
+def _timed_out() -> TerminalCommandResult:
+    return TerminalCommandResult(
+        argv=["git"], returncode=-9, stdout="", stderr="", duration_ms=1, timed_out=True
+    )
+
+
+def _truncated(stream: str) -> TerminalCommandResult:
+    return TerminalCommandResult(
+        argv=["git"],
+        returncode=-9,
+        stdout="local\0core.bare\0",
+        stderr="",
+        duration_ms=1,
+        truncated_stdout=stream == "stdout",
+        truncated_stderr=stream == "stderr",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("listing", "problem"),
+    [
+        # ``git config --list`` dies with 128; it has no "nothing found" exit
+        # code, so any non-zero exit is a failure.
+        (_result(returncode=1), "exited 1"),
+        (
+            _result(stderr="fatal: bad config line 3 in file .git/config\n", returncode=128),
+            "exited 128 (fatal: bad config line 3 in file .git/config)",
+        ),
+        (_timed_out(), "timed out"),
+        (_truncated("stdout"), "exceeded the capture limit"),
+        (_truncated("stderr"), "exceeded the capture limit"),
+        (_result(stdout="command\0core.fsmonitor\0local\0core.bare"), "could not be parsed"),
+        (_result(stdout="command\0core.fsmonitor\0local\0"), "could not be parsed"),
+        (_result(stdout="command\0core.fsmonitor\0local\0\0"), "could not be parsed"),
+        # git lists the prefix's own ``-c`` keys in every listing it writes.
+        (_result(stdout=""), "could not be parsed"),
+        (_result(stdout="local\0core.bare\0"), "could not be parsed"),
+    ],
+    ids=[
+        "exit-1",
+        "exit-128",
+        "timed-out",
+        "stdout-truncated",
+        "stderr-truncated",
+        "no-final-nul",
+        "unpaired",
+        "empty-key",
+        "empty",
+        "no-command-line-keys",
+    ],
+)
+async def test_a_config_check_that_fails_refuses_every_working_tree_read(
+    tmp_path, monkeypatch, listing, problem
+):
+    """The check fails closed: when the config cannot be read whole and
+    parsed, it is not known that git would run no filter driver."""
+    _allow_repo_root(monkeypatch, tmp_path)
+    feature = CliFeature(Mock())
+
+    for read in _WORKTREE_READS:
+        terminal = FakeTerminal([listing])
+        feature.adapters = {"git": GitCliAdapter(terminal)}  # type: ignore[arg-type]
+
+        result = await _read_worktree(feature, tmp_path, read)
+
+        assert result.status is ToolResultStatus.ERROR, read
+        assert result.error.startswith(_REFUSAL), result.error
+        assert "could not be read to check for filter driver programs" in result.error
+        assert problem in result.error
+        assert _commands_run(terminal) == [_CONFIG_LIST_ARGV], read
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_quotes_the_checkout_controlled_listing_boundedly(
+    tmp_path, monkeypatch
+):
+    _allow_repo_root(monkeypatch, tmp_path)
+    long_driver = "d" * 5_000
+    keys = [f"filter.{long_driver}.clean", "filter.tab\there.smudge"] + [
+        f"filter.d{n}.clean" for n in range(8)
+    ]
+    listing = "".join(f"local\0{key}\0" for key in keys) + "command\0core.fsmonitor\0"
     terminal = FakeTerminal([_result(stdout=listing)])
+    feature = CliFeature(Mock())
     feature.adapters = {"git": GitCliAdapter(terminal)}  # type: ignore[arg-type]
 
-    result = await feature.git_diff(repo_path=str(tmp_path))
+    result = await feature.git_status(repo_path=str(tmp_path))
 
     assert result.status is ToolResultStatus.ERROR
-    assert "filter driver" in result.error
-    assert len(terminal.requests) == 1  # the diff never ran
+    assert result.error.startswith(_REFUSAL)
+    assert "and 7 more" in result.error
+    assert "filter.tab\\there.smudge" in result.error  # the tab, escaped
+    assert long_driver not in result.error
+    assert len(result.error) < 1_000
+
+
+def _configure_canary_filter(repo: Path, tmp_path: Path, program_key: str) -> Path:
+    """``*.py filter=x`` in ``.git/info/attributes`` and ``filter.x.<key>``
+    naming a program that records that it ran; the record's path."""
+    canary = tmp_path / "canary-ran"
+    program = _recording_script(tmp_path / "filter-program", f"touch '{canary}'")
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "attributes").write_text("*.py filter=x\n")
+    _git(repo, "config", f"filter.x.{program_key}", str(program))
+    return canary
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_git_config")
+@pytest.mark.skipif(sys.platform == "win32", reason="the canary is a POSIX shell script")
+@pytest.mark.parametrize("read", _WORKTREE_READS)
+@pytest.mark.parametrize("program_key", ["clean", "smudge", "process"])
+async def test_a_configured_filter_driver_refuses_every_working_tree_read(
+    git_repo, tmp_path, monkeypatch, read, program_key
+):
+    """#4269: with ``*.py filter=x`` and ``filter.x.<clean|smudge|process>``
+    naming a program, git converts a modified tracked file through it to
+    compare it. Each working-tree read is refused by name, git runs nothing
+    after the config check, and the program never runs."""
+    _allow_repo_root(monkeypatch, git_repo)
+    canary = _configure_canary_filter(git_repo, tmp_path, program_key)
+    _modify_tracked_file_keeping_its_size(git_repo / "app.py")
+    feature, terminal = _recording_feature()
+
+    result = await _read_worktree(feature, git_repo, read)
+
+    assert not canary.exists()
+    assert result.status is ToolResultStatus.ERROR
+    assert result.error.startswith(_REFUSAL), result.error
+    assert f"filter.x.{program_key} (local)" in result.error
+    assert _commands_run(terminal) == [_CONFIG_LIST_ARGV]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_git_config")
+@pytest.mark.skipif(sys.platform == "win32", reason="the canary is a POSIX shell script")
+@pytest.mark.parametrize("program_key", ["clean", "smudge", "process"])
+@pytest.mark.parametrize("stat_only", [False, True])
+async def test_the_commit_to_commit_diff_is_not_refused_and_runs_no_filter_driver(
+    git_repo, tmp_path, monkeypatch, program_key, stat_only
+):
+    """In the same repository the diff of two commits reads no working tree:
+    it runs alone, unchecked, and returns the commits' diff."""
+    _allow_repo_root(monkeypatch, git_repo)
+    canary = _configure_canary_filter(git_repo, tmp_path, program_key)
+    _modify_tracked_file_keeping_its_size(git_repo / "app.py")
+    feature, terminal = _recording_feature()
+
+    result = await feature.git_diff(
+        repo_path=str(git_repo), base_ref="HEAD~1", head_ref="HEAD", stat_only=stat_only
+    )
+
+    assert not canary.exists()
+    assert result.status is ToolResultStatus.OK, result.error
+    assert "+print('two')" in result.data["content"] or stat_only
+    assert "app.py" in result.data["content"]
+    assert [command[0] for command in _commands_run(terminal)] == ["diff"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="the canary is a POSIX shell script")
+@pytest.mark.parametrize(
+    "source", ["include", "includeIf", "worktree", "linked-worktree", "global"]
+)
+async def test_a_filter_driver_from_any_config_source_refuses_the_read(
+    git_repo, tmp_path, monkeypatch, isolated_git_config, source
+):
+    """The check reads the effective config the read itself loads: an
+    included file, a conditional include, a worktree's ``config.worktree`` and
+    the user's global config each define the driver here, never
+    ``.git/config`` itself."""
+    _allow_repo_root(monkeypatch, tmp_path)
+    canary = tmp_path / "canary-ran"
+    program = _recording_script(tmp_path / "filter-program", f"touch '{canary}'")
+    driver = f'[filter "x"]\n\tclean = {program}\n'
+    included = tmp_path / "included.gitconfig"
+    included.write_text(driver)
+    repo = git_repo
+    if source == "include":
+        _git(repo, "config", "include.path", str(included))
+        scope = "local"
+    elif source == "includeIf":
+        _git(repo, "config", "includeIf.onbranch:main.path", str(included))
+        scope = "local"
+    elif source == "worktree":
+        _git(repo, "config", "extensions.worktreeConfig", "true")
+        _git(repo, "config", "--worktree", "filter.x.clean", str(program))
+        scope = "worktree"
+    elif source == "linked-worktree":
+        _git(git_repo, "worktree", "add", "-b", "linked", str(tmp_path / "linked"))
+        repo = tmp_path / "linked"
+        _git(repo, "config", "extensions.worktreeConfig", "true")
+        _git(repo, "config", "--worktree", "filter.x.clean", str(program))
+        scope = "worktree"
+    else:
+        assert source == "global"
+        (isolated_git_config / ".gitconfig").write_text(driver)
+        scope = "global"
+    info = Path(_git(repo, "rev-parse", "--git-common-dir").strip())
+    if not info.is_absolute():
+        info = repo / info
+    (info / "info").mkdir(exist_ok=True)
+    (info / "info" / "attributes").write_text("*.py filter=x\n")
+    _modify_tracked_file_keeping_its_size(repo / "app.py")
+    feature, terminal = _recording_feature()
+
+    for read in _WORKTREE_READS:
+        result = await _read_worktree(feature, repo, read)
+
+        assert not canary.exists(), read
+        assert result.status is ToolResultStatus.ERROR, read
+        assert result.error.startswith(_REFUSAL), result.error
+        assert f"filter.x.clean ({scope})" in result.error
+    assert {command[0] for command in _commands_run(terminal)} == {"config"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_git_config")
+@pytest.mark.skipif(sys.platform == "win32", reason="the canary is a POSIX shell script")
+@pytest.mark.parametrize("driver", [b"\xffx", b"a=b", b""], ids=["not-utf8", "equals", "empty"])
+async def test_a_filter_driver_of_any_name_refuses_the_read(
+    git_repo, tmp_path, monkeypatch, driver
+):
+    """``git config --get-regexp`` finds no key whose driver name is not
+    UTF-8 under a UTF-8 locale, yet git runs that driver; the check lists
+    every key, so it refuses that name, and one holding ``=`` or none."""
+    _allow_repo_root(monkeypatch, git_repo)
+    canary = tmp_path / "canary-ran"
+    program = _recording_script(tmp_path / "filter-program", f"touch '{canary}'")
+    (git_repo / ".git" / "info").mkdir(exist_ok=True)
+    (git_repo / ".git" / "info" / "attributes").write_bytes(b"*.py filter=" + driver + b"\n")
+    with (git_repo / ".git" / "config").open("ab") as config:
+        config.write(b'[filter "' + driver + b'"]\n\tclean = ' + os.fsencode(program) + b"\n")
+    _modify_tracked_file_keeping_its_size(git_repo / "app.py")
+    feature, terminal = _recording_feature()
+
+    for read in _WORKTREE_READS:
+        result = await _read_worktree(feature, git_repo, read)
+
+        assert not canary.exists(), read
+        assert result.status is ToolResultStatus.ERROR, read
+        assert result.error.startswith(_REFUSAL), result.error
+    assert {command[0] for command in _commands_run(terminal)} == {"config"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_git_config")
+@pytest.mark.parametrize("line", ["clean =", "clean"], ids=["empty-value", "no-value"])
+async def test_a_filter_driver_key_is_refused_whatever_its_value(
+    git_repo, monkeypatch, line
+):
+    """The check reads key names only: a key with an empty value, or with no
+    value at all, refuses the read like any other."""
+    _allow_repo_root(monkeypatch, git_repo)
+    with (git_repo / ".git" / "config").open("a") as config:
+        config.write(f'[filter "x"]\n\t{line}\n')
+    feature, terminal = _recording_feature()
+
+    result = await feature.git_status(repo_path=str(git_repo))
+
+    assert result.status is ToolResultStatus.ERROR
+    assert result.error.startswith(_REFUSAL), result.error
+    assert "filter.x.clean (local)" in result.error
+    assert _commands_run(terminal) == [_CONFIG_LIST_ARGV]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_git_config")
+async def test_a_config_git_cannot_read_refuses_the_working_tree_read(
+    git_repo, monkeypatch
+):
+    """A config git dies reading (here an include of itself, past git's
+    include depth) refuses the read by name: whether it defines a filter
+    driver is unknown."""
+    _allow_repo_root(monkeypatch, git_repo)
+    _git(git_repo, "config", "include.path", "config")
+    feature, terminal = _recording_feature()
+
+    for read in _WORKTREE_READS:
+        terminal.requests.clear()
+        result = await _read_worktree(feature, git_repo, read)
+
+        assert result.status is ToolResultStatus.ERROR, read
+        assert result.error.startswith(_REFUSAL), result.error
+        assert "could not be read" in result.error
+        assert "exited 128 (fatal: exceeded maximum include depth" in result.error
+        assert _commands_run(terminal) == [_CONFIG_LIST_ARGV]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_git_config")
+@pytest.mark.parametrize(
+    ("drivers", "problem"),
+    [(20_000, "and 19997 more"), (60_000, "exceeded the capture limit")],
+)
+async def test_a_config_with_many_filter_drivers_is_refused_by_name(
+    git_repo, monkeypatch, drivers, problem
+):
+    """Only key names are read, so the size of a checkout's config never
+    sizes an argv: thousands of drivers are refused by name, and a listing
+    past the capture limit is too, not raised as an ``OSError``."""
+    _allow_repo_root(monkeypatch, git_repo)
+    with (git_repo / ".git" / "config").open("a") as config:
+        config.write(
+            "".join(f'[filter "driver-{n:012d}"]\n\tclean = true\n' for n in range(drivers))
+        )
+    feature, terminal = _recording_feature()
+
+    status = await feature.git_status(repo_path=str(git_repo))
+    diff = await feature.git_diff(repo_path=str(git_repo))
+
+    for result in (status, diff):
+        assert result.status is ToolResultStatus.ERROR
+        assert result.error.startswith(_REFUSAL), result.error
+        assert problem in result.error
+    assert _commands_run(terminal) == [_CONFIG_LIST_ARGV, _CONFIG_LIST_ARGV]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_git_config")
+async def test_working_tree_reads_without_a_filter_driver_program_run_normally(
+    git_repo, monkeypatch
+):
+    """A repository whose config defines no filter driver program, here one
+    with a ``filter.x.required`` key and ``*.py filter=x``, is read as git
+    reads it: the check, then the read."""
+    _allow_repo_root(monkeypatch, git_repo)
+    (git_repo / ".git" / "info").mkdir(exist_ok=True)
+    (git_repo / ".git" / "info" / "attributes").write_text("*.py filter=x\n")
+    _git(git_repo, "config", "filter.x.required", "false")
+    _modify_tracked_file_keeping_its_size(git_repo / "app.py")
+    feature, terminal = _recording_feature()
+    expected = {
+        "status": " M app.py",
+        "diff": "+print('uno')",
+        "diff_ref": "+print('uno')",
+        "diff_ref_path": "+print('uno')",
+        "diff_stat": "app.py | 2 +-",
+    }
+
+    for read in _WORKTREE_READS:
+        terminal.requests.clear()
+        result = await _read_worktree(feature, git_repo, read)
+
+        assert result.status is ToolResultStatus.OK, (read, result.error)
+        output = result.data["status"] if read == "status" else result.data["content"]
+        assert expected[read] in output, (read, output)
+        commands = _commands_run(terminal)
+        assert len(commands) == 2 and commands[0] == _CONFIG_LIST_ARGV, commands
 
 
 _SIGNATURE_PROGRAMS = {
@@ -1843,122 +2277,6 @@ async def test_git_log_runs_no_signature_program_of_the_repository(
     ]
 
 
-def _modify_tracked_file_keeping_its_size(path: Path) -> None:
-    """Change a tracked file's content but not its size, and move its mtime,
-    so ``status`` too must convert it to compare it with the index."""
-    original = path.read_text()
-    changed = original.replace("one", "uno", 1)
-    assert changed != original and len(changed) == len(original)
-    path.write_text(changed)
-    os.utime(path, (1_700_000_000, 1_700_000_000))
-
-
-async def _read_worktree(feature: CliFeature, repo: Path, read: str):
-    if read == "status":
-        return await feature.git_status(repo_path=str(repo))
-    if read == "diff_ref":
-        return await feature.git_diff(repo_path=str(repo), ref="HEAD")
-    if read == "diff_stat":
-        return await feature.git_diff(repo_path=str(repo), stat_only=True)
-    assert read == "diff"
-    return await feature.git_diff(repo_path=str(repo))
-
-
-_WORKTREE_READS = ["diff", "diff_ref", "diff_stat", "status"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(sys.platform == "win32", reason="the canary is a POSIX shell script")
-@pytest.mark.parametrize("read", _WORKTREE_READS)
-@pytest.mark.parametrize(
-    ("driver", "command_key", "required"),
-    [("x", "clean", False), ("x", "process", True), ("my.dotted-driver", "clean", True)],
-)
-async def test_working_tree_reads_run_no_filter_driver_of_the_repository(
-    git_repo, tmp_path, monkeypatch, read, driver, command_key, required
-):
-    """#4269: with ``*.py filter=<driver>`` in ``.git/info/attributes`` and
-    ``filter.<driver>.clean`` (or ``process``) naming a program, git converts
-    a modified tracked file through that program before comparing it. The
-    working-tree ``git_diff`` forms and ``git_status`` return the change and
-    run nothing; a required driver does not make them fail."""
-    _allow_repo_root(monkeypatch, git_repo)
-    canary = tmp_path / "canary-ran"
-    program = _recording_script(tmp_path / "filter-program", f"touch '{canary}'")
-    (git_repo / ".git" / "info").mkdir(exist_ok=True)
-    (git_repo / ".git" / "info" / "attributes").write_text(f"*.py filter={driver}\n")
-    _git(git_repo, "config", f"filter.{driver}.{command_key}", str(program))
-    _git(git_repo, "config", f"filter.{driver}.required", str(required).lower())
-    _modify_tracked_file_keeping_its_size(git_repo / "app.py")
-    feature = CliFeature(Mock())
-
-    result = await _read_worktree(feature, git_repo, read)
-
-    assert not canary.exists()
-    assert result.status is ToolResultStatus.OK, result.error
-    output = result.data["status"] if read == "status" else result.data["content"]
-    expected = {
-        "status": " M app.py",
-        "diff": "+print('uno')",
-        "diff_ref": "+print('uno')",
-        "diff_stat": "app.py | 2 +-",
-    }[read]
-    assert expected in output
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(sys.platform == "win32", reason="the canary is a POSIX shell script")
-@pytest.mark.parametrize("driver", [b"\xffx", b"a=b"], ids=["not-utf8", "equals"])
-async def test_a_filter_driver_no_override_can_name_runs_nothing(
-    git_repo, tmp_path, monkeypatch, driver
-):
-    """A driver named with bytes that are not UTF-8, or with ``=``, cannot be
-    emptied with ``-c``: the read is refused, and the program never runs."""
-    _allow_repo_root(monkeypatch, git_repo)
-    canary = tmp_path / "canary-ran"
-    program = _recording_script(tmp_path / "filter-program", f"touch '{canary}'")
-    (git_repo / ".git" / "info").mkdir(exist_ok=True)
-    (git_repo / ".git" / "info" / "attributes").write_bytes(b"*.py filter=" + driver + b"\n")
-    with (git_repo / ".git" / "config").open("ab") as config:
-        config.write(b'[filter "' + driver + b'"]\n\tclean = ' + os.fsencode(program) + b"\n")
-    _modify_tracked_file_keeping_its_size(git_repo / "app.py")
-    feature = CliFeature(Mock())
-
-    for read in _WORKTREE_READS:
-        result = await _read_worktree(feature, git_repo, read)
-        assert not canary.exists(), read
-        assert result.status is ToolResultStatus.ERROR, read
-        assert "filter driver" in result.error
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(sys.platform == "win32", reason="the filter is a POSIX sed command")
-async def test_working_tree_reads_compare_a_converted_file_unconverted(git_repo, monkeypatch):
-    """The documented cost of emptying the filter drivers (#4269): a file
-    committed through a converting clean filter, unchanged but with a stale
-    stat entry (a ``touch``), shows as modified, with its raw content as the
-    diff, where plain git, running the filter, sees a clean tree."""
-    _allow_repo_root(monkeypatch, git_repo)
-    (git_repo / ".git" / "info").mkdir(exist_ok=True)
-    (git_repo / ".git" / "info" / "attributes").write_text("*.bin filter=ptr\n")
-    _git(git_repo, "config", "filter.ptr.clean", "sed s/real/pointer/")
-    (git_repo / "a.bin").write_text("real\n")
-    _git(git_repo, "add", "a.bin")
-    _git(git_repo, "commit", "-m", "add a.bin")
-    os.utime(git_repo / "a.bin", (1_700_000_000, 1_700_000_000))
-    # ``--no-optional-locks``: the check leaves the stale entry as it is.
-    assert _git(git_repo, "--no-optional-locks", "status", "--porcelain") == ""
-    feature = CliFeature(Mock())
-
-    status = await feature.git_status(repo_path=str(git_repo))
-    diff = await feature.git_diff(repo_path=str(git_repo))
-
-    assert status.status is ToolResultStatus.OK, status.error
-    assert " M a.bin" in status.data["status"]
-    assert diff.status is ToolResultStatus.OK, diff.error
-    assert "-pointer\n+real\n" in diff.data["content"]
-
-
 def _add_submodule(repo: Path, tmp_path: Path) -> Path:
     """Record ``sub``, a clone of a one-commit repository, in ``repo``."""
     upstream = tmp_path / "sub-upstream"
@@ -1979,14 +2297,17 @@ def _submodule_info_dir(submodule: Path) -> Path:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_git_config")
 @pytest.mark.skipif(sys.platform == "win32", reason="the canary is a POSIX shell script")
 @pytest.mark.parametrize("read", _WORKTREE_READS)
 async def test_working_tree_reads_run_no_filter_driver_of_a_submodule(
     git_repo, tmp_path, monkeypatch, read
 ):
     """Git asks each submodule whether its work tree is dirty by running
-    ``git status`` in it, under the submodule's own config, whose filter
-    drivers the superproject's overrides do not name. No read does that."""
+    ``git status`` in it, under the submodule's own config, which the
+    superproject's config check does not read. No read does that, so a
+    filter driver only the submodule configures neither refuses the read nor
+    runs."""
     _allow_repo_root(monkeypatch, git_repo)
     submodule = _add_submodule(git_repo, tmp_path)
     canary = tmp_path / "canary-ran"
@@ -2003,6 +2324,7 @@ async def test_working_tree_reads_run_no_filter_driver_of_a_submodule(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_git_config")
 async def test_working_tree_reads_still_show_a_submodule_at_another_commit(
     git_repo, tmp_path, monkeypatch
 ):

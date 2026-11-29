@@ -259,43 +259,67 @@ for diff reads. Local repository paths are constrained to the current process
 working directory plus any roots configured through
 `KESTREL_CLI_ALLOWED_REPO_ROOTS`.
 
-### No program of the checkout's choosing (F120, #4269)
+### Programs a checkout's config names (F120, #4269)
 
 These reads run without approval against checkouts an agent can reach, whose
 `.git/config` and `.git/info/attributes` a hostile writer may control. Every
 git command starts with one shared prefix, `_GIT_HARDENING_ARGS` in
 `kestrel_sovereign/features/cli/adapters.py`; a command-line `-c` outranks
-every config file. It empties `core.fsmonitor`, `core.sshCommand`,
-`diff.external`, `gpg.program` and `gpg.{openpgp,x509,ssh}.program` (git
-refuses to run an empty program), points `core.hooksPath` at nothing, sets
-`log.showSignature=false`, `diff.submodule=short` (otherwise `git diff` runs
-`git diff` in a changed submodule under that submodule's config, without
-`--no-ext-diff`) and `protocol.ext.allow=never`, and passes `--no-pager`.
-Every `log` form also passes `--no-show-signature` and `--no-color`.
+every config file. What #4269 establishes, and all this section claims:
 
-A read of the working tree (`git_status`, and `git_diff` without the ref
-pair) converts a modified tracked file through the clean filter its `filter`
-attribute names, and git has no switch to stop that. The adapter therefore
-lists the repository's config (`git config --list --null --name-only`: a
-`--get-regexp` misses a driver name that is not UTF-8) and empties each
-filter driver it defines with `-c filter.<driver>.{clean,smudge,process}=`
-and `required=false`, so the file is compared unconverted. A driver name that
-`-c` cannot carry (one holding `=`, or not UTF-8) refuses the read. These
-reads also pass `--ignore-submodules=dirty`, so git runs no `git status`
-inside a submodule, whose own filter drivers were not listed; a submodule
-checked out at another commit still shows, its uncommitted changes do not.
-Emptying the drivers was chosen over refusing every repository that defines
-one, which would refuse every working-tree read on a host with git-lfs
-configured globally, and over diffing the index only, which would hide the
-uncommitted changes these reads exist to show. Its cost: a file a filter
-driver converts (for example a git-lfs object) is compared unconverted, so
-it can show as modified, with its raw content as the diff, though it is
-unchanged. Git converts a file whenever its index entry's stat data is stale
-(after a `touch`, or a racily-clean entry after a checkout or
-`git worktree add`), and the reads pass `--no-optional-locks`, so they never
-refresh the index: the false modification lasts until another git command
-rewrites it. Its limit: the config is read twice, by the listing and by the
-read, so a driver added in between is not emptied.
+- **fsmonitor:** `core.fsmonitor` is empty, so git runs no fsmonitor hook
+  when it refreshes the index.
+- **Signatures:** `gpg.program` and `gpg.{openpgp,x509,ssh}.program` are
+  empty and `log.showSignature` is false, and every `log` form also passes
+  `--no-show-signature`, so no read verifies a signature.
+  Verifying one runs the program of the signature's own format, whatever
+  `gpg.format` says; git refuses to run an empty program.
+- **Filter drivers:** a read of the working tree (`git_status`, and every
+  `git_diff` form without `base_ref` and `head_ref`) is refused with
+  `working_tree_filter_configured` when the repository's effective config
+  defines a filter driver program, before any git command reads the working
+  tree. The commit-to-commit `git_diff` is unchanged.
+
+This is **not** a claim that no governed read runs a program a checkout
+chose. Three exceptions are known and open: #4270 (`core.worktree` points a
+working-tree read outside the allowed repo roots), #4271 (in a partial clone,
+a read that needs a missing object lazily fetches it, running
+`remote.<name>.uploadpack`) and #4272 (`git_show_file` of a gitlink runs
+`diff.<driver>.textconv`). The prefix's other entries (`core.hooksPath`,
+`core.sshCommand`, `diff.external`, `diff.submodule=short`,
+`protocol.ext.allow=never`, `--no-pager`, `--no-optional-locks`) are outside
+the claim, as is `--no-color`, which every `log` form passes (see Commit
+ranges below).
+
+Git passes a tracked file through the filter driver its `filter` attribute
+names to compare it, and has no switch to stop that. Before such a read the
+adapter lists the effective config, the one the read itself loads: every
+scope, `include` and `includeIf` files and a linked worktree's
+`config.worktree`, with
+`git config --list --null --name-only --show-scope --includes` under the same
+prefix and environment. It lists every key rather than ask
+`git config --get-regexp '^filter\.'`, which misses a driver whose name is
+not UTF-8 under a UTF-8 locale although git still runs it. Any key
+`filter.<driver>.clean`, `smudge` or `process` refuses the read, whatever its
+value, empty included; the refusal names the first keys and their scopes. The
+check fails closed: a `git config` that exits non-zero or times out, a
+listing past the capture limit, and one that is not NUL-terminated scope and
+key pairs each refuse the read too. Only key names are read, so the size of
+the checkout's config never sizes an argv. The check reads the repository's
+own config, not a submodule's, so the reads also pass
+`--ignore-submodules=dirty` and git runs no `git status` inside a submodule;
+a submodule checked out at another commit still shows, its uncommitted
+changes do not.
+
+Refusing was chosen over emptying each driver with `-c`, which made the
+reads report unchanged converted files as modified and let a checkout's
+config size the argv. Its cost: git-lfs set up for a user or a host
+(`git lfs install`, which git-lfs's Debian package runs system-wide on
+install) defines `filter.lfs` in global or system config, so on such a host
+every working-tree read is refused in every repository; the commit-to-commit
+`git_diff` still works there. Its limit: the config is read twice, by the
+check and by the read, so a driver another process adds in between is not
+caught.
 
 ### Commit ranges (#4236)
 
