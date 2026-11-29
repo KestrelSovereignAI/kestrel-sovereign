@@ -72,6 +72,21 @@ def _is_sensitive_query_name(name: str) -> bool:
     return normalized in _SENSITIVE_QUERY_NAMES or normalized.endswith("token")
 
 
+def query_carries_credentials(query_string: bytes | str) -> bool:
+    """Whether a raw query string names any parameter this module redacts.
+
+    For surfaces that copy the query before the send seam can redact it, such
+    as FastAPI's native request spans, which record ``url.query`` at request
+    start (#4278).
+    """
+    if isinstance(query_string, bytes):
+        query_string = query_string.decode("latin-1")
+    return any(
+        _is_sensitive_query_name(name)
+        for name, _value in parse_qsl(query_string, keep_blank_values=True)
+    )
+
+
 def private_capability_path(path: str) -> str | None:
     """Return a content-free service path, including on unrouted failures."""
     # Both ASGI and OTel's pre-span URL builder supply the decoded path. An

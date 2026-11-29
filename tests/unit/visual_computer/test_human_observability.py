@@ -15,8 +15,6 @@ from tests.unit.visual_computer.test_human_http import setup
 async def test_registered_human_http_is_private_before_spans_and_native_access_logs(
     visual_host, harness, monkeypatch, caplog,
 ):
-    pytest.importorskip('opentelemetry.instrumentation.fastapi')
-    from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -25,19 +23,21 @@ async def test_registered_human_http_is_private_before_spans_and_native_access_l
     import uvicorn
 
     from fastapi import FastAPI
-    # Other tests serve the shared host singleton first. Instrument a fresh
-    # public ASGI wrapper before its first request, retaining the genuinely
-    # registered host routes/middleware rather than retrofitting a cached stack.
-    app = FastAPI()
-    app.add_route('/health', visual_host[2], methods=['GET'])
-    app.mount('/', visual_host[2])
+    # Other tests serve the shared host singleton first. Wrap the genuinely
+    # registered host routes/middleware in a fresh public app carrying the
+    # host's native telemetry config (#4278), with a local in-memory provider.
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
-    instrument = FastAPIInstrumentor.instrument_app
-    monkeypatch.setattr(FastAPIInstrumentor, 'instrument_app',
-        lambda target, **kwargs: instrument(target, tracer_provider=provider, **kwargs))
-    telemetry._instrument_fastapi(app)
+    app = FastAPI(telemetry={**telemetry.fastapi_telemetry_config(), 'tracer_provider': provider})
+    app.add_route('/health', visual_host[2], methods=['GET'])
+
+    # Positive control for spans: /health is status polling and deliberately
+    # untraced (#4278), so a traced request needs a route of its own.
+    @app.get('/trace-control')
+    async def trace_control():
+        return {'ok': True}
+    app.mount('/', visual_host[2])
     sock = socket.socket()
     sock.bind(('127.0.0.1', 0))
     runner = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=True, lifespan='off'))
@@ -71,16 +71,18 @@ async def test_registered_human_http_is_private_before_spans_and_native_access_l
             assert failed.status_code == 500 and sentinel not in failed.text
             healthy = await client.get('/health')
             assert healthy.status_code == 200
+            control = await client.get('/trace-control')
+            assert control.status_code == 200
     finally:
         runner.should_exit = True
         if serving is not None:
             await asyncio.wait_for(serving, 5)
         sock.close()
-        FastAPIInstrumentor.uninstrument_app(app)
         provider.shutdown()
     assert serving is not None and serving.done() and sock.fileno() == -1
     spans = exporter.get_finished_spans()
-    assert any(span.kind.name == 'SERVER' and '/health' in span.name for span in spans)
+    assert any(span.kind.name == 'SERVER' and '/trace-control' in span.name for span in spans)
+    assert not any('/health' in span.name for span in spans)
     projected = repr([(span.name, dict(span.attributes), [(event.name, dict(event.attributes)) for event in span.events]) for span in spans])
     assert all(value not in projected for value in (sentinel, sid, frame_id, 'private-human-pixels', '/human/'))
     # Client-side httpx diagnostics are not the server's access/error sinks.

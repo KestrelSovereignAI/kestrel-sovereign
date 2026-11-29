@@ -79,7 +79,7 @@ from kestrel_sovereign.security.bootstrap_access import (
     is_bootstrap_host_allowed,
 )
 from kestrel_sovereign.security.sovereign_key import mark_ephemeral_sovereign_key
-from kestrel_sovereign.telemetry import setup_tracing
+from kestrel_sovereign.telemetry import fastapi_telemetry_config, setup_tracing
 
 
 def load_server_dotenv(package_dir: Path = Path(__file__).parent) -> None:
@@ -4398,7 +4398,7 @@ async def _lifespan_startup(app: FastAPI):
     await _complete_deferred_agent_readiness(app)
 
     # Initialize OpenTelemetry tracing (no-op if packages not installed)
-    setup_tracing(app)
+    setup_tracing()
 
     yield
 
@@ -4447,7 +4447,7 @@ async def lifespan(app: FastAPI):
                 yield
 
 
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(lifespan=lifespan, telemetry=fastapi_telemetry_config())
 from kestrel_sovereign.security.request_auth import RequestAuthenticationService
 
 from kestrel_sovereign.mcp_oauth import MCPOAuthHostPolicy
