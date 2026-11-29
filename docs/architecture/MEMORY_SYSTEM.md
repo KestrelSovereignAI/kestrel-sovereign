@@ -240,7 +240,10 @@ a mix of SQL tables and graph nodes:
 - **Action items** become graph nodes of type `action_item` with
   properties `status` / `assignee_concept_id` / `due_date` / `confidence`.
   Recall tools filter by `node_type` (indexed) then apply property
-  filters in memory.
+  filters in memory. The graph row is the original, so `mark_superseded`
+  supersedes it in place and its registry entry retires `graph_supersede`
+  (rv-4156-1, #4156). Marking it done or cancelled is a status edit, not
+  a retire.
 - **Decisions** become graph nodes of type `decision`, same pattern
   as skills from [#643](https://github.com/KestrelSovereignAI/kestrel-sovereign/pull/643).
   The graph row is the original. The decisions strategic memory projects

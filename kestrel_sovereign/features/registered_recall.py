@@ -85,6 +85,7 @@ from kestrel_sovereign.features.strategic_memory.ledger_index import (
 from kestrel_sovereign.storage.async_graph_store import Edge, GraphNode, NodePagePosition
 from kestrel_sovereign.storage.conversation_ids import coerce_persistent_message_id
 from kestrel_sovereign.storage.node_type_registry import (
+    ACTION_ITEM_NODE_TYPE,
     DECISION_NODE_TYPE,
     STRATEGY_DECISION_NODE_TYPE,
     Governance,
@@ -116,7 +117,6 @@ RETIRED_MARKER = "superseded_by"
 SOURCE_MESSAGE_PROPERTY = "source_message_id"
 
 MESSAGE_NODE_TYPE = "message"
-ACTION_ITEM_NODE_TYPE = "action_item"
 
 #: The edge a message node names a concept it mentions by (``associative_linker``
 #: writes it; ``schema_router`` adds a person's interaction properties to it).
