@@ -10,6 +10,7 @@ tools:
   - git_log
   - git_show_file
   - git_merge_base
+  - git_remote_heads
 
 files:
   - feature.py

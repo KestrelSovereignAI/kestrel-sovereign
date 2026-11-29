@@ -18,8 +18,8 @@ generated: true
 Auto-generated file-tree + per-file purpose index. Always-loaded context for the kestrel-agent
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
-**Generated:** 2026-11-28
-**Scope:** 3965 tracked files (3037 `.py`, 404 `.md`, 524 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Generated:** 2026-11-29
+**Scope:** 3971 tracked files (3043 `.py`, 404 `.md`, 524 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -749,6 +749,8 @@ Repo entry points and standard project files.
   - `class PrivacyTransitionDecision`; `class PrivacyAgent`
 - **kestrel_sovereign/features/privacy/pii_detector.py** — PII Detection Module for Kestrel Privacy System.
   - `class PIIType`; `class PIIMatch`; `class PIIDetector`; `def get_pii_detector()`; `def anonymize_text(text)`
+- **kestrel_sovereign/features/registered_recall.py** — The generic paged read of a registered node type (#4155, rv-4135-1 step 2).
+  - `class RecallRefused`; `class ScopeCarrier`; `class SourceCheck`; `class ServedType`; `def withheld_reason(entry, governance)`; `class RecallType`; `def describe_type(entry)`; `async def list_recall_types(registry_db)`; `…`
 - **kestrel_sovereign/features/response_audit/__init__.py** — —
 - **kestrel_sovereign/features/response_audit/decision_audit.py** — Response audit as a decision call (#3424 slice 5, #3553).
   - `def tool_outcomes_for_audit(tool_results)`; `def audit_decision_request(text)`; `def compose_risk(p_block, p_concern, thresholds)`; `async def decision_audit(llm_service, text)`; `def response_audit_eval_sample(raw, source)`; `async def response_audit_chat_baseline(llm_service, sample)`
@@ -820,7 +822,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/features/state_of_mind.py** — State of Mind Feature
   - `class StateOfMindFeature`
 - **kestrel_sovereign/features/storage_access.py** — Safe storage resolvers for feature-internal persistence access.
-  - `class AgentIdentityUnavailable`; `def resolve_scoped_agent_did(agent)`; `def resolve_workflow_owner_did(identity)`; `def resolve_feature_database(agent)`; `def resolve_conversation_store(agent)`; `def resolve_agent_privacy_config(agent)`; `def hides_persisted_user_content(agent)`; `def resolve_feature_conversation_store(agent)`
+  - `class AgentIdentityUnavailable`; `def resolve_scoped_agent_did(agent)`; `def resolve_workflow_owner_did(identity)`; `def resolve_feature_database(agent)`; `def resolve_conversation_store(agent)`; `def resolve_agent_privacy_config(agent)`; `def hides_persisted_user_content(agent)`; `def config_hides_persisted_user_content(config)`; `…`
 - **kestrel_sovereign/features/strategic_memory/__init__.py** — Strategic Memory Feature package.
 - **kestrel_sovereign/features/strategic_memory/atomic_file.py** — Content digests and atomic replacement for strategic memory's YAML files.
   - `def file_digest(raw)`; `def read_file_bytes(path)`; `def replace_atomically(path, content)`
@@ -841,7 +843,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/features/strategic_memory/ledger_assertions.py** — Map strategy-ledger rows onto canonical semantic assertions (#3051).
   - `class LedgerAssertionMappingError`; `def sections()`; `def section_term(section)`; `def ontology()`; `def ledger_subject(tenant_id)`; `def ledger_row_object(tenant_id, row_id)`; `def row_content_digest(section, row)`; `def attestation_digest(section_key, row)`; `…`
 - **kestrel_sovereign/features/strategic_memory/ledger_index.py** — Project the strategy ledger into the knowledge graph as an index.
-  - `def ledger_node_id(node_type, agent_id, row_id)`; `class LedgerSection`; `async def project_ledger(graph_store, agent_id, ledger)`; `class IndexedRow`; `async def index_membership(graph_store, agent_id, node_type)`; `async def recall_nodes(graph_store, agent_id, node_type)`; `def search_rows(ledger_data, query, kind, limit, …)`
+  - `def ledger_node_id(node_type, agent_id, row_id)`; `class LedgerSection`; `async def project_ledger(graph_store, agent_id, ledger)`; `class IndexedRow`; `async def index_membership(graph_store, agent_id, node_type)`; `def recalled_row(node)`; `def search_rows(ledger_data, query, kind, limit, …)`
 - **kestrel_sovereign/features/strategic_memory/morning_signal.py** — Morning Signal briefing generator for Strategic Memory.
   - `async def generate_morning_signal(data, workflow_runs)`
 - **kestrel_sovereign/features/strategic_memory/recent_decisions.py** — Which STRATEGY.yaml decisions are recent enough to show at every turn (#3900).
@@ -1696,7 +1698,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/storage/current_runpod_quote.py** — Closed CURRENT environment mutations on one existing encrypted request row.
 - **kestrel_sovereign/storage/current_visual_step.py** — One CURRENT claim/promotion on the canonical encrypted action row.
 - **kestrel_sovereign/storage/database_clock.py** — Database-authoritative UTC clock helpers for durable shared state.
-  - `class TimestampBoundOutOfRange`; `def database_backend_type(db)`; `def database_now_sql(db)`; `def database_lease_cutoff_sql(db, lease_seconds)`; `def database_timestamp_bound_text(db, value)`; `async def database_clock(db)`
+  - `class TimestampBoundOutOfRange`; `def database_backend_type(db)`; `def database_now_sql(db)`; `def database_lease_cutoff_sql(db, lease_seconds)`; `def database_timestamp_bound_text(db, value)`; `def database_timestamp_text(db, value)`; `def database_lease_cutoff_text(db, now, lease_seconds)`; `async def database_clock(db)`
 - **kestrel_sovereign/storage/db/__init__.py** — Database Backend Factory
   - `def postgres_backend()`; `async def get_backend(config)`; `def create_backend(config)`
 - **kestrel_sovereign/storage/db/after_commit.py** — Work deferred until the transaction holding a write commits (#2913).
@@ -3214,7 +3216,7 @@ Repo entry points and standard project files.
 - **tests/integration/test_governing_durable_publication.py** — Governance attestation/publication must use native bytes, never session caches.
   - `async def isolated_publication_backend(db_backend)`; `async def test_native_signed_same_hash_repair_works_through_real_privacy_wrapper(db_backend, tmp_path, mode)`; `async def test_integrity_success_rechecks_native_evidence_before_publication(isolated_publication_backend, damage)`; `async def test_final_integrity_refusal_reaches_diagnostics_and_observers(db_backend, monkeypatch, surface)`; `async def test_exit_cannot_use_isolated_cache_as_durable_attestation(db_backend, damage)`; `async def test_genesis_refuses_ownership_removed_during_actual_auditor_await(db_backend, witness)`; `async def test_genesis_cannot_attest_cached_bytes_over_corrupt_native_blob(db_backend, when)`; `async def test_isolated_bootstrap_publishes_exact_native_bytes_before_consuming_authority(db_backend, existing)`; `…`
 - **tests/integration/test_graph_created_at_order_and_purge_backends.py** — Unstamped graph rows sort last, and a midnight-UTC stamp is timed, on both backends (#3255).
-  - `async def test_unstamped_rows_sort_last_under_created_order(db_backend)`; `async def test_midnight_stamp_is_timed_by_the_scoped_purge(db_backend)`; `async def test_created_ordered_reads_stay_an_index_walk(db_backend, node_type, family)`
+  - `async def test_unstamped_rows_sort_last_under_created_order(db_backend)`; `async def test_midnight_stamp_is_timed_by_the_scoped_purge(db_backend)`; `async def test_created_ordered_reads_stay_an_index_walk(db_backend, node_type, family)`; `async def test_only_a_keyset_read_breaks_ties_by_node_id(db_backend)`; `async def test_keyset_pages_read_every_row_once_in_created_order(db_backend)`; `async def test_node_ids_narrow_a_query_to_those_nodes(db_backend)`
 - **tests/integration/test_graph_purge_created_at_grammar.py** — The scoped EPHEMERAL graph purge dates ``created_at`` with one grammar (#3227).
   - `async def graph_db(db_backend)`; `async def storage(db_backend)`; `def test_the_grammar_classifies_the_shape_table()`; `async def test_the_purge_classifies_the_shape_table_identically_on_backend(graph_db, caplog)`; `async def test_same_second_pre_transition_node_survives_on_backend(storage, monkeypatch)`; `async def test_a_row_with_trailing_garbage_does_not_block_ephemeral_exit_on_backend(storage, monkeypatch, caplog)`; `async def test_an_offset_free_value_is_utc_on_the_purges_own_connection_on_backend(graph_db)`; `async def test_the_scan_reads_owned_nodes_in_bounded_pages_on_backend(graph_db, monkeypatch, owned, pages)`; `…`
 - **tests/integration/test_health_deadline_original_commit.py** — The actual health-query COMMIT survives its own expired observer deadline.
@@ -4011,6 +4013,8 @@ Repo entry points and standard project files.
   - `async def db(tmp_path)`; `async def test_registry_persists_across_reload(tmp_path)`; `async def test_reopening_never_reseeds_over_a_registered_entry(tmp_path)`; `async def test_seeding_runs_once_per_database(tmp_path)`; `async def test_seeding_leaves_a_registered_entry_as_it_is(db)`; `async def test_released_database_gains_the_seeded_registry(tmp_path)`; `async def test_registry_has_owning_feature_not_owner(db)`; `async def test_governed_is_derived(db)`; `…`
 - **tests/unit/storage/test_node_type_registry_seed_v2.py** — #4248: the v2 seed migration that splits ``decision`` (rv-4244-1 §3).
   - `async def rewind_to_v1(database)`; `async def test_an_unreadable_decision_entry_is_refused_with_its_cause(db_path)`; `async def write_pre_split_graph(database)`; `async def pre_split_database(path)`; `def db_path(tmp_path)`; `async def test_migration_retypes_projections_and_leaves_the_rest(db_path)`; `async def test_report_counts_retyped_left_and_mismatched(db_path)`; `async def test_open_reports_the_counts(db_path)`; `…`
+- **tests/unit/storage/test_node_type_registry_seed_v3.py** — #4156: ``action_item`` is superseded in place (rv-4156-1).
+  - `def db_path(tmp_path)`; `async def rewind_to_v2(database)`; `async def v2_seeded_database(path)`; `async def registered(request, db_path)`; `async def test_registry_retire_mode_consistent(registered)`; `async def test_action_item_supersede_unchanged(tmp_path)`; `async def test_action_item_status_edit_is_not_a_retire(tmp_path)`; `def test_v2_action_item_entry_is_the_seed_v1_and_v2_registered()`; `…`
 - **tests/unit/storage/test_postgres_runtime_owner_renewal_close.py** — #4040: a cancelled PostgreSQL close still closes every pool it owns.
   - `async def test_cancelling_close_while_it_joins_a_renewal_still_closes_every_pool()`; `async def test_a_close_cancelled_repeatedly_still_closes_every_pool()`
 - **tests/unit/storage/test_review73_worker_exit_custody.py** — Native SQLite worker-exit hooks must not erase retained control receipts.
@@ -4747,6 +4751,8 @@ Repo entry points and standard project files.
   - `def test_llm_service_exposes_canonical_current_model_selection_for_vendor_preference()`; `def test_llm_service_exposes_canonical_current_model_selection_for_vendor_route_preference()`; `def test_llm_service_exposes_auto_when_no_preference_or_providers()`; `def test_current_model_paths_agree_for_model_only_preference()`
 - **tests/unit/test_data_loss_hardening.py** — Data-loss hardening (#1725): inception --force, retirement scoping, filecoin tier-aware cleanup + CID integrity verification.
   - `class TestFilecoinCleanup`; `class TestFilecoinIntegrity`; `class TestInceptionForce`; `class TestImportTimestampPreservation`; `class TestRetirementScopingPeerKeys`
+- **tests/unit/test_database_clock.py** — The database clock's text renderings (#4081).
+  - `def test_a_sqlite_cutoff_is_truncated_to_the_millisecond()`; `def test_a_postgres_cutoff_keeps_microseconds()`; `def test_a_naive_reading_is_taken_as_utc()`; `def test_a_cutoff_needs_a_known_backend_and_a_positive_lease()`; `def test_a_clock_reading_is_rendered_exactly_or_refused()`; `async def test_a_rendered_reading_is_the_text_the_statement_clock_writes(db_backend)`; `def test_a_filter_bound_still_rounds_up()`; `async def test_the_cutoff_text_agrees_with_the_strict_liveness_test(db_backend, lease_seconds)`
 - **tests/unit/test_database_connection_retirement.py** — Lost original PostgreSQL sessions cannot retain imaginary rollback owners.
   - `async def test_terminated_transaction_retires_original_checkout_without_commit(native_a2a_backend_factory, body_failure, monkeypatch)`; `async def test_failed_native_exit_on_a_live_session_retains_original_control(native_a2a_backend_factory, monkeypatch)`
 - **tests/unit/test_database_explorer.py** — Security regressions for the read-only database explorer.
@@ -5907,6 +5913,8 @@ Repo entry points and standard project files.
   - `async def make_probe(tmp_path, native_tool_effect_agent)`; `async def test_a_refused_call_records_the_rewrite_the_spy_authorized(make_probe, path, kind, in_place, …)`; `async def test_a_redaction_a_later_hook_refused_stays_redacted(make_probe, path, kind, in_place, …)`; `async def test_the_deciding_hooks_own_rewrite_is_what_it_refused(make_probe, path, kind)`; `async def test_a_refused_subagent_dispatch_records_what_its_hooks_refused(make_probe, path, kind, in_place, …)`; `async def test_a_refused_subagent_dispatch_completes_with_what_its_hooks_refused(make_probe, path, kind, in_place, …)`; `async def test_a_refused_subagent_call_records_what_its_hooks_refused(make_probe, path, kind, in_place, …)`; `async def test_a_subagent_call_the_chat_loop_refused_is_recorded_as_policy_denied(make_probe, kind, decision, error_class)`; `…`
 - **tests/unit/test_register_dynamic_tools_atomic.py** — ``register_dynamic_tools`` mounts a batch whole or not at all (#3923).
   - `def agent()`; `def populated(agent)`; `def test_rejected_batch_leaves_registry_unchanged(populated, position)`; `def test_rejected_replacement_keeps_the_owners_bindings(populated, position)`; `def test_rejected_replacement_leaves_a_cached_definition_alone(populated)`; `def test_a_shared_cached_definition_keeps_each_owners_name(agent)`; `def test_unhashable_owner_is_refused_before_any_change(populated)`; `def test_registry_works_after_a_rejected_batch(populated)`; `…`
+- **tests/unit/test_registered_recall.py** — The generic paged recall read of a registered node type (#4155, rv-4135-1).
+  - `async def stores(tmp_path)`; `async def test_recall_types_lists_registry(stores, tmp_path)`; `def test_every_served_type_declares_scope_source_and_canonical_requirement()`; `async def test_every_canonical_required_type_is_served_with_a_mapper(stores)`; `async def test_an_unregistered_or_withheld_type_is_refused(stores, tmp_path)`; `async def test_a_canonical_required_type_governance_calls_ungoverned_is_refused(stores, tmp_path, monkeypatch)`; `async def test_a_canonical_required_type_with_no_mapping_producer_is_refused(stores, tmp_path, monkeypatch, producer_module)`; `async def test_a_governed_type_not_declared_canonical_required_is_refused(stores, tmp_path, monkeypatch)`; `…`
 - **tests/unit/test_release_distribution_inventory.py** — The signed package inventory must survive either publication path unchanged.
   - `def stage()`; `def build_output(tmp_path)`; `def test_release_stages_distributions_before_loading_keys(event)`; `def test_stage_exact_packages_preserves_bytes(stage, build_output, tmp_path)`; `def test_staging_refuses_ambiguous_or_unsafe_input(stage, build_output, tmp_path, mutation)`; `def test_uploaded_consumer_inventory_verifies_with_pinned_signer(stage, build_output, tmp_path, monkeypatch, …)`
 - **tests/unit/test_release_manifest.py** — Release manifest tests — Wave 5 sub-PR 1 (#920).
@@ -6010,7 +6018,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_scheduler_trash_retention.py** — Unit tests for the ``trash_retention`` built-in scheduler task (#764).
   - `async def test_trash_retention_passes_privacy_aware_cutoff_to_storage()`; `async def test_trash_retention_honors_per_privacy_override()`; `async def test_trash_retention_skips_on_zero_or_negative_window()`; `async def test_trash_retention_accepts_max_rows_override_via_args()`; `async def test_trash_retention_swallows_storage_exception()`; `async def test_trash_retention_skips_when_storage_lacks_primitive()`; `async def test_trash_retention_falls_back_to_default_when_no_config()`; `async def test_trash_retention_sweeps_terminal_durable_signal_history()`
 - **tests/unit/test_schema_recall_tools.py** — Unit tests for the schema-aware recall tools on MemoryFeature.
-  - `async def feature()`; `class TestRecallActionItems`; `class TestUpdateActionItem`; `class TestRecallDecisions`; `class TestRecallInteractions`; `class TestConfirmPersonMatch`; `class TestDueDateValidation`; `class TestRecallInteractionsAgentScope`; `…`
+  - `async def feature()`; `async def real(tmp_path)`; `class TestRecallActionItems`; `class TestUpdateActionItem`; `class TestRecallDecisions`; `class TestRecallInteractions`; `class TestConfirmPersonMatch`; `class TestDueDateValidation`; `…`
 - **tests/unit/test_schema_router.py** — Unit tests for the schema-aware routing module.
   - `class TestActionItemExtractor`; `class TestDecisionExtractor`; `class TestInteractionSentiment`; `class TestPersonResolverPasses`; `async def router()`; `class TestSchemaRouterOrchestration`; `class TestRoutingSuppression`; `class TestUpsertSemantics`
 - **tests/unit/test_scoped_agent_did_guard.py** — One guard for "the DID this agent's self-scoped rows are bound to".
@@ -6768,6 +6776,8 @@ Repo entry points and standard project files.
   - `class TurnBoundAgent`; `def live_turn(agent, session_id)`
 - **tests/utils/log_records.py** — Find caller content in captured log records, whatever field carries it.
   - `def records_containing(records, needle)`
+- **tests/utils/merge_base_recall.py** — The five fixed recall tools' reads as they were at the merge base, for parity tests.
+  - `async def recall_action_items(graph, agent_id)`; `async def recall_decisions(graph, agent_id)`; `async def recall_interactions(graph, agent_id)`; `async def recall_ledger_rows(graph, agent_id, node_type)`
 - **tests/utils/native_a2a.py** — Owned database scopes shared by the native A2A storage contracts.
   - `def signing_identity(did)`; `def manager_for(backend, scope)`; `async def native_feature_case_factory(native_a2a_backend_factory, native_tool_effect_agent)`; `async def native_feature_case(native_feature_case_factory)`; `async def native_a2a_backend_factory(request, tmp_path)`; `async def serve_native_app(app)`
 - **tests/utils/native_a2a_security.py** — Actual native proof, DB policy and lifecycle-lease fixtures.
@@ -6806,6 +6816,8 @@ Repo entry points and standard project files.
   - `def postgres_test_url(environ)`; `def with_search_path(url, schema)`; `def database_url(url, database)`; `def quoted_search_path()`; `async def pgvector_schema(db)`; `async def disposable_postgres_schema(admin, prefix)`
 - **tests/utils/process_local_llm_service.py** — A real ``LLMService`` as an offline CLI builds it, before any agent state.
   - `class ProcessLocalService`; `def process_local_service(providers)`
+- **tests/utils/recall_storage.py** — A real agent-bound storage behind the real privacy wrapper, for recall tests.
+  - `async def open_governed_storage(path, agent_id)`; `async def governed_storage(path, agent_id)`
 - **tests/utils/receipt_delivery.py** — Weak-referenceable sparse delivery fixture for native receipt-owner tests.
   - `class ReceiptDelivery`
 - **tests/utils/runtime_task_factory.py** — Finite native Task publication refusal, shared by SQL and context tests.

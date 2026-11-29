@@ -15,7 +15,10 @@ What every read does, in order:
    reading agent, so ``graph_node_owners`` scopes every row; an unbound store
    is refused. Each served type also declares the scope carrier its rows
    hold (:class:`ScopeCarrier`), and a row whose carrier names another agent
-   is withheld as ``foreign``.
+   is withheld as ``foreign``. A ``message`` node is scoped by the owner
+   table, its exact id shape ``message:{agent_id}:{row}`` and liveness only;
+   its ``properties.agent_id`` is descriptive and deprecated, and no read of
+   the type consults it (rv-4255-1).
 3. **Paged, with a hard maximum.** Bounded keyset queries
    (``query_nodes_by_type_and_property(keyset=True, after=...)``), never the
    unbounded ``get_nodes_by_type``. A request above :data:`MAX_PAGE_SIZE` is
@@ -85,6 +88,7 @@ from kestrel_sovereign.features.strategic_memory.ledger_index import (
 from kestrel_sovereign.storage.async_graph_store import Edge, GraphNode, NodePagePosition
 from kestrel_sovereign.storage.conversation_ids import coerce_persistent_message_id
 from kestrel_sovereign.storage.node_type_registry import (
+    ACTION_ITEM_NODE_TYPE,
     DECISION_NODE_TYPE,
     STRATEGY_DECISION_NODE_TYPE,
     Governance,
@@ -115,8 +119,13 @@ RETIRED_MARKER = "superseded_by"
 #: The property an extracted row names its source conversation message by.
 SOURCE_MESSAGE_PROPERTY = "source_message_id"
 
+#: The property :attr:`ScopeCarrier.AGENT_ID_PROPERTY` scopes a row by. A type
+#: scoped by its id (:attr:`ScopeCarrier.NODE_ID_PREFIX`) may carry it as a
+#: description, but it is retired as that type's scope: no read of the type
+#: filters on it or checks it, and a caller cannot narrow by it (rv-4255-1).
+AGENT_ID_PROPERTY_NAME = "agent_id"
+
 MESSAGE_NODE_TYPE = "message"
-ACTION_ITEM_NODE_TYPE = "action_item"
 
 #: The edge a message node names a concept it mentions by (``associative_linker``
 #: writes it; ``schema_router`` adds a person's interaction properties to it).
@@ -184,7 +193,14 @@ class ScopeCarrier(str, Enum):
 
     #: ``properties.agent_id``, pushed into SQL and checked on a single row.
     AGENT_ID_PROPERTY = "agent_id_property"
-    #: The node id, which begins ``{node_type}:{agent_id}:``.
+    #: The node id, which is exactly ``{node_type}:{agent_id}:{s}`` with ``s``
+    #: non-empty and holding no ``:`` (:func:`scoped_id_suffix`). A type
+    #: scoped by its id is never scoped by ``properties.agent_id``: a row of it
+    #: may carry that property, written by a writer as a description, but no
+    #: read filters on it or checks it, and a caller cannot narrow by it
+    #: (rv-4255-1). The owner row and the id are fixed when the row is
+    #: written; the property is mutable, and rows written before #2649 do not
+    #: carry it.
     NODE_ID_PREFIX = "node_id_prefix"
 
 
@@ -259,8 +275,9 @@ _LEDGER_PROJECTION = ServedType(
 
 #: The registered types the generic read serves, each with its declaration.
 #: The property filters are the ones the fixed tool reading the type already
-#: applies; ``message`` has none, because a message node written before
-#: #2649 carries no ``properties.agent_id`` (its id prefix names the agent).
+#: applies; ``message`` has none. Its ``properties.agent_id`` is retired as a
+#: scope carrier, not backfilled (rv-4255-1): a message node written before
+#: #2649 carries none, and its id names the agent.
 _SERVED: Mapping[str, ServedType] = MappingProxyType(
     {
         ACTION_ITEM_NODE_TYPE: ServedType(
@@ -689,7 +706,7 @@ def _sql_filters(
     """The exact property filters a read of the type pushes into SQL."""
     merged: Dict[str, Any] = {}
     if declaration.scope is ScopeCarrier.AGENT_ID_PROPERTY:
-        merged["agent_id"] = agent_id
+        merged[AGENT_ID_PROPERTY_NAME] = agent_id
     merged.update(declaration.filters)
     if not include_retired:
         merged.update(declaration.current_filters)
@@ -713,19 +730,27 @@ def _common_sql_filters(
 
 
 def _narrowed_sql_filters(
-    sql_filters: Mapping[str, Any], filters: Optional[Mapping[str, Any]]
+    sql_filters: Mapping[str, Any],
+    filters: Optional[Mapping[str, Any]],
+    node_types: Sequence[str],
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """``(the SQL filters with a caller's narrowing, the narrowing a cursor binds)``.
 
     A caller narrows by exact string properties of its own; it cannot replace
     a filter the read itself applies (the scope carrier, a projection's
-    marker, a current read's status).
+    marker, a current read's status), and it cannot narrow a type scoped by
+    its id by :data:`AGENT_ID_PROPERTY_NAME`, which is not that type's scope
+    (rv-4255-1).
     """
     merged = dict(sql_filters)
     if filters is None:
         return merged, {}
     if not isinstance(filters, Mapping):
         raise RecallRefused("bad_request", "filters must map property names to values")
+    id_scoped = [
+        node_type for node_type in node_types
+        if _SERVED[node_type].scope is ScopeCarrier.NODE_ID_PREFIX
+    ]
     narrowing: Dict[str, str] = {}
     for key, value in filters.items():
         if not isinstance(key, str) or not key or not isinstance(value, str):
@@ -733,6 +758,13 @@ def _narrowed_sql_filters(
         if key in merged:
             raise RecallRefused(
                 "bad_request", f"{key!r} is a filter the read applies itself"
+            )
+        if key == AGENT_ID_PROPERTY_NAME and id_scoped:
+            raise RecallRefused(
+                "bad_request",
+                f"{', '.join(id_scoped)} is scoped by its owner and node id, not by "
+                f"properties.{AGENT_ID_PROPERTY_NAME}, which is descriptive only "
+                "and is not read for scope",
             )
         narrowing[key] = value
     merged.update(narrowing)
@@ -788,15 +820,35 @@ def _describing_entry(
     return entries[node.node_type]
 
 
-def _scope_prefix(node_type: str, agent_id: str) -> str:
-    return f"{node_type}:{agent_id}:"
+def scoped_id_suffix(node_type: str, agent_id: str, node_id: Any) -> Optional[str]:
+    """``s`` when ``node_id`` is exactly ``{node_type}:{agent_id}:{s}``, else ``None``.
+
+    ``s`` is non-empty and holds no ``:``, so the agent part of an id is all
+    of it between the type and the last ``:``, compared whole. A DID holds
+    colons, and one DID can begin with another: ``did:web:example.com`` and
+    ``did:web:example.com:user:alice`` are two agents. Matching by prefix
+    would read the second's ``message:did:web:example.com:user:alice:7`` as
+    the first's row ``user:alice:7``; compared whole, an id names at most one
+    agent. Anything else, including a non-string id, fails closed (C1,
+    au-batch-11-28-1).
+    """
+    if not isinstance(node_id, str) or not isinstance(agent_id, str) or not agent_id:
+        return None
+    head, separator, suffix = node_id.rpartition(":")
+    if not separator or not suffix or head != f"{node_type}:{agent_id}":
+        return None
+    return suffix
 
 
 def _carries_scope(node: GraphNode, declaration: ServedType, agent_id: str) -> bool:
-    """Whether the node's scope carrier names the reading agent."""
+    """Whether the node's scope carrier names the reading agent.
+
+    A type scoped by its id is checked by its id alone; its
+    ``properties.agent_id`` is not read (rv-4255-1).
+    """
     if declaration.scope is ScopeCarrier.NODE_ID_PREFIX:
-        return node.node_id.startswith(_scope_prefix(node.node_type, agent_id))
-    return (node.properties or {}).get("agent_id") == agent_id
+        return scoped_id_suffix(node.node_type, agent_id, node.node_id) is not None
+    return (node.properties or {}).get(AGENT_ID_PROPERTY_NAME) == agent_id
 
 
 def _source_row_id(
@@ -804,8 +856,8 @@ def _source_row_id(
 ) -> Tuple[bool, Optional[int]]:
     """``(stands on a row, its id)``; the id is ``None`` when it cannot be read."""
     if declaration.source is SourceCheck.OWN_ROW:
-        suffix = node.node_id[len(_scope_prefix(node.node_type, agent_id)):]
-        return True, coerce_persistent_message_id(suffix)
+        suffix = scoped_id_suffix(node.node_type, agent_id, node.node_id)
+        return True, (None if suffix is None else coerce_persistent_message_id(suffix))
     if declaration.source is SourceCheck.SOURCE_MESSAGE_ID:
         named = (node.properties or {}).get(SOURCE_MESSAGE_PROPERTY)
         if named is None:
@@ -1005,7 +1057,7 @@ async def read_page(
     if created_since is not None and not isinstance(created_since, str):
         raise RecallRefused("bad_request", "created_since must be an ISO-8601 string")
     sql_filters, narrowing = _narrowed_sql_filters(
-        _common_sql_filters(agent_id, node_types, include_retired), filters
+        _common_sql_filters(agent_id, node_types, include_retired), filters, node_types
     )
     page_limit = clamp_limit(limit)
     position = decode_cursor(node_types, cursor, narrowing) if cursor else None
@@ -1210,7 +1262,15 @@ async def read_node(
     conversation_store: Any = None,
     include_retired: bool = False,
 ) -> RecallLookup:
-    """One registered node by id, through the same gates as :func:`read_page`."""
+    """One registered node by id, through the same gates as :func:`read_page`.
+
+    It scopes a row exactly as a page does: the bound store's owner table
+    (:meth:`AsyncGraphStore.get_node` returns a row only when an owner row
+    names this agent), the type's scope carrier, then source liveness. For a type scoped by its id,
+    such as ``message``, the carrier is the exact id shape and the SQL filters
+    checked below hold no ``properties.agent_id``, so that property is not
+    read (rv-4255-1).
+    """
     if not isinstance(node_id, str) or not node_id:
         raise RecallRefused("bad_request", "node_id must be a non-empty string")
     if not isinstance(node_type, str):
