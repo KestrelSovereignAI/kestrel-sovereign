@@ -259,6 +259,44 @@ for diff reads. Local repository paths are constrained to the current process
 working directory plus any roots configured through
 `KESTREL_CLI_ALLOWED_REPO_ROOTS`.
 
+### No program of the checkout's choosing (F120, #4269)
+
+These reads run without approval against checkouts an agent can reach, whose
+`.git/config` and `.git/info/attributes` a hostile writer may control. Every
+git command starts with one shared prefix, `_GIT_HARDENING_ARGS` in
+`kestrel_sovereign/features/cli/adapters.py`; a command-line `-c` outranks
+every config file. It empties `core.fsmonitor`, `core.sshCommand`,
+`diff.external`, `gpg.program` and `gpg.{openpgp,x509,ssh}.program` (git
+refuses to run an empty program), points `core.hooksPath` at nothing, sets
+`log.showSignature=false`, `diff.submodule=short` (otherwise `git diff` runs
+`git diff` in a changed submodule under that submodule's config, without
+`--no-ext-diff`) and `protocol.ext.allow=never`, and passes `--no-pager`.
+Every `log` form also passes `--no-show-signature` and `--no-color`.
+
+A read of the working tree (`git_status`, and `git_diff` without the ref
+pair) converts a modified tracked file through the clean filter its `filter`
+attribute names, and git has no switch to stop that. The adapter therefore
+lists the repository's config (`git config --list --null --name-only`: a
+`--get-regexp` misses a driver name that is not UTF-8) and empties each
+filter driver it defines with `-c filter.<driver>.{clean,smudge,process}=`
+and `required=false`, so the file is compared unconverted. A driver name that
+`-c` cannot carry (one holding `=`, or not UTF-8) refuses the read. These
+reads also pass `--ignore-submodules=dirty`, so git runs no `git status`
+inside a submodule, whose own filter drivers were not listed; a submodule
+checked out at another commit still shows, its uncommitted changes do not.
+Emptying the drivers was chosen over refusing every repository that defines
+one, which would refuse every working-tree read on a host with git-lfs
+configured globally, and over diffing the index only, which would hide the
+uncommitted changes these reads exist to show. Its cost: a file a filter
+driver converts (for example a git-lfs object) is compared unconverted, so
+it can show as modified, with its raw content as the diff, though it is
+unchanged. Git converts a file whenever its index entry's stat data is stale
+(after a `touch`, or a racily-clean entry after a checkout or
+`git worktree add`), and the reads pass `--no-optional-locks`, so they never
+refresh the index: the false modification lasts until another git command
+rewrites it. Its limit: the config is read twice, by the listing and by the
+read, so a driver added in between is not emptied.
+
 ### Commit ranges (#4236)
 
 `git_diff` takes `base_ref` and `head_ref` together and runs
@@ -277,10 +315,10 @@ patch is the text being read, under `content`.
 
 `git_log` takes the same pair and runs
 `git log --no-show-signature --no-color --oneline --decorate <base_ref>..<head_ref> --`,
-newest first. `--no-show-signature` overrides a repository's
-`log.showSignature`, which would run its `gpg.program` and print lines that
-are not commits. `--no-color` overrides its `color.ui=always`, which wraps
-each hash in escape codes even into a pipe. A range is a closed set, so `max_count` (capped at 100)
+newest first. As in every `log` form, `--no-show-signature` overrides a
+repository's `log.showSignature`, which would run its `gpg.program` and print
+lines that are not commits, and `--no-color` overrides its `color.ui=always`,
+which wraps each hash in escape codes even into a pipe. A range is a closed set, so `max_count` (capped at 100)
 bounds it the way it bounds the recent-history form, and the adapter asks git
 for one commit more: `truncated` is true when the range holds more commits
 than were listed. The list is newest first, so the commits a cut range leaves

@@ -136,7 +136,7 @@ class CliFeature(Feature):
 
     @tool(
         name="git_status",
-        description="Read local repository status via `git status --short --branch`. repo_path: within allowed repo roots (default cwd).",
+        description="Read local repository status via `git status --short --branch`. No filter driver runs, so a file a filter driver converts (for example a git-lfs object) is compared unconverted and can show as modified (` M`) though unchanged; a submodule's own uncommitted changes are not shown. repo_path: within allowed repo roots (default cwd).",
         category=ToolCategory.DATA_ACCESS,
         command_prefix="!git-status",
     )
@@ -152,7 +152,7 @@ class CliFeature(Feature):
 
     @tool(
         name="git_diff",
-        description="Read local repository diff via `git diff`, paged. With base_ref and head_ref, the diff of those two commits; otherwise ref (default: the index) against the working tree. ref, base_ref, head_ref: single git refs, no ranges/`..`; not ref with the pair. stat_only: list the changed files (`--stat --summary`). path: repo-relative pathspec (no leading `/` or `..`); repo_path: within allowed repo roots (default cwd). Paged like git_show_file: offset and limit in characters; read on from next_offset (null at the end).",
+        description="Read local repository diff via `git diff`, paged. With base_ref and head_ref, the diff of those two commits; otherwise ref (default: the index) against the working tree, read unconverted (no filter driver runs) and without a submodule's own uncommitted changes: a file a filter driver converts (for example a git-lfs object) can show as modified though unchanged, its raw content as the diff. ref, base_ref, head_ref: single git refs, no ranges/`..`; not ref with the pair. stat_only: list the changed files (`--stat --summary`). path: repo-relative pathspec (no leading `/` or `..`); repo_path: within allowed repo roots (default cwd). Paged like git_show_file: offset and limit in characters; read on from next_offset (null at the end).",
         category=ToolCategory.DATA_ACCESS,
         command_prefix="!git-diff",
     )

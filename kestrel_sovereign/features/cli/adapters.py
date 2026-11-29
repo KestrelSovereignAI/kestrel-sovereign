@@ -6,6 +6,7 @@ import ipaddress
 import os
 import re
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -94,19 +95,65 @@ _GIT_NETWORK_ENV_KEYS = (
 # of prompting on the terminal.
 _NETWORK_GIT_SSH_COMMAND = "ssh -o BatchMode=yes"
 
-# Command-line ``-c`` overrides take precedence over a repo-local ``.git/config``,
-# so prepend these to neutralize config that can execute arbitrary programs even
-# from the "read-only" git tools (F120): ``core.fsmonitor`` runs on
-# status/diff/log/etc., and ``core.hooksPath`` / ``core.sshCommand`` /
-# ``diff.external`` each spawn a program a hostile checkout could point at us.
-# ``--no-optional-locks`` (previously the sole global flag) is retained here.
+# Every git command the adapter runs starts ``git <_GIT_HARDENING_ARGS>``; only
+# ``_run_git`` builds an argv. A command-line ``-c`` outranks every config file,
+# so these neutralize config with which a hostile checkout could make a
+# "read-only" tool run a program of its choosing (F120, #4269):
+#
+# - ``core.fsmonitor``, a hook git runs when it refreshes the index (status,
+#   diff); empty is off.
+# - ``core.hooksPath``: no read runs a hook, and none could be found there.
+# - ``core.sshCommand`` (see ``_NETWORK_GIT_SSH_COMMAND``).
+# - ``diff.external``; ``diff`` also passes ``--no-ext-diff``, and the
+#   environment sets ``GIT_EXTERNAL_DIFF`` empty.
+# - ``diff.submodule``: ``diff`` runs ``git diff`` inside each changed
+#   submodule, under that submodule's own config and without ``--no-ext-diff``,
+#   so its ``diff.<driver>.command`` runs; ``short`` names the commits.
+# - ``gpg.program`` and ``gpg.<format>.program``: verifying a signature runs
+#   the program of the signature's own format (OpenPGP, X.509 or SSH),
+#   whatever ``gpg.format`` says. Git refuses to run an empty program.
+# - ``log.showSignature``, which makes ``log`` and ``show`` verify each signed
+#   commit; every ``log`` form also passes ``--no-show-signature``.
+# - ``protocol.ext.allow``: an ``ext::`` URL runs the command it names, so no
+#   URL rewrite in the user's config may turn origin into one.
+#
+# ``--no-pager`` sets ``GIT_PAGER=cat`` for git and the git it starts, so no
+# ``core.pager`` or ``pager.<command>`` runs. ``--no-optional-locks`` keeps a
+# read from writing the index. A read of the working tree adds the overrides of
+# ``_filter_driver_overrides``, which depend on the repository's config.
 _GIT_HARDENING_ARGS = (
     "-c", "core.fsmonitor=",
     "-c", "core.hooksPath=/dev/null",
     "-c", "core.sshCommand=",
     "-c", "diff.external=",
+    "-c", "diff.submodule=short",
+    "-c", "gpg.program=",
+    "-c", "gpg.openpgp.program=",
+    "-c", "gpg.x509.program=",
+    "-c", "gpg.ssh.program=",
+    "-c", "log.showSignature=false",
+    "-c", "protocol.ext.allow=never",
+    "--no-pager",
     "--no-optional-locks",
 )
+# The start of every ``log`` form. ``--no-show-signature`` overrides a
+# repository's ``log.showSignature`` (see above), which would also print lines
+# that are not commits. ``--no-color`` overrides its ``color.ui=always``, which
+# wraps each hash in escape codes even into a pipe.
+_GIT_LOG_ARGS = ("log", "--no-show-signature", "--no-color", "--oneline", "--decorate")
+# The options of a read of the working tree (``status``, and ``diff`` without a
+# ref pair), after the subcommand. Git otherwise runs ``git status`` inside each
+# submodule to see whether its work tree is dirty, under the submodule's own
+# config, whose filter drivers ``_filter_driver_overrides`` does not read; the
+# command-line option also outranks a ``submodule.<name>.ignore`` in config. A
+# submodule checked out at a commit other than the recorded one still shows.
+_WORKTREE_READ_ARGS = ("--ignore-submodules=dirty",)
+# What ``_filter_driver_overrides`` empties for each filter driver: an empty
+# command or process is skipped. ``required`` is turned off, or git would fail
+# on a required driver that converted nothing.
+_FILTER_DRIVER_COMMAND_KEYS = ("clean", "smudge", "process")
+# What a byte that is not UTF-8 decodes to in a command's captured output.
+_UNDECODABLE = "\ufffd"
 
 
 class CliAdapterError(RuntimeError):
@@ -200,6 +247,7 @@ class GitCliAdapter(FeatureCliAdapter):
             repo_path=repo_path,
             argv=["status", "--short", "--branch"],
             command_id="git.status",
+            reads_worktree=True,
         )
         return {
             "repo_path": str(_validate_local_repo_path(repo_path)),
@@ -248,6 +296,8 @@ class GitCliAdapter(FeatureCliAdapter):
             repo_path=repo_path,
             argv=argv,
             command_id="git.diff",
+            # Without a ref pair one side of the diff is the working tree.
+            reads_worktree=len(revisions) != 2,
         )
         return {
             "repo_path": str(_validate_local_repo_path(repo_path)),
@@ -280,13 +330,7 @@ class GitCliAdapter(FeatureCliAdapter):
             )
         result = await self._run_text(
             repo_path=repo_path,
-            argv=[
-                "log",
-                "--oneline",
-                "--decorate",
-                "--max-count",
-                str(count),
-            ],
+            argv=[*_GIT_LOG_ARGS, "--max-count", str(count)],
             command_id="git.log",
         )
         return {
@@ -310,28 +354,15 @@ class GitCliAdapter(FeatureCliAdapter):
         ``truncated`` says whether it had one. The commits a cut range leaves
         out are its oldest; ``next_head_ref`` is the head of the next older
         page, ``<oldest listed hash>^`` (the first parent), with the same base,
-        and ``None`` when the range is listed whole. ``--no-show-signature``
-        overrides a repository's ``log.showSignature``, which would run its
-        ``gpg.program`` and print lines that are not commits. ``--no-color``
-        overrides its ``color.ui=always``, which wraps each hash in escape
-        codes even into a pipe, so the hash taken for ``next_head_ref`` is a
-        ref.
+        and ``None`` when the range is listed whole. ``_GIT_LOG_ARGS`` keeps
+        every line a commit and its hash uncoloured, so the hash taken for
+        ``next_head_ref`` is a ref.
         """
         safe_base, safe_head = _validate_git_ref_pair(base_ref, head_ref)
         revision_range = _git_revision_range(safe_base, safe_head)
         result = await self._run_text(
             repo_path=repo_path,
-            argv=[
-                "log",
-                "--no-show-signature",
-                "--no-color",
-                "--oneline",
-                "--decorate",
-                "--max-count",
-                str(count + 1),
-                revision_range,
-                "--",
-            ],
+            argv=[*_GIT_LOG_ARGS, "--max-count", str(count + 1), revision_range, "--"],
             command_id="git.log",
         )
         # ``--oneline`` writes each commit as one line ending in "\n", starting
@@ -462,18 +493,77 @@ class GitCliAdapter(FeatureCliAdapter):
             )
         return _validate_origin_url(urls[0])
 
+    async def _filter_driver_overrides(self, repo: Path, *, command_id: str) -> list[str]:
+        """``-c`` overrides that empty every filter driver ``repo``'s config
+        defines, for a read of the working tree.
+
+        Git passes a modified tracked file through the clean filter its
+        ``filter`` attribute names before comparing it, and has no switch to
+        stop that. A checkout's ``.git/info/attributes`` can name a driver for
+        any file, and its config can point ``filter.<driver>.clean`` or
+        ``process`` at any program. The drivers are read from the config the
+        read itself loads, every scope and include, and each is emptied (see
+        ``_FILTER_DRIVER_COMMAND_KEYS``): git then compares the file
+        unconverted. Every key is listed and the drivers picked out here: a
+        ``--get-regexp`` misses a name that is not UTF-8 under a UTF-8 locale.
+        A name that is not UTF-8 (decoded output replaces its bytes) or holds
+        ``=`` (``-c`` splits at the first ``=``) cannot be given to ``-c``, so
+        a repository defining one is refused. The config is read again by the
+        read that follows, so a driver added in between is not emptied.
+        """
+        result = await self._run_git(
+            directory=repo,
+            argv=["config", "--list", "--null", "--name-only"],
+            command_id=command_id,
+            env=_git_env(),
+        )
+        _require_complete(result)
+        drivers: dict[str, None] = {}
+        for key in result.stdout.split("\0"):
+            section, _, rest = key.partition(".")
+            # ``filter.<driver>.<variable>``: the driver is everything between
+            # the first and the last dot. ``filter.<variable>`` names none.
+            driver, dot, _variable = rest.rpartition(".")
+            if section == "filter" and dot:
+                drivers[driver] = None
+        if any("=" in driver or _UNDECODABLE in driver for driver in drivers):
+            raise CliAdapterError(
+                "the repository's git config defines a filter driver whose name "
+                "is not UTF-8 or contains '=', which a read cannot turn off; the "
+                "working tree is not read"
+            )
+        overrides: list[str] = []
+        for driver in drivers:
+            for command_key in _FILTER_DRIVER_COMMAND_KEYS:
+                overrides += ["-c", f"filter.{driver}.{command_key}="]
+            overrides += ["-c", f"filter.{driver}.required=false"]
+        return overrides
+
     async def _run_text(
         self,
         *,
         repo_path: str,
         argv: list[str],
         command_id: str,
+        reads_worktree: bool = False,
     ) -> str:
+        """``argv`` run in ``repo_path``; a read of the working tree
+        (``reads_worktree``) also gets ``_WORKTREE_READ_ARGS`` after its
+        subcommand and the repository's ``_filter_driver_overrides``."""
+        directory = _validate_local_repo_path(repo_path)
+        config_overrides: list[str] = []
+        if reads_worktree:
+            config_overrides = await self._filter_driver_overrides(
+                directory, command_id=command_id
+            )
+            subcommand, *options = argv
+            argv = [subcommand, *_WORKTREE_READ_ARGS, *options]
         result = await self._run_git(
-            directory=_validate_local_repo_path(repo_path),
+            directory=directory,
             argv=argv,
             command_id=command_id,
             env=_git_env(),
+            config_overrides=config_overrides,
         )
         _require_complete(result)
         return result.redacted_stdout
@@ -485,10 +575,18 @@ class GitCliAdapter(FeatureCliAdapter):
         argv: list[str],
         command_id: str,
         env: dict[str, str],
+        config_overrides: Sequence[str] = (),
     ) -> TerminalCommandResult:
         return await self.terminal.run(
             TerminalCommandRequest(
-                argv=["git", *_GIT_HARDENING_ARGS, "-C", str(directory), *argv],
+                argv=[
+                    "git",
+                    *_GIT_HARDENING_ARGS,
+                    *config_overrides,
+                    "-C",
+                    str(directory),
+                    *argv,
+                ],
                 env=env,
                 timeout=60,
                 risk=CliRisk.READ_ONLY,
