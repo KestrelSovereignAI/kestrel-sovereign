@@ -332,7 +332,13 @@ class AssociativeLinker:
         message_id: str,
         agent_id: str,
     ) -> None:
-        """Create message node if it doesn't exist."""
+        """Create message node if it doesn't exist.
+
+        The node's scope is the bound store's owner table and its id,
+        ``message:{agent_id}:{message_id}``. ``properties.agent_id`` is
+        descriptive and deprecated: it is not a scope carrier and is not read
+        for access, and nodes written before #2649 do not carry it (rv-4255-1).
+        """
         existing = await self.graph.get_node(node_id)
         if not existing:
             await self.graph.add_node(GraphNode(
