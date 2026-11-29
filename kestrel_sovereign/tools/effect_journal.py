@@ -20,7 +20,8 @@ from kestrel_sovereign.execution_custody import (
     execution_observation_error, require_execution_work, is_tool_execution_terminal_error,
 )
 from kestrel_sovereign.tool_effect_store import (
-    ToolEffectAttempt, ToolEffectClaim, ToolEffectStore,
+    ClaimFreeReadmission, ToolEffectAttempt, ToolEffectClaim,
+    ToolEffectReconciliationRequired, ToolEffectStore,
 )
 from kestrel_sovereign.tools.execution_outcome import TOOL_OUTCOME_UNCONFIRMED
 from kestrel_sovereign.turn_scope import turn_scoped
@@ -457,9 +458,14 @@ turn_scoped(
 
 async def admit_tool_effect_turn(
     owner: Any, *, namespace: object, client_key: object, request: object,
-    invocation_id: str,
+    invocation_id: str, readmission: ClaimFreeReadmission | None = None,
 ) -> ToolEffectTurn | None:
-    """Admit before model work, retaining no journal rows in volatile modes."""
+    """Admit before model work, retaining no journal rows in volatile modes.
+
+    ``readmission`` is the host's authority for one re-claimed A2A cognition
+    delivery. It is used only when the key was already admitted, and the
+    store alone decides whether that earlier attempt left it re-admittable.
+    """
     parent = current_tool_effect_turn(owner)
     if parent is not None:
         parent.require_live(owner)
@@ -472,10 +478,19 @@ async def admit_tool_effect_turn(
         if not privacy.allows_persistent_storage():
             return None
         store = require_persistent_tool_effects(owner)
-        attempt = await store.admit(
-            namespace=namespace, client_key=logical_operation_key(client_key),
-            request=request,
-        )
+        key = logical_operation_key(client_key)
+        try:
+            attempt = await store.admit(namespace=namespace, client_key=key, request=request)
+        except ToolEffectReconciliationRequired:
+            if readmission is None:
+                raise
+            attempt = await store.readmit_claim_free(namespace=namespace, client_key=key,
+                request=request, authority=readmission)
+        finally:
+            # Spent by this input's admission whatever it decided, so a nested
+            # admission inheriting the provenance cannot supersede this turn.
+            if readmission is not None:
+                readmission.spend()
         # Nested intent keys name separate durable operations, but cannot
         # replace this original input's live uncertainty fence in either
         # direction. Native membership was checked before admission above.

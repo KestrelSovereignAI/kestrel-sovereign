@@ -932,6 +932,10 @@ class SignalDispatcher:
         # cursor delivery per dispatcher/consumer and expose exact ownership
         # for shutdown and test/health inspection.
         self._retained_durable_cognition_tasks: set[asyncio.Task[SignalResult]] = set()
+        # Every unfinished durable cognition route, in flight or retained, with
+        # the delivery and journal key it routes. A route that outlived its
+        # lease may still hold its journal attempt (#4091).
+        self._durable_cognition_route_inputs: dict[asyncio.Task, tuple[str, str]] = {}
         self._retained_durable_cognition_cleanup_tasks: set[asyncio.Task[None]] = set()
         self._retained_cognition_control_debt: dict[str, tuple[DurableDelivery, BaseException]] = {}
         self._cognition_control_terminal_owners: dict[tuple[str, ...], asyncio.Task[None]] = {}
@@ -2861,6 +2865,23 @@ class SignalDispatcher:
                 self._record_cognition_claim_settlement(consumer_id, delivery_id, lease_token, delivery)
             if delivery is not None and delivery.status in {FAILED, TERMINAL_ACKABLE}:
                 self._discard_transient_durable_handoff(delivery_id)
+            if (
+                delivery is not None
+                and delivery.status in {PENDING, RETRY}
+                and consumer_id in self._started_durable_cognition_consumers
+            ):
+                # A route kept alive past its dispatch (lease loss, or a turn
+                # that outlived cancellation) settles here after every scan
+                # that could have seen its row has already looked and found it
+                # leased. Nothing else re-arms this consumer (#4091).
+                next_attempt = delivery.next_attempt_at or datetime.now(timezone.utc)
+                self._schedule_durable_cognition_drain(
+                    consumer_id,
+                    delay=max(
+                        0.0,
+                        (next_attempt - datetime.now(timezone.utc)).total_seconds(),
+                    ),
+                )
             return delivery
 
     async def renew_durable_delivery_lease(
@@ -6059,6 +6080,19 @@ class SignalDispatcher:
 
                         provenance = signal_effect_provenance(delivery.event,
                             agent_id=self._agent.did, canonical_signal=routing_signal)
+                        # A re-claimed A2A wake whose earlier attempt was
+                        # fenced may re-admit its claim-free journal key
+                        # (#4091). This claimed lease is the only authority,
+                        # and none is minted while another route that may
+                        # still hold that attempt is unfinished here.
+                        from kestrel_sovereign.tool_effect_store import claim_free_readmission
+                        from kestrel_sovereign.tools.effect_journal import logical_operation_key
+
+                        client_key = logical_operation_key(provenance.operation_key)
+                        if not self._enter_durable_cognition_route(delivery, client_key):
+                            readmission = claim_free_readmission(delivery, client_key=client_key)
+                            if readmission is not None:
+                                provenance = replace(provenance, readmission=readmission)
                         route_token = self._durable_cognition_route.set(True)
                         provenance_token = self._original_signal_effect_provenance.set(
                             provenance)
@@ -6452,6 +6486,41 @@ class SignalDispatcher:
             delivery.delivery_id,
         )
         return False
+
+    def _enter_durable_cognition_route(self, delivery: DurableDelivery, client_key: str) -> bool:
+        """Record the current route; return whether another may hold its attempt.
+
+        A route keeps its journal attempt until it finishes, and it can finish
+        long after its lease ended: it ignored cancellation and was retained,
+        or its lease was recovered while the host slept, its route still
+        running. Any other unfinished route here for the same delivery, or for
+        the same journal key, may be that route, so the caller mints no
+        readmission authority while one exists (#4091). The current route
+        stays recorded until its task is done.
+        """
+        current = asyncio.current_task()
+        contended = any(
+            task is not current and not task.done()
+            and (routed_delivery == delivery.delivery_id or routed_key == client_key)
+            for task, (routed_delivery, routed_key) in self._durable_cognition_route_inputs.items()
+        )
+        if current is not None and current not in self._durable_cognition_route_inputs:
+            self._durable_cognition_route_inputs[current] = (delivery.delivery_id, client_key)
+            current.add_done_callback(self._leave_durable_cognition_route)
+        if contended and delivery.attempts > 1:
+            from kestrel_sovereign.tool_effect_store import readmittable_cognition_consumers
+
+            if delivery.consumer_id in readmittable_cognition_consumers():
+                logger.warning(
+                    "No tool-effect re-admission for durable A2A cognition delivery %s "
+                    "(consumer %s, attempt %d): an earlier route for this delivery or its "
+                    "input is still running",
+                    delivery.delivery_id, delivery.consumer_id, delivery.attempts,
+                )
+        return contended
+
+    def _leave_durable_cognition_route(self, task: asyncio.Task) -> None:
+        self._durable_cognition_route_inputs.pop(task, None)
 
     def _retain_durable_cognition_task(
         self,

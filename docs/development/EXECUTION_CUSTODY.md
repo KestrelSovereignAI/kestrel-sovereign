@@ -2318,10 +2318,44 @@ can become uncertain before any business claim exists. The original native
 terminal writer persists that uncertainty in the operation latch without
 inventing a claim or changing an acknowledged business result. An operation key
 is single use. Both interrupted OPEN and completed CLOSED operations require
-reconciliation on reuse, including claim-free and NOT_EXECUTED attempts. A
-physical CLOSED row cannot certify that the original caller observed its COMMIT
-acknowledgment. Removing a refusal or restarting cannot reopen that key. A new
-explicit intention receives a fresh key; it never supersedes the old attempt.
+reconciliation on reuse through `admit`, including claim-free and NOT_EXECUTED
+attempts. A physical CLOSED row cannot certify that the original caller observed
+its COMMIT acknowledgment. Removing a refusal or restarting cannot reopen that
+key. A new explicit intention receives a fresh key; it never supersedes the old
+attempt.
+
+The one supersession is `readmit_claim_free` (#4091), for a self-fenced inbound
+A2A wake whose durable delivery the dispatcher re-claims. It never reopens a
+CLOSED row. It hands an OPEN key to a new attempt only when the key is unlatched
+and has no claim other than NOT_EXECUTED, decided from durable claim counts read
+under the operation row lock in the same transaction, never from a caller's
+acknowledgement. Its authority is minted only by the dispatcher's durable
+cognition route from a lease it has just claimed again for one of the three
+native A2A cognition consumers. That re-claim does not prove the fenced
+attempt's route has settled: a lease can be recovered from an owner whose host
+slept while its route still ran, and a route that ignored cancellation is
+retained past its lease. The dispatcher therefore mints no authority while any
+other of its routes for the same delivery or the same key is unfinished, in
+flight or retained. The store supersedes only an attempt its own journal
+admitted in this process, since only this process sees its own routes end; an
+attempt admitted by another process, or before a restart, keeps the refusal. The
+authority names one key, is spent by its first use, and the same transaction
+re-checks its lease against the durable delivery ledger. The authority is spent
+by the turn's admission even when it was not needed, so a nested admission that
+inherits the turn's provenance cannot supersede the turn. Re-admissions per
+delivery are capped by `KESTREL_TOOL_EFFECT_MAX_CLAIM_FREE_READMISSIONS`
+(default 5), counted by the delivery's attempt number, and each one is logged.
+Supersession assigns a fresh attempt ID; the old attempt's claim, settlement and
+fixed terminal writer all compare their attempt ID under that row lock and fail
+as superseded, while an old claim or CLOSED write that took the lock first makes
+the readmission refuse. Every refusal is a reconciliation requirement, so the
+delivery fails exactly as it did before.
+
+When a retained route (one that outlived its dispatch after a lease loss or a
+cancellation it did not honour) finally settles, its release through
+`release_durable_delivery_after_task` re-arms the started consumer's drain from
+the row's persisted retry deadline. Both earlier scans saw that row leased and
+armed nothing; there is no periodic sweep behind them.
 
 Finite composition preserves the public SDK ResourceOutcomeUnknown type and
 the first uncertainty diagnostic in a fresh envelope. Its explicit cause keeps

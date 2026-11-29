@@ -5377,6 +5377,33 @@ class DurableSignalStore(UnifiedStoreBase):
             agent_id=agent_id, consumer_id=consumer_id, delivery_id=delivery_id
         )
 
+    @classmethod
+    async def holds_lease_at_attempt(
+        cls,
+        database: Any,
+        *,
+        agent_id: str,
+        consumer_id: str,
+        delivery_id: str,
+        lease_owner: str,
+        lease_token: str,
+        attempts: int,
+    ) -> bool:
+        """Whether one exact lease is held in this ledger at one claim attempt.
+
+        A caller binding its own write to a re-claimed lease (the tool-effect
+        journal's claim-free readmission, #4091) reads this inside its own
+        transaction on the same database. It takes no lock of its own.
+        """
+
+        row = await database.fetchone(
+            f"SELECT 1 FROM {cls.DELIVERIES} WHERE agent_id = ? AND consumer_id = ? "
+            "AND delivery_id = ? AND status = ? AND lease_owner = ? "
+            "AND lease_token = ? AND attempts = ?",
+            (agent_id, consumer_id, delivery_id, LEASED, lease_owner, lease_token, attempts),
+        )
+        return row is not None
+
     async def get_delivery(
         self, *, agent_id: str, consumer_id: str, delivery_id: str
     ) -> Optional[DurableDelivery]:

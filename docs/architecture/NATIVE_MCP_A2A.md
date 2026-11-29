@@ -359,6 +359,56 @@ Reusing an ID with unchanged input requires reconciliation; changed input
 conflicts. An explicitly new intent gets a fresh ID.
 This is a local replay fence, not a cross-vendor exactly-once guarantee.
 
+One host path re-admits an existing ID (#4091). When the Distributed Stop
+owner self-fences an inbound A2A wake turn, the dispatcher retries its durable
+delivery, and the retry's turn would otherwise refuse its own input's ID before
+cognition. A re-claimed wake for one of the three native A2A cognition consumers
+(`core.a2a.question_answered.cognition`, `core.a2a-task-complete-cognition-v1`,
+`core.a2a-task-submitted-cognition-v1`) carries a single-use readmission
+authority, minted from that claimed lease and bound to its input's ID.
+
+A re-claim does not prove that the earlier attempt's route has ended. A lease
+can be recovered from an owner whose host slept while its route kept running,
+and a route that ignored its cancellation is retained after its lease ends.
+Such a route still holds its journal attempt. So the dispatcher mints no
+authority while any other of its routes for the same delivery, or for the same
+input ID, is unfinished, in flight or retained, and logs a WARNING naming the
+delivery instead. The retry then keeps today's reconcile-first refusal.
+
+`ToolEffectStore.readmit_claim_free` honours an authority in one write
+transaction under the operation row lock, and only when:
+
+- the request digest is unchanged (otherwise the ID conflicts);
+- the operation is still OPEN, so its attempt never closed. A CLOSED operation
+  is refused even when it is claim-free, because its closure may have been
+  acknowledged;
+- it is not latched and every claim it has is NOT_EXECUTED. A STARTED,
+  RETURNED_OK, RETURNED_ERROR or UNCONFIRMED claim keeps the reconcile-first
+  refusal;
+- its current attempt was admitted by this same journal, in this process. Any
+  other attempt may belong to a route of another process: a host that slept
+  while a sibling recovered its lease still runs that route when it wakes, and
+  this process cannot see it finish. A restart therefore ends re-admission of
+  the attempts admitted before it;
+- the durable delivery ledger, read in the same transaction, still records
+  that A2A consumer's lease at that delivery attempt;
+- the delivery's earlier attempts number at most
+  `KESTREL_TOOL_EFFECT_MAX_CLAIM_FREE_READMISSIONS` (default 5), counted by
+  the ledger's attempt number. These consumers retry with no attempt budget,
+  so a wake fenced on every attempt would otherwise be re-admitted forever.
+
+The new attempt receives a fresh attempt ID. The old attempt's claim,
+settlement and terminal write compare their attempt ID under the same row lock,
+so they fail as superseded; a claim that took the lock first is counted and
+refuses the readmission instead, and a terminal write that took it first closes
+the operation, so the readmission refuses it as CLOSED. Each readmission and
+each cap refusal is logged as a WARNING naming the delivery, consumer and
+attempt. A refusal is a `ToolEffectReadmissionRefused`, a reconciliation
+requirement with the failed condition as its `reason`, so the delivery fails as
+before and the sender is not told anything new. No tool, request, MCP
+operation, scheduler occurrence or other durable consumer can obtain or present
+this authority; for all of them the ID stays single use.
+
 Result classification finishes before claim settlement. A failed classifier
 settles that same claim as UNCONFIRMED and fences the turn. After RETURNED_OK,
 native result serialization or persistence failures preserve the acknowledged
