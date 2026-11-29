@@ -1425,6 +1425,73 @@ async def test_an_alias_pages_within_its_own_filters(stores, tmp_path):
     assert generic.data["refused"] == "bad_cursor"
 
 
+@pytest.mark.parametrize("limit", [True, False])
+@pytest.mark.parametrize("alias", FIXED_RECALL_ALIASES, ids=lambda alias: alias.tool)
+async def test_a_bool_limit_is_refused_by_every_alias_as_by_the_generic_read(
+    stores, tmp_path, alias, limit
+):
+    """#4261: an alias read ``limit=True`` as 1, where the generic read refuses it.
+
+    One rule on both surfaces: a bool is not an integer, so each alias refuses
+    it as ``bad_limit``, as ``recall(node_type=...)`` does, and reads nothing.
+    ``limit=False`` is refused for being a bool, not for being below 1.
+    """
+    storage, raw = stores
+    agent = _agent(storage, tmp_path)
+    for index in range(1, 4):
+        await raw.graph.add_node(_extracted(index, "action_item", created_at=_stamp(index)))
+        await raw.graph.add_node(_extracted(index, "decision", created_at=_stamp(index)))
+    if alias.feature == "MemoryFeature":
+        owner = _memory(agent)
+    else:
+        owner = await _strategic(agent)
+    arguments = {"limit": limit}
+    if alias.tool == "recall_interactions":
+        arguments["person_concept_id"] = CONCEPT
+
+    refused = await getattr(owner, alias.tool)(**arguments)
+    generic = await (await _save(agent)).recall(
+        node_type=",".join(alias.node_types), limit=limit
+    )
+
+    for result in (refused, generic):
+        assert result.status is ToolResultStatus.ERROR, result
+        assert result.data["refused"] == "bad_limit", result
+        assert f"limit must be an integer, got {limit!r}" in result.error
+    assert refused.data["deprecated_alias"]["tool"] == alias.tool
+
+
+@pytest.mark.parametrize("limit", [0, MAX_PAGE_SIZE + 1])
+@pytest.mark.parametrize("alias", FIXED_RECALL_ALIASES, ids=lambda alias: alias.tool)
+async def test_an_out_of_range_limit_is_refused_by_every_alias(stores, tmp_path, alias, limit):
+    """#4261: every alias refuses a limit outside ``[1, MAX_PAGE_SIZE]``.
+
+    The fixed tools refused one before they became aliases, and
+    :func:`alias_limit` keeps that rule. The generic read clamps the same
+    value instead. Each alias is checked on its own, because one wired to
+    :func:`clamp_limit` would silently serve a clamped page.
+    """
+    storage, raw = stores
+    agent = _agent(storage, tmp_path)
+    for index in range(1, 4):
+        await raw.graph.add_node(_extracted(index, "action_item", created_at=_stamp(index)))
+        await raw.graph.add_node(_extracted(index, "decision", created_at=_stamp(index)))
+    if alias.feature == "MemoryFeature":
+        owner = _memory(agent)
+    else:
+        owner = await _strategic(agent)
+    arguments = {"limit": limit}
+    if alias.tool == "recall_interactions":
+        arguments["person_concept_id"] = CONCEPT
+
+    refused = await getattr(owner, alias.tool)(**arguments)
+
+    assert refused.status is ToolResultStatus.ERROR, refused
+    assert refused.data["refused"] == "bad_limit", refused
+    assert f"limit must be in [1, {MAX_PAGE_SIZE}], got {limit}" in refused.error
+    assert refused.data["deprecated_alias"]["tool"] == alias.tool
+
+
 async def test_an_alias_filter_cannot_replace_the_reads_own(stores, tmp_path):
     storage, raw = stores
     with pytest.raises(RecallRefused) as refused:

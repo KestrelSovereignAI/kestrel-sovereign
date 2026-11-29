@@ -42,6 +42,7 @@ from kestrel_sovereign.features.memory.reflection_hook import ReflectionSleepHoo
 from kestrel_sovereign.features.registered_recall import (
     MENTIONS_EDGE,
     RecallRefused,
+    alias_limit,
     alias_refused,
     alias_result,
     fixed_recall_alias,
@@ -111,8 +112,12 @@ def _coerce_int(value: Any, name: str, *, lo: int, hi: int) -> tuple[Optional[in
     Returns ``(value, None)`` on success or ``(None, error_string)`` so
     callers can return a ToolResult.failed without re-formatting. Used
     for the schema-aware recall tools where malformed JSON args from
-    the LLM (string ``"25"``, float ``25.0``) are common.
+    the LLM (string ``"25"``, float ``25.0``) are common. A bool is
+    refused, as the generic recall read refuses one (#4261): ``True`` is
+    not 1.
     """
+    if isinstance(value, bool):
+        return None, f"{name} must be an integer, got {value!r}"
     try:
         coerced = int(value)
     except (TypeError, ValueError):
@@ -1880,9 +1885,11 @@ class MemoryFeature(Feature):
                 f"got {type(include_superseded).__name__}={include_superseded!r}"
             )
 
-        limit_val, err = _coerce_int(limit, "limit", lo=1, hi=200)
-        if err:
-            return ToolResult.failed(err)
+        alias = fixed_recall_alias("recall_action_items")
+        try:
+            limit_val = alias_limit(limit)
+        except RecallRefused as e:
+            return alias_refused(alias, e)
 
         if status is not None:
             status = normalize_choice(status, STATUS_DONE_CANCELLED_ALIASES)
@@ -1905,7 +1912,6 @@ class MemoryFeature(Feature):
         if assignee_concept_id is not None:
             filters["assignee_concept_id"] = assignee_concept_id
 
-        alias = fixed_recall_alias("recall_action_items")
         try:
             page = await self._alias_page(
                 alias,
@@ -2070,11 +2076,12 @@ class MemoryFeature(Feature):
                 f"got {type(include_superseded).__name__}={include_superseded!r}"
             )
 
-        limit_val, err = _coerce_int(limit, "limit", lo=1, hi=200)
-        if err:
-            return ToolResult.failed(err)
-
         alias = fixed_recall_alias("recall_decisions")
+        try:
+            limit_val = alias_limit(limit)
+        except RecallRefused as e:
+            return alias_refused(alias, e)
+
         try:
             page = await self._alias_page(
                 alias,
@@ -2143,13 +2150,14 @@ class MemoryFeature(Feature):
         messages are in Trash fills from older ones, and the result names what
         it withheld (``withheld``) and where to go on (``next_cursor``).
         """
-        limit_val, err = _coerce_int(limit, "limit", lo=1, hi=200)
-        if err:
-            return ToolResult.failed(err)
+        alias = fixed_recall_alias("recall_interactions")
+        try:
+            limit_val = alias_limit(limit)
+        except RecallRefused as e:
+            return alias_refused(alias, e, person_concept_id=person_concept_id)
         if not isinstance(person_concept_id, str) or not person_concept_id:
             return ToolResult.failed("person_concept_id must be a non-empty string")
 
-        alias = fixed_recall_alias("recall_interactions")
         try:
             page = await read_linked_page(
                 **self._alias_read(),

@@ -2093,6 +2093,7 @@ class StrategicMemoryFeature(Feature):
         from kestrel_sovereign.features.registered_recall import (
             RecallRefused,
             alias_data,
+            alias_limit,
             alias_refused,
             fixed_recall_alias,
             read_page,
@@ -2109,13 +2110,9 @@ class StrategicMemoryFeature(Feature):
                 f"{type(include_retired).__name__}={include_retired!r}"
             )
         try:
-            limit_val = int(limit)
-        except (TypeError, ValueError):
-            return ToolResult.failed(f"limit must be an integer, got {limit!r}")
-        if limit_val < 1 or limit_val > 200:
-            return ToolResult.failed(
-                f"limit must be between 1 and 200, got {limit_val}"
-            )
+            limit_val = alias_limit(limit)
+        except RecallRefused as e:
+            return alias_refused(alias, e, node_type=section.node_type, count=0)
 
         agent_id = self._projection_agent_id()
         if not agent_id:
