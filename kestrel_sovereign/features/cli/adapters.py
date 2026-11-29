@@ -18,6 +18,7 @@ from .terminal import (
     TerminalCommandRequest,
     TerminalCommandResult,
     TerminalExecutionService,
+    redact_secrets,
 )
 
 
@@ -94,23 +95,110 @@ _GIT_NETWORK_ENV_KEYS = (
 # of prompting on the terminal.
 _NETWORK_GIT_SSH_COMMAND = "ssh -o BatchMode=yes"
 
-# Command-line ``-c`` overrides take precedence over a repo-local ``.git/config``,
-# so prepend these to neutralize config that can execute arbitrary programs even
-# from the "read-only" git tools (F120): ``core.fsmonitor`` runs on
-# status/diff/log/etc., and ``core.hooksPath`` / ``core.sshCommand`` /
-# ``diff.external`` each spawn a program a hostile checkout could point at us.
-# ``--no-optional-locks`` (previously the sole global flag) is retained here.
+# Every git command the adapter runs starts ``git <_GIT_HARDENING_ARGS>``; only
+# ``_run_git`` builds an argv. A command-line ``-c`` outranks every config file.
+# What this prefix and the refusal below establish against a checkout's config
+# (F120, #4269), and all they claim:
+#
+# - ``core.fsmonitor`` is empty, so git runs no fsmonitor hook when it
+#   refreshes the index (status, diff).
+# - ``gpg.program`` and each ``gpg.<format>.program`` are empty and
+#   ``log.showSignature`` is false, and every ``log`` form also passes
+#   ``--no-show-signature`` (``_GIT_LOG_ARGS``), so no read verifies a
+#   signature. Verifying one runs the program of the signature's own format
+#   (OpenPGP, X.509 or SSH), whatever ``gpg.format`` says; git refuses to run an
+#   empty program.
+# - A read of the working tree is refused when the repository's effective config
+#   defines a filter driver program (``_refuse_configured_filter_drivers``).
+#
+# This is not a claim that no governed read runs a program a checkout chose.
+# Open, known exceptions: #4270 (``core.worktree`` moves a working-tree read
+# outside the allowed roots), #4271 (a partial clone's lazy fetch runs
+# ``remote.<name>.uploadpack``) and #4272 (``git_show_file`` of a gitlink runs
+# ``diff.<driver>.textconv``).
+#
+# The prefix's other entries are outside that claim. ``core.hooksPath`` points
+# at nothing; ``core.sshCommand`` is empty (see ``_NETWORK_GIT_SSH_COMMAND``);
+# ``diff.external`` is empty (``diff`` also passes ``--no-ext-diff`` and the
+# environment sets ``GIT_EXTERNAL_DIFF`` empty); ``diff.submodule=short`` shows
+# a changed submodule as its commits rather than running ``git diff`` inside
+# it; ``protocol.ext.allow=never`` turns down an ``ext::`` URL. ``--no-pager``
+# sets ``GIT_PAGER=cat`` for git and the git it starts, and
+# ``--no-optional-locks`` keeps a read from writing the index.
 _GIT_HARDENING_ARGS = (
     "-c", "core.fsmonitor=",
     "-c", "core.hooksPath=/dev/null",
     "-c", "core.sshCommand=",
     "-c", "diff.external=",
+    "-c", "diff.submodule=short",
+    "-c", "gpg.program=",
+    "-c", "gpg.openpgp.program=",
+    "-c", "gpg.x509.program=",
+    "-c", "gpg.ssh.program=",
+    "-c", "log.showSignature=false",
+    "-c", "protocol.ext.allow=never",
+    "--no-pager",
     "--no-optional-locks",
 )
+# The start of every ``log`` form. ``--no-show-signature`` overrides a
+# repository's ``log.showSignature`` (see above), which would also print lines
+# that are not commits. ``--no-color`` overrides its ``color.ui=always``, which
+# wraps each hash in escape codes even into a pipe.
+_GIT_LOG_ARGS = ("log", "--no-show-signature", "--no-color", "--oneline", "--decorate")
+# The options of a read of the working tree (``status``, and ``diff`` without a
+# ref pair), after the subcommand. Git otherwise runs ``git status`` inside each
+# submodule to see whether its work tree is dirty, under the submodule's own
+# config, which ``_refuse_configured_filter_drivers`` does not read; the
+# command-line option also outranks a ``submodule.<name>.ignore`` in config. A
+# submodule checked out at a commit other than the recorded one still shows.
+_WORKTREE_READ_ARGS = ("--ignore-submodules=dirty",)
+# How ``_refuse_configured_filter_drivers`` reads the effective config: every
+# key of every scope, includes and conditional includes, a linked worktree's
+# ``config.worktree`` and command-line ``-c``, each after its scope, all
+# NUL-separated. Every key is listed and the filter keys picked out here: a
+# ``git config --get-regexp`` misses a key whose driver name is not UTF-8 under
+# a UTF-8 locale, though git still runs that driver.
+_CONFIG_LIST_ARGS = (
+    "config", "--list", "--null", "--name-only", "--show-scope", "--includes",
+)
+# A key naming a filter driver's program, as ``git config --list`` writes it:
+# ``filter.<driver>.<clean|smudge|process>``, the driver any name, empty
+# included. Its value is never read: an empty value is refused too.
+_FILTER_DRIVER_PROGRAM_KEY_RE = re.compile(
+    r"filter\..*\.(?:clean|smudge|process)", re.DOTALL | re.IGNORECASE
+)
+# The prefix's own ``-c core.fsmonitor=``, which git lists in every listing it
+# writes: a listing without it is not git's whole listing.
+_CONFIG_LISTING_WITNESS = ("command", "core.fsmonitor")
+# How much of the checkout-controlled listing a refusal quotes.
+_REFUSAL_SHOWN_KEYS = 3
+_REFUSAL_SHOWN_CHARS = 120
 
 
 class CliAdapterError(RuntimeError):
     """Raised when a registered CLI adapter command fails."""
+
+
+class WorkingTreeFilterConfiguredError(CliAdapterError):
+    """A read of the working tree refused before git reads it (#4269).
+
+    Git passes a tracked file through the filter driver its ``filter``
+    attribute names to compare it, and has no switch to stop that; a checkout
+    can name a driver for any file and point the driver at any program. The
+    read is refused when the repository's effective config defines a filter
+    driver program, and when that config could not be read or its listing
+    parsed: either way it is not known that git would run nothing.
+    """
+
+    reason = "working_tree_filter_configured"
+
+    def __init__(self, problem: str) -> None:
+        super().__init__(
+            f"{self.reason}: {problem}, so git_status and git_diff without "
+            "base_ref and head_ref are refused before git reads the working "
+            "tree. git_diff with base_ref and head_ref, git_log and "
+            "git_show_file read committed history and are not refused."
+        )
 
 
 @dataclass
@@ -200,6 +288,7 @@ class GitCliAdapter(FeatureCliAdapter):
             repo_path=repo_path,
             argv=["status", "--short", "--branch"],
             command_id="git.status",
+            reads_worktree=True,
         )
         return {
             "repo_path": str(_validate_local_repo_path(repo_path)),
@@ -248,6 +337,8 @@ class GitCliAdapter(FeatureCliAdapter):
             repo_path=repo_path,
             argv=argv,
             command_id="git.diff",
+            # Without a ref pair one side of the diff is the working tree.
+            reads_worktree=len(revisions) != 2,
         )
         return {
             "repo_path": str(_validate_local_repo_path(repo_path)),
@@ -280,13 +371,7 @@ class GitCliAdapter(FeatureCliAdapter):
             )
         result = await self._run_text(
             repo_path=repo_path,
-            argv=[
-                "log",
-                "--oneline",
-                "--decorate",
-                "--max-count",
-                str(count),
-            ],
+            argv=[*_GIT_LOG_ARGS, "--max-count", str(count)],
             command_id="git.log",
         )
         return {
@@ -310,28 +395,15 @@ class GitCliAdapter(FeatureCliAdapter):
         ``truncated`` says whether it had one. The commits a cut range leaves
         out are its oldest; ``next_head_ref`` is the head of the next older
         page, ``<oldest listed hash>^`` (the first parent), with the same base,
-        and ``None`` when the range is listed whole. ``--no-show-signature``
-        overrides a repository's ``log.showSignature``, which would run its
-        ``gpg.program`` and print lines that are not commits. ``--no-color``
-        overrides its ``color.ui=always``, which wraps each hash in escape
-        codes even into a pipe, so the hash taken for ``next_head_ref`` is a
-        ref.
+        and ``None`` when the range is listed whole. ``_GIT_LOG_ARGS`` keeps
+        every line a commit and its hash uncoloured, so the hash taken for
+        ``next_head_ref`` is a ref.
         """
         safe_base, safe_head = _validate_git_ref_pair(base_ref, head_ref)
         revision_range = _git_revision_range(safe_base, safe_head)
         result = await self._run_text(
             repo_path=repo_path,
-            argv=[
-                "log",
-                "--no-show-signature",
-                "--no-color",
-                "--oneline",
-                "--decorate",
-                "--max-count",
-                str(count + 1),
-                revision_range,
-                "--",
-            ],
+            argv=[*_GIT_LOG_ARGS, "--max-count", str(count + 1), revision_range, "--"],
             command_id="git.log",
         )
         # ``--oneline`` writes each commit as one line ending in "\n", starting
@@ -462,15 +534,81 @@ class GitCliAdapter(FeatureCliAdapter):
             )
         return _validate_origin_url(urls[0])
 
+    async def _refuse_configured_filter_drivers(
+        self, repo: Path, *, command_id: str
+    ) -> None:
+        """Raise ``WorkingTreeFilterConfiguredError`` unless ``repo``'s
+        effective config is read whole and defines no filter driver program.
+
+        The config is read the way the read that follows loads it: the same
+        prefix, environment and directory (``_CONFIG_LIST_ARGS``). Any key
+        ``filter.<driver>.clean``, ``smudge`` or ``process`` refuses the read,
+        whatever its value. So do a ``git config`` that fails or times out, a
+        listing past the capture limit, and a listing that is not
+        NUL-terminated ``scope, key`` pairs. Only key names are read, so the
+        size of the checkout's config never sizes an argv. The config is read
+        again by the read itself, so a driver another process adds in between
+        is not caught.
+        """
+        result = await self._run_git(
+            directory=repo,
+            argv=list(_CONFIG_LIST_ARGS),
+            command_id=command_id,
+            env=_git_env(),
+        )
+        if result.truncated_stdout or result.truncated_stderr:
+            problem = "its listing exceeded the capture limit"
+        elif result.timed_out:
+            problem = "it timed out"
+        elif result.returncode != 0:
+            stderr = result.stderr.strip().splitlines()
+            problem = f"it exited {result.returncode}" + (
+                f" ({_quote_listing_text(stderr[0])})" if stderr else ""
+            )
+        else:
+            try:
+                configured = _filter_driver_program_keys(result.stdout)
+            except ValueError:
+                problem = "its listing could not be parsed"
+            else:
+                if not configured:
+                    return
+                shown = ", ".join(
+                    f"{_quote_listing_text(key)} ({_quote_listing_text(scope)})"
+                    for scope, key in configured[:_REFUSAL_SHOWN_KEYS]
+                )
+                more = len(configured) - _REFUSAL_SHOWN_KEYS
+                raise WorkingTreeFilterConfiguredError(
+                    "the repository's git config defines filter driver programs, "
+                    f"which git runs on working-tree files: {shown}"
+                    + (f" and {more} more" if more > 0 else "")
+                )
+        raise WorkingTreeFilterConfiguredError(
+            "the repository's git config could not be read to check for filter "
+            f"driver programs: `git config --list` failed, {problem}"
+        )
+
     async def _run_text(
         self,
         *,
         repo_path: str,
         argv: list[str],
         command_id: str,
+        reads_worktree: bool = False,
     ) -> str:
+        """``argv`` run in ``repo_path``. A read of the working tree
+        (``reads_worktree``) is first refused if the repository configures a
+        filter driver (``_refuse_configured_filter_drivers``), and gets
+        ``_WORKTREE_READ_ARGS`` after its subcommand."""
+        directory = _validate_local_repo_path(repo_path)
+        if reads_worktree:
+            await self._refuse_configured_filter_drivers(
+                directory, command_id=command_id
+            )
+            subcommand, *options = argv
+            argv = [subcommand, *_WORKTREE_READ_ARGS, *options]
         result = await self._run_git(
-            directory=_validate_local_repo_path(repo_path),
+            directory=directory,
             argv=argv,
             command_id=command_id,
             env=_git_env(),
@@ -495,6 +633,40 @@ class GitCliAdapter(FeatureCliAdapter):
                 command_id=command_id,
             )
         )
+
+
+def _filter_driver_program_keys(listing: str) -> list[tuple[str, str]]:
+    """The ``(scope, key)`` pairs of ``listing``, a ``_CONFIG_LIST_ARGS``
+    listing, whose key names a filter driver program.
+
+    Raises ``ValueError`` when the listing is not ``scope NUL key NUL``
+    pairs, or lacks the prefix's own command-line key
+    (``_CONFIG_LISTING_WITNESS``), as an empty listing does. A byte that is
+    not UTF-8 decodes to U+FFFD but takes no ASCII byte with it, so the
+    separators, the ``filter`` section and the variable name, all ASCII, read
+    as git wrote them.
+    """
+    if not listing.endswith("\0"):
+        raise ValueError("the config listing does not end with NUL")
+    fields = listing[:-1].split("\0")
+    if len(fields) % 2 or not all(fields):
+        raise ValueError("the config listing is not scope and key pairs")
+    pairs = list(zip(fields[0::2], fields[1::2]))
+    if _CONFIG_LISTING_WITNESS not in pairs:
+        raise ValueError("the config listing lacks the command-line keys")
+    return [
+        (scope, key)
+        for scope, key in pairs
+        if _FILTER_DRIVER_PROGRAM_KEY_RE.fullmatch(key)
+    ]
+
+
+def _quote_listing_text(text: str) -> str:
+    """``text`` from a checkout-controlled listing, bounded, with control
+    characters escaped and secret-looking values redacted, for a refusal."""
+    if len(text) > _REFUSAL_SHOWN_CHARS:
+        text = text[:_REFUSAL_SHOWN_CHARS] + "..."
+    return redact_secrets(repr(text)[1:-1])
 
 
 def _require_complete(result: TerminalCommandResult) -> None:

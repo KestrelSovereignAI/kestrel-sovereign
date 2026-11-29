@@ -259,6 +259,68 @@ for diff reads. Local repository paths are constrained to the current process
 working directory plus any roots configured through
 `KESTREL_CLI_ALLOWED_REPO_ROOTS`.
 
+### Programs a checkout's config names (F120, #4269)
+
+These reads run without approval against checkouts an agent can reach, whose
+`.git/config` and `.git/info/attributes` a hostile writer may control. Every
+git command starts with one shared prefix, `_GIT_HARDENING_ARGS` in
+`kestrel_sovereign/features/cli/adapters.py`; a command-line `-c` outranks
+every config file. What #4269 establishes, and all this section claims:
+
+- **fsmonitor:** `core.fsmonitor` is empty, so git runs no fsmonitor hook
+  when it refreshes the index.
+- **Signatures:** `gpg.program` and `gpg.{openpgp,x509,ssh}.program` are
+  empty and `log.showSignature` is false, and every `log` form also passes
+  `--no-show-signature`, so no read verifies a signature.
+  Verifying one runs the program of the signature's own format, whatever
+  `gpg.format` says; git refuses to run an empty program.
+- **Filter drivers:** a read of the working tree (`git_status`, and every
+  `git_diff` form without `base_ref` and `head_ref`) is refused with
+  `working_tree_filter_configured` when the repository's effective config
+  defines a filter driver program, before any git command reads the working
+  tree. The commit-to-commit `git_diff` is unchanged.
+
+This is **not** a claim that no governed read runs a program a checkout
+chose. Three exceptions are known and open: #4270 (`core.worktree` points a
+working-tree read outside the allowed repo roots), #4271 (in a partial clone,
+a read that needs a missing object lazily fetches it, running
+`remote.<name>.uploadpack`) and #4272 (`git_show_file` of a gitlink runs
+`diff.<driver>.textconv`). The prefix's other entries (`core.hooksPath`,
+`core.sshCommand`, `diff.external`, `diff.submodule=short`,
+`protocol.ext.allow=never`, `--no-pager`, `--no-optional-locks`) are outside
+the claim, as is `--no-color`, which every `log` form passes (see Commit
+ranges below).
+
+Git passes a tracked file through the filter driver its `filter` attribute
+names to compare it, and has no switch to stop that. Before such a read the
+adapter lists the effective config, the one the read itself loads: every
+scope, `include` and `includeIf` files and a linked worktree's
+`config.worktree`, with
+`git config --list --null --name-only --show-scope --includes` under the same
+prefix and environment. It lists every key rather than ask
+`git config --get-regexp '^filter\.'`, which misses a driver whose name is
+not UTF-8 under a UTF-8 locale although git still runs it. Any key
+`filter.<driver>.clean`, `smudge` or `process` refuses the read, whatever its
+value, empty included; the refusal names the first keys and their scopes. The
+check fails closed: a `git config` that exits non-zero or times out, a
+listing past the capture limit, and one that is not NUL-terminated scope and
+key pairs each refuse the read too. Only key names are read, so the size of
+the checkout's config never sizes an argv. The check reads the repository's
+own config, not a submodule's, so the reads also pass
+`--ignore-submodules=dirty` and git runs no `git status` inside a submodule;
+a submodule checked out at another commit still shows, its uncommitted
+changes do not.
+
+Refusing was chosen over emptying each driver with `-c`, which made the
+reads report unchanged converted files as modified and let a checkout's
+config size the argv. Its cost: git-lfs set up for a user or a host
+(`git lfs install`, which git-lfs's Debian package runs system-wide on
+install) defines `filter.lfs` in global or system config, so on such a host
+every working-tree read is refused in every repository; the commit-to-commit
+`git_diff` still works there. Its limit: the config is read twice, by the
+check and by the read, so a driver another process adds in between is not
+caught.
+
 ### Commit ranges (#4236)
 
 `git_diff` takes `base_ref` and `head_ref` together and runs
@@ -277,10 +339,10 @@ patch is the text being read, under `content`.
 
 `git_log` takes the same pair and runs
 `git log --no-show-signature --no-color --oneline --decorate <base_ref>..<head_ref> --`,
-newest first. `--no-show-signature` overrides a repository's
-`log.showSignature`, which would run its `gpg.program` and print lines that
-are not commits. `--no-color` overrides its `color.ui=always`, which wraps
-each hash in escape codes even into a pipe. A range is a closed set, so `max_count` (capped at 100)
+newest first. As in every `log` form, `--no-show-signature` overrides a
+repository's `log.showSignature`, which would run its `gpg.program` and print
+lines that are not commits, and `--no-color` overrides its `color.ui=always`,
+which wraps each hash in escape codes even into a pipe. A range is a closed set, so `max_count` (capped at 100)
 bounds it the way it bounds the recent-history form, and the adapter asks git
 for one commit more: `truncated` is true when the range holds more commits
 than were listed. The list is newest first, so the commits a cut range leaves
