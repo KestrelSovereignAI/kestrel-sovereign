@@ -673,9 +673,14 @@ async def test_r6c_execution_control_is_reraised_unchanged(
 async def test_r6d_the_repair_refuses_inside_an_open_transaction(
     open_database, monkeypatch
 ):
+    """F1 pin. The refusal does not depend on the backend, so both run it.
+
+    SQLite is the case that motivates it: a same-task ``transaction()`` joins
+    the caller's, so a repair that failed part-way would commit its partial
+    work with the caller. PostgreSQL would nest a savepoint instead, but F1
+    refuses there too rather than rest the repair on that difference.
+    """
     db = await open_database()
-    if db.backend_type != "sqlite":
-        pytest.skip("F1 pin: SQLite joins a same-task transaction")
     b_nodes, _a_nodes = await _seed_old_loop_output(db)
     await db.execute(
         "DELETE FROM schema_backfills WHERE name = ?", (OWNERSHIP_4257_REPAIR,)
@@ -685,8 +690,8 @@ async def test_r6d_the_repair_refuses_inside_an_open_transaction(
     assert (victim, A) in owners
 
     async def delete_then_fail():
-        # Were the repair to run here, it would join the caller's transaction:
-        # this partial delete would then commit with it.
+        # Were the repair to run here, inside the caller's transaction, this
+        # partial delete would commit with it on SQLite.
         await db.execute(
             "DELETE FROM graph_node_owners WHERE node_id = ? AND agent_id = ?",
             (victim, A),
