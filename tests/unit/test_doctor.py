@@ -408,6 +408,9 @@ def _seed_with_anchored_constitution(
         # what the bound runtime store actually matches on, so a seed without
         # it is not a healthy agent — it is the invisible-row case.
         conn.execute("INSERT INTO schema_backfills VALUES ('ownership_2649', NULL)")
+        conn.execute(
+            "INSERT INTO schema_backfills VALUES ('ownership_4257_repair', NULL)"
+        )
         if witness_node:
             conn.execute(
                 "INSERT INTO graph_node_owners(node_id, agent_id) VALUES (?, ?)",
@@ -1272,6 +1275,9 @@ def _graph_db(
             # marker a missing witness is *pending*, not permanent — boot
             # backfills it — so tests about permanence must say which they mean.
             conn.execute("INSERT INTO schema_backfills VALUES ('ownership_2649', NULL)")
+            conn.execute(
+                "INSERT INTO schema_backfills VALUES ('ownership_4257_repair', NULL)"
+            )
         conn.commit()
     return path
 

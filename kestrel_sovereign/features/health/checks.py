@@ -35,6 +35,10 @@ from kestrel_sovereign.storage.consolidation_drain import (
     HOLDER_THIS_CONNECTION,
     reconcile_consolidation_drains,
 )
+from kestrel_sovereign.storage.async_database import (
+    OWNERSHIP_4257_REPAIR,
+    AsyncDatabase,
+)
 from kestrel_sovereign.storage.footprint import measure_database_size
 from kestrel_sovereign.storage.sync.quota import StorageQuota
 
@@ -1398,6 +1402,74 @@ async def check_database_size(db) -> Dict[str, Any]:
     }
 
 
+async def check_ownership_repair(db) -> Dict[str, Any]:
+    """Report the #4257 ownership repair while it is pending (F3).
+
+    A database whose repair was refused or failed boots on, with the repair
+    pending; this is where that stays visible. The reason is the one this
+    process recorded when it attempted the repair. A warning, not a failure:
+    the unrepaired state is the one every database had before the repair
+    existed.
+
+    Args:
+        db: AsyncDatabase instance (may be None)
+    """
+    start = time.monotonic()
+    if not isinstance(db, AsyncDatabase) or db.backend_type not in (
+        "sqlite",
+        "postgres",
+    ):
+        return {
+            "name": "ownership_repair",
+            "status": "pass",
+            "message": "Ownership repair is not checked for this database adapter",
+            "duration_ms": _elapsed(start),
+        }
+
+    try:
+        state = await db.ownership_repair_state()
+    except Exception as e:
+        if is_execution_control_error(e):
+            raise
+        return {
+            "name": "ownership_repair",
+            "status": "warn",
+            "message": f"Ownership repair state could not be read: {e}",
+            "duration_ms": _elapsed(start),
+        }
+
+    if not state.pending:
+        return {
+            "name": "ownership_repair",
+            "status": "pass",
+            "message": f"Ownership repair {OWNERSHIP_4257_REPAIR} is complete",
+            "duration_ms": _elapsed(start),
+        }
+
+    if state.reason is not None:
+        why = f"its last attempt in this process {state.reason}"
+    elif state.attempted:
+        why = "this process is attempting it now"
+    else:
+        why = (
+            "this process has not attempted it; the next start of the "
+            "process that owns this database runs it"
+        )
+    return {
+        "name": "ownership_repair",
+        "status": "warn",
+        "message": (
+            f"Ownership repair {OWNERSHIP_4257_REPAIR} (#4257) is pending: {why}"
+        ),
+        "duration_ms": _elapsed(start),
+        "details": {
+            "marker": OWNERSHIP_4257_REPAIR,
+            "attempted": state.attempted,
+            "reason": state.reason,
+        },
+    }
+
+
 async def check_context_budget(agent) -> Dict[str, Any]:
     """Check context window utilization.
 
@@ -2484,6 +2556,9 @@ async def run_standard_checks(agent, db) -> List[Dict[str, Any]]:
         await check_disk_space(),
         await _run_database_bound_check(
             "database_size", check_database_size(db)
+        ),
+        await _run_database_bound_check(
+            "ownership_repair", check_ownership_repair(db)
         ),
         await check_context_budget(agent),
         await _run_database_bound_check(

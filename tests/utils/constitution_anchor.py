@@ -105,6 +105,9 @@ def write_agent_anchor(db_path: Path, *, name: str, constitution_hash: str) -> N
         )
         conn.execute("INSERT INTO schema_backfills VALUES ('ownership_2649', NULL)")
         conn.execute(
+            "INSERT INTO schema_backfills VALUES ('ownership_4257_repair', NULL)"
+        )
+        conn.execute(
             "INSERT INTO graph_node_owners(node_id, agent_id) VALUES (?, ?)",
             (did, did),
         )
