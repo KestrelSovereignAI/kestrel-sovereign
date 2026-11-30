@@ -538,6 +538,29 @@ async def test_r9_an_empty_suffix_row_and_its_edges_are_kept(open_store, prefix)
     assert {edge.target_id for edge in readable} == set(targets)
 
 
+async def test_an_empty_suffix_under_a_nested_root_stays_with_its_own_agent(open_database):
+    """ar-4291-1 P3-4: the one case where "names only X" decides between two agents.
+
+    With roots A and B (B's DID extends A's), ``message:{B}:`` is B's id with an
+    empty suffix, and also, as a string, A's id with suffix ``b:``. A token
+    suffix never holds ``:``, so A's reading is the false one: A's row goes
+    under D2, and B's row (empty remainder) stays under K2.
+    """
+    db = await open_database()
+    for root in (A, B):
+        await _root(db, root)
+        await _own(db, root, root)
+    node = f"message:{B}:"
+    await _node(db, node, "message")
+    await _own(db, node, A, B)
+
+    counts = await _repair(db)
+
+    assert counts["D2"] == 1 and counts["K2"] == 1
+    assert await _owners_of(db, node) == {B}
+    assert await _ledger(db) == {_removed_node("D2", node, A, "message:")}
+
+
 async def test_r10_an_empty_suffix_row_tagged_to_another_agent_is_removed(open_database):
     """R10 (rv-4257-4): the tag still decides. Tagged to Y, X's row goes under D1."""
     db = await open_database()
