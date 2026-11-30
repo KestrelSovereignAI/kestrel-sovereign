@@ -27,6 +27,10 @@ Checks performed:
     fail-closed integrity audit safe-modes an agent on either at boot;
     doctor surfaces them pre-upgrade so operators can reanchor first
     (#2616) — see ``_check_anchor_consistency``.
+  - For each runtime database, the one-time #4257 ownership repair has
+    completed. A pending repair is a warning: boot runs it, and a refused or
+    failed attempt names its reason in that process's log and health — see
+    ``_check_ownership_repair``.
   - PostgreSQL hosts provide a reachable
     ``KESTREL_HOLD_EVIDENCE_DATABASE_URL`` on an independent cluster, and
     both runtime roles can read ``pg_catalog.pg_control_system()`` so that
@@ -155,6 +159,7 @@ def diagnose(project_dir: Path) -> DoctorReport:
 
     _check_constitution_drift(readings, report, resolved)
     _check_anchor_consistency(readings, report)
+    _check_ownership_repair(readings, report)
     _check_sqlite_hold_readiness(resolved, project_dir, report)
     _check_postgres_hold_readiness(resolved, project_dir, readings, report)
     _check_legacy_identity_exports(project_dir, report)
@@ -163,6 +168,38 @@ def diagnose(project_dir: Path) -> DoctorReport:
     _check_core_lock(report)
 
     return report
+
+
+def _check_ownership_repair(
+    readings: list[_AgentGovernance], report: DoctorReport
+) -> None:
+    """Report each runtime database whose #4257 ownership repair is pending (F3).
+
+    Boot runs the repair once and records its marker. A database without the
+    marker has not run it yet, or its last attempt was refused or failed and
+    boot went on. Why is known only to the process that attempted it, which
+    logged it and reports it through health; doctor, a separate process, can
+    say only that the repair is pending.
+
+    A reading taken from the anchor because the PostgreSQL runtime holds
+    nothing for the agent yet is skipped: the runtime database is the one boot
+    repairs, and its own readings report it.
+    """
+    seen: set[str] = set()
+    for reading in readings:
+        source = reading.source
+        if not isinstance(source, _GovernanceSource) or reading.pending_replication:
+            continue
+        key = source.dsn or str(source.anchor_path)
+        if key in seen or source.ownership_repaired:
+            continue
+        seen.add(key)
+        report.warn.append(
+            f"{source.describe()}: the #4257 ownership repair "
+            f"({_OWNERSHIP_REPAIR}) has not completed. The next start runs "
+            "it; if an attempt was refused or failed, the process that made "
+            "it logged why and reports it in its health checks."
+        )
 
 
 def _check_native_a2a_publication(
@@ -1503,6 +1540,9 @@ class _GovernanceSource:
     #: complete. Boot re-runs it exactly once; until it has, a row with no
     #: witness is repaired at the next start, so its absence predicts nothing.
     ownership_settled: bool = False
+    #: Whether the one-time #4257 ownership repair is recorded as complete.
+    #: Until it is, the next boot of this database runs it (F3).
+    ownership_repaired: bool = False
     #: Whether ``graph_node_owners`` / ``graph_edge_owners`` exist here.
     #: False on a database predating the ownership migration (#2649), where
     #: the scoped reads below cannot run at all — see ``_has_ownership_ledger``.
@@ -1582,20 +1622,31 @@ def _has_ownership_ledger(source: _GovernanceSource) -> bool:
                     "SELECT 1 FROM sqlite_master "
                     "WHERE type='table' AND name='graph_node_owners'"
                 ).fetchone()
-                settled = conn.execute(
+                markers = conn.execute(
                     "SELECT 1 FROM sqlite_master "
                     "WHERE type='table' AND name='schema_backfills'"
                 ).fetchone()
-                if settled is not None:
-                    settled = conn.execute(
-                        "SELECT 1 FROM schema_backfills WHERE name = ?",
-                        (_OWNERSHIP_BACKFILL,),
-                    ).fetchone()
+                recorded = (
+                    set()
+                    if markers is None
+                    else {
+                        name
+                        for (name,) in conn.execute(
+                            "SELECT name FROM schema_backfills "
+                            "WHERE name IN (?, ?)",
+                            (_OWNERSHIP_BACKFILL, _OWNERSHIP_REPAIR),
+                        ).fetchall()
+                    }
+                )
         except sqlite3.DatabaseError as exc:
             return _UnreadableDB(reason=f"DB unreadable ({exc})")
         except sqlite3.Error as exc:
             return _UnreadableDB(reason=f"sqlite error ({exc})")
-        return _LedgerState(present=row is not None, settled=settled is not None)
+        return _LedgerState(
+            present=row is not None,
+            settled=_OWNERSHIP_BACKFILL in recorded,
+            repaired=_OWNERSHIP_REPAIR in recorded,
+        )
 
     try:
         rows = _fetch_rows(
@@ -1630,18 +1681,23 @@ def _has_ownership_ledger(source: _GovernanceSource) -> bool:
         return _LedgerState(present=bool(rows and rows[0][1]), settled=False)
 
     try:
-        marker = _fetch_rows(
+        markers = _fetch_rows(
             source,
             "SELECT 1",
-            "SELECT 1 FROM schema_backfills WHERE name = $1",
-            postgres_params=(_OWNERSHIP_BACKFILL,),
+            "SELECT name FROM schema_backfills WHERE name IN ($1, $2)",
+            postgres_params=(_OWNERSHIP_BACKFILL, _OWNERSHIP_REPAIR),
         )
     except Exception as exc:  # noqa: BLE001 — asyncpg raises its own tree
         return _postgres_unreadable(
             exc,
             reason=f"cannot read {source.describe()} ({_safe(exc, source)})",
         )
-    return _LedgerState(present=bool(rows[0][1]), settled=bool(marker))
+    recorded = {row[0] for row in markers}
+    return _LedgerState(
+        present=bool(rows[0][1]),
+        settled=_OWNERSHIP_BACKFILL in recorded,
+        repaired=_OWNERSHIP_REPAIR in recorded,
+    )
 
 
 def _resolve_governance_source(
@@ -1716,6 +1772,7 @@ def _resolve_governance_source(
         source,
         ownership_ledger=ledger.present,
         ownership_settled=ledger.settled,
+        ownership_repaired=ledger.repaired,
     )
 
 
@@ -3350,6 +3407,11 @@ class _NoHashProperty:
 #: has, a row with no ownership witness is repaired at the next start.
 _OWNERSHIP_BACKFILL = "ownership_2649"
 
+#: The one-time #4257 ownership repair's marker, as ``AsyncDatabase`` records it
+#: (``OWNERSHIP_4257_REPAIR``). Spelled here, like the marker above, so doctor
+#: does not import the storage stack it diagnoses.
+_OWNERSHIP_REPAIR = "ownership_4257_repair"
+
 
 @dataclass(frozen=True)
 class _LedgerState:
@@ -3364,6 +3426,8 @@ class _LedgerState:
 
     present: bool
     settled: bool
+    #: Whether the #4257 ownership repair is recorded as complete.
+    repaired: bool = False
 
 
 @dataclass(frozen=True)

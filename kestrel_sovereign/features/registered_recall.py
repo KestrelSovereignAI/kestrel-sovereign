@@ -93,6 +93,7 @@ from kestrel_sovereign.storage.async_graph_store import (
     NodePagePosition,
 )
 from kestrel_sovereign.storage.conversation_ids import coerce_persistent_message_id
+from kestrel_sovereign.storage.node_scope import scoped_id_suffix
 from kestrel_sovereign.storage.node_type_registry import (
     ACTION_ITEM_NODE_TYPE,
     DECISION_NODE_TYPE,
@@ -841,26 +842,6 @@ def _describing_entry(
     if is_pre_split_strategy_decision(node.node_type, node.properties):
         return entries[STRATEGY_DECISION_NODE_TYPE]
     return entries[node.node_type]
-
-
-def scoped_id_suffix(node_type: str, agent_id: str, node_id: Any) -> Optional[str]:
-    """``s`` when ``node_id`` is exactly ``{node_type}:{agent_id}:{s}``, else ``None``.
-
-    ``s`` is non-empty and holds no ``:``, so the agent part of an id is all
-    of it between the type and the last ``:``, compared whole. A DID holds
-    colons, and one DID can begin with another: ``did:web:example.com`` and
-    ``did:web:example.com:user:alice`` are two agents. Matching by prefix
-    would read the second's ``message:did:web:example.com:user:alice:7`` as
-    the first's row ``user:alice:7``; compared whole, an id names at most one
-    agent. Anything else, including a non-string id, fails closed (C1,
-    au-batch-11-28-1).
-    """
-    if not isinstance(node_id, str) or not isinstance(agent_id, str) or not agent_id:
-        return None
-    head, separator, suffix = node_id.rpartition(":")
-    if not separator or not suffix or head != f"{node_type}:{agent_id}":
-        return None
-    return suffix
 
 
 def _carries_scope(node: GraphNode, declaration: ServedType, agent_id: str) -> bool:
