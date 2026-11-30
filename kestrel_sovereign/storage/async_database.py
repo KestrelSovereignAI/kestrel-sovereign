@@ -515,7 +515,7 @@ def _ownership_4257_rule(
     ====  ==================================================  ======  ==========
     D1    tag non-empty and not X                             delete  the tag
     D2    tag empty; P is ``message:``, ``action:`` or        delete  P
-          ``graduation:``
+          ``graduation:``; the rest of N holds a ``:``
     D3    tag empty; P is ``concept:`` or ``decision:``;      delete  longest Y
           another root Y begins ``X || ':'`` and N begins
           ``P || Y || ':'``
@@ -533,7 +533,11 @@ def _ownership_4257_rule(
     tag = None if tag is None else str(tag)
     if tag and tag != owner:
         return "D1", tag
-    if not tag and prefix in TOKEN_SUFFIX_PREFIXES:
+    # A token family never writes ':' in its suffix, so a remainder holding
+    # one is a longer DID's id. An empty remainder is no such evidence:
+    # ``{P}{X}:`` can name only X, so it falls through to K2 (rv-4257-4).
+    remainder = node_id[len(prefix) + len(owner) + 1:]
+    if not tag and prefix in TOKEN_SUFFIX_PREFIXES and ":" in remainder:
         return "D2", prefix
     if not tag and prefix in FREE_SUFFIX_PREFIXES:
         longer = [

@@ -492,9 +492,67 @@ async def test_a_candidate_is_judged_by_its_remainder_alone(open_database):
     counts = await _repair(db)
 
     assert await _owners_of(db, clean) == {""}
+    # An empty remainder is a candidate, counted, but not D2: it names only
+    # its owner (rv-4257-4). It is kept under K2.
+    assert await _owners_of(db, empty) == {""}
+    assert counts["D2"] == 0 and counts["K2"] == 1
+    assert await _ledger(db) == set()
+
+
+_TOKEN_NODE_TYPES = {
+    "message:": "message",
+    "action:": "action_item",
+    "graduation:": "lifecycle_event",
+}
+
+
+@pytest.mark.parametrize("prefix", list(_TOKEN_NODE_TYPES))
+async def test_r9_an_empty_suffix_row_and_its_edges_are_kept(open_store, prefix):
+    """R9 (rv-4257-4): ``{P}{X}:`` with no tag names only X, so nothing changes.
+
+    The fleet holds one such ``message:{X}:`` node per agent, with thousands
+    of edges. Deleting X's row under D2 would let E1 strip X's edge-owner rows
+    and leave those edges unreadable to X.
+    """
+    _wrapper, raw = await open_store(A)
+    db = raw.db
+    await _own(db, A, A)
+    empty = f"{prefix}{A}:"
+    await _node(db, empty, _TOKEN_NODE_TYPES[prefix])
+    await _own(db, empty, A)
+    targets = [f"concept:{A}:x", f"concept:{A}:y"]
+    for target in targets:
+        await _node(db, target, "concept", A)
+        await _own(db, target, A)
+        await _edge(db, empty, target, owners=(A,))
+    nodes_before, edges_before = await _node_owners(db), await _edge_owners(db)
+
+    counts = await _repair(db)
+
+    assert counts["K2"] == 1
+    assert all(counts[rule] == 0 for rule in ("D1", "D2", "D3", "E1", "E2", "U"))
+    assert await _ledger(db) == set()
+    assert await _node_owners(db) == nodes_before
+    assert await _edge_owners(db) == edges_before
+    readable = await raw.graph.get_edges(empty, direction="out")
+    assert {edge.target_id for edge in readable} == set(targets)
+
+
+async def test_r10_an_empty_suffix_row_tagged_to_another_agent_is_removed(open_database):
+    """R10 (rv-4257-4): the tag still decides. Tagged to Y, X's row goes under D1."""
+    db = await open_database()
+    other = "did:test:z"
+    await _root(db, A)
+    await _own(db, A, A)
+    empty = f"message:{A}:"
+    await _node(db, empty, "message", other)
+    await _own(db, empty, A)
+
+    counts = await _repair(db)
+
+    assert counts["D1"] == 1 and counts["D2"] == 0
     assert await _owners_of(db, empty) == set()
-    assert counts["D2"] == 1
-    assert await _ledger(db) == {_removed_node("D2", empty, "", "message:")}
+    assert await _ledger(db) == {_removed_node("D1", empty, A, other)}
 
 
 # ---------------------------------------------------------------------------
