@@ -18,8 +18,8 @@ generated: true
 Auto-generated file-tree + per-file purpose index. Always-loaded context for the kestrel-agent
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
-**Generated:** 2026-11-29
-**Scope:** 3971 tracked files (3043 `.py`, 404 `.md`, 524 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Generated:** 2026-11-30
+**Scope:** 3977 tracked files (3049 `.py`, 404 `.md`, 524 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -583,7 +583,7 @@ Repo entry points and standard project files.
   - `class ChannelRouteClaim`; `class ChannelRouteOwnershipStore`
 - **kestrel_sovereign/features/cli/__init__.py** — Feature-owned CLI adapter support.
 - **kestrel_sovereign/features/cli/adapters.py** — Feature-owned CLI adapters.
-  - `class CliAdapterError`; `class CliAvailabilityReport`; `class FeatureCliAdapter`; `class GitCliAdapter`
+  - `class CliAdapterError`; `class WorkingTreeFilterConfiguredError`; `class CliAvailabilityReport`; `class FeatureCliAdapter`; `class GitCliAdapter`
 - **kestrel_sovereign/features/cli/component.yaml** — (configuration)
 - **kestrel_sovereign/features/cli/feature.py** — CLI feature: registered feature-owned command-line adapters.
   - `class CliFeature`
@@ -1346,7 +1346,7 @@ Repo entry points and standard project files.
   - `def atomic_router_inclusion(app)`
 - **kestrel_sovereign/security/__init__.py** — Security module for Kestrel Agent.
 - **kestrel_sovereign/security/access_log.py** — Redact credentials from HTTP request targets before access logging.
-  - `def private_capability_path(path)`; `def private_capability_tool_name(name)`; `def redact_private_capability_tool_calls(value)`; `def redact_sensitive_query_string(query_string)`; `class SensitiveQueryStringRedactionMiddleware`
+  - `def query_carries_credentials(query_string)`; `def private_capability_path(path)`; `def private_capability_tool_name(name)`; `def redact_private_capability_tool_calls(value)`; `def redact_sensitive_query_string(query_string)`; `class SensitiveQueryStringRedactionMiddleware`
 - **kestrel_sovereign/security/agent_encryption.py** — Backward-compatible agent encryption re-exports.
 - **kestrel_sovereign/security/assertion_tenant_resolver.py** — Authenticated agent-boot resolution for semantic assertion authority.
 - **kestrel_sovereign/security/auto_approve.py** — Scoped auto-approve policy for gated tool invocations.
@@ -1878,7 +1878,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/streams/tap.py** — Agent stream tap — shared infrastructure for tapping into active agent streams.
   - `class AgentStreamTap`
 - **kestrel_sovereign/telemetry.py** — OpenTelemetry tracing integration for Kestrel Sovereign.
-  - `def is_tracing_enabled()`; `def setup_tracing(app)`; `def get_tracer()`; `def optional_span(name, attributes)`; `def start_span(name, attributes)`; `def end_span(span, error)`; `class TurnOutcome`; `def annotate_turn_outcome(span, outcome)`; `…`
+  - `def is_tracing_enabled()`; `def untraced_request(scope)`; `def fastapi_telemetry_config()`; `def setup_tracing()`; `def get_tracer()`; `def optional_span(name, attributes)`; `def start_span(name, attributes)`; `def end_span(span, error)`; `…`
 - **kestrel_sovereign/templates/default_soul.md** — SOUL.md - Default Personality — **CRITICAL INSTRUCTION:** When answering personal questions, respond in natural paragraphs.
 - **kestrel_sovereign/testing/__init__.py** — Kestrel Sovereign Testing Utilities.
 - **kestrel_sovereign/testing/feature_test_case.py** — FeatureTestCase — async test base class for Kestrel features.
@@ -1893,7 +1893,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/themes/legacy/en.toml** — (configuration)
 - **kestrel_sovereign/themes/plain/en.toml** — (configuration)
 - **kestrel_sovereign/tool_effect_store.py** — Content-free, durable admission records for governed tool effects.
-  - `class ToolEffectIntegrityError`; `class ToolEffectOperationConflict`; `class ToolEffectAttemptSuperseded`; `class ToolEffectAttemptClosed`; `class ToolEffectClaimConflict`; `class ToolEffectReconciliationRequired`; `class ToolEffectAttempt`; `class ToolEffectClaim`; `…`
+  - `class ToolEffectIntegrityError`; `class ToolEffectOperationConflict`; `class ToolEffectAttemptSuperseded`; `class ToolEffectAttemptClosed`; `class ToolEffectClaimConflict`; `class ToolEffectReconciliationRequired`; `class ToolEffectReadmissionRefused`; `def readmittable_cognition_consumers()`; `…`
 - **kestrel_sovereign/tools/__init__.py** — Framework-side tool helpers (the package surface lives in ``kestrel_sdk.tools``).
 - **kestrel_sovereign/tools/effect_failures.py** — One content-free failure classification for every tool-effect transport.
   - `class ToolEffectFailure`; `def tool_effect_failure(error)`
@@ -3301,6 +3301,8 @@ Repo entry points and standard project files.
   - `async def native_snapshot(tmp_path, monkeypatch)`; `async def test_fixture_waits_for_original_delayed_close_ack(native_snapshot)`; `async def test_upload_cancellation_and_native_close_failure_survive_every_boundary(native_snapshot, door, close_cancels)`; `async def test_repeated_caller_cancellation_does_not_interrupt_native_retirement(native_snapshot, close_fails)`; `async def test_native_closer_admission_refusal_retains_unstarted_client(native_snapshot, monkeypatch)`; `async def test_shutdown_observer_withdrawal_joins_worker_before_propagating(native_snapshot, close_fails)`; `async def test_ordinary_http_failure_with_successful_close_remains_failed_result(native_snapshot)`; `async def test_caller_withdrawal_during_ordinary_http_failure_close_is_not_fallback(native_snapshot)`; `…`
 - **tests/integration/test_lighthouse_sync.py** — Unit tests for Lighthouse sync target — state persistence for ephemeral environments.
   - `class TestLighthouseTargetInit`; `class TestLocalManifest`; `class TestSyncSnapshot`; `class TestRestoreSnapshot`; `class TestResolveCID`; `class TestQueryUploadsAPI`; `class TestSyncWAL`; `class TestPrune`; `…`
+- **tests/integration/test_linked_recall_edge_paging_backends.py** — A linked recall reads a concept's in-edges a bounded page at a time (#4260).
+  - `async def stores(request, tmp_path)`; `async def test_in_edge_pages_read_every_edge_once_in_code_point_order(stores)`; `async def test_in_edge_read_refuses_what_it_cannot_order(stores)`; `async def test_a_linked_read_pages_past_its_node_chunk_with_no_gaps(stores, monkeypatch)`; `async def test_a_parameter_limit_sized_concept_pages_without_error(stores, monkeypatch)`
 - **tests/integration/test_live_routes.py** — The live-route deadline and probes turn a silent route into a named outcome (#3269).
   - `def silent_route()`; `async def test_deadline_fails_naming_the_test_call_and_route(silent_route)`; `async def test_deadline_does_not_wait_on_a_call_that_ignores_cancellation(monkeypatch)`; `async def test_deadline_passes_the_call_outcome_through()`; `async def test_a_slow_call_shortens_the_next_calls_deadline_to_beat_the_timeout(silent_route, monkeypatch)`; `async def test_a_spent_budget_fails_the_call_without_running_it(monkeypatch)`; `def test_the_shared_budget_beats_pytest_timeout_counting_setup(tmp_path)`; `async def test_ollama_probe_skips_a_daemon_that_never_answers(silent_route, monkeypatch)`; `…`
 - **tests/integration/test_llm_completion_original_withdrawal.py** — Repeated observer withdrawal cannot erase original writer COMMIT control.
@@ -3751,6 +3753,8 @@ Repo entry points and standard project files.
   - `class TestToolCall`; `class TestLLMResponse`; `class TestFeatureAsSubagent`; `class TestOpenAIAdapterToolCalling`; `class TestToolFormatConversion`; `class TestE2EToolCallingFlow`; `class TestToolSchemaGeneration`; `class TestAutonomousToolCalling`
 - **tests/integration/test_tool_effect_host_boot.py** — The normal process host owns journal boot and refuses a corrupt envelope.
   - `def assert_database_closed(database)`; `async def test_normal_host_opens_journal_on_its_original_primary_database(host_campaign)`; `async def test_corrupt_journal_cannot_be_ignored_during_normal_host_boot(host_campaign)`; `async def test_volatile_restart_reopens_original_journal_when_persistence_returns(host_campaign, corrupt)`; `async def test_actual_http_retry_preserves_client_input_before_session_resolution(host_campaign)`; `async def test_actual_http_stream_admits_and_closes_its_original_journal_turn(host_campaign)`
+- **tests/integration/test_tool_effect_readmission.py** — Claim-free readmission of a re-claimed A2A cognition delivery's key (#4091).
+  - `async def ledger(tmp_path, monkeypatch, request)`; `async def reclaimed_lease(deliveries)`; `async def reclaim(deliveries, delivery)`; `def authority(delivery, key)`; `async def admit(store)`; `async def readmit(store, granted)`; `async def operation_row(store)`; `async def test_inventory_is_exactly_the_three_a2a_cognition_consumers()`; `…`
 - **tests/integration/test_tool_effect_store.py** — Actual native database checks for operation admission and effect claims.
   - `async def journal(tmp_path, monkeypatch, request)`; `async def admit(store)`; `async def test_postgres_catalog_requires_native_text_codes(journal, untyped_projection)`; `async def test_native_terminal_closes_original_without_admitting_cleanup_work(journal)`; `async def test_native_terminal_refuses_added_program_before_effect(journal, table)`; `async def test_terminal_deadline_retires_original_when_postgres_pool_is_full(journal)`; `async def test_sqlite_auxiliary_generation_uses_the_original_primary_admission(journal, cleanup_only)`; `async def test_sqlite_terminal_deadline_joins_native_lock_retirement(journal)`; `…`
 - **tests/integration/test_traffic_gate_original_release.py** — Actual native work leaves no admission leak when gate release cannot spawn.
@@ -4073,6 +4077,8 @@ Repo entry points and standard project files.
   - `def private(request)`; `def completed(request)`; `async def retry_pair(manager, native_a2a_backend_factory, private, completed)`; `async def test_boot_reconcile_preserves_original_a2a_retry_until_owner_retires(retry_pair, recovery)`; `async def refused_retry(pair, signal)`; `async def test_owned_retry_without_authoritative_rehydration_is_not_checkpointable(retry_pair, monkeypatch, missing)`; `async def test_owned_retry_does_not_bypass_original_private_integrity(retry_pair)`; `async def test_original_channel_retry_does_not_advance_provider_cursor(tmp_path, private)`
 - **tests/unit/test_a2a_did_registry.py** — A2A verification-document lookup and signed-envelope verification.
   - `def test_resolves_known_hybrid_agent_to_doc_with_vms()`; `def test_unknown_did_resolves_none()`; `def test_legacy_non_hybrid_agent_not_resolvable()`; `def test_install_injects_distinct_verification_resolver_per_agent()`; `def test_federated_fallback_off_by_default_returns_none()`; `def test_resolver_is_document_lookup_not_peer_authorization()`; `async def test_resolver_composes_with_native_proof_verifier(native_request_admission)`; `async def test_tampered_native_request_rejected_through_resolver(native_request_admission)`; `…`
+- **tests/unit/test_a2a_fenced_wake_readmission.py** — A self-fenced A2A wake is redelivered and reaches cognition again (#4091).
+  - `class BlockedTerminalWrite`; `async def fence_current_turn(owner, invocation_id)`; `async def recipient(factory)`; `async def deliver(case)`; `async def settled(case)`; `async def journal_rows(case)`; `async def close(case)`; `async def test_fenced_claim_free_wake_reaches_cognition_again(native_feature_case_factory)`; `…`
 - **tests/unit/test_a2a_inbound_authorization.py** — Recipient-scoped authorization after successful A2A DID verification.
   - `def test_same_user_sender_allowed_and_other_user_sender_denied()`; `def test_external_unloaded_sender_requires_explicit_directory_authorization()`; `def test_removed_scoped_context_is_revocation_not_standalone_fallback()`; `def test_requester_identity_must_match_recipient_stable_identity()`; `def test_scoped_router_missing_inbound_method_fails_closed()`; `def test_true_standalone_authorizer_preserves_shared_api_key_compatibility()`; `def test_another_recipient_scope_does_not_contaminate_standalone_policy()`; `def test_registration_policy_marker_is_monotonic_without_live_authorizer()`
 - **tests/unit/test_a2a_legacy_cutover.py** — Offline plan/apply on real storage, including rollback and no-wake history.
@@ -4488,7 +4494,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_cli.py** — Unit tests for the unified kestrel CLI.
   - `class TestAgentHttpTimeout`; `class TestArgumentParsing`; `class TestCommandDispatch`; `def multi_agent_env(tmp_path)`; `class TestCmdList`; `class TestCmdStatus`; `class TestCmdStorage`; `class TestCmdTerminate`; `…`
 - **tests/unit/test_cli_adapter_feature.py** — Tests for feature-owned CLI adapter support.
-  - `class FakeTerminal`; `class FakeApprovalQueue`; `def git_repo(tmp_path)`; `async def test_terminal_execution_blocks_non_read_only_without_approval_callback()`; `async def test_terminal_execution_blocks_non_read_only_when_approval_denies()`; `async def test_terminal_execution_runs_non_read_only_after_approval()`; `async def test_cli_feature_approval_callback_uses_security_queue()`; `async def test_cli_feature_approval_callback_fails_closed_without_security_queue()`; `…`
+  - `class FakeTerminal`; `class FakeApprovalQueue`; `def git_repo(tmp_path)`; `def isolated_git_config(tmp_path, monkeypatch)`; `async def test_terminal_execution_blocks_non_read_only_without_approval_callback()`; `async def test_terminal_execution_blocks_non_read_only_when_approval_denies()`; `async def test_terminal_execution_runs_non_read_only_after_approval()`; `async def test_cli_feature_approval_callback_uses_security_queue()`; `…`
 - **tests/unit/test_cli_agent_docker.py** — ``kestrel agent docker`` CLI tests — sub-PR 3.2 of epic #1050 (bash-to-Python port of ``scripts/sovereign-agent.sh``).
   - `def test_argparse_create_minimal()`; `def test_argparse_chat()`; `def test_argparse_retire_with_yes()`; `def test_kestrel_cli_registers_agent_docker()`; `def test_cmd_agent_no_subverb_prints_usage(capsys)`; `def test_cmd_agent_docker_no_subverb_prints_usage(capsys)`; `def test_create_without_data_key_errors_with_hint(monkeypatch, capsys)`; `def test_chat_without_data_key_errors(monkeypatch, capsys)`; `…`
 - **tests/unit/test_cli_constitution_reanchor.py** — Unit tests for the ``kestrel constitution reanchor`` CLI surface.
@@ -4873,6 +4879,8 @@ Repo entry points and standard project files.
   - `async def test_drain_leaves_an_elided_row_only_a_redelivery_can_run(tmp_path)`; `async def test_rows_only_a_redelivery_can_run_do_not_crowd_out_executable_work(tmp_path)`; `async def test_drain_rehydrates_a_held_elided_a2a_wake_with_its_sidecar_attached(tmp_path)`; `async def test_drain_still_claims_a_row_whose_store_fails_to_answer(tmp_path)`; `async def test_a_declared_source_without_a_rehydrate_hook_is_not_drained(tmp_path)`
 - **tests/unit/test_durable_future_consumers.py** — Persisted future-only consumers use atomic fan-out without history scans.
   - `async def ledger(native_a2a_backend_factory)`; `async def test_future_only_contract_survives_restart_without_history_scans(ledger, monkeypatch)`; `async def test_future_delivery_uses_commit_handoff_instead_of_a_clock_watermark(ledger, monkeypatch)`; `async def test_default_consumer_still_replays_its_retained_history(ledger)`; `async def test_replay_mode_is_an_immutable_consumer_contract(ledger)`; `async def test_existing_consumer_schema_evolves_with_replay_enabled(ledger)`; `async def test_invalid_stored_replay_mode_cannot_disable_history_silently(ledger)`; `async def test_replay_policy_requires_an_explicit_boolean(ledger, value)`; `…`
+- **tests/unit/test_durable_nack_drain_arming.py** — A RETRY NACK arms the drain for every started cognition consumer (#4279).
+  - `async def test_retry_nack_arms_the_drain_for_every_started_consumer(native_a2a_backend_factory, consumer_id, source)`; `async def test_retry_nack_arms_nothing_for_a_consumer_this_dispatcher_did_not_start(native_a2a_backend_factory)`
 - **tests/unit/test_durable_persistence_gate.py** — #3316 — durable signal persistence must not queue behind an in-flight turn.
   - `async def test_original_exclusive_journal_pin_keeps_native_lock_until_child_join()`; `async def test_original_exclusive_pin_cannot_borrow_same_task_replacement_acquisition()`; `async def rig(native_tool_effect_agent)`; `async def test_cron_action_dispatch_completes_while_a_turn_holds_the_privacy_lock(rig)`; `async def test_ack_ingress_admission_resolves_while_a_turn_holds_the_privacy_lock(rig)`; `async def test_privacy_transition_waits_for_in_flight_persist_and_later_persist_sees_new_mode(rig)`; `async def test_signal_dispatched_inside_the_transition_persists_under_the_new_mode(rig)`; `async def test_concurrent_dispatches_both_proceed_under_the_shared_gate(rig)`; `…`
 - **tests/unit/test_durable_salvage.py** — Tests for the durable-salvage primitive + background worker (C / #1311).
@@ -5293,6 +5301,8 @@ Repo entry points and standard project files.
   - `def test_webhook_path_re_matches_bare_and_agent_prefixed()`; `def app(monkeypatch)`; `def test_agent_prefixed_webhook_is_reachable_without_host_key(app)`; `def test_non_webhook_agent_route_still_requires_key(app)`
 - **tests/unit/test_hosted_ack_run_correlation.py** — Host-selected ACK correlation survives routing without leaking across requests.
   - `async def test_ack_context_is_task_local_and_restored_after_every_exit(outcome)`; `async def test_actual_proxy_route_passes_only_host_session_to_terminal_producer()`; `async def test_internal_route_rejects_session_on_non_ack_disposition()`; `async def test_direct_terminal_producer_rejects_bad_session_or_non_ack_purpose(disposition, session_id)`
+- **tests/unit/test_http_trace_exclusions.py** — Which HTTP requests the host traces (#4278).
+  - `def traced_app(monkeypatch)`; `async def test_console_status_polling_is_untraced(traced_app, method, path)`; `async def test_actions_on_polled_and_agent_paths_stay_traced(traced_app, path)`; `async def test_neighbours_of_excluded_paths_stay_traced(traced_app, path)`; `async def test_the_phoenix_proxy_does_not_trace_itself(traced_app, method, path)`; `async def test_a_credential_in_the_query_is_never_traced(traced_app, params)`; `async def test_an_ordinary_query_is_still_traced(traced_app)`; `def test_an_invalid_operator_pattern_fails_at_app_construction(monkeypatch)`; `…`
 - **tests/unit/test_human_turn_classification.py** — #3653: one definition of a human turn, shared by every reader.
   - `def test_what_counts_as_a_human_turn(role, metadata, human, evidenced)`; `def test_the_join_rule_demands_evidence_on_top_of_the_same_definition(role, metadata, human, evidenced)`; `def test_the_person_message_sources_are_the_channel_source()`; `def test_the_preview_row_is_the_first_human_turn()`; `def test_the_agent_facing_list_names_a_channel_message_for_how_it_arrived()`; `def test_the_agent_facing_list_still_labels_an_a2a_session_autonomous()`; `async def store(tmp_path, sqlite_database_factory)`; `async def test_a_session_less_turn_joins_a_conversation_a_channel_message_opened(store)`; `…`
 - **tests/unit/test_hybrid_kem.py** — Hybrid KEM combiner tests — Wave 4 sub-PR 2 (#919).
@@ -5549,6 +5559,8 @@ Repo entry points and standard project files.
   - `class TestMemoryConsolidateEndToEnd`; `class TestRetrievalScoreChangesWithAccess`; `class TestNoStraySessionGapDefinitions`
 - **tests/unit/test_message_by_id_tools.py** — Single-message lifecycle by identity (#2022).
   - `async def store()`; `async def test_message_belongs_to_session_matches_by_identity(store)`; `async def test_delete_by_id_removes_exactly_one_of_duplicate_text(store)`; `async def test_wrong_session_guard_refuses_and_deletes_nothing(store)`; `async def test_correct_session_guard_allows_delete(store)`; `async def test_delete_then_restore_round_trip(store)`; `async def test_purge_requires_confirm_and_is_permanent(store)`; `async def test_delete_and_purge_drop_pins(store)`; `…`
+- **tests/unit/test_message_node_scope.py** — A ``message`` graph node is scoped by owner, id and liveness only (rv-4255-1).
+  - `async def stores(tmp_path)`; `def test_scoped_id_suffix_compares_the_agent_part_whole(agent_id, node_id, expected)`; `def test_an_id_names_at_most_one_agent()`; `async def test_a_did_prefixing_another_agents_did_never_crosses(tmp_path)`; `async def test_a_message_node_without_the_property_is_returned_by_both_reads(stores)`; `async def test_the_property_cannot_widen_a_message_read(stores)`; `async def test_a_trashed_message_is_excluded_whatever_its_property(stores)`; `async def test_no_message_read_path_consults_the_agent_id_property(stores, monkeypatch)`; `…`
 - **tests/unit/test_metric_summary.py** — Unit tests for ObservabilityStore.get_metric_summary (#969 item 2).
   - `async def store(tmp_path, sqlite_database_factory)`; `async def test_metric_summary_counts_aggregates_and_carries_forensic_metadata(store)`; `async def test_metric_summary_filters_by_agent(store)`; `async def test_metric_summary_empty_when_metric_never_emitted(store)`; `async def test_metric_summary_finds_rare_metric_amid_high_volume_other(store)`; `async def test_metric_summary_truncated_flag_when_window_exceeds_limit(store)`
 - **tests/unit/test_microcompact.py** — Tests for microcompact — zero-cost stale tool result clearing.
