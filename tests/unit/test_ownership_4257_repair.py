@@ -421,6 +421,66 @@ async def test_r3_unprovable_rows_are_kept_and_counted(open_database):
         assert await _owners_of(db, node_id) == {A}
 
 
+async def test_d3_needs_the_node_to_sit_under_the_longer_root(open_database):
+    """D3 ties only a node whose id begins with the longer root's head.
+
+    With both A and B as roots, A's untagged ``concept:{A}:u:v`` does not
+    begin ``concept:{B}:``, so B cannot be its owner. It is a K2 row and A
+    keeps it. A D3 that only asked whether some longer root exists would
+    delete A's own concept.
+    """
+    db = await open_database()
+    for root in (A, B):
+        await _root(db, root)
+        await _own(db, root, root)
+    mine = f"concept:{A}:u:v"
+    await _node(db, mine)
+    await _own(db, mine, A)
+
+    counts = await _repair(db)
+
+    assert counts["D3"] == 0 and counts["K2"] == 1
+    assert await _owners_of(db, mine) == {A}
+    assert await _ledger(db) == set()
+
+
+async def test_d3_is_decided_by_the_longest_qualifying_root(open_database):
+    """Several longer roots qualify: ``decided_by`` names the longest (rv-4257-2, C1)."""
+    db = await open_database()
+    c = f"{B}:c"
+    for root in (A, B, c):
+        await _root(db, root)
+        await _own(db, root, root)
+    tied = f"concept:{c}:foo"
+    await _node(db, tied)
+    await _own(db, tied, A)
+
+    counts = await _repair(db)
+
+    assert counts["D3"] == 1
+    assert await _owners_of(db, tied) == set()
+    assert _removed_node("D3", tied, A, c) in await _ledger(db)
+
+
+async def test_f1_an_unknown_transaction_state_refuses(open_database, monkeypatch):
+    """F1 fails closed: ``owns_open_transaction`` of ``None`` refuses, as ``True`` does."""
+    db = await open_database()
+    b_nodes, _a_nodes = await _seed_old_loop_output(db)
+    await db.execute(
+        "DELETE FROM schema_backfills WHERE name = ?", (OWNERSHIP_4257_REPAIR,)
+    )
+    before = await _node_owners(db)
+    monkeypatch.setattr(
+        type(db), "owns_open_transaction", property(lambda self: None)
+    )
+
+    with pytest.raises(OwnershipRepairError, match="refused"):
+        await db._repair_ownership_4257()
+
+    assert await _node_owners(db) == before
+    assert not await _marker(db)
+
+
 async def test_a_candidate_is_judged_by_its_remainder_alone(open_database):
     """An owner row whose remainder is clean is no candidate, whatever its owner."""
     db = await open_database()
