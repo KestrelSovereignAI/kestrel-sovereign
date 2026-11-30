@@ -1043,7 +1043,13 @@ async def test_the_ledger_rejects_a_row_whose_kind_does_not_match_its_columns(
 
 
 def test_r8_only_the_repair_names_the_ledger():
-    """No store method, tool, agent-bound reader or per-agent export reads it."""
+    """No store method, tool or agent-bound row reader names the ledger.
+
+    Whole-file backups (``create_backup_blob`` and the sovereignty export
+    built on it) copy the SQLite file and so include the ledger like every
+    other table (rv-4257-5); they read no table by name, so this test does
+    not see them.
+    """
     import kestrel_sovereign
 
     package = os.path.dirname(kestrel_sovereign.__file__)
