@@ -14,13 +14,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import threading
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from functools import wraps
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -48,21 +48,22 @@ from kestrel_sovereign.storage.database_clock import (
     database_backend_type,
     database_clock,
     database_lease_cutoff_sql,
-    database_lease_cutoff_text,
     database_now_sql,
-    database_timestamp_text,
 )
 
 from .owner_heartbeat import (
+    LEASE_ENDED,
+    LEASE_MISSING,
     PHASE_COMMIT,
     PHASE_INVENTORY,
     PHASE_OPEN,
     PHASE_SLOT_WAIT,
     PHASE_WRITE,
     OwnerHeartbeat,
+    OwnerLeaseOver,
     OwnerRenewal,
     PhaseReporter,
-    independent_database_opener,
+    heartbeat_database_opener,
 )
 from .receipt import (
     STOP_OWNER_LEASE_SECONDS,
@@ -101,6 +102,17 @@ STOP_UNRESOLVED_INVOCATIONS_DDL = (
     "expired_at TEXT NOT NULL, "
     "CHECK (request_generation > 0))"
 )
+# The owner lease (#4280): one row per owner identity, renewed by one
+# statement. On SQLite it is alone in its own file, beside the host database;
+# on PostgreSQL it is in the Stop database. No row is deleted, and
+# ``ended_at`` is never cleared once set.
+STOP_OWNER_LEASES_DDL = (
+    "CREATE TABLE IF NOT EXISTS stop_owner_leases ("
+    "owner_id TEXT NOT NULL PRIMARY KEY, "
+    "renewed_at TEXT NOT NULL, "
+    "ended_at TEXT)"
+)
+_LEASE_SCHEMA_LOCK = "stop_owner_leases_v1"
 _EXACT_GENERATION_COLUMN = "request_generation"
 _EXACT_GENERATION_CHECK = "request_generation > 0"
 _TURN_ID_DOMAIN = b"kestrel:distributed-stop-turn:v1\0"
@@ -118,12 +130,9 @@ _DEFAULT_CLOSE_DRAIN_SECONDS = 10.0
 # monotonic clock and not the database's wall clock, or its wall clock was
 # stepped. One second is far above the two clocks' drift between renewals.
 _CLOCK_DISCONTINUITY_SECONDS = 1.0
-# Why a renewal left an expired row expired (#4081). Each is the whole reason
-# a fence names; only a row that meets none of them is revived.
-_KEPT_STOP_REQUESTED = "a Stop was requested for it"
-_KEPT_UNRESOLVED = "it already has an unresolved record"
-_KEPT_NO_MONOTONIC_LEASE = "no monotonic lease of its owner vouched for it"
-_KEPT_HEARTBEAT_CHANGED = "its heartbeat changed before it could be revived"
+_LOST_GENERATION_REASON = (
+    "durable generation was lost: the owner heartbeat's renewal found it removed"
+)
 logger = logging.getLogger(__name__)
 
 
@@ -225,9 +234,11 @@ class _ClockGaps:
 class _ClockReading:
     """Both clocks, read once by one renewal (#4081).
 
-    ``database_now`` is the Stop database's wall clock, the clock every
-    heartbeat is written and judged by. ``monotonic`` is ``time.monotonic()``
-    just after it was read: the clock the owner judges its own lease by.
+    ``database_now`` is the lease store's wall clock, read on the heartbeat's
+    lease connection straight after the lease statement (#4280, M1): the
+    clock ``renewed_at`` is written and judged by. ``monotonic`` is
+    ``time.monotonic()`` just after it was read: the clock the owner judges
+    its own lease by. It only feeds the gaps a fence reason names.
     """
 
     database_now: datetime
@@ -243,109 +254,194 @@ class _ClockReading:
 
 
 @dataclass(frozen=True, slots=True)
-class _ExpiredGeneration:
-    """A row of the owner's that was present but past the lease cutoff.
-
-    ``kept`` says why a renewal did not revive it. It is ``None`` for a read
-    that renews nothing, which judges no row for revival.
-    """
-
-    generation_id: str
-    kept: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class _OwnerRow:
-    """One of the owner's durable rows, as one read classified it."""
-
-    generation_id: str
-    heartbeat_at: object
-    stop_requested: bool
-    live: bool
-
-
-@dataclass(frozen=True, slots=True)
 class _OwnerPoll:
-    """One heartbeat result for an invocation owner.
+    """The owner's durable generations, as one read found them.
 
-    Every row of the owner's is in exactly one state (#4081): LIVE (inside
-    the lease, in ``live_generation_ids``, which includes any row this
-    renewal revived), EXPIRED (present but past the lease cutoff, in
-    ``expired``), or ABSENT (in neither: removed, reaped or never written).
-    ``stop_generation_ids`` names the present rows a Stop has marked, live or
-    expired. ``clock`` is the renewal's reading of both clocks; a read that
+    A generation is present or absent (#4280): ``live_generation_ids`` names
+    every row of the owner's in ``stop_active_invocations``, all covered by
+    the owner's one lease row. ``stop_generation_ids`` names the rows a Stop
+    has marked. ``clock`` is the renewal's reading of both clocks; a read that
     renews nothing takes none.
     """
 
     live_generation_ids: tuple[str, ...]
     stop_generation_ids: tuple[str, ...]
-    expired: tuple[_ExpiredGeneration, ...] = ()
-    revived_generation_ids: tuple[str, ...] = ()
     clock: _ClockReading | None = None
 
-    def expired_generation(self, generation_id: str) -> _ExpiredGeneration | None:
-        return next(
-            (row for row in self.expired if row.generation_id == generation_id),
-            None,
-        )
 
+@dataclass(frozen=True, slots=True)
+class _OwnerLease:
+    """One owner's lease row, as stored (#4280).
 
-class _RevivalBasis:
-    """What a renewal consults before it revives an expired row (#4081).
-
-    A heartbeat is judged by the database's wall clock, the owner's lease by
-    the monotonic clock. When the host sleeps the first keeps running and the
-    second stops, so a renewal can find its rows past the cutoff while the
-    owner renewed them well within its own lease. Such a row is revived only
-    while the owner's monotonic lease holds: no generation the registry's
-    lease protects was last renewed a lease or more ago (``now - oldest <
-    lease``, the registry's own lapse test).
-
-    The registry's loop publishes its owner and that ``oldest`` instant, and
-    withdraws them once the owner is fenced; the heartbeat's thread reads them
-    inside the renewal transaction. They are one immutable pair swapped under
-    a lock, and the thread reads nothing else of the registry's. A published
-    instant can lag the registry by one relay interval, which only makes it
-    older, so the test errs toward fencing.
-
-    It also keeps the heartbeat's previous clock reading, so a revival names
-    how far each clock moved since then. Only the heartbeat's thread uses it.
+    ``renewed_at`` is the stored text, never a parsed datetime: a declaration
+    is a compare-and-swap on exactly that text.
     """
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._lease: tuple[str, float | None] | None = None
-        self._previous_clock: _ClockReading | None = None
+    renewed_at: str
+    ended_at: str | None
 
-    def publish(self, owner_id: str, oldest: float | None) -> None:
-        with self._lock:
-            self._lease = (owner_id, oldest)
+    @property
+    def ended(self) -> bool:
+        return self.ended_at is not None
 
-    def withdraw(self) -> None:
-        with self._lock:
-            self._lease = None
 
-    def kept(self, owner_id: str, lease_seconds: float, now: float) -> str | None:
-        """Why the owner's monotonic lease cannot revive a row, or ``None``."""
+class StopOwnerLeaseStore:
+    """The owner lease table, ``stop_owner_leases`` (#4280).
 
-        with self._lock:
-            lease = self._lease
-        if lease is None or lease[0] != owner_id or lease[1] is None:
-            return _KEPT_NO_MONOTONIC_LEASE
-        held = now - lease[1]
-        if held >= lease_seconds:
-            return (
-                "the owner's monotonic lease had lapsed (not renewed for "
-                f"{held:.1f} s, lease is {lease_seconds:.1f} s)"
+    Every write is one statement, alone in its transaction (L5). A renewal
+    sets ``renewed_at`` to the statement clock while ``ended_at`` is null; a
+    declaration sets ``ended_at`` by compare-and-swap on the ``renewed_at``
+    text it read. Nothing deletes a row or clears ``ended_at``, so a lease
+    read here and a generation moved in the Stop database cannot disagree.
+    """
+
+    def __init__(self, db: Any):
+        self._db = db
+
+    @property
+    def db(self) -> Any:
+        return self._db
+
+    async def ensure_schema(self) -> None:
+        async with self._db.migration_lock(_LEASE_SCHEMA_LOCK):
+            await self._db.execute(STOP_OWNER_LEASES_DDL)
+
+    async def insert_if_absent(self, owner_id: str) -> None:
+        """Create the identity's row, unless it already has one (L1a)."""
+
+        owner_id = _required_identity(owner_id, "owner identity")
+        now_sql = database_now_sql(self._db)
+        await self._db.execute(
+            "INSERT INTO stop_owner_leases (owner_id, renewed_at, ended_at) "
+            f"VALUES (?, {now_sql}, NULL) ON CONFLICT (owner_id) DO NOTHING",
+            (owner_id,),
+        )
+
+    async def renew(self, owner_id: str, phase: PhaseReporter | None = None) -> int:
+        """The renewal statement (L2): how many rows it changed, 0 or 1.
+
+        One statement in its own transaction, so on SQLite ``slot_wait`` is
+        the lease file's ``BEGIN IMMEDIATE``. No clock condition: a renewal
+        that changes its row proves no declaration had committed.
+        """
+
+        owner_id = _required_identity(owner_id, "owner identity")
+
+        def enter(name: str) -> None:
+            if phase is not None:
+                phase(name)
+
+        now_sql = database_now_sql(self._db)
+        async with self._db.transaction(immediate=True):
+            enter(PHASE_WRITE)
+            changed = await self._db.execute(
+                f"UPDATE stop_owner_leases SET renewed_at = {now_sql} "
+                "WHERE owner_id = ? AND ended_at IS NULL",
+                (owner_id,),
             )
-        return None
+            # The transaction commits as this block exits.
+            enter(PHASE_COMMIT)
+        if changed not in (0, 1):
+            raise RuntimeError("distributed Stop owner lease renewal changed multiple rows")
+        return changed
 
-    def advance(self, reading: _ClockReading) -> _ClockGaps | None:
-        """Record ``reading``; return the gaps since the previous one."""
+    async def read(self, owner_id: str) -> _OwnerLease | None:
+        """The owner's lease row, or ``None`` when it has none."""
 
-        previous = self._previous_clock
-        self._previous_clock = reading
-        return None if previous is None else reading.gaps_since(previous)
+        owner_id = _required_identity(owner_id, "owner identity")
+        row = await self._db.fetchone(
+            "SELECT renewed_at, ended_at FROM stop_owner_leases WHERE owner_id = ?",
+            (owner_id,),
+        )
+        if row is None:
+            return None
+        return _OwnerLease(
+            renewed_at=str(row[0]),
+            ended_at=None if row[1] is None else str(row[1]),
+        )
+
+    async def declare_ended(
+        self, owner_id: str, observed_renewed_at: str, *, lease_seconds: float
+    ) -> int:
+        """End a lease a lease old, by compare-and-swap on what was read (L3).
+
+        Sets ``ended_at`` only while it is null and ``renewed_at`` is still
+        exactly ``observed_renewed_at``, the stored text, and only when that
+        text is outside the lease by this statement's clock. A renewal that
+        committed after the read makes this change nothing.
+        """
+
+        owner_id = _required_identity(owner_id, "owner identity")
+        if not isinstance(observed_renewed_at, str):
+            raise TypeError("an owner lease declaration compares the stored text")
+        if lease_seconds <= 0:
+            raise ValueError("distributed Stop owner lease must be positive")
+        cutoff_sql, cutoff_args = database_lease_cutoff_sql(
+            self._db, float(lease_seconds)
+        )
+        now_sql = database_now_sql(self._db)
+        changed = await self._db.execute(
+            f"UPDATE stop_owner_leases SET ended_at = {now_sql} "
+            "WHERE owner_id = ? AND ended_at IS NULL AND renewed_at = ? "
+            f"AND ? <= {cutoff_sql}",
+            (owner_id, observed_renewed_at, observed_renewed_at, *cutoff_args),
+        )
+        if changed not in (0, 1):
+            raise RuntimeError("distributed Stop owner lease declaration changed multiple rows")
+        return changed
+
+
+async def _ensure_lease_schema(database: Any) -> None:
+    await StopOwnerLeaseStore(database).ensure_schema()
+
+
+async def open_stop_owner_lease_database(host_database: str | Path) -> Any:
+    """Open the SQLite owner lease file beside ``host_database`` (#4280).
+
+    The file is created under the host database's private-file rules
+    (``prepare_stop_owner_lease_database``) before SQLite opens it, carries
+    only ``stop_owner_leases``, and its family is checked private once open.
+    The caller owns the returned database.
+    """
+
+    from kestrel_sovereign.host_features.storage import (
+        prepare_stop_owner_lease_database,
+        validate_sqlite_family_private,
+    )
+    from kestrel_sovereign.storage.async_database import AsyncDatabase
+
+    path = prepare_stop_owner_lease_database(Path(host_database))
+    database = await AsyncDatabase.sqlite(
+        str(path), schema_initializer=_ensure_lease_schema
+    )
+    try:
+        validate_sqlite_family_private(path, label="Stop owner lease database")
+    except BaseException:
+        await database.close()
+        raise
+    return database
+
+
+async def open_distributed_invocation_store(db: Any) -> "DistributedInvocationStore":
+    """The Stop store over ``db``, with its owner lease where it belongs.
+
+    On PostgreSQL the lease table is in the Stop database itself. On SQLite
+    it is alone in its own file beside ``db``'s, which this opens and the
+    store owns: :meth:`DistributedInvocationStore.close_lease_database`
+    closes it, as the registry's close does.
+    """
+
+    if database_backend_type(db) != "sqlite":
+        return DistributedInvocationStore(db)
+    backend = getattr(db, "backend", None)
+    path = getattr(backend, "db_path", None)
+    if not isinstance(path, str) or path == ":memory:":
+        raise ValueError(
+            "the Distributed Stop owner lease needs a file of its own beside "
+            "a SQLite Stop database file, and an in-memory database has none"
+        )
+    lease_db = await open_stop_owner_lease_database(path)
+    return DistributedInvocationStore(db, lease_db=lease_db, owns_lease_db=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -423,16 +519,63 @@ async def _settle_stop_on_connection(
 
 
 class DistributedInvocationStore:
-    """Portable SQL authority for active invocation ownership."""
+    """Portable SQL authority for active invocation ownership.
 
-    def __init__(self, db: Any):
+    ``lease_db`` holds ``stop_owner_leases`` (#4280). It defaults to the Stop
+    database itself, which is where the table lives on PostgreSQL. On SQLite
+    the lease is alone in its own file (:func:`open_distributed_invocation_store`
+    opens it), so a SQLite store without one has no owner lease to renew or
+    declare. ``owns_lease_db`` says :meth:`close_lease_database` closes it.
+    """
+
+    def __init__(
+        self,
+        db: Any,
+        *,
+        lease_db: Any = None,
+        owns_lease_db: bool = False,
+    ):
+        if lease_db is db:
+            lease_db = None
+        if owns_lease_db and lease_db is None:
+            raise ValueError("a Stop store can own only a lease database of its own")
         self._db = db
+        self._lease_db = lease_db
+        self._owns_lease_db = owns_lease_db
+
+    @property
+    def lease_db(self) -> Any:
+        """The database ``stop_owner_leases`` is in."""
+
+        if self._lease_db is not None:
+            return self._lease_db
+        if database_backend_type(self._db) == "sqlite":
+            raise RuntimeError(
+                "the Distributed Stop owner lease is alone in its own SQLite "
+                "file (#4280); open the store with "
+                "open_distributed_invocation_store"
+            )
+        return self._db
+
+    @property
+    def lease(self) -> StopOwnerLeaseStore:
+        return StopOwnerLeaseStore(self.lease_db)
+
+    async def close_lease_database(self) -> None:
+        """Close the lease database this store owns; nothing otherwise."""
+
+        if not self._owns_lease_db:
+            return
+        self._owns_lease_db = False
+        await self._lease_db.close()
 
     async def ensure_schema(self) -> None:
         # Admission consults acknowledged receipt evidence as well as the
         # in-progress fence, so the paired schema is part of this authority's
         # readiness contract even when constructed outside the server.
         await StopReceiptStore(self._db).ensure_schema()
+        if self._lease_db is not None or database_backend_type(self._db) == "postgres":
+            await self.lease.ensure_schema()
         async with self._db.migration_lock(_SCHEMA_LOCK):
             await self._db.execute(
                 STOP_ACTIVE_INVOCATIONS_DDL.format(
@@ -1002,296 +1145,137 @@ class DistributedInvocationStore:
         self,
         owner_id: str,
         *,
-        lease_seconds: float,
+        insert: bool,
         phase: PhaseReporter | None = None,
-        revival: _RevivalBasis | None = None,
-    ) -> _OwnerPoll:
-        """Renew an owner's live rows and return its exact durable inventory.
+    ) -> _OwnerPoll | OwnerLeaseOver:
+        """Renew an owner's lease, then read its exact durable inventory.
 
-        Each of the owner's rows is read once, locked, and sorted into LIVE,
-        EXPIRED or ABSENT (#4081). A live row is renewed. An expired row is
-        revived only when ``revival`` vouches that the owner's monotonic lease
-        still holds, no Stop has marked it, and it has no unresolved record;
-        the revival is a compare-and-swap on the heartbeat this renewal read.
-        Anything else is left expired, and the registry fences: a process that
-        resumes after its own lease lapsed must self-fence and start a new
-        owner rather than reclaim work another replica may already have
-        reaped. Without ``revival`` nothing is revived.
+        The renewal is one statement on the owner's lease row (#4280, L2),
+        then, once it has committed, a read of the owner's generations outside
+        any transaction (L4). An attempt is an accepted renewal only when both
+        finished; anything either raises is a failed attempt, retried.
+        ``insert`` creates the identity's lease row first, unless it has one:
+        the heartbeat asks for that only until the identity's first accepted
+        renewal (L1a), so a row lost afterwards is never recreated.
 
-        The renewal reads the database's wall clock once and records it, with
-        the monotonic clock, on the result. A revival logs one warning naming
-        how far each clock moved since ``revival``'s previous reading.
+        A renewal that changed no row is a declaration (M3): one read-back
+        tells ``ended`` (``ended_at`` set, or the read-back failed) from
+        ``missing`` (no row), each returned as an :class:`OwnerLeaseOver`. A
+        row present and not ended is a failed attempt.
 
         The registry calls this only from its owner heartbeat, on that
-        heartbeat's own thread and connection (#3889). ``phase`` is told each
-        phase of the renewal as it enters it (#4081): on SQLite
-        ``slot_wait`` until ``BEGIN IMMEDIATE`` returns, then ``write``,
-        ``inventory`` and ``commit``; on PostgreSQL ``open`` until the
-        transaction holds a connection, then ``write``, where a wait for a
-        row lock falls, ``inventory`` and ``commit``.
+        heartbeat's own thread and connections (#3889). ``phase`` is told each
+        phase as it enters it (#4081): on SQLite ``slot_wait`` until the lease
+        file's ``BEGIN IMMEDIATE`` returns, on PostgreSQL ``open`` until the
+        transaction holds a connection; then ``write``, ``commit`` and
+        ``inventory``.
         """
 
         owner_id = _required_identity(owner_id, "owner identity")
-        if lease_seconds <= 0:
-            raise ValueError("distributed Stop owner lease must be positive")
         # The heartbeat is stoppable between renewals, not inside an accepted
         # renewal's native COMMIT acknowledgement. Retain this finite original
         # transaction until physical settlement, then propagate caller Stop.
         task = create_owned_task(
-            self._poll_owner_transaction(
-                owner_id, lease_seconds=lease_seconds, phase=phase,
-                revival=revival,
-            ),
+            self._renew_owner(owner_id, insert=insert, phase=phase),
             name=f"distributed-stop-owner-poll:{owner_id}",
         )
         return raise_owned_outcome(await await_owned_task(task),
             operation="distributed Stop owner renewal")
 
-    async def _poll_owner_transaction(
+    async def _renew_owner(
         self,
         owner_id: str,
         *,
-        lease_seconds: float,
+        insert: bool,
         phase: PhaseReporter | None,
-        revival: _RevivalBasis | None,
-    ) -> _OwnerPoll:
+    ) -> _OwnerPoll | OwnerLeaseOver:
         def enter(name: str) -> None:
             if phase is not None:
                 phase(name)
 
+        lease = self.lease
         # Every SQLite transaction waits for the writer slot in BEGIN
-        # IMMEDIATE, on a connection the heartbeat opened. A PostgreSQL
-        # transaction first acquires a pool connection, which the heartbeat's
-        # pool establishes only when asked for one; its BEGIN takes no lock,
-        # so its wait is the locking read's, for a row lock.
-        if database_backend_type(self._db) == "sqlite":
+        # IMMEDIATE, here the lease file's. A PostgreSQL transaction first
+        # acquires a pool connection, which the heartbeat's pool establishes
+        # only when asked for one; its wait for the lease row's lock is in
+        # ``write``.
+        if database_backend_type(lease.db) == "sqlite":
             enter(PHASE_SLOT_WAIT)
         else:
             enter(PHASE_OPEN)
-        async with self._db.transaction(immediate=True):
-            enter(PHASE_WRITE)
-            rows = await self._owner_rows(
-                owner_id, lease_seconds=lease_seconds, lock=True
-            )
-            reading = _ClockReading(
-                await database_clock(self._db), time.monotonic()
-            )
-            # Every heartbeat this renewal writes is that one reading, so its
-            # inventory below judges them at the instant they were written.
-            now_text = database_timestamp_text(self._db, reading.database_now)
-            live = tuple(row.generation_id for row in rows if row.live)
-            if live:
-                placeholders = ", ".join("?" for _ in live)
-                renewed = await self._db.execute(
-                    "UPDATE stop_active_invocations SET heartbeat_at = ? "
-                    f"WHERE owner_id = ? AND generation_id IN ({placeholders})",
-                    (now_text, owner_id, *live),
-                )
-                if renewed != len(live):
-                    raise RuntimeError(
-                        "distributed Stop owner rows changed inside their lock"
-                    )
-            revived, kept = await self._revive_expired(
-                owner_id,
-                tuple(row for row in rows if not row.live),
-                lease_seconds=lease_seconds,
-                revival=revival,
-                now_text=now_text,
-            )
-            enter(PHASE_INVENTORY)
-            poll = await self._owner_inventory(
-                owner_id,
-                lease_seconds=lease_seconds,
-                revived=revived,
-                kept=kept,
-                clock=reading,
-            )
-            # The transaction commits as this block exits.
-            enter(PHASE_COMMIT)
-        if revival is not None:
-            gaps = revival.advance(reading)
-            if poll.revived_generation_ids:
-                clocks = (
-                    "The heartbeat had no earlier clock reading, so the "
-                    "clocks' gaps are unknown."
-                    if gaps is None
-                    else f"Since the heartbeat's previous renewal {gaps.describe()}."
-                )
-                logger.warning(
-                    "Distributed Stop owner lease revived %d expired "
-                    "generation(s): their heartbeat was past the lease by the "
-                    "database's wall clock while the owner's monotonic lease "
-                    "held. %s",
-                    len(poll.revived_generation_ids),
-                    clocks,
-                )
-        return poll
+        if insert:
+            await lease.insert_if_absent(owner_id)
+        changed = await lease.renew(owner_id, phase)
+        if changed == 0:
+            return await self._renewal_declined(lease, owner_id)
+        reading = _ClockReading(await database_clock(lease.db), time.monotonic())
+        enter(PHASE_INVENTORY)
+        return await self._owner_inventory(owner_id, clock=reading)
 
-    async def _revive_expired(
-        self,
-        owner_id: str,
-        expired: tuple[_OwnerRow, ...],
-        *,
-        lease_seconds: float,
-        revival: _RevivalBasis | None,
-        now_text: str,
-    ) -> tuple[tuple[str, ...], dict[str, str]]:
-        """Revive the expired rows that may be; say why each other one may not.
+    @staticmethod
+    async def _renewal_declined(
+        lease: StopOwnerLeaseStore, owner_id: str
+    ) -> OwnerLeaseOver:
+        """Read back a renewal that changed no row (#4280, M3)."""
 
-        Runs inside the renewal transaction, after the owner's rows were read
-        and locked; a revived row's heartbeat is ``now_text``, the renewal's
-        clock reading. Returns the revived generations and, for each other
-        expired row, why it was kept expired.
-        """
-
-        kept: dict[str, str] = {}
-        candidates: list[_OwnerRow] = []
-        for row in expired:
-            if row.stop_requested:
-                kept[row.generation_id] = _KEPT_STOP_REQUESTED
-            else:
-                candidates.append(row)
-        if not candidates:
-            return (), kept
-        placeholders = ", ".join("?" for _ in candidates)
-        unresolved = {
-            str(row[0])
-            for row in await self._db.fetchall(
-                "SELECT generation_id FROM stop_unresolved_invocations "
-                f"WHERE generation_id IN ({placeholders})",
-                tuple(row.generation_id for row in candidates),
+        try:
+            row = await lease.read(owner_id)
+        except Exception as error:
+            if is_execution_control_error(error):
+                raise
+            return OwnerLeaseOver(
+                LEASE_ENDED,
+                "owner lease was declared ended: its renewal changed no row "
+                f"and the read-back failed ({type(error).__name__})",
             )
-        }
-        lease_kept = (
-            _KEPT_NO_MONOTONIC_LEASE
-            if revival is None
-            else revival.kept(owner_id, float(lease_seconds), time.monotonic())
+        if row is None:
+            return OwnerLeaseOver(
+                LEASE_MISSING,
+                "owner lease row is missing: its renewal changed no row and "
+                "found no lease row",
+            )
+        if row.ended:
+            return OwnerLeaseOver(
+                LEASE_ENDED,
+                "owner lease was declared ended: its renewal changed no row "
+                "and the lease row has ended_at set",
+            )
+        raise RuntimeError(
+            "distributed Stop owner lease renewal changed no row, but the row "
+            "is present and not ended"
         )
-        revived: list[str] = []
-        for row in candidates:
-            if row.generation_id in unresolved:
-                kept[row.generation_id] = _KEPT_UNRESOLVED
-                continue
-            if lease_kept is not None:
-                kept[row.generation_id] = lease_kept
-                continue
-            changed = await self._db.execute(
-                "UPDATE stop_active_invocations SET heartbeat_at = ? "
-                "WHERE generation_id = ? AND owner_id = ? AND heartbeat_at = ?",
-                (now_text, row.generation_id, owner_id, row.heartbeat_at),
-            )
-            if changed == 1:
-                revived.append(row.generation_id)
-            elif changed == 0:
-                kept[row.generation_id] = _KEPT_HEARTBEAT_CHANGED
-            else:
-                raise RuntimeError(
-                    "distributed Stop owner revival changed multiple rows"
-                )
-        return tuple(revived), kept
 
-    async def read_owner(
-        self,
-        owner_id: str,
-        *,
-        lease_seconds: float,
-    ) -> _OwnerPoll:
-        """Return an owner's classified inventory without renewing its lease.
+    async def read_owner(self, owner_id: str) -> _OwnerPoll:
+        """Return an owner's inventory without renewing its lease.
 
         Only the owner heartbeat renews (#3889). A read on the server's loop
-        can confirm a generation before cognition, never extend its lease or
-        revive a row: it reports expired rows without judging them for revival.
+        can confirm a generation before cognition, never extend its lease.
         """
 
         owner_id = _required_identity(owner_id, "owner identity")
-        if lease_seconds <= 0:
-            raise ValueError("distributed Stop owner lease must be positive")
-        return await self._owner_inventory(owner_id, lease_seconds=lease_seconds)
-
-    async def _owner_rows(
-        self,
-        owner_id: str,
-        *,
-        lease_seconds: float,
-        lock: bool,
-        now: datetime | None = None,
-    ) -> tuple[_OwnerRow, ...]:
-        """Every row of the owner's, each classified against the lease cutoff.
-
-        ``lock`` takes each row's lock on PostgreSQL, so nothing can change
-        the rows until the transaction ends; a SQLite transaction already
-        holds the writer slot. The cutoff is a lease before ``now``, a reading
-        of the database clock, when one is given, and otherwise before the
-        statement's own clock.
-        """
-
-        if now is None:
-            cutoff_sql, cutoff_args = database_lease_cutoff_sql(
-                self._db, float(lease_seconds)
-            )
-        else:
-            cutoff_sql = "?"
-            cutoff_args = (
-                database_lease_cutoff_text(self._db, now, float(lease_seconds)),
-            )
-        lock_clause = (
-            " FOR UPDATE"
-            if lock and database_backend_type(self._db) == "postgres"
-            else ""
-        )
-        rows = await self._db.fetchall(
-            "SELECT generation_id, heartbeat_at, stop_requested, "
-            f"CASE WHEN heartbeat_at > {cutoff_sql} THEN 1 ELSE 0 END "
-            "FROM stop_active_invocations WHERE owner_id = ? "
-            f"ORDER BY generation_id{lock_clause}",
-            (*cutoff_args, owner_id),
-        )
-        return tuple(
-            _OwnerRow(
-                generation_id=str(row[0]),
-                heartbeat_at=row[1],
-                stop_requested=int(row[2]) == 1,
-                live=int(row[3]) == 1,
-            )
-            for row in rows
-        )
+        return await self._owner_inventory(owner_id)
 
     async def _owner_inventory(
         self,
         owner_id: str,
         *,
-        lease_seconds: float,
-        revived: tuple[str, ...] = (),
-        kept: dict[str, str] | None = None,
         clock: _ClockReading | None = None,
     ) -> _OwnerPoll:
-        """The owner's rows as the renewal left them, or as they are now.
+        """Every row of the owner's in ``stop_active_invocations``, now.
 
-        A renewal passes its own clock reading, so the rows it renewed or
-        revived are judged at the instant it read and are live, however long
-        the host paused between its writes and this read (#4081).
+        One read, outside any transaction (#4280, L4). A row is present or
+        absent: the owner's lease row covers every present one.
         """
 
-        rows = await self._owner_rows(
-            owner_id,
-            lease_seconds=lease_seconds,
-            lock=False,
-            now=None if clock is None else clock.database_now,
+        rows = await self._db.fetchall(
+            "SELECT generation_id, stop_requested FROM stop_active_invocations "
+            "WHERE owner_id = ? ORDER BY generation_id",
+            (owner_id,),
         )
-        live = tuple(row.generation_id for row in rows if row.live)
-        kept = kept or {}
         return _OwnerPoll(
-            live_generation_ids=live,
+            live_generation_ids=tuple(str(row[0]) for row in rows),
             stop_generation_ids=tuple(
-                row.generation_id for row in rows if row.stop_requested
-            ),
-            expired=tuple(
-                _ExpiredGeneration(row.generation_id, kept.get(row.generation_id))
-                for row in rows
-                if not row.live
-            ),
-            revived_generation_ids=tuple(
-                generation_id for generation_id in revived if generation_id in live
+                str(row[0]) for row in rows if int(row[1]) == 1
             ),
             clock=clock,
         )
@@ -1302,12 +1286,73 @@ class DistributedInvocationStore:
         *,
         lease_seconds: float,
     ) -> tuple[str, ...]:
-        """CAS-retire expired owners while preserving indeterminate work."""
+        """Declare dead owners ended, then retire their named generations.
+
+        Runs from a waiting Stop (#4280, L3). The generations' owners are read
+        first, then each owner's lease row, on the lease store and before any
+        Stop-database transaction, so a held host-database writer slot never
+        delays a declaration:
+
+        - a lease row present and not ended is declared ended by
+          compare-and-swap on the ``renewed_at`` text read, only when that
+          text is a lease old by the statement's clock, then read again;
+        - a generation moves to the unresolved ledger only when its owner's
+          row has ``ended_at`` set, conditioned on ``(generation_id,
+          owner_id)``;
+        - an owner with no lease row (one running code from before #4280, or
+          whose row was lost) is judged as before, per generation, on the
+          ``heartbeat_at`` its row carries (M4a). Its absence is read on
+          every call, after the read that named the owner, never cached.
+
+        A lease read that raises moves nothing: the error propagates.
+        """
 
         if not generation_ids:
             return ()
         if lease_seconds <= 0:
             raise ValueError("distributed Stop owner lease must be positive")
+        placeholders = ", ".join("?" for _ in generation_ids)
+        named = await self._db.fetchall(
+            "SELECT generation_id, owner_id FROM stop_active_invocations "
+            f"WHERE generation_id IN ({placeholders}) ORDER BY generation_id",
+            tuple(generation_ids),
+        )
+        if not named:
+            return ()
+        lease = self.lease
+        ended: set[str] = set()
+        absent: set[str] = set()
+        for owner_id in sorted({str(row[1]) for row in named}):
+            observed = await lease.read(owner_id)
+            if observed is None:
+                absent.add(owner_id)
+                continue
+            if not observed.ended:
+                await lease.declare_ended(
+                    owner_id, observed.renewed_at, lease_seconds=lease_seconds
+                )
+                observed = await lease.read(owner_id)
+            if observed is not None and observed.ended:
+                ended.add(owner_id)
+        if not ended and not absent:
+            return ()
+        return await self._retire_generations(
+            tuple(generation_ids),
+            ended_owners=frozenset(ended),
+            absent_owners=frozenset(absent),
+            lease_seconds=lease_seconds,
+        )
+
+    async def _retire_generations(
+        self,
+        generation_ids: tuple[str, ...],
+        *,
+        ended_owners: frozenset[str],
+        absent_owners: frozenset[str],
+        lease_seconds: float,
+    ) -> tuple[str, ...]:
+        """Move the named generations of ended or lease-less owners (L3 5)."""
+
         placeholders = ", ".join("?" for _ in generation_ids)
         cutoff_sql, cutoff_args = database_lease_cutoff_sql(
             self._db, float(lease_seconds)
@@ -1315,51 +1360,55 @@ class DistributedInvocationStore:
         reaped: list[str] = []
         async with self._db.transaction(immediate=True):
             rows = await self._db.fetchall(
-                "SELECT generation_id, agent_id, heartbeat_at "
+                "SELECT generation_id, agent_id, owner_id "
                 "FROM stop_active_invocations "
-                f"WHERE generation_id IN ({placeholders}) "
-                f"AND heartbeat_at <= {cutoff_sql} ORDER BY generation_id",
-                (*generation_ids, *cutoff_args),
+                f"WHERE generation_id IN ({placeholders}) ORDER BY generation_id",
+                tuple(generation_ids),
             )
-            for agent_id in sorted({str(row[1]) for row in rows}):
+            candidates = [
+                row
+                for row in rows
+                if str(row[2]) in ended_owners or str(row[2]) in absent_owners
+            ]
+            for agent_id in sorted({str(row[1]) for row in candidates}):
                 await self._lock_agent(
                     _required_identity(agent_id, "stored agent identity")
                 )
-            for generation_id, _agent_id, observed_heartbeat in rows:
-                if await self._retire_expired_generation(
-                    str(generation_id),
-                    observed_heartbeat,
-                    lease_seconds=lease_seconds,
-                ):
-                    reaped.append(str(generation_id))
+            for generation_id, _agent_id, owner_id in candidates:
+                generation_id, owner_id = str(generation_id), str(owner_id)
+                if owner_id in ended_owners:
+                    retired = await self._retire_generation(generation_id, owner_id)
+                else:
+                    retired = await self._retire_lease_less_generation(
+                        generation_id,
+                        owner_id,
+                        cutoff_sql=cutoff_sql,
+                        cutoff_args=cutoff_args,
+                    )
+                if retired:
+                    reaped.append(generation_id)
         return tuple(reaped)
 
-    async def _retire_expired_generation(
-        self,
-        generation_id: str,
-        observed_heartbeat: object,
-        *,
-        lease_seconds: float,
-    ) -> bool:
-        """Move one generation to the unresolved ledger if it is still expired.
-
-        Runs inside :meth:`reap_expired`'s transaction, holding the agent's
-        lock. ``observed_heartbeat`` is the heartbeat that transaction read:
-        both statements are conditioned on it, so a renewal that won the race
-        -- including one that revived the row (#4081) -- makes this a no-op
-        instead of retiring a live owner from a stale read. On PostgreSQL the
-        row is locked first, so a revival cannot commit between the two.
-        """
+    async def _lock_generation_row(self, generation_id: str, owner_id: str) -> None:
+        """Hold the row on PostgreSQL until the retirement commits."""
 
         if database_backend_type(self._db) == "postgres":
             await self._db.fetchall(
                 "SELECT generation_id FROM stop_active_invocations "
-                "WHERE generation_id = ? FOR UPDATE",
-                (generation_id,),
+                "WHERE generation_id = ? AND owner_id = ? FOR UPDATE",
+                (generation_id, owner_id),
             )
-        cutoff_sql, cutoff_args = database_lease_cutoff_sql(
-            self._db, float(lease_seconds)
-        )
+
+    async def _retire_generation(self, generation_id: str, owner_id: str) -> bool:
+        """Move one generation of an ended owner to the unresolved ledger.
+
+        Runs inside :meth:`_retire_generations`' transaction, holding the
+        agent's lock. Both statements are conditioned on ``(generation_id,
+        owner_id)`` (C2), and neither reads ``heartbeat_at``: the owner's
+        ``ended_at`` is the whole authority.
+        """
+
+        await self._lock_generation_row(generation_id, owner_id)
         now_sql = database_now_sql(self._db)
         changed = await self._db.execute(
             "INSERT INTO stop_unresolved_invocations ("
@@ -1368,12 +1417,72 @@ class DistributedInvocationStore:
             "SELECT generation_id, agent_id, turn_digest, "
             "public_turn_digest, request_generation, owner_id, "
             f"{now_sql} FROM stop_active_invocations "
-            "WHERE generation_id = ? AND heartbeat_at = ? "
+            "WHERE generation_id = ? AND owner_id = ? "
+            "AND NOT EXISTS (SELECT 1 FROM stop_unresolved_invocations "
+            "WHERE generation_id = ?)",
+            (generation_id, owner_id, generation_id),
+        )
+        if changed == 0:
+            return False
+        if changed != 1:
+            raise RuntimeError(
+                "distributed Stop ended-owner retirement changed multiple rows"
+            )
+        deleted = await self._db.execute(
+            "DELETE FROM stop_active_invocations "
+            "WHERE generation_id = ? AND owner_id = ?",
+            (generation_id, owner_id),
+        )
+        if deleted != 1:
+            raise RuntimeError(
+                "distributed Stop ended-owner retirement lost its row"
+            )
+        return True
+
+    async def _retire_lease_less_generation(
+        self,
+        generation_id: str,
+        owner_id: str,
+        *,
+        cutoff_sql: str,
+        cutoff_args: tuple[object, ...],
+    ) -> bool:
+        """Retire a generation whose owner has no lease row (#4280, M4a).
+
+        Such an owner either runs code from before #4280, which still renews
+        ``heartbeat_at`` on its rows, or lost its lease row. It is judged as
+        it was before: the row moves only where ``owner_id`` matches,
+        ``heartbeat_at`` is still exactly the text this transaction read, and
+        that value is outside the lease by the statement's clock. On
+        PostgreSQL the row is locked before it is read, so a renewal cannot
+        commit between the read and the two statements. Inside the lease
+        nothing moves. This is the one place ``heartbeat_at`` decides.
+        """
+
+        await self._lock_generation_row(generation_id, owner_id)
+        row = await self._db.fetchone(
+            "SELECT heartbeat_at FROM stop_active_invocations "
+            "WHERE generation_id = ? AND owner_id = ?",
+            (generation_id, owner_id),
+        )
+        if row is None:
+            return False
+        observed_heartbeat = row[0]
+        now_sql = database_now_sql(self._db)
+        changed = await self._db.execute(
+            "INSERT INTO stop_unresolved_invocations ("
+            "generation_id, agent_id, turn_digest, public_turn_digest, "
+            "request_generation, owner_id, expired_at) "
+            "SELECT generation_id, agent_id, turn_digest, "
+            "public_turn_digest, request_generation, owner_id, "
+            f"{now_sql} FROM stop_active_invocations "
+            "WHERE generation_id = ? AND owner_id = ? AND heartbeat_at = ? "
             f"AND heartbeat_at <= {cutoff_sql} "
             "AND NOT EXISTS (SELECT 1 FROM stop_unresolved_invocations "
             "WHERE generation_id = ?)",
             (
                 generation_id,
+                owner_id,
                 observed_heartbeat,
                 *cutoff_args,
                 generation_id,
@@ -1387,8 +1496,8 @@ class DistributedInvocationStore:
             )
         deleted = await self._db.execute(
             "DELETE FROM stop_active_invocations "
-            "WHERE generation_id = ? AND heartbeat_at = ?",
-            (generation_id, observed_heartbeat),
+            "WHERE generation_id = ? AND owner_id = ? AND heartbeat_at = ?",
+            (generation_id, owner_id, observed_heartbeat),
         )
         if deleted != 1:
             raise RuntimeError(
@@ -1450,9 +1559,11 @@ class DistributedInvocationRegistry:
     The relay folds each renewal into the lease on the loop and delivers the
     Stop marks it carried. So a synchronous stall in one agent's turn delays
     Stop delivery until the loop runs again, but it does not let the lease
-    lapse or cancel another agent's turn. Each generation's lease is tracked
-    from the earliest instant its durable heartbeat is known to cover: its own
-    insert, then every renewal that found it live.
+    lapse or cancel another agent's turn. Every generation is covered by its
+    owner's one lease row (#4280). Each generation's lease is tracked from the
+    start of an accepted renewal of that row: at admission the heartbeat's
+    newest accepted renewal of the owner, then every renewal whose inventory
+    found it.
 
     Owner lease loss fences the owner's in-flight generations immediately; it
     is never a permanent state of the process (#3337). The fenced owner
@@ -1499,6 +1610,8 @@ class DistributedInvocationRegistry:
         self._closing = False
         self._lease_lost = False
         self._fence_reason: str | None = None
+        # Whether the newest fence cancelled no in-flight generation.
+        self._fence_cancelled_nothing = False
         self._reacquisition_failure: str | None = None
         self._next_relay_reacquisition_at: float | None = None
         # Per generation, a ``time.monotonic()`` instant no later than its
@@ -1509,9 +1622,6 @@ class DistributedInvocationRegistry:
         # ``time.monotonic()`` when the heartbeat was last observed, so a
         # fence reports how long the registry had not looked (#4081).
         self._observed_at: float | None = None
-        # The owner's monotonic lease, published for the heartbeat's thread so
-        # a renewal can revive a row only while that lease holds (#4081).
-        self._revival = _RevivalBasis()
         # The two newest renewals' clock readings the registry observed, and
         # the gaps between them, which every fence reason names (#4081).
         self._clock_renewal: OwnerRenewal | None = None
@@ -1550,18 +1660,19 @@ class DistributedInvocationRegistry:
         self._require_terminal_control()
         if self._heartbeat is None:
             lease_seconds = self._owner_lease_seconds
-            revival = self._revival
 
-            async def renew(database, owner_id: str) -> _OwnerPoll:
-                return await DistributedInvocationStore(database).poll_owner(
+            async def renew(databases, owner_id: str) -> _OwnerPoll | OwnerLeaseOver:
+                return await DistributedInvocationStore(
+                    databases.stop, lease_db=databases.lease
+                ).poll_owner(
                     owner_id,
-                    lease_seconds=lease_seconds,
+                    # Until the identity's first accepted renewal (L1a).
+                    insert=heartbeat.latest_accepted(owner_id) is None,
                     phase=heartbeat.enter_phase,
-                    revival=revival,
                 )
 
             heartbeat = OwnerHeartbeat(
-                independent_database_opener(self._store._db),
+                heartbeat_database_opener(self._store._db, self._store.lease_db),
                 renew,
                 interval_seconds=self._poll_seconds,
                 lease_seconds=lease_seconds,
@@ -1620,8 +1731,8 @@ class DistributedInvocationRegistry:
             if unavailable is None:
                 return None
             return (
-                f"epoch {self._owner_epoch}: the owner heartbeat was restarted "
-                f"and has not renewed the owner lease: {unavailable}"
+                f"epoch {self._owner_epoch}: the {self._unrenewed_heartbeat()}: "
+                f"{unavailable}"
             )
         reason = self._fence_reason or "owner lease lost"
         if self._reacquisition_failure is None:
@@ -1651,6 +1762,14 @@ class DistributedInvocationRegistry:
             else "local-agent"
         )
 
+    def _unrenewed_heartbeat(self) -> str:
+        """How an owner held back by its heartbeat is named (#3987, #4280)."""
+
+        heartbeat = self._heartbeat
+        if heartbeat is not None and heartbeat.launches < 2:
+            return "owner heartbeat has not renewed the owner lease since it started"
+        return "owner heartbeat was restarted and has not renewed the owner lease"
+
     def _observe_owner_heartbeat(self) -> None:
         """Fold the heartbeat's newest successful renewal into the lease, or fence.
 
@@ -1664,7 +1783,7 @@ class DistributedInvocationRegistry:
 
         A generation committed before a renewal started must be in that
         renewal's inventory, unless it has since begun completion; otherwise
-        its durable row expired or was removed. A generation in the inventory
+        its durable row was removed. A generation in the inventory
         was renewed no earlier than the renewal started. Then every generation
         the current owner holds must have been renewed within one lease.
         Before any of that, a renewal's execution control is held and fences.
@@ -1677,7 +1796,9 @@ class DistributedInvocationRegistry:
 
         Every run records when it ended, whatever it found, so a fence names
         how long the registry had gone without observing the heartbeat: a
-        lapse noticed late means the loop did not observe either (#4081).
+        lapse noticed late means the loop did not observe either (#4081). A
+        newest attempt that found the current owner's lease over (#4280)
+        fences first, through :meth:`_heartbeat_attempt`.
         """
 
         try:
@@ -1712,8 +1833,8 @@ class DistributedInvocationRegistry:
                     ):
                         self._renewed_at[generation_id] = renewal.started
                 if lost:
-                    # A row that expired because the owner's own lease lapsed
-                    # is a lapse, whatever the renewal found (#4081).
+                    # A generation lost after the owner's own lease lapsed is
+                    # a lapse, whatever the renewal found (#4081).
                     now = time.monotonic()
                     oldest = self._oldest_lease_renewal()
                     if (
@@ -1724,9 +1845,7 @@ class DistributedInvocationRegistry:
                             self._lease_lapse_reason(now, oldest)
                         )
                     else:
-                        self._fail_closed_owner(
-                            self._lost_generation_reason(renewal.poll, lost[0])
-                        )
+                        self._fail_closed_owner(_LOST_GENERATION_REASON)
                     return
                 for generation_id in (
                     renewal.poll.stop_generation_ids if unobserved else ()
@@ -1747,7 +1866,6 @@ class DistributedInvocationRegistry:
         finally:
             # On every exit, after any fence this observation logged.
             self._observed_at = time.monotonic()
-            self._publish_lease_basis()
 
     def _oldest_lease_renewal(self) -> float | None:
         """The oldest instant the current owner's lease is known to cover."""
@@ -1759,14 +1877,6 @@ class DistributedInvocationRegistry:
             ),
             default=None,
         )
-
-    def _publish_lease_basis(self) -> None:
-        """Tell the heartbeat whether the owner's monotonic lease holds."""
-
-        if self._lease_lost or self._closing:
-            self._revival.withdraw()
-            return
-        self._revival.publish(self._owner_id, self._oldest_lease_renewal())
 
     def _fold_clock_reading(self, renewal: OwnerRenewal) -> None:
         """Take a newly observed renewal's clock reading, of whichever owner.
@@ -1795,20 +1905,6 @@ class DistributedInvocationRegistry:
             )
         return f"between the last two observed renewals {gaps.describe()}"
 
-    @staticmethod
-    def _lost_generation_reason(poll: _OwnerPoll, generation_id: str) -> str:
-        expired = poll.expired_generation(generation_id)
-        if expired is None:
-            return (
-                "durable generation was lost: the owner heartbeat's renewal "
-                "found it removed"
-            )
-        return (
-            "durable generation was lost: the owner heartbeat's renewal found "
-            "it expired and did not revive it: "
-            + (expired.kept or _KEPT_NO_MONOTONIC_LEASE)
-        )
-
     def _heartbeat_attempt(self) -> OwnerRenewal | None:
         """The heartbeat's newest renewal attempt, once its control is held.
 
@@ -1817,7 +1913,9 @@ class DistributedInvocationRegistry:
         attempt. Here, on the registry's loop, the same exception is retained
         as terminal control and the owner fences, as when the relay renewed:
         work past its durable write sees a fenced owner, a call that has not
-        written yet is refused with that exception, and close raises it.
+        written yet is refused with that exception, and close raises it. An
+        attempt that found its owner identity's lease over (#4280: declared
+        ended, missing, or lapsed) fences that owner, and only that owner.
         """
 
         heartbeat = self._heartbeat
@@ -1828,6 +1926,10 @@ class DistributedInvocationRegistry:
                 "owner heartbeat renewal raised original execution control "
                 f"({renewal.failure})"
             )
+        elif renewal is not None and renewal.over is not None:
+            # Declared ended, missing, or lapsed (#4280): that identity is
+            # never renewed again. It fences only the owner it was about.
+            self._fail_closed_owner(renewal.over.reason, owner_id=renewal.owner_id)
         return renewal
 
     def _note_heartbeat_exit(self) -> None:
@@ -1864,19 +1966,26 @@ class DistributedInvocationRegistry:
     async def _require_renewing_heartbeat(self) -> None:
         """Admit only under a heartbeat that renews the current owner.
 
-        Callers hold ``_registration_lock``. Work admitted while the heartbeat
-        thread has exited is never renewed, so it would be self-fenced one
-        lease later. An exited heartbeat is restarted once, and admission
-        waits, for at most one lease from that start, until the new thread has
-        renewed the current owner; otherwise it is refused, naming the
-        heartbeat's state. The thread :meth:`start` launched with the registry
-        is not waited for: its renewals keep the lease of what it admits, as
-        before. A lease that lapsed meanwhile is left to the caller's check.
+        Callers hold ``_registration_lock``. Nothing is admitted under an
+        owner identity before the heartbeat's first accepted renewal of it
+        (#4280, L1a): that renewal created the identity's lease row, which
+        every generation admitted under it relies on. Work admitted while the
+        heartbeat thread has exited is never renewed either, so it would be
+        self-fenced one lease later: an exited heartbeat is restarted once,
+        and admission then waits until the new thread has renewed the current
+        owner. Either wait lasts at most one lease from the newest thread's
+        start, the boot thread's included, and is then refused, naming the
+        heartbeat's state. A newest attempt that found the owner's lease
+        over fences the owner; that, and a lease that lapsed meanwhile, are
+        left to the caller's check.
         """
 
         heartbeat = self._heartbeat
         if heartbeat is None:
-            return
+            raise InvocationSelfFencedError(
+                "distributed Stop owner heartbeat was never started, so "
+                "admission was refused: nothing renews the owner lease"
+            )
         if not heartbeat.alive:
             self._note_heartbeat_exit()
             if not self._restart_heartbeat():
@@ -1887,10 +1996,14 @@ class DistributedInvocationRegistry:
                 )
             if self._lease_lost:
                 return
-        if heartbeat.launches < 2:
-            return
         owner_id = self._owner_id
-        while not heartbeat.renewed_since_launch(owner_id):
+        # A newest attempt that found this owner's lease over fences it now,
+        # before the wait, so the caller can re-establish an idle owner.
+        self._heartbeat_attempt()
+        self._require_terminal_control()
+        if self._lease_lost:
+            return
+        while not self._heartbeat_renews(owner_id):
             self._heartbeat_attempt()
             self._require_terminal_control()
             if self._lease_lost:
@@ -1900,11 +2013,48 @@ class DistributedInvocationRegistry:
                 self._note_heartbeat_exit()
                 self._record_restart_failure(time.monotonic())
                 raise InvocationSelfFencedError(
-                    "distributed Stop owner heartbeat was restarted and has not "
-                    "renewed the owner lease, so admission was refused: "
-                    + unavailable
+                    f"distributed Stop {self._unrenewed_heartbeat()}, so "
+                    f"admission was refused: {unavailable}"
                 )
             await asyncio.sleep(self._poll_seconds)
+
+    async def _admit_under_renewing_owner(self) -> None:
+        """Hold an owner that may admit, or refuse naming why.
+
+        Callers hold ``_registration_lock``. The fenced owner's generations
+        were already cancelled when its lease was lost; new work never
+        inherits that identity: it waits for a fresh owner or is refused.
+        Then admission waits for the heartbeat (:meth:`_require_renewing_heartbeat`).
+        A heartbeat that finds an idle owner's lease over while the admission
+        waits for it, such as a thread restarted a lease or more after the
+        identity's last accepted renewal (#4280, M2), fences an owner that
+        holds nothing. That fence cancelled nothing, so ownership is
+        re-established once for this admission rather than refusing it.
+        """
+
+        for attempt in range(2):
+            if self._lease_lost:
+                await self._reacquire_owner_lease()
+            if self._lease_lost:
+                raise InvocationSelfFencedError(
+                    "distributed Stop owner lease was lost and could not "
+                    f"be re-established ({self.owner_fence_reason})"
+                )
+            await self._require_renewing_heartbeat()
+            if not (self._lease_lost and self._fence_cancelled_nothing):
+                return
+
+    def _heartbeat_renews(self, owner_id: str) -> bool:
+        """Whether the heartbeat vouches for admission under ``owner_id``.
+
+        It has accepted a renewal of that identity (#4280, L1a), and, once
+        its thread was restarted, the newest thread has renewed it (#3889).
+        """
+
+        heartbeat = self._heartbeat
+        if heartbeat is None or heartbeat.latest_accepted(owner_id) is None:
+            return False
+        return heartbeat.launches < 2 or heartbeat.renewed_since_launch(owner_id)
 
     def _restart_heartbeat(self) -> bool:
         """Start a new heartbeat thread for the current owner, if it may run.
@@ -1933,23 +2083,28 @@ class DistributedInvocationRegistry:
             self._record_restart_failure(time.monotonic())
 
     def _newest_restart_failure(self, now: float) -> str | None:
-        """Why the newest restarted heartbeat thread failed the current owner.
+        """Why the newest heartbeat thread failed the current owner.
 
         A thread started after the previous one exited admits no work until it
-        has renewed the current owner (#3889). It has failed to once it exited
-        without doing so (or could not be started), or once a lease has passed
-        since it started; admission refuses from then on, naming the
-        heartbeat's state. ``None`` for a heartbeat that was never restarted,
-        whose newest thread has renewed the current owner since it started, or
-        whose newest thread is still within its first lease: admission waits
-        for that one. This judges the newest thread alone; health also reports
-        an earlier restart's failure (:meth:`_heartbeat_unavailable`).
+        has renewed the current owner (#3889), and the boot thread admits none
+        until the identity's first accepted renewal (#4280, L1a). A thread has
+        failed once it exited without doing so (or could not be started), or
+        once a lease has passed since it started; admission refuses from then
+        on, naming the heartbeat's state. ``None`` while the newest thread has
+        renewed the current owner since it started (the boot thread: has
+        accepted a renewal of it), or is still within its first lease:
+        admission waits for that one. This judges the newest thread alone;
+        health also reports an earlier restart's failure
+        (:meth:`_heartbeat_unavailable`).
         """
 
         heartbeat = self._heartbeat
-        if heartbeat is None or heartbeat.launches < 2:
+        if heartbeat is None:
             return None
-        if heartbeat.renewed_since_launch(self._owner_id):
+        if heartbeat.launches < 2:
+            if heartbeat.latest_accepted(self._owner_id) is not None:
+                return None
+        elif heartbeat.renewed_since_launch(self._owner_id):
             return None
         if heartbeat.alive and now < heartbeat.launched_at + self._owner_lease_seconds:
             return None
@@ -2077,20 +2232,17 @@ class DistributedInvocationRegistry:
         """Re-read one generation's durable row before cognition.
 
         The read renews nothing: it shows whether a peer marked or reaped the
-        row while it was being admitted or bound. A row that is present but
-        past the lease cutoff is left to the heartbeat, which revives it or
-        fences (#4081); the owner's own lease is judged by the observation
-        that follows the read. Execution control a renewal raised while the
-        read awaited outranks every lease-loss outcome here: the caller
-        receives that original exception, never a self-fence.
+        row while it was being admitted or bound. It runs on the server's
+        backend, not the heartbeat's: it is not the renewal's inventory read
+        (#4280). The owner's own lease is judged by the observation that
+        follows the read. Execution control a renewal raised while the read
+        awaited outranks every lease-loss outcome here: the caller receives
+        that original exception, never a self-fence.
         """
 
         owner_id = self._owner_id
         try:
-            polled = await self._store.read_owner(
-                owner_id,
-                lease_seconds=self._owner_lease_seconds,
-            )
+            polled = await self._store.read_owner(owner_id)
         except Exception as error:
             if is_execution_control_error(error):
                 raise
@@ -2106,10 +2258,7 @@ class DistributedInvocationRegistry:
             ) from error
         self._observe_owner_heartbeat()
         self._require_terminal_control()
-        if (
-            generation_id not in polled.live_generation_ids
-            and polled.expired_generation(generation_id) is None
-        ):
+        if generation_id not in polled.live_generation_ids:
             self._fail_closed_owner(
                 f"durable generation was lost {operation}: it was removed",
                 owner_id=owner_id,
@@ -2136,17 +2285,7 @@ class DistributedInvocationRegistry:
 
         async def publish() -> bool:
             async with self._registration_lock:
-                if self._lease_lost:
-                    # The fenced owner's generations were already cancelled
-                    # when the lease was lost. New work never inherits that
-                    # identity: it waits for a fresh owner or is refused.
-                    await self._reacquire_owner_lease()
-                if self._lease_lost:
-                    raise InvocationSelfFencedError(
-                        "distributed Stop owner lease was lost and could not "
-                        f"be re-established ({self.owner_fence_reason})"
-                    )
-                await self._require_renewing_heartbeat()
+                await self._admit_under_renewing_owner()
                 self._observe_owner_heartbeat()
                 # Control this observation held refuses the admission, as
                 # it would have had the relay held it first.
@@ -2170,8 +2309,6 @@ class DistributedInvocationRegistry:
                         )
                     return True
                 generation_id = uuid4().hex
-                # The insert writes the row's first heartbeat no earlier.
-                admission_started = time.monotonic()
                 owner_id = self._owner_id
                 admitted = await self._store.register(
                     generation_id=generation_id,
@@ -2192,10 +2329,23 @@ class DistributedInvocationRegistry:
                 self._active[generation_id] = _LocalGeneration(
                     agent, turn_id, generation, owner_id, time.monotonic()
                 )
-                self._renewed_at[generation_id] = admission_started
+                # The insert renews nothing (#4280, M5): the new row is covered
+                # by its owner's lease row, last stamped by the heartbeat's
+                # newest accepted renewal of that owner, which began no later
+                # than that stamp. With none, the lease is treated as a lease
+                # old, so the observation below fences.
+                basis = (
+                    self._heartbeat.latest_accepted(owner_id)
+                    if self._heartbeat is not None
+                    else None
+                )
+                self._renewed_at[generation_id] = (
+                    basis.started
+                    if basis is not None
+                    else time.monotonic() - self._owner_lease_seconds
+                )
                 # The insert awaited the database; the older rows' leases, and
-                # this one's, must still hold. A new row is provisional, never
-                # authority to revive an owner whose lease lapsed meanwhile.
+                # this one's, must still hold.
                 self._observe_owner_heartbeat()
                 if self._lease_lost:
                     # Held execution control is raised as itself, and the row
@@ -2491,8 +2641,6 @@ class DistributedInvocationRegistry:
         if owner_id is not None and owner_id != self._owner_id:
             return
         self._lease_lost = True
-        # Nothing the fenced owner holds is revived from here on.
-        self._revival.withdraw()
         reason = f"{reason}; {self._clock_gap_clause()}"
         self._fence_reason = reason
         self._reacquisition_failure = None
@@ -2503,6 +2651,7 @@ class DistributedInvocationRegistry:
             self._active[generation_id]
             for generation_id in self._lease_owned_generation_ids()
         )
+        self._fence_cancelled_nothing = not live_work
         observed_at = self._observed_at
         observed = (
             "had not observed the owner heartbeat before"
@@ -2620,7 +2769,9 @@ class DistributedInvocationRegistry:
             renewal = self._heartbeat_attempt()
             self._require_terminal_control()
         failure = None
-        if renewal.poll is None:
+        if renewal.over is not None:
+            failure = f"the new owner identity's lease is over ({renewal.over.reason})"
+        elif not renewal.accepted:
             failure = f"owner lease store unavailable ({renewal.failure})"
         elif renewal.finished - renewal.started >= self._owner_lease_seconds:
             failure = "owner lease store answered after the lease window"
@@ -2720,8 +2871,6 @@ class DistributedInvocationRegistry:
 
     async def close(self) -> None:
         self._closing = True
-        # A closing registry abandons its rows; none is revived meanwhile.
-        self._revival.withdraw()
         withdrawal = None
         failure = None
         relay = self._relay_task
@@ -2814,6 +2963,15 @@ class DistributedInvocationRegistry:
             self._renewed_at.clear()
             self._cleanup_keys.clear()
             self._completing_generation_ids.clear()
+            # Nothing renews or declares through this registry any more. A
+            # registry that has not retired keeps the store's lease database
+            # with everything else it still owns.
+            try:
+                await self._store.close_lease_database()
+            except BaseException as error:
+                failure = execution_terminal_error(
+                    failure, error, retain_originals=True
+                )
         terminal = execution_terminal_error(
             self._terminal_control, pending, unretired_heartbeat, failure,
             withdrawal, retain_originals=True,
@@ -2823,7 +2981,11 @@ class DistributedInvocationRegistry:
 
 
 __all__ = [
+    "STOP_OWNER_LEASES_DDL",
     "DistributedInvocationRegistry",
     "DistributedInvocationStore",
     "DistributedStopTicket",
+    "StopOwnerLeaseStore",
+    "open_distributed_invocation_store",
+    "open_stop_owner_lease_database",
 ]

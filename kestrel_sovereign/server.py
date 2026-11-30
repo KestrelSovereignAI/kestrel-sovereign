@@ -2250,6 +2250,7 @@ async def _initialize_stop_receipts(app: FastAPI) -> None:
     app.state.peer_stop_circuit = None
     app.state.distributed_invocation_registry = None
     db = None
+    invocation_store = None
     distributed_stop = None
     try:
         from kestrel_sovereign.host_features.storage import (
@@ -2261,9 +2262,11 @@ async def _initialize_stop_receipts(app: FastAPI) -> None:
         )
         from kestrel_sovereign.stop import (
             DistributedInvocationRegistry,
-            DistributedInvocationStore,
             PeerStopCircuitStore,
             StopReceiptStore,
+        )
+        from kestrel_sovereign.stop.invocation import (
+            open_distributed_invocation_store,
         )
         from kestrel_sovereign.storage.async_database import AsyncDatabase
 
@@ -2292,7 +2295,9 @@ async def _initialize_stop_receipts(app: FastAPI) -> None:
             db, policy=resolve_peer_stop_circuit_policy()
         )
         await circuit.ensure_schema()
-        invocation_store = DistributedInvocationStore(db)
+        # On SQLite the owner lease is alone in its own file beside the host
+        # database (#4280); the registry's close closes it.
+        invocation_store = await open_distributed_invocation_store(db)
         await invocation_store.ensure_schema()
         distributed_stop = DistributedInvocationRegistry(invocation_store)
         distributed_stop.start()
@@ -2311,6 +2316,18 @@ async def _initialize_stop_receipts(app: FastAPI) -> None:
             )
             cancelled, failure = await await_lifecycle_task_completion(
                 close_registry, withdrawals=withdrawals,
+            )
+            cleanup_cancelled = cleanup_cancelled or cancelled
+            if failure is not None:
+                cleanup_failures.append(failure)
+        if invocation_store is not None:
+            # A no-op once the registry's close has closed it.
+            close_lease = asyncio.create_task(
+                invocation_store.close_lease_database(),
+                name="stop_receipts_startup:close_lease_database",
+            )
+            cancelled, failure = await await_lifecycle_task_completion(
+                close_lease, withdrawals=withdrawals,
             )
             cleanup_cancelled = cleanup_cancelled or cancelled
             if failure is not None:

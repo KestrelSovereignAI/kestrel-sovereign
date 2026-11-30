@@ -99,6 +99,8 @@ async def test_native_first_admission_poll_control_cannot_be_settled_completed(n
 
     store.register = register_then_latch
     registry = DistributedInvocationRegistry(store)
+    # Admission waits for the identity's first accepted renewal (#4280).
+    registry.start()
 
     class Agent(_ReplicaAgent):
         _execution_custody = scope
