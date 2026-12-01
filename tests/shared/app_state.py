@@ -1,4 +1,4 @@
-"""Put a shared app's state back exactly as a test found it (#4297).
+"""Put a shared app's ``state`` keys back as a test found them (#4297).
 
 ``kestrel_sovereign.server.app`` is one object for the whole test process. A
 test that runs its real lifespan (``with TestClient(app)``) leaves behind every
