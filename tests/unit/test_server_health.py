@@ -136,6 +136,126 @@ def test_health_rejects_self_fenced_invocation_owner():
     }
 
 
+def test_health_admits_an_idle_owner_whose_heartbeat_is_down():
+    """An idle owner whose heartbeat thread is down still admits: readiness
+    passes, rather than turning ``/health`` into a 503 (#4295)."""
+
+    from server import app
+
+    @asynccontextmanager
+    async def noop_lifespan(_app):
+        yield
+
+    original_lifespan = app.router.lifespan_context
+    original_agent = getattr(app.state, "agent", None)
+    original_manager = getattr(app.state, "agent_manager", None)
+    app.router.lifespan_context = noop_lifespan
+    app.state.agent = SimpleNamespace(
+        features={},
+        _distributed_invocation_registry=SimpleNamespace(
+            owner_lifecycle_status="idle_heartbeat_down"
+        ),
+    )
+    app.state.agent_manager = None
+    try:
+        with TestClient(app) as client:
+            response = client.get("/health")
+    finally:
+        app.router.lifespan_context = original_lifespan
+        app.state.agent = original_agent
+        app.state.agent_manager = original_manager
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "agent_initialized": True}
+
+
+@pytest.mark.parametrize(
+    ("reported", "read"),
+    [
+        ("healthy", "healthy"),
+        ("self_fenced", "self_fenced"),
+        ("idle_heartbeat_down", "idle_heartbeat_down"),
+        # An unknown state fails closed.
+        ("unrecognised", "self_fenced"),
+    ],
+)
+def test_server_health_reads_each_owner_state_as_itself(reported, read):
+    """Each owner state reaches health as itself (#4295); only the states
+    that admit pass fleet readiness."""
+
+    from kestrel_sovereign.server import (
+        _distributed_invocation_owner_status,
+        _distributed_invocation_owners_healthy,
+    )
+
+    agent = SimpleNamespace(
+        _distributed_invocation_registry=SimpleNamespace(
+            owner_lifecycle_status=reported
+        ),
+    )
+    manager = MagicMock()
+    manager.list_agents.return_value = {"emma": agent}
+
+    assert _distributed_invocation_owner_status(agent) == read
+    assert _distributed_invocation_owners_healthy(None, manager) is (
+        read != "self_fenced"
+    )
+
+
+@pytest.mark.asyncio
+async def test_detailed_health_warns_for_an_idle_owner_whose_heartbeat_is_down():
+    """A warning naming why, with the fence totals; never a fence (#4295)."""
+
+    from kestrel_sovereign.server import _agent_detailed_health
+    from kestrel_sovereign.stop.invocation import OwnerFenceCounts
+
+    health_feature = type("HealthFeature", (), {})()
+    health_feature.get_latest = AsyncMock(
+        return_value={"status": "healthy", "overall_healthy": True, "checks": []}
+    )
+    reason = (
+        "epoch 3: the heartbeat thread has exited (it raised RuntimeError) "
+        "while the owner holds no work; the next admission restarts it"
+    )
+    agent = SimpleNamespace(
+        features={"HealthFeature": health_feature},
+        _distributed_invocation_registry=SimpleNamespace(
+            owner_lifecycle_status="idle_heartbeat_down",
+            owner_fence_reason=None,
+            owner_heartbeat_down_reason=reason,
+            owner_fence_counts=OwnerFenceCounts(
+                cancelled_work=1, cancelled_nothing=2
+            ),
+        ),
+    )
+
+    result = await _agent_detailed_health(agent)
+
+    assert result["status"] == "degraded"
+    assert result["overall_healthy"] is False
+    assert result["checks"] == [
+        {
+            "name": "distributed_invocation_owner",
+            "status": "warn",
+            "message": (
+                "Invocation owner heartbeat thread is not running while the "
+                f"owner is idle; admission restarts it ({reason})"
+            ),
+            "duration_ms": 0.0,
+            "details": {
+                "fences_cancelled_work": 1,
+                "fences_cancelled_nothing": 2,
+            },
+        }
+    ]
+    # The cached health result is copied, never changed.
+    assert await health_feature.get_latest() == {
+        "status": "healthy",
+        "overall_healthy": True,
+        "checks": [],
+    }
+
+
 @pytest.mark.asyncio
 async def test_detailed_health_names_self_fenced_invocation_owner():
     """Authenticated health consumes the same owner lifecycle invariant."""

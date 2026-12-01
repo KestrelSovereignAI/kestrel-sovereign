@@ -463,6 +463,35 @@ class _LocalGeneration:
     admitted_at: float
 
 
+# The owner's health-facing lifecycle states
+# (``DistributedInvocationRegistry.owner_lifecycle_status``). ``self_fenced``
+# refuses admission. ``idle_heartbeat_down`` admits: the owner holds no work
+# and its heartbeat thread has exited, which the next admission restarts
+# (#4295).
+OWNER_HEALTHY = "healthy"
+OWNER_SELF_FENCED = "self_fenced"
+OWNER_IDLE_HEARTBEAT_DOWN = "idle_heartbeat_down"
+OWNER_LIFECYCLE_STATUSES = frozenset(
+    {OWNER_HEALTHY, OWNER_SELF_FENCED, OWNER_IDLE_HEARTBEAT_DOWN}
+)
+# The states under which the owner admits work, so readiness passes.
+OWNER_ADMITTING_STATUSES = frozenset({OWNER_HEALTHY, OWNER_IDLE_HEARTBEAT_DOWN})
+
+
+@dataclass(frozen=True, slots=True)
+class OwnerFenceCounts:
+    """How many times this registry's owner was fenced, by what it cancelled.
+
+    ``cancelled_work`` counts fences that self-fenced at least one in-flight
+    generation; ``cancelled_nothing`` counts fences of an idle owner, such as
+    an identity that lapsed while its heartbeat thread was down (#4295). Only
+    the first are the fences that cancel turns.
+    """
+
+    cancelled_work: int
+    cancelled_nothing: int
+
+
 @dataclass(frozen=True, slots=True)
 class _HeartbeatRestartFailure:
     """A restarted owner heartbeat thread that failed to renew one owner.
@@ -1574,6 +1603,12 @@ class DistributedInvocationRegistry:
     restarted heartbeat has failed to renew the current owner, the registry
     admits nothing under it and reports it the same way, through every later
     restart, until the heartbeat renews that owner (#3987).
+
+    A heartbeat thread that exits after renewing the owner, while the owner
+    holds no work, refuses nothing: the next admission restarts it. Health
+    reports it as ``idle_heartbeat_down``, not ``healthy`` and not
+    ``self_fenced`` (#4295). It is not restarted before then: the relay
+    restarts only a thread that exited before renewing the owner.
     """
 
     def __init__(
@@ -1612,6 +1647,9 @@ class DistributedInvocationRegistry:
         self._fence_reason: str | None = None
         # Whether the newest fence cancelled no in-flight generation.
         self._fence_cancelled_nothing = False
+        # Every fence so far, by whether it cancelled in-flight work (#4295).
+        self._fences_cancelled_work = 0
+        self._fences_cancelled_nothing = 0
         self._reacquisition_failure: str | None = None
         self._next_relay_reacquisition_at: float | None = None
         # Per generation, a ``time.monotonic()`` instant no later than its
@@ -1698,17 +1736,50 @@ class DistributedInvocationRegistry:
     def owner_lifecycle_status(self) -> str:
         """Health-facing status of this process's current owner lease.
 
-        ``self_fenced`` while the lease is lost, and from a restarted owner
-        heartbeat's failure to renew the current owner until the heartbeat
-        renews it (#3987): admissions are refused then too, though nothing is
-        held to fence.
+        One of :data:`OWNER_LIFECYCLE_STATUSES`. ``self_fenced`` while the
+        lease is lost, and from a restarted owner heartbeat's failure to renew
+        the current owner until the heartbeat renews it (#3987): admissions
+        are refused then too, though nothing is held to fence.
+        ``idle_heartbeat_down`` while the owner holds no work and its
+        heartbeat thread has exited after renewing it (#4295): nothing is
+        refused, and the next admission restarts the thread. ``healthy``
+        otherwise.
         """
 
+        now = time.monotonic()
         if self._lease_lost:
-            return "self_fenced"
-        if self._heartbeat_unavailable(time.monotonic()) is not None:
-            return "self_fenced"
-        return "healthy"
+            return OWNER_SELF_FENCED
+        if self._heartbeat_unavailable(now) is not None:
+            return OWNER_SELF_FENCED
+        if self._idle_heartbeat_down(now) is not None:
+            return OWNER_IDLE_HEARTBEAT_DOWN
+        return OWNER_HEALTHY
+
+    @property
+    def owner_heartbeat_down_reason(self) -> str | None:
+        """Why the owner reads ``idle_heartbeat_down``, or ``None`` otherwise.
+
+        Names the epoch and the heartbeat's state, which says why its thread
+        exited. The owner still admits, so :attr:`owner_fence_reason` stays
+        ``None`` (#4295).
+        """
+
+        if self.owner_lifecycle_status != OWNER_IDLE_HEARTBEAT_DOWN:
+            return None
+        down = self._idle_heartbeat_down(time.monotonic())
+        return (
+            f"epoch {self._owner_epoch}: {down} while the owner holds no "
+            "work; the next admission restarts it"
+        )
+
+    @property
+    def owner_fence_counts(self) -> OwnerFenceCounts:
+        """Every fence of this registry's owners, by what it cancelled (#4295)."""
+
+        return OwnerFenceCounts(
+            cancelled_work=self._fences_cancelled_work,
+            cancelled_nothing=self._fences_cancelled_nothing,
+        )
 
     @property
     def owner_epoch(self) -> int:
@@ -2175,6 +2246,25 @@ class DistributedInvocationRegistry:
             + self._heartbeat.describe(now, self._owner_lease_seconds)
         )
 
+    def _idle_heartbeat_down(self, now: float) -> str | None:
+        """The heartbeat's state while its thread is down under an idle owner.
+
+        The thread exited without being stopped, or could not be started,
+        and the current owner holds no generation its lease must keep: the
+        state health reports as ``idle_heartbeat_down`` (#4295). ``None``
+        while the thread runs, before it was started, once it was stopped,
+        and while the owner holds work, whose lease lapses and fences instead.
+        """
+
+        heartbeat = self._heartbeat
+        if (
+            heartbeat is None
+            or heartbeat.exit_cause() is None
+            or self._lease_owned_generation_ids()
+        ):
+            return None
+        return heartbeat.describe(now, self._owner_lease_seconds)
+
     async def _relay_restart_heartbeat(self) -> None:
         """Restart a heartbeat that exited before it renewed the current owner.
 
@@ -2186,8 +2276,10 @@ class DistributedInvocationRegistry:
         has passed since its newest start, the relay restarts it; health
         keeps reporting the failure until a thread renews the owner. Any
         other exited heartbeat (a boot thread that renewed the current owner,
-        or a restarted one that renewed it since its newest start) reads as
-        healthy and is still left to the next admission, as before.
+        or a restarted one that renewed it since its newest start) is left to
+        the next admission: health reads ``idle_heartbeat_down`` while the
+        owner holds no work (#4295). Restarting it here would risk a restart
+        loop with a thread that keeps dying.
         """
 
         heartbeat = self._heartbeat
@@ -2648,6 +2740,9 @@ class DistributedInvocationRegistry:
         Every fence reason ends with how far the wall and monotonic clocks
         moved between the last two observed renewals, naming a clock
         discontinuity when the wall clock outran the monotonic one (#4081).
+        Each fence is counted by whether it cancelled in-flight work, and the
+        ``FENCED`` line names both totals, so an idle owner's fence is not
+        read as one that cancelled turns (#4295).
         """
 
         if self._lease_lost:
@@ -2666,6 +2761,10 @@ class DistributedInvocationRegistry:
             for generation_id in self._lease_owned_generation_ids()
         )
         self._fence_cancelled_nothing = not live_work
+        if live_work:
+            self._fences_cancelled_work += 1
+        else:
+            self._fences_cancelled_nothing += 1
         observed_at = self._observed_at
         observed = (
             "had not observed the owner heartbeat before"
@@ -2678,11 +2777,15 @@ class DistributedInvocationRegistry:
         logger.error(
             "Distributed Stop owner FENCED (epoch %d): %s. The registry %s. "
             "%d in-flight generation(s) self-fenced; new admissions wait for "
-            "ownership to be re-established under a fresh owner identity.",
+            "ownership to be re-established under a fresh owner identity. "
+            "Fences by this registry, this one included: %d that cancelled "
+            "work, %d that cancelled nothing.",
             self._owner_epoch,
             reason,
             observed,
             len(live_work),
+            self._fences_cancelled_work,
+            self._fences_cancelled_nothing,
         )
         for target in live_work:
             agent = target.agent
@@ -2995,10 +3098,16 @@ class DistributedInvocationRegistry:
 
 
 __all__ = [
+    "OWNER_ADMITTING_STATUSES",
+    "OWNER_HEALTHY",
+    "OWNER_IDLE_HEARTBEAT_DOWN",
+    "OWNER_LIFECYCLE_STATUSES",
+    "OWNER_SELF_FENCED",
     "STOP_OWNER_LEASES_DDL",
     "DistributedInvocationRegistry",
     "DistributedInvocationStore",
     "DistributedStopTicket",
+    "OwnerFenceCounts",
     "StopOwnerLeaseStore",
     "open_distributed_invocation_store",
     "open_stop_owner_lease_database",

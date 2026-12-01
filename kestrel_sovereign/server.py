@@ -79,6 +79,14 @@ from kestrel_sovereign.security.bootstrap_access import (
     is_bootstrap_host_allowed,
 )
 from kestrel_sovereign.security.sovereign_key import mark_ephemeral_sovereign_key
+from kestrel_sovereign.stop.invocation import (
+    OWNER_ADMITTING_STATUSES,
+    OWNER_HEALTHY,
+    OWNER_IDLE_HEARTBEAT_DOWN,
+    OWNER_LIFECYCLE_STATUSES,
+    OWNER_SELF_FENCED,
+    OwnerFenceCounts,
+)
 from kestrel_sovereign.telemetry import fastapi_telemetry_config, setup_tracing
 
 
@@ -540,30 +548,67 @@ def _distributed_invocation_owner_status(agent) -> str:
     try:
         namespace = vars(agent)
     except TypeError:  # pragma: no cover - health must not crash
-        return "self_fenced"
+        return OWNER_SELF_FENCED
     registry = namespace.get("_distributed_invocation_registry")
     if registry is None:
-        return "healthy"
+        return OWNER_HEALTHY
     try:
         status = registry.owner_lifecycle_status
     except Exception:  # pragma: no cover - health must not crash
-        return "self_fenced"
-    return status if status in {"healthy", "self_fenced"} else "self_fenced"
+        return OWNER_SELF_FENCED
+    # Each known state reaches health as itself; anything else is unknown
+    # and fails closed (#4295).
+    return status if status in OWNER_LIFECYCLE_STATUSES else OWNER_SELF_FENCED
+
+
+def _distributed_invocation_owner_text(agent, attribute: str) -> Optional[str]:
+    """A non-blank string the agent's registry reports, read without proxies."""
+
+    try:
+        registry = vars(agent).get("_distributed_invocation_registry")
+        text = getattr(registry, attribute, None)
+    except Exception:  # pragma: no cover - health must not crash
+        return None
+    return text if isinstance(text, str) and text.strip() else None
 
 
 def _distributed_invocation_owner_fence_reason(agent) -> Optional[str]:
     """The registry's named reason for a fenced owner, when it reports one."""
 
+    return _distributed_invocation_owner_text(agent, "owner_fence_reason")
+
+
+def _distributed_invocation_owner_heartbeat_down_reason(agent) -> Optional[str]:
+    """Why an idle owner's heartbeat thread is down, when it reports one."""
+
+    return _distributed_invocation_owner_text(agent, "owner_heartbeat_down_reason")
+
+
+def _distributed_invocation_owner_fence_counts(agent) -> Optional[dict]:
+    """The registry's fences by what they cancelled, as health details (#4295).
+
+    ``None`` when the agent has no registry or it reports no counts.
+    """
+
     try:
         registry = vars(agent).get("_distributed_invocation_registry")
-        reason = getattr(registry, "owner_fence_reason", None)
+        counts = getattr(registry, "owner_fence_counts", None)
     except Exception:  # pragma: no cover - health must not crash
         return None
-    return reason if isinstance(reason, str) and reason.strip() else None
+    if not isinstance(counts, OwnerFenceCounts):
+        return None
+    return {
+        "fences_cancelled_work": counts.cancelled_work,
+        "fences_cancelled_nothing": counts.cancelled_nothing,
+    }
 
 
 def _distributed_invocation_owners_healthy(agent, manager) -> bool:
-    """Whether every loaded agent's shared invocation owner can admit work."""
+    """Whether every loaded agent's shared invocation owner can admit work.
+
+    An idle owner whose heartbeat thread is down still admits (#4295): its
+    detailed health warns, and readiness passes.
+    """
 
     candidates = [agent] if agent is not None else []
     if manager is not None:
@@ -572,7 +617,10 @@ def _distributed_invocation_owners_healthy(agent, manager) -> bool:
         except Exception:  # pragma: no cover - public health must not crash
             return False
     for candidate in candidates:
-        if _distributed_invocation_owner_status(candidate) != "healthy":
+        if (
+            _distributed_invocation_owner_status(candidate)
+            not in OWNER_ADMITTING_STATUSES
+        ):
             return False
     return True
 
@@ -5571,31 +5619,51 @@ async def _agent_detailed_health(agent) -> dict:
     result = _with_contribution_rejections(
         agent, await _agent_health_result(agent)
     )
-    if _distributed_invocation_owner_status(agent) == "healthy":
+    owner_status = _distributed_invocation_owner_status(agent)
+    # Fences that cancelled work are counted apart from fences of an idle
+    # owner, so an idle lapse does not read as a cancelled turn (#4295).
+    fence_counts = _distributed_invocation_owner_fence_counts(agent)
+    if owner_status == OWNER_HEALTHY and fence_counts is None:
         return result
     merged = dict(result)
     checks = list(merged.get("checks", []))
-    message = "Invocation owner lease was lost; replica is fenced"
-    # Name the cause: a bare "fenced" cannot tell a transient re-acquisition
-    # window from a Stop database that has been unreachable for hours (#3337).
-    reason = _distributed_invocation_owner_fence_reason(agent)
+    if owner_status == OWNER_SELF_FENCED:
+        check_status = "fail"
+        message = "Invocation owner lease was lost; replica is fenced"
+        # Name the cause: a bare "fenced" cannot tell a transient
+        # re-acquisition window from a Stop database that has been
+        # unreachable for hours (#3337).
+        reason = _distributed_invocation_owner_fence_reason(agent)
+        merged.update({"status": "unhealthy", "overall_healthy": False})
+    elif owner_status == OWNER_IDLE_HEARTBEAT_DOWN:
+        # Not fenced: the owner admits, and the next admission restarts the
+        # thread. A warning, never a readiness failure (#4295).
+        check_status = "warn"
+        message = (
+            "Invocation owner heartbeat thread is not running while the owner "
+            "is idle; admission restarts it"
+        )
+        reason = _distributed_invocation_owner_heartbeat_down_reason(agent)
+        if merged.get("status") == "healthy":
+            merged["status"] = "degraded"
+        if "overall_healthy" in merged:
+            merged["overall_healthy"] = merged.get("status") == "healthy"
+    else:
+        check_status = "pass"
+        message = "Invocation owner admits work"
+        reason = None
     if reason is not None:
         message = f"{message} ({reason})"
-    checks.append(
-        {
-            "name": "distributed_invocation_owner",
-            "status": "fail",
-            "message": message,
-            "duration_ms": 0.0,
-        }
-    )
-    merged.update(
-        {
-            "status": "unhealthy",
-            "overall_healthy": False,
-            "checks": checks,
-        }
-    )
+    check = {
+        "name": "distributed_invocation_owner",
+        "status": check_status,
+        "message": message,
+        "duration_ms": 0.0,
+    }
+    if fence_counts is not None:
+        check["details"] = fence_counts
+    checks.append(check)
+    merged["checks"] = checks
     return merged
 
 
