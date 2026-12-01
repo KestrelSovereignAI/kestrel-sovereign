@@ -38,6 +38,7 @@ from tests.unit.test_distributed_stop_invocations import (
     _HEALTHY_LEASE_SECONDS,
     _ReplicaAgent,
     _first_owner_fence,
+    _open_sqlite_stop_store,
     _wait_for,
 )
 
@@ -48,9 +49,9 @@ _IN_PHASE = r"in flight for [0-9.]+ s, ([0-9.]+) s of it in {phase}\b"
 
 
 async def _registry(path):
-    db = await AsyncDatabase.sqlite(str(path))
-    store = await open_distributed_invocation_store(db)
-    await store.ensure_schema()
+    # The registry's close closes the store's lease file; a failure before
+    # the registry exists closes it here.
+    db, store = await _open_sqlite_stop_store(path)
     registry = DistributedInvocationRegistry(
         store, poll_seconds=_POLL_SECONDS, owner_lease_seconds=_HEALTHY_LEASE_SECONDS
     )
