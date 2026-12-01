@@ -545,21 +545,79 @@ async def test_a_store_failure_is_a_failed_result_and_control_is_raised(
         await save.recall_get("decision:x", node_type="decision")
 
 
-def test_recall_types_command_routes_to_recall_types(tmp_path):
-    """Finding 10: a command routes by its first word.
-
-    ``!recall`` is recall's, so ``!recall types`` ran a saved-items search
-    for "types". This registers SaveFeature through the agent's own wiring
-    and routes through the real TaskManager.
-    """
+def _routed_save(tmp_path):
+    """SaveFeature registered through the agent's own wiring on a real TaskManager."""
     manager = TaskManager.__new__(TaskManager)
     manager._providers = {}
     manager._skill_to_agent = {}
     manager._command_to_skill = {}
     save = SaveFeature(_agent(MagicMock(), tmp_path))
     KestrelAgent._wire_feature_a2a(SimpleNamespace(task_manager=manager), save)
+    return manager, save
+
+
+def test_recall_types_command_routes_to_recall_types(tmp_path):
+    """Finding 10: ``!recall`` must not claim ``!recall-types``.
+
+    The prefix table compares whole words, so the one-word ``!recall-types``
+    is its own registered prefix, not ``!recall`` followed by anything.
+    """
+    manager, save = _routed_save(tmp_path)
 
     assert manager.get_agent_for_command("!recall-types") == (save.name, "recall_types")
+
+
+@pytest.mark.parametrize("command", ["!recalls foo", "!recall-typesX", "!recallget x"])
+def test_an_unregistered_word_reaches_the_feature_fallback(tmp_path, monkeypatch, command):
+    """The table leaves a word that only starts with ``!recall`` to the feature.
+
+    The route is whatever ``SaveFeature.get_skill_for_command`` answers. That
+    fallback is ``Feature.get_skill_for_command``, a raw ``startswith``, so
+    it still sends these lines to ``recall``: whole-word matching holds for
+    the prefix table only.
+    """
+    manager, save = _routed_save(tmp_path)
+    fallback = save.get_skill_for_command
+    asked = []
+
+    def spy(line):
+        asked.append(line)
+        return fallback(line)
+
+    monkeypatch.setattr(save, "get_skill_for_command", spy)
+
+    routed = manager.get_agent_for_command(command)
+
+    assert asked == [command]
+    answer = fallback(command)
+    assert routed == ((save.name, answer) if answer else None)
+
+
+@pytest.mark.parametrize(
+    ("command", "skill", "args"),
+    [
+        ("!recall list", "recall_list", {}),
+        ("!recall list structured 3", "recall_list", {"item_type": "structured", "limit": 3}),
+        ("!recall get decision:x decision", "recall_get", {"item_id": "decision:x", "node_type": "decision"}),
+        ("!recall delete item-1", "recall_delete", {"item_id": "item-1"}),
+        ("  !RECALL   Get  item-1", "recall_get", {"item_id": "item-1"}),
+        ("!recall foo", "recall", {"query": "foo"}),
+        ("!recall", "recall", {}),
+        ("!recall listing", "recall", {"query": "listing"}),
+    ],
+)
+def test_recall_subcommands_reach_their_own_tool(tmp_path, command, skill, args):
+    """#4253: the longest registered prefix wins, not the first word.
+
+    ``!recall`` used to claim every ``!recall ...`` line, so ``!recall get X``
+    searched saved items for "get". The routed tool's own parser then binds
+    the rest of the line, as ``TaskManager.execute_command`` does.
+    """
+    manager, save = _routed_save(tmp_path)
+
+    assert manager.get_agent_for_command(command) == (save.name, skill)
+    parsed = save._get_tool_by_name(skill).parse_command_args(command)
+    assert {name: parsed[name] for name in args} == args
 
 
 # ---------------------------------------------------------------------------
