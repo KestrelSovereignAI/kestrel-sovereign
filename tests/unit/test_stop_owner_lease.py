@@ -59,6 +59,7 @@ from kestrel_sovereign.storage.database_clock import (
 )
 from tests.unit.test_distributed_stop_invocations import (
     _HEALTHY_LEASE_SECONDS,
+    _PublishOverGate,
     _RenewalGate,
     _ReplicaAgent,
     _SelfFencingReplicaAgent,
@@ -1851,15 +1852,7 @@ async def test_n2_an_admission_waiting_for_a_restarted_heartbeat_leaves_on_its_l
     lapse; it re-establishes the idle owner and admits."""
 
     kill = threading.Event()
-    allow_publish, parked = threading.Event(), threading.Event()
-    allow_publish.set()
-    publish_over = OwnerHeartbeat._publish_over
-
-    def gated_publish(heartbeat, owner_id, started, over):
-        if not allow_publish.is_set():
-            parked.set()
-            assert allow_publish.wait(10)
-        return publish_over(heartbeat, owner_id, started, over)
+    publish_gate = _PublishOverGate(monkeypatch)
 
     async def killable(original, store, owner_id, **kwargs):
         if kill.is_set():
@@ -1867,7 +1860,6 @@ async def test_n2_an_admission_waiting_for_a_restarted_heartbeat_leaves_on_its_l
             raise _HeartbeatKilled()
         return await original(store, owner_id, **kwargs)
 
-    monkeypatch.setattr(OwnerHeartbeat, "_publish_over", gated_publish)
     _patch_heartbeat_renewal(monkeypatch, killable)
     _database, _store, registry = await stop_database.owner()
     heartbeat = registry._heartbeat
@@ -1879,15 +1871,15 @@ async def test_n2_an_admission_waiting_for_a_restarted_heartbeat_leaves_on_its_l
         await _wait_for(lambda: not heartbeat.alive)
         # More than a lease since the identity's last accepted renewal.
         await asyncio.sleep(_LEASE + 0.1)
-        allow_publish.clear()
+        publish_gate.hold()
         agent = _ReplicaAgent(f"did:test:n2d-{_suffix()}")
         admission = asyncio.create_task(registry.register(agent, "turn", 1))
         # The restarted thread found the lapse and is about to publish it.
-        assert await asyncio.to_thread(parked.wait, 10)
+        assert await asyncio.to_thread(publish_gate.parked.wait, 10)
         await asyncio.sleep(5 * _POLL)
         assert not admission.done() and not registry.fences
         released_at = time.monotonic()
-        allow_publish.set()
+        publish_gate.open()
 
         assert await asyncio.wait_for(admission, timeout=10)
         assert time.monotonic() - released_at < _LEASE / 2
@@ -1899,7 +1891,7 @@ async def test_n2_an_admission_waiting_for_a_restarted_heartbeat_leaves_on_its_l
             _fence_reason(registry)
         )
     finally:
-        allow_publish.set()
+        publish_gate.release()
         if admission is not None:
             await asyncio.gather(admission, return_exceptions=True)
 

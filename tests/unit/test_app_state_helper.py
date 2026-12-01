@@ -1,4 +1,4 @@
-"""``restored_app_state`` puts a shared app's state back exactly (#4297)."""
+"""``restored_app_state`` puts a shared app's state keys back (#4297)."""
 
 import pytest
 from starlette.applications import Starlette
