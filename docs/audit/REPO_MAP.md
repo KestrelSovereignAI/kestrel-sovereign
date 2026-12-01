@@ -18,8 +18,8 @@ generated: true
 Auto-generated file-tree + per-file purpose index. Always-loaded context for the kestrel-agent
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
-**Generated:** 2026-11-30
-**Scope:** 3977 tracked files (3049 `.py`, 404 `.md`, 524 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Generated:** 2026-12-01
+**Scope:** 3979 tracked files (3051 `.py`, 404 `.md`, 524 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -1670,7 +1670,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/storage/async_conversation_store.py** — Async Conversation Store for Kestrel Storage.
   - `class ProjectionNotReady`; `class ConversationLexicalSchemaError`; `class ConversationSessionTimestampError`; `class ConversationWriteIdentityError`; `class DroppedConversationEmbedding`; `class EmbeddingColumnMismatch`; `class PreparedConversationFields`; `class SearchProjection`; `…`
 - **kestrel_sovereign/storage/async_database.py** — Async Database for Kestrel Storage.
-  - `class DatabaseRetirementError`; `class DatabaseInitializationCleanupError`; `def graph_created_at_index_columns(backend_type)`; `def core_schema_sql(backend_type)`; `def validate_sqlite_core_schema_readiness(db_path)`; `class AsyncDatabase`
+  - `class DatabaseRetirementError`; `class DatabaseInitializationCleanupError`; `class OwnershipRepairError`; `class OwnershipRepairState`; `def sqlite_ownership_repair_key(path)`; `def graph_created_at_index_columns(backend_type)`; `def core_schema_sql(backend_type)`; `def validate_sqlite_core_schema_readiness(db_path)`; `…`
 - **kestrel_sovereign/storage/async_file_store.py** — Async File Store for Kestrel Storage.
   - `class AsyncFileStore`
 - **kestrel_sovereign/storage/async_graph_store.py** — Async Graph Store for Kestrel Storage.
@@ -1766,6 +1766,8 @@ Repo entry points and standard project files.
   - `class MemoryRetriever`; `def calculate_decay(created_at, importance, access_count, decay_protected, …)`
 - **kestrel_sovereign/storage/memory_system.py** — Human-Like Memory System - Unified Interface.
   - `class MemoryConsolidationTimeoutError`; `class MemoryApplicationNotRecorded`; `class AnswerabilitySettings`; `class AttestationSettings`; `class MemorySystem`
+- **kestrel_sovereign/storage/node_scope.py** — Whether a graph node id names its agent: one matcher, in Python and SQL (#4257).
+  - `def scoped_id_suffix(node_type, agent_id, node_id)`; `def scoped_id_head_sql()`; `def scoped_id_remainder_sql(backend_type)`; `def scoped_id_sql(backend_type)`
 - **kestrel_sovereign/storage/node_type_census.py** — Read-only census of graph node types (#4153, step 1 of rv-4135-1).
   - `class WriteSite`; `def default_package_root()`; `def scan_write_sites(package_root)`; `class NodeTypeCensusRow`; `class NodeTypeCensus`; `async def run_census(db)`; `def main(argv)`
 - **kestrel_sovereign/storage/node_type_registry.py** — The durable registry of graph node types (#4153, step 1 of rv-4135-1).
@@ -5749,6 +5751,8 @@ Repo entry points and standard project files.
   - `async def test_owned_task_observation_rejects_nonfinite_deadline(deadline)`; `async def test_expired_observation_keeps_the_exact_uncancelled_task()`; `async def test_repeated_observer_withdrawal_preserves_original_owner_and_deadline()`; `async def test_independent_fanout_attempts_later_owner_and_joins_accepted_children()`
 - **tests/unit/test_owned_task_lending.py** — Exact host-resource lending through the canonical task gate.
   - `class CapacityLoan`; `def test_actual_uvicorn_loop_selection_preserves_native_loan_ownership(flavor, substitute, monkeypatch)`; `async def test_known_source_close_failure_retains_loan_without_changing_original_error(tmp_path, profile, failed_close)`; `async def test_source_lend_veto_retires_original_partial_without_decorating_veto()`; `async def test_distributed_stop_retires_real_heartbeat_when_work_settlement_is_refused(tmp_path, fenced)`; `async def test_real_sdk_subprocess_stop_needs_no_work_loan(fenced)`; `async def test_phoenix_proxy_original_http_client_closes_without_work_capacity(tmp_path, fenced)`; `async def test_tap_eof_closes_original_file_without_work_capacity(native_tool_effect_agent, tmp_path, fenced)`; `…`
+- **tests/unit/test_ownership_4257_repair.py** — DID-safe graph ownership: the backfill matcher and the #4257 repair.
+  - `async def open_database(native_a2a_backend_factory)`; `async def open_store(native_a2a_backend_factory)`; `async def test_m1_the_sql_twin_agrees_with_scoped_id_suffix(open_database)`; `def test_registered_recall_imports_the_one_matcher()`; `def test_the_twin_refuses_a_prefix_that_is_not_an_id_family()`; `async def test_b1_a_longer_did_keeps_its_own_nodes(open_database)`; `async def test_b2_a_strategy_decision_is_owned_through_its_tag_only(open_database)`; `async def test_b3_a_concept_under_a_nested_root_is_not_guessed(open_database, roots, tag, expected)`; `…`
 - **tests/unit/test_ownership_backfill_once.py** — Regression: #2649 ownership backfills must run once, not on every from_pool.
   - `async def db(tmp_path)`; `async def test_first_init_records_marker(db)`; `async def test_backfills_skip_when_marker_present(db, monkeypatch)`; `async def test_backfills_rerun_if_marker_absent(db, monkeypatch)`; `async def test_document_chunk_backfill_assigns_only_single_owner_files(db)`; `async def test_migration_lock_rolls_the_whole_body_back(db)`; `async def test_migration_lock_serializes_concurrent_holders(db)`; `async def test_migration_lock_takes_the_sqlite_writer_slot_up_front(db)`; `…`
 - **tests/unit/test_packaging_typed_marker.py** — The ``Typing :: Typed`` classifier must be backed by a PEP 561 marker (#2683).
