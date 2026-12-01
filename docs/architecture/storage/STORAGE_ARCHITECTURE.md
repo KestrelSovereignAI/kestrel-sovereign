@@ -207,8 +207,9 @@ retirement is unconfirmed`, and `connect` refuses with the same message until
 that retirement is confirmed. It is a result: nothing waits on the retirement
 there.
 
-In agent shutdown, a storage close that overruns leaves the durable cleanup
-degraded, and the agent records that result. The shutdown may stop watching
+In agent shutdown, a storage close that overruns in the bounded shutdown
+tail's `storage-close` step leaves the durable cleanup degraded, and the
+agent records that result. The shutdown may stop watching
 the close before it ends: its step guard runs out, or its caller's deadline,
 by default the durable tail's own, falls while the close is running. The
 close is then retained, and whichever later shutdown or completion join sees
@@ -218,7 +219,9 @@ was DEGRADED`). A caller whose own deadline fell during the close receives its
 cancellation; it is not kept, so no later shutdown or lifespan teardown raises
 it (#4000). Only an overrun is recorded this way: a retained close that
 failed, carries control evidence, or whose task was asked to cancel is still
-raised to whoever joins it.
+raised to whoever joins it. A storage close run by the dispatcher-fenced
+continuation is not covered: an overrun there still raises after the
+continuation's single retry (#4322).
 
 A file-backed snapshot read (one made while another task holds the write
 transaction) has its rows before its connection closes. If that close
