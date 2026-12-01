@@ -18,11 +18,13 @@ from starlette.applications import Starlette
 
 @contextmanager
 def restored_app_state(app: Starlette) -> Iterator[None]:
-    """Snapshot ``app.state`` and, on exit, restore it exactly, even after a failure.
+    """Snapshot ``app.state``'s keys and restore them on exit, even after a failure.
 
     Every key the body added is removed, every key it removed is put back, and
     every key it replaced holds its original object again. The snapshot is of
-    Starlette's ``State`` storage itself, so nothing the lifespan writes escapes it.
+    Starlette's ``State`` storage itself, so no key the lifespan writes escapes
+    it. The restore is shallow: an object already in ``app.state`` that the body
+    mutates in place keeps that mutation.
     """
     saved = dict(app.state._state)
     try:
