@@ -506,6 +506,17 @@ There is no fence against reapers from before #4280: dropping or renaming
 `heartbeat_at` would break every older `register()`, so a rollback would boot a
 host that admits nothing.
 
+**This release needs the host's CPU allocated between requests** (#4299). The
+heartbeat judges its lease by `time.monotonic()`, which keeps counting while a
+process gets no CPU: Cloud Run with CPU allocated only during requests,
+`docker pause`, SIGSTOP. A heartbeat thread that resumes a lease or more after
+its identity's last accepted renewal finds that identity lapsed, so on such a
+deployment every idle gap of a lease (2.0 s) or more fences the idle owner and
+re-establishes it under a new identity, and the first turn after the gap may
+be refused. Do not cross this release on a deployment whose CPU is withheld
+between requests until #4299 is decided. A host whose heartbeat thread keeps
+running between requests is unaffected.
+
 ### Windows scheduler time zones
 
 The base package installs `tzdata` on Windows because Windows does not provide
@@ -832,7 +843,7 @@ and the lapse was noticed late. The reasons (#4280):
 | Reason the `FENCED` line gives | What happened |
 |---|---|
 | `owner lease not renewed for N s (lease is L s): <heartbeat state>` | The registry found no accepted renewal within the lease. The rest says why: the heartbeat thread exited, naming why; a renewal has been in flight for `N` s, naming the phase it is in and how long it has been there (`its renewal has been in flight for 2.0 s, 1.9 s of it in slot_wait`); a renewal took the lease or more, naming the phase it spent longest in; or the last renewal failed, naming the exception and how long ago the last successful renewal started. A failed attempt alone never fences: renewals that succeeded while the loop was blocked still hold the lease. |
-| `owner lease not renewed for N s (lease is L s): the heartbeat's next attempt began a lease or more after its last accepted renewal, so it renewed nothing` | The heartbeat itself found the gap: its next attempt began a lease or more after that identity's last accepted renewal, so it issued no renewal and never renews that identity again. It fences whichever thread runs first, even when the loop was blocked too. An idle owner is fenced this way too, with 0 generations in flight, and is re-established under a new identity; a turn arriving then is admitted under the new identity. |
+| `owner lease not renewed for N s (lease is L s): the heartbeat's next attempt began a lease or more after its last accepted renewal, so it renewed nothing` | The heartbeat itself found the gap: its next attempt began a lease or more after that identity's last accepted renewal, so it issued no renewal and never renews that identity again. It fences whichever thread runs first, even when the loop was blocked too. `; its last renewal failed (<exception type>)` follows when that thread's own last attempt at the identity failed: renewals that kept failing past the lease, noticed by the heartbeat before the registry, which would have named the same failure. An idle owner is fenced this way too, with 0 generations in flight, and is re-established under a new identity; a turn arriving then is admitted under the new identity. |
 | `owner lease was declared ended: its renewal changed no row and the lease row has ended_at set` | A waiting Stop on some replica judged this owner's lease a lease old by the database clock and declared it ended. The renewal that followed changed nothing. The Stop's generations were moved to the unresolved ledger. `... and the read-back failed (<exception type>)` means the renewal changed no row and its check of why failed: it is treated as ended. |
 | `owner lease row is missing: its renewal changed no row and found no lease row` | The owner's lease row is gone. Rows are never deleted, so the lease file was replaced or restored apart from the host database, or a row was removed by hand. The row is never recreated for that identity. |
 | `durable generation was lost: the owner heartbeat's renewal found it removed` | A renewal's inventory no longer had an in-flight generation. Another replica retired it, as a Stop on a host from before #4280 can (see [Distributed Stop owner lease upgrade](#distributed-stop-owner-lease-upgrade-4280)), or it was removed by hand. |
@@ -904,17 +915,26 @@ heartbeat. Otherwise the next new turn restarts it, and is admitted only once
 the restarted thread has renewed the owner lease. A thread restarted a lease or
 more after the identity's last accepted renewal finds that identity lapsed
 (#4280) and fences the idle owner; the turn is then admitted under a new
-identity once the heartbeat has renewed it.
+identity once the heartbeat has renewed it. A turn whose restarted thread does
+not renew is refused, and is never admitted only to be fenced a lease later:
+with `distributed Stop owner heartbeat was restarted and has not renewed the
+owner lease`, followed by the heartbeat's state, once that thread has exited
+or a lease has passed since the restart; or, once the identity has lapsed and
+a new one could not be renewed either, with `distributed Stop owner lease was
+lost and could not be re-established`, followed by why.
 
 No turn is admitted under an owner identity before the heartbeat's first
 accepted renewal of it, which creates its lease row (#4280). After a boot whose
 heartbeat cannot renew within one lease, turns are refused with
 `distributed Stop owner heartbeat has not renewed the owner lease since it
-started`, followed by the heartbeat's state, and health reports the same. If that has not happened
-within one lease of the restart, the turn is refused with
-`distributed Stop owner heartbeat was restarted and has not renewed the owner
-lease`, followed by the heartbeat's state; it is never admitted only to be
-fenced a lease later.
+started`, followed by the heartbeat's state, and health reports the same. A
+boot thread that exits before that first renewal is reported at once too, and
+the host starts another one once a lease has passed since the boot thread
+started, without waiting for a turn. Health names the boot thread's failure until the new
+thread renews the owner; that renewal clears it under the same owner and
+epoch, because nothing had been renewed that could lapse. A boot thread that
+renewed the owner and then exited reads as healthy and is left to the next
+turn, as above (#4295).
 
 From then until the heartbeat renews the owner, health says so (#3987):
 `/health` fails readiness, and the `distributed_invocation_owner` check in
@@ -928,7 +948,14 @@ started, without waiting for a turn. Health keeps reporting the failure while
 that next thread has not renewed, naming it and then `the next restart has not
 renewed it yet` with the new thread's state; a turn arriving then waits up to
 one lease for the new thread, as above. The first renewal of the owner clears
-it, under the same owner and epoch.
+it under the same owner and epoch only when that renewal comes within a lease
+of the identity's last accepted renewal. A thread that starts a lease or more
+after it, as the host's own restart of a failed restart always does, finds the
+identity lapsed (#4280) and fences the idle owner. Health then names the
+lapse, followed by the restart failure it still holds (`; the owner heartbeat
+was restarted and has not renewed the owner lease: …`) and, once
+re-establishing ownership has been attempted, `; re-establishment failed: …`.
+It clears when ownership is re-established under a new identity and epoch.
 
 Server shutdown stops the heartbeat and waits for its thread to exit and close
 its connection. If it has not by the end of the Stop close budget, shutdown

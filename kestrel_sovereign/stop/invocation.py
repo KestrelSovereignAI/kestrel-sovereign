@@ -2176,16 +2176,18 @@ class DistributedInvocationRegistry:
         )
 
     async def _relay_restart_heartbeat(self) -> None:
-        """Restart a restarted heartbeat that exited before it renewed.
+        """Restart a heartbeat that exited before it renewed the current owner.
 
-        That includes a thread that could not be started. Health reports that
-        owner as unavailable, so a load balancer may stop sending the
-        admissions that would otherwise restart it again. Once a lease has
-        passed since its newest start, the relay restarts it; health keeps
-        reporting the failure until a thread renews the owner. Any other
-        exited heartbeat (one never restarted, or one that renewed the current
-        owner since its newest start) reads as healthy and is still left to
-        the next admission, as before.
+        That is a restarted thread that exited before it renewed, including
+        one that could not be started, and the boot thread when it exited
+        before the identity's first accepted renewal (#4280, L1a). Health
+        reports that owner as unavailable, so a load balancer may stop
+        sending the admissions that would otherwise restart it. Once a lease
+        has passed since its newest start, the relay restarts it; health
+        keeps reporting the failure until a thread renews the owner. Any
+        other exited heartbeat (a boot thread that renewed the current owner,
+        or a restarted one that renewed it since its newest start) reads as
+        healthy and is still left to the next admission, as before.
         """
 
         heartbeat = self._heartbeat
@@ -2193,7 +2195,10 @@ class DistributedInvocationRegistry:
             heartbeat is None
             or self._lease_lost
             or heartbeat.alive
-            or heartbeat.launches < 2
+            or (
+                heartbeat.launches < 2
+                and heartbeat.latest_accepted(self._owner_id) is not None
+            )
             or time.monotonic() < heartbeat.launched_at + self._owner_lease_seconds
         ):
             return

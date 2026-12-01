@@ -715,20 +715,33 @@ class OwnerHeartbeat:
                         self._phases = (
                             [(PHASE_OPEN, started)] if database is None else []
                         )
+                    # This thread's own newest attempt at that identity, if
+                    # it failed without control, is why it lapsed (#4280).
+                    failed = (
+                        latest.failure
+                        if lapsed
+                        and latest is not None
+                        and latest.owner_id == owner_id
+                        and latest.failure is not None
+                        and latest.control is None
+                        and self._launched_at is not None
+                        and latest.started >= self._launched_at
+                        else None
+                    )
                 if lapsed:
                     # M2: no statement once the identity's last accepted
                     # renewal began a lease or more before this attempt.
+                    reason = (
+                        f"owner lease not renewed for "
+                        f"{started - accepted.started:.1f} s (lease is "
+                        f"{self._lease_seconds:.1f} s): the heartbeat's next "
+                        "attempt began a lease or more after its last "
+                        "accepted renewal, so it renewed nothing"
+                    )
+                    if failed is not None:
+                        reason += f"; its last renewal failed ({failed})"
                     self._publish_over(
-                        owner_id,
-                        started,
-                        OwnerLeaseOver(
-                            LEASE_LAPSED,
-                            f"owner lease not renewed for "
-                            f"{started - accepted.started:.1f} s (lease is "
-                            f"{self._lease_seconds:.1f} s): the heartbeat's next "
-                            "attempt began a lease or more after its last "
-                            "accepted renewal, so it renewed nothing",
-                        ),
+                        owner_id, started, OwnerLeaseOver(LEASE_LAPSED, reason)
                     )
                 elif attempt:
                     poll = failure = control = over_found = None

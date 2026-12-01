@@ -1700,13 +1700,19 @@ async def test_n1_a_turn_admitted_more_than_a_lease_ago_binds_on_a_healthy_owner
 # --------------------------------------------------------------------------
 
 
-async def _lock_waits(database) -> int:
-    """PostgreSQL sessions on this database waiting for a lock now."""
+async def _locking_read_waits(database) -> int:
+    """PostgreSQL sessions on this database waiting for a lock, now, in a
+    locking read (``SELECT ... FOR UPDATE``) of ``stop_active_invocations``.
+
+    Only a statement that is waiting counts. A session that holds the lock
+    and is idle in its transaction is not waiting for one.
+    """
 
     return int(
         await database.fetchval(
             "SELECT count(*) FROM pg_stat_activity "
-            "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+            "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+            "AND query ILIKE 'SELECT %stop_active_invocations%FOR UPDATE%'"
         )
     )
 
@@ -1720,7 +1726,10 @@ async def test_n2_a_lease_less_reap_waits_for_an_old_owners_renewal_and_moves_no
     SQLite: the writer slot) while a Stop's reap of that lease-less
     generation runs. The reap waits for it, then judges the ``heartbeat_at``
     that renewal wrote, and moves nothing. On PostgreSQL that is the row lock
-    L3 takes before it reads ``heartbeat_at``."""
+    L3 takes before it reads ``heartbeat_at``: the reap waits in that locking
+    read. Without it the reap reads ``heartbeat_at`` unlocked, and the
+    statement left waiting for the renewal is its ``DELETE``, which then
+    finds the row changed and raises."""
 
     database, store = await stop_database.store()
     old_owner_database = await stop_database.open()
@@ -1751,15 +1760,19 @@ async def test_n2_a_lease_less_reap_waits_for_an_old_owners_renewal_and_moves_no
     try:
         await asyncio.wait_for(locked.wait(), timeout=10)
         waits_before = (
-            await _lock_waits(database) if stop_database.backend == "postgres" else 0
+            await _locking_read_waits(database)
+            if stop_database.backend == "postgres"
+            else 0
         )
         reap = asyncio.create_task(
             store.reap_expired((generation_id,), lease_seconds=_LEASE)
         )
         if stop_database.backend == "postgres":
             deadline = time.monotonic() + 10
-            while await _lock_waits(database) <= waits_before:
-                assert time.monotonic() < deadline, "the reap never waited"
+            while await _locking_read_waits(database) <= waits_before:
+                assert time.monotonic() < deadline, (
+                    "the reap never waited in its locking read"
+                )
                 assert not reap.done(), reap
                 await asyncio.sleep(_POLL)
         else:
@@ -1889,3 +1902,65 @@ async def test_n2_an_admission_waiting_for_a_restarted_heartbeat_leaves_on_its_l
         allow_publish.set()
         if admission is not None:
             await asyncio.gather(admission, return_exceptions=True)
+
+
+# --------------------------------------------------------------------------
+# rv-4280-8: a never-started registry (P3-4) and the store opener (X2).
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_p3_4_a_registry_that_was_never_started_refuses_admission_by_name(
+    stop_database,
+):
+    """Nothing renews the owner lease of a registry that was never started,
+    so no admission can be vouched for (#4280, L1a): it is refused, naming
+    why, and writes no active row (rv-4280-8, P3-4)."""
+
+    database, _store, registry = await stop_database.owner(start=False)
+    agent = _ReplicaAgent(f"did:test:p34-{_suffix()}")
+
+    with pytest.raises(InvocationSelfFencedError) as refused:
+        await registry.register(agent, "turn", 1)
+    assert str(refused.value) == (
+        "distributed Stop owner heartbeat was never started, so admission was "
+        "refused: nothing renews the owner lease"
+    )
+    assert registry._heartbeat is None
+    assert registry._active == {}
+    assert not registry.fences and not registry._lease_lost
+    rows = await database.fetchall(
+        "SELECT generation_id FROM stop_active_invocations WHERE agent_id = ?",
+        (agent.agent_id,),
+    )
+    assert rows == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_x2_the_opener_a_sqlite_store_names_is_exported_by_the_stop_package(
+    sqlite_stop_database,
+):
+    """A SQLite store built without its lease database tells its caller to
+    open the store with ``open_distributed_invocation_store``. That name is
+    exported by ``kestrel_sovereign.stop``, and opens a store whose lease is
+    in its own file (rv-4280-8, X2)."""
+
+    from kestrel_sovereign import stop
+
+    database = await sqlite_stop_database.open()
+    with pytest.raises(RuntimeError) as named:
+        DistributedInvocationStore(database).lease_db
+    message = str(named.value)
+    assert message.endswith("open the store with open_distributed_invocation_store")
+    opener_name = message.rsplit(" ", 1)[-1]
+    assert opener_name in stop.__all__
+    opener = getattr(stop, opener_name)
+    assert opener is invocation_module.open_distributed_invocation_store
+
+    store = await opener(database)
+    sqlite_stop_database._stores.append(store)
+    await store.ensure_schema()
+    assert store.lease_db is not database
+    assert await store.lease.read("no-such-owner") is None
