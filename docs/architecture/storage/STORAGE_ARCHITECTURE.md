@@ -163,11 +163,26 @@ A close that overruns the budget raises `ConnectionError` and logs the same
 message once at WARNING, with what the close had to do (#3460):
 
 ```text
-SQLite connection close did not complete within 1.01s (elapsed=1.012s budget=1.01s database=kestrel_prime.db journal_mode=wal wal_bytes=2525592 wal_pages=613)
+SQLite connection close did not complete within 1.01s (elapsed=1.012s budget=1.01s retire_wait=0.000s checkpoint>=1.011s close=not-started queued_wait=0.001s past_deadline=0.002s database=kestrel_prime.db journal_mode=wal wal_bytes=2525592 wal_pages=613)
 ```
 
 - `elapsed` is measured from the start of the close; `budget` is the
   configured budget.
+- The next five fields say where `elapsed` went (#4000). `retire_wait` is
+  the time the close waited for earlier work on the connection, such as a
+  cancelled write's drain, before starting its own close. `checkpoint` is
+  the worker's native close, timed on the worker: for the last connection to
+  a WAL database, SQLite runs the final checkpoint inside it. `close` is the
+  time after the native close returned, for the worker's exit and the
+  close's acknowledgement. `queued_wait` runs from starting this
+  connection's close until the worker began the native close, so a worker
+  still running an earlier statement shows there. A phase still running is
+  written `>=` its time so far, one not reached `not-started`, and both are
+  `unknown` for a connection whose native close is not timed (one another
+  opener created).
+- `past_deadline` is how long after the close's deadline the overrun was
+  seen. Above zero, the event loop ran nothing when the deadline fell, or a
+  wait before it did not stop at the deadline.
 - `database` is the file's basename only, never its path.
 - `journal_mode` is what SQLite reported when the backend set it at connect.
   It is `unknown` where the opener does not set it: cold reads, backup
@@ -186,11 +201,30 @@ A worker that outlives the window reports the same fields after
 `SQLite worker did not terminate`.
 
 Either overrun raises `SQLiteCloseOverrunError`, a `ConnectionError`, and the
-backend keeps the close until its worker exits. A file-backed snapshot read
-(one made while another task holds the write transaction) has its rows before
-its connection closes. If that close overruns and the read itself succeeded,
-the read returns its rows and logs a second WARNING. It does not raise a
-`QueryError` (#3782). The read still fails when the read itself failed, when
+backend keeps the close until its worker exits. The backend's close then also
+reports `SQLite connection worker did not retire by its close deadline; its
+retirement is unconfirmed`, and `connect` refuses with the same message until
+that retirement is confirmed. It is a result: nothing waits on the retirement
+there.
+
+In agent shutdown, a storage close that overruns leaves the durable cleanup
+degraded, and the agent records that result. The shutdown may stop watching
+the close before it ends: its step guard runs out, or its caller's deadline,
+by default the durable tail's own, falls while the close is running. The
+close is then retained, and whichever later shutdown or completion join sees
+its overrun records it the same way instead of raising it. Every later
+shutdown of the same agent returns and reports the result (`durable cleanup
+was DEGRADED`). A caller whose own deadline fell during the close receives its
+cancellation; it is not kept, so no later shutdown or lifespan teardown raises
+it (#4000). Only an overrun is recorded this way: a retained close that
+failed, carries control evidence, or whose task was asked to cancel is still
+raised to whoever joins it.
+
+A file-backed snapshot read (one made while another task holds the write
+transaction) has its rows before its connection closes. If that close
+overruns and the read itself succeeded, the read returns its rows and logs a
+second WARNING. It does not raise a `QueryError` (#3782). The read still
+fails when the read itself failed, when
 the overrun carries control evidence, or when the reading task was cancelled
 during the close.
 

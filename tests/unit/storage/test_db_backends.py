@@ -2408,7 +2408,7 @@ class TestSQLiteBackend:
                 await jumper
 
                 with pytest.raises(
-                    ConnectionError, match="previous connection worker"
+                    ConnectionError, match="did not retire by its close deadline"
                 ):
                     await backend.connect()
                 assert backend._connection is None
@@ -2510,7 +2510,7 @@ class TestSQLiteBackend:
                 # The primary close starts after the jump, with a whole
                 # budget of its own, and its worker is not held.
                 with pytest.raises(
-                    ConnectionError, match="worker is still retiring"
+                    ConnectionError, match="worker did not retire by its close deadline"
                 ):
                     await backend.close()
                 assert not backend.is_connected
@@ -2519,7 +2519,7 @@ class TestSQLiteBackend:
                 assert backend.connection_retirement_pending
 
                 with pytest.raises(
-                    ConnectionError, match="previous connection worker"
+                    ConnectionError, match="did not retire by its close deadline"
                 ):
                     await backend.connect()
 

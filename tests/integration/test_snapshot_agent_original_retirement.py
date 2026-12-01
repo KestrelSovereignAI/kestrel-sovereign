@@ -527,13 +527,14 @@ async def test_timely_agent_snapshot_and_stop_retain_both_native_failures(
         await _retire_partial_agent_fixture(agent, usage_db)
 
 
-# Original actual tail observer cancellations survive native retirement.
+# A tail observer's cancellation is that observer's own (#4000): native
+# retirement evidence is kept, the withdrawal is not.
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("repeat", [False, True])
 @pytest.mark.parametrize("close_cancels", [False, True])
-async def test_agent_retains_exact_original_tail_observer_cancellation(
+async def test_tail_observer_cancellation_is_not_kept_but_native_evidence_is(
     native_snapshot, tmp_path, monkeypatch, repeat, close_cancels
 ):
     (
@@ -598,8 +599,10 @@ async def test_agent_retains_exact_original_tail_observer_cancellation(
         for _ in range(10):
             await asyncio.sleep(0)
         chain = tuple(_explicit_control_chain(vars(agent).get("_shutdown_control")))
-        assert all(withdrawal in chain for withdrawal in observed), (
-            "original observer object was reduced to a boolean/replaced by child cancellation"
+        # Each withdrawal reached the observer it cancelled. Kept in the
+        # agent, every later shutdown would raise it again (#4000).
+        assert not any(withdrawal in chain for withdrawal in observed), (
+            "a tail observer's own cancellation was kept in agent shutdown control"
         )
         assert state["close_error"] in chain
     finally:

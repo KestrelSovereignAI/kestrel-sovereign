@@ -2076,6 +2076,9 @@ class KestrelAgent(
         self._durable_shutdown_continuation: Optional[asyncio.Task] = None
         self._durable_shutdown_continuation_lock = asyncio.Lock()
         self._durable_shutdown_tail_tasks: set[asyncio.Task] = set()
+        # Whether any shutdown so far, or a tail step one retained, left the
+        # durable cleanup degraded. Every later shutdown reports it (#4000).
+        self._durable_cleanup_degraded = False
 
         # Cancellation tracking for stop button functionality
         self._current_request_id: Optional[str] = None
@@ -9967,6 +9970,34 @@ Expected Duration: {expected_duration}
             else lifecycle if lifecycle is not None else background
         )
 
+    def _record_retained_tail_close_overrun(self, owner, outcome) -> bool:
+        """Record a retained tail step that ended in a close overrun (#4000).
+
+        A durable tail step its observer stopped watching (the guard or the
+        caller's deadline left it no time) is retained and joined later. If
+        it ended only in a close overrun, as ``is_close_overrun_report``
+        defines one, the close was slow and nothing failed. The durable
+        cleanup is recorded as degraded, as when the tail sees the overrun
+        itself, and True is returned: the overrun is not raised to this or
+        any later observer. Any other outcome, a step whose own Task was
+        asked to cancel included, returns False and is reported as before.
+        """
+        from kestrel_sovereign.storage.db.sqlite import is_close_overrun_report
+
+        if (
+            owner not in self._durable_shutdown_tail_tasks
+            or not is_close_overrun_report(outcome.error)
+            or owner.cancelling()
+        ):
+            return False
+        self._durable_cleanup_degraded = True
+        logging.warning(
+            "A durable shutdown step retained past its observer ended in a "
+            "close overrun; durable cleanup is recorded DEGRADED: %s",
+            outcome.error,
+        )
+        return True
+
     def _raise_shutdown_control(self, *, control_only: bool = False) -> None:
         terminal = execution_terminal_error(
             vars(self).get("_shutdown_control"), retain_originals=True,
@@ -9988,6 +10019,9 @@ Expected Duration: {expected_duration}
         are likewise joined before their terminal control is reported.
         A bounded shutdown uses a borrowed observation: caller cancellation
         leaves promptly while these original owners remain for the reaper.
+        A retained tail step that ended only in a close overrun is recorded
+        as degraded cleanup and not raised (#4000); its other outcomes are
+        reported as before.
         """
         retried_failure = False
         finite_outcomes: list[BaseException] = []
@@ -10043,7 +10077,10 @@ Expected Duration: {expected_duration}
                         raise_finite_control()
                         raise
                     observed_owners.add(owner)
-                    if outcome.error is not None:
+                    overran = self._record_retained_tail_close_overrun(
+                        owner, outcome,
+                    )
+                    if outcome.error is not None and not overran:
                         finite_outcomes.append(outcome.error)
                     if outcome.cancellation is not None:
                         finite_outcomes.append(outcome.cancellation)
@@ -10052,12 +10089,14 @@ Expected Duration: {expected_duration}
                         retain_cancellation=owner in self._durable_shutdown_tail_tasks,
                     )
                     physical = owned_task_error(owner)
-                    if (physical is None or is_execution_control_error(physical)
+                    if (overran or physical is None or is_execution_control_error(physical)
                             or isinstance(physical, asyncio.CancelledError)):
                         self._durable_shutdown_tail_tasks.discard(owner)
                     # An ordinary original failure has no native-control latch.
                     # Keep its exact completed Task for subsequent lifecycle
                     # observers; this invocation observes each owner only once.
+                    # A close overrun is not a failure: the recorded degraded
+                    # result stands for it, so its Task is not kept (#4000).
                 continue  # Harvest any native child debt published by that owner.
             continuation = self._durable_shutdown_continuation
             if continuation is None:
@@ -10972,6 +11011,18 @@ Expected Duration: {expected_duration}
                 ),
             )
 
+        # A degraded durable cleanup is recorded as this agent's shutdown
+        # result: a later shutdown reports it too, not completion, even when
+        # its own pass found nothing left to degrade (#4000).
+        if tail_degraded:
+            self._durable_cleanup_degraded = True
+        elif vars(self).get("_durable_cleanup_degraded", False):
+            tail_degraded = True
+            logging.warning(
+                "An earlier shutdown of this agent left its durable cleanup "
+                "DEGRADED; this shutdown reports that recorded result."
+            )
+
         # Physical retirement still runs for every owner. Its completion does
         # not turn an unresolved COMMIT/authority receipt into successful Stop.
         finite_terminal = execution_terminal_error(
@@ -11271,6 +11322,18 @@ Expected Duration: {expected_duration}
                 self._remember_shutdown_control(failure)
             task.add_done_callback(retain_terminal)
 
+        def _caller_withdrew(withdrawal: asyncio.CancelledError) -> None:
+            """Note this tail's caller withdrawing, without keeping it (#4000).
+
+            The withdrawal is that caller's own deadline or cancellation, and
+            it reaches that caller only, through ``state["cancelled"]``. Kept
+            in the agent's shutdown control, every later shutdown raised it
+            again, though no deadline of its own had passed. Control evidence
+            the withdrawal carries is kept as before.
+            """
+            state["cancelled"] = True
+            self._remember_shutdown_control(withdrawal, retain_originals=True)
+
         async def _bounded(
             coro,
             guard: float,
@@ -11337,10 +11400,7 @@ Expected Duration: {expected_duration}
                 # does not cancel its futures, so a shielded task is still
                 # running — give it a bounded chance to finish so data-critical
                 # steps are not aborted, then propagate via state["cancelled"].
-                state["cancelled"] = True
-                self._remember_shutdown_control(
-                    withdrawal, retain_originals=True, retain_cancellation=True,
-                )
+                _caller_withdrew(withdrawal)
                 if shielded:
                     cancellation_grace = min(
                         guard, max(0.0, tail_deadline - loop.time())
@@ -11350,9 +11410,7 @@ Expected Duration: {expected_duration}
                             {task}, timeout=cancellation_grace
                         )
                     except asyncio.CancelledError as withdrawal:
-                        self._remember_shutdown_control(
-                            withdrawal, retain_originals=True, retain_cancellation=True,
-                        )
+                        _caller_withdrew(withdrawal)
                         _abandon(task, retirement_resource=retirement_resource)
                         if not defer_failure_report:
                             state["degraded"] = True

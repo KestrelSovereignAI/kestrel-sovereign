@@ -18,6 +18,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
+import sqlite3
+import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,15 +31,30 @@ from fastapi import FastAPI
 from uvicorn.config import Config
 from uvicorn.lifespan.on import LifespanOn
 
+import kestrel_sovereign.storage.db.sqlite as sqlite_backend_module
 from kestrel_sovereign import server
 from kestrel_sovereign.features.scheduler.feature import SchedulerFeature
-from kestrel_sovereign.kestrel_agent import agent_shutdown_completion_owners
+from kestrel_sovereign.execution_custody import (
+    ExecutionAuthorityError,
+    _explicit_control_chain,
+)
+from kestrel_sovereign.kestrel_agent import (
+    KestrelAgent,
+    agent_shutdown_completion_owners,
+)
 from kestrel_sovereign.multi_agent import agent_manager as agent_manager_module
 from kestrel_sovereign.multi_agent import process_manager
 from kestrel_sovereign.multi_agent.agent_manager import AgentManager
 from kestrel_sovereign.storage.sync.service import SyncService
 from kestrel_sovereign.storage.sync.targets import SyncResult, SyncTarget, TrustTier
 from tests.shared.booted_agent import booted_agent
+from tests.utils.aiosqlite_workers import aiosqlite_worker
+from tests.utils.virtual_clock import (
+    HANG_GUARD_SECONDS,
+    await_within_hang_guard,
+    pinned_loop_clock,
+    wait_for_thread_event,
+)
 
 #: The host budget these tests configure: short enough that a hang shows as
 #: a timeout well inside pytest's own, long enough to hold the per-agent
@@ -351,6 +369,314 @@ async def test_cleanup_an_earlier_teardown_left_running_is_held_to_the_budget(
         assert results[target.name].error == "cancelled at shutdown budget"
         assert target.uploads == 0
         assert _owed_in_state_file(agent) is not None
+
+
+def _hold_native_close(connection):
+    """Hold ``connection``'s native close on its worker until released.
+
+    The hold sits inside the timed native close, where SQLite runs a WAL
+    database's final checkpoint, so the time shows as the close's
+    ``checkpoint`` phase, as a slow checkpoint's would.
+    """
+    entered, release = threading.Event(), threading.Event()
+
+    class _HeldNativeClose(sqlite3.Connection):
+        def close(self):
+            entered.set()
+            release.wait(HANG_GUARD_SECONDS)
+            super().close()
+
+    native = connection._connection
+    native.__class__ = type(
+        "HeldNativeConnection", (type(native), _HeldNativeClose), {}
+    )
+    return entered, release
+
+
+async def _later_shutdowns_return_degraded(agent, name, host_budget, caplog):
+    """Run a later shutdown, then a lifespan teardown, of ``agent``: each must
+    return the durable cleanup's recorded DEGRADED result, raising nothing."""
+    later = len(caplog.records)
+    try:
+        await agent.shutdown()
+        async with _serving_host(agent, name, topology="single") as (
+            _manager, driver,
+        ):
+            await asyncio.wait_for(driver.shutdown(), host_budget)
+            assert not driver.should_exit, "the lifespan teardown failed"
+    except (
+        asyncio.CancelledError, sqlite_backend_module.SQLiteCloseOverrunError,
+    ) as raised:
+        pytest.fail(f"a later shutdown raised {raised!r}")
+    reported = [
+        record.getMessage()
+        for record in caplog.records[later:]
+        if record.getMessage().startswith("Kestrel Agent")
+        and "shutdown" in record.getMessage()
+    ]
+    assert len(reported) == 2 and all(
+        message.startswith(
+            "Kestrel Agent async shutdown complete, but durable cleanup "
+            "was DEGRADED"
+        )
+        for message in reported
+    ), reported
+    assert "Application shutdown complete." in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_storage_close_past_the_callers_deadline_leaves_later_shutdowns_degraded(
+    tmp_path, host_budget, caplog, monkeypatch
+):
+    """A caller whose deadline falls while storage close is still running is
+    the only one cancelled (#4000). The close's overrun is recorded as
+    degraded cleanup, and a later shutdown and the lifespan teardown return
+    that result: none of them raises the first caller's cancellation."""
+    caplog.set_level(logging.INFO)
+    async with booted_agent(
+        tmp_path, name="BudgetOverrun", provenance="test:host_shutdown_budget",
+        features=set(),
+    ) as agent:
+        loop = asyncio.get_running_loop()
+        connection = agent._raw_storage.db.backend._connection
+        worker = aiosqlite_worker(connection)
+        entered, release = _hold_native_close(connection)
+        finish_close = sqlite_backend_module._finish_aiosqlite_connection_close
+        armed = loop.create_future()
+
+        async def finish_on_a_held_clock(conn, **kwargs):
+            if conn is not connection:
+                return await finish_close(conn, **kwargs)
+            # The loop clock stands still from before this close arms its
+            # deadline wait, so that deadline passes only where the test
+            # moves the clock, however loaded the runner is.
+            with pinned_loop_clock() as clock:
+                armed.set_result((clock, kwargs["deadline"]))
+                return await finish_close(conn, **kwargs)
+
+        monkeypatch.setattr(
+            sqlite_backend_module,
+            "_finish_aiosqlite_connection_close",
+            finish_on_a_held_clock,
+        )
+        caller_deadlines = []
+
+        async def first_teardown():
+            async with asyncio.timeout(None) as deadline:
+                caller_deadlines.append(deadline)
+                await agent.shutdown()
+
+        first = asyncio.create_task(first_teardown())
+        try:
+            clock, close_deadline = await await_within_hang_guard(
+                armed, step="the primary storage close arming its deadline"
+            )
+            await wait_for_thread_event(
+                entered, step="the primary native close holding on its worker"
+            )
+            # The first caller's deadline falls while the native close is
+            # held; the close's own deadline passes 50 ms before its timer
+            # can run, as when the loop was busy at that moment.
+            caller_deadlines[0].reschedule(loop.time())
+            clock.advance(close_deadline - loop.time() + 0.05)
+            with pytest.raises(TimeoutError):
+                await await_within_hang_guard(
+                    first, step="the first caller's shutdown"
+                )
+        finally:
+            release.set()
+        await await_within_hang_guard(
+            asyncio.to_thread(worker.join, HANG_GUARD_SECONDS),
+            step="joining the primary connection's worker",
+        )
+        assert not worker.is_alive()
+
+        # A later shutdown, and the lifespan teardown's, each return the
+        # recorded degraded result; neither raises the first caller's
+        # cancellation.
+        await _later_shutdowns_return_degraded(
+            agent, "BudgetOverrun", host_budget, caplog
+        )
+
+    # The overrun the first caller's shutdown recorded: the time went to the
+    # held native close, and its deadline was seen after it had passed.
+    [overrun] = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("SQLite connection close did not complete")
+        and "database=kestrel_prime.db" in record.getMessage()
+    ]
+    past_deadline = re.search(r"\bpast_deadline=([0-9.]+)s\b", overrun)
+    assert past_deadline is not None and float(past_deadline.group(1)) > 0, overrun
+    assert re.search(r"\bcheckpoint>=[0-9.]+s close=not-started\b", overrun), overrun
+
+
+@pytest.mark.asyncio
+async def test_a_storage_close_left_running_when_the_callers_deadline_ends_the_tail_is_recorded_degraded(
+    tmp_path, host_budget, caplog, monkeypatch
+):
+    """The production default: a caller's deadline is the durable tail's own,
+    so a storage close still running when it falls gets no grace. The tail
+    retains the close and stops watching it (#4000). The close's later
+    overrun is recorded as degraded cleanup: a later shutdown and the
+    lifespan teardown each return that result, and neither raises the
+    overrun."""
+    caplog.set_level(logging.INFO)
+    async with booted_agent(
+        tmp_path, name="BudgetRetained", provenance="test:host_shutdown_budget",
+        features=set(),
+    ) as agent:
+        loop = asyncio.get_running_loop()
+        connection = agent._raw_storage.db.backend._connection
+        worker = aiosqlite_worker(connection)
+        entered, release = _hold_native_close(connection)
+        finish_close = sqlite_backend_module._finish_aiosqlite_connection_close
+        run_tail = agent._run_durable_shutdown_tail
+        armed = loop.create_future()
+        step_may_finish = asyncio.Event()
+        tail_reserves = []
+
+        async def tail_recording_its_reserve(tail_reserve, **kwargs):
+            tail_reserves.append(tail_reserve)
+            return await run_tail(tail_reserve, **kwargs)
+
+        async def finish_on_a_held_clock(conn, **kwargs):
+            if conn is not connection:
+                return await finish_close(conn, **kwargs)
+            # The loop clock stands still from before this close arms its
+            # deadline wait until the storage-close step has finished, so
+            # every deadline passes only where the test moves the clock.
+            with pinned_loop_clock() as clock:
+                armed.set_result(clock)
+                try:
+                    return await finish_close(conn, **kwargs)
+                finally:
+                    # The step finishes only once the first shutdown has
+                    # returned, as a close still running when its observer
+                    # stopped watching does.
+                    await step_may_finish.wait()
+
+        monkeypatch.setattr(
+            agent, "_run_durable_shutdown_tail", tail_recording_its_reserve
+        )
+        monkeypatch.setattr(
+            sqlite_backend_module,
+            "_finish_aiosqlite_connection_close",
+            finish_on_a_held_clock,
+        )
+        caller_deadlines = []
+
+        async def first_teardown():
+            async with asyncio.timeout(None) as deadline:
+                caller_deadlines.append(deadline)
+                await agent.shutdown()
+
+        first = asyncio.create_task(first_teardown())
+        try:
+            clock = await await_within_hang_guard(
+                armed, step="the primary storage close arming its deadline"
+            )
+            await wait_for_thread_event(
+                entered, step="the primary native close holding on its worker"
+            )
+            # The tail took its deadline before the clock stood still, so
+            # that deadline is no later than now plus its reserve. The first
+            # caller's deadline falls there: the storage close it withdraws
+            # from has no time left in the tail.
+            [tail_reserve] = tail_reserves
+            caller_deadlines[0].reschedule(loop.time() + tail_reserve)
+            clock.advance(tail_reserve)
+            with pytest.raises(TimeoutError):
+                await await_within_hang_guard(
+                    first, step="the first caller's shutdown"
+                )
+            [retained] = agent._durable_shutdown_tail_tasks
+            assert not retained.done(), (
+                "the first shutdown waited for the storage close it had no "
+                "time left for"
+            )
+        finally:
+            step_may_finish.set()
+            release.set()
+        await await_within_hang_guard(
+            asyncio.wait({retained}), step="the retained storage-close step"
+        )
+        assert isinstance(
+            retained.exception(), sqlite_backend_module.SQLiteCloseOverrunError
+        ), retained.exception()
+        await await_within_hang_guard(
+            asyncio.to_thread(worker.join, HANG_GUARD_SECONDS),
+            step="joining the primary connection's worker",
+        )
+        assert not worker.is_alive()
+
+        await _later_shutdowns_return_degraded(
+            agent, "BudgetRetained", host_budget, caplog
+        )
+        assert not agent._durable_shutdown_tail_tasks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ending",
+    [
+        "close-overrun",
+        "close-overrun-carrying-control",
+        "close-overrun-after-cancel-request",
+        "failure",
+    ],
+)
+async def test_joining_a_retained_tail_step_records_only_a_close_overrun_as_degraded(
+    tmp_path, ending
+):
+    """A retained durable tail step that ended in a close overrun is recorded
+    as degraded cleanup, and no observer that joins it raises it (#4000). A
+    step that failed, whose overrun carries control evidence, or whose own
+    Task was asked to cancel is still raised to every observer: that is
+    evidence its observers must see."""
+    agent = KestrelAgent(
+        did="did:test:retained-tail-step",
+        storage_path=str(tmp_path / "unopened-agent.db"),
+    )
+    if ending == "failure":
+        ended = OSError("the retained tail step failed")
+    else:
+        ended = sqlite_backend_module.SQLiteCloseOverrunError(
+            "SQLite connection close did not complete within 1.01s"
+        )
+    if ending == "close-overrun-carrying-control":
+        ended.__cause__ = ExecutionAuthorityError("authority withdrawn mid-close")
+    proceed = asyncio.Event()
+
+    async def step():
+        try:
+            await proceed.wait()
+        except asyncio.CancelledError as cancelled:
+            raise ended from cancelled
+        raise ended
+
+    retained = asyncio.create_task(step())
+    await asyncio.sleep(0)
+    if ending == "close-overrun-after-cancel-request":
+        retained.cancel()
+    else:
+        proceed.set()
+    await asyncio.wait({retained})
+    assert retained.exception() is ended
+    agent._durable_shutdown_tail_tasks.add(retained)
+
+    for _observer in range(2):
+        if ending == "close-overrun":
+            await agent.wait_for_shutdown_completion()
+        else:
+            with pytest.raises(BaseException) as raised:
+                await agent.wait_for_shutdown_completion()
+            assert ended in tuple(_explicit_control_chain(raised.value))
+    if ending == "close-overrun":
+        assert agent._durable_cleanup_degraded
+        assert not agent._durable_shutdown_tail_tasks
+    else:
+        assert not agent._durable_cleanup_degraded
 
 
 @pytest.mark.asyncio

@@ -816,6 +816,23 @@ class SQLiteCloseOverrunError(ConnectionError):
     """
 
 
+def is_close_overrun_report(error: Optional[BaseException]) -> bool:
+    """Whether ``error`` only reports that a close ran past its budget.
+
+    A ``SQLiteCloseOverrunError`` with no control or COMMIT-outcome evidence
+    behind it: the close was slow, and its owner keeps it until the worker
+    exits. Nothing the connection did failed, so a caller whose own work
+    succeeded reports the overrun rather than failing on it: a snapshot read
+    returns its rows (#3782), and an agent shutdown records its durable
+    cleanup as degraded (#4000).
+    """
+    return (
+        isinstance(error, SQLiteCloseOverrunError)
+        and not is_execution_control_error(error)
+        and execution_commit_outcome(error) is None
+    )
+
+
 def _close_overrun_error(
     summary: str, diagnostics: _SQLiteCloseDiagnostics, overrun_at: float
 ) -> SQLiteCloseOverrunError:
@@ -1702,9 +1719,12 @@ class SQLiteBackend(DatabaseBackend):
                     retained.control_reported = True
             raise control
         if pending:
+            # A result, not a wait: nothing here waits for the retirement.
+            # From close, it is about the connection whose close just overran;
+            # from connect or acquisition, about an earlier one (#4000).
             raise ConnectionError(
-                "SQLite previous connection worker is still retiring after its "
-                "close deadline"
+                "SQLite connection worker did not retire by its close "
+                "deadline; its retirement is unconfirmed"
             )
 
     @property
@@ -2269,10 +2289,8 @@ class SQLiteBackend(DatabaseBackend):
         """
         task = asyncio.current_task()
         return (
-            isinstance(error, SQLiteCloseOverrunError)
+            is_close_overrun_report(error)
             and connection in self._retired_connection_closes
-            and not is_execution_control_error(error)
-            and execution_commit_outcome(error) is None
             and (task is None or task.cancelling() == 0)
         )
 

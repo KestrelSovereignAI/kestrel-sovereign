@@ -8,9 +8,10 @@ from the event loop alone: the loop sees one awaitable that did not finish.
 
 A native connection of this class records, on the worker, when its close
 began and when it returned. An overrun report splits its elapsed time at
-those two points: the time before the native close began (the worker or the
-close was still retiring earlier work), the native close itself, and the
-time after it returned (worker exit and the close's acknowledgement).
+those two points: the time before the native close began (the close waited
+for earlier work on the connection, or the worker had not reached it), the
+native close itself, and the time after it returned (worker exit and the
+close's acknowledgement).
 """
 
 from __future__ import annotations

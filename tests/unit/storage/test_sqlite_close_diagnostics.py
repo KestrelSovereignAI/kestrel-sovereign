@@ -21,6 +21,7 @@ import pytest
 import kestrel_sovereign.storage.db.sqlite as sqlite_backend_module
 from kestrel_sovereign.async_ownership import await_owned_operation, await_owned_task
 from kestrel_sovereign.execution_custody import (
+    ExecutionAuthorityError,
     ExecutionCommitOutcomeError,
     execution_observation_error,
     is_execution_control_error,
@@ -908,6 +909,15 @@ async def test_only_a_retained_uncontrolled_overrun_is_a_slow_close(tmp_path):
     # control error, but still not a close that only ran slow.
     committed = sqlite_backend_module.SQLiteCloseOverrunError("close past its budget")
     committed._kestrel_unresolved_commit_outcome = "unknown"
+    # Authority lost during the close is control behind the overrun.
+    controlled = sqlite_backend_module.SQLiteCloseOverrunError("close past its budget")
+    controlled.__cause__ = ExecutionAuthorityError("authority withdrawn mid-close")
+    is_report = sqlite_backend_module.is_close_overrun_report
+    assert is_report(overrun)
+    assert not is_report(None)
+    assert not is_report(ConnectionError("close failed"))
+    assert not is_report(committed)
+    assert not is_report(controlled)
     try:
         assert not backend._is_retained_close_overrun(connection, overrun)
         backend._retired_connection_closes[connection] = (
@@ -919,6 +929,7 @@ async def test_only_a_retained_uncontrolled_overrun_is_a_slow_close(tmp_path):
                 connection, ConnectionError("close failed")
             )
             assert not backend._is_retained_close_overrun(connection, committed)
+            assert not backend._is_retained_close_overrun(connection, controlled)
         finally:
             del backend._retired_connection_closes[connection]
     finally:
