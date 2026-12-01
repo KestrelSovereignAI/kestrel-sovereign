@@ -838,7 +838,15 @@ The `FENCED` line names what the owner saw, then when the registry last
 observed the heartbeat: `The registry last observed the owner heartbeat N s
 earlier`. The registry observes from its relay every poll interval, so `N`
 close to the lease or longer means the server's loop did not observe either,
-and the lapse was noticed late. The reasons (#4280):
+and the lapse was noticed late. It then says how many in-flight generations
+this fence self-fenced, and ends with the registry's totals since the process
+started, this fence included: `Fences by this registry, this one included: W
+that cancelled work, I that cancelled nothing.` Only `W` counts fences that
+cancelled turns. `I` counts fences of an idle owner, such as an identity that
+lapsed while its heartbeat thread was down (#4295). The
+`distributed_invocation_owner` check in `/health/detailed` carries the same
+two totals as `details.fences_cancelled_work` and
+`details.fences_cancelled_nothing`. The reasons (#4280):
 
 | Reason the `FENCED` line gives | What happened |
 |---|---|
@@ -932,9 +940,7 @@ boot thread that exits before that first renewal is reported at once too, and
 the host starts another one once a lease has passed since the boot thread
 started, without waiting for a turn. Health names the boot thread's failure until the new
 thread renews the owner; that renewal clears it under the same owner and
-epoch, because nothing had been renewed that could lapse. A boot thread that
-renewed the owner and then exited reads as healthy and is left to the next
-turn, as above (#4295).
+epoch, because nothing had been renewed that could lapse.
 
 From then until the heartbeat renews the owner, health says so (#3987):
 `/health` fails readiness, and the `distributed_invocation_owner` check in
@@ -956,6 +962,36 @@ lapse, followed by the restart failure it still holds (`; the owner heartbeat
 was restarted and has not renewed the owner lease: …`) and, once
 re-establishing ownership has been attempted, `; re-establishment failed: …`.
 It clears when ownership is re-established under a new identity and epoch.
+
+A heartbeat thread that renewed the owner and then exited, while no turn is in
+flight, is left to the next turn, as above: the host does not restart it
+before then, since a thread that keeps dying would otherwise be restarted in a
+loop. Until that turn, health reads `idle_heartbeat_down` (#4295). It is a
+warning, not a fence: turns are admitted, `/health` passes readiness, and the
+`distributed_invocation_owner` check in `/health/detailed` reports `warn`
+with `Invocation owner heartbeat thread is not running while the owner is
+idle; admission restarts it`, followed by the epoch and the heartbeat's state,
+for example `(epoch 1: the heartbeat thread has exited (it raised
+RuntimeError) while the owner holds no work; the next admission restarts
+it)`. The turn that restarts it a lease or more after the identity's last
+accepted renewal pays for a fence that cancels nothing and a re-establishment
+under a new epoch, as above. Those fences are counted apart from fences that
+cancelled turns (see the `FENCED` line above).
+
+The owner's health is one of three states:
+
+| State | Admits turns | `/health` | `distributed_invocation_owner` check |
+|---|---|---|---|
+| `healthy` | yes | passes | `pass` |
+| `idle_heartbeat_down` | yes | passes | `warn` |
+| `self_fenced` | no | 503 | `fail` |
+
+Every agent on a host shares one Stop registry, so `idle_heartbeat_down` turns
+every agent's detailed health `degraded` at once. On a multi-agent host the
+top-level `status` of `/health/detailed` then reads `unhealthy`, because the
+fleet rollup escalates a warning that every agent shares (#4316). The HTTP
+code stays 200 and `/health` still passes readiness. Read the per-agent
+`distributed_invocation_owner` check to tell this warning from a fence.
 
 Server shutdown stops the heartbeat and waits for its thread to exit and close
 its connection. If it has not by the end of the Stop close budget, shutdown

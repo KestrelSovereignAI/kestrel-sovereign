@@ -333,10 +333,11 @@ async def test_a_heartbeat_that_died_while_idle_is_restarted_before_the_next_tur
 
         await asyncio.sleep(_HEALTHY_LEASE_SECONDS + 0.2)
         # Reported once; only new work restarts it, and nothing was held.
+        # Health warns that the idle owner's thread is down (#4295).
         assert len(_exit_reports(caplog)) == 1
         assert not heartbeat.alive
         assert heartbeat.launches == 1
-        assert registry.owner_lifecycle_status == "healthy"
+        assert registry.owner_lifecycle_status == "idle_heartbeat_down"
 
         lapsed_owner_id = registry._owner_id
         turn = asyncio.create_task(agent.run_turn("next-turn"))
@@ -492,7 +493,9 @@ async def test_server_health_reports_a_restart_that_cannot_renew_until_it_does(
             lambda: time.monotonic() - last.started >= _HEALTHY_LEASE_SECONDS
         )
         # Death alone is left to the next turn, which restarts the thread.
-        assert _server_owner_health(agent) == ("healthy", None, True)
+        # Health warns that the idle owner's thread is down, and readiness
+        # still passes (#4295).
+        assert _server_owner_health(agent) == ("idle_heartbeat_down", None, True)
         assert heartbeat.launches == 1
 
         for request_id in ("first-refused-turn", "second-refused-turn"):
