@@ -2025,11 +2025,13 @@ class DistributedInvocationRegistry:
         were already cancelled when its lease was lost; new work never
         inherits that identity: it waits for a fresh owner or is refused.
         Then admission waits for the heartbeat (:meth:`_require_renewing_heartbeat`).
-        A heartbeat that finds an idle owner's lease over while the admission
+        A heartbeat that finds the owner's lease over while the admission
         waits for it, such as a thread restarted a lease or more after the
-        identity's last accepted renewal (#4280, M2), fences an owner that
-        holds nothing. That fence cancelled nothing, so ownership is
-        re-established once for this admission rather than refusing it.
+        identity's last accepted renewal (#4280, M2), fences the owner. When
+        that fence cancelled nothing, ownership is re-established once for
+        this admission rather than refusing it. If the re-established owner
+        is fenced too before the admission is vouched for, the caller's
+        lease check refuses the admission.
         """
 
         for attempt in range(2):

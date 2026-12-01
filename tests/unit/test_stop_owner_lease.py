@@ -41,6 +41,7 @@ from kestrel_sovereign.stop.invocation import (
 )
 from kestrel_sovereign.stop.owner_heartbeat import (
     LEASE_ENDED,
+    LEASE_LAPSED,
     LEASE_MISSING,
     THREAD_NAME,
     OwnerHeartbeat,
@@ -1350,6 +1351,103 @@ async def test_s17_after_an_ended_identity_the_same_thread_renews_the_next_and_a
     agent = _ReplicaAgent(f"did:test:s17-{_suffix()}")
     assert await registry.register(agent, "turn", 1)
     assert not (await store.lease.read(registry._owner_id)).ended
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_an_admission_re_establishes_an_idle_owner_once_then_refuses(
+    stop_database, monkeypatch
+):
+    """rv-4280-4, choice 1: an admission whose owner fenced with nothing
+    cancelled re-establishes ownership once, never twice.
+
+    The heartbeat thread dies while the owner is idle, and the next admission
+    restarts it more than a lease later, so the first identity has lapsed (M2).
+    That fence cancelled nothing: the admission re-establishes ownership under
+    a second identity. That identity's lease row is then lost (S16(b)), and
+    the heartbeat finds it missing before the admission is vouched for. The
+    second pass ends fenced too, so the admission is refused rather than
+    re-establishing a third identity.
+    """
+
+    kill = threading.Event()
+    established = threading.Event()
+    accepted: set[str] = set()
+    lost: set[str] = set()
+    first_owner: list[str] = []
+
+    async def renewal(original, store, owner_id, **kwargs):
+        if kill.is_set():
+            kill.clear()
+            raise _HeartbeatKilled()
+        if (
+            first_owner
+            and owner_id != first_owner[0]
+            and owner_id in accepted
+            and not lost
+        ):
+            # The re-established identity's row is lost before its next
+            # renewal, once the admission has re-established it.
+            assert await asyncio.to_thread(established.wait, 30)
+            lost.add(owner_id)
+            await store.lease_db.execute(
+                "DELETE FROM stop_owner_leases WHERE owner_id = ?", (owner_id,)
+            )
+        outcome = await original(store, owner_id, **kwargs)
+        if not isinstance(outcome, OwnerLeaseOver):
+            accepted.add(owner_id)
+        return outcome
+
+    _patch_heartbeat_renewal(monkeypatch, renewal)
+    database, _store, registry = await stop_database.owner()
+    heartbeat = registry._heartbeat
+    first_owner.append(registry._owner_id)
+    second_owner: list[str] = []
+    reacquire = registry._reacquire_owner_lease
+
+    async def reacquiring() -> None:
+        await reacquire()
+        if second_owner or registry._lease_lost:
+            return
+        second_owner.append(registry._owner_id)
+        established.set()
+        # Hold this loop until the heartbeat publishes the new identity's lease
+        # as over, so the admission's own check sees it, not the relay's.
+        deadline = time.monotonic() + 10
+        while heartbeat.lease_over(registry._owner_id) is None:
+            assert time.monotonic() < deadline
+            time.sleep(0.005)
+
+    registry._reacquire_owner_lease = reacquiring
+
+    kill.set()
+    await _wait_for(lambda: not heartbeat.alive)
+    await asyncio.sleep(_LEASE + 0.2)
+    # Idle, so nothing fenced and nothing restarted it.
+    assert not registry.fences
+    assert heartbeat.launches == 1
+
+    agent = _ReplicaAgent(f"did:test:bounded-reestablish-{_suffix()}")
+    with pytest.raises(InvocationSelfFencedError) as refused:
+        await registry.register(agent, "turn", 1)
+
+    message = str(refused.value)
+    assert message.startswith(
+        "distributed Stop owner lease expired before admission (epoch 2: "
+        "owner lease row is missing"
+    ), message
+    assert heartbeat.launches == 2
+    assert second_owner and second_owner[0] != first_owner[0]
+    assert heartbeat.lease_over(first_owner[0]).over.outcome == LEASE_LAPSED
+    assert heartbeat.lease_over(second_owner[0]).over.outcome == LEASE_MISSING
+    lapse, missing = (reason for _, reason in registry.fences[:2])
+    assert lapse.startswith("owner lease not renewed for "), lapse
+    assert "began a lease or more after its last accepted renewal" in lapse
+    assert missing.startswith("owner lease row is missing"), missing
+    assert await database.fetchone(
+        "SELECT 1 FROM stop_active_invocations WHERE agent_id = ?",
+        (agent.agent_id,),
+    ) is None
 
 
 # --------------------------------------------------------------------------

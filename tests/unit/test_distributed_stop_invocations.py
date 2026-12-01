@@ -1346,36 +1346,40 @@ async def test_idle_registry_starts_a_fresh_owner_lease_for_later_work(tmp_path)
 async def test_single_row_admission_does_not_refresh_owner_wide_lease(
     tmp_path, monkeypatch
 ):
-    """A new row cannot renew older rows that register did not heartbeat."""
+    """A new row cannot renew older rows that register did not heartbeat.
+
+    The insert renews nothing (#4280, M5): every generation's lease runs from
+    the start of the owner's newest accepted renewal. A newer admission half
+    a lease after that renewal leaves the older row's lease where it was, so
+    the owner fences a lease after the renewal, not after the admission.
+    """
 
     from kestrel_sovereign.storage.async_database import AsyncDatabase
 
+    lease = 2 * _HEALTHY_LEASE_SECONDS
     db = await AsyncDatabase.sqlite(str(tmp_path / "owner-wide-lease.db"))
     store = await open_distributed_invocation_store(db)
     await store.ensure_schema()
     registry = DistributedInvocationRegistry(
         store,
         poll_seconds=0.01,
-        owner_lease_seconds=2 * _HEALTHY_LEASE_SECONDS,
+        owner_lease_seconds=lease,
     )
     registry.start()
     agent = _ReplicaAgent("did:test:owner-wide-lease")
     gate = _RenewalGate(monkeypatch)
     try:
         assert await registry.register(agent, "older-turn", 1)
-        older_generation_id = registry._by_local_generation[
-            (id(agent), "older-turn", 1)
-        ]
         # Nothing renews from here on; only admissions touch the rows.
         await gate.close()
-        # Leave exactly one healthy lease of the older row's lease: enough for
-        # the newer admission's insert, which must not refresh it.
-        registry._renewed_at[older_generation_id] = (
-            time.monotonic() - _HEALTHY_LEASE_SECONDS
-        )
+        last = registry._heartbeat.latest_accepted(registry._owner_id)
 
+        await asyncio.sleep(max(0.0, last.started + lease / 2 - time.monotonic()))
         assert await registry.register(agent, "newer-turn", 2)
-        await asyncio.sleep(_PAST_HEALTHY_LEASE_SECONDS)
+        newer_admitted_at = time.monotonic()
+        await asyncio.sleep(max(0.0, last.started + lease + 0.1 - time.monotonic()))
+        # Past the lease from the renewal, still inside one from the admission.
+        assert time.monotonic() - newer_admitted_at < lease
 
         with pytest.raises(InvocationSelfFencedError):
             await registry.register(agent, "third-turn", 3)

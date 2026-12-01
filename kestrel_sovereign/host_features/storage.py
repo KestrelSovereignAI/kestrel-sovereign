@@ -728,8 +728,11 @@ def prepare_host_database(
 def stop_owner_lease_database_path(host_database: Path) -> Path:
     """The Stop owner lease file that belongs to ``host_database`` (#4280).
 
-    It is in the host database's directory and named after it, so two host
-    databases in one directory never share a lease file. No filesystem I/O.
+    It is in the host database's directory and named after the host
+    database's stem: ``host-features.db`` has
+    ``host-features-stop-owner-leases.db``. Two host databases in one
+    directory share a lease file only if they share a stem; every row is one
+    owner identity's, so a shared file confuses no owner. No filesystem I/O.
     """
 
     host_database = absolute_without_following_leaf(Path(host_database))
