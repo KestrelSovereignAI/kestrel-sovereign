@@ -987,11 +987,12 @@ The owner's health is one of three states:
 | `self_fenced` | no | 503 | `fail` |
 
 Every agent on a host shares one Stop registry, so `idle_heartbeat_down` turns
-every agent's detailed health `degraded` at once. On a multi-agent host the
-top-level `status` of `/health/detailed` then reads `unhealthy`, because the
-fleet rollup escalates a warning that every agent shares (#4316). The HTTP
-code stays 200 and `/health` still passes readiness. Read the per-agent
-`distributed_invocation_owner` check to tell this warning from a fence.
+every agent's detailed health `degraded` at once. The fleet rollup reports the
+worst agent's state, so on a multi-agent host the top-level `status` of
+`/health/detailed` reads `degraded` too: a warning that every agent shares
+stays a warning (#4316). In this case the HTTP code stays 200 and `/health`
+still passes readiness. Read the per-agent `distributed_invocation_owner`
+check to tell this warning from a fence.
 
 Server shutdown stops the heartbeat and waits for its thread to exit and close
 its connection. If it has not by the end of the Stop close budget, shutdown

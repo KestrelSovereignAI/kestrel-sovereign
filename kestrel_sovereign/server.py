@@ -5737,24 +5737,26 @@ async def _fleet_agent_health_results(agents) -> list:
 
 
 def _roll_up_fleet_status(agent_statuses: list) -> str:
-    """Three-state rollup over a managed fleet's per-agent statuses (#2698).
+    """Three-state rollup over a managed fleet's per-agent statuses: the worst
+    agent's state wins (#2698, #4316).
 
+    - ``unhealthy`` when any managed agent is unhealthy, or none is managed.
+    - ``degraded`` when no agent is unhealthy and at least one is degraded.
     - ``healthy`` only when every managed agent is healthy.
-    - ``unhealthy`` only when zero managed agents are healthy.
-    - ``degraded`` otherwise (some healthy, some not — a partial outage).
 
-    This mirrors the single-agent path's warn/fail -> degraded/unhealthy
-    semantics so a partial fleet outage is surfaced at the top level rather than
-    masked by one healthy peer.
+    A warning that every agent shares, such as the Stop owner's
+    ``idle_heartbeat_down``, stays a warning: an all-``degraded`` fleet reads
+    ``degraded``, not ``unhealthy``. One healthy peer cannot mask an agent's
+    failure either. A status other than these three counts as ``unhealthy``,
+    so an unrecognised state fails closed.
     """
     if not agent_statuses:
         return "unhealthy"
-    healthy = sum(1 for status in agent_statuses if status == "healthy")
-    if healthy == len(agent_statuses):
-        return "healthy"
-    if healthy == 0:
+    if any(status not in ("healthy", "degraded") for status in agent_statuses):
         return "unhealthy"
-    return "degraded"
+    if "degraded" in agent_statuses:
+        return "degraded"
+    return "healthy"
 
 
 @app.get("/health/detailed")
