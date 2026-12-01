@@ -955,6 +955,16 @@ async def test_s9_a_wall_clock_jump_with_a_stop_declaring_first_fences_as_declar
         assert await peer.reap_expired((generation_id,), lease_seconds=lease) == (
             generation_id,
         )
+        # The declaration moved the generation to the unresolved ledger. Read
+        # it now, while the renewal is parked and the turn cannot end: once
+        # the fence cancels the turn, the owner's own completion settlement
+        # deletes the unresolved row, so a read after the fence races it.
+        assert await _row_owner(
+            database, generation_id, "stop_unresolved_invocations"
+        ) == owner_id
+        assert await _row_owner(
+            database, generation_id, "stop_active_invocations"
+        ) is None
         gate.open()
         opened_at = time.monotonic()
 
@@ -963,9 +973,10 @@ async def test_s9_a_wall_clock_jump_with_a_stop_declaring_first_fences_as_declar
         assert registry.fences[0][0] - opened_at < _PROMPT
         assert _fence_reason(registry).startswith("owner lease was declared ended")
         assert re.search(_GAPS, _fence_reason(registry))
+        # Nothing put the generation back.
         assert await _row_owner(
-            database, generation_id, "stop_unresolved_invocations"
-        ) == owner_id
+            database, generation_id, "stop_active_invocations"
+        ) is None
     finally:
         gate.open()
         await _finish(agent, turn)
@@ -1236,6 +1247,11 @@ async def test_s21_an_old_reaper_retiring_a_live_generation_fences_the_owner_and
     old_reaper_database = await stop_database.open()
     try:
         started = time.monotonic()
+        # ``_main_reap`` is True only when main's INSERT moved the row into
+        # the unresolved ledger and its DELETE removed it from active, in one
+        # transaction. That is the evidence of the move: the owner's renewal
+        # sees it at once, and its completion settlement then deletes the
+        # unresolved row, so a later read of that row races the owner.
         while not await _main_reap(
             old_reaper_database, generation_id, lease_seconds=_LEASE
         ):
@@ -1248,7 +1264,8 @@ async def test_s21_an_old_reaper_retiring_a_live_generation_fences_the_owner_and
             "durable generation was lost: the owner heartbeat's renewal found "
             "it removed"
         )
-        assert await _row_owner(database, generation_id, "stop_unresolved_invocations")
+        # Nothing put the generation back.
+        assert await _row_owner(database, generation_id, "stop_active_invocations") is None
     finally:
         await _finish(agent, turn)
 
