@@ -1881,8 +1881,9 @@ def test_healthy_fleet_with_unavailable_scheduler_identity_fails_readiness():
     assert "identity database" not in detailed.text
 
 
-def test_detailed_health_fleet_mixed_failure_is_degraded():
-    """Some healthy + some not rolls up to degraded, with per-agent detail."""
+def test_detailed_health_fleet_one_unhealthy_agent_is_unhealthy():
+    """One unhealthy agent rolls the fleet up to unhealthy beside a healthy
+    peer, with per-agent detail: the worst state wins (#4316)."""
     from server import app
 
     @asynccontextmanager
@@ -1918,13 +1919,14 @@ def test_detailed_health_fleet_mixed_failure_is_degraded():
 
     assert response.status_code == 200
     body = response.json()
-    assert body["status"] == "degraded"
+    assert body["status"] == "unhealthy"
     assert body["agents"]["Emma"]["status"] == "healthy"
     assert body["agents"]["Nellie"]["status"] == "unhealthy"
 
 
-def test_detailed_health_fleet_all_failing_is_unhealthy():
-    """Zero healthy managed agents rolls up to unhealthy."""
+def test_detailed_health_fleet_unhealthy_beside_degraded_is_unhealthy():
+    """An unhealthy agent rolls the fleet up to unhealthy, even beside a
+    degraded one."""
     from server import app
 
     @asynccontextmanager
@@ -1958,6 +1960,103 @@ def test_detailed_health_fleet_all_failing_is_unhealthy():
 
     assert response.status_code == 200
     assert response.json()["status"] == "unhealthy"
+
+
+@pytest.mark.parametrize(
+    ("statuses", "expected"),
+    [
+        pytest.param(["healthy", "healthy"], "healthy", id="all-healthy"),
+        pytest.param(["degraded", "degraded"], "degraded", id="all-degraded"),
+        pytest.param(
+            ["healthy", "degraded"], "degraded", id="mixed-healthy-and-degraded"
+        ),
+        pytest.param(
+            ["healthy", "degraded", "unhealthy"], "unhealthy", id="one-unhealthy"
+        ),
+        pytest.param([], "unhealthy", id="none-managed"),
+        # A status the rollup does not know fails closed.
+        pytest.param(
+            ["healthy", "restricted"], "unhealthy", id="unrecognised-status"
+        ),
+    ],
+)
+def test_fleet_rollup_reports_the_worst_agent_state(statuses, expected):
+    """The worst agent's state wins: a warning every agent shares stays a
+    warning rather than reading as a fleet outage (#4316)."""
+    from kestrel_sovereign.server import _roll_up_fleet_status
+
+    assert _roll_up_fleet_status(statuses) == expected
+
+
+def test_detailed_health_fleet_sharing_an_idle_heartbeat_down_owner_is_degraded():
+    """Every agent on a host shares one Stop registry, so
+    ``idle_heartbeat_down`` turns every agent ``degraded`` at once. The fleet's
+    top-level status reads ``degraded``, not ``unhealthy`` (#4316)."""
+    from server import app
+
+    from kestrel_sovereign.stop.invocation import OwnerFenceCounts
+
+    @asynccontextmanager
+    async def noop_lifespan(_app):
+        yield
+
+    reason = (
+        "epoch 1: the heartbeat thread has exited (it raised RuntimeError) "
+        "while the owner holds no work; the next admission restarts it"
+    )
+    shared_registry = SimpleNamespace(
+        owner_lifecycle_status="idle_heartbeat_down",
+        owner_fence_reason=None,
+        owner_heartbeat_down_reason=reason,
+        owner_fence_counts=OwnerFenceCounts(cancelled_work=0, cancelled_nothing=0),
+    )
+
+    def fleet_agent():
+        health_feature = type("HealthFeature", (), {})()
+        health_feature.get_latest = AsyncMock(
+            return_value={"status": "healthy", "checks": []}
+        )
+        return SimpleNamespace(
+            features={"HealthFeature": health_feature},
+            _distributed_invocation_registry=shared_registry,
+        )
+
+    original_lifespan = app.router.lifespan_context
+    original_agent = getattr(app.state, "agent", None)
+    original_manager = getattr(app.state, "agent_manager", None)
+
+    manager = MagicMock()
+    manager.list_agents.return_value = {
+        "Emma": fleet_agent(),
+        "Nellie": fleet_agent(),
+    }
+
+    try:
+        app.router.lifespan_context = noop_lifespan
+        app.state.agent = None
+        app.state.agent_manager = manager
+        with patch.dict("os.environ", {"KESTREL_API_KEY": "test-key"}):
+            with TestClient(app, client=("203.0.113.10", 55000)) as client:
+                public = client.get("/health")
+                response = client.get(
+                    "/health/detailed",
+                    headers={"X-API-Key": "test-key"},
+                )
+    finally:
+        app.router.lifespan_context = original_lifespan
+        app.state.agent = original_agent
+        app.state.agent_manager = original_manager
+
+    assert public.status_code == 200
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "degraded"
+    for name in ("Emma", "Nellie"):
+        assert body["agents"][name]["status"] == "degraded"
+        assert [
+            (check["name"], check["status"])
+            for check in body["agents"][name]["checks"]
+        ] == [("distributed_invocation_owner", "warn")]
 
 
 def test_detailed_health_no_agents_reports_no_agent_available():
