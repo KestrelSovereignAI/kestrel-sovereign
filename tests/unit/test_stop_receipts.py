@@ -577,7 +577,9 @@ async def test_initialize_and_shutdown_host_owned_receipt_store(
 
     path = tmp_path / "host-stop-receipts.db"
     monkeypatch.setattr(storage, "prepare_host_database", lambda: path)
-    monkeypatch.setattr(storage, "validate_sqlite_family_private", lambda _path: None)
+    monkeypatch.setattr(
+        storage, "validate_sqlite_family_private", lambda _path, **_label: None
+    )
     app = FastAPI()
 
     await server._initialize_stop_receipts(app)

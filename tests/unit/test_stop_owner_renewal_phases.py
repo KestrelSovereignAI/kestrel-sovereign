@@ -20,9 +20,11 @@ import pytest
 
 from kestrel_sovereign.stop import (
     DistributedInvocationRegistry,
-    DistributedInvocationStore,
 )
 from kestrel_sovereign.stop import invocation as invocation_module
+from kestrel_sovereign.stop.invocation import open_distributed_invocation_store
+from kestrel_sovereign.host_features.storage import stop_owner_lease_database_path
+from kestrel_sovereign.agent.invocation import InvocationSelfFencedError
 from kestrel_sovereign.stop.owner_heartbeat import (
     PHASE_OPEN,
     PHASE_SLOT_WAIT,
@@ -36,6 +38,7 @@ from tests.unit.test_distributed_stop_invocations import (
     _HEALTHY_LEASE_SECONDS,
     _ReplicaAgent,
     _first_owner_fence,
+    _open_sqlite_stop_store,
     _wait_for,
 )
 
@@ -46,9 +49,9 @@ _IN_PHASE = r"in flight for [0-9.]+ s, ([0-9.]+) s of it in {phase}\b"
 
 
 async def _registry(path):
-    db = await AsyncDatabase.sqlite(str(path))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    # The registry's close closes the store's lease file; a failure before
+    # the registry exists closes it here.
+    db, store = await _open_sqlite_stop_store(path)
     registry = DistributedInvocationRegistry(
         store, poll_seconds=_POLL_SECONDS, owner_lease_seconds=_HEALTHY_LEASE_SECONDS
     )
@@ -56,20 +59,28 @@ async def _registry(path):
 
 
 async def _admit_and_start(registry, agent_id: str, turn_id: str) -> str:
-    """Admit one generation, start the heartbeat and wait for its first renewal."""
+    """Start the heartbeat, admit one generation and wait for a renewal of it.
+
+    Admission waits for the identity's first accepted renewal (#4280, L1a).
+    """
 
     agent = _ReplicaAgent(agent_id)
-    assert await registry.register(agent, turn_id, 1)
     registry.start()
-    await _wait_for(lambda: registry._heartbeat.latest_renewed() is not None)
-    return registry._by_local_generation[(id(agent), turn_id, 1)]
+    assert await registry.register(agent, turn_id, 1)
+    generation_id = registry._by_local_generation[(id(agent), turn_id, 1)]
+    await _wait_for(
+        lambda: generation_id
+        in registry._heartbeat.latest_renewed().poll.live_generation_ids
+    )
+    return generation_id
 
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(60)
 async def test_fence_reason_names_slot_wait(tmp_path, caplog):
-    """A second connection holding SQLite's writer slot past the lease fences
-    the owner with its renewal named as waiting in ``slot_wait``."""
+    """A second connection holding the lease file's writer slot past the
+    lease fences the owner with its renewal named as waiting in
+    ``slot_wait`` (#4280: the slot is the lease file's, not the host's)."""
 
     caplog.set_level(logging.WARNING)
     path = tmp_path / "slot-wait.db"
@@ -78,7 +89,10 @@ async def test_fence_reason_names_slot_wait(tmp_path, caplog):
     try:
         await _admit_and_start(registry, "did:test:slot-wait", "slot-wait-turn")
         holder = sqlite3.connect(
-            str(path), isolation_level=None, timeout=10, check_same_thread=False
+            str(stop_owner_lease_database_path(path)),
+            isolation_level=None,
+            timeout=10,
+            check_same_thread=False,
         )
         holder.execute("BEGIN IMMEDIATE")
 
@@ -102,7 +116,7 @@ async def test_fence_reason_names_slot_wait(tmp_path, caplog):
         holder = None
         phases = re.compile(
             r"Its phases: slot_wait ([0-9.]+) s, write [0-9.]+ s, "
-            r"inventory [0-9.]+ s, commit [0-9.]+ s$"
+            r"commit [0-9.]+ s, inventory [0-9.]+ s$"
         )
 
         def waited_a_lease_for_the_slot() -> bool:
@@ -155,8 +169,9 @@ async def test_fence_reason_names_commit(tmp_path, caplog, monkeypatch):
 @pytest.mark.dual_backend
 @pytest.mark.timeout(60)
 async def test_fence_reason_names_write_on_row_lock(db_backend, caplog):
-    """On PostgreSQL a row lock on one of the owner's rows holds the renewal's
-    UPDATE, which is its ``write`` phase."""
+    """On PostgreSQL a lock on the owner's lease row holds the renewal's
+    UPDATE, which is its ``write`` phase (#4280: no generation row is
+    renewed any more, so only the lease row's lock can hold it)."""
 
     if db_backend.backend_type != "postgres":
         pytest.skip(
@@ -166,14 +181,14 @@ async def test_fence_reason_names_write_on_row_lock(db_backend, caplog):
     import asyncpg
 
     caplog.set_level(logging.WARNING)
-    store = DistributedInvocationStore(AsyncDatabase(db_backend))
+    store = await open_distributed_invocation_store(AsyncDatabase(db_backend))
     await store.ensure_schema()
     registry = DistributedInvocationRegistry(
         store, poll_seconds=_POLL_SECONDS, owner_lease_seconds=_HEALTHY_LEASE_SECONDS
     )
     holder = transaction = None
     try:
-        generation_id = await _admit_and_start(
+        await _admit_and_start(
             registry, f"did:test:row-lock-{uuid4().hex}", "row-locked-turn"
         )
         args, kwargs = db_backend.independent_connection_recipe()
@@ -181,9 +196,8 @@ async def test_fence_reason_names_write_on_row_lock(db_backend, caplog):
         transaction = holder.transaction()
         await transaction.start()
         await holder.execute(
-            "SELECT 1 FROM stop_active_invocations WHERE generation_id = $1 "
-            "FOR UPDATE",
-            generation_id,
+            "SELECT 1 FROM stop_owner_leases WHERE owner_id = $1 FOR UPDATE",
+            registry._owner_id,
         )
 
         message = await _first_owner_fence(caplog)
@@ -227,20 +241,22 @@ async def test_fence_reason_names_open_while_postgres_connects(
         return await original_connect(pool)
 
     monkeypatch.setattr(asyncpg.pool.Pool, "_get_new_connection", delayed_connect)
-    store = DistributedInvocationStore(AsyncDatabase(db_backend))
+    store = await open_distributed_invocation_store(AsyncDatabase(db_backend))
     await store.ensure_schema()
     registry = DistributedInvocationRegistry(
         store, poll_seconds=_POLL_SECONDS, owner_lease_seconds=_HEALTHY_LEASE_SECONDS
     )
     try:
         agent = _ReplicaAgent(f"did:test:pg-connect-{uuid4().hex}")
-        assert await registry.register(agent, "connecting-turn", 1)
         block.set()
         registry.start()
         await _wait_for(connecting.is_set)
 
-        message = await _first_owner_fence(caplog)
-
+        # The identity has no accepted renewal: admission waits a lease for
+        # it, then is refused naming the attempt in ``open`` (#4280, L1a).
+        with pytest.raises(InvocationSelfFencedError) as refused:
+            await registry.register(agent, "connecting-turn", 1)
+        message = str(refused.value)
         in_open = re.search(_IN_PHASE.format(phase=PHASE_OPEN), message)
         assert in_open is not None, message
         assert float(in_open.group(1)) >= _HEALTHY_LEASE_SECONDS, message
@@ -249,7 +265,7 @@ async def test_fence_reason_names_open_while_postgres_connects(
         release.set()
         phases = re.compile(
             r"Its phases: open ([0-9.]+) s, write [0-9.]+ s, "
-            r"inventory [0-9.]+ s, commit [0-9.]+ s$"
+            r"commit [0-9.]+ s, inventory [0-9.]+ s$"
         )
 
         def connected_after_a_lease_in_open() -> bool:
@@ -283,6 +299,7 @@ async def test_fence_line_reports_observation_gap(tmp_path, caplog, monkeypatch)
     db, registry = await _registry(tmp_path / "observation-gap.db")
     agent = _ReplicaAgent("did:test:observation-gap")
     try:
+        registry.start()
         assert await registry.register(agent, "observed-turn", 1)
         clock = _Clock(time.monotonic())
         with monkeypatch.context() as patched:

@@ -48,23 +48,35 @@ new work and raises it at close, as when the relay renewed. Any other error is
 retried, and the lease is judged only against the last successful renewal, so
 a run of them fences once one lease has passed since it.
 
-One coupling remains, in the database rather than the loop. A renewal is a
-write, so a Stop-store write transaction that the server's loop holds open
-across a stall (SQLite's database write lock, or a PostgreSQL row lock on one
-of this owner's rows) holds the renewal back until that transaction ends.
+The renewal is one statement on the owner's own row of ``stop_owner_leases``
+(#4280). On SQLite that table is alone in its own file, so a renewal never
+waits for the host database's writer slot; on PostgreSQL it is in the Stop
+database and touches no generation row. Only the lease row's own writers, and
+the volume's write latency, can hold it back.
 
-So a renewal names where its time goes (#4081). The attempt in flight is in
+A renewal names where its time goes (#4081). The attempt in flight is in
 one phase at a time, each lasting until the next is entered: ``open`` from the
-start of an attempt that opens its connection, then the phases its renewal
+start of an attempt that opens its connections, then the phases its renewal
 enters (:meth:`OwnerHeartbeat.enter_phase`). On SQLite those are ``slot_wait``
-until ``BEGIN IMMEDIATE`` returns with the writer slot, ``write``,
-``inventory`` and ``commit``. On PostgreSQL the renewal names ``open`` until
-its transaction holds a connection: the heartbeat's pool connects only when a
-transaction first asks it for a connection, and connects again after losing
-one. Then ``write`` (a row-lock wait is inside it), ``inventory`` and
-``commit``. A fence reason names the phase the attempt in flight is in and how
-long it has been in it, and an attempt that takes a quarter of the lease or
-more logs every phase's duration once it finishes.
+until ``BEGIN IMMEDIATE`` returns with the lease file's writer slot,
+``write``, ``commit`` and then ``inventory``, the read of the owner's
+generations after the lease statement committed. On PostgreSQL the renewal
+names ``open`` until its transaction holds a connection: the heartbeat's pool
+connects only when a transaction first asks it for a connection, and connects
+again after losing one. Then ``write`` (a wait for the lease row's lock is
+inside it), ``commit`` and ``inventory``. A fence reason names the phase the
+attempt in flight is in and how long it has been in it, and an attempt that
+takes a quarter of the lease or more logs every phase's duration once it
+finishes.
+
+An identity's lease can be over (#4280): declared ended by a peer, its row
+missing, or lapsed, when the heartbeat's next attempt begins a lease or more
+after the identity's last accepted renewal. None of these is a failure or
+control. The heartbeat issues nothing further for that identity, publishes the
+outcome for the registry to fence on, and keeps running for the next identity.
+What the heartbeat knows of each identity (its newest accepted renewal, and
+whether its lease is over) is kept on the heartbeat, not on its thread, so a
+restarted thread keeps it.
 """
 
 from __future__ import annotations
@@ -104,6 +116,12 @@ RENEWAL_PHASES = frozenset(
 # A finished attempt that took this fraction of the lease or more logs a
 # warning naming every phase's duration.
 _SLOW_RENEWAL_LEASE_FRACTION = 0.25
+
+# How an identity's lease can be over (#4280).
+LEASE_ENDED = "ended"
+LEASE_MISSING = "missing"
+LEASE_LAPSED = "lapsed"
+LEASE_OVER_OUTCOMES = frozenset({LEASE_ENDED, LEASE_MISSING, LEASE_LAPSED})
 
 DatabaseOpener = Callable[[], AsyncContextManager[Any]]
 Renewal = Callable[[Any, str], Awaitable[Any]]
@@ -179,17 +197,79 @@ def independent_database_opener(database: Any) -> DatabaseOpener:
     )
 
 
+def heartbeat_database_opener(stop_database: Any, lease_database: Any) -> DatabaseOpener:
+    """Open the heartbeat's own connections to the lease store and Stop database.
+
+    Returns a factory for an async context manager that yields
+    :class:`HeartbeatDatabases` on whichever event loop enters it, and closes
+    every connection it opened on exit (#4280). When ``lease_database`` is
+    ``stop_database`` (the lease table lives in the PostgreSQL Stop database)
+    one connection serves both. Otherwise the lease file and the Stop database
+    each get a connection of their own, and nothing else uses either.
+    """
+
+    open_stop = independent_database_opener(stop_database)
+    if lease_database is stop_database:
+
+        @asynccontextmanager
+        async def open_shared() -> AsyncIterator[HeartbeatDatabases]:
+            async with open_stop() as database:
+                yield HeartbeatDatabases(lease=database, stop=database)
+
+        return open_shared
+
+    open_lease = independent_database_opener(lease_database)
+
+    @asynccontextmanager
+    async def open_both() -> AsyncIterator[HeartbeatDatabases]:
+        async with open_lease() as lease, open_stop() as stop:
+            yield HeartbeatDatabases(lease=lease, stop=stop)
+
+    return open_both
+
+
+@dataclass(frozen=True, slots=True)
+class HeartbeatDatabases:
+    """The heartbeat's own connections (#4280).
+
+    ``lease`` holds ``stop_owner_leases``; ``stop`` is the Stop database the
+    owner's generations are read from. They are one connection when the
+    lease table is in the Stop database (PostgreSQL), two otherwise.
+    """
+
+    lease: Any
+    stop: Any
+
+
+@dataclass(frozen=True, slots=True)
+class OwnerLeaseOver:
+    """A renewal attempt that found its owner identity's lease over (#4280).
+
+    ``outcome`` is :data:`LEASE_ENDED`, :data:`LEASE_MISSING` or
+    :data:`LEASE_LAPSED`; ``reason`` is the fence reason it gives.
+    """
+
+    outcome: str
+    reason: str
+
+    def __post_init__(self) -> None:
+        if self.outcome not in LEASE_OVER_OUTCOMES:
+            raise ValueError(f"unknown owner lease outcome {self.outcome!r}")
+
+
 @dataclass(frozen=True, slots=True)
 class OwnerRenewal:
     """One finished renewal attempt for one owner identity.
 
-    ``started`` is ``time.monotonic()`` before the renewal's transaction
-    began, so it is no later than the heartbeat it wrote. ``poll`` is the
-    owner's renewed inventory, or ``None`` when the attempt failed with
-    ``failure`` (the exception's type name). ``control`` is the original
+    ``started`` is ``time.monotonic()`` before the renewal issued its lease
+    statement, so it is no later than the ``renewed_at`` that statement wrote.
+    ``poll`` is the owner's inventory, or ``None`` when the attempt failed
+    with ``failure`` (the exception's type name). ``control`` is the original
     exception when it carried execution control; the heartbeat attempts no
-    renewal after such an attempt. ``phases`` is each phase the attempt
-    entered, in order, with the seconds it spent there.
+    renewal after such an attempt. ``over`` is set when the attempt found the
+    identity's lease over (#4280), and then neither ``poll`` nor ``failure``
+    is. ``phases`` is each phase the attempt entered, in order, with the
+    seconds it spent there.
     """
 
     owner_id: str
@@ -199,6 +279,14 @@ class OwnerRenewal:
     failure: str | None
     control: BaseException | None = None
     phases: tuple[tuple[str, float], ...] = ()
+    over: OwnerLeaseOver | None = None
+
+    @property
+    def accepted(self) -> bool:
+        """Whether the renewal returned: its lease statement committed and the
+        inventory was read after it (#4280, L4)."""
+
+        return self.failure is None and self.control is None and self.over is None
 
 
 class OwnerHeartbeat:
@@ -208,8 +296,11 @@ class OwnerHeartbeat:
     the registry's loop; the rest of the work happens on the thread.
 
     ``lease_seconds`` is the owner lease the renewals keep. With it, an
-    attempt that takes a quarter of it or more logs a warning naming every
-    phase's duration; without it, none does.
+    attempt that begins a lease or more after its identity's last accepted
+    renewal issues nothing and publishes that identity's lease as lapsed
+    (#4280, M2), and an attempt that takes a quarter of it or more logs a
+    warning naming every phase's duration. Without it, neither happens: the
+    registry always passes it.
     """
 
     def __init__(
@@ -239,6 +330,11 @@ class OwnerHeartbeat:
         self._phases: list[_PhaseMark] = []
         self._latest: OwnerRenewal | None = None
         self._latest_renewed: OwnerRenewal | None = None
+        # Per owner identity, on the heartbeat rather than its thread, so a
+        # restart keeps them (#4280): the newest accepted renewal, and the
+        # attempt that found the identity's lease over.
+        self._accepted: dict[str, OwnerRenewal] = {}
+        self._over: dict[str, OwnerRenewal] = {}
         # The type name of an exception a heartbeat connection's close
         # raised: that connection may still be open, so it stays owned.
         self._connection_failure: str | None = None
@@ -405,6 +501,22 @@ class OwnerHeartbeat:
         with self._lock:
             return self._latest_renewed
 
+    def latest_accepted(self, owner_id: str) -> OwnerRenewal | None:
+        """The newest accepted renewal of ``owner_id``, by any thread (#4280).
+
+        ``None`` until that identity's first accepted renewal: its lease row
+        statement committed and its inventory was read.
+        """
+
+        with self._lock:
+            return self._accepted.get(owner_id)
+
+    def lease_over(self, owner_id: str) -> OwnerRenewal | None:
+        """The attempt that found ``owner_id``'s lease over, or ``None``."""
+
+        with self._lock:
+            return self._over.get(owner_id)
+
     def describe(self, now: float, lease_seconds: float) -> str:
         """Name what the heartbeat is doing, for a fence reason.
 
@@ -451,6 +563,11 @@ class OwnerHeartbeat:
             return (
                 f"its last renewal raised execution control ({latest.failure}), "
                 "which is never retried"
+            )
+        if latest.over is not None:
+            return (
+                f"its last attempt found the owner lease {latest.over.outcome}, "
+                "so it renews nothing more for that identity"
             )
         if launched_at is not None and latest.started < launched_at:
             return (
@@ -579,14 +696,55 @@ class OwnerHeartbeat:
                     # thread or one ensure_running() starts after it.
                     halted = latest is not None and latest.control is not None
                     owner_id = self._owner_id
+                    # Read before any statement is issued (#4280, M1).
                     started = time.monotonic()
-                    if not halted:
+                    # An identity whose lease is over gets nothing further;
+                    # the thread waits for the next identity (#4280).
+                    over = owner_id in self._over
+                    accepted = self._accepted.get(owner_id)
+                    lapsed = (
+                        not halted
+                        and not over
+                        and accepted is not None
+                        and self._lease_seconds is not None
+                        and started - accepted.started >= self._lease_seconds
+                    )
+                    attempt = not halted and not over and not lapsed
+                    if attempt:
                         self._in_flight = (owner_id, started)
                         self._phases = (
                             [(PHASE_OPEN, started)] if database is None else []
                         )
-                if not halted:
-                    poll = failure = control = None
+                    # This thread's own newest attempt at that identity, if
+                    # it failed without control, is why it lapsed (#4280).
+                    failed = (
+                        latest.failure
+                        if lapsed
+                        and latest is not None
+                        and latest.owner_id == owner_id
+                        and latest.failure is not None
+                        and latest.control is None
+                        and self._launched_at is not None
+                        and latest.started >= self._launched_at
+                        else None
+                    )
+                if lapsed:
+                    # M2: no statement once the identity's last accepted
+                    # renewal began a lease or more before this attempt.
+                    reason = (
+                        f"owner lease not renewed for "
+                        f"{started - accepted.started:.1f} s (lease is "
+                        f"{self._lease_seconds:.1f} s): the heartbeat's next "
+                        "attempt began a lease or more after its last "
+                        "accepted renewal, so it renewed nothing"
+                    )
+                    if failed is not None:
+                        reason += f"; its last renewal failed ({failed})"
+                    self._publish_over(
+                        owner_id, started, OwnerLeaseOver(LEASE_LAPSED, reason)
+                    )
+                elif attempt:
+                    poll = failure = control = over_found = None
                     try:
                         if database is None:
                             # ``open`` lasts until the renewal names its
@@ -595,6 +753,8 @@ class OwnerHeartbeat:
                                 self._open_database()
                             )
                         poll = await self._renew(database, owner_id)
+                        if isinstance(poll, OwnerLeaseOver):
+                            over_found, poll = poll, None
                     except BaseException as error:
                         if is_execution_control_error(error):
                             control = error
@@ -619,7 +779,7 @@ class OwnerHeartbeat:
                             )
                         failing = True
                     else:
-                        if failing:
+                        if failing and over_found is None:
                             logger.warning(
                                 "Distributed Stop owner heartbeat renews the "
                                 "owner lease again"
@@ -635,12 +795,18 @@ class OwnerHeartbeat:
                             failure,
                             control,
                             _phase_durations(self._phases, finished),
+                            over_found,
                         )
                         self._in_flight = None
                         self._phases = []
                         self._latest = renewal
-                        if failure is None:
+                        if renewal.accepted:
                             self._latest_renewed = renewal
+                            self._accepted[owner_id] = renewal
+                        elif over_found is not None:
+                            self._over[owner_id] = renewal
+                    if over_found is not None:
+                        _log_over(renewal)
                     self._warn_if_slow(renewal)
                     if control is not None and not isinstance(control, Exception):
                         # Published first, so the registry still retains it.
@@ -660,6 +826,19 @@ class OwnerHeartbeat:
                 with self._lock:
                     self._loop = None
                     self._wake = None
+
+    def _publish_over(
+        self, owner_id: str, started: float, over: OwnerLeaseOver
+    ) -> None:
+        """Record an attempt that issued nothing because the lease is over."""
+
+        with self._lock:
+            renewal = OwnerRenewal(
+                owner_id, started, time.monotonic(), None, None, over=over
+            )
+            self._latest = renewal
+            self._over[owner_id] = renewal
+        _log_over(renewal)
 
     def _warn_if_slow(self, renewal: OwnerRenewal) -> None:
         """Log one warning for a finished attempt that took a quarter lease."""
@@ -682,6 +861,17 @@ class OwnerHeartbeat:
             outcome,
             phases or "none named",
         )
+
+
+def _log_over(renewal: OwnerRenewal) -> None:
+    """Log, once per identity, that its lease is over and why."""
+
+    logger.warning(
+        "Distributed Stop owner lease is %s (%s); the heartbeat renews nothing "
+        "more for that identity and the registry fences on it",
+        renewal.over.outcome,
+        renewal.over.reason,
+    )
 
 
 def _phase_durations(
@@ -708,14 +898,20 @@ async def _wait_for_exit(thread: threading.Thread, timeout: float) -> None:
 
 
 __all__ = [
+    "LEASE_ENDED",
+    "LEASE_LAPSED",
+    "LEASE_MISSING",
     "PHASE_COMMIT",
     "PHASE_INVENTORY",
     "PHASE_OPEN",
     "PHASE_SLOT_WAIT",
     "PHASE_WRITE",
     "RENEWAL_PHASES",
+    "HeartbeatDatabases",
     "OwnerHeartbeat",
+    "OwnerLeaseOver",
     "OwnerRenewal",
     "PhaseReporter",
+    "heartbeat_database_opener",
     "independent_database_opener",
 ]

@@ -1,0 +1,1966 @@
+"""The Distributed Stop owner lease in a table of its own (#4280).
+
+Before #4280 the owner lease was ``heartbeat_at`` on every generation row,
+renewed inside a write transaction on the host database. A renewal that waited
+for that file's writer slot behind ordinary work let the lease lapse and
+cancelled every in-flight turn on the host (six fences, 2026-11-16 to 11-28,
+each with 0.8 to 2.1 s in ``slot_wait``). The lease is now one row per owner
+identity in ``stop_owner_leases``: alone in its own file on SQLite, in the Stop
+database on PostgreSQL. These are the regressions S1 to S21 the issue names;
+S11 is ``test_stop_owner_renewal_phases.py``. Every case runs on both backends
+unless it is marked SQLite.
+"""
+
+import asyncio
+import os
+import re
+import sqlite3
+import stat
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import MagicMock
+from uuid import uuid4
+
+import pytest
+
+from kestrel_sovereign.agent.invocation import InvocationSelfFencedError
+from kestrel_sovereign.host_features.storage import (
+    prepare_host_database,
+    stop_owner_lease_database_path,
+)
+from kestrel_sovereign.stop import (
+    DistributedInvocationRegistry,
+    DistributedInvocationStore,
+    StopDisposition,
+)
+from kestrel_sovereign.stop import invocation as invocation_module
+from kestrel_sovereign.stop.invocation import (
+    StopOwnerLeaseStore,
+    open_distributed_invocation_store,
+)
+from kestrel_sovereign.stop.owner_heartbeat import (
+    LEASE_ENDED,
+    LEASE_LAPSED,
+    LEASE_MISSING,
+    THREAD_NAME,
+    OwnerHeartbeat,
+    OwnerLeaseOver,
+    heartbeat_database_opener,
+)
+from kestrel_sovereign.storage.async_database import AsyncDatabase
+from kestrel_sovereign.storage.database_clock import (
+    database_backend_type,
+    database_clock,
+    database_lease_cutoff_sql,
+    database_now_sql,
+    database_timestamp_text,
+)
+from tests.unit.test_distributed_stop_invocations import (
+    _HEALTHY_LEASE_SECONDS,
+    _RenewalGate,
+    _ReplicaAgent,
+    _SelfFencingReplicaAgent,
+    _patch_heartbeat_renewal,
+    _record_fences,
+    _stop_relay,
+    _wait_for,
+)
+from tests.utils.postgres_schema import postgres_test_url
+
+_LEASE = _HEALTHY_LEASE_SECONDS
+_POLL = 0.02
+# How late a fence or a delivery may be noticed: the relay looks every poll,
+# and a loaded runner adds scheduling delay.
+_SLACK = 0.3
+# "Within one poll plus one relay" (M3), on a loaded runner: a renewal round
+# trip and the relay's next look. Tests that assert it run on a lease longer
+# than this, so the registry's own lapse can never stand in for the fence.
+_PROMPT = 1.0
+_PROMPT_LEASE = 2.0
+_GAPS = (
+    r"between the last two observed renewals the wall clock moved "
+    r"([+-][0-9.]+) s and the monotonic clock ([+-][0-9.]+) s"
+)
+
+
+async def _no_schema(_database):
+    """The Stop store's own ``ensure_schema`` creates what these tests use."""
+
+
+class _StopDatabase:
+    """Connections to one Stop database, on SQLite or PostgreSQL.
+
+    Every connection, store and registry it opens is retired at teardown:
+    registries first (each closes its store's lease database), then lease
+    databases, then connections.
+    """
+
+    def __init__(self, backend: str, tmp_path):
+        self.backend = backend
+        self.path = tmp_path / "stop.db"
+        self._url = postgres_test_url() if backend == "postgres" else None
+        self._databases: list = []
+        self._stores: list[DistributedInvocationStore] = []
+        self._registries: list[DistributedInvocationRegistry] = []
+
+    async def open(self):
+        if self.backend == "sqlite":
+            database = await AsyncDatabase.sqlite(
+                str(self.path), schema_initializer=_no_schema
+            )
+        else:
+            database = await AsyncDatabase.postgres(
+                self._url,
+                min_pool_size=1,
+                max_pool_size=4,
+                schema_initializer=_no_schema,
+            )
+        self._databases.append(database)
+        return database
+
+    async def open_file(self, path):
+        """A SQLite connection to ``path``, closed at teardown."""
+
+        database = await AsyncDatabase.sqlite(str(path), schema_initializer=_no_schema)
+        self._databases.append(database)
+        return database
+
+    async def store(self):
+        database = await self.open()
+        store = await open_distributed_invocation_store(database)
+        self._stores.append(store)
+        await store.ensure_schema()
+        return database, store
+
+    async def owner(self, *, lease: float = _LEASE, start: bool = True):
+        database, store = await self.store()
+        registry = DistributedInvocationRegistry(
+            store, poll_seconds=_POLL, owner_lease_seconds=lease
+        )
+        self._registries.append(registry)
+        _record_fences(registry)
+        if start:
+            registry.start()
+            await _wait_for(
+                lambda: registry._heartbeat.latest_accepted(registry._owner_id)
+                is not None
+            )
+        return database, store, registry
+
+    def registry(self, store, **kwargs) -> DistributedInvocationRegistry:
+        """A registry over ``store`` (a waiter or peer), closed at teardown."""
+
+        registry = DistributedInvocationRegistry(store, poll_seconds=_POLL, **kwargs)
+        self._registries.append(registry)
+        return registry
+
+    async def close(self) -> None:
+        failures: list[BaseException] = []
+        closers = [registry.close for registry in reversed(self._registries)]
+        closers += [store.close_lease_database for store in reversed(self._stores)]
+        closers += [database.close for database in reversed(self._databases)]
+        for close in closers:
+            try:
+                await close()
+            except Exception as error:
+                failures.append(error)
+        if failures:
+            raise failures[0]
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+async def stop_database(request, tmp_path):
+    if request.param == "postgres" and not postgres_test_url():
+        pytest.skip("TEST_POSTGRES_URL is required for the PostgreSQL case")
+    opened = _StopDatabase(request.param, tmp_path)
+    try:
+        yield opened
+    finally:
+        await opened.close()
+
+
+@pytest.fixture
+async def sqlite_stop_database(tmp_path):
+    opened = _StopDatabase("sqlite", tmp_path)
+    try:
+        yield opened
+    finally:
+        await opened.close()
+
+
+def _suffix() -> str:
+    return uuid4().hex
+
+
+async def _admit(registry, agent, turn_id: str = "turn") -> str:
+    assert await registry.register(agent, turn_id, 1)
+    return registry._by_local_generation[(id(agent), turn_id, 1)]
+
+
+async def _row_owner(database, generation_id: str, table: str):
+    row = await database.fetchone(
+        f"SELECT owner_id FROM {table} WHERE generation_id = ?", (generation_id,)
+    )
+    return None if row is None else str(row[0])
+
+
+async def _wait_fence(registry, *, timeout: float = 10.0) -> float:
+    """When the registry first fenced."""
+
+    await _wait_for(lambda: bool(registry.fences), timeout=timeout)
+    return registry.fences[0][0]
+
+
+def _fence_reason(registry) -> str:
+    return registry.fences[0][1]
+
+
+def _no_fence(registry) -> str:
+    """The assertion message when a registry that must not fence did."""
+
+    return f"fenced: {registry.fences}"
+
+
+class _HeldRenewals:
+    """Hold one owner identity's next renewal attempt before its statement.
+
+    Once armed, the attempt that enters waits for ``release`` and then raises,
+    issuing no statement, as a heartbeat paused between attempts would. Any
+    attempt after it raises too while ``failing`` is set.
+    """
+
+    def __init__(self, monkeypatch):
+        self.armed = threading.Event()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.failing = threading.Event()
+        self.owner_id: str | None = None
+        _patch_heartbeat_renewal(monkeypatch, self._renew)
+
+    async def _renew(self, original, store, owner_id, **kwargs):
+        if self.armed.is_set() and owner_id == self.owner_id:
+            self.armed.clear()
+            self.entered.set()
+            await asyncio.to_thread(self.release.wait, 10)
+            raise ConnectionError("paused between attempts")
+        if self.failing.is_set():
+            raise ConnectionError("renewal store unavailable")
+        return await original(store, owner_id, **kwargs)
+
+    async def hold(self, owner_id: str) -> None:
+        self.owner_id = owner_id
+        self.entered.clear()
+        self.armed.set()
+        assert await asyncio.to_thread(self.entered.wait, 10)
+
+
+async def _lease_row(store, owner_id: str):
+    return await store.lease.read(owner_id)
+
+
+async def _move_lease_back(store, owner_id: str, seconds: float) -> None:
+    row = await store.lease.read(owner_id)
+    moved = datetime.fromisoformat(row.renewed_at) - timedelta(seconds=seconds)
+    await store.lease_db.execute(
+        "UPDATE stop_owner_leases SET renewed_at = ? WHERE owner_id = ?",
+        (database_timestamp_text(store.lease_db, moved), owner_id),
+    )
+
+
+def _jump_clock_readings(monkeypatch, seconds: float) -> None:
+    """Every renewal's clock reading reads ``seconds`` later from now on."""
+
+    read_clock = invocation_module.database_clock
+
+    async def jumped(database):
+        return await read_clock(database) + timedelta(seconds=seconds)
+
+    monkeypatch.setattr(invocation_module, "database_clock", jumped)
+
+
+# --------------------------------------------------------------------------
+# Step 0, item 1 (C5): both files are WAL as the heartbeat opens them, and the
+# inventory read runs on a backend the heartbeat thread opened.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_step0_the_host_and_lease_files_are_wal_as_the_heartbeat_opens_them(
+    tmp_path,
+):
+    host_dir = tmp_path / "host-data"
+    host_dir.mkdir(mode=0o700)
+    host_path = prepare_host_database(str(host_dir / "host-features.db"))
+    observed: dict[str, object] = {}
+
+    async def renew(databases, _owner_id):
+        observed["lease_mode"] = await databases.lease.fetchval("PRAGMA journal_mode")
+        observed["stop_mode"] = await databases.stop.fetchval("PRAGMA journal_mode")
+        observed["lease_path"] = databases.lease.backend.db_path
+        observed["stop_path"] = databases.stop.backend.db_path
+        observed["distinct"] = (
+            databases.lease.backend is not databases.stop.backend
+            and databases.stop.backend is not host.backend
+            and databases.lease.backend is not store.lease_db.backend
+        )
+        observed["thread"] = threading.current_thread().name
+
+    retired = None
+    host = await AsyncDatabase.sqlite(str(host_path))
+    try:
+        store = await open_distributed_invocation_store(host)
+        try:
+            await store.ensure_schema()
+            heartbeat = OwnerHeartbeat(
+                heartbeat_database_opener(store._db, store.lease_db),
+                renew,
+                interval_seconds=0.05,
+            )
+            heartbeat.start("step-0-owner")
+            try:
+                await _wait_for(lambda: heartbeat.latest() is not None)
+            finally:
+                retired = await heartbeat.stop(timeout=10)
+        finally:
+            await store.close_lease_database()
+    finally:
+        await host.close()
+    assert retired
+    assert observed["lease_mode"] == "wal", observed
+    assert observed["stop_mode"] == "wal", observed
+    assert observed["lease_path"] == str(stop_owner_lease_database_path(host_path))
+    assert observed["stop_path"] == str(host_path)
+    assert observed["distinct"] is True
+    assert observed["thread"] == THREAD_NAME
+
+
+# --------------------------------------------------------------------------
+# S1, S1(b): a held host-database writer (or a generation row lock) no
+# longer holds the renewal back.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s1_a_held_stop_database_lock_does_not_fence_and_a_later_mark_arrives(
+    stop_database,
+):
+    database, store, registry = await stop_database.owner()
+    agent = _ReplicaAgent(f"did:test:s1-{_suffix()}")
+    agent.cancel_current_request = MagicMock(return_value=True)
+    generation_id = await _admit(registry, agent)
+    peer_database, peer = await stop_database.store()
+    holder = transaction = None
+    try:
+        if stop_database.backend == "sqlite":
+            holder = sqlite3.connect(
+                str(stop_database.path),
+                isolation_level=None,
+                timeout=5,
+                check_same_thread=False,
+            )
+            holder.execute("BEGIN IMMEDIATE")
+        else:
+            import asyncpg
+
+            args, kwargs = database.backend.independent_connection_recipe()
+            holder = await asyncpg.connect(*args, **kwargs)
+            starting = holder.transaction()
+            await starting.start()
+            transaction = starting
+            await holder.execute(
+                "SELECT 1 FROM stop_active_invocations WHERE generation_id = $1 "
+                "FOR UPDATE",
+                generation_id,
+            )
+        held_at = time.monotonic()
+        while time.monotonic() - held_at < 3 * _LEASE:
+            assert not registry.fences, _no_fence(registry)
+            await asyncio.sleep(_POLL)
+        accepted = registry._heartbeat.latest_accepted(registry._owner_id)
+        assert accepted.started > held_at + 2 * _LEASE
+        if stop_database.backend == "sqlite":
+            holder.rollback()
+            holder.close()
+        else:
+            try:
+                await transaction.rollback()
+            finally:
+                await holder.close()
+        holder = None
+
+        await peer.mark_turn(agent.agent_id, "turn")
+        marked_at = time.monotonic()
+        await _wait_for(lambda: agent.cancel_current_request.called, timeout=10)
+        assert time.monotonic() - marked_at < _LEASE
+        agent.cancel_current_request.assert_called_with(request_id="turn", generation=1)
+        assert not registry.fences, _no_fence(registry)
+    finally:
+        if holder is not None:
+            if stop_database.backend == "sqlite":
+                holder.rollback()
+                holder.close()
+            else:
+                try:
+                    if transaction is not None:
+                        await transaction.rollback()
+                finally:
+                    await holder.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s1b_an_autocommit_write_blocked_on_the_host_file_does_not_hold_renewals(
+    sqlite_stop_database,
+):
+    """The inventory read runs on the heartbeat's own backend: a write queued
+    on the server's host backend behind a held writer slot holds that
+    backend's lock, and renewals still finish while it waits (C5, C6)."""
+
+    database, _store, registry = await sqlite_stop_database.owner()
+    agent = _ReplicaAgent(f"did:test:s1b-{_suffix()}")
+    await database.execute("CREATE TABLE s1b_probe (value INTEGER)")
+    await _admit(registry, agent)
+    holder = sqlite3.connect(
+        str(sqlite_stop_database.path),
+        isolation_level=None,
+        timeout=5,
+        check_same_thread=False,
+    )
+    write = None
+    written = None
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        write = asyncio.create_task(
+            database.execute("INSERT INTO s1b_probe (value) VALUES (1)")
+        )
+        # Let the write reach the backend, where it waits for the slot.
+        await asyncio.sleep(5 * _POLL)
+        assert not write.done()
+        pending_since = time.monotonic()
+        while time.monotonic() - pending_since < 3 * _LEASE:
+            assert not registry.fences, _no_fence(registry)
+            await asyncio.sleep(_POLL)
+        accepted = registry._heartbeat.latest_accepted(registry._owner_id)
+        ending = time.monotonic()
+        assert accepted.started > pending_since + 2 * _LEASE
+        assert accepted.finished < ending
+        assert not write.done()
+    finally:
+        holder.rollback()
+        holder.close()
+        if write is not None:
+            written = await asyncio.wait_for(write, timeout=10)
+    assert written == 1
+    assert not registry.fences, _no_fence(registry)
+
+
+# --------------------------------------------------------------------------
+# S2: a lapse fences whichever thread runs first, and a declaration is seen
+# by the owner's next renewal.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s2a_the_registry_observes_a_paused_heartbeat_first(
+    stop_database, monkeypatch
+):
+    held = _HeldRenewals(monkeypatch)
+    _database, store, registry = await stop_database.owner()
+    agent = _ReplicaAgent(f"did:test:s2a-registry-{_suffix()}")
+    await _admit(registry, agent)
+    owner_id = registry._owner_id
+    # Two observed renewals, so the fence can name the clocks' gaps.
+    await _wait_for(lambda: registry._clock_gaps is not None)
+    try:
+        await held.hold(owner_id)
+        held_at = time.monotonic()
+        before = await _lease_row(store, owner_id)
+        held_attempt = registry._heartbeat.latest()
+
+        await _wait_fence(registry)
+
+        # The registry's own test fenced: the held attempt had not finished,
+        # so the heartbeat had published nothing since, no lapse included.
+        assert registry._heartbeat.latest() is held_attempt
+        assert registry._heartbeat.lease_over(owner_id) is None
+        assert _fence_reason(registry).startswith("owner lease not renewed for ")
+        assert re.search(_GAPS, _fence_reason(registry))
+        held.release.set()
+        await asyncio.sleep(25 * _POLL)
+        # That identity is never renewed again.
+        after = await _lease_row(store, owner_id)
+        assert after.renewed_at == before.renewed_at and not after.ended
+        assert registry._heartbeat.latest_accepted(owner_id).started < held_at
+    finally:
+        held.release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s2a_a_heartbeat_released_first_lapses_while_the_loop_is_held(
+    stop_database, monkeypatch
+):
+    """M2: the heartbeat's own gap fences even when its next attempt runs
+    before the registry can observe anything."""
+
+    held = _HeldRenewals(monkeypatch)
+    _database, store, registry = await stop_database.owner()
+    agent = _ReplicaAgent(f"did:test:s2a-heartbeat-{_suffix()}")
+    await _admit(registry, agent)
+    owner_id = registry._owner_id
+    heartbeat = registry._heartbeat
+    held.failing.set()
+    # The lease row as the last accepted renewal left it: one failed attempt
+    # has followed it.
+    await _wait_for(
+        lambda: heartbeat.latest().owner_id == owner_id
+        and heartbeat.latest().failure == "ConnectionError"
+    )
+    before = await _lease_row(store, owner_id)
+    released = threading.Timer(_LEASE + 0.1, held.failing.clear)
+    released.start()
+    try:
+        # The loop is held past the lease, and well past the heartbeat's
+        # release; the heartbeat has already found the lapse before the loop
+        # runs.
+        time.sleep(_LEASE + 1.0)
+        assert not held.failing.is_set()
+        assert heartbeat.lease_over(owner_id).over.outcome == "lapsed"
+        assert not registry._lease_lost
+        registry._observe_owner_heartbeat()
+
+        assert registry._lease_lost
+        assert _fence_reason(registry).startswith("owner lease not renewed for ")
+        await asyncio.sleep(25 * _POLL)
+        after = await _lease_row(store, owner_id)
+        assert after.renewed_at == before.renewed_at and not after.ended
+    finally:
+        released.cancel()
+        held.failing.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s2b_a_committed_declaration_fences_the_owner_at_its_next_renewal(
+    stop_database,
+):
+    # A lease longer than the promptness bound: only the declaration, seen by
+    # the owner's next renewal, can fence inside it.
+    _database, store, registry = await stop_database.owner(lease=_PROMPT_LEASE)
+    agent = _ReplicaAgent(f"did:test:s2b-{_suffix()}")
+    await _admit(registry, agent)
+    owner_id = registry._owner_id
+    _peer_database, peer = await stop_database.store()
+    # Two observed renewals, so the fence can name the clocks' gaps.
+    await _wait_for(lambda: registry._clock_gaps is not None)
+
+    await peer.lease_db.execute(
+        "UPDATE stop_owner_leases SET ended_at = renewed_at WHERE owner_id = ?",
+        (owner_id,),
+    )
+    declared_at = time.monotonic()
+    fenced_at = await _wait_fence(registry)
+
+    assert fenced_at - declared_at < _PROMPT
+    assert _fence_reason(registry).startswith("owner lease was declared ended")
+    assert re.search(_GAPS, _fence_reason(registry))
+    assert registry._heartbeat.lease_over(owner_id).over.outcome == LEASE_ENDED
+    # Its renewal changed nothing: the row is as the declaration left it.
+    row = await peer.lease.read(owner_id)
+    assert row.ended and row.renewed_at == row.ended_at
+
+
+# --------------------------------------------------------------------------
+# S3: the declaration is a compare-and-swap on the renewed_at text it read.
+# --------------------------------------------------------------------------
+
+
+async def _lease_owner_with_generation(store, *, stale: bool):
+    suffix = _suffix()
+    owner_id, generation_id = f"owner-{suffix}", f"generation-{suffix}"
+    assert await store.register(
+        generation_id=generation_id,
+        agent_id=f"did:test:agent-{suffix}",
+        turn_id=f"turn-{suffix}",
+        owner_id=owner_id,
+        request_generation=1,
+    )
+    await store.lease.insert_if_absent(owner_id)
+    if stale:
+        await store.lease_db.execute(
+            "UPDATE stop_owner_leases SET renewed_at = ? WHERE owner_id = ?",
+            ("2000-01-01T00:00:00.000+00:00", owner_id),
+        )
+    return owner_id, generation_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s3a_a_renewal_after_the_declarer_read_makes_it_change_nothing(
+    stop_database, monkeypatch
+):
+    database, store = await stop_database.store()
+    owner_id, generation_id = await _lease_owner_with_generation(store, stale=True)
+    original = StopOwnerLeaseStore.declare_ended
+
+    async def renewed_first(lease, owner, observed, **kwargs):
+        # The owner renews between the declarer's read and its declaration.
+        assert await StopOwnerLeaseStore(lease.db).renew(owner) == 1
+        return await original(lease, owner, observed, **kwargs)
+
+    monkeypatch.setattr(StopOwnerLeaseStore, "declare_ended", renewed_first)
+
+    assert await store.reap_expired((generation_id,), lease_seconds=_LEASE) == ()
+    assert not (await store.lease.read(owner_id)).ended
+    assert await _row_owner(database, generation_id, "stop_active_invocations") == owner_id
+    assert await _row_owner(database, generation_id, "stop_unresolved_invocations") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s3b_a_declaration_that_committed_first_makes_the_renewal_change_nothing(
+    stop_database,
+):
+    _database, store = await stop_database.store()
+    owner_id, generation_id = await _lease_owner_with_generation(store, stale=True)
+
+    assert await store.reap_expired((generation_id,), lease_seconds=_LEASE) == (
+        generation_id,
+    )
+    over = await store.poll_owner(owner_id, insert=False)
+
+    assert isinstance(over, OwnerLeaseOver) and over.outcome == LEASE_ENDED
+    assert await store.lease.renew(owner_id) == 0
+    row = await store.lease.read(owner_id)
+    assert row.ended and row.renewed_at == "2000-01-01T00:00:00.000+00:00"
+
+
+# --------------------------------------------------------------------------
+# S4, S5: a waiting Stop reaps a frozen owner after one lease, never a
+# renewing one.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s4_a_stop_waiting_three_leases_does_not_reap_a_renewing_owner(
+    stop_database,
+):
+    database, _store, registry = await stop_database.owner()
+    agent = _ReplicaAgent(f"did:test:s4-{_suffix()}")
+    generation_id = await _admit(registry, agent)
+    _peer_database, peer_store = await stop_database.store()
+    peer = stop_database.registry(peer_store, owner_lease_seconds=_LEASE)
+
+    ticket = await peer.request_turn(agent.agent_id, "turn")
+    disposition = await peer.wait_for_stop(ticket, timeout_seconds=3 * _LEASE)
+
+    assert disposition is StopDisposition.UNREACHABLE
+    assert await _row_owner(database, generation_id, "stop_active_invocations") == (
+        registry._owner_id
+    )
+    assert await _row_owner(database, generation_id, "stop_unresolved_invocations") is None
+    assert not (await peer_store.lease.read(registry._owner_id)).ended
+    assert not registry.fences, _no_fence(registry)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s5_a_frozen_owner_is_reaped_one_lease_after_its_last_renewal(
+    stop_database, monkeypatch
+):
+    gate = _RenewalGate(monkeypatch)
+    database, _store, registry = await stop_database.owner()
+    agent = _ReplicaAgent(f"did:test:s5-{_suffix()}")
+    generation_id = await _admit(registry, agent)
+    _peer_database, peer = await stop_database.store()
+    try:
+        await gate.close()
+        last = registry._heartbeat.latest_accepted(registry._owner_id)
+        while True:
+            reaped = await peer.reap_expired((generation_id,), lease_seconds=_LEASE)
+            if reaped:
+                reaped_at = time.monotonic()
+                break
+            assert time.monotonic() - last.finished < _LEASE + 2.0
+            await asyncio.sleep(_POLL)
+
+        assert reaped == (generation_id,)
+        assert reaped_at - last.started >= _LEASE - 0.05
+        assert reaped_at - last.finished < _LEASE + _SLACK
+        assert await _row_owner(database, generation_id, "stop_unresolved_invocations")
+        assert (await peer.lease.read(registry._owner_id)).ended
+    finally:
+        gate.open()
+
+
+# --------------------------------------------------------------------------
+# S6: an accepted renewal needs the inventory read as well as the lease write.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s6_an_inventory_read_failing_past_the_lease_fences(
+    stop_database, monkeypatch
+):
+    _database, store, registry = await stop_database.owner()
+    agent = _ReplicaAgent(f"did:test:s6-{_suffix()}")
+    await _admit(registry, agent)
+    owner_id = registry._owner_id
+    failing = threading.Event()
+    original = DistributedInvocationStore._owner_inventory
+
+    async def inventory(self, owner, **kwargs):
+        if failing.is_set() and threading.current_thread().name == THREAD_NAME:
+            raise OSError("inventory read failed")
+        return await original(self, owner, **kwargs)
+
+    monkeypatch.setattr(DistributedInvocationStore, "_owner_inventory", inventory)
+    heartbeat = registry._heartbeat
+    try:
+        failing.set()
+        await _wait_for(
+            lambda: registry.fences or heartbeat.latest().failure == "OSError"
+        )
+        failed_from = heartbeat.latest().started
+        # The failing read fails the attempt; it does not fence by itself.
+        await asyncio.sleep(5 * _POLL)
+        assert not registry.fences, _fence_reason(registry)
+        before = await _lease_row(store, owner_id)
+        await _wait_fence(registry)
+
+        assert _fence_reason(registry).startswith("owner lease not renewed for ")
+        # No attempt was accepted once the inventory failed, though the lease
+        # writes themselves kept committing.
+        assert heartbeat.latest_accepted(owner_id).started < failed_from
+        assert (await _lease_row(store, owner_id)).renewed_at != before.renewed_at
+    finally:
+        failing.clear()
+
+
+# --------------------------------------------------------------------------
+# S7 (SQLite): the lease file is private from its creation.
+# --------------------------------------------------------------------------
+
+
+class _CreationModes:
+    """What a set of files' modes were as they came into existence.
+
+    ``os.open`` records the mode of each watched file a call created, read
+    from the new descriptor before anything can change it. ``os.fchmod`` and
+    ``os.chmod`` record any change of a watched file's mode that was not from
+    ``0600`` to ``0600``: a file created looser and restricted afterwards was
+    not private from its creation. SQLite creates the WAL and SHM files itself
+    with the main file's mode at that moment, so a main file that was ``0600``
+    from creation and never chmodded from another mode gives them ``0600``.
+    """
+
+    def __init__(self, monkeypatch, watched):
+        self.watched = {Path(member) for member in watched}
+        self.created: dict[Path, int] = {}
+        self.changed: list[tuple[Path, int, int]] = []
+        real_open, real_fchmod, real_chmod = os.open, os.fchmod, os.chmod
+
+        def recording_open(path, flags, mode=0o777, *args, **kwargs):
+            member = None if isinstance(path, int) else Path(os.fspath(path))
+            existed = member in self.watched and os.path.lexists(member)
+            fd = real_open(path, flags, mode, *args, **kwargs)
+            if member in self.watched and flags & os.O_CREAT and not existed:
+                self.created[member] = stat.S_IMODE(os.fstat(fd).st_mode)
+            return fd
+
+        def recording_fchmod(fd, mode):
+            self._note(os.fstat(fd), mode)
+            return real_fchmod(fd, mode)
+
+        def recording_chmod(path, mode, *args, **kwargs):
+            try:
+                self._note(os.stat(path), mode)
+            except (OSError, TypeError):
+                pass
+            return real_chmod(path, mode, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", recording_open)
+        monkeypatch.setattr(os, "fchmod", recording_fchmod)
+        monkeypatch.setattr(os, "chmod", recording_chmod)
+
+    def _note(self, target: os.stat_result, mode: int) -> None:
+        for member in self.watched:
+            try:
+                found = os.stat(member)
+            except OSError:
+                continue
+            if (found.st_dev, found.st_ino) != (target.st_dev, target.st_ino):
+                continue
+            before = stat.S_IMODE(target.st_mode)
+            if before != 0o600 or stat.S_IMODE(mode) != 0o600:
+                self.changed.append((member, before, stat.S_IMODE(mode)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s7_the_lease_file_and_its_wal_and_shm_are_private(tmp_path, monkeypatch):
+    from kestrel_sovereign.host_features.storage import HostStorageError
+
+    previous = os.umask(0o022)
+    lease_path = stop_owner_lease_database_path(tmp_path / "host.db")
+    family = [lease_path, *(lease_path.with_name(lease_path.name + suffix) for suffix in ("-wal", "-shm"))]
+    try:
+        # Private from creation (F3): under a 022 umask the main file is
+        # created 0600, never created looser and restricted afterwards.
+        with monkeypatch.context() as watching:
+            modes_at_creation = _CreationModes(watching, family)
+            host = await AsyncDatabase.sqlite(str(tmp_path / "host.db"))
+            try:
+                store = await open_distributed_invocation_store(host)
+                try:
+                    await store.lease.insert_if_absent("s7-owner")
+                    assert await store.lease.renew("s7-owner") == 1
+                    modes = {
+                        member: stat.S_IMODE(member.stat().st_mode)
+                        for member in family
+                    }
+                finally:
+                    await store.close_lease_database()
+            finally:
+                await host.close()
+        assert modes_at_creation.created == {lease_path: 0o600}, (
+            modes_at_creation.created
+        )
+        assert modes_at_creation.changed == [], modes_at_creation.changed
+        assert modes == {member: 0o600 for member in family}, modes
+
+        # A lease file a looser process left behind is restricted on open.
+        lease_path.chmod(0o644)
+        host = await AsyncDatabase.sqlite(str(tmp_path / "host.db"))
+        try:
+            store = await open_distributed_invocation_store(host)
+            try:
+                reopened = stat.S_IMODE(lease_path.stat().st_mode)
+            finally:
+                await store.close_lease_database()
+        finally:
+            await host.close()
+        assert reopened == 0o600
+
+        # The directory must already be private: it is never chmodded.
+        shared = tmp_path / "shared"
+        shared.mkdir(mode=0o755)
+        shared.chmod(0o755)
+        host = await AsyncDatabase.sqlite(str(shared / "host.db"))
+        try:
+            with pytest.raises(HostStorageError, match="must have mode 0700"):
+                await open_distributed_invocation_store(host)
+        finally:
+            await host.close()
+        assert not stop_owner_lease_database_path(shared / "host.db").exists()
+    finally:
+        os.umask(previous)
+
+
+# --------------------------------------------------------------------------
+# S8 to S10: a clock discontinuity, with and without a Stop waiting.
+# --------------------------------------------------------------------------
+
+
+async def _turning_owner(stop_database, *, lease: float = _LEASE):
+    database, store, registry = await stop_database.owner(lease=lease)
+    agent = _SelfFencingReplicaAgent(f"did:test:clock-{_suffix()}")
+    registry.attach(agent)
+    turn = asyncio.create_task(agent.run_turn("clock-turn"))
+    try:
+        await asyncio.wait_for(agent.operation_started.wait(), timeout=10)
+        (generation_id,) = tuple(registry._active)
+        # Two observed renewals, so a fence can name the clocks' gaps.
+        await _wait_for(lambda: registry._clock_gaps is not None)
+    except BaseException:
+        # The caller's ``try`` has not begun: retire the turn here.
+        await _finish(agent, turn)
+        raise
+    return database, store, registry, agent, turn, generation_id
+
+
+async def _finish(agent, turn) -> None:
+    agent.release_operation.set()
+    await asyncio.gather(turn, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s8_a_wall_clock_jump_with_no_stop_waiting_fences_nothing(
+    stop_database, monkeypatch
+):
+    gate = _RenewalGate(monkeypatch)
+    _database, store, registry, agent, turn, _generation_id = await _turning_owner(
+        stop_database
+    )
+    folded = []
+    fold = registry._fold_clock_reading
+
+    def recording_fold(renewal):
+        fold(renewal)
+        folded.append(registry._clock_gaps)
+
+    registry._fold_clock_reading = recording_fold
+    try:
+        await gate.close()
+        await _move_lease_back(store, registry._owner_id, 5.0)
+        _jump_clock_readings(monkeypatch, 5.0)
+        gate.open()
+        # The registry sees the jump: the wall clock moved 5 s, the monotonic
+        # clock a fraction of a lease.
+        await _wait_for(
+            lambda: any(gaps is not None and gaps.discontinuity for gaps in folded)
+        )
+        assert not registry.fences, _no_fence(registry)
+        jump = next(gaps for gaps in folded if gaps is not None and gaps.discontinuity)
+        assert jump.wall_seconds >= 5.0
+        assert jump.monotonic_seconds < _LEASE
+        await asyncio.sleep(3 * _LEASE)
+
+        assert not registry.fences, _no_fence(registry)
+        agent.release_operation.set()
+        assert await asyncio.wait_for(turn, timeout=10) == "clock-turn"
+        assert not registry.fences, _no_fence(registry)
+    finally:
+        gate.open()
+        await _finish(agent, turn)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s9_a_wall_clock_jump_with_a_stop_declaring_first_fences_as_declared(
+    stop_database, monkeypatch
+):
+    # A lease long enough that the parked heartbeat cannot lapse first, and
+    # longer than the promptness bound.
+    lease = _PROMPT_LEASE
+    gate = _RenewalGate(monkeypatch)
+    database, store, registry, agent, turn, generation_id = await _turning_owner(
+        stop_database, lease=lease
+    )
+    _peer_database, peer = await stop_database.store()
+    owner_id = registry._owner_id
+    try:
+        await gate.close()
+        await _move_lease_back(store, owner_id, 5.0)
+        _jump_clock_readings(monkeypatch, 5.0)
+        # The waiting Stop's declaration commits before the owner's renewal.
+        assert await peer.reap_expired((generation_id,), lease_seconds=lease) == (
+            generation_id,
+        )
+        # The declaration moved the generation to the unresolved ledger. Read
+        # it now, while the renewal is parked and the turn cannot end: once
+        # the fence cancels the turn, the owner's own completion settlement
+        # deletes the unresolved row, so a read after the fence races it.
+        assert await _row_owner(
+            database, generation_id, "stop_unresolved_invocations"
+        ) == owner_id
+        assert await _row_owner(
+            database, generation_id, "stop_active_invocations"
+        ) is None
+        gate.open()
+        opened_at = time.monotonic()
+
+        with pytest.raises(InvocationSelfFencedError):
+            await asyncio.wait_for(turn, timeout=10)
+        assert registry.fences[0][0] - opened_at < _PROMPT
+        assert _fence_reason(registry).startswith("owner lease was declared ended")
+        assert re.search(_GAPS, _fence_reason(registry))
+        # Nothing put the generation back.
+        assert await _row_owner(
+            database, generation_id, "stop_active_invocations"
+        ) is None
+    finally:
+        gate.open()
+        await _finish(agent, turn)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("jump_seconds", [0.0, 5.0])
+async def test_s10_a_lost_generation_fences_naming_both_clock_gaps(
+    stop_database, monkeypatch, jump_seconds
+):
+    # A lease long enough that the parked heartbeat cannot lapse first.
+    lease = 2.0
+    gate = _RenewalGate(monkeypatch)
+    database, _store, registry, agent, turn, generation_id = await _turning_owner(
+        stop_database, lease=lease
+    )
+    try:
+        await gate.close()
+        if jump_seconds:
+            _jump_clock_readings(monkeypatch, jump_seconds)
+        await database.execute(
+            "DELETE FROM stop_active_invocations WHERE generation_id = ?",
+            (generation_id,),
+        )
+        gate.open()
+
+        with pytest.raises(InvocationSelfFencedError):
+            await asyncio.wait_for(turn, timeout=10)
+        reason = _fence_reason(registry)
+        assert reason.startswith(
+            "durable generation was lost: the owner heartbeat's renewal found "
+            "it removed; "
+        ), reason
+        gaps = re.search(_GAPS + "(: clock discontinuity)?$", reason)
+        assert gaps is not None, reason
+        assert float(gaps.group(1)) >= jump_seconds
+        assert float(gaps.group(2)) < lease
+        assert (gaps.group(3) is not None) is bool(jump_seconds), reason
+    finally:
+        gate.open()
+        await _finish(agent, turn)
+
+
+# --------------------------------------------------------------------------
+# S12: a blocked loop with an on-time heartbeat fences nothing.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s12_a_loop_blocked_three_leases_with_an_on_time_heartbeat_fences_nothing(
+    stop_database,
+):
+    _database, _store, registry, agent, turn, _generation_id = await _turning_owner(
+        stop_database
+    )
+    try:
+        time.sleep(3 * _LEASE)
+        # A full lease and more after the loop resumes: every fold of a
+        # renewal made during the block, and every lease check after it, has
+        # run before the turn is released.
+        await asyncio.sleep(_LEASE + _SLACK)
+
+        assert not registry.fences, _no_fence(registry)
+        assert not turn.done()
+        agent.release_operation.set()
+        assert await asyncio.wait_for(turn, timeout=10) == "clock-turn"
+        assert not registry.fences, _no_fence(registry)
+    finally:
+        await _finish(agent, turn)
+
+
+# --------------------------------------------------------------------------
+# S13, S20, S21: an owner with no lease row (one before #4280).
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s13_a_lease_less_generation_a_lease_old_is_retired_and_the_stop_unreachable(
+    stop_database,
+):
+    database, store = await stop_database.store()
+    suffix = _suffix()
+    owner_id, generation_id = f"old-owner-{suffix}", f"old-generation-{suffix}"
+    agent_id, turn_id = f"did:test:s13-{suffix}", f"turn-{suffix}"
+    assert await store.register(
+        generation_id=generation_id,
+        agent_id=agent_id,
+        turn_id=turn_id,
+        owner_id=owner_id,
+        request_generation=1,
+    )
+    lease_old = await database_clock(database) - timedelta(seconds=_LEASE + 0.2)
+    await database.execute(
+        "UPDATE stop_active_invocations SET heartbeat_at = ? WHERE generation_id = ?",
+        (database_timestamp_text(database, lease_old), generation_id),
+    )
+    waiter = stop_database.registry(store, owner_lease_seconds=_LEASE)
+
+    ticket = await waiter.request_turn(agent_id, turn_id)
+    disposition = await waiter.wait_for_stop(ticket, timeout_seconds=0.3)
+
+    assert disposition is StopDisposition.UNREACHABLE
+    assert await _row_owner(database, generation_id, "stop_unresolved_invocations") == owner_id
+    assert await _row_owner(database, generation_id, "stop_active_invocations") is None
+    assert await store.lease.read(owner_id) is None
+
+
+async def _main_renewal(database, owner_id: str, *, between=None) -> None:
+    """Main's renewal of one owner's rows, before #4280 (`e578cc9fe`).
+
+    ``_poll_owner_transaction``: inside one write transaction, the owner's
+    rows locked, one reading of the database clock, written through
+    ``database_timestamp_text`` to every live row of the owner's.
+    ``between``, when given, is awaited once the rows are locked and before
+    the clock is read, as a renewal held up there would be.
+    """
+
+    async with database.transaction(immediate=True):
+        lock_clause = (
+            " FOR UPDATE" if database_backend_type(database) == "postgres" else ""
+        )
+        rows = await database.fetchall(
+            "SELECT generation_id FROM stop_active_invocations "
+            f"WHERE owner_id = ? ORDER BY generation_id{lock_clause}",
+            (owner_id,),
+        )
+        if between is not None:
+            await between()
+        now_text = database_timestamp_text(database, await database_clock(database))
+        live = tuple(str(row[0]) for row in rows)
+        if live:
+            placeholders = ", ".join("?" for _ in live)
+            await database.execute(
+                "UPDATE stop_active_invocations SET heartbeat_at = ? "
+                f"WHERE owner_id = ? AND generation_id IN ({placeholders})",
+                (now_text, owner_id, *live),
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s20_an_old_owner_that_keeps_renewing_is_never_retired_then_is_once_it_stops(
+    stop_database,
+):
+    database, store = await stop_database.store()
+    old_owner_database = await stop_database.open()
+    suffix = _suffix()
+    owner_id, generation_id = f"old-owner-{suffix}", f"old-generation-{suffix}"
+    agent_id, turn_id = f"did:test:s20-{suffix}", f"turn-{suffix}"
+    assert await store.register(
+        generation_id=generation_id,
+        agent_id=agent_id,
+        turn_id=turn_id,
+        owner_id=owner_id,
+        request_generation=1,
+    )
+    renewing = True
+    # When the last renewal began: its heartbeat_at, read from the database
+    # clock inside it, is no earlier than this.
+    last_began = time.monotonic()
+
+    async def old_owner() -> None:
+        nonlocal last_began
+        while renewing:
+            began = time.monotonic()
+            await _main_renewal(old_owner_database, owner_id)
+            last_began = began
+            await asyncio.sleep(_POLL)
+
+    renewer = asyncio.create_task(old_owner())
+    try:
+        waiter = stop_database.registry(store, owner_lease_seconds=_LEASE)
+        ticket = await waiter.request_turn(agent_id, turn_id)
+        disposition = await waiter.wait_for_stop(ticket, timeout_seconds=3 * _LEASE)
+
+        assert disposition is StopDisposition.UNREACHABLE
+        row = await database.fetchone(
+            "SELECT owner_id, stop_requested FROM stop_active_invocations "
+            "WHERE generation_id = ?",
+            (generation_id,),
+        )
+        assert row is not None and str(row[0]) == owner_id and int(row[1]) == 1
+        assert await store.lease.read(owner_id) is None
+    finally:
+        renewing = False
+        await renewer
+    while not await store.reap_expired((generation_id,), lease_seconds=_LEASE):
+        assert time.monotonic() - last_began < _LEASE + _SLACK
+        await asyncio.sleep(_POLL)
+    # Not before its last renewal was a lease old (heartbeat text is to the
+    # millisecond).
+    assert time.monotonic() - last_began >= _LEASE - 0.01
+    assert await _row_owner(database, generation_id, "stop_unresolved_invocations") == owner_id
+    assert await store.lease.read(owner_id) is None
+
+
+async def _main_reap(database, generation_id: str, *, lease_seconds: float) -> bool:
+    """Main's expiry retirement of one generation, before #4280 (`e578cc9fe`).
+
+    ``reap_expired`` reads the row past the cutoff, then
+    ``_retire_expired_generation`` (`:1364-1381`, `:1388-1392`) retires it
+    with these two statements, conditioned on the heartbeat it read.
+    """
+
+    cutoff_sql, cutoff_args = database_lease_cutoff_sql(database, float(lease_seconds))
+    async with database.transaction(immediate=True):
+        rows = await database.fetchall(
+            "SELECT generation_id, agent_id, heartbeat_at "
+            "FROM stop_active_invocations "
+            "WHERE generation_id IN (?) "
+            f"AND heartbeat_at <= {cutoff_sql} ORDER BY generation_id",
+            (generation_id, *cutoff_args),
+        )
+        if not rows:
+            return False
+        observed_heartbeat = rows[0][2]
+        if database_backend_type(database) == "postgres":
+            await database.fetchall(
+                "SELECT generation_id FROM stop_active_invocations "
+                "WHERE generation_id = ? FOR UPDATE",
+                (generation_id,),
+            )
+        now_sql = database_now_sql(database)
+        changed = await database.execute(
+            "INSERT INTO stop_unresolved_invocations ("
+            "generation_id, agent_id, turn_digest, public_turn_digest, "
+            "request_generation, owner_id, expired_at) "
+            "SELECT generation_id, agent_id, turn_digest, "
+            "public_turn_digest, request_generation, owner_id, "
+            f"{now_sql} FROM stop_active_invocations "
+            "WHERE generation_id = ? AND heartbeat_at = ? "
+            f"AND heartbeat_at <= {cutoff_sql} "
+            "AND NOT EXISTS (SELECT 1 FROM stop_unresolved_invocations "
+            "WHERE generation_id = ?)",
+            (
+                generation_id,
+                observed_heartbeat,
+                *cutoff_args,
+                generation_id,
+            ),
+        )
+        if changed == 0:
+            return False
+        deleted = await database.execute(
+            "DELETE FROM stop_active_invocations "
+            "WHERE generation_id = ? AND heartbeat_at = ?",
+            (generation_id, observed_heartbeat),
+        )
+        assert deleted == 1
+        return True
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s21_an_old_reaper_retiring_a_live_generation_fences_the_owner_and_stops_the_turn(
+    stop_database,
+):
+    """Pins the deployment note (C4): an instance before #4280 that retires
+    a live generation of an owner after it, a lease after registration,
+    makes that owner fence, and the named turn does stop."""
+
+    database, _store, registry, agent, turn, generation_id = await _turning_owner(
+        stop_database
+    )
+    old_reaper_database = await stop_database.open()
+    try:
+        started = time.monotonic()
+        # ``_main_reap`` is True only when main's INSERT moved the row into
+        # the unresolved ledger and its DELETE removed it from active, in one
+        # transaction. That is the evidence of the move: the owner's renewal
+        # sees it at once, and its completion settlement then deletes the
+        # unresolved row, so a later read of that row races the owner.
+        while not await _main_reap(
+            old_reaper_database, generation_id, lease_seconds=_LEASE
+        ):
+            assert time.monotonic() - started < _LEASE + 2.0
+            await asyncio.sleep(_POLL)
+
+        with pytest.raises(InvocationSelfFencedError):
+            await asyncio.wait_for(turn, timeout=10)
+        assert _fence_reason(registry).startswith(
+            "durable generation was lost: the owner heartbeat's renewal found "
+            "it removed"
+        )
+        # Nothing put the generation back.
+        assert await _row_owner(database, generation_id, "stop_active_invocations") is None
+    finally:
+        await _finish(agent, turn)
+
+
+# --------------------------------------------------------------------------
+# S14, S15: the owner's basis is the start of an accepted renewal.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s14_a_slow_lease_statement_fences_one_lease_after_it_began(
+    stop_database, monkeypatch
+):
+    # A long lease: the slow statement (0.75 of it) ends a quarter lease
+    # before the previous renewal's lease runs out, which leaves the fold
+    # room to move the basis on a loaded runner.
+    lease_seconds = _PROMPT_LEASE
+    _database, _store, registry = await stop_database.owner(lease=lease_seconds)
+    agent = _ReplicaAgent(f"did:test:s14-{_suffix()}")
+    await _admit(registry, agent)
+    slow, slow_done, failing = threading.Event(), threading.Event(), threading.Event()
+    original = StopOwnerLeaseStore.renew
+
+    async def slow_renew(lease, owner_id, phase=None):
+        if slow.is_set() and threading.current_thread().name == THREAD_NAME:
+            slow.clear()
+            await asyncio.sleep(0.75 * lease_seconds)
+            try:
+                return await original(lease, owner_id, phase)
+            finally:
+                failing.set()
+                slow_done.set()
+        return await original(lease, owner_id, phase)
+
+    async def failing_after(original_poll, store, owner_id, **kwargs):
+        if failing.is_set():
+            raise ConnectionError("no later renewal")
+        return await original_poll(store, owner_id, **kwargs)
+
+    monkeypatch.setattr(StopOwnerLeaseStore, "renew", slow_renew)
+    _patch_heartbeat_renewal(monkeypatch, failing_after)
+    slow.set()
+    assert await asyncio.to_thread(slow_done.wait, 10)
+    await _wait_for(
+        lambda: registry._heartbeat.latest_renewed().finished
+        - registry._heartbeat.latest_renewed().started
+        >= 0.7 * lease_seconds
+    )
+    slow_renewal = registry._heartbeat.latest_renewed()
+
+    fenced_at = await _wait_fence(registry)
+
+    assert fenced_at - slow_renewal.started >= lease_seconds - 0.02
+    assert fenced_at - slow_renewal.started < lease_seconds + _SLACK
+    assert _fence_reason(registry).startswith("owner lease not renewed for ")
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s15_an_admission_during_a_paused_heartbeat_fences_a_lease_after_the_last_renewal(
+    stop_database, monkeypatch
+):
+    """M5: a generation admitted half a lease into a pause is covered from
+    the last accepted renewal's start, not from its admission."""
+
+    lease = 1.0
+    held = _HeldRenewals(monkeypatch)
+    _database, _store, registry = await stop_database.owner(lease=lease)
+    try:
+        await held.hold(registry._owner_id)
+        last = registry._heartbeat.latest_accepted(registry._owner_id)
+        await asyncio.sleep(max(0.0, last.started + 0.5 * lease - time.monotonic()))
+        agent = _ReplicaAgent(f"did:test:s15-{_suffix()}")
+        admitted_at = time.monotonic()
+        await _admit(registry, agent)
+
+        fenced_at = await _wait_fence(registry)
+
+        assert fenced_at - last.started >= lease - 0.02
+        # A lease after admission would be at least 1.5 leases after it.
+        assert fenced_at - last.started < lease + _SLACK
+        assert fenced_at - admitted_at < 0.75 * lease
+    finally:
+        held.release.set()
+
+
+# --------------------------------------------------------------------------
+# S16, S17: the lease row is created once per identity, and a lease that is
+# over is never renewed again.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s16a_a_lease_store_unavailable_from_boot_refuses_admission_after_a_lease(
+    stop_database, monkeypatch
+):
+    async def unavailable(original, store, owner_id, **kwargs):
+        raise ConnectionError("lease store unavailable")
+
+    _patch_heartbeat_renewal(monkeypatch, unavailable)
+    database, _store, registry = await stop_database.owner(start=False)
+    registry.start()
+    agent = _ReplicaAgent(f"did:test:s16a-{_suffix()}")
+    asked_at = time.monotonic()
+
+    with pytest.raises(InvocationSelfFencedError) as refused:
+        await registry.register(agent, "turn", 1)
+
+    assert time.monotonic() - asked_at >= _LEASE - 0.05
+    assert time.monotonic() - asked_at < _LEASE + _SLACK + 0.2
+    assert "has not renewed the owner lease since it started" in str(refused.value)
+    assert await database.fetchone(
+        "SELECT 1 FROM stop_active_invocations WHERE agent_id = ?",
+        (agent.agent_id,),
+    ) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s16b_a_deleted_lease_row_is_missing_and_never_recreated(stop_database):
+    _database, store, registry = await stop_database.owner()
+    agent = _ReplicaAgent(f"did:test:s16b-{_suffix()}")
+    await _admit(registry, agent)
+    owner_id = registry._owner_id
+    # Two observed renewals, so the fence can name the clocks' gaps (N2).
+    await _wait_for(lambda: registry._clock_gaps is not None)
+
+    await store.lease_db.execute(
+        "DELETE FROM stop_owner_leases WHERE owner_id = ?", (owner_id,)
+    )
+    await _wait_fence(registry)
+    await asyncio.sleep(25 * _POLL)
+
+    assert _fence_reason(registry).startswith("owner lease row is missing")
+    assert re.search(_GAPS, _fence_reason(registry)), _fence_reason(registry)
+    assert registry._heartbeat.lease_over(owner_id).over.outcome == LEASE_MISSING
+    assert await store.lease.read(owner_id) is None
+
+
+class _HeartbeatKilled(BaseException):
+    """Ends the heartbeat thread from inside a renewal, as a crash would."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s16c_a_restarted_thread_does_not_recreate_a_deleted_lease_row(
+    stop_database, monkeypatch
+):
+    kill = threading.Event()
+
+    async def killable(original, store, owner_id, **kwargs):
+        if kill.is_set():
+            kill.clear()
+            raise _HeartbeatKilled()
+        return await original(store, owner_id, **kwargs)
+
+    _patch_heartbeat_renewal(monkeypatch, killable)
+    _database, store, registry = await stop_database.owner()
+    agent = _ReplicaAgent(f"did:test:s16c-{_suffix()}")
+    await _admit(registry, agent)
+    owner_id = registry._owner_id
+    heartbeat = registry._heartbeat
+
+    kill.set()
+    await _wait_for(lambda: not heartbeat.alive)
+    # Nothing restarted it: the next thread starts only after the delete.
+    assert heartbeat.launches == 1
+    assert await store.lease.read(owner_id) is not None
+    await store.lease_db.execute(
+        "DELETE FROM stop_owner_leases WHERE owner_id = ?", (owner_id,)
+    )
+    assert heartbeat.launches == 1 and not heartbeat.alive
+    assert heartbeat.ensure_running()
+    await _wait_fence(registry)
+    await asyncio.sleep(25 * _POLL)
+
+    assert heartbeat.launches == 2
+    assert _fence_reason(registry).startswith("owner lease row is missing")
+    assert heartbeat.lease_over(owner_id).over.outcome == LEASE_MISSING
+    assert await store.lease.read(owner_id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s17_after_an_ended_identity_the_same_thread_renews_the_next_and_admits(
+    stop_database,
+):
+    _database, store, registry = await stop_database.owner()
+    heartbeat = registry._heartbeat
+    ended_owner_id = registry._owner_id
+
+    await store.lease_db.execute(
+        "UPDATE stop_owner_leases SET ended_at = renewed_at WHERE owner_id = ?",
+        (ended_owner_id,),
+    )
+    await _wait_fence(registry)
+    await _wait_for(lambda: registry.owner_epoch == 2 and not registry._lease_lost)
+
+    assert heartbeat.launches == 1 and heartbeat.alive
+    assert registry._owner_id != ended_owner_id
+    agent = _ReplicaAgent(f"did:test:s17-{_suffix()}")
+    assert await registry.register(agent, "turn", 1)
+    assert not (await store.lease.read(registry._owner_id)).ended
+    # The admitted turn stays covered: the one fence is the ended identity's.
+    await asyncio.sleep(_LEASE + _SLACK)
+    assert len(registry.fences) == 1, _no_fence(registry)
+    assert _fence_reason(registry).startswith("owner lease was declared ended")
+    assert heartbeat.latest_renewed().owner_id == registry._owner_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_an_admission_re_establishes_an_idle_owner_once_then_refuses(
+    stop_database, monkeypatch
+):
+    """rv-4280-4, choice 1: an admission whose owner fenced with nothing
+    cancelled re-establishes ownership once, never twice.
+
+    The heartbeat thread dies while the owner is idle, and the next admission
+    restarts it more than a lease later, so the first identity has lapsed (M2).
+    That fence cancelled nothing: the admission re-establishes ownership under
+    a second identity. That identity's lease row is then lost (S16(b)), and
+    the heartbeat finds it missing before the admission is vouched for. The
+    second pass ends fenced too, so the admission is refused rather than
+    re-establishing a third identity.
+    """
+
+    kill = threading.Event()
+    established = threading.Event()
+    accepted: set[str] = set()
+    lost: set[str] = set()
+    first_owner: list[str] = []
+
+    async def renewal(original, store, owner_id, **kwargs):
+        if kill.is_set():
+            kill.clear()
+            raise _HeartbeatKilled()
+        if (
+            first_owner
+            and owner_id != first_owner[0]
+            and owner_id in accepted
+            and not lost
+        ):
+            # The re-established identity's row is lost before its next
+            # renewal, once the admission has re-established it.
+            assert await asyncio.to_thread(established.wait, 10)
+            lost.add(owner_id)
+            await store.lease_db.execute(
+                "DELETE FROM stop_owner_leases WHERE owner_id = ?", (owner_id,)
+            )
+        outcome = await original(store, owner_id, **kwargs)
+        if not isinstance(outcome, OwnerLeaseOver):
+            accepted.add(owner_id)
+        return outcome
+
+    _patch_heartbeat_renewal(monkeypatch, renewal)
+    database, _store, registry = await stop_database.owner()
+    heartbeat = registry._heartbeat
+    first_owner.append(registry._owner_id)
+    second_owner: list[str] = []
+    reacquire = registry._reacquire_owner_lease
+
+    async def reacquiring() -> None:
+        try:
+            await reacquire()
+            if second_owner or registry._lease_lost:
+                return
+            second_owner.append(registry._owner_id)
+            established.set()
+            # Hold this loop until the heartbeat publishes the new identity's
+            # lease as over, so the admission's own check sees it, not the
+            # relay's.
+            deadline = time.monotonic() + 5
+            while heartbeat.lease_over(registry._owner_id) is None:
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
+        finally:
+            # Never leave the heartbeat thread parked on it.
+            established.set()
+
+    registry._reacquire_owner_lease = reacquiring
+
+    kill.set()
+    await _wait_for(lambda: not heartbeat.alive)
+    await asyncio.sleep(_LEASE + 0.2)
+    # Idle, so nothing fenced and nothing restarted it.
+    assert not registry.fences
+    assert heartbeat.launches == 1
+
+    agent = _ReplicaAgent(f"did:test:bounded-reestablish-{_suffix()}")
+    with pytest.raises(InvocationSelfFencedError) as refused:
+        await registry.register(agent, "turn", 1)
+
+    message = str(refused.value)
+    assert message.startswith(
+        "distributed Stop owner lease expired before admission (epoch 2: "
+        "owner lease row is missing"
+    ), message
+    assert heartbeat.launches == 2
+    assert second_owner and second_owner[0] != first_owner[0]
+    assert heartbeat.lease_over(first_owner[0]).over.outcome == LEASE_LAPSED
+    assert heartbeat.lease_over(second_owner[0]).over.outcome == LEASE_MISSING
+    lapse, missing = (reason for _, reason in registry.fences[:2])
+    assert lapse.startswith("owner lease not renewed for "), lapse
+    assert "began a lease or more after its last accepted renewal" in lapse
+    assert missing.startswith("owner lease row is missing"), missing
+    assert await database.fetchone(
+        "SELECT 1 FROM stop_active_invocations WHERE agent_id = ?",
+        (agent.agent_id,),
+    ) is None
+
+
+# --------------------------------------------------------------------------
+# S18, S19: the move is conditioned on the owner, and the declaration never
+# waits for the host database.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s18_an_ended_owner_cannot_move_another_owners_generation(stop_database):
+    database, store = await stop_database.store()
+    ended_owner, _ = await _lease_owner_with_generation(store, stale=True)
+    await store.lease_db.execute(
+        "UPDATE stop_owner_leases SET ended_at = renewed_at WHERE owner_id = ?",
+        (ended_owner,),
+    )
+    other_owner, generation_id = await _lease_owner_with_generation(store, stale=False)
+
+    async with database.transaction(immediate=True):
+        assert await store._retire_generation(generation_id, ended_owner) is False
+
+    assert await _row_owner(database, generation_id, "stop_active_invocations") == other_owner
+    assert await _row_owner(database, generation_id, "stop_unresolved_invocations") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_s19_a_declaration_commits_while_the_host_writer_slot_is_held(
+    sqlite_stop_database,
+):
+    database, store = await sqlite_stop_database.store()
+    owner_id, generation_id = await _lease_owner_with_generation(store, stale=True)
+    _peer_database, peer = await sqlite_stop_database.store()
+    # An observer of the lease file, closed with the other connections.
+    observer = await sqlite_stop_database.open_file(
+        stop_owner_lease_database_path(sqlite_stop_database.path)
+    )
+    holder = sqlite3.connect(
+        str(sqlite_stop_database.path),
+        isolation_level=None,
+        timeout=5,
+        check_same_thread=False,
+    )
+    reap = None
+    reaped = None
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        reap = asyncio.create_task(
+            peer.reap_expired((generation_id,), lease_seconds=_LEASE)
+        )
+
+        async def declared() -> bool:
+            row = await observer.fetchone(
+                "SELECT ended_at FROM stop_owner_leases WHERE owner_id = ?",
+                (owner_id,),
+            )
+            return row is not None and row[0] is not None
+
+        deadline = time.monotonic() + 10
+        while not await declared():
+            assert time.monotonic() < deadline, "declared only after the hold"
+            await asyncio.sleep(_POLL)
+        assert holder.in_transaction
+        assert not reap.done()
+    finally:
+        try:
+            holder.rollback()
+        finally:
+            holder.close()
+        if reap is not None:
+            reaped = await asyncio.wait_for(reap, timeout=10)
+    assert reaped == (generation_id,)
+    assert await _row_owner(database, generation_id, "stop_unresolved_invocations") == owner_id
+
+
+# --------------------------------------------------------------------------
+# N1: the binding's re-read judges presence, never heartbeat_at (#4081, C11).
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_n1_a_turn_admitted_more_than_a_lease_ago_binds_on_a_healthy_owner(
+    stop_database,
+):
+    """``heartbeat_at`` is written once, at registration (L5), so every turn
+    older than a lease has an old one. The binding's re-read of the row
+    (``read_owner`` through ``_confirm_generation``) judges the row present
+    or absent, as the renewal's inventory does: a turn bound more than a
+    lease after its admission, under an owner that renews, binds and nothing
+    fences. Replaces ``test_a_confirm_read_leaves_an_expired_row_to_the_heartbeat``.
+    """
+
+    database, _store, registry = await stop_database.owner()
+    agent = _ReplicaAgent(f"did:test:n1-{_suffix()}")
+    generation_id = await _admit(registry, agent, "private-request")
+    registered = await database.fetchone(
+        "SELECT heartbeat_at FROM stop_active_invocations WHERE generation_id = ?",
+        (generation_id,),
+    )
+
+    await asyncio.sleep(2 * _LEASE)
+    assert not registry.fences, _no_fence(registry)
+
+    assert await registry.bind_public_turn(agent, "public-turn", "private-request", 1)
+    row = await database.fetchone(
+        "SELECT heartbeat_at, public_turn_digest, owner_id "
+        "FROM stop_active_invocations WHERE generation_id = ?",
+        (generation_id,),
+    )
+    # Still the registration's heartbeat, a lease and more old, and bound.
+    assert row[0] == registered[0]
+    assert row[1] is not None and str(row[2]) == registry._owner_id
+    assert not registry.fences, _no_fence(registry)
+
+
+# --------------------------------------------------------------------------
+# N2: what no other test pinned.
+# --------------------------------------------------------------------------
+
+
+async def _locking_read_waits(database) -> int:
+    """PostgreSQL sessions on this database waiting for a lock, now, in a
+    locking read (``SELECT ... FOR UPDATE``) of ``stop_active_invocations``.
+
+    Only a statement that is waiting counts. A session that holds the lock
+    and is idle in its transaction is not waiting for one.
+    """
+
+    return int(
+        await database.fetchval(
+            "SELECT count(*) FROM pg_stat_activity "
+            "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+            "AND query ILIKE 'SELECT %stop_active_invocations%FOR UPDATE%'"
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_n2_a_lease_less_reap_waits_for_an_old_owners_renewal_and_moves_nothing(
+    stop_database,
+):
+    """M4a: an old owner's renewal holds its row (PostgreSQL: ``FOR UPDATE``;
+    SQLite: the writer slot) while a Stop's reap of that lease-less
+    generation runs. The reap waits for it, then judges the ``heartbeat_at``
+    that renewal wrote, and moves nothing. On PostgreSQL that is the row lock
+    L3 takes before it reads ``heartbeat_at``: the reap waits in that locking
+    read. Without it the reap reads ``heartbeat_at`` unlocked, and the
+    statement left waiting for the renewal is its ``DELETE``, which then
+    finds the row changed and raises."""
+
+    database, store = await stop_database.store()
+    old_owner_database = await stop_database.open()
+    suffix = _suffix()
+    owner_id, generation_id = f"old-owner-{suffix}", f"old-generation-{suffix}"
+    assert await store.register(
+        generation_id=generation_id,
+        agent_id=f"did:test:n2b-{suffix}",
+        turn_id=f"turn-{suffix}",
+        owner_id=owner_id,
+        request_generation=1,
+    )
+    lease_old = await database_clock(database) - timedelta(seconds=_LEASE + 0.2)
+    await database.execute(
+        "UPDATE stop_active_invocations SET heartbeat_at = ? WHERE generation_id = ?",
+        (database_timestamp_text(database, lease_old), generation_id),
+    )
+    locked, release = asyncio.Event(), asyncio.Event()
+
+    async def held() -> None:
+        locked.set()
+        await asyncio.wait_for(release.wait(), timeout=10)
+
+    renewal = asyncio.create_task(
+        _main_renewal(old_owner_database, owner_id, between=held)
+    )
+    reap = None
+    try:
+        await asyncio.wait_for(locked.wait(), timeout=10)
+        waits_before = (
+            await _locking_read_waits(database)
+            if stop_database.backend == "postgres"
+            else 0
+        )
+        reap = asyncio.create_task(
+            store.reap_expired((generation_id,), lease_seconds=_LEASE)
+        )
+        if stop_database.backend == "postgres":
+            deadline = time.monotonic() + 10
+            while await _locking_read_waits(database) <= waits_before:
+                assert time.monotonic() < deadline, (
+                    "the reap never waited in its locking read"
+                )
+                assert not reap.done(), reap
+                await asyncio.sleep(_POLL)
+        else:
+            await asyncio.sleep(10 * _POLL)
+        assert not reap.done()
+        release.set()
+        await asyncio.wait_for(renewal, timeout=10)
+
+        assert await asyncio.wait_for(reap, timeout=10) == ()
+    finally:
+        release.set()
+        await asyncio.gather(renewal, return_exceptions=True)
+        if reap is not None:
+            await asyncio.gather(reap, return_exceptions=True)
+    assert await _row_owner(database, generation_id, "stop_active_invocations") == owner_id
+    assert await _row_owner(database, generation_id, "stop_unresolved_invocations") is None
+    assert await store.lease.read(owner_id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("outcome", [LEASE_ENDED, LEASE_MISSING, LEASE_LAPSED])
+async def test_n2_an_attempt_that_finds_the_lease_over_is_never_a_renewal(outcome):
+    """``lapsed``, ``ended`` and ``missing`` set neither the heartbeat's newest
+    renewal nor the identity's newest accepted one (au-4280-2, condition 1):
+    the registry folds only renewals, and M2 measures from the accepted one."""
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def no_database():
+        yield None
+
+    over_now = threading.Event()
+
+    async def renew(_databases, owner_id):
+        if over_now.is_set():
+            if outcome == LEASE_LAPSED:
+                # Nothing is accepted until the identity lapses (M2).
+                raise ConnectionError("renewal store unavailable")
+            return OwnerLeaseOver(outcome, f"owner lease {outcome}")
+        return ("inventory", owner_id)
+
+    heartbeat = OwnerHeartbeat(
+        no_database, renew, interval_seconds=_POLL, lease_seconds=_LEASE
+    )
+    heartbeat.start("over-owner")
+    try:
+        await _wait_for(lambda: heartbeat.latest_accepted("over-owner") is not None)
+        over_now.set()
+        await _wait_for(lambda: heartbeat.lease_over("over-owner") is not None)
+        over = heartbeat.lease_over("over-owner")
+        accepted = heartbeat.latest_accepted("over-owner")
+
+        assert over.over.outcome == outcome
+        assert not over.accepted
+        assert accepted.started < over.started
+        assert heartbeat.latest_renewed() is accepted
+        # And it stays so: nothing later renews that identity.
+        await asyncio.sleep(5 * _POLL)
+        assert heartbeat.latest_renewed() is accepted
+        assert heartbeat.latest_accepted("over-owner") is accepted
+    finally:
+        assert await heartbeat.stop(timeout=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_n2_an_admission_waiting_for_a_restarted_heartbeat_leaves_on_its_lapse(
+    stop_database, monkeypatch
+):
+    """au-4280-2: the admission's wait for a restarted heartbeat leaves as
+    soon as that heartbeat publishes the identity lapsed (M2), rather than
+    holding the registration lock until the restart's deadline a lease
+    later. With the relay stopped, only the admission's own loop can see the
+    lapse; it re-establishes the idle owner and admits."""
+
+    kill = threading.Event()
+    allow_publish, parked = threading.Event(), threading.Event()
+    allow_publish.set()
+    publish_over = OwnerHeartbeat._publish_over
+
+    def gated_publish(heartbeat, owner_id, started, over):
+        if not allow_publish.is_set():
+            parked.set()
+            assert allow_publish.wait(10)
+        return publish_over(heartbeat, owner_id, started, over)
+
+    async def killable(original, store, owner_id, **kwargs):
+        if kill.is_set():
+            kill.clear()
+            raise _HeartbeatKilled()
+        return await original(store, owner_id, **kwargs)
+
+    monkeypatch.setattr(OwnerHeartbeat, "_publish_over", gated_publish)
+    _patch_heartbeat_renewal(monkeypatch, killable)
+    _database, _store, registry = await stop_database.owner()
+    heartbeat = registry._heartbeat
+    lapsing_owner_id = registry._owner_id
+    await _stop_relay(registry)
+    admission = None
+    try:
+        kill.set()
+        await _wait_for(lambda: not heartbeat.alive)
+        # More than a lease since the identity's last accepted renewal.
+        await asyncio.sleep(_LEASE + 0.1)
+        allow_publish.clear()
+        agent = _ReplicaAgent(f"did:test:n2d-{_suffix()}")
+        admission = asyncio.create_task(registry.register(agent, "turn", 1))
+        # The restarted thread found the lapse and is about to publish it.
+        assert await asyncio.to_thread(parked.wait, 10)
+        await asyncio.sleep(5 * _POLL)
+        assert not admission.done() and not registry.fences
+        released_at = time.monotonic()
+        allow_publish.set()
+
+        assert await asyncio.wait_for(admission, timeout=10)
+        assert time.monotonic() - released_at < _LEASE / 2
+        assert heartbeat.launches == 2
+        assert heartbeat.lease_over(lapsing_owner_id).over.outcome == LEASE_LAPSED
+        assert registry.owner_epoch == 2 and registry._owner_id != lapsing_owner_id
+        assert len(registry.fences) == 1
+        assert "began a lease or more after its last accepted renewal" in (
+            _fence_reason(registry)
+        )
+    finally:
+        allow_publish.set()
+        if admission is not None:
+            await asyncio.gather(admission, return_exceptions=True)
+
+
+# --------------------------------------------------------------------------
+# rv-4280-8: a never-started registry (P3-4) and the store opener (X2).
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_p3_4_a_registry_that_was_never_started_refuses_admission_by_name(
+    stop_database,
+):
+    """Nothing renews the owner lease of a registry that was never started,
+    so no admission can be vouched for (#4280, L1a): it is refused, naming
+    why, and writes no active row (rv-4280-8, P3-4)."""
+
+    database, _store, registry = await stop_database.owner(start=False)
+    agent = _ReplicaAgent(f"did:test:p34-{_suffix()}")
+
+    with pytest.raises(InvocationSelfFencedError) as refused:
+        await registry.register(agent, "turn", 1)
+    assert str(refused.value) == (
+        "distributed Stop owner heartbeat was never started, so admission was "
+        "refused: nothing renews the owner lease"
+    )
+    assert registry._heartbeat is None
+    assert registry._active == {}
+    assert not registry.fences and not registry._lease_lost
+    rows = await database.fetchall(
+        "SELECT generation_id FROM stop_active_invocations WHERE agent_id = ?",
+        (agent.agent_id,),
+    )
+    assert rows == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_x2_the_opener_a_sqlite_store_names_is_exported_by_the_stop_package(
+    sqlite_stop_database,
+):
+    """A SQLite store built without its lease database tells its caller to
+    open the store with ``open_distributed_invocation_store``. That name is
+    exported by ``kestrel_sovereign.stop``, and opens a store whose lease is
+    in its own file (rv-4280-8, X2)."""
+
+    from kestrel_sovereign import stop
+
+    database = await sqlite_stop_database.open()
+    with pytest.raises(RuntimeError) as named:
+        DistributedInvocationStore(database).lease_db
+    message = str(named.value)
+    assert message.endswith("open the store with open_distributed_invocation_store")
+    opener_name = message.rsplit(" ", 1)[-1]
+    assert opener_name in stop.__all__
+    opener = getattr(stop, opener_name)
+    assert opener is invocation_module.open_distributed_invocation_store
+
+    store = await opener(database)
+    sqlite_stop_database._stores.append(store)
+    await store.ensure_schema()
+    assert store.lease_db is not database
+    assert await store.lease.read("no-such-owner") is None

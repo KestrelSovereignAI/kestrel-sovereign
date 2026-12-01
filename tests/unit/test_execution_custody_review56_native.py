@@ -249,10 +249,12 @@ async def test_distributed_completion_cannot_retry_native_control_into_success(t
     from kestrel_sovereign.storage.async_database import AsyncDatabase
     from kestrel_sovereign.stop import DistributedInvocationRegistry, DistributedInvocationStore
     from tests.unit.test_distributed_stop_invocations import _ReplicaAgent
+    from kestrel_sovereign.stop.invocation import open_distributed_invocation_store
     db = await AsyncDatabase.sqlite(str(tmp_path / "distributed-control.db"))
-    store = DistributedInvocationStore(db)
+    store = await open_distributed_invocation_store(db)
     await store.ensure_schema()
     registry = DistributedInvocationRegistry(store, poll_seconds=0.01, owner_lease_seconds=1)
+    registry.start()
     agent = _ReplicaAgent("did:test:distributed56")
     assert await registry.register(agent, "original-turn", 1)
     ticket = await registry.request_turn(agent.agent_id, "original-turn")
