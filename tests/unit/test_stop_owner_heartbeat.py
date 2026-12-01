@@ -9,6 +9,7 @@ acceptance checks, plus the heartbeat's own lifecycle.
 import asyncio
 import logging
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -605,17 +606,25 @@ _RESTART_REASON = (
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(60)
-@pytest.mark.parametrize("preempt_sample", [False, True])
 async def test_a_failed_restart_stays_unhealthy_through_the_next_restart_until_a_renewal(
-    tmp_path, monkeypatch, preempt_sample,
+    tmp_path, monkeypatch,
 ):
     """A restarted heartbeat dies before renewing; the relay starts another,
-    whose renewals keep failing. Through that thread's first lease, while
-    admission would still wait for it, health keeps reporting the failure,
-    naming it, rather than reading healthy before anything renewed the owner
-    (#3987). That thread starts a lease after the identity's last accepted
-    renewal, so the identity lapses (#4280, M2); once renewals succeed,
-    ownership is re-established under a new identity."""
+    whose renewals keep failing. From that third launch until ownership is
+    re-established, health is self-fenced and names the restart that died,
+    rather than reading healthy before anything renewed the owner (#3987).
+
+    The third thread starts a lease after the identity's last accepted
+    renewal, so its first attempt finds that identity lapsed and the owner
+    is fenced (#4280, M2), about a poll after the launch. Before that fence,
+    health names the dead restart and the third thread's state, as on main.
+    After it, health names the lapse, then the dead restart, then, once
+    re-establishment was attempted, why it failed: the new identity's
+    renewal raised the ConnectionError. The lapsed identity is never renewed
+    again, so a "last renewal failed" state of its own no longer exists; the
+    ConnectionError is named as the re-establishment failure instead. Once
+    renewals succeed, ownership is re-established under a new identity and
+    the dead restart stands for nothing."""
 
     db, _store, registry = await _owner_registry(
         tmp_path / "restart-retry-still-failing.db",
@@ -650,62 +659,66 @@ async def test_a_failed_restart_stays_unhealthy_through_the_next_restart_until_a
         await _wait_for(lambda: heartbeat.launches == 3, timeout=10)
         third_launch = heartbeat.launched_at
         samples = []
-        preempted = saw_failed_renewal = False
-
-        def observed_health():
-            nonlocal preempted, saw_failed_renewal
-            if preempt_sample and saw_failed_renewal and not preempted:
-                # A real host pause between timestamp and observation can
-                # straddle the first lease; the heartbeat thread keeps running.
-                remaining = third_launch + _HEALTHY_LEASE_SECONDS + 0.005 - time.monotonic()
-                if remaining > 0.005:
-                    time.sleep(remaining)
-                    preempted = True
-            health = _server_owner_health(agent)
-            if health[1] and "its last renewal failed (ConnectionError)" in health[1]:
-                saw_failed_renewal = True
-            return health
-
         while time.monotonic() < third_launch + _HEALTHY_LEASE_SECONDS + 0.2:
-            started = time.monotonic()
-            health = observed_health()
-            samples.append((started, time.monotonic(), health))
+            samples.append(_server_owner_health(agent))
             await asyncio.sleep(0.005)
-        assert not preempt_sample or preempted, "Declared lease-boundary preemption did not run"
+        # Read after the loop's deadline, still before ``failing.clear()``.
+        after_loop = _server_owner_health(agent)
         assert heartbeat.alive
         assert heartbeat.launches == 3
+        assert registry._lease_lost
+        assert registry._owner_id == first_owner_id
         assert not heartbeat.renewed_since_launch(registry._owner_id)
+        assert samples
+        observed = [*samples, after_loop]
         assert all(
             status == "self_fenced" and not ready
-            for _, _, (status, _reason, ready) in samples
+            for status, _reason, ready in observed
         )
-        # Through the third thread's first lease health names the cause
-        # (#3987): the restart that died, then the retry's own failure.
-        within = [
-            reason
-            for _, completed_at, (_status, reason, _ready) in samples
-            if completed_at < third_launch + _HEALTHY_LEASE_SECONDS
-        ]
-        assert within
-        unnamed = [
-            reason
-            for reason in within
-            if not reason.startswith(
-                _RESTART_REASON + died + "; the next restart has not renewed "
-                "it yet: "
-            )
-        ]
+        # Every sample, fenced or not, names the restart that died (#3987).
+        died_clause = (
+            "the owner heartbeat was restarted and has not renewed the owner "
+            "lease: " + died
+        )
+        unnamed = [reason for _status, reason, _ready in observed if died_clause not in reason]
         assert not unnamed, (
-            "health did not name the failed restart through the next "
-            f"thread's first lease: {sorted(set(unnamed))}"
+            "health did not name the failed restart from the third launch "
+            f"until ownership was re-established: {sorted(set(unnamed))}"
         )
-        assert any("its last renewal failed (ConnectionError)" in r for r in within)
-        # Past its first lease the newest thread's own failure is named.
-        # Read here, after the loop's deadline, instead of classifying a
-        # potentially interrupted last sample as a post-lease observation.
-        assert _server_owner_health(agent)[1].startswith(
-            _RESTART_REASON + "its last renewal failed (ConnectionError)"
+        # Two shapes. Before the M2 fence (about a poll after the launch, so
+        # possibly never sampled): the dead restart, then the third thread's
+        # state. After it: the lapse with its clock gaps (#4081), the dead
+        # restart, then any re-establishment failure. The fence lasts until
+        # renewals succeed.
+        unfenced = _RESTART_REASON + died + "; the next restart has not renewed it yet: "
+        fenced = re.compile(
+            r"epoch 1: owner lease not renewed for \d+\.\d s \(lease is "
+            + re.escape(f"{_HEALTHY_LEASE_SECONDS:.1f}")
+            + r" s\): the heartbeat's next attempt began a lease or more after "
+            r"its last accepted renewal, so it renewed nothing; "
+            r"(?:fewer than two observed renewals have read the clocks, so "
+            r"their gaps are unknown|between the last two observed renewals "
+            r"the wall clock moved [+-]\d+\.\d s and the monotonic clock "
+            r"[+-]\d+\.\d s(?:: clock discontinuity)?); "
+            + re.escape(died_clause)
+            + r"(?:; re-establishment failed: .+)?\Z"
         )
+        shapes = [
+            "fenced" if fenced.match(reason) else
+            "unfenced" if reason.startswith(unfenced) else reason
+            for _status, reason, _ready in observed
+        ]
+        unshaped = [shape for shape in shapes if shape not in ("fenced", "unfenced")]
+        assert not unshaped, sorted(set(unshaped))
+        assert shapes[-1] == "fenced"
+        assert "unfenced" not in shapes[shapes.index("fenced"):], shapes
+        # The ConnectionError is named as why ownership could not be
+        # re-established: the lapsed identity is never renewed again.
+        connection = (
+            "re-establishment failed: owner lease store unavailable (ConnectionError)"
+        )
+        assert any(connection in reason for _status, reason, _ready in samples)
+        assert connection in after_loop[1]
         assert not agent.operation_started.is_set()
 
         failing.clear()

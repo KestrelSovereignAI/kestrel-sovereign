@@ -1723,7 +1723,11 @@ class DistributedInvocationRegistry:
         Names both the lease loss and, once one was attempted, why ownership
         could not yet be re-established. An owner whose restarted heartbeat
         failed to renew it is named with the heartbeat's state, until the
-        heartbeat renews it, through any restart in between.
+        heartbeat renews it, through any restart in between. That holds
+        through a fence too (#4280): while fenced, the retained restart
+        failure that still stands for the fenced owner is named after the
+        fence reason and before any re-establishment failure, until
+        ownership is re-established.
         """
 
         if not self._lease_lost:
@@ -1735,6 +1739,9 @@ class DistributedInvocationRegistry:
                 f"{unavailable}"
             )
         reason = self._fence_reason or "owner lease lost"
+        standing = self._standing_restart_failure()
+        if standing is not None:
+            reason = f"{reason}; the {self._unrenewed_heartbeat()}: {standing.reason}"
         if self._reacquisition_failure is None:
             return f"epoch {self._owner_epoch}: {reason}"
         return (
