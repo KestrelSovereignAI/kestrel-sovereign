@@ -16,6 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from kestrel_sovereign import phoenix_supervisor as ps
+from tests.shared import app_state as shared_app_state
 
 
 def _mode(path):
@@ -1226,22 +1227,18 @@ def test_mint_endpoint_requires_auth(monkeypatch):
 
 @pytest.fixture
 def restored_app_state():
-    """Restore the shared host ``app``'s state exactly after a real-lifespan test.
+    """Restore the shared host ``app``'s state keys after a real-lifespan test.
 
     The real lifespan writes dozens of ``app.state`` keys (``startup_error``,
     ``phoenix_disabled_reason``, the feature-router registries, ...). Left
     behind, they leak into every later test in the same process that mounts
     this ``app``: a stale ``startup_error`` turns its ``/health`` into a 503
-    (#4297). Snapshot the whole state, and put it back as it was.
+    (#4297). The shared helper puts every key back as it was.
     """
     from server import app
 
-    saved = dict(app.state._state)
-    try:
+    with shared_app_state.restored_app_state(app):
         yield app
-    finally:
-        app.state._state.clear()
-        app.state._state.update(saved)
 
 
 def test_real_lifespan_never_spawns_phoenix_under_pytest(monkeypatch, restored_app_state):

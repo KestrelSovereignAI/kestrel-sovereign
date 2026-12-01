@@ -62,6 +62,7 @@ from kestrel_sovereign.storage.async_database import AsyncDatabase
 from kestrel_sovereign.storage.database_clock import database_clock
 from tests.unit.test_distributed_stop_invocations import (
     _HEALTHY_LEASE_SECONDS,
+    _PublishOverGate,
     _SelfFencingReplicaAgent,
     _open_sqlite_stop_store,
     _patch_heartbeat_renewal,
@@ -397,8 +398,10 @@ async def test_a_restarted_heartbeat_that_does_not_renew_refuses_the_turn_by_nam
             failing.set()
             # The turn restarts the thread a lease or more after the
             # identity's last accepted renewal, so the new thread's very first
-            # attempt finds it lapsed (#4280, M2): a lease before the
-            # restart's own deadline, whatever the thread's start latency.
+            # attempt finds it lapsed (#4280, M2). That attempt comes one start
+            # latency after the restart, so the lapse precedes the restart's
+            # own one-lease deadline by the lease minus that start latency:
+            # the order holds for any start latency below a lease.
             last = heartbeat.latest_accepted(lapsing_owner_id)
             await _wait_for(
                 lambda: time.monotonic() - last.started >= _HEALTHY_LEASE_SECONDS
@@ -480,8 +483,10 @@ async def test_server_health_reports_a_restart_that_cannot_renew_until_it_does(
         lapsing_owner_id = registry._owner_id
         # The first turn restarts the thread a lease or more after the
         # identity's last accepted renewal, so the new thread's very first
-        # attempt finds it lapsed (#4280, M2): a lease before the restart's
-        # own deadline, whatever the thread's start latency.
+        # attempt finds it lapsed (#4280, M2). That attempt comes one start
+        # latency after the restart, so the lapse precedes the restart's own
+        # one-lease deadline by the lease minus that start latency: the order
+        # holds for any start latency below a lease.
         last = heartbeat.latest_accepted(lapsing_owner_id)
         await _wait_for(
             lambda: time.monotonic() - last.started >= _HEALTHY_LEASE_SECONDS
@@ -895,17 +900,7 @@ async def test_a_heartbeat_thread_that_cannot_be_started_is_named_until_one_rene
     registry.attach(agent)
     kill, failing = _killable_heartbeat(monkeypatch)
     refuse_start = _refusable_heartbeat_start(monkeypatch)
-    allow_publish, parked = threading.Event(), threading.Event()
-    allow_publish.set()
-    publish_over = OwnerHeartbeat._publish_over
-
-    def gated_publish(heartbeat, owner_id, started, over):
-        if not allow_publish.is_set():
-            parked.set()
-            assert allow_publish.wait(10)
-        return publish_over(heartbeat, owner_id, started, over)
-
-    monkeypatch.setattr(OwnerHeartbeat, "_publish_over", gated_publish)
+    publish_gate = _PublishOverGate(monkeypatch)
     registry.start()
     heartbeat = registry._heartbeat
     first_owner_id = registry._owner_id
@@ -939,10 +934,10 @@ async def test_a_heartbeat_thread_that_cannot_be_started_is_named_until_one_rene
         # publishes that, so nothing can fence before health is read.
         failed_launches = heartbeat.launches
         failing.set()
-        allow_publish.clear()
+        publish_gate.hold()
         refuse_start.clear()
         await _wait_for(lambda: heartbeat.alive, timeout=10)
-        assert await asyncio.to_thread(parked.wait, 10)
+        assert await asyncio.to_thread(publish_gate.parked.wait, 10)
         assert heartbeat.launches == failed_launches + 1
         status, reason, ready = _server_owner_health(agent)
         assert (status, ready) == ("self_fenced", False)
@@ -955,7 +950,7 @@ async def test_a_heartbeat_thread_that_cannot_be_started_is_named_until_one_rene
         # Released, the lapse fences the idle owner. From then until
         # ownership is re-established, health names the lapse, then the
         # failed start, then why re-establishment failed.
-        allow_publish.set()
+        publish_gate.open()
         await _wait_for(lambda: registry._lease_lost)
         fenced = _fenced_restart_reason(
             _RESTART_REASON.removeprefix("epoch 1: ") + cannot_start
@@ -985,13 +980,77 @@ async def test_a_heartbeat_thread_that_cannot_be_started_is_named_until_one_rene
         assert heartbeat.lease_over(first_owner_id).over.outcome == LEASE_LAPSED
         assert not registry._lease_lost
     finally:
-        allow_publish.set()
+        publish_gate.release()
         refuse_start.clear()
         kill.clear()
         failing.clear()
         agent.release_operation.set()
         await registry.close()
         await db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("opened", ["in_time", "late"])
+async def test_a_publish_gate_that_times_out_fails_the_test_at_its_open(
+    monkeypatch, opened
+):
+    """The publish gate holds the heartbeat's lapse on the heartbeat thread.
+    Opened in time, it lets the lapse through and fails nothing. Held past
+    its timeout, it keeps holding the lapse and asserts nothing on that
+    thread, which stays alive; the test's own ``open()`` fails instead,
+    naming the gate (#4302)."""
+
+    timeout = 0.05 if opened == "late" else 10.0
+    publish_gate = _PublishOverGate(monkeypatch, timeout=timeout)
+
+    @asynccontextmanager
+    async def no_database():
+        yield None
+
+    lapsing = threading.Event()
+
+    async def renew(_database, owner_id):
+        if lapsing.is_set():
+            # Nothing is accepted from here on, so the identity lapses (M2).
+            raise ConnectionError("owner lease store unavailable")
+        return ("inventory", owner_id)
+
+    heartbeat = OwnerHeartbeat(
+        no_database,
+        renew,
+        interval_seconds=0.01,
+        lease_seconds=_HEALTHY_LEASE_SECONDS,
+    )
+    heartbeat.start("gated-owner")
+    try:
+        await _wait_for(lambda: heartbeat.latest_accepted("gated-owner") is not None)
+        publish_gate.hold()
+        lapsing.set()
+        assert await asyncio.to_thread(publish_gate.parked.wait, 10)
+        assert heartbeat.lease_over("gated-owner") is None
+        if opened == "late":
+            await _wait_for(lambda: publish_gate.timed_out or not heartbeat.alive)
+            # Past its timeout the lapse is still held, on a thread still alive.
+            assert heartbeat.alive
+            assert heartbeat.lease_over("gated-owner") is None
+            with pytest.raises(AssertionError) as late:
+                publish_gate.open()
+            assert str(late.value) == (
+                "the publish gate timed out: the heartbeat's lease-over "
+                "publication waited more than 0.05 s at it before the test "
+                "opened it"
+            )
+        else:
+            publish_gate.open()
+            assert not publish_gate.timed_out
+        await _wait_for(lambda: heartbeat.lease_over("gated-owner") is not None)
+        assert heartbeat.alive
+        assert heartbeat.lease_over("gated-owner").over.outcome == LEASE_LAPSED
+    finally:
+        publish_gate.release()
+        lapsing.clear()
+        assert await heartbeat.stop(timeout=10)
 
 
 @pytest.mark.asyncio

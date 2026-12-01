@@ -39,7 +39,11 @@ from kestrel_sovereign.stop import (
     StopScope,
 )
 from kestrel_sovereign.stop.invocation import open_distributed_invocation_store
-from kestrel_sovereign.stop.owner_heartbeat import LEASE_ENDED, OwnerLeaseOver
+from kestrel_sovereign.stop.owner_heartbeat import (
+    LEASE_ENDED,
+    OwnerHeartbeat,
+    OwnerLeaseOver,
+)
 
 
 # Short real leases for tests that deliberately exercise expiry (#3330).
@@ -113,6 +117,75 @@ class _RenewalGate:
         assert await asyncio.to_thread(self.parked.wait, 30)
 
     def open(self) -> None:
+        self._open.set()
+
+
+class _PublishOverGate:
+    """Hold the owner heartbeat's lease-over publication until the test opens it.
+
+    Every ``OwnerHeartbeat._publish_over`` passes through the gate, on the
+    heartbeat thread. While the gate is held, a publication sets ``parked``
+    and waits, so nothing learns that the identity's lease is over until the
+    test calls :meth:`open`.
+
+    A publication still waiting ``timeout`` seconds after it parked is
+    recorded as late and goes on waiting. Nothing is asserted on the
+    heartbeat thread: that would kill the thread, and the test would fail
+    later with a less useful message. :meth:`open`, on the test's own task,
+    fails the test by name instead (#4302). A test calls :meth:`release` in
+    its ``finally``, so a held publication is never left waiting.
+    """
+
+    def __init__(self, monkeypatch, *, timeout: float = 10.0):
+        self._timeout = timeout
+        self._lock = threading.Lock()
+        self._open = threading.Event()
+        self._open.set()
+        self._timed_out = False
+        self.parked = threading.Event()
+        publish_over = OwnerHeartbeat._publish_over
+
+        def gated(heartbeat, owner_id, started, over):
+            if not self._open.is_set():
+                self.parked.set()
+                if not self._open.wait(self._timeout):
+                    with self._lock:
+                        if not self._open.is_set():
+                            self._timed_out = True
+                    self._open.wait()
+            return publish_over(heartbeat, owner_id, started, over)
+
+        monkeypatch.setattr(OwnerHeartbeat, "_publish_over", gated)
+
+    @property
+    def timed_out(self) -> bool:
+        """Whether a held publication has waited past ``timeout``."""
+
+        with self._lock:
+            return self._timed_out
+
+    def hold(self) -> None:
+        """Make the next publication wait at the gate until :meth:`open`."""
+
+        self.parked.clear()
+        self._open.clear()
+
+    def open(self) -> None:
+        """Let a held publication through; fail if it waited past ``timeout``."""
+
+        with self._lock:
+            self._open.set()
+            timed_out = self._timed_out
+        if timed_out:
+            raise AssertionError(
+                "the publish gate timed out: the heartbeat's lease-over "
+                f"publication waited more than {self._timeout:g} s at it "
+                "before the test opened it"
+            )
+
+    def release(self) -> None:
+        """Let any held publication through without judging it, for cleanup."""
+
         self._open.set()
 
 
