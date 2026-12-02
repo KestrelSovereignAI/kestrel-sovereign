@@ -42,6 +42,8 @@ from kestrel_sovereign.security.path_identity import (
 HOST_DB_USES_DEFAULT_ENV = "KESTREL_HOST_DB_LAUNCH_USES_DEFAULT"
 HOST_FEATURE_DB_FILENAME = "host-features.db"
 LEGACY_HOST_DB_FILENAME = "kestrel_host.db"
+# The Distributed Stop owner lease's own file, beside the host database (#4280).
+STOP_OWNER_LEASE_DB_SUFFIX = "-stop-owner-leases.db"
 SQLITE_AUXILIARY_SUFFIXES = ("-wal", "-shm", "-journal")
 
 _HOST_BACKEND_ENV_NAMES = (
@@ -723,6 +725,42 @@ def prepare_host_database(
     return destination
 
 
+def stop_owner_lease_database_path(host_database: Path) -> Path:
+    """The Stop owner lease file that belongs to ``host_database`` (#4280).
+
+    It is in the host database's directory and named after the host
+    database's stem: ``host-features.db`` has
+    ``host-features-stop-owner-leases.db``. Two host databases in one
+    directory share a lease file only if they share a stem; every row is one
+    owner identity's, so a shared file confuses no owner. No filesystem I/O.
+    """
+
+    host_database = absolute_without_following_leaf(Path(host_database))
+    return host_database.parent / (
+        f"{host_database.stem}{STOP_OWNER_LEASE_DB_SUFFIX}"
+    )
+
+
+def prepare_stop_owner_lease_database(host_database: Path) -> Path:
+    """Securely pre-create the Stop owner lease file beside the host database.
+
+    The owner lease lives alone in this file so its renewal never waits for
+    the host database's writer slot (#4280). It is created under the same
+    private-file rules as the host database: the directory must already be
+    private, an existing family is restricted to ``0600``, and the main file
+    is pre-created ``0600`` before SQLite opens it, so the WAL and SHM files
+    SQLite creates take that mode.
+    """
+
+    path = stop_owner_lease_database_path(host_database)
+    label = "Stop owner lease database"
+    require_private_directory(path.parent, label=label)
+    _harden_existing_family(path, label=label)
+    ensure_private_file(path, label=label)
+    validate_sqlite_family_private(path, label=label)
+    return path
+
+
 __all__ = [
     "AGENT_DB_PATH_ENV",
     "DERIVED_HOST_DB_PATH_ENV",
@@ -732,14 +770,17 @@ __all__ = [
     "HOST_DB_USES_DEFAULT_ENV",
     "HOST_FEATURE_DB_FILENAME",
     "LEGACY_HOST_DB_FILENAME",
+    "STOP_OWNER_LEASE_DB_SUFFIX",
     "HostDatabaseLaunchContext",
     "HostStorageError",
     "host_database_path",
     "legacy_host_database_path",
     "pin_host_database_launch_context",
     "prepare_host_database",
+    "prepare_stop_owner_lease_database",
     "resolve_host_database_launch_context",
     "sqlite_family",
+    "stop_owner_lease_database_path",
     "validate_host_database_parent_readiness",
     "validate_host_database_migration_readiness",
     "validate_sqlite_family_private",

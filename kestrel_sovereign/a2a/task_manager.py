@@ -608,18 +608,31 @@ class TaskManager:
         """
         Find which agent/skill handles a command.
 
+        A registered prefix may be several words (``!recall list``), so the
+        longest one whose words open the command wins: ``!recall list 5``
+        reaches ``!recall list``, not ``!recall`` searching for "list"
+        (#4253). The table compares whole words, the way
+        ``parse_command_args`` strips a prefix, so its ``!recall`` never
+        claims ``!recalls``. A line no registered prefix opens falls through
+        to each provider's own ``get_skill_for_command``, which keeps its own
+        matching.
+
         Args:
             command: Command string like "!list-models"
 
         Returns:
             Tuple of (agent_id, skill_id) or None if not found
         """
-        # Check exact command prefix matches
-        parts = command.strip().split()
-        if parts:
-            cmd = parts[0].lower()
-            if cmd in self._command_to_skill:
-                return self._command_to_skill[cmd]
+        words = command.split()
+        longest = max(
+            (len(prefix.split()) for prefix in self._command_to_skill), default=0
+        )
+        for length in range(min(len(words), longest), 0, -1):
+            registration = self._command_to_skill.get(
+                " ".join(words[:length]).lower()
+            )
+            if registration is not None:
+                return registration
 
         # Fallback: ask each handler
         for agent_id, (_, handler) in self._providers.items():

@@ -478,6 +478,45 @@ backup, so record the decision and validate identity/constitution continuity
 before reopening traffic. A failed v2 canary is therefore not a reason to
 restart a legacy image against the fenced live database.
 
+### Distributed Stop owner lease upgrade (#4280)
+
+The release that moves the Stop owner lease into `stop_owner_leases` changes
+how one host decides another's owner is dead. Crossing it, on SQLite or
+PostgreSQL, is all at once:
+
+- no traffic split between a revision before #4280 and one after it;
+- no rollback across it while turns are in flight;
+- the old revision is **unreachable**, not only unsplit: a Cloud Run revision
+  tag, or any route that still reaches an old instance, keeps it able to
+  receive a Stop.
+
+New code judges an owner that has no lease row (one from before #4280) by the
+old rule: its generation is retired once the `heartbeat_at` that owner keeps
+renewing is a lease old. Old code cannot be changed, and it judges every owner
+by `heartbeat_at`, which new code writes once, at registration. **The accepted
+cost:** while an instance from before #4280 still handles Stop requests and an
+owner from after it has work, a Stop that old instance handles retires the
+generations it names once they are a lease old. That owner then fences with
+`durable generation was lost`, and **the fence takes the whole owner: every
+in-flight turn of every agent it hosts**. The named turn does stop. The old
+instance's wait returns `unreachable` unless the fenced owner settles the
+generation inside the wait; do not expect `stopped`.
+
+There is no fence against reapers from before #4280: dropping or renaming
+`heartbeat_at` would break every older `register()`, so a rollback would boot a
+host that admits nothing.
+
+**This release needs the host's CPU allocated between requests** (#4299). The
+heartbeat judges its lease by `time.monotonic()`, which keeps counting while a
+process gets no CPU: Cloud Run with CPU allocated only during requests,
+`docker pause`, SIGSTOP. A heartbeat thread that resumes a lease or more after
+its identity's last accepted renewal finds that identity lapsed, so on such a
+deployment every idle gap of a lease (2.0 s) or more fences the idle owner and
+re-establishes it under a new identity, and the first turn after the gap may
+be refused. Do not cross this release on a deployment whose CPU is withheld
+between requests until #4299 is decided. A host whose heartbeat thread keeps
+running between requests is unaffected.
+
 ### Windows scheduler time zones
 
 The base package installs `tzdata` on Windows because Windows does not provide
@@ -724,23 +763,37 @@ runs again. It no longer fences the Distributed Stop owner (#3889): the owner
 lease is renewed by a heartbeat thread with its own event loop and its own
 connection to the Stop database, so it keeps renewing while the loop is
 blocked. That heartbeat proves the process is alive, not that the loop is
-responsive. One coupling remains: a Stop-database write transaction left open
-across a stall (SQLite's write lock, or a PostgreSQL lock on one of the owner's
-rows) holds the renewal back until it ends.
+responsive.
+
+Since #4280 the lease is one row per owner identity in `stop_owner_leases`,
+renewed by one statement. On SQLite that table is alone in its own file in the
+host database's directory, `<host database name>-stop-owner-leases.db` (for
+the default, `host-features-stop-owner-leases.db`), created `0600` in the same
+private directory. On PostgreSQL it is in the Stop database. A transaction held
+open on the host database, or a lock on one of the owner's generation rows, no
+longer holds the renewal back: before #4280 a renewal waited behind ordinary
+host-database writers for the writer slot, and six fences between 2026-11-16
+and 11-28 spent 0.8 to 2.1 s there. Only the lease row's own writers, and the
+volume's write latency, can hold a renewal back now.
 
 A renewal says where its time goes (#4081). The attempt in flight is in one
-phase at a time: `open` while the heartbeat opens its connection; on SQLite
-`slot_wait` until `BEGIN IMMEDIATE` returns with the writer slot, then
-`write`, `inventory` and `commit`. On PostgreSQL every attempt begins in
-`open` until its transaction holds a connection: the heartbeat's pool
-connects only when its first transaction asks it for a connection, and again
-after it loses one, so connecting to the database is `open`. Then `write`,
-`inventory` and `commit`, where a wait for a row lock on one of the owner's
-rows is part of `write`. Time in `slot_wait` means another connection held
-SQLite's writer slot; time in `commit` is the commit itself, so the volume's
-write latency. An attempt that takes a quarter of the lease or more logs one
-`WARNING` once it finishes, `Distributed Stop owner renewal was slow`, with
-every phase's duration.
+phase at a time: `open` while the heartbeat opens its connections; on SQLite
+`slot_wait` until `BEGIN IMMEDIATE` returns with the lease file's writer slot,
+then `write`, `commit`, `clock`, the one read of the lease store's clock after
+the statement, and `inventory`, the read of the owner's generations from the
+Stop database after the lease statement committed. On PostgreSQL every attempt
+begins in `open` until its transaction holds a connection: the heartbeat's
+pool connects only when its first transaction asks it for a connection, and
+again after it loses one, so connecting to the database is `open`. Then
+`write`, where a wait for a lock on the owner's lease row falls, `commit`,
+`clock` and `inventory`. A renewal that changed no row reads its row back in
+`commit`, then reads the clock in `clock` (#4300). Time in `slot_wait` means
+another connection held the lease file's writer slot; time in `commit` is the
+commit itself, so the volume's write latency, or, for a renewal that changed
+no row, its read-back; time in `clock` is the clock read, which before #4300
+was counted in `commit`. An attempt that takes a quarter of the lease or more
+logs one `WARNING` once it finishes, `Distributed Stop owner renewal was
+slow`, with every phase's duration.
 
 On SQLite, any transaction that waits for the writer slot, or holds it, for
 0.5 s or more logs one `WARNING`: `Slow SQLite transaction on <file>: task
@@ -789,32 +842,43 @@ The `FENCED` line names what the owner saw, then when the registry last
 observed the heartbeat: `The registry last observed the owner heartbeat N s
 earlier`. The registry observes from its relay every poll interval, so `N`
 close to the lease or longer means the server's loop did not observe either,
-and the lapse was noticed late. Then:
+and the lapse was noticed late. It then says how many in-flight generations
+this fence self-fenced, and ends with the registry's totals since the process
+started, this fence included: `Fences by this registry, this one included: W
+that cancelled work, I that cancelled nothing.` Only `W` counts fences that
+cancelled turns. `I` counts fences of an idle owner, such as an identity that
+lapsed while its heartbeat thread was down (#4295). The
+`distributed_invocation_owner` check in `/health/detailed` carries the same
+two totals as `details.fences_cancelled_work` and
+`details.fences_cancelled_nothing`. The reasons (#4280):
 
-- `owner lease not renewed for N s (lease is L s): ...`: the heartbeat did not
-  renew the lease within it. The rest says why: the heartbeat thread exited,
-  naming why, a renewal has been in flight for `N` s, naming the phase it is
-  in and how long it has been there (`its renewal has been in flight for 2.0
-  s, 1.9 s of it in slot_wait`), a renewal took the lease or more, naming the
-  phase it spent longest in, or the last renewal failed, naming the exception
-  and how long ago the last successful renewal started. A failed attempt alone
-  never fences: renewals that succeeded while the loop was blocked still hold
-  the lease.
-- `durable generation was lost: the owner heartbeat's renewal found it
-  removed`, or `... found it expired and did not revive it: <why>`: a renewal
-  found an in-flight row gone, or past the lease cutoff and not revivable (see
-  the table below), so another replica may already have reaped it.
+| Reason the `FENCED` line gives | What happened |
+|---|---|
+| `owner lease not renewed for N s (lease is L s): <heartbeat state>` | The registry found no accepted renewal within the lease. The rest says why: the heartbeat thread exited, naming why; a renewal has been in flight for `N` s, naming the phase it is in and how long it has been there (`its renewal has been in flight for 2.0 s, 1.9 s of it in slot_wait`); a renewal took the lease or more, naming the phase it spent longest in; or the last renewal failed, naming the exception and how long ago the last successful renewal started. A failed attempt alone never fences: renewals that succeeded while the loop was blocked still hold the lease. |
+| `owner lease not renewed for N s (lease is L s): the heartbeat's next attempt began a lease or more after its last accepted renewal, so it renewed nothing; <where the lease went>` | The heartbeat itself found the gap: its next attempt began a lease or more after that identity's last accepted renewal, so it issued no renewal and never renews that identity again. It fences whichever thread runs first, even when the loop was blocked too. Where the lease went is read from that last accepted renewal (#4300): `its last accepted renewal took T s, P s of it in <phase>, so the lease ran out inside it` when the renewal itself took the lease or more, or `its last accepted renewal finished on time, taking T s, and the gap came after it: the next attempt began G s after it finished` otherwise, such as a thread that was paused or restarted. The phase is named whenever the renewal took a quarter of the lease or more. `; its last renewal failed (<exception type>)` follows when that thread's own last attempt at the identity failed: renewals that kept failing past the lease, noticed by the heartbeat before the registry, which would have named the same failure. An idle owner is fenced this way too, with 0 generations in flight, and is re-established under a new identity; a turn arriving then is admitted under the new identity. |
+| `owner lease was declared ended: its renewal changed no row and the lease row has ended_at set` | A waiting Stop on some replica judged this owner's lease a lease old by the database clock and declared it ended. The renewal that followed changed nothing. The Stop's generations were moved to the unresolved ledger. `... and the read-back failed (<exception type>), so it took no clock reading` means the renewal changed no row and its check of why failed: it is treated as ended. `; its clock read failed (<exception type>), so it took no clock reading` means the check found the row ended but the clock read after it failed. |
+| `owner lease row is missing: its renewal changed no row and found no lease row` | The owner's lease row is gone. Rows are never deleted, so the lease file was replaced or restored apart from the host database, or a row was removed by hand. The row is never recreated for that identity. `; its clock read failed (<exception type>), so it took no clock reading` means the clock read after that check failed. |
+| `durable generation was lost: the owner heartbeat's renewal found it removed` | A renewal's inventory no longer had an in-flight generation. Another replica retired it, as a Stop on a host from before #4280 can (see [Distributed Stop owner lease upgrade](#distributed-stop-owner-lease-upgrade-4280)), or it was removed by hand. It is named so even when the server's loop had not observed the heartbeat for a lease: before #4300 that case was named as a lapse whose own reason said the last renewal had just finished. |
+| `original execution control retained by Stop settlement` | See below. |
+
+None of the lease outcomes fences on a clock alone: the renewal is one
+`UPDATE` of `renewed_at` where `ended_at` is null, with no clock condition. A
+renewal that changes its row proves no declaration had committed.
+
 - `original execution control retained by Stop settlement`: a renewal raised
   execution control, such as a lost COMMIT acknowledgement
   (`ExecutionCommitOutcomeError`), logged just before by the heartbeat as
-  `renewal raised execution control`. Unlike an ordinary error it is never
-  retried: the heartbeat renews nothing more, every later admission is refused
-  with that error, and shutdown raises it, as before the heartbeat had a
-  thread of its own. An admission in progress receives that error too, not a
-  self-fence. No turn is recorded as completed after it, even one whose
-  completion was already waiting for the database: each turn's row is kept as
-  unresolved, so a Stop for it returns `unreachable`. Ownership is not
-  re-established in that process; it admits work again only after a restart.
+  `renewal raised execution control`. That includes control raised by the
+  read-back or the clock read of a renewal that changed no row, which then
+  fences as control, never as `declared ended` or `row is missing` (#4300).
+  Unlike an ordinary error it is never retried: the heartbeat renews nothing
+  more, every later admission is refused with that error, and shutdown raises
+  it, as before the heartbeat had a thread of its own. An admission in
+  progress receives that error too, not a self-fence. No turn is recorded as
+  completed after it, even one whose completion was already waiting for the
+  database: each turn's row is kept as unresolved, so a Stop for it returns
+  `unreachable`. Ownership is not re-established in that process; it admits
+  work again only after a restart.
 
 Every reason ends with how far the two clocks moved between the last two
 renewals the registry observed: `between the last two observed renewals the
@@ -824,39 +888,45 @@ is the Stop database's, read once by each renewal; the monotonic clock is the
 process's own. Before two renewals have been observed the reason says the gaps
 are unknown.
 
+A renewal that changed no row (`declared ended`, `row is missing`) reads the
+lease store's clock once more, after its read-back and only then (#4300). Its
+reason ends instead with the gaps from the last observed renewal to it:
+`between the last observed renewal and the renewal that changed no row the
+wall clock moved +W s and the monotonic clock +M s`, with the same `: clock
+discontinuity` tag. When its read-back or that clock read failed, its reason
+says it `took no clock reading`, and the gaps are the last two observed
+renewals' as above.
+
 #### Host sleep and other clock discontinuities
-A heartbeat is written and judged by the Stop database's wall clock, while the
+`renewed_at` is written and judged by the lease store's wall clock, while the
 owner judges its own lease by `time.monotonic()`. A host that sleeps stops the
 monotonic clock and not the wall clock, and so does a wall clock stepped
 forward. On macOS this includes a thermal-emergency sleep (`pmset -g log` shows
 `Entering Sleep state due to 'Thermal Emergency Sleep'`), which happens even
-while `caffeinate` holds an assertion. On waking, the next renewal finds every
-in-flight row past the lease cutoff although the owner renewed it moments
-before by its own clock. On 2026-11-28 two such sleeps fenced the prod host,
-and before #4081 each fence cancelled every in-flight turn.
+while `caffeinate` holds an assertion. On 2026-11-28 two such sleeps fenced the
+prod host, and before #4081 each fence cancelled every in-flight turn.
 
-Each renewal now reads all of the owner's rows inside its transaction, locked
-(PostgreSQL `FOR UPDATE`; on SQLite the transaction holds the writer slot), and
-sorts each in-flight row three ways:
+Since #4280 a renewal has no clock condition, so a clock discontinuity alone
+fences nothing: on waking, the next renewal renews the lease row and the turns
+go on. Only a Stop that is waiting when the wall clock jumps can end the owner:
+its declaration judges `renewed_at` a lease old by the database clock and
+declares the lease ended before the owner's next renewal. The owner then fences
+with `owner lease was declared ended`, and the Stop is honoured. That window is
+one poll interval, an accepted cost. That reason ends with the gaps from the
+last renewal before the sleep to the renewal that changed no row after it, so
+it carries the `clock discontinuity` tag (#4300), unless that renewal took no
+clock reading.
 
-| A row the renewal found | What happens |
-|---|---|
-| removed | The owner fences: `found it removed`. A peer reaped or retired the row. |
-| expired (clock discontinuity, revived) | No fence. A row past the cutoff is revived when no Stop marked it, it has no unresolved record, and the owner's monotonic lease holds (no generation the lease protects was last renewed a lease or more ago). The revival is a compare-and-swap on the heartbeat the renewal read, and logs one `WARNING`: `Distributed Stop owner lease revived N expired generation(s) ... Since the heartbeat's previous renewal the wall clock moved +W s and the monotonic clock +M s: clock discontinuity.` |
-| expired (fenced) | The owner fences: `found it expired and did not revive it:` followed by why: `a Stop was requested for it`, `it already has an unresolved record`, `the owner's monotonic lease had lapsed (...)`, `no monotonic lease of its owner vouched for it`, or `its heartbeat changed before it could be revived`. |
+A declaration never waits for the host database: it runs on the lease store,
+on its own, before the Stop database's transaction, as one compare-and-swap on
+the `renewed_at` text it read. A renewal that committed after that read makes
+it change nothing. A generation moves to the unresolved ledger only once its
+owner's lease row has `ended_at` set, conditioned on the generation and its
+owner.
 
-When the owner's monotonic lease has lapsed, the reason is the lapse
-(`owner lease not renewed for ...`), never `durable generation was lost`: both
-clocks passed the lease, so this is a genuine stall rather than a clock
-discontinuity. A peer's reap is conditioned on the heartbeat it read, and on
-PostgreSQL it locks the row before it retires it, so a revival and a reap of the
-same row exclude each other: exactly one takes effect.
-
-A revival keeps the fence from cancelling turns; it does not keep a sleeping
-host serving. For the whole sleep the host renews nothing and answers no one,
-and a peer on another host may reap its rows, which then fence as `removed`.
-Keeping the host awake and cool is the operator's remedy; Kestrel's is that
-waking up no longer cancels every in-flight turn.
+Keeping the host awake and cool is still the operator's remedy: for the whole
+sleep the host renews nothing and answers no one, and a Stop waiting on another
+host may end its lease, which then fences as declared ended.
 
 ### Process exit and the heartbeat thread
 The heartbeat thread is a daemon, and it also stops once the thread that runs
@@ -868,11 +938,27 @@ If the heartbeat thread itself dies in a running process, the host logs
 interval, whether or not a turn is running. Turns in flight fence once their
 lease lapses, as above, and ownership is then re-established under a restarted
 heartbeat. Otherwise the next new turn restarts it, and is admitted only once
-the restarted thread has renewed the owner lease. If that has not happened
-within one lease of the restart, the turn is refused with
-`distributed Stop owner heartbeat was restarted and has not renewed the owner
-lease`, followed by the heartbeat's state; it is never admitted only to be
-fenced a lease later.
+the restarted thread has renewed the owner lease. A thread restarted a lease or
+more after the identity's last accepted renewal finds that identity lapsed
+(#4280) and fences the idle owner; the turn is then admitted under a new
+identity once the heartbeat has renewed it. A turn whose restarted thread does
+not renew is refused, and is never admitted only to be fenced a lease later:
+with `distributed Stop owner heartbeat was restarted and has not renewed the
+owner lease`, followed by the heartbeat's state, once that thread has exited
+or a lease has passed since the restart; or, once the identity has lapsed and
+a new one could not be renewed either, with `distributed Stop owner lease was
+lost and could not be re-established`, followed by why.
+
+No turn is admitted under an owner identity before the heartbeat's first
+accepted renewal of it, which creates its lease row (#4280). After a boot whose
+heartbeat cannot renew within one lease, turns are refused with
+`distributed Stop owner heartbeat has not renewed the owner lease since it
+started`, followed by the heartbeat's state, and health reports the same. A
+boot thread that exits before that first renewal is reported at once too, and
+the host starts another one once a lease has passed since the boot thread
+started, without waiting for a turn. Health names the boot thread's failure until the new
+thread renews the owner; that renewal clears it under the same owner and
+epoch, because nothing had been renewed that could lapse.
 
 From then until the heartbeat renews the owner, health says so (#3987):
 `/health` fails readiness, and the `distributed_invocation_owner` check in
@@ -886,7 +972,48 @@ started, without waiting for a turn. Health keeps reporting the failure while
 that next thread has not renewed, naming it and then `the next restart has not
 renewed it yet` with the new thread's state; a turn arriving then waits up to
 one lease for the new thread, as above. The first renewal of the owner clears
-it, under the same owner and epoch.
+it under the same owner and epoch only when that renewal comes within a lease
+of the identity's last accepted renewal. A thread that starts a lease or more
+after it, as the host's own restart of a failed restart always does, finds the
+identity lapsed (#4280) and fences the idle owner. Health then names the
+lapse, followed by the restart failure it still holds (`; the owner heartbeat
+was restarted and has not renewed the owner lease; when that failure was
+recorded, N s ago, the heartbeat's state was: …`) and, once re-establishing
+ownership has been attempted, `; re-establishment failed: …`. The state it
+names is the one read when the restart was found to have failed, which a
+newer thread may have moved on from (#4300).
+It clears when ownership is re-established under a new identity and epoch.
+
+A heartbeat thread that renewed the owner and then exited, while no turn is in
+flight, is left to the next turn, as above: the host does not restart it
+before then, since a thread that keeps dying would otherwise be restarted in a
+loop. Until that turn, health reads `idle_heartbeat_down` (#4295). It is a
+warning, not a fence: turns are admitted, `/health` passes readiness, and the
+`distributed_invocation_owner` check in `/health/detailed` reports `warn`
+with `Invocation owner heartbeat thread is not running while the owner is
+idle; admission restarts it`, followed by the epoch and the heartbeat's state,
+for example `(epoch 1: the heartbeat thread has exited (it raised
+RuntimeError) while the owner holds no work; the next admission restarts
+it)`. The turn that restarts it a lease or more after the identity's last
+accepted renewal pays for a fence that cancels nothing and a re-establishment
+under a new epoch, as above. Those fences are counted apart from fences that
+cancelled turns (see the `FENCED` line above).
+
+The owner's health is one of three states:
+
+| State | Admits turns | `/health` | `distributed_invocation_owner` check |
+|---|---|---|---|
+| `healthy` | yes | passes | `pass` |
+| `idle_heartbeat_down` | yes | passes | `warn` |
+| `self_fenced` | no | 503 | `fail` |
+
+Every agent on a host shares one Stop registry, so `idle_heartbeat_down` turns
+every agent's detailed health `degraded` at once. The fleet rollup reports the
+worst agent's state, so on a multi-agent host the top-level `status` of
+`/health/detailed` reads `degraded` too: a warning that every agent shares
+stays a warning (#4316). In this case the HTTP code stays 200 and `/health`
+still passes readiness. Read the per-agent `distributed_invocation_owner`
+check to tell this warning from a fence.
 
 Server shutdown stops the heartbeat and waits for its thread to exit and close
 its connection. If it has not by the end of the Stop close budget, shutdown

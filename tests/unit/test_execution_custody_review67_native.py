@@ -47,26 +47,31 @@ async def test_normal_stop_registry_close_joins_native_poll_commit(tmp_path, mon
     from kestrel_sovereign.stop import DistributedInvocationRegistry, DistributedInvocationStore
     from tests.unit.test_distributed_stop_invocations import _ReplicaAgent
 
+    from kestrel_sovereign.stop.invocation import open_distributed_invocation_store
+
     db = await AsyncDatabase.sqlite(str(tmp_path / "native-stop-poll.db"))
-    store = DistributedInvocationStore(db)
+    store = await open_distributed_invocation_store(db)
     await store.ensure_schema()
     registry = DistributedInvocationRegistry(store)
     agent = _ReplicaAgent("did:test:original-stop-poll")
-    assert await registry.register(agent, "original-turn", 1)
     # The owner heartbeat renews on its own thread and connection (#3889).
-    entered, release = threading.Event(), threading.Event()
+    armed, entered, release = threading.Event(), threading.Event(), threading.Event()
     native_commit = aiosqlite.Connection.commit
     commits = []
 
     async def held_commit(connection):
         await native_commit(connection)
-        if asyncio.current_task().get_name().startswith("distributed-stop-owner-poll:") and not commits:
+        if (armed.is_set() and not commits
+                and asyncio.current_task().get_name().startswith("distributed-stop-owner-poll:")):
             commits.append(True)
             entered.set()
             release.wait(timeout=30)
 
     monkeypatch.setattr(aiosqlite.Connection, "commit", held_commit)
     registry.start()
+    # Admission waits for the identity's first accepted renewal (#4280).
+    assert await registry.register(agent, "original-turn", 1)
+    armed.set()
     stopping = None
     try:
         assert await asyncio.to_thread(entered.wait, 3)

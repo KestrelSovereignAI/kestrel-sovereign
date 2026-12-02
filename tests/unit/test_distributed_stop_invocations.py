@@ -38,6 +38,12 @@ from kestrel_sovereign.stop import (
     StopRequest,
     StopScope,
 )
+from kestrel_sovereign.stop.invocation import open_distributed_invocation_store
+from kestrel_sovereign.stop.owner_heartbeat import (
+    LEASE_ENDED,
+    OwnerHeartbeat,
+    OwnerLeaseOver,
+)
 
 
 # Short real leases for tests that deliberately exercise expiry (#3330).
@@ -71,6 +77,200 @@ def _patch_heartbeat_renewal(monkeypatch, replacement):
         return await replacement(original, store, owner_id, **kwargs)
 
     monkeypatch.setattr(DistributedInvocationStore, "poll_owner", renewal)
+
+
+class _HeartbeatThreadGate:
+    """Hold work on the owner heartbeat's thread until the test opens the gate.
+
+    The work calls :meth:`wait_if_held` on the heartbeat thread. While the
+    gate is held, that sets ``parked`` and waits, so the work goes no further
+    until the test calls :meth:`open`.
+
+    Work still waiting ``timeout`` seconds after it parked is recorded as late
+    and goes on waiting. Nothing is asserted on the heartbeat thread: an
+    assertion there kills the thread, or fails the renewal it was in, and the
+    test then fails later with a less useful message. :meth:`open`, on the
+    test's own task, fails the test by name instead (#4302, #4312). A test
+    calls :meth:`release` in its ``finally``, so held work is never left
+    waiting.
+
+    ``name`` names the gate, and ``held`` the work it holds, in that failure.
+    """
+
+    def __init__(self, name: str, held: str, *, timeout: float = 10.0):
+        self._name = name
+        self._held = held
+        self._timeout = timeout
+        self._lock = threading.Lock()
+        self._open = threading.Event()
+        self._open.set()
+        self._timed_out = False
+        self.parked = threading.Event()
+
+    @property
+    def timed_out(self) -> bool:
+        """Whether held work has waited past ``timeout``."""
+
+        with self._lock:
+            return self._timed_out
+
+    def hold(self) -> None:
+        """Make the next work to reach the gate wait there until :meth:`open`."""
+
+        self.parked.clear()
+        self._open.clear()
+
+    def wait_if_held(self) -> bool:
+        """On the heartbeat thread: wait here while the gate is held.
+
+        Returns whether the gate was held when the work reached it.
+        """
+
+        if self._open.is_set():
+            return False
+        self.parked.set()
+        if not self._open.wait(self._timeout):
+            with self._lock:
+                if not self._open.is_set():
+                    self._timed_out = True
+            self._open.wait()
+        return True
+
+    def open(self) -> None:
+        """Let held work through; fail if it waited past ``timeout``."""
+
+        with self._lock:
+            self._open.set()
+            timed_out = self._timed_out
+        if timed_out:
+            raise AssertionError(
+                f"the {self._name} timed out: {self._held} waited more than "
+                f"{self._timeout:g} s at it before the test opened it"
+            )
+
+    def release(self) -> None:
+        """Let any held work through without judging it, for cleanup."""
+
+        self._open.set()
+
+
+class _RenewalGate(_HeartbeatThreadGate):
+    """Park the owner heartbeat's renewals before they begin, then release them.
+
+    Every renewal passes through :func:`_patch_heartbeat_renewal`. While the
+    gate is closed a renewal waits at entry, before its lease statement, so
+    the owner's lease ages as if its heartbeat had stopped. Admission waits
+    for the identity's first accepted renewal (#4280, L1a), so a test closes
+    the gate only after it has admitted. ``finished`` is set by the first
+    renewal to finish after the gate opens. A renewal held past ``timeout``
+    fails the test at :meth:`open`, never on the heartbeat thread (#4312).
+    """
+
+    def __init__(self, monkeypatch, *, timeout: float = 10.0):
+        super().__init__("renewal gate", "the heartbeat's renewal", timeout=timeout)
+        self.finished = threading.Event()
+        _patch_heartbeat_renewal(monkeypatch, self._renew)
+
+    async def _renew(self, original, store, owner_id, **kwargs):
+        released = self.wait_if_held()
+        result = await original(store, owner_id, **kwargs)
+        if released:
+            self.finished.set()
+        return result
+
+    async def close(self) -> None:
+        """Close the gate and wait until a renewal is parked at it."""
+
+        self.finished.clear()
+        self.hold()
+        assert await asyncio.to_thread(self.parked.wait, 10), (
+            "no renewal reached the renewal gate within 10 s of its closing"
+        )
+
+
+class _PublishOverGate(_HeartbeatThreadGate):
+    """Hold the owner heartbeat's lease-over publication until the test opens it.
+
+    Every ``OwnerHeartbeat._publish_over`` passes through the gate, on the
+    heartbeat thread. While the gate is held, a publication sets ``parked``
+    and waits, so nothing learns that the identity's lease is over until the
+    test calls :meth:`open`. A publication held past ``timeout`` fails the
+    test at :meth:`open`, never on the heartbeat thread (#4302).
+    """
+
+    def __init__(self, monkeypatch, *, timeout: float = 10.0):
+        super().__init__(
+            "publish gate",
+            "the heartbeat's lease-over publication",
+            timeout=timeout,
+        )
+        publish_over = OwnerHeartbeat._publish_over
+
+        def gated(heartbeat, owner_id, started, over):
+            self.wait_if_held()
+            return publish_over(heartbeat, owner_id, started, over)
+
+        monkeypatch.setattr(OwnerHeartbeat, "_publish_over", gated)
+
+
+async def _open_sqlite_stop_store(path):
+    """A SQLite Stop database at ``path`` and its store, schema created.
+
+    A failure part-way closes what was opened, the store's lease file
+    included (#4280), rather than leaking it to the interpreter.
+    """
+
+    from kestrel_sovereign.storage.async_database import AsyncDatabase
+
+    db = await AsyncDatabase.sqlite(str(path))
+    try:
+        store = await open_distributed_invocation_store(db)
+    except BaseException:
+        await db.close()
+        raise
+    try:
+        await store.ensure_schema()
+    except BaseException:
+        try:
+            await store.close_lease_database()
+        finally:
+            await db.close()
+        raise
+    return db, store
+
+
+def _record_fences(registry) -> None:
+    """Keep ``(time.monotonic(), reason)`` of every fence on ``registry.fences``.
+
+    The relay may re-establish ownership, which clears ``_lease_lost`` and
+    ``_fence_reason``, before a test reads them; a fence recorded here stays.
+    """
+
+    fences: list[tuple[float, str]] = []
+    fail_closed = registry._fail_closed_owner
+
+    def recording(*args, **kwargs):
+        was_lost = registry._lease_lost
+        fail_closed(*args, **kwargs)
+        if registry._lease_lost and not was_lost:
+            fences.append((time.monotonic(), registry._fence_reason))
+
+    registry._fail_closed_owner = recording
+    registry.fences = fences
+
+
+async def _stop_relay(registry) -> None:
+    """Cancel the registry's relay, so only the call under test observes.
+
+    The heartbeat keeps renewing on its own thread; nothing on the loop folds
+    its renewals in, judges the lease or re-establishes ownership except the
+    registry's own entry points.
+    """
+
+    relay = registry._relay_task
+    relay.cancel()
+    await asyncio.gather(relay, return_exceptions=True)
+    registry._relay_task = None
 
 
 class _ReplicaAgent(RequestLifecycleMixin):
@@ -110,12 +310,9 @@ async def test_owner_lease_self_fence_has_distinct_cancellation_provenance(
 ):
     """A lease failure cancels work without forging acknowledged Stop."""
 
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
-    db = await AsyncDatabase.sqlite(str(tmp_path / "self-fence-provenance.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "self-fence-provenance.db")
     registry = DistributedInvocationRegistry(store)
+    registry.start()
     agent = _SelfFencingReplicaAgent("did:test:self-fence-provenance")
     registry.attach(agent)
     turn = asyncio.create_task(agent.run_turn("lease-owned-turn"))
@@ -142,38 +339,41 @@ async def test_owner_lease_self_fence_has_distinct_cancellation_provenance(
 async def test_distributed_protocol_has_sqlite_postgres_parity(db_backend):
     from kestrel_sovereign.storage.async_database import AsyncDatabase
 
-    store = DistributedInvocationStore(AsyncDatabase(db_backend))
-    await store.ensure_schema()
-    suffix = uuid4().hex
-    generation_id = f"generation-{suffix}"
-    agent_id = f"did:test:agent-{suffix}"
-    turn_id = f"turn-{suffix}"
-    owner_id = f"owner-{suffix}"
+    store = await open_distributed_invocation_store(AsyncDatabase(db_backend))
+    try:
+        await store.ensure_schema()
+        suffix = uuid4().hex
+        generation_id = f"generation-{suffix}"
+        agent_id = f"did:test:agent-{suffix}"
+        turn_id = f"turn-{suffix}"
+        owner_id = f"owner-{suffix}"
 
-    assert await store.register(
-        generation_id=generation_id,
-        agent_id=agent_id,
-        turn_id=turn_id,
-        owner_id=owner_id,
-        request_generation=1,
-    )
-    assert await store.agent_has_unsettled_work(agent_id) is True
-    ticket = await store.mark_turn(agent_id, turn_id)
-    assert ticket.generation_ids == (generation_id,)
-    assert len(await store.remaining(ticket.generation_ids)) == 1
-    await store.complete(generation_id, owner_id)
-    assert await store.remaining(ticket.generation_ids) == ()
-    assert await store.agent_has_unsettled_work(agent_id) is False
-    assert (
-        await store.register(
-            generation_id=f"retry-{generation_id}",
+        assert await store.register(
+            generation_id=generation_id,
             agent_id=agent_id,
             turn_id=turn_id,
             owner_id=owner_id,
-            request_generation=2,
+            request_generation=1,
         )
-        is False
-    )
+        assert await store.agent_has_unsettled_work(agent_id) is True
+        ticket = await store.mark_turn(agent_id, turn_id)
+        assert ticket.generation_ids == (generation_id,)
+        assert len(await store.remaining(ticket.generation_ids)) == 1
+        await store.complete(generation_id, owner_id)
+        assert await store.remaining(ticket.generation_ids) == ()
+        assert await store.agent_has_unsettled_work(agent_id) is False
+        assert (
+            await store.register(
+                generation_id=f"retry-{generation_id}",
+                agent_id=agent_id,
+                turn_id=turn_id,
+                owner_id=owner_id,
+                request_generation=2,
+            )
+            is False
+        )
+    finally:
+        await store.close_lease_database()
 
 
 @pytest.mark.asyncio
@@ -181,79 +381,97 @@ async def test_distributed_protocol_has_sqlite_postgres_parity(db_backend):
 async def test_public_turn_uuid_binding_has_sqlite_postgres_parity(db_backend):
     from kestrel_sovereign.storage.async_database import AsyncDatabase
 
-    store = DistributedInvocationStore(AsyncDatabase(db_backend))
-    await store.ensure_schema()
-    suffix = uuid4().hex
-    generation_id = f"public-generation-{suffix}"
-    owner_id = f"public-owner-{suffix}"
-    agent_id = f"did:test:public-agent-{suffix}"
-    public_turn_id = f"public-turn-{suffix}"
+    store = await open_distributed_invocation_store(AsyncDatabase(db_backend))
+    try:
+        await store.ensure_schema()
+        suffix = uuid4().hex
+        generation_id = f"public-generation-{suffix}"
+        owner_id = f"public-owner-{suffix}"
+        agent_id = f"did:test:public-agent-{suffix}"
+        public_turn_id = f"public-turn-{suffix}"
 
-    assert await store.register(
-        generation_id=generation_id,
-        agent_id=agent_id,
-        turn_id=f"private-request-{suffix}",
-        owner_id=owner_id,
-        request_generation=1,
-    )
-    assert await store.bind_public_turn(
-        generation_id=generation_id,
-        owner_id=owner_id,
-        agent_id=agent_id,
-        turn_id=public_turn_id,
-    )
-    ticket = await store.mark_public_turn(agent_id, public_turn_id)
+        assert await store.register(
+            generation_id=generation_id,
+            agent_id=agent_id,
+            turn_id=f"private-request-{suffix}",
+            owner_id=owner_id,
+            request_generation=1,
+        )
+        assert await store.bind_public_turn(
+            generation_id=generation_id,
+            owner_id=owner_id,
+            agent_id=agent_id,
+            turn_id=public_turn_id,
+        )
+        ticket = await store.mark_public_turn(agent_id, public_turn_id)
 
-    assert ticket.generation_ids == (generation_id,)
-    await store.complete(generation_id, owner_id)
-    assert await store.remaining(ticket.generation_ids) == ()
+        assert ticket.generation_ids == (generation_id,)
+        await store.complete(generation_id, owner_id)
+        assert await store.remaining(ticket.generation_ids) == ()
+    finally:
+        await store.close_lease_database()
 
 
 @pytest.mark.asyncio
 @pytest.mark.dual_backend
 async def test_owner_lease_expiry_has_sqlite_postgres_parity(db_backend):
+    """A lease a lease old is declared ended and its generation retired, and
+    the ended identity's next renewal finds it ended (#4280)."""
+
     from kestrel_sovereign.storage.async_database import AsyncDatabase
 
-    store = DistributedInvocationStore(AsyncDatabase(db_backend))
-    await store.ensure_schema()
-    suffix = uuid4().hex
-    generation_id = f"expired-{suffix}"
-    owner_id = f"owner-{suffix}"
-    assert await store.register(
-        generation_id=generation_id,
-        agent_id=f"did:test:agent-{suffix}",
-        turn_id=f"turn-{suffix}",
-        owner_id=owner_id,
-        request_generation=1,
-    )
-    stale = "2000-01-01T00:00:00.000+00:00"
-    await store._db.execute(
-        "UPDATE stop_active_invocations SET heartbeat_at = ? "
-        "WHERE generation_id = ?",
-        (stale, generation_id),
-    )
+    store = await open_distributed_invocation_store(AsyncDatabase(db_backend))
+    try:
+        await store.ensure_schema()
+        suffix = uuid4().hex
+        generation_id = f"expired-{suffix}"
+        owner_id = f"owner-{suffix}"
+        assert await store.register(
+            generation_id=generation_id,
+            agent_id=f"did:test:agent-{suffix}",
+            turn_id=f"turn-{suffix}",
+            owner_id=owner_id,
+            request_generation=1,
+        )
+        await store.lease.insert_if_absent(owner_id)
+        stale = "2000-01-01T00:00:00.000+00:00"
+        await store.lease_db.execute(
+            "UPDATE stop_owner_leases SET renewed_at = ? WHERE owner_id = ?",
+            (stale, owner_id),
+        )
 
-    poll = await store.poll_owner(owner_id, lease_seconds=0.03)
-    reaped = await store.reap_expired(
-        (generation_id,), lease_seconds=0.03
-    )
+        reaped = await store.reap_expired((generation_id,), lease_seconds=0.03)
+        poll = await store.poll_owner(owner_id, insert=False)
 
-    assert poll.live_generation_ids == ()
-    assert reaped == (generation_id,)
-    assert len(await store.remaining((generation_id,))) == 1
-    await store.complete(generation_id, owner_id)
-    assert await store.remaining((generation_id,)) == ()
+        assert reaped == (generation_id,)
+        lease = await store.lease.read(owner_id)
+        assert lease.ended and lease.renewed_at == stale
+        assert isinstance(poll, OwnerLeaseOver) and poll.outcome == LEASE_ENDED
+        assert len(await store.remaining((generation_id,))) == 1
+        await store.complete(generation_id, owner_id)
+        assert await store.remaining((generation_id,)) == ()
+    finally:
+        await store.close_lease_database()
 
 
 async def _shared_registries(tmp_path):
     from kestrel_sovereign.storage.async_database import AsyncDatabase
 
     path = tmp_path / "distributed-stop.db"
-    first_db = await AsyncDatabase.sqlite(str(path))
-    second_db = await AsyncDatabase.sqlite(str(path))
-    first_store = DistributedInvocationStore(first_db)
-    second_store = DistributedInvocationStore(second_db)
-    await first_store.ensure_schema()
+    first_db, first_store = await _open_sqlite_stop_store(path)
+    try:
+        second_db = await AsyncDatabase.sqlite(str(path))
+    except BaseException:
+        await first_store.close_lease_database()
+        await first_db.close()
+        raise
+    try:
+        second_store = await open_distributed_invocation_store(second_db)
+    except BaseException:
+        await first_store.close_lease_database()
+        await first_db.close()
+        await second_db.close()
+        raise
     first = DistributedInvocationRegistry(first_store, poll_seconds=0.01)
     second = DistributedInvocationRegistry(second_store, poll_seconds=0.01)
     first.start()
@@ -562,13 +780,12 @@ async def test_expired_crashed_owner_stays_unreachable_until_owner_cleanup(tmp_p
     from kestrel_sovereign.storage.async_database import AsyncDatabase
 
     path = tmp_path / "expired-owner.db"
-    first_db = await AsyncDatabase.sqlite(str(path))
-    second_db = await AsyncDatabase.sqlite(str(path))
-    store = DistributedInvocationStore(first_db)
-    waiter_store = DistributedInvocationStore(second_db)
-    await store.ensure_schema()
+    first_db, store = await _open_sqlite_stop_store(path)
+    second_db = waiter_store = None
     generation_id = "crashed-generation"
     try:
+        second_db = await AsyncDatabase.sqlite(str(path))
+        waiter_store = await open_distributed_invocation_store(second_db)
         assert await store.register(
             generation_id=generation_id,
             agent_id="did:test:crashed-agent",
@@ -612,44 +829,39 @@ async def test_expired_crashed_owner_stays_unreachable_until_owner_cleanup(tmp_p
             is StopDisposition.STOPPED
         )
     finally:
-        await first_db.close()
-        await second_db.close()
+        try:
+            await store.close_lease_database()
+            if waiter_store is not None:
+                await waiter_store.close_lease_database()
+        finally:
+            await first_db.close()
+            if second_db is not None:
+                await second_db.close()
 
 
 @pytest.mark.asyncio
-async def test_expired_owner_cannot_revive_its_heartbeat(tmp_path):
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
+async def test_an_ended_owner_lease_is_never_renewed_again(tmp_path):
+    """``ended_at`` is never cleared: not by a renewal, nor by an insert."""
 
-    db = await AsyncDatabase.sqlite(str(tmp_path / "non-revivable-owner.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "non-revivable-owner.db")
     try:
-        assert await store.register(
-            generation_id="expired-generation",
-            agent_id="did:test:expired-agent",
-            turn_id="expired-turn",
-            owner_id="expired-owner",
-            request_generation=1,
-        )
+        await store.lease.insert_if_absent("ended-owner")
         stale = "2000-01-01T00:00:00.000+00:00"
-        await db.execute(
-            "UPDATE stop_active_invocations SET heartbeat_at = ?",
-            (stale,),
+        await store.lease_db.execute(
+            "UPDATE stop_owner_leases SET renewed_at = ? WHERE owner_id = ?",
+            (stale, "ended-owner"),
         )
+        assert await store.lease.declare_ended(
+            "ended-owner", stale, lease_seconds=0.03
+        ) == 1
 
-        poll = await store.poll_owner(
-            "expired-owner", lease_seconds=0.03
-        )
-        row = await db.fetchone(
-            "SELECT heartbeat_at FROM stop_active_invocations "
-            "WHERE generation_id = ?",
-            ("expired-generation",),
-        )
+        poll = await store.poll_owner("ended-owner", insert=True)
 
-        assert poll.live_generation_ids == ()
-        assert poll.stop_generation_ids == ()
-        assert row == (stale,)
+        assert isinstance(poll, OwnerLeaseOver) and poll.outcome == LEASE_ENDED
+        lease = await store.lease.read("ended-owner")
+        assert lease.ended and lease.renewed_at == stale
     finally:
+        await store.close_lease_database()
         await db.close()
 
 
@@ -715,11 +927,19 @@ async def test_owner_that_cannot_renew_self_fences_and_refuses_new_work(
         await second_db.close()
 
 
-async def _wait_for(predicate, *, timeout: float = 10.0) -> None:
+async def _wait_for(predicate, *, timeout: float = 10.0, cause=None) -> None:
+    """Wait until ``predicate()`` holds, for at most ``timeout`` seconds.
+
+    On timeout the failure says why when ``cause`` is given: it is called
+    then, and its text is the message.
+    """
+
     deadline = asyncio.get_running_loop().time() + timeout
     while not predicate():
         if asyncio.get_running_loop().time() >= deadline:
-            raise AssertionError("condition was not reached")
+            raise AssertionError(
+                "condition was not reached" if cause is None else cause()
+            )
         await asyncio.sleep(0.01)
 
 
@@ -729,16 +949,13 @@ async def test_missed_renewal_fences_in_flight_then_admits_under_new_epoch(
 ):
     """One missed renewal must not fence every later turn (#3337)."""
 
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
-    db = await AsyncDatabase.sqlite(str(tmp_path / "owner-reacquisition.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "owner-reacquisition.db")
     registry = DistributedInvocationRegistry(
         store,
         poll_seconds=0.01,
         owner_lease_seconds=_HEALTHY_LEASE_SECONDS,
     )
+    registry.start()
     agent = _SelfFencingReplicaAgent("did:test:owner-reacquisition")
     registry.attach(agent)
     original_settle = store.settle
@@ -808,9 +1025,7 @@ async def test_missed_renewal_fences_in_flight_then_admits_under_new_epoch(
         await _wait_for(lambda: fenced_generation_id not in registry._active)
         assert await store.remaining((fenced_generation_id,)) == ()
         assert (
-            await store.read_owner(
-                fenced_owner_id, lease_seconds=_HEALTHY_LEASE_SECONDS
-            )
+            await store.read_owner(fenced_owner_id)
         ).live_generation_ids == ()
     finally:
         agent.release_operation.set()
@@ -828,15 +1043,12 @@ async def test_failed_reacquisition_stays_fenced_and_names_its_reason(
 ):
     """No new owner without a proven lease clock; the relay heals later."""
 
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
-    db = await AsyncDatabase.sqlite(str(tmp_path / "failed-reacquisition.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "failed-reacquisition.db")
     registry = DistributedInvocationRegistry(
         store,
         poll_seconds=0.01,
     )
+    registry.start()
     agent = _ReplicaAgent("did:test:failed-reacquisition")
     partitioned = threading.Event()
 
@@ -889,26 +1101,25 @@ async def test_stale_relay_observation_cannot_fence_successor_owner(
     its own renewal regardless, and the stale one fences nothing.
     """
 
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
-    db = await AsyncDatabase.sqlite(str(tmp_path / "stale-relay-owner.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "stale-relay-owner.db")
     registry = DistributedInvocationRegistry(
         store,
         poll_seconds=0.01,
         owner_lease_seconds=_HEALTHY_LEASE_SECONDS,
     )
+    registry.start()
     agent = _ReplicaAgent("did:test:stale-relay-owner")
     fenced_owner_id = registry._owner_id
+    armed = threading.Event()
     stale_poll_entered = threading.Event()
     release_stale_poll = threading.Event()
 
     async def pause_fenced_owner_poll(original, store, owner_id, **kwargs):
-        if owner_id == fenced_owner_id:
+        if owner_id == fenced_owner_id and armed.is_set():
             stale_poll_entered.set()
-            # Holds the heartbeat thread, as a hung database call would.
-            release_stale_poll.wait()
+            # Holds the heartbeat thread, as a hung database call would; a
+            # bounded wait, so a failure before the release cannot hang it.
+            assert release_stale_poll.wait(timeout=10)
             # Every row the fenced owner held reads as lost.
             return type(await original(store, owner_id, **kwargs))((), ())
         return await original(store, owner_id, **kwargs)
@@ -917,7 +1128,7 @@ async def test_stale_relay_observation_cannot_fence_successor_owner(
     reacquisition = None
     try:
         assert await registry.register(agent, "fenced-turn", 1)
-        registry.start()
+        armed.set()
         assert await asyncio.to_thread(stale_poll_entered.wait, 30)
 
         registry._fail_closed_owner("owner lease renewal was late in the relay")
@@ -952,15 +1163,12 @@ async def test_stale_relay_observation_cannot_fence_successor_owner(
 async def test_fenced_generation_cannot_be_readmitted_by_successor(tmp_path):
     """Nested work under a fenced generation never runs under its successor."""
 
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
-    db = await AsyncDatabase.sqlite(str(tmp_path / "fenced-readmission.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "fenced-readmission.db")
     # This exercises explicit epoch fencing, not wall-clock expiry. Keep the
     # production owner lease so healthy SQLite admission reaches the actual
     # stale-generation assertions; the short poll cadence is test-only.
     registry = DistributedInvocationRegistry(store, poll_seconds=0.01)
+    registry.start()
     agent = _ReplicaAgent("did:test:fenced-readmission")
     try:
         # Re-establishment adopts the identity the heartbeat renewed.
@@ -1123,15 +1331,12 @@ async def test_registry_close_abandons_each_owner_epoch_independently(
 ):
     """One epoch's abandonment failure cannot skip another's rows (#3342)."""
 
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
-    db = await AsyncDatabase.sqlite(str(tmp_path / "independent-abandon.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "independent-abandon.db")
     registry = DistributedInvocationRegistry(
         store,
         poll_seconds=0.01,
     )
+    registry.start()
     agent = _ReplicaAgent("did:test:independent-abandon")
     original_abandon_owner = store.abandon_owner
     try:
@@ -1199,16 +1404,13 @@ async def test_registry_close_hung_current_owner_cannot_starve_fenced_owner(
     """
 
     from kestrel_sovereign.stop import invocation as invocation_module
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
     monkeypatch.setattr(invocation_module, "_DEFAULT_CLOSE_DRAIN_SECONDS", 0.5)
-    db = await AsyncDatabase.sqlite(str(tmp_path / "hung-abandon.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "hung-abandon.db")
     registry = DistributedInvocationRegistry(
         store,
         poll_seconds=0.01,
     )
+    registry.start()
     agent = _ReplicaAgent("did:test:hung-abandon")
     original_abandon_owner = store.abandon_owner
     try:
@@ -1263,16 +1465,13 @@ async def test_registry_close_hung_current_owner_cannot_starve_fenced_owner(
 
 @pytest.mark.asyncio
 async def test_idle_registry_starts_a_fresh_owner_lease_for_later_work(tmp_path):
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
-    db = await AsyncDatabase.sqlite(str(tmp_path / "idle-owner-lease.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "idle-owner-lease.db")
     registry = DistributedInvocationRegistry(
         store,
         poll_seconds=0.01,
         owner_lease_seconds=_HEALTHY_LEASE_SECONDS,
     )
+    registry.start()
     agent = _ReplicaAgent("did:test:idle-agent")
     try:
         assert await registry.register(agent, "first-turn", 1)
@@ -1294,68 +1493,96 @@ async def test_idle_registry_starts_a_fresh_owner_lease_for_later_work(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_single_row_admission_does_not_refresh_owner_wide_lease(tmp_path):
-    """A new row cannot renew older rows that register did not heartbeat."""
+async def test_single_row_admission_does_not_refresh_owner_wide_lease(
+    tmp_path, monkeypatch
+):
+    """A new row cannot renew older rows that register did not heartbeat.
 
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
+    The insert renews nothing (#4280, M5): every generation's lease runs from
+    the start of the owner's newest accepted renewal. A newer admission half
+    a lease after that renewal leaves the older row's lease where it was, so
+    the owner fences a lease after the renewal, not after the admission. The
+    older row's basis is checked directly: an admission that refreshed only
+    the other rows, and followed M5 for its own, would still be refused at
+    the third admission, through the newer row.
+    """
 
-    db = await AsyncDatabase.sqlite(str(tmp_path / "owner-wide-lease.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    lease = 2 * _HEALTHY_LEASE_SECONDS
+    db, store = await _open_sqlite_stop_store(tmp_path / "owner-wide-lease.db")
     registry = DistributedInvocationRegistry(
         store,
         poll_seconds=0.01,
-        owner_lease_seconds=2 * _HEALTHY_LEASE_SECONDS,
+        owner_lease_seconds=lease,
     )
+    registry.start()
     agent = _ReplicaAgent("did:test:owner-wide-lease")
+    gate = _RenewalGate(monkeypatch)
     try:
         assert await registry.register(agent, "older-turn", 1)
+        # Nothing renews from here on; only admissions touch the rows.
+        await gate.close()
+        last = registry._heartbeat.latest_accepted(registry._owner_id)
+
         older_generation_id = registry._by_local_generation[
             (id(agent), "older-turn", 1)
         ]
-        # Leave exactly one healthy lease of the older row's lease: enough for
-        # the newer admission's insert, which must not refresh it.
-        registry._renewed_at[older_generation_id] = (
-            time.monotonic() - _HEALTHY_LEASE_SECONDS
-        )
 
+        await asyncio.sleep(max(0.0, last.started + lease / 2 - time.monotonic()))
         assert await registry.register(agent, "newer-turn", 2)
-        await asyncio.sleep(_PAST_HEALTHY_LEASE_SECONDS)
+        newer_admitted_at = time.monotonic()
+        newer_generation_id = registry._by_local_generation[
+            (id(agent), "newer-turn", 2)
+        ]
+        # No accepted renewal began after ``last``: neither row's lease can
+        # run from later than its start, the older row's above all.
+        assert registry._renewed_at[older_generation_id] <= last.started
+        assert registry._renewed_at[newer_generation_id] <= last.started
+        await asyncio.sleep(max(0.0, last.started + lease + 0.1 - time.monotonic()))
+        # Past the lease from the renewal, still inside one from the admission.
+        assert time.monotonic() - newer_admitted_at < lease
 
         with pytest.raises(InvocationSelfFencedError):
             await registry.register(agent, "third-turn", 3)
         assert registry._lease_lost is True
     finally:
+        gate.release()
         await registry.close()
         await db.close()
 
 
 @pytest.mark.asyncio
 async def test_registration_that_outlasts_existing_owner_lease_self_fences(
-    tmp_path,
+    tmp_path, monkeypatch
 ):
-    """A slow insert cannot revive an owner whose prior lease expired."""
+    """A slow insert cannot revive an owner whose prior lease expired.
 
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
+    The admission's own observation after its insert fences the owner (M5):
+    the relay is stopped, so nothing else observes the lapse first.
+    """
 
-    db = await AsyncDatabase.sqlite(str(tmp_path / "admission-lease-race.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "admission-lease-race.db")
     registry = DistributedInvocationRegistry(
         store,
         poll_seconds=0.01,
         owner_lease_seconds=_HEALTHY_LEASE_SECONDS,
     )
+    _record_fences(registry)
+    registry.start()
     agent = _ReplicaAgent("did:test:admission-lease-race")
     original_register = store.register
     inserted = asyncio.Event()
     release_insert = asyncio.Event()
+    gate = _RenewalGate(monkeypatch)
+    admission = None
 
     try:
         assert await registry.register(agent, "older-turn", 1)
         older_generation_id = registry._by_local_generation[
             (id(agent), "older-turn", 1)
         ]
+        await _stop_relay(registry)
+        # The heartbeat stops renewing: the owner's lease ages from here.
+        await gate.close()
 
         async def delayed_register(**kwargs):
             admitted = await original_register(**kwargs)
@@ -1369,10 +1596,21 @@ async def test_registration_that_outlasts_existing_owner_lease_self_fences(
         )
         await asyncio.wait_for(inserted.wait(), timeout=1)
         await asyncio.sleep(_PAST_HEALTHY_LEASE_SECONDS)
+        # Past the lease while the insert's reply is delayed: nothing fenced.
+        assert registry.fences == [] and registry._lease_lost is False
+        released_at = time.monotonic()
         release_insert.set()
 
-        with pytest.raises(InvocationSelfFencedError):
+        with pytest.raises(InvocationSelfFencedError) as refused:
             await admission
+        assert str(refused.value) == (
+            "distributed Stop owner lease was lost during admission"
+        )
+        # The admission's observation after its insert fenced the owner.
+        assert len(registry.fences) == 1
+        fenced_at, reason = registry.fences[0]
+        assert fenced_at >= released_at
+        assert reason.startswith("owner lease not renewed for "), reason
         assert registry._lease_lost is True
 
         for _ in range(100):
@@ -1387,33 +1625,52 @@ async def test_registration_that_outlasts_existing_owner_lease_self_fences(
         assert rows == [(older_generation_id,)]
     finally:
         release_insert.set()
+        gate.release()
+        if admission is not None:
+            await asyncio.gather(admission, return_exceptions=True)
         await registry.close()
         await db.close()
 
 
 @pytest.mark.asyncio
 async def test_first_registration_rejects_row_reaped_during_delayed_reply(
-    tmp_path,
+    tmp_path, monkeypatch
 ):
-    """An idle owner cannot derive a fresh lease from a late SQL reply."""
+    """An idle owner cannot derive a fresh lease from a late SQL reply.
+
+    Its heartbeat stops while the insert's reply is delayed, so a peer's Stop
+    declares its lease ended and retires the row (#4280). The admission that
+    finally returns must not run cognition.
+    """
 
     from kestrel_sovereign.storage.async_database import AsyncDatabase
 
     path = tmp_path / "first-admission-lease-race.db"
-    owner_db = await AsyncDatabase.sqlite(str(path))
-    peer_db = await AsyncDatabase.sqlite(str(path))
-    owner_store = DistributedInvocationStore(owner_db)
-    peer_store = DistributedInvocationStore(peer_db)
-    await owner_store.ensure_schema()
+    owner_db, owner_store = await _open_sqlite_stop_store(path)
+    try:
+        peer_db = await AsyncDatabase.sqlite(str(path))
+    except BaseException:
+        await owner_store.close_lease_database()
+        await owner_db.close()
+        raise
+    try:
+        peer_store = await open_distributed_invocation_store(peer_db)
+    except BaseException:
+        await owner_store.close_lease_database()
+        await owner_db.close()
+        await peer_db.close()
+        raise
     registry = DistributedInvocationRegistry(
         owner_store,
         poll_seconds=0.01,
-        owner_lease_seconds=0.03,
+        owner_lease_seconds=_HEALTHY_LEASE_SECONDS,
     )
+    registry.start()
     agent = _ReplicaAgent("did:test:first-admission-lease-race")
     original_register = owner_store.register
     inserted = asyncio.Event()
     release_reply = asyncio.Event()
+    gate = _RenewalGate(monkeypatch)
 
     async def delay_committed_reply(**kwargs):
         admitted = await original_register(**kwargs)
@@ -1421,15 +1678,17 @@ async def test_first_registration_rejects_row_reaped_during_delayed_reply(
         await release_reply.wait()
         return admitted
 
+    await _wait_for(lambda: registry._heartbeat.latest_renewed() is not None)
     owner_store.register = delay_committed_reply
     admission = asyncio.create_task(registry.register(agent, "first-turn", 1))
     try:
-        await asyncio.wait_for(inserted.wait(), timeout=1)
+        await asyncio.wait_for(inserted.wait(), timeout=10)
+        await gate.close()
         ticket = await peer_store.mark_turn(agent.agent_id, "first-turn")
-        await asyncio.sleep(0.04)
+        await asyncio.sleep(_PAST_HEALTHY_LEASE_SECONDS)
         assert await peer_store.reap_expired(
             ticket.generation_ids,
-            lease_seconds=0.03,
+            lease_seconds=_HEALTHY_LEASE_SECONDS,
         ) == ticket.generation_ids
         release_reply.set()
 
@@ -1443,62 +1702,83 @@ async def test_first_registration_rejects_row_reaped_during_delayed_reply(
         assert await owner_store.remaining(ticket.generation_ids) == ()
     finally:
         release_reply.set()
+        gate.release()
         await asyncio.gather(admission, return_exceptions=True)
         await registry.close()
+        await peer_store.close_lease_database()
         await owner_db.close()
         await peer_db.close()
 
 
 @pytest.mark.asyncio
-async def test_public_turn_binding_rejects_expired_local_owner_lease(tmp_path):
-    """Waiting for the conversation lock cannot outlive request ownership."""
+async def test_public_turn_binding_rejects_expired_local_owner_lease(
+    tmp_path, monkeypatch
+):
+    """Waiting for the conversation lock cannot outlive request ownership.
 
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
+    The binding's own lease check refuses it: the relay is stopped, so
+    nothing else observes the lapsed lease before the binding does.
+    """
 
-    db = await AsyncDatabase.sqlite(str(tmp_path / "binding-expired-lease.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "binding-expired-lease.db")
     registry = DistributedInvocationRegistry(
         store,
         poll_seconds=0.01,
         owner_lease_seconds=_HEALTHY_LEASE_SECONDS,
     )
+    _record_fences(registry)
+    registry.start()
     agent = _ReplicaAgent("did:test:binding-expired-lease")
+    gate = _RenewalGate(monkeypatch)
     try:
         assert await registry.register(agent, "private-request", 1)
+        await _stop_relay(registry)
+        await gate.close()
         await asyncio.sleep(_PAST_HEALTHY_LEASE_SECONDS)
+        # Past the lease, and nothing has fenced the owner yet.
+        assert registry.fences == [] and registry._lease_lost is False
 
-        with pytest.raises(InvocationSelfFencedError):
+        with pytest.raises(InvocationSelfFencedError) as refused:
             await registry.bind_public_turn(
                 agent,
                 "public-turn",
                 "private-request",
                 1,
             )
+        assert str(refused.value) == (
+            "distributed Stop owner lease expired before turn binding"
+        )
+        assert len(registry.fences) == 1
+        assert registry.fences[0][1].startswith("owner lease not renewed for ")
         assert registry._lease_lost is True
         row = await db.fetchone(
             "SELECT public_turn_digest FROM stop_active_invocations"
         )
         assert row == (None,)
     finally:
+        gate.release()
         await registry.close()
         await db.close()
 
 
 @pytest.mark.asyncio
-async def test_public_turn_binding_rejects_lease_expiring_during_sql(tmp_path):
-    """A slow binding reply cannot authorize cognition after lease expiry."""
+async def test_public_turn_binding_rejects_lease_expiring_during_sql(
+    tmp_path, monkeypatch
+):
+    """A slow binding reply cannot authorize cognition after lease expiry.
 
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
+    The binding's own check after its SQL refuses it: the relay is stopped,
+    so nothing else observes the lease lapsing while the reply is delayed.
+    """
 
-    db = await AsyncDatabase.sqlite(str(tmp_path / "binding-reply-race.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "binding-reply-race.db")
     registry = DistributedInvocationRegistry(
         store,
         poll_seconds=0.01,
         owner_lease_seconds=_HEALTHY_LEASE_SECONDS,
     )
+    _record_fences(registry)
+    registry.start()
     agent = _ReplicaAgent("did:test:binding-reply-race")
     original_bind = store.bind_public_turn
     bound = asyncio.Event()
@@ -1511,8 +1791,11 @@ async def test_public_turn_binding_rejects_lease_expiring_during_sql(tmp_path):
         return admitted
 
     store.bind_public_turn = delay_bound_reply
+    gate = _RenewalGate(monkeypatch)
+    binding = None
     try:
         assert await registry.register(agent, "private-request", 1)
+        await _stop_relay(registry)
         binding = asyncio.create_task(
             registry.bind_public_turn(
                 agent,
@@ -1521,15 +1804,26 @@ async def test_public_turn_binding_rejects_lease_expiring_during_sql(tmp_path):
                 1,
             )
         )
-        await asyncio.wait_for(bound.wait(), timeout=1)
+        await asyncio.wait_for(bound.wait(), timeout=10)
+        await gate.close()
         await asyncio.sleep(_PAST_HEALTHY_LEASE_SECONDS)
+        # Past the lease while the reply is delayed, and nothing has fenced.
+        assert registry.fences == [] and registry._lease_lost is False
         release_reply.set()
 
-        with pytest.raises(InvocationSelfFencedError):
+        with pytest.raises(InvocationSelfFencedError) as refused:
             await binding
+        assert str(refused.value) == (
+            "distributed Stop owner lease expired during turn binding"
+        )
+        assert len(registry.fences) == 1
+        assert registry.fences[0][1].startswith("owner lease not renewed for ")
         assert registry._lease_lost is True
     finally:
         release_reply.set()
+        gate.release()
+        if binding is not None:
+            await asyncio.gather(binding, return_exceptions=True)
         await registry.close()
         await db.close()
 
@@ -1540,16 +1834,13 @@ async def test_relay_compares_only_inventory_captured_before_poll(
 ):
     """A row admitted after a renewal's snapshot cannot look lease-lost."""
 
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
-    db = await AsyncDatabase.sqlite(str(tmp_path / "relay-admission-race.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "relay-admission-race.db")
     registry = DistributedInvocationRegistry(
         store,
         poll_seconds=0.01,
         owner_lease_seconds=1.0,
     )
+    registry.start()
     agent = _ReplicaAgent("did:test:relay-admission-race")
     pause = threading.Event()
     snapshot_taken = threading.Event()
@@ -1594,16 +1885,13 @@ async def test_relay_excludes_rows_completed_before_poll_snapshot(
 ):
     """A captured row that completes before a renewal is not lease-lost."""
 
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
-    db = await AsyncDatabase.sqlite(str(tmp_path / "relay-completion-race.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "relay-completion-race.db")
     registry = DistributedInvocationRegistry(
         store,
         poll_seconds=0.01,
         owner_lease_seconds=1.0,
     )
+    registry.start()
     agent = _ReplicaAgent("did:test:relay-completion-race")
     pause = threading.Event()
     poll_entered = threading.Event()
@@ -1662,13 +1950,10 @@ async def _first_owner_fence(caplog) -> str:
 @pytest.mark.asyncio
 async def test_heartbeat_reports_a_lost_generation_by_name(tmp_path, caplog):
     """A durable row lost while renewals are current is named as lost."""
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
     caplog.set_level(logging.ERROR, logger="kestrel_sovereign.stop.invocation")
-    db = await AsyncDatabase.sqlite(str(tmp_path / "relay-lost-row.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "relay-lost-row.db")
     registry = DistributedInvocationRegistry(store, poll_seconds=0.05)
+    registry.start()
     agent = _ReplicaAgent("did:test:relay-lost-row")
     try:
         assert await registry.register(agent, "reaped-turn", 1)
@@ -1696,28 +1981,26 @@ async def test_heartbeat_reports_a_lost_generation_by_name(tmp_path, caplog):
 async def test_late_heartbeat_renewal_names_how_long_it_has_taken(
     tmp_path, caplog, monkeypatch
 ):
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
     caplog.set_level(logging.ERROR, logger="kestrel_sovereign.stop.invocation")
-    db = await AsyncDatabase.sqlite(str(tmp_path / "relay-late-renewal.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "relay-late-renewal.db")
     registry = DistributedInvocationRegistry(
         store,
         poll_seconds=0.05,
         owner_lease_seconds=_HEALTHY_LEASE_SECONDS,
     )
+    registry.start()
     agent = _ReplicaAgent("did:test:relay-late-renewal")
-    release = threading.Event()
+    armed, release = threading.Event(), threading.Event()
 
     async def late_poll(original, store, owner_id, **kwargs):
-        release.wait(timeout=30)
+        if armed.is_set():
+            release.wait(timeout=30)
         return await original(store, owner_id, **kwargs)
 
     _patch_heartbeat_renewal(monkeypatch, late_poll)
     try:
         assert await registry.register(agent, "late-turn", 1)
-        registry.start()
+        armed.set()
 
         message = await _first_owner_fence(caplog)
 
@@ -1826,12 +2109,9 @@ async def test_lease_loss_after_insert_retries_provisional_generation_cleanup(
 ):
     """A published row remains locally owned until durable deletion succeeds."""
 
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
-    db = await AsyncDatabase.sqlite(str(tmp_path / "provisional-cleanup.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "provisional-cleanup.db")
     registry = DistributedInvocationRegistry(store, poll_seconds=0.01)
+    registry.start()
     agent = _ReplicaAgent("did:test:provisional-cleanup")
     original_register = store.register
     original_settle = store.settle
@@ -1878,8 +2158,9 @@ async def test_public_turn_receipt_does_not_fence_same_named_request_id(tmp_path
     from kestrel_sovereign.storage.async_database import AsyncDatabase
 
     db = await AsyncDatabase.sqlite(str(tmp_path / "address-namespaces.db"))
+    store = None
     try:
-        store = DistributedInvocationStore(db)
+        store = await open_distributed_invocation_store(db)
         await store.ensure_schema()
         request = StopRequest(
             scope=StopScope.TURN,
@@ -1912,7 +2193,11 @@ async def test_public_turn_receipt_does_not_fence_same_named_request_id(tmp_path
             request_generation=1,
         )
     finally:
-        await db.close()
+        try:
+            if store is not None:
+                await store.close_lease_database()
+        finally:
+            await db.close()
 
 
 @pytest.mark.asyncio
@@ -1924,8 +2209,9 @@ async def test_exact_generation_stop_does_not_cancel_or_fence_reused_request(
     from kestrel_sovereign.storage.async_database import AsyncDatabase
 
     db = await AsyncDatabase.sqlite(str(tmp_path / "exact-generation.db"))
+    store = None
     try:
-        store = DistributedInvocationStore(db)
+        store = await open_distributed_invocation_store(db)
         await store.ensure_schema()
         common = {
             "agent_id": "did:test:reused-request",
@@ -1970,18 +2256,18 @@ async def test_exact_generation_stop_does_not_cancel_or_fence_reused_request(
             **common,
         )
     finally:
-        await db.close()
+        try:
+            if store is not None:
+                await store.close_lease_database()
+        finally:
+            await db.close()
 
 
 @pytest.mark.asyncio
 async def test_public_turn_stop_selects_its_durable_uuid_across_replicas(tmp_path):
     """Replica-local integer generations cannot identify distributed work."""
 
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
-    db = await AsyncDatabase.sqlite(str(tmp_path / "public-turn-uuid.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "public-turn-uuid.db")
     agent_id = "did:test:public-turn-uuid"
     try:
         # Both replicas legitimately start at local generation 1 and receive
@@ -2026,18 +2312,17 @@ async def test_public_turn_stop_selects_its_durable_uuid_across_replicas(tmp_pat
             ("durable-generation-b", 0),
         ]
     finally:
-        await db.close()
+        try:
+            await store.close_lease_database()
+        finally:
+            await db.close()
 
 
 @pytest.mark.asyncio
 async def test_distributed_store_preserves_whitespace_only_request_id(tmp_path):
     """Durable Stop accepts every opaque ID accepted by invocation entry."""
 
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
-    db = await AsyncDatabase.sqlite(str(tmp_path / "opaque-request-id.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "opaque-request-id.db")
     try:
         assert await store.register(
             generation_id="opaque-request-generation",
@@ -2049,7 +2334,10 @@ async def test_distributed_store_preserves_whitespace_only_request_id(tmp_path):
         ticket = await store.mark_turn("did:test:opaque-request", " ")
         assert ticket.generation_ids == ("opaque-request-generation",)
     finally:
-        await db.close()
+        try:
+            await store.close_lease_database()
+        finally:
+            await db.close()
 
 
 @pytest.mark.asyncio
@@ -2059,6 +2347,7 @@ async def test_existing_distributed_schema_gains_public_turn_binding(tmp_path):
     from kestrel_sovereign.storage.async_database import AsyncDatabase
 
     db = await AsyncDatabase.sqlite(str(tmp_path / "legacy-stop-schema.db"))
+    store = None
     try:
         await db.execute(
             "CREATE TABLE stop_active_invocations ("
@@ -2076,7 +2365,7 @@ async def test_existing_distributed_schema_gains_public_turn_binding(tmp_path):
             "expired_at TEXT NOT NULL)"
         )
 
-        store = DistributedInvocationStore(db)
+        store = await open_distributed_invocation_store(db)
         await store.ensure_schema()
         active_columns = {
             str(row[1])
@@ -2094,19 +2383,20 @@ async def test_existing_distributed_schema_gains_public_turn_binding(tmp_path):
         assert "public_turn_digest" in active_columns
         assert "public_turn_digest" in unresolved_columns
     finally:
-        await db.close()
+        try:
+            if store is not None:
+                await store.close_lease_database()
+        finally:
+            await db.close()
 
 
 @pytest.mark.asyncio
 async def test_distributed_relay_cancels_only_ticketed_local_generation(tmp_path):
     """Relay delivery must retain the generation selected by mark_turn."""
 
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
-    db = await AsyncDatabase.sqlite(str(tmp_path / "relay-generation.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
+    db, store = await _open_sqlite_stop_store(tmp_path / "relay-generation.db")
     registry = DistributedInvocationRegistry(store, poll_seconds=0.01)
+    registry.start()
     agent = _ReplicaAgent("did:test:relay-generation")
     agent.cancel_current_request = MagicMock(return_value=True)
     try:
@@ -2231,778 +2521,3 @@ async def test_close_is_bounded_when_a_completion_never_settles(tmp_path):
         await replica_b.close()
         await first_db.close()
         await second_db.close()
-
-
-# ---------------------------------------------------------------------------
-# A clock discontinuity: the database's wall clock moves, the monotonic clock
-# does not (#4081). A host that sleeps (on macOS a thermal-emergency sleep,
-# even under a caffeinate assertion) stops ``time.monotonic()`` while the wall
-# clock every heartbeat is judged by keeps running, so a renewal on waking
-# finds every row past the lease cutoff although the owner renewed it moments
-# before by its own clock.
-# ---------------------------------------------------------------------------
-
-# The production lease: a clock-jump test's own pauses stay far inside it, so
-# only the jump can move a row past the cutoff.
-_JUMP_LEASE_SECONDS = 2.0
-_GAPS = (
-    r"between the last two observed renewals the wall clock moved "
-    r"([+-][0-9.]+) s and the monotonic clock ([+-][0-9.]+) s"
-)
-
-
-class _RenewalGate:
-    """Park the owner heartbeat's renewals before they begin, then release them.
-
-    Every renewal passes through :func:`_patch_heartbeat_renewal`. While the
-    gate is closed a renewal waits at entry, before its transaction, so the
-    test can change the Stop database without contending for it. ``finished``
-    is set by the first renewal to finish after the gate opens.
-    """
-
-    def __init__(self, monkeypatch):
-        self._open = threading.Event()
-        self._open.set()
-        self.parked = threading.Event()
-        self.finished = threading.Event()
-        self._released = False
-        _patch_heartbeat_renewal(monkeypatch, self._renew)
-
-    async def _renew(self, original, store, owner_id, **kwargs):
-        released = False
-        if not self._open.is_set():
-            self.parked.set()
-            assert self._open.wait(timeout=30)
-            released = True
-        result = await original(store, owner_id, **kwargs)
-        if released:
-            self.finished.set()
-        return result
-
-    async def close(self) -> None:
-        self.parked.clear()
-        self.finished.clear()
-        self._open.clear()
-        assert await asyncio.to_thread(self.parked.wait, 30)
-
-    def open(self) -> None:
-        self._open.set()
-
-
-async def _jump_database_clock(monkeypatch, db, seconds: float) -> None:
-    """Move the Stop database's wall clock forward by ``seconds``.
-
-    A SQLite connection's clock is the operating system's, and it cannot be
-    replaced: overriding the built-in ``strftime`` with ``create_function``
-    has no effect (measured on SQLite 3.50.4). So the jump is made where the
-    clock is read. Every stored heartbeat moves back by ``seconds``, which is
-    what each statement-clock comparison sees after a forward jump, and the
-    renewal's once-per-transaction clock reading moves forward by the same
-    amount, for the rest of the test. A renewal writes its reading, so the
-    rows it renews carry the jumped clock; a row anything else writes after
-    the jump would not, and these tests write none.
-    """
-
-    import kestrel_sovereign.stop.invocation as invocation_module
-    from datetime import timedelta
-
-    await db.execute_commit(
-        "UPDATE stop_active_invocations SET heartbeat_at = "
-        "strftime('%Y-%m-%dT%H:%M:%f+00:00', heartbeat_at, ?)",
-        (f"-{seconds} seconds",),
-    )
-    read_clock = invocation_module.database_clock
-
-    async def jumped(database):
-        return await read_clock(database) + timedelta(seconds=seconds)
-
-    monkeypatch.setattr(invocation_module, "database_clock", jumped)
-
-
-async def _sleeping_owner(tmp_path, monkeypatch, *, lease_seconds):
-    """A started registry with one in-flight turn and a gate on its renewals."""
-
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
-    db = await AsyncDatabase.sqlite(str(tmp_path / "clock-jump.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
-    registry = DistributedInvocationRegistry(
-        store, poll_seconds=0.02, owner_lease_seconds=lease_seconds
-    )
-    agent = _SelfFencingReplicaAgent("did:test:clock-jump")
-    registry.attach(agent)
-    gate = _RenewalGate(monkeypatch)
-    turn = asyncio.create_task(agent.run_turn("sleeping-turn"))
-    await asyncio.wait_for(agent.operation_started.wait(), timeout=10)
-    (generation_id,) = tuple(registry._active)
-    registry.start()
-    # Two observed renewals, so a fence can name the clocks' gaps.
-    await _wait_for(lambda: registry._clock_gaps is not None)
-    return db, store, registry, agent, gate, turn, generation_id
-
-
-def _revival_warnings(caplog) -> list[str]:
-    return [
-        record.getMessage()
-        for record in caplog.records
-        if record.getMessage().startswith(
-            "Distributed Stop owner lease revived"
-        )
-    ]
-
-
-async def _close_sleeping_owner(registry, agent, turn, db, *others) -> None:
-    agent.release_operation.set()
-    await asyncio.gather(turn, return_exceptions=True)
-    await registry.close()
-    await db.close()
-    for other in others:
-        await other.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(60)
-@pytest.mark.parametrize("jump_seconds", [5.0, 900.0])
-async def test_a_clock_discontinuity_revives_the_owner_rows_without_fencing(
-    tmp_path, monkeypatch, caplog, jump_seconds
-):
-    """T1: the wall clock jumps, the monotonic clock does not; nothing fences.
-
-    The row is past the cutoff only by the wall clock. Its owner's monotonic
-    lease holds, no Stop marked it and it has no unresolved record, so the
-    renewal revives it by compare-and-swap, logs both gaps, and the turn runs
-    to its end. 900 s is the length of the host sleeps that fenced on
-    2026-11-28.
-    """
-
-    caplog.set_level(logging.WARNING, logger="kestrel_sovereign.stop.invocation")
-    db, _store, registry, agent, gate, turn, generation_id = await _sleeping_owner(
-        tmp_path, monkeypatch, lease_seconds=_JUMP_LEASE_SECONDS
-    )
-    try:
-        await gate.close()
-        await _jump_database_clock(monkeypatch, db, jump_seconds)
-        (stale,) = await db.fetchone(
-            "SELECT heartbeat_at FROM stop_active_invocations "
-            "WHERE generation_id = ?",
-            (generation_id,),
-        )
-        gate.open()
-        await _wait_for(lambda: bool(_revival_warnings(caplog)))
-        # Let the registry observe renewals made after the revival.
-        await asyncio.sleep(0.2)
-
-        assert registry._lease_lost is False, registry.owner_fence_reason
-        (renewed,) = await db.fetchone(
-            "SELECT heartbeat_at FROM stop_active_invocations "
-            "WHERE generation_id = ?",
-            (generation_id,),
-        )
-        assert renewed != stale
-        (warning,) = _revival_warnings(caplog)
-        gaps = re.search(
-            r"Since the heartbeat's previous renewal the wall clock moved "
-            r"\+([0-9.]+) s and the monotonic clock \+([0-9.]+) s: "
-            r"clock discontinuity\.$",
-            warning,
-        )
-        assert gaps is not None, warning
-        assert float(gaps.group(1)) >= jump_seconds
-        assert float(gaps.group(2)) < _JUMP_LEASE_SECONDS
-
-        agent.release_operation.set()
-        assert await asyncio.wait_for(turn, timeout=10) == "sleeping-turn"
-        await _wait_for(lambda: not registry._active)
-        assert registry._lease_lost is False, registry.owner_fence_reason
-    finally:
-        await _close_sleeping_owner(registry, agent, turn, db)
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(60)
-async def test_a_clock_discontinuity_after_a_reap_fences_as_removed(
-    tmp_path, monkeypatch, caplog
-):
-    """T2: the same jump, but a peer reaped the row first: it is ABSENT."""
-
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
-    caplog.set_level(logging.WARNING, logger="kestrel_sovereign.stop.invocation")
-    db, _store, registry, agent, gate, turn, generation_id = await _sleeping_owner(
-        tmp_path, monkeypatch, lease_seconds=_JUMP_LEASE_SECONDS
-    )
-    peer_db = await AsyncDatabase.sqlite(str(tmp_path / "clock-jump.db"))
-    peer = DistributedInvocationStore(peer_db)
-    try:
-        await gate.close()
-        await _jump_database_clock(monkeypatch, db, 5.0)
-        assert await peer.reap_expired(
-            (generation_id,), lease_seconds=_JUMP_LEASE_SECONDS
-        ) == (generation_id,)
-        gate.open()
-
-        with pytest.raises(InvocationSelfFencedError):
-            await asyncio.wait_for(turn, timeout=10)
-        reason = registry._fence_reason
-        assert reason.startswith(
-            "durable generation was lost: the owner heartbeat's renewal found "
-            "it removed; "
-        ), reason
-        assert re.search(_GAPS + ": clock discontinuity$", reason), reason
-        assert _revival_warnings(caplog) == []
-    finally:
-        await _close_sleeping_owner(registry, agent, turn, db, peer_db)
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(60)
-async def test_a_clock_discontinuity_never_revives_a_row_a_stop_marked(
-    tmp_path, monkeypatch, caplog
-):
-    """T3: the same jump with ``stop_requested = 1``: no revive, Stop honoured."""
-
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
-    caplog.set_level(logging.WARNING, logger="kestrel_sovereign.stop.invocation")
-    db, _store, registry, agent, gate, turn, generation_id = await _sleeping_owner(
-        tmp_path, monkeypatch, lease_seconds=_JUMP_LEASE_SECONDS
-    )
-    peer_db = await AsyncDatabase.sqlite(str(tmp_path / "clock-jump.db"))
-    peer = DistributedInvocationRegistry(
-        DistributedInvocationStore(peer_db), poll_seconds=0.02
-    )
-    try:
-        await gate.close()
-        await _jump_database_clock(monkeypatch, db, 5.0)
-        ticket = await peer.request_turn(agent.agent_id, "sleeping-turn")
-        assert ticket.generation_ids == (generation_id,)
-        gate.open()
-
-        with pytest.raises(InvocationSelfFencedError):
-            await asyncio.wait_for(turn, timeout=10)
-        assert registry._fence_reason.startswith(
-            "durable generation was lost: the owner heartbeat's renewal found "
-            "it expired and did not revive it: a Stop was requested for it; "
-        ), registry._fence_reason
-        assert _revival_warnings(caplog) == []
-        assert (
-            await peer.wait_for_stop(ticket, timeout_seconds=10)
-            is StopDisposition.STOPPED
-        )
-    finally:
-        await peer.close()
-        await _close_sleeping_owner(registry, agent, turn, db, peer_db)
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(60)
-async def test_a_genuine_stall_fences_with_the_lapse_never_as_lost(
-    tmp_path, monkeypatch
-):
-    """T4: both clocks advance past the lease: the owner's own lease lapsed.
-
-    The heartbeat and the registry's loop both stall, so the first thing the
-    registry observes is a renewal that found the row expired. The renewal
-    does not revive it, because the owner's monotonic lease had lapsed, and
-    the registry reports the lapse, never "durable generation was lost".
-    """
-
-    db, _store, registry, agent, gate, turn, generation_id = await _sleeping_owner(
-        tmp_path, monkeypatch, lease_seconds=_HEALTHY_LEASE_SECONDS
-    )
-    try:
-        await gate.close()
-        opener = threading.Timer(_PAST_HEALTHY_LEASE_SECONDS, gate.open)
-        opener.start()
-        # Blocks the registry's loop until a renewal has run past the lease.
-        assert gate.finished.wait(timeout=30)
-        kept = registry._heartbeat.latest_renewed().poll.expired_generation(
-            generation_id
-        )
-        registry._observe_owner_heartbeat()
-
-        assert kept is not None and kept.kept.startswith(
-            "the owner's monotonic lease had lapsed"
-        ), kept
-        assert registry._lease_lost is True
-        reason = registry._fence_reason
-        assert reason.startswith("owner lease not renewed for "), reason
-        assert "durable generation was lost" not in reason
-        assert re.search(_GAPS, reason), reason
-        with pytest.raises(InvocationSelfFencedError):
-            await asyncio.wait_for(turn, timeout=10)
-    finally:
-        await _close_sleeping_owner(registry, agent, turn, db)
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(60)
-@pytest.mark.parametrize("jump_seconds", [0.0, 5.0])
-async def test_every_fence_reason_names_both_clock_gaps(
-    tmp_path, monkeypatch, jump_seconds
-):
-    """T6: a fence names the wall and monotonic gaps, and a discontinuity."""
-
-    db, _store, registry, agent, gate, turn, generation_id = await _sleeping_owner(
-        tmp_path, monkeypatch, lease_seconds=_JUMP_LEASE_SECONDS
-    )
-    try:
-        await gate.close()
-        if jump_seconds:
-            await _jump_database_clock(monkeypatch, db, jump_seconds)
-        await db.execute_commit(
-            "DELETE FROM stop_active_invocations WHERE generation_id = ?",
-            (generation_id,),
-        )
-        gate.open()
-
-        with pytest.raises(InvocationSelfFencedError):
-            await asyncio.wait_for(turn, timeout=10)
-        reason = registry._fence_reason
-        gaps = re.search(_GAPS + "(: clock discontinuity)?$", reason)
-        assert gaps is not None, reason
-        assert float(gaps.group(1)) >= jump_seconds
-        assert float(gaps.group(2)) < _JUMP_LEASE_SECONDS
-        assert (gaps.group(3) is not None) is bool(jump_seconds), reason
-        assert reason in registry.owner_fence_reason
-    finally:
-        await _close_sleeping_owner(registry, agent, turn, db)
-
-
-@pytest.mark.asyncio
-@pytest.mark.dual_backend
-async def test_a_renewal_sorts_rows_and_revives_only_what_may_be(db_backend):
-    """Each row is LIVE, EXPIRED or ABSENT; only an eligible EXPIRED row revives.
-
-    An expired row is kept expired when a Stop marked it, when it already has
-    an unresolved record, or when the owner's monotonic lease does not vouch
-    for it: none offered, or one that lapsed.
-    """
-
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-    from kestrel_sovereign.stop.invocation import _RevivalBasis
-
-    store = DistributedInvocationStore(AsyncDatabase(db_backend))
-    await store.ensure_schema()
-    suffix = uuid4().hex
-    owner_id = f"owner-{suffix}"
-    agent_id = f"did:test:sorted-{suffix}"
-    names = ("live", "revivable", "stopped", "unresolved")
-    generations = {name: f"{name}-{suffix}" for name in names}
-    for index, name in enumerate(names, start=1):
-        assert await store.register(
-            generation_id=generations[name],
-            agent_id=agent_id,
-            turn_id=f"{name}-turn-{suffix}",
-            owner_id=owner_id,
-            request_generation=index,
-        )
-    stale = "2000-01-01T00:00:00.000+00:00"
-    for name in ("revivable", "stopped", "unresolved"):
-        await store._db.execute(
-            "UPDATE stop_active_invocations SET heartbeat_at = ? "
-            "WHERE generation_id = ?",
-            (stale, generations[name]),
-        )
-    await store._db.execute(
-        "UPDATE stop_active_invocations SET stop_requested = 1 "
-        "WHERE generation_id = ?",
-        (generations["stopped"],),
-    )
-    await store._db.execute(
-        "INSERT INTO stop_unresolved_invocations (generation_id, agent_id, "
-        "turn_digest, request_generation, owner_id, expired_at) "
-        "VALUES (?, ?, 'sha256:unresolved', 4, ?, ?)",
-        (generations["unresolved"], agent_id, owner_id, stale),
-    )
-    lease = _JUMP_LEASE_SECONDS
-
-    def kept(poll):
-        return {row.generation_id: row.kept for row in poll.expired}
-
-    unvouched = await store.poll_owner(owner_id, lease_seconds=lease)
-    assert unvouched.live_generation_ids == (generations["live"],)
-    assert set(kept(unvouched).values()) == {
-        "a Stop was requested for it",
-        "it already has an unresolved record",
-        "no monotonic lease of its owner vouched for it",
-    }
-    assert unvouched.clock is not None
-
-    lapsed = _RevivalBasis()
-    lapsed.publish(owner_id, time.monotonic() - 3 * lease)
-    poll = await store.poll_owner(owner_id, lease_seconds=lease, revival=lapsed)
-    assert kept(poll)[generations["revivable"]].startswith(
-        "the owner's monotonic lease had lapsed"
-    )
-    assert poll.revived_generation_ids == ()
-
-    another_owner = _RevivalBasis()
-    another_owner.publish(f"other-{suffix}", time.monotonic())
-    poll = await store.poll_owner(
-        owner_id, lease_seconds=lease, revival=another_owner
-    )
-    assert kept(poll)[generations["revivable"]] == (
-        "no monotonic lease of its owner vouched for it"
-    )
-
-    healthy = _RevivalBasis()
-    healthy.publish(owner_id, time.monotonic())
-    poll = await store.poll_owner(owner_id, lease_seconds=lease, revival=healthy)
-    assert poll.revived_generation_ids == (generations["revivable"],)
-    assert set(poll.live_generation_ids) == {
-        generations["live"], generations["revivable"]
-    }
-    assert kept(poll) == {
-        generations["stopped"]: "a Stop was requested for it",
-        generations["unresolved"]: "it already has an unresolved record",
-    }
-    assert poll.stop_generation_ids == (generations["stopped"],)
-    rows = dict(
-        await store._db.fetchall(
-            "SELECT generation_id, heartbeat_at FROM stop_active_invocations "
-            "WHERE owner_id = ?",
-            (owner_id,),
-        )
-    )
-    assert rows[generations["revivable"]] != stale
-    assert rows[generations["stopped"]] == stale
-    assert rows[generations["unresolved"]] == stale
-
-    # ABSENT: a removed row is in neither list.
-    await store._db.execute(
-        "DELETE FROM stop_active_invocations WHERE generation_id = ?",
-        (generations["live"],),
-    )
-    poll = await store.read_owner(owner_id, lease_seconds=lease)
-    assert generations["live"] not in poll.live_generation_ids
-    assert poll.expired_generation(generations["live"]) is None
-
-
-class _HeartbeatMovesBeforeRevival:
-    """A Stop database whose expired row's heartbeat changes before its CAS.
-
-    No other connection can change the row inside the renewal's lock, so the
-    compare-and-swap is reached through the renewal's own connection: the
-    heartbeat is moved just before the revival ``UPDATE`` runs.
-    """
-
-    def __init__(self, db, generation_id: str):
-        self._db = db
-        self._generation_id = generation_id
-
-    def __getattr__(self, name):
-        return getattr(self._db, name)
-
-    async def execute(self, query, params=()):
-        if query.startswith(
-            "UPDATE stop_active_invocations SET heartbeat_at"
-        ) and "AND heartbeat_at = ?" in query:
-            await self._db.execute(
-                "UPDATE stop_active_invocations SET heartbeat_at = ? "
-                "WHERE generation_id = ?",
-                ("2000-01-01T00:00:01.000+00:00", self._generation_id),
-            )
-        return await self._db.execute(query, params)
-
-
-@pytest.mark.asyncio
-@pytest.mark.dual_backend
-async def test_a_revival_counts_only_when_its_compare_and_swap_changes_one_row(
-    db_backend,
-):
-    """The revival is a CAS on the heartbeat the renewal read; a changed one keeps the row expired."""
-
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-    from kestrel_sovereign.stop.invocation import _RevivalBasis
-
-    db = AsyncDatabase(db_backend)
-    await DistributedInvocationStore(db).ensure_schema()
-    suffix = uuid4().hex
-    owner_id = f"owner-{suffix}"
-    generation_id = f"moved-{suffix}"
-    store = DistributedInvocationStore(_HeartbeatMovesBeforeRevival(db, generation_id))
-    assert await store.register(
-        generation_id=generation_id,
-        agent_id=f"did:test:moved-{suffix}",
-        turn_id=f"moved-turn-{suffix}",
-        owner_id=owner_id,
-        request_generation=1,
-    )
-    await db.execute(
-        "UPDATE stop_active_invocations SET heartbeat_at = ? WHERE generation_id = ?",
-        ("2000-01-01T00:00:00.000+00:00", generation_id),
-    )
-    healthy = _RevivalBasis()
-    healthy.publish(owner_id, time.monotonic())
-
-    poll = await store.poll_owner(
-        owner_id, lease_seconds=_JUMP_LEASE_SECONDS, revival=healthy
-    )
-
-    assert poll.revived_generation_ids == ()
-    assert poll.expired_generation(generation_id).kept == (
-        "its heartbeat changed before it could be revived"
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.dual_backend
-async def test_a_reaper_that_read_the_row_before_its_revival_changes_nothing(
-    db_backend,
-):
-    """T5: after a revival, a reaper's retirement conditioned on the heartbeat it read moves nothing."""
-
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-    from kestrel_sovereign.stop.invocation import _RevivalBasis
-
-    store = DistributedInvocationStore(AsyncDatabase(db_backend))
-    await store.ensure_schema()
-    suffix = uuid4().hex
-    owner_id = f"owner-{suffix}"
-    generation_id = f"revived-{suffix}"
-    assert await store.register(
-        generation_id=generation_id,
-        agent_id=f"did:test:revived-{suffix}",
-        turn_id=f"revived-turn-{suffix}",
-        owner_id=owner_id,
-        request_generation=1,
-    )
-    stale = "2000-01-01T00:00:00.000+00:00"
-    await store._db.execute(
-        "UPDATE stop_active_invocations SET heartbeat_at = ? WHERE generation_id = ?",
-        (stale, generation_id),
-    )
-    healthy = _RevivalBasis()
-    healthy.publish(owner_id, time.monotonic())
-    poll = await store.poll_owner(
-        owner_id, lease_seconds=_JUMP_LEASE_SECONDS, revival=healthy
-    )
-    assert poll.revived_generation_ids == (generation_id,)
-
-    async with store._db.transaction(immediate=True):
-        retired = await store._retire_expired_generation(
-            generation_id, stale, lease_seconds=_JUMP_LEASE_SECONDS
-        )
-
-    assert retired is False
-    row = await store._db.fetchone(
-        "SELECT heartbeat_at FROM stop_active_invocations WHERE generation_id = ?",
-        (generation_id,),
-    )
-    assert row is not None and row[0] != stale
-    assert await store._db.fetchone(
-        "SELECT 1 FROM stop_unresolved_invocations WHERE generation_id = ?",
-        (generation_id,),
-    ) is None
-    assert await store.reap_expired(
-        (generation_id,), lease_seconds=_JUMP_LEASE_SECONDS
-    ) == ()
-
-
-class _ReaperPausedAfterInsert:
-    """A Stop database whose reaper waits between its INSERT and its DELETE."""
-
-    def __init__(self, db):
-        self._db = db
-        self.inserted = asyncio.Event()
-        self.release = asyncio.Event()
-
-    def __getattr__(self, name):
-        return getattr(self._db, name)
-
-    async def execute(self, query, params=()):
-        result = await self._db.execute(query, params)
-        if query.startswith("INSERT INTO stop_unresolved_invocations"):
-            self.inserted.set()
-            await self.release.wait()
-        return result
-
-
-@pytest.mark.asyncio
-@pytest.mark.dual_backend
-@pytest.mark.timeout(60)
-async def test_a_reaper_holds_the_row_so_a_revival_cannot_split_its_retirement(
-    db_backend,
-):
-    """On PostgreSQL the reaper locks the row before it retires it.
-
-    Without the lock a revival could commit between the reaper's INSERT and
-    its DELETE: the DELETE would then find a changed heartbeat and fail the
-    reaper's transaction, so a waiting Stop would raise instead of answering.
-    With it, the revival waits for the reaper and then finds the row removed.
-    """
-
-    if db_backend.backend_type != "postgres":
-        pytest.skip("a SQLite reaper already holds the writer slot")
-    import asyncpg
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-    from kestrel_sovereign.stop.invocation import _RevivalBasis
-    from kestrel_sovereign.stop.owner_heartbeat import independent_database_opener
-
-    db = AsyncDatabase(db_backend)
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
-    suffix = uuid4().hex
-    owner_id = f"owner-{suffix}"
-    generation_id = f"split-{suffix}"
-    assert await store.register(
-        generation_id=generation_id,
-        agent_id=f"did:test:split-{suffix}",
-        turn_id=f"split-turn-{suffix}",
-        owner_id=owner_id,
-        request_generation=1,
-    )
-    await db.execute(
-        "UPDATE stop_active_invocations SET heartbeat_at = ? WHERE generation_id = ?",
-        ("2000-01-01T00:00:00.000+00:00", generation_id),
-    )
-    paused = _ReaperPausedAfterInsert(db)
-    reaper = asyncio.create_task(
-        DistributedInvocationStore(paused).reap_expired(
-            (generation_id,), lease_seconds=_JUMP_LEASE_SECONDS
-        )
-    )
-    healthy = _RevivalBasis()
-    healthy.publish(owner_id, time.monotonic())
-    args, kwargs = db_backend.independent_connection_recipe()
-    watcher = await asyncpg.connect(*args, **kwargs)
-    renewal = None
-    try:
-        await asyncio.wait_for(paused.inserted.wait(), timeout=10)
-        async with independent_database_opener(db)() as renewing_db:
-            renewal = asyncio.create_task(
-                DistributedInvocationStore(renewing_db).poll_owner(
-                    owner_id, lease_seconds=_JUMP_LEASE_SECONDS, revival=healthy
-                )
-            )
-            for _ in range(500):
-                if renewal.done():
-                    break
-                waiting = await watcher.fetchval(
-                    "SELECT count(*) FROM pg_stat_activity "
-                    "WHERE datname = current_database() "
-                    "AND wait_event_type = 'Lock' "
-                    "AND query LIKE '%stop_active_invocations%'"
-                )
-                if waiting:
-                    break
-                await asyncio.sleep(0.01)
-            paused.release.set()
-            assert await asyncio.wait_for(reaper, timeout=10) == (generation_id,)
-            poll = await asyncio.wait_for(renewal, timeout=10)
-        assert poll.revived_generation_ids == ()
-        assert generation_id not in poll.live_generation_ids
-        assert poll.expired_generation(generation_id) is None
-    finally:
-        paused.release.set()
-        await asyncio.gather(reaper, return_exceptions=True)
-        if renewal is not None:
-            await asyncio.gather(renewal, return_exceptions=True)
-        await watcher.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(60)
-async def test_a_confirm_read_leaves_an_expired_row_to_the_heartbeat(
-    tmp_path, monkeypatch, caplog
-):
-    """A turn binding that reads its row past the cutoff does not fence (#4081).
-
-    The read renews nothing, so it cannot revive the row. While the owner's
-    monotonic lease holds it leaves the row to the heartbeat, whose next
-    renewal revives it; only a removed row fences here.
-    """
-
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
-    caplog.set_level(logging.WARNING, logger="kestrel_sovereign.stop.invocation")
-    db = await AsyncDatabase.sqlite(str(tmp_path / "confirm-expired.db"))
-    store = DistributedInvocationStore(db)
-    await store.ensure_schema()
-    registry = DistributedInvocationRegistry(
-        store, poll_seconds=0.02, owner_lease_seconds=_JUMP_LEASE_SECONDS
-    )
-    agent = _ReplicaAgent("did:test:confirm-expired")
-    gate = _RenewalGate(monkeypatch)
-    try:
-        assert await registry.register(agent, "private-request", 1)
-        registry.start()
-        await _wait_for(lambda: registry._clock_gaps is not None)
-        await gate.close()
-        await _jump_database_clock(monkeypatch, db, 5.0)
-
-        assert await registry.bind_public_turn(
-            agent, "public-turn", "private-request", 1
-        )
-        assert registry._lease_lost is False, registry.owner_fence_reason
-
-        gate.open()
-        await _wait_for(lambda: bool(_revival_warnings(caplog)))
-        await asyncio.sleep(0.2)
-        assert registry._lease_lost is False, registry.owner_fence_reason
-    finally:
-        gate.open()
-        await registry.close()
-        await db.close()
-
-
-class _InventoryReadAfterAPause:
-    """A Stop database whose renewal pauses between its writes and its inventory.
-
-    The renewal reads the owner's rows twice: once, locked, to renew them, and
-    again after its writes. The second read waits ``pause`` seconds first, as
-    a host that sleeps between the two statements would.
-    """
-
-    def __init__(self, db, pause: float):
-        self._db = db
-        self._pause = pause
-        self._reads = 0
-
-    def __getattr__(self, name):
-        return getattr(self._db, name)
-
-    async def fetchall(self, query, params=()):
-        if query.startswith("SELECT generation_id, heartbeat_at, stop_requested"):
-            self._reads += 1
-            if self._reads == 2:
-                await asyncio.sleep(self._pause)
-        return await self._db.fetchall(query, params)
-
-
-@pytest.mark.asyncio
-@pytest.mark.dual_backend
-async def test_a_pause_inside_the_renewal_does_not_expire_what_it_renewed(
-    db_backend,
-):
-    """The inventory is judged at the renewal's one clock reading (#4081).
-
-    Judged by a later statement clock instead, a row the renewal had just
-    renewed read as expired after a pause longer than the lease, and the
-    registry fenced on a row it had renewed.
-    """
-
-    from kestrel_sovereign.storage.async_database import AsyncDatabase
-
-    db = AsyncDatabase(db_backend)
-    await DistributedInvocationStore(db).ensure_schema()
-    suffix = uuid4().hex
-    owner_id = f"owner-{suffix}"
-    generation_id = f"paused-{suffix}"
-    store = DistributedInvocationStore(
-        _InventoryReadAfterAPause(db, _PAST_HEALTHY_LEASE_SECONDS)
-    )
-    assert await store.register(
-        generation_id=generation_id,
-        agent_id=f"did:test:paused-{suffix}",
-        turn_id=f"paused-turn-{suffix}",
-        owner_id=owner_id,
-        request_generation=1,
-    )
-
-    poll = await store.poll_owner(owner_id, lease_seconds=_HEALTHY_LEASE_SECONDS)
-
-    assert poll.live_generation_ids == (generation_id,)
-    assert poll.expired == ()

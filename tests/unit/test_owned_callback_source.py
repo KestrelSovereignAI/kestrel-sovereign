@@ -23,6 +23,7 @@ from kestrel_sovereign.execution_custody import (
     capture_native_execution_admission,
 )
 from kestrel_sovereign.storage.privacy_wrapper import ReentrantTransitionLock
+from tests.shared.task_wait import task_outcome, unless_task_ends, until_tasks_end
 
 
 @pytest.mark.asyncio
@@ -352,7 +353,7 @@ async def test_concurrent_callback_emitters_do_not_hold_writer_while_waiting_for
                     os.close(descriptor)
                     closed.add(name)
 
-        children.extend(create_owned_task(child(name), retain_originals=True)
+        children.extend(create_owned_task(child(name), name=f"{name}-emitter", retain_originals=True)
                         for name in ("first", "second"))
         for original in children:
             raise_owned_outcome(await await_owned_task(original),
@@ -384,10 +385,26 @@ async def test_concurrent_callback_emitters_do_not_hold_writer_while_waiting_for
                     await source.aclose()
                 scope.close()
 
-    original_parent = create_owned_task(parent(), retain_originals=True)
+    def pending():
+        holder = coordinator._writer
+        return "; ".join([
+            f"first emitter entered: {first_entered.is_set()}, second emitter entered: "
+            f"{second_entered.is_set()}, frames delivered: {frames}, closed: {sorted(closed)}, "
+            f"privacy writer held by: {None if holder is None else holder.get_name()}",
+            *(f"{original.get_name()} {task_outcome(original)}" for original in children)])
+
+    original_parent = create_owned_task(parent(), name="concurrent-callback-parent", retain_originals=True)
     try:
-        completed, _ = await asyncio.wait({original_parent}, timeout=.5)
-        assert completed, "An emitter held its privacy writer while waiting for another handoff"
+        # The consumer holds the first frame's ACK until the second emitter has
+        # entered its writer: an emitter that kept its writer while waiting for
+        # that handoff parks both forever. Wait on that entry, then on the end.
+        await unless_task_ends(second_entered.wait(), original_parent, state=pending,
+            step="the second emitter entering its privacy writer while the first waits for its handoff")
+        assert second_entered.is_set(), (
+            "The parent ended before the second emitter entered its privacy writer; parent "
+            + task_outcome(original_parent))
+        await until_tasks_end((original_parent,), state=pending,
+            step="the parent ending after both emitters entered their privacy writers")
         raise_owned_outcome(await await_owned_task(original_parent),
             operation="concurrent callback parent", retain_originals=True)
         assert frames == ["first", "second"]
@@ -397,12 +414,15 @@ async def test_concurrent_callback_emitters_do_not_hold_writer_while_waiting_for
                 os.fstat(descriptor)
             assert captured.value.errno == errno.EBADF
     finally:
-        # Only failure recovery interrupts the exact test-owned children to
-        # break a reproduced writer/mutex cycle. It is never the passing ACK.
+        # Only failure recovery interrupts the exact test-owned children and
+        # opens the consumer's ACK gate to break a reproduced writer/mutex
+        # cycle: an emitter retains its frame through cancellation until that
+        # frame is acknowledged. It is never the passing ACK.
         if not original_parent.done():
             for original in children:
                 if not original.done():
                     original.cancel()
+            second_entered.set()
         await await_owned_task(original_parent)
 
 

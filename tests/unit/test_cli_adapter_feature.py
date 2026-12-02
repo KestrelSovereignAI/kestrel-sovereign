@@ -376,6 +376,9 @@ async def test_git_argv_neutralizes_hostile_repo_config(tmp_path, monkeypatch):
     prefix = argv[: argv.index("-C")]
     overrides = {value for flag, value in zip(prefix, prefix[1:]) if flag == "-c"}
     assert overrides >= {
+        "color.diff=never",
+        "color.status=never",
+        "color.ui=never",
         "core.fsmonitor=",
         "core.hooksPath=/dev/null",
         "core.sshCommand=",
@@ -1129,6 +1132,87 @@ async def test_git_log_range_pages_from_an_uncoloured_hash(git_repo, monkeypatch
         _git(git_repo, "log", "--format=%h", "-1", "HEAD~1").strip()
     )
     assert older.data["truncated"] is False
+
+
+# #4274: the reads a checkout's colour key colours in plain git, run as plain
+# git runs them. ``color.status`` and ``color.diff`` each outrank ``color.ui``.
+_PLAIN_GIT_COLOURED_BY = {
+    ("status", "--short", "--branch"): {"color.ui", "color.status"},
+    ("diff",): {"color.ui", "color.diff"},
+    ("log", "--oneline", "--decorate"): {"color.ui", "color.diff"},
+    ("show", "HEAD:docs"): {"color.ui", "color.diff"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_git_config")
+@pytest.mark.parametrize("key", ["color.diff", "color.status", "color.ui"])
+async def test_no_git_read_writes_the_colour_a_checkout_configures(
+    git_repo, monkeypatch, key
+):
+    """#4274: a checkout's colour key set to ``always`` makes plain git colour
+    its output even into a pipe, and ``git status`` takes no ``--no-color``.
+    No output of any read the adapter runs holds an escape byte."""
+    _allow_repo_root(monkeypatch, git_repo)
+    (git_repo / "docs").mkdir()
+    (git_repo / "docs" / "guide.md").write_text("# Guide\n")
+    _git(git_repo, "add", "docs")
+    _git(git_repo, "commit", "-m", "add docs")
+    (git_repo / "app.py").write_text("print('one')\nprint('three')\n")
+    (git_repo / "untracked.txt").write_text("new\n")
+    _git(git_repo, "config", key, "always")
+    for argv, colouring_keys in _PLAIN_GIT_COLOURED_BY.items():
+        assert ("\x1b" in _git(git_repo, *argv)) is (key in colouring_keys), argv
+    feature = CliFeature(Mock())
+    repo = str(git_repo)
+
+    reads = {
+        "status": (lambda: feature.git_status(repo_path=repo), "status"),
+        "diff": (lambda: feature.git_diff(repo_path=repo), "content"),
+        "diff_ref_path": (
+            lambda: feature.git_diff(repo_path=repo, ref="HEAD", path="app.py"),
+            "content",
+        ),
+        "diff_stat": (
+            lambda: feature.git_diff(repo_path=repo, stat_only=True),
+            "content",
+        ),
+        "diff_pair": (
+            lambda: feature.git_diff(repo_path=repo, base_ref="HEAD~2", head_ref="HEAD"),
+            "content",
+        ),
+        "log": (lambda: feature.git_log(repo_path=repo, max_count=5), "log"),
+        "log_range": (
+            lambda: feature.git_log(repo_path=repo, base_ref="HEAD~2", head_ref="HEAD"),
+            "log",
+        ),
+        "show_file": (
+            lambda: feature.git_show_file(repo_path=repo, ref="HEAD", path="app.py"),
+            "content",
+        ),
+        "show_tree": (
+            lambda: feature.git_show_file(repo_path=repo, ref="HEAD", path="docs"),
+            "content",
+        ),
+    }
+
+    outputs = {}
+    for name, (read, field) in reads.items():
+        result = await read()
+        assert result.status is ToolResultStatus.OK, (name, result.error)
+        outputs[name] = result.data[field]
+
+    for name, output in outputs.items():
+        assert "\x1b" not in output, (name, output)
+    assert outputs["status"] == "## main\n M app.py\n?? untracked.txt\n"
+    assert "+print('three')" in outputs["diff"]
+    assert "+print('three')" in outputs["diff_ref_path"]
+    assert "app.py | 2 +-" in outputs["diff_stat"]
+    assert "+# Guide" in outputs["diff_pair"]
+    assert outputs["log"].splitlines()[0].endswith(" (HEAD -> main) add docs")
+    assert outputs["log_range"].splitlines()[0].endswith(" (HEAD -> main) add docs")
+    assert outputs["show_file"] == "print('one')\nprint('two')\n"
+    assert outputs["show_tree"] == "tree HEAD:docs\n\nguide.md\n"
 
 
 @pytest.mark.asyncio

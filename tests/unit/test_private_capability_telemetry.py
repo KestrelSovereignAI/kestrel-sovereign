@@ -43,15 +43,24 @@ async def test_legacy_artifact_error_handler_redacts_cached_url_and_exception(ca
     assert caplog.records[-1].error_type == "RuntimeError"
 
 
+def _native_telemetry_app(provider):
+    """A FastAPI app built the way the host's is: Kestrel's native telemetry
+    config, with a local in-memory provider so nothing is ever published."""
+    from kestrel_sovereign import telemetry
+
+    return FastAPI(telemetry={**telemetry.fastapi_telemetry_config(), "tracer_provider": provider})
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("env", ["OTEL_PYTHON_FASTAPI_EXCLUDED_URLS", "OTEL_PYTHON_EXCLUDED_URLS"])
 async def test_actual_otel_excludes_private_targets_before_span_creation(monkeypatch, env):
-    pytest.importorskip("opentelemetry.instrumentation.fastapi")
+    # FastAPI's native telemetry is the host's only HTTP span emitter (#4278).
+    # This ran against the contrib instrumentor and skipped wherever that was
+    # absent, which was CI and the host, while the native path traced
+    # private routes unfiltered.
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-    from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
-    from kestrel_sovereign import telemetry
 
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
@@ -59,24 +68,20 @@ async def test_actual_otel_excludes_private_targets_before_span_creation(monkeyp
     monkeypatch.delenv("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS", raising=False)
     monkeypatch.delenv("OTEL_PYTHON_EXCLUDED_URLS", raising=False)
     monkeypatch.setenv(env, "/operator-excluded")
-    app = FastAPI()
+    app = _native_telemetry_app(provider)
     @app.get("/{path:path}")
     async def endpoint(path):
         return {"ok": True}
-    # Invoke production helper while supplying a local exporter; never publish.
-    original = FastAPIInstrumentor.instrument_app
-    def instrument(app, **kwargs):
-        original(app, tracer_provider=provider, **kwargs)
-    monkeypatch.setattr(FastAPIInstrumentor, "instrument_app", instrument)
-    telemetry._instrument_fastapi(app)
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://synthetic.test") as client:
+            # No credential-named parameter here: the PATH alone must exclude
+            # these, not the separate credential-query rule.
             for path in ("/api/artifacts/private-id/head", "/api/agents/owner/api/visual-computer/sessions/private-id",
                          "/api/artifacts", "/api/visual-computer", "/operator-excluded",
                          "/api/workflows/runs/private-id/artifacts/private-artifact",
                          "/%61pi/workflows/runs/private-id/%61rtifacts/private-artifact",
                          "/api%2fworkflows%2fruns%2fprivate-id%2fartifacts%2fprivate-artifact"):
-                response = await client.get(path, params={"api_key": "private-key", "path": "private-source"})
+                response = await client.get(path, params={"path": "private-source"})
                 assert response.status_code == 200
             # Starlette's route regex rejects the decoded newline; exclusion
             # must also happen before a span can expose this unrouted target.
@@ -88,7 +93,6 @@ async def test_actual_otel_excludes_private_targets_before_span_creation(monkeyp
         assert spans and any(span.kind.name == "SERVER" for span in spans)
         assert "private-" not in repr([(s.name, dict(s.attributes)) for s in spans])
     finally:
-        FastAPIInstrumentor.uninstrument_app(app)
         provider.shutdown()
 
 

@@ -501,7 +501,7 @@ async def test_lifespan_preflights_before_parallel_agent_initialization(
     monkeypatch.setattr(demo_isolation, "classify_server_mode", lambda _agents: False)
     monkeypatch.setattr(server, "_mount_feature_ui_assets", lambda _app: None)
     monkeypatch.setattr(server, "_mount_feature_routers", lambda _app: None)
-    monkeypatch.setattr(server, "setup_tracing", lambda _app: None)
+    monkeypatch.setattr(server, "setup_tracing", lambda: None)
     monkeypatch.setattr(hf, "instantiate_host_features", lambda **_k: [])
     monkeypatch.setattr(hf, "build_host_context", _build_host_context)
 
@@ -647,7 +647,7 @@ async def test_single_agent_identity_conflict_precedes_hold_custody_binding(
     monkeypatch.setattr(phoenix_module, "should_supervise_phoenix", lambda: False)
     monkeypatch.setattr(server, "_mount_feature_ui_assets", lambda _app: None)
     monkeypatch.setattr(server, "_mount_feature_routers", lambda _app: None)
-    monkeypatch.setattr(server, "setup_tracing", lambda _app: None)
+    monkeypatch.setattr(server, "setup_tracing", lambda: None)
     monkeypatch.setattr(hf, "instantiate_host_features", lambda **_kwargs: [])
 
     app = FastAPI()

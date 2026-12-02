@@ -174,7 +174,7 @@ async def test_sqlite_worker_retirement_is_owned_until_the_worker_exits(tmp_path
                     delayed, step="the worker holding at its final return"
                 )
                 assert workers == [worker] and backend.connection_retirement_pending
-                with pytest.raises(BackendError, match="still retiring"):
+                with pytest.raises(BackendError, match="did not retire by its close deadline"):
                     await instance.close()
             finally:
                 release.set()

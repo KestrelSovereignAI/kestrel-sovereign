@@ -832,7 +832,7 @@ async def test_shutdown_past_its_budget_keeps_a_waiting_pass_unsettled(
     assert entry["holder"] == "closed_connection"
     # A later pass cannot reach the abandoned work: the database cannot even
     # reconnect while the worker runs.
-    with pytest.raises(ConnectionError, match="still retiring"):
+    with pytest.raises(ConnectionError, match="did not retire by its close deadline"):
         await worker.backend.connect()
     assert worker.log == ["abandoned:enter"]
 

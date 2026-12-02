@@ -40,6 +40,8 @@ async def test_bounded_original_stop_close_keeps_pending_native_settlement(
     agent, agent_db = await _partial_native_agent(tmp_path, monkeypatch)
     registry = DistributedInvocationRegistry(store)
     registry.attach(agent)
+    # Admission waits for the identity's first accepted renewal (#4280).
+    registry.start()
     assert await registry.register(agent, "original-server-stop-retirement", 1)
     (generation_id,) = tuple(registry._active)
     backend._execution_custody = ExecutionCustody(GenerationFence())

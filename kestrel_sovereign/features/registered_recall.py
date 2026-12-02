@@ -85,8 +85,15 @@ from kestrel_sovereign.features.strategic_memory.ledger_index import (
     PATTERN_NODE_TYPE,
     PROJECTION_SOURCE,
 )
-from kestrel_sovereign.storage.async_graph_store import Edge, GraphNode, NodePagePosition
+from kestrel_sovereign.storage.async_graph_store import (
+    MAX_NODE_IDS_PER_QUERY,
+    Edge,
+    EdgePagePosition,
+    GraphNode,
+    NodePagePosition,
+)
 from kestrel_sovereign.storage.conversation_ids import coerce_persistent_message_id
+from kestrel_sovereign.storage.node_scope import scoped_id_suffix
 from kestrel_sovereign.storage.node_type_registry import (
     ACTION_ITEM_NODE_TYPE,
     DECISION_NODE_TYPE,
@@ -577,15 +584,32 @@ def parse_node_types(value: Any) -> Tuple[str, ...]:
     return names
 
 
-def clamp_limit(limit: Any) -> int:
-    """``limit`` as an int in ``[1, MAX_PAGE_SIZE]``."""
+def _integer_limit(limit: Any) -> int:
+    """``limit`` as an int. A bool is refused: ``True`` is not a page of one."""
     if isinstance(limit, bool):
         raise RecallRefused("bad_limit", f"limit must be an integer, got {limit!r}")
     try:
-        value = int(limit)
+        return int(limit)
     except (TypeError, ValueError):
         raise RecallRefused("bad_limit", f"limit must be an integer, got {limit!r}") from None
-    return max(1, min(value, MAX_PAGE_SIZE))
+
+
+def clamp_limit(limit: Any) -> int:
+    """``limit`` as an int in ``[1, MAX_PAGE_SIZE]``."""
+    return max(1, min(_integer_limit(limit), MAX_PAGE_SIZE))
+
+
+def alias_limit(limit: Any) -> int:
+    """A fixed recall alias's ``limit``, by the generic read's rule (#4261).
+
+    The same value is an integer, or refused as ``bad_limit``, on both
+    surfaces. The alias refuses one outside ``[1, MAX_PAGE_SIZE]`` where the
+    generic read clamps it, as the fixed tools did before they were aliases.
+    """
+    value = _integer_limit(limit)
+    if value < 1 or value > MAX_PAGE_SIZE:
+        raise RecallRefused("bad_limit", f"limit must be in [1, {MAX_PAGE_SIZE}], got {value}")
+    return value
 
 
 def encode_cursor(
@@ -818,26 +842,6 @@ def _describing_entry(
     if is_pre_split_strategy_decision(node.node_type, node.properties):
         return entries[STRATEGY_DECISION_NODE_TYPE]
     return entries[node.node_type]
-
-
-def scoped_id_suffix(node_type: str, agent_id: str, node_id: Any) -> Optional[str]:
-    """``s`` when ``node_id`` is exactly ``{node_type}:{agent_id}:{s}``, else ``None``.
-
-    ``s`` is non-empty and holds no ``:``, so the agent part of an id is all
-    of it between the type and the last ``:``, compared whole. A DID holds
-    colons, and one DID can begin with another: ``did:web:example.com`` and
-    ``did:web:example.com:user:alice`` are two agents. Matching by prefix
-    would read the second's ``message:did:web:example.com:user:alice:7`` as
-    the first's row ``user:alice:7``; compared whole, an id names at most one
-    agent. Anything else, including a non-string id, fails closed (C1,
-    au-batch-11-28-1).
-    """
-    if not isinstance(node_id, str) or not isinstance(agent_id, str) or not agent_id:
-        return None
-    head, separator, suffix = node_id.rpartition(":")
-    if not separator or not suffix or head != f"{node_type}:{agent_id}":
-        return None
-    return suffix
 
 
 def _carries_scope(node: GraphNode, declaration: ServedType, agent_id: str) -> bool:
@@ -1114,30 +1118,29 @@ async def read_page(
     )
 
 
-def _link_stamp(edge: Edge) -> Optional[str]:
-    stamp = (edge.properties or {}).get(LINK_ORDER_PROPERTY)
-    return stamp if isinstance(stamp, str) else None
+async def _linked_nodes(
+    graph: Any,
+    node_type: str,
+    sql_filters: Dict[str, Any],
+    node_ids: Sequence[str],
+) -> Dict[str, GraphNode]:
+    """``node_id -> node`` of the ``node_type`` nodes ``node_ids`` name.
 
-
-def _link_order(edges: Sequence[Edge]) -> List[Edge]:
-    """Newest :data:`LINK_ORDER_PROPERTY` first, unstamped last, then by source id."""
-    by_source = sorted(edges, key=lambda edge: edge.source_id)
-    stamped = [edge for edge in by_source if _link_stamp(edge) is not None]
-    # A stable sort, so equal stamps keep the source-id order.
-    stamped.sort(key=_link_stamp, reverse=True)
-    return stamped + [edge for edge in by_source if _link_stamp(edge) is None]
-
-
-def _link_is_after(edge: Edge, position: NodePagePosition) -> bool:
-    """Whether ``edge`` comes strictly after ``position`` in :func:`_link_order`."""
-    stamp = _link_stamp(edge)
-    if position.created_at is None:
-        return stamp is None and edge.source_id > position.node_id
-    return (
-        stamp is None
-        or stamp < position.created_at
-        or (stamp == position.created_at and edge.source_id > position.node_id)
-    )
+    Fetched :data:`MAX_NODE_IDS_PER_QUERY` ids a query, so no statement binds
+    more ids than that however long ``node_ids`` is (#4260).
+    """
+    found: Dict[str, GraphNode] = {}
+    for start in range(0, len(node_ids), MAX_NODE_IDS_PER_QUERY):
+        chunk = list(node_ids[start:start + MAX_NODE_IDS_PER_QUERY])
+        nodes = await graph.query_nodes_by_type_and_property(
+            node_type,
+            filters=sql_filters,
+            node_ids=chunk,
+            order_by_created=False,
+            limit=len(chunk),
+        ) or []
+        found.update((node.node_id, node) for node in nodes if node.node_type == node_type)
+    return found
 
 
 async def read_linked_page(
@@ -1154,15 +1157,18 @@ async def read_linked_page(
 ) -> RecallPage:
     """One page of a served type's nodes with an ``edge_label`` edge to ``target_id``.
 
-    The candidates are the target's in-edges, one indexed lookup, rather than
-    a scan of every node of the type (#4155, finding 8). They are ordered
-    newest edge first by :data:`LINK_ORDER_PROPERTY`, unstamped edges last,
-    then by source node id. Each candidate's node is fetched through the bound
-    graph, a batch per bounded query, and admitted by the same gates and
+    The candidates are the target's in-edges, read through the edge index,
+    rather than a scan of every node of the type (#4155, finding 8). They are
+    ordered newest edge first by :data:`LINK_ORDER_PROPERTY`, unstamped edges
+    last, then by source node id, and read a bounded keyset batch at a time
+    (:meth:`AsyncGraphStore.query_in_edges`), never all at once (#4260). Each
+    batch's nodes are fetched through the bound graph in chunks of
+    :data:`MAX_NODE_IDS_PER_QUERY` ids and admitted by the same gates and
     checks as :func:`read_page`. A candidate whose node the graph does not
     return for the type is withheld as ``foreign``. The page fills past
     withheld candidates up to :data:`MAX_SCAN_QUERIES` batches, as
-    :func:`read_page`'s does, and each row carries the edge.
+    :func:`read_page`'s does, and each row carries the edge. A page that took
+    the target's last edge issues no cursor.
     """
     for name, value in (("edge_label", edge_label), ("target_id", target_id)):
         if not isinstance(value, str) or not value:
@@ -1179,35 +1185,38 @@ async def read_linked_page(
     sql_filters = _common_sql_filters(agent_id, node_types, False)
     narrowing = {"link": [edge_label, target_id]}
     page_limit = clamp_limit(limit)
-    position = decode_cursor(node_types, cursor, narrowing) if cursor else None
-
-    linked = [
-        edge
-        for edge in await graph.get_edges(target_id, direction="in") or []
-        if edge.label == edge_label and edge.target_id == target_id
-    ]
-    candidates = [
-        edge for edge in _link_order(linked)
-        if position is None or _link_is_after(edge, position)
-    ]
+    # A cursor names the edge a page ended at by its stamp and source id.
+    resumed = decode_cursor(node_types, cursor, narrowing) if cursor else None
+    position = (
+        None if resumed is None
+        else EdgePagePosition(stamp=resumed.created_at, source_id=resumed.node_id)
+    )
 
     rows: List[RecallRow] = []
     withheld: Dict[str, int] = {}
     last: Optional[Edge] = None
-    taken = 0
+    exhausted = False
     for query_index in range(MAX_SCAN_QUERIES):
         requested = page_limit if query_index == 0 else MAX_PAGE_SIZE
-        batch = candidates[taken:taken + requested]
+        # One edge past the batch says whether any remain, so a page that
+        # takes the target's last edge issues no cursor.
+        fetched = list(
+            await graph.query_in_edges(
+                target_id,
+                edge_label,
+                order_property=LINK_ORDER_PROPERTY,
+                limit=requested + 1,
+                after=position,
+            )
+            or []
+        )
+        batch = fetched[:requested]
         if not batch:
+            exhausted = True
             break
-        nodes = await graph.query_nodes_by_type_and_property(
-            node_type,
-            filters=sql_filters,
-            node_ids=[edge.source_id for edge in batch],
-            order_by_created=False,
-            limit=len(batch),
-        ) or []
-        by_id = {node.node_id: node for node in nodes if node.node_type == node_type}
+        by_id = await _linked_nodes(
+            graph, node_type, sql_filters, [edge.source_id for edge in batch]
+        )
         outcomes = {
             outcome.node.node_id: outcome
             for outcome in await _admit(
@@ -1219,10 +1228,11 @@ async def read_linked_page(
                 False,
             )
         }
+        consumed = 0
         for edge in batch:
             if len(rows) == page_limit:
                 break
-            taken += 1
+            consumed += 1
             last = edge
             outcome = outcomes.get(edge.source_id)
             if outcome is not None and outcome.row is not None:
@@ -1230,18 +1240,25 @@ async def read_linked_page(
                 continue
             reason = "foreign" if outcome is None else outcome.withheld
             withheld[reason] = withheld.get(reason, 0) + 1
+        if len(fetched) <= requested and consumed == len(batch):
+            exhausted = True
+            break
         if len(rows) == page_limit:
             break
-    exhausted = taken == len(candidates)
+        position = EdgePagePosition.after(last, LINK_ORDER_PROPERTY)
+    end = (
+        None if exhausted or last is None
+        else EdgePagePosition.after(last, LINK_ORDER_PROPERTY)
+    )
     return RecallPage(
         node_types=node_types,
         rows=tuple(rows),
         next_cursor=(
             None
-            if exhausted or last is None
+            if end is None
             else encode_cursor(
                 node_types,
-                NodePagePosition(created_at=_link_stamp(last), node_id=last.source_id),
+                NodePagePosition(created_at=end.stamp, node_id=end.source_id),
                 narrowing,
             )
         ),

@@ -16,6 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from kestrel_sovereign import phoenix_supervisor as ps
+from tests.shared import app_state as shared_app_state
 
 
 def _mode(path):
@@ -1224,7 +1225,23 @@ def test_mint_endpoint_requires_auth(monkeypatch):
     assert r.status_code == 401
 
 
-def test_real_lifespan_never_spawns_phoenix_under_pytest(monkeypatch):
+@pytest.fixture
+def restored_app_state():
+    """Restore the shared host ``app``'s state keys after a real-lifespan test.
+
+    The real lifespan writes dozens of ``app.state`` keys (``startup_error``,
+    ``phoenix_disabled_reason``, the feature-router registries, ...). Left
+    behind, they leak into every later test in the same process that mounts
+    this ``app``: a stale ``startup_error`` turns its ``/health`` into a 503
+    (#4297). The shared helper puts every key back as it was.
+    """
+    from server import app
+
+    with shared_app_state.restored_app_state(app):
+        yield app
+
+
+def test_real_lifespan_never_spawns_phoenix_under_pytest(monkeypatch, restored_app_state):
     """End-to-end: the *real* host lifespan must not spawn a Phoenix subprocess
     while running under pytest, even when arize-phoenix looks installed.
 
@@ -1245,7 +1262,7 @@ def test_real_lifespan_never_spawns_phoenix_under_pytest(monkeypatch):
     from server import app
 
     # Use the REAL lifespan (do not swap in the no-op) so the guarded startup
-    # path actually runs; just neutralise app.state afterwards via monkeypatch.
+    # path actually runs; ``restored_app_state`` puts app.state back afterwards.
     with TestClient(app) as client:
         r = client.get("/phoenix/", headers={"X-API-Key": "test-key-123"})
     # Phoenix was never supervised → the proxy reports it disabled.
@@ -1255,6 +1272,7 @@ def test_real_lifespan_never_spawns_phoenix_under_pytest(monkeypatch):
 
 def test_real_lifespan_does_not_autowire_otlp_before_storage_preflight(
     monkeypatch,
+    restored_app_state,
 ):
     """A custody failure disables tracing before agents inherit an endpoint."""
     monkeypatch.setenv("KESTREL_API_KEY", "test-key-123")

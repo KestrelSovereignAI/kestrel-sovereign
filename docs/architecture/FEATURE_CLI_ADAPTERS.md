@@ -259,13 +259,13 @@ for diff reads. Local repository paths are constrained to the current process
 working directory plus any roots configured through
 `KESTREL_CLI_ALLOWED_REPO_ROOTS`.
 
-### Programs a checkout's config names (F120, #4269)
+### Programs and colour a checkout's config names (F120, #4269, #4274)
 
 These reads run without approval against checkouts an agent can reach, whose
 `.git/config` and `.git/info/attributes` a hostile writer may control. Every
 git command starts with one shared prefix, `_GIT_HARDENING_ARGS` in
 `kestrel_sovereign/features/cli/adapters.py`; a command-line `-c` outranks
-every config file. What #4269 establishes, and all this section claims:
+every config file. What #4269 and #4274 establish, and all this section claims:
 
 - **fsmonitor:** `core.fsmonitor` is empty, so git runs no fsmonitor hook
   when it refreshes the index.
@@ -279,6 +279,11 @@ every config file. What #4269 establishes, and all this section claims:
   `working_tree_filter_configured` when the repository's effective config
   defines a filter driver program, before any git command reads the working
   tree. The commit-to-commit `git_diff` is unchanged.
+- **Colour (#4274):** `color.ui`, `color.status` and `color.diff` are
+  `never`, so git colours no read's output. A per-command key outranks
+  `color.ui` (`color.status` for `git_status`; `color.diff` for `git_diff`,
+  `git_log` and `git_show_file`), and a key set to `always` colours output
+  even into a pipe. `git status` takes no `--no-color`.
 
 This is **not** a claim that no governed read runs a program a checkout
 chose. Three exceptions are known and open: #4270 (`core.worktree` points a
@@ -288,8 +293,7 @@ a read that needs a missing object lazily fetches it, running
 `diff.<driver>.textconv`). The prefix's other entries (`core.hooksPath`,
 `core.sshCommand`, `diff.external`, `diff.submodule=short`,
 `protocol.ext.allow=never`, `--no-pager`, `--no-optional-locks`) are outside
-the claim, as is `--no-color`, which every `log` form passes (see Commit
-ranges below).
+these claims.
 
 Git passes a tracked file through the filter driver its `filter` attribute
 names to compare it, and has no switch to stop that. Before such a read the
@@ -341,8 +345,8 @@ patch is the text being read, under `content`.
 `git log --no-show-signature --no-color --oneline --decorate <base_ref>..<head_ref> --`,
 newest first. As in every `log` form, `--no-show-signature` overrides a
 repository's `log.showSignature`, which would run its `gpg.program` and print
-lines that are not commits, and `--no-color` overrides its `color.ui=always`,
-which wraps each hash in escape codes even into a pipe. A range is a closed set, so `max_count` (capped at 100)
+lines that are not commits, and `--no-color`, like the prefix's colour keys,
+keeps its `color.ui=always` from wrapping each hash in escape codes. A range is a closed set, so `max_count` (capped at 100)
 bounds it the way it bounds the recent-history form, and the adapter asks git
 for one commit more: `truncated` is true when the range holds more commits
 than were listed. The list is newest first, so the commits a cut range leaves

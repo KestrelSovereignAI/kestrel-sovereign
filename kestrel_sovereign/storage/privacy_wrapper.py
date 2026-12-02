@@ -7216,6 +7216,7 @@ class _PrivacyGoverningGraphStore:
         "get_nodes_by_type",
         "query_nodes_by_type_and_property",
         "get_edges",
+        "query_in_edges",
         "delete_node",
         "compare_and_delete_node",
         "delete_edge",

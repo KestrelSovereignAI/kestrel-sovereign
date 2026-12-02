@@ -23,6 +23,7 @@ from .invocation import (
     DistributedInvocationStore,
     DistributedStopTicket,
     StopLegacyRegistrationsError,
+    open_distributed_invocation_store,
 )
 from .receipt import (
     StopOperationClaim,
@@ -80,4 +81,5 @@ __all__ = [
     "UnavailableStopReceiptStore",
     "execute_fleet_stop",
     "fleet_in_flight_count",
+    "open_distributed_invocation_store",
 ]

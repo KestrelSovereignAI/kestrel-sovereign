@@ -33,6 +33,7 @@ from typing import (
 
 import aiosqlite
 from .native_journal_programs import _NativeJournalSQLiteConnection, NativeJournalConfigurationError
+from .close_timing import CloseTimedSQLiteConnection, native_close_times
 
 from kestrel_sovereign.execution_custody import (
     ExecutionAuthorityError,
@@ -40,6 +41,7 @@ from kestrel_sovereign.execution_custody import (
     _capture_host_identity_anchor_access,
     current_execution_custody,
     execution_commit_outcome,
+    execution_evidence_carriers,
     execution_terminal_error,
     is_execution_control_error,
     require_execution_backend,
@@ -641,6 +643,80 @@ class _WalSize:
     pages: Optional[int] = None
 
 
+@dataclass
+class _SQLiteClosePhases:
+    """Where one close's time went, for its overrun report (#4000).
+
+    * ``retire_wait``: time ``SQLiteBackend.close`` spent waiting for a
+      cancelled write's drain before closing the connection. Nothing else
+      adds to it.
+    * ``checkpoint``: the worker's native close, timed on the worker by a
+      :class:`CloseTimedSQLiteConnection`. For the last connection to a WAL
+      database SQLite runs the final checkpoint inside it and does not time
+      the two apart.
+    * ``close``: from the native close's return until the report: the
+      worker's exit and the close's acknowledgement.
+    * ``queued_wait``: from starting this connection's own close until the
+      worker began the native close. A worker still running an earlier
+      statement shows here, and so does a close task or worker that never
+      got to run. ``not-queued`` when this close joined a close task started
+      elsewhere (a retained close of the same connection, or one its caller
+      supplied) instead of starting its own: that task's earlier time then
+      shows under ``checkpoint`` and ``close``, not ``retire_wait``.
+    * ``past_deadline``: how long after its deadline the overrun was seen.
+      Above zero, nothing ran on the event loop when the deadline fell, or a
+      wait before it did not stop at the deadline.
+
+    A phase still running is reported as ``>=`` its time so far, one not
+    reached as ``not-started``. A native close that records nothing (a
+    connection some other opener created) reports ``checkpoint`` and
+    ``close`` as ``unknown``, and ``queued_wait`` too unless it is
+    ``not-queued``.
+    """
+
+    #: The native connection being closed, taken before aiosqlite drops it.
+    native: object = None
+    retire_wait_s: float = 0.0
+    #: ``time.monotonic()`` as this connection's own close was started.
+    queued_at: Optional[float] = None
+    #: The loop-clock deadline the close was held to.
+    deadline: Optional[float] = None
+
+    def describe(self, started: float, now: float, loop_now: float) -> str:
+        parts = [f"retire_wait={self.retire_wait_s:.3f}s"]
+        native_started: Optional[float] = None
+        times = native_close_times(self.native)
+        if times is None:
+            parts += ["checkpoint=unknown", "close=unknown"]
+        else:
+            native_started, native_returned = times
+            if native_started is not None and native_started > now:
+                native_started = None
+            if native_started is None:
+                parts += ["checkpoint=not-started", "close=not-started"]
+            elif native_returned is None or native_returned > now:
+                parts += [
+                    f"checkpoint>={now - native_started:.3f}s",
+                    "close=not-started",
+                ]
+            else:
+                parts += [
+                    f"checkpoint={native_returned - native_started:.3f}s",
+                    f"close={now - native_returned:.3f}s",
+                ]
+        if self.queued_at is None:
+            parts.append("queued_wait=not-queued")
+        elif native_started is not None:
+            parts.append(f"queued_wait={max(0.0, native_started - self.queued_at):.3f}s")
+        elif times is not None:
+            parts.append(f"queued_wait>={max(0.0, now - self.queued_at):.3f}s")
+        else:
+            parts.append("queued_wait=unknown")
+        if self.deadline is not None:
+            parts.append(f"past_deadline={max(0.0, loop_now - self.deadline):.3f}s")
+        return " ".join(parts)
+
+
 @dataclass(frozen=True)
 class _SQLiteCloseDiagnostics:
     """What one SQLite close had to do, reported only if it overruns (#3460).
@@ -654,12 +730,22 @@ class _SQLiteCloseDiagnostics:
     journal_mode: str
     #: ``None`` when the journal mode is known not to be WAL.
     wal: Optional[_WalSize]
+    #: ``time.monotonic()`` as the close started: the clock the worker's
+    #: native-close times are on (#4000).
+    clock_started_at: float = field(default_factory=time.monotonic)
+    phases: _SQLiteClosePhases = field(
+        default_factory=_SQLiteClosePhases, compare=False
+    )
 
     def describe(self, now: float) -> str:
         """Render the facts for an error message and its log line."""
+        elapsed = now - self.started_at
         parts = [
-            f"elapsed={now - self.started_at:.3f}s",
+            f"elapsed={elapsed:.3f}s",
             f"budget={_minimum_close_timeout_s():.2f}s",
+            self.phases.describe(
+                self.clock_started_at, self.clock_started_at + elapsed, now
+            ),
             f"database={self.database}",
             f"journal_mode={self.journal_mode}",
         ]
@@ -736,6 +822,104 @@ class SQLiteCloseOverrunError(ConnectionError):
     """
 
 
+class SQLiteWorkerNotRetiredError(ConnectionError):
+    """A connection's worker did not retire by its close deadline.
+
+    A result, not a wait: nothing waits for the retirement. A close raises it
+    about the connection whose close just overran, beside that overrun; a
+    connect or an acquisition raises it about an earlier one, which the
+    backend keeps until its worker exits (#4000).
+    """
+
+
+#: Set on the error ``interrupt()`` raised because the connection's own
+#: native close had already begun: CPython clears the handle before it calls
+#: ``sqlite3_close_v2``, so the interrupt finds a closed database. It says
+#: where the close was, not that anything failed (#4000).
+_INTERRUPT_AFTER_NATIVE_CLOSE_BEGAN = "_kestrel_sqlite_interrupt_after_native_close_began"
+
+#: Marks the ``TimeoutError`` a close's own deadline raised, and the timer
+#: cancellation that caused it. Only these are that close's deadline: any
+#: other ``asyncio`` timeout or cancellation an overrun carries, such as a
+#: drain's, is a failure of its own (#4000).
+_CLOSE_DEADLINE = "_kestrel_sqlite_close_deadline"
+
+
+def _mark_close_deadline(deadline: TimeoutError) -> None:
+    """Mark ``deadline``, raised by a close's own timer, and its cause."""
+    setattr(deadline, _CLOSE_DEADLINE, True)
+    if isinstance(deadline.__cause__, asyncio.CancelledError):
+        setattr(deadline.__cause__, _CLOSE_DEADLINE, True)
+
+
+def _mark_interrupt_after_native_close_began(
+    error: BaseException, native: object
+) -> None:
+    """Mark ``error`` if ``interrupt()`` raised it because the close began.
+
+    Only a ``ProgrammingError`` saying the database is closed qualifies, and
+    for a connection that times its native close, only once that close is
+    recorded as started: a handle something else closed is not this close.
+    An untimed connection (one another opener created, such as a SQLAlchemy
+    engine's aiosqlite connection; snapshot reads' are timed) cannot show
+    where its close was, and its interrupt is accepted as before.
+    """
+    if not isinstance(error, sqlite3.ProgrammingError):
+        return
+    if "closed database" not in str(error):
+        return
+    times = native_close_times(native)
+    if times is not None and times[0] is None:
+        return
+    setattr(error, _INTERRUPT_AFTER_NATIVE_CLOSE_BEGAN, True)
+
+
+def _is_close_overrun_companion(error: BaseException) -> bool:
+    """Whether ``error`` is part of a close overrun's own report.
+
+    The overrun itself; its own deadline, the ``TimeoutError`` its timer
+    raised and that timer's cancellation, both marked where the timer fired
+    (any other timeout or cancellation, such as a drain's or an I/O
+    ``ETIMEDOUT``, is a failure); the worker it left running not being
+    retired; and an interrupt that found the native close already begun. A
+    group only carries its members, and each member is judged on its own.
+    """
+    marks = vars(error)
+    if isinstance(error, (TimeoutError, asyncio.CancelledError)):
+        return marks.get(_CLOSE_DEADLINE) is True
+    return (
+        isinstance(
+            error,
+            (SQLiteCloseOverrunError, SQLiteWorkerNotRetiredError, BaseExceptionGroup),
+        )
+        or marks.get(_INTERRUPT_AFTER_NATIVE_CLOSE_BEGAN) is True
+    )
+
+
+def is_close_overrun_report(error: Optional[BaseException]) -> bool:
+    """Whether ``error`` only reports that a close ran past its budget.
+
+    A ``SQLiteCloseOverrunError`` with no control or COMMIT-outcome evidence
+    behind it: the close was slow, and its owner keeps it until the worker
+    exits. Every error its explicit causes carry must be part of that report
+    (``_is_close_overrun_companion``): an overrun that carries any other
+    failure is not a report, so that failure is raised, not hidden (#4000).
+    Nothing the connection did failed, so a caller whose own work succeeded
+    reports the overrun rather than failing on it: a snapshot read returns
+    its rows (#3782), and an agent shutdown records its durable cleanup as
+    degraded (#4000).
+    """
+    return (
+        isinstance(error, SQLiteCloseOverrunError)
+        and not is_execution_control_error(error)
+        and execution_commit_outcome(error) is None
+        and all(
+            _is_close_overrun_companion(carrier)
+            for carrier in execution_evidence_carriers(error)
+        )
+    )
+
+
 def _close_overrun_error(
     summary: str, diagnostics: _SQLiteCloseDiagnostics, overrun_at: float
 ) -> SQLiteCloseOverrunError:
@@ -780,6 +964,7 @@ async def _wait_for_aiosqlite_worker_shutdown(
         )
         if diagnostics is None:
             raise ConnectionError(summary) from exc
+        _mark_close_deadline(exc)
         raise _close_overrun_error(
             summary, diagnostics, asyncio.get_running_loop().time()
         ) from exc
@@ -939,6 +1124,20 @@ def _prune_retained_aiosqlite_closes(
             )
 
 
+def _native_connection(
+    connection: aiosqlite.Connection, acquisition: Optional[_SQLiteAcquisition]
+) -> object:
+    """The native connection ``connection`` closes, if it can still be named.
+
+    aiosqlite drops its reference as its close completes, so a close takes
+    it first. A connection acquired here also has it on its acquisition.
+    """
+    native = getattr(connection, "_connection", None)
+    if native is None and acquisition is not None and acquisition.native.done():
+        native = acquisition.native.result()
+    return native
+
+
 async def _close_aiosqlite_connection(
     connection: aiosqlite.Connection,
     *,
@@ -967,8 +1166,12 @@ async def _close_aiosqlite_connection(
         loop = asyncio.get_running_loop()
         if diagnostics is None:
             diagnostics = _capture_close_diagnostics(None, None)
+        phases = diagnostics.phases
+        if phases.native is None:
+            phases.native = _native_connection(connection, acquisition)
         if deadline is None:
             deadline = loop.time() + _minimum_close_timeout_s()
+        phases.deadline = deadline
         opening = None
         try:
             if close_task is None:
@@ -988,6 +1191,7 @@ async def _close_aiosqlite_connection(
                 receipt = OwnedTaskAdmission()
                 try:
                     closer = connection.close() if acquisition is None else _close_acquired_sqlite_connection(connection, acquisition)
+                    phases.queued_at = time.monotonic()
                     with bind_execution_cleanup(connection):
                         close_task = create_owned_task(closer, retain_originals=True,
                             admission=receipt, retirement_resource=connection)
@@ -1128,6 +1332,7 @@ async def _finish_aiosqlite_connection_close(
                 interrupt_error = exc
         except Exception as exc:
             interrupt_error = exc
+            _mark_interrupt_after_native_close_began(exc, diagnostics.phases.native)
         if cancel_close_task_on_timeout:
             close_task.cancel()
         _retain_aiosqlite_close(
@@ -1603,9 +1808,12 @@ class SQLiteBackend(DatabaseBackend):
                     retained.control_reported = True
             raise control
         if pending:
-            raise ConnectionError(
-                "SQLite previous connection worker is still retiring after its "
-                "close deadline"
+            # A result, not a wait: nothing here waits for the retirement.
+            # From close, it is about the connection whose close just overran;
+            # from connect or acquisition, about an earlier one (#4000).
+            raise SQLiteWorkerNotRetiredError(
+                "SQLite connection worker did not retire by its close "
+                "deadline; its retirement is unconfirmed"
             )
 
     @property
@@ -1771,7 +1979,7 @@ class SQLiteBackend(DatabaseBackend):
         if options.get("check_same_thread", False) is not False:
             raise ValueError("SQLite acquisition requires retirement after its original worker exits")
         acquisition = _SQLiteAcquisition()
-        factory = options.pop("factory", sqlite3.Connection)
+        factory = options.pop("factory", CloseTimedSQLiteConnection)
 
         def create_native(*args, **kwargs):
             native = factory(*args, **kwargs)
@@ -2004,6 +2212,7 @@ class SQLiteBackend(DatabaseBackend):
                         failure = execution_terminal_error(failure, error, retain_originals=True, isolate_control_originals=True)
                 if drain is not None and drain is not asyncio.current_task():
                     from kestrel_sovereign._async_ownership import await_owned_task, owned_task_error
+                    drain_wait_started = time.monotonic()
                     try:
                         async with asyncio.timeout(
                             min(
@@ -2044,6 +2253,9 @@ class SQLiteBackend(DatabaseBackend):
                             pending_cancellation, outcome.cancellation, retain_originals=True,
                             prefer_cancellation=True, isolate_control_originals=True,
                         )
+                    diagnostics.phases.retire_wait_s += (
+                        time.monotonic() - drain_wait_started
+                    )
                     # Harvest the original terminal error only after completion;
                     # ordinary drain cancellation is not caller cancellation.
                     error = owned_task_error(drain)
@@ -2166,10 +2378,8 @@ class SQLiteBackend(DatabaseBackend):
         """
         task = asyncio.current_task()
         return (
-            isinstance(error, SQLiteCloseOverrunError)
+            is_close_overrun_report(error)
             and connection in self._retired_connection_closes
-            and not is_execution_control_error(error)
-            and execution_commit_outcome(error) is None
             and (task is None or task.cancelling() == 0)
         )
 

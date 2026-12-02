@@ -7,15 +7,17 @@ from kestrel_sovereign.execution_custody import (
 )
 from kestrel_sovereign.storage.async_database import AsyncDatabase
 from kestrel_sovereign.stop import DistributedInvocationRegistry, DistributedInvocationStore
+from kestrel_sovereign.stop.invocation import open_distributed_invocation_store
 from tests.unit.test_distributed_stop_invocations import _SelfFencingReplicaAgent
 
 
 @pytest.mark.asyncio
 async def test_retired_caller_does_not_fence_healthy_native_stop_generation(tmp_path):
     db = await AsyncDatabase.sqlite(str(tmp_path / "original-stop.db"))
-    store = DistributedInvocationStore(db)
+    store = await open_distributed_invocation_store(db)
     await store.ensure_schema()
     registry = DistributedInvocationRegistry(store)
+    registry.start()
     healthy = _SelfFencingReplicaAgent("did:test:healthy-tenant")
     registry.attach(healthy)
     turn = asyncio.create_task(healthy.run_turn("healthy-original-turn"))

@@ -12,7 +12,8 @@ import base64
 import dataclasses
 import importlib
 import json
-from datetime import datetime, timedelta, timezone
+from collections import Counter
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -38,6 +39,7 @@ from kestrel_sovereign.features.registered_recall import (
 )
 from kestrel_sovereign.features.save import feature as save_module
 from kestrel_sovereign.features.save.feature import SaveFeature
+from kestrel_sovereign.features.strategic_memory import ledger as ledger_module
 from kestrel_sovereign.features.strategic_memory.feature import (
     StrategicMemoryFeature,
 )
@@ -543,21 +545,79 @@ async def test_a_store_failure_is_a_failed_result_and_control_is_raised(
         await save.recall_get("decision:x", node_type="decision")
 
 
-def test_recall_types_command_routes_to_recall_types(tmp_path):
-    """Finding 10: a command routes by its first word.
-
-    ``!recall`` is recall's, so ``!recall types`` ran a saved-items search
-    for "types". This registers SaveFeature through the agent's own wiring
-    and routes through the real TaskManager.
-    """
+def _routed_save(tmp_path):
+    """SaveFeature registered through the agent's own wiring on a real TaskManager."""
     manager = TaskManager.__new__(TaskManager)
     manager._providers = {}
     manager._skill_to_agent = {}
     manager._command_to_skill = {}
     save = SaveFeature(_agent(MagicMock(), tmp_path))
     KestrelAgent._wire_feature_a2a(SimpleNamespace(task_manager=manager), save)
+    return manager, save
+
+
+def test_recall_types_command_routes_to_recall_types(tmp_path):
+    """Finding 10: ``!recall`` must not claim ``!recall-types``.
+
+    The prefix table compares whole words, so the one-word ``!recall-types``
+    is its own registered prefix, not ``!recall`` followed by anything.
+    """
+    manager, save = _routed_save(tmp_path)
 
     assert manager.get_agent_for_command("!recall-types") == (save.name, "recall_types")
+
+
+@pytest.mark.parametrize("command", ["!recalls foo", "!recall-typesX", "!recallget x"])
+def test_an_unregistered_word_reaches_the_feature_fallback(tmp_path, monkeypatch, command):
+    """The table leaves a word that only starts with ``!recall`` to the feature.
+
+    The route is whatever ``SaveFeature.get_skill_for_command`` answers. That
+    fallback is ``Feature.get_skill_for_command``, a raw ``startswith``, so
+    it still sends these lines to ``recall``: whole-word matching holds for
+    the prefix table only.
+    """
+    manager, save = _routed_save(tmp_path)
+    fallback = save.get_skill_for_command
+    asked = []
+
+    def spy(line):
+        asked.append(line)
+        return fallback(line)
+
+    monkeypatch.setattr(save, "get_skill_for_command", spy)
+
+    routed = manager.get_agent_for_command(command)
+
+    assert asked == [command]
+    answer = fallback(command)
+    assert routed == ((save.name, answer) if answer else None)
+
+
+@pytest.mark.parametrize(
+    ("command", "skill", "args"),
+    [
+        ("!recall list", "recall_list", {}),
+        ("!recall list structured 3", "recall_list", {"item_type": "structured", "limit": 3}),
+        ("!recall get decision:x decision", "recall_get", {"item_id": "decision:x", "node_type": "decision"}),
+        ("!recall delete item-1", "recall_delete", {"item_id": "item-1"}),
+        ("  !RECALL   Get  item-1", "recall_get", {"item_id": "item-1"}),
+        ("!recall foo", "recall", {"query": "foo"}),
+        ("!recall", "recall", {}),
+        ("!recall listing", "recall", {"query": "listing"}),
+    ],
+)
+def test_recall_subcommands_reach_their_own_tool(tmp_path, command, skill, args):
+    """#4253: the longest registered prefix wins, not the first word.
+
+    ``!recall`` used to claim every ``!recall ...`` line, so ``!recall get X``
+    searched saved items for "get". The routed tool's own parser then binds
+    the rest of the line, as ``TaskManager.execute_command`` does.
+    """
+    manager, save = _routed_save(tmp_path)
+
+    assert manager.get_agent_for_command(command) == (save.name, skill)
+    parsed = save._get_tool_by_name(skill).parse_command_args(command)
+    assert {name: parsed[name] for name in args} == args
 
 
 # ---------------------------------------------------------------------------
@@ -1112,42 +1172,119 @@ def _stamp(minute):
     return (_EPOCH + timedelta(minutes=minute)).isoformat()
 
 
-async def _legacy_world(storage, raw, tmp_path):
-    """Rows of all five tools' types as older writers left them.
+#: The page sizes the parity test pages each alias at. On a page of two a
+#: withheld row can fall between two the page returns; on a page of one each
+#: withheld row opens the page after a cursor.
+PARITY_PAGES = (1, 2)
+#: A limit under which a merge-base tool returns every row of the legacy world.
+EVERY_ROW = 1000
+#: A source message named the way extracted rows named one before #2314.
+_PRE_2314_SOURCE = "5b1e2a9c-6f0d-4c1b-9d7e-0a1b2c3d4e5f"
+#: The rule an alias withholds an extracted row by, for its source's state.
+_SOURCE_RULES = {
+    "trashed": "source_trashed",
+    "purged": "source_trashed",
+    "uuid": "source_unverifiable",
+}
 
-    Message nodes carry no ``agent_id`` property (before #2649), and one
-    ``mentions`` edge is the linker's bare edge. Extracted rows carry no
-    epistemic fields, or some; one names no source message. A STRATEGY.yaml
-    decision is still typed ``decision`` (before #4248). Every source message
-    is live, so every difference from the merge-base tool would be a
-    regression.
+
+async def _legacy_row(storage, raw, index, node_type, source, *, created_at, **extra):
+    """An action item or decision as an older writer left it, on ``source``.
+
+    ``source`` is the state of the message the row stands on: ``live``,
+    ``trashed`` or ``purged`` (a conversation row in that state); ``uuid``
+    (an id that is no conversation row); or ``absent`` / ``null`` (the row
+    names no message). Returns the node id.
+    """
+    row_id = None
+    if source in ("live", "trashed", "purged"):
+        row_id = await storage.add_conversation("user", f"{node_type} {index} ({source})")
+    elif source == "uuid":
+        row_id = _PRE_2314_SOURCE
+    elif source == "null":
+        extra["source_message_id"] = None
+    else:
+        assert source == "absent", source
+    node = _extracted(index, node_type, created_at=created_at, source=row_id, **extra)
+    await raw.graph.add_node(node)
+    if source == "trashed":
+        assert await storage.delete_conversation_message(row_id, AGENT) is True
+    elif source == "purged":
+        assert await storage.purge_conversation_message(row_id, AGENT) is True
+    return node.node_id
+
+
+async def _legacy_world(storage, raw, tmp_path):
+    """Rows of all five tools' types as older writers left them, pages of each.
+
+    Message nodes carry no ``agent_id`` property (before #2649), and two
+    ``mentions`` edges are the linker's bare edge. Extracted rows carry no
+    epistemic fields, or some; some name no source message, one names it by
+    a UUID, and one has no ``created_at``. A STRATEGY.yaml decision is still
+    typed ``decision`` (before #4248). Each read the parity test makes returns
+    at least three pages at every size in ``PARITY_PAGES``.
+
+    ``withheld`` names the deliberate differences from the merge-base tools,
+    with the rule the aliases withhold each by: three mentioning messages are
+    in Trash, and some extracted rows stand on a message in Trash or purged, or
+    name one by an id that is no conversation row. The merge-base tools
+    returned them all. Any other difference would be a regression.
     """
     agent = _agent(storage, tmp_path)
     strategic = await _strategic(agent)
-    await _concept(raw)
-    for minute, text in ((3, "lunch with alice"), (1, "alice called"), (2, "alice again")):
-        await _mentioning(storage, raw, text, recorded_at=_stamp(minute))
-    await _mentioning(storage, raw, "alice, unenriched", recorded_at=None)
+    withheld, unsourced = {}, set()
 
-    sources = [await storage.add_conversation("user", f"source {n}") for n in range(4)]
-    rows = [
-        _extracted(1, "action_item", created_at="2026-07-01T00:00:00+00:00",
-                   source=sources[0], status="pending"),
-        _extracted(2, "action_item", created_at="2026-07-02T00:00:00+00:00",
-                   source=sources[1], status="done", claim_certainty=0.9,
-                   claim_source="direct", assignee_concept_id=CONCEPT),
-        _extracted(3, "action_item", created_at="2026-07-03T00:00:00+00:00",
-                   source=sources[2], status="pending", superseded_by="action_item:x"),
-        _extracted(4, "action_item", created_at="2026-07-04T00:00:00+00:00",
-                   status="cancelled", source_message_id=None),
-        _extracted(5, "action_item", created_at=None, source=sources[3], status="pending"),
-        _extracted(1, "decision", created_at="2026-07-01T12:00:00+00:00", source=sources[0]),
-        _extracted(2, "decision", created_at="2026-07-02T12:00:00+00:00"),
-        _extracted(3, "decision", created_at="2026-07-03T12:00:00+00:00",
-                   source=sources[1], superseded_by="decision:x"),
+    await _concept(raw)
+    # Written out of stamp order. Newest first, the mentions at minutes 8 and
+    # 5 each fall between two live ones on a page of two.
+    mentions = {
+        minute: await _mentioning(storage, raw, f"alice at {minute}", recorded_at=_stamp(minute))
+        for minute in (3, 9, 1, 6, 8, 2, 5, 7, 4)
+    }
+    # Two bare edges, which sort last and then by message node id. The second
+    # is in Trash, so a page of one ends on the first, an unstamped edge.
+    unenriched = [
+        await _mentioning(storage, raw, f"alice, unenriched {n}", recorded_at=None)
+        for n in range(2)
     ]
-    for node in rows:
-        await raw.graph.add_node(node)
+    assert unenriched[0][1] < unenriched[1][1]
+    mid_page_mentions = {mentions[minute][1] for minute in (8, 5)}
+    for row_id, node_id in (mentions[8], mentions[5], unenriched[1]):
+        assert await storage.delete_conversation_message(row_id, AGENT) is True
+        withheld[node_id] = "source_trashed"
+
+    async def extracted(index, node_type, source, **extra):
+        node_id = await _legacy_row(storage, raw, index, node_type, source, **extra)
+        if source in _SOURCE_RULES:
+            withheld[node_id] = _SOURCE_RULES[source]
+        elif source in ("absent", "null"):
+            unsourced.add(node_id)
+
+    action_sources = {
+        5: "trashed", 8: "purged", 10: "absent", 12: "trashed", 15: "uuid", 17: "null",
+    }
+    for index in range(1, 21):
+        extra = {"status": "cancelled" if index == 20 else ("done" if index % 2 else "pending")}
+        if index % 3:
+            extra["assignee_concept_id"] = CONCEPT
+        if index % 4 == 0:
+            extra.update(claim_certainty=0.9, claim_source="direct")
+        if index in (3, 14):
+            extra["superseded_by"] = "action_item:x"
+        await extracted(
+            index, "action_item", action_sources.get(index, "live"),
+            created_at=None if index == 19 else _stamp(index), **extra,
+        )
+    decision_sources = ("live", "absent", "live", "trashed", "live", "purged", "uuid", "null")
+    for index, source in enumerate(decision_sources, start=1):
+        extra = {}
+        if index == 3:
+            extra["superseded_by"] = "decision:x"
+        if index == 5:
+            extra.update(claim_certainty=0.7, claim_source="inferred")
+        await extracted(
+            index, "decision", source, created_at=f"2026-07-0{index}T12:00:00+00:00", **extra
+        )
     await strategic.strategy_add_decision(decision="adopt durable leases", rationale="cron drops them")
     await strategic.strategy_add_decision(decision="keep one ledger", rationale="one source of truth")
     projected = (await raw.graph.query_nodes_by_type_and_property(
@@ -1158,20 +1295,53 @@ async def _legacy_world(storage, raw, tmp_path):
     # tie by node id, so the pre-split row gets a stamp of its own.
     await raw.db.execute(
         "UPDATE graph_nodes SET node_type = 'decision', "
-        "properties = json_set(properties, '$.created_at', '2026-07-05T00:00:00+00:00') "
+        "properties = json_set(properties, '$.created_at', '2026-07-09T00:00:00+00:00') "
         "WHERE node_id = ?",
         (projected.node_id,),
     )
 
-    first = await strategic.strategy_add_pattern(pattern="reviews find real defects")
-    await strategic.strategy_add_pattern(pattern="small diffs merge faster")
-    await strategic.strategy_supersede_pattern(
-        pattern_id=first.data["pattern_id"], reason="re-measured"
+    # A ledger gains its rows over days, and stamps each with the day it is
+    # written. Each write here is on a day of its own, for the same reason.
+    clock = SimpleNamespace(day=date(2026, 6, 1))
+
+    async def next_day(write, **arguments):
+        clock.day += timedelta(days=1)
+        result = await write(**arguments)
+        assert result.status is ToolResultStatus.OK, result
+        return result
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ledger_module, "date", SimpleNamespace(today=lambda: clock.day))
+        patterns = [
+            await next_day(
+                strategic.strategy_add_pattern, pattern=f"pattern {n}: reviews find defects"
+            )
+            for n in range(7)
+        ]
+        for added in (patterns[1], patterns[4]):
+            await next_day(
+                strategic.strategy_supersede_pattern,
+                pattern_id=added.data["pattern_id"], reason="re-measured",
+            )
+        blockers = [
+            await next_day(
+                strategic.strategy_add_blocker,
+                issue=f"#{n}", title=f"blocker {n}", **({"severity": "high"} if n % 2 else {}),
+            )
+            for n in range(7)
+        ]
+        for added in (blockers[2], blockers[5]):
+            await next_day(
+                strategic.strategy_resolve_blocker,
+                issue=added.data["blocker_id"], resolution="landed",
+            )
+    return SimpleNamespace(
+        strategic=strategic,
+        memory=_memory(agent),
+        withheld=withheld,
+        unsourced=unsourced,
+        mid_page_mentions=mid_page_mentions,
     )
-    blocker = await strategic.strategy_add_blocker(issue="#7", title="waiting on infra")
-    await strategic.strategy_add_blocker(issue="#8", title="CI runner wedged", severity="high")
-    await strategic.strategy_resolve_blocker(issue=blocker.data["blocker_id"], resolution="landed")
-    return agent, strategic, _memory(agent)
 
 
 def _alias_rows(result, key):
@@ -1184,53 +1354,139 @@ def _alias_rows(result, key):
     return result.data[key]
 
 
+async def _alias_pages(call, key, id_key, limit, **kwargs):
+    """One alias read, paged to its end through ``next_cursor``.
+
+    Returns its rows, the ids of each page that returned any, and what its
+    pages withheld, summed.
+    """
+    rows, pages, withheld, cursor = [], [], Counter(), ""
+    for _ in range(EVERY_ROW):
+        result = await call(limit=limit, cursor=cursor, **kwargs)
+        page = _alias_rows(result, key)
+        rows.extend(page)
+        if page:
+            pages.append([row[id_key] for row in page])
+        withheld.update(result.data["withheld"])
+        cursor = result.data["next_cursor"] or ""
+        if not cursor:
+            return rows, pages, dict(withheld)
+    pytest.fail(f"{key}: a cursor on each of {EVERY_ROW} pages")
+
+
+def _mid_page(expected_ids, pages, withheld_ids):
+    """The withheld ids that fall between two ids one page returned."""
+    page_of = {row_id: n for n, page in enumerate(pages) for row_id in page}
+    found = set()
+    for position, row_id in enumerate(expected_ids):
+        if row_id not in withheld_ids:
+            continue
+        before = [i for i in expected_ids[:position] if i in page_of]
+        after = [i for i in expected_ids[position + 1:] if i in page_of]
+        if before and after and page_of[before[-1]] == page_of[after[0]]:
+            found.add(row_id)
+    return found
+
+
 async def test_alias_parity(stores, tmp_path):
-    """rv-4155-1: each alias returns what the fixed tool at the merge base did.
+    """rv-4155-1, #4259: each alias, paged to its end, returns what the merge-base tool did.
 
     Measured against frozen copies of the merge-base tools
     (``tests/utils/merge_base_recall.py``), not against the aliases or the
-    generic read, on legacy-shaped rows.
+    generic read, on legacy-shaped rows. Each alias read is paged to its end
+    through ``next_cursor`` at every size in ``PARITY_PAGES``, over at least
+    three pages, and the whole result is compared with every row the
+    merge-base tool returned for the same read.
+
+    The two deliberate differences are asserted, not left to parity. A row
+    whose source message, or a mention whose message, is in Trash or purged
+    is withheld as ``source_trashed``, and a row that names its source by an
+    id that is no conversation row as ``source_unverifiable``; each is
+    counted where it is withheld, mid-page included. A row that names no
+    source message is served, as it was.
     """
     storage, raw = stores
-    agent, strategic, memory = await _legacy_world(storage, raw, tmp_path)
+    world = await _legacy_world(storage, raw, tmp_path)
     graph = storage.graph
-    checked = 0
+    memory, strategic = world.memory, world.strategic
+    leaked, served, mid_page = set(), set(), {}
+
+    async def compare(owner, tool, key, id_key, expected, retired_count=0, **kwargs):
+        """``tool`` paged to its end against ``expected``; returns what it withheld."""
+        expected_ids = [row[id_key] for row in expected]
+        rules = {i: world.withheld[i] for i in expected_ids if i in world.withheld}
+        kept = [row for row in expected if row[id_key] not in rules]
+        withheld = dict(Counter(rules.values()) + Counter(retired=retired_count))
+        for size in PARITY_PAGES:
+            rows, pages, counted = await _alias_pages(
+                getattr(owner, tool), key, id_key, size, **kwargs
+            )
+            context = (tool, kwargs, size)
+            assert rows == kept, context
+            assert counted == withheld, context
+            assert len(pages) >= 3, context
+            if size > 1:
+                mid_page.setdefault(tool, set()).update(_mid_page(expected_ids, pages, rules))
+        leaked.update(rules)
+        served.update(row[id_key] for row in kept)
+        return withheld
 
     for kwargs in (
         {}, {"include_superseded": True}, {"status": "done"}, {"status": "pending"},
         {"assignee_concept_id": CONCEPT}, {"days": 3650},
     ):
-        expected = await merge_base_recall.recall_action_items(graph, AGENT, **kwargs)
-        got = _alias_rows(await memory.recall_action_items(**kwargs), "action_items")
-        assert got == expected, kwargs
-        checked += len(got)
+        expected = await merge_base_recall.recall_action_items(
+            graph, AGENT, limit=EVERY_ROW, **kwargs
+        )
+        everything = await merge_base_recall.recall_action_items(
+            graph, AGENT, limit=EVERY_ROW, **{**kwargs, "include_superseded": True}
+        )
+        withheld = await compare(
+            memory, "recall_action_items", "action_items", "id", expected,
+            len(everything) - len(expected), **kwargs,
+        )
+        if not kwargs:
+            assert withheld == {"retired": 2, "source_trashed": 3, "source_unverifiable": 1}
     for kwargs in ({}, {"include_superseded": True}):
-        expected = await merge_base_recall.recall_decisions(graph, AGENT, **kwargs)
-        got = _alias_rows(await memory.recall_decisions(**kwargs), "decisions")
-        assert got == expected, kwargs
-        checked += len(got)
-    for kwargs in ({}, {"limit": 2}):
-        expected = await merge_base_recall.recall_interactions(
-            graph, AGENT, person_concept_id=CONCEPT, **kwargs
+        expected = await merge_base_recall.recall_decisions(graph, AGENT, limit=EVERY_ROW, **kwargs)
+        everything = await merge_base_recall.recall_decisions(
+            graph, AGENT, limit=EVERY_ROW, include_superseded=True
         )
-        got = _alias_rows(
-            await memory.recall_interactions(person_concept_id=CONCEPT, **kwargs), "interactions"
+        withheld = await compare(
+            memory, "recall_decisions", "decisions", "id", expected,
+            len(everything) - len(expected), **kwargs,
         )
-        assert got == expected, kwargs
-        checked += len(got)
+        if not kwargs:
+            assert withheld == {"retired": 1, "source_trashed": 2, "source_unverifiable": 1}
+    expected = await merge_base_recall.recall_interactions(
+        graph, AGENT, person_concept_id=CONCEPT, limit=EVERY_ROW
+    )
+    assert await compare(
+        memory, "recall_interactions", "interactions", "message_node_id", expected,
+        person_concept_id=CONCEPT,
+    ) == {"source_trashed": 3}
     for tool, key, node_type, flag in (
-        (strategic.recall_patterns, "patterns", "strategy_pattern", "include_superseded"),
-        (strategic.recall_blockers, "blockers", "strategy_blocker", "include_resolved"),
+        ("recall_patterns", "patterns", "strategy_pattern", "include_superseded"),
+        ("recall_blockers", "blockers", "strategy_blocker", "include_resolved"),
     ):
         for retired in (False, True):
             expected = await merge_base_recall.recall_ledger_rows(
-                graph, AGENT, node_type, include_retired=retired
+                graph, AGENT, node_type, include_retired=retired, limit=EVERY_ROW
             )
-            got = _alias_rows(await tool(**{flag: retired}), key)
-            assert got == expected, (node_type, retired)
-            checked += len(got)
-    # Every check compared real rows, not two empty lists.
-    assert checked == 37
+            assert await compare(
+                strategic, tool, key, "node_id", expected, **{flag: retired}
+            ) == {}, (tool, retired)
+
+    # Every deliberate difference was exercised: the merge-base tool returned
+    # the row, and the alias withheld it by its rule.
+    assert leaked == set(world.withheld)
+    # A row that names no source message stands on none, and is served.
+    assert world.unsourced and world.unsourced <= served
+    # A withheld row between two rows of one page shifted nothing: the
+    # stamped mentions in Trash fell mid-page, and so did a row of each
+    # extracted type.
+    assert mid_page["recall_interactions"] == world.mid_page_mentions
+    assert mid_page["recall_action_items"] and mid_page["recall_decisions"]
 
 
 @pytest.mark.parametrize(
@@ -1423,6 +1679,73 @@ async def test_an_alias_pages_within_its_own_filters(stores, tmp_path):
     ]]} == {"done"}
     assert other.data["refused"] == "bad_cursor"
     assert generic.data["refused"] == "bad_cursor"
+
+
+@pytest.mark.parametrize("limit", [True, False])
+@pytest.mark.parametrize("alias", FIXED_RECALL_ALIASES, ids=lambda alias: alias.tool)
+async def test_a_bool_limit_is_refused_by_every_alias_as_by_the_generic_read(
+    stores, tmp_path, alias, limit
+):
+    """#4261: an alias read ``limit=True`` as 1, where the generic read refuses it.
+
+    One rule on both surfaces: a bool is not an integer, so each alias refuses
+    it as ``bad_limit``, as ``recall(node_type=...)`` does, and reads nothing.
+    ``limit=False`` is refused for being a bool, not for being below 1.
+    """
+    storage, raw = stores
+    agent = _agent(storage, tmp_path)
+    for index in range(1, 4):
+        await raw.graph.add_node(_extracted(index, "action_item", created_at=_stamp(index)))
+        await raw.graph.add_node(_extracted(index, "decision", created_at=_stamp(index)))
+    if alias.feature == "MemoryFeature":
+        owner = _memory(agent)
+    else:
+        owner = await _strategic(agent)
+    arguments = {"limit": limit}
+    if alias.tool == "recall_interactions":
+        arguments["person_concept_id"] = CONCEPT
+
+    refused = await getattr(owner, alias.tool)(**arguments)
+    generic = await (await _save(agent)).recall(
+        node_type=",".join(alias.node_types), limit=limit
+    )
+
+    for result in (refused, generic):
+        assert result.status is ToolResultStatus.ERROR, result
+        assert result.data["refused"] == "bad_limit", result
+        assert f"limit must be an integer, got {limit!r}" in result.error
+    assert refused.data["deprecated_alias"]["tool"] == alias.tool
+
+
+@pytest.mark.parametrize("limit", [0, MAX_PAGE_SIZE + 1])
+@pytest.mark.parametrize("alias", FIXED_RECALL_ALIASES, ids=lambda alias: alias.tool)
+async def test_an_out_of_range_limit_is_refused_by_every_alias(stores, tmp_path, alias, limit):
+    """#4261: every alias refuses a limit outside ``[1, MAX_PAGE_SIZE]``.
+
+    The fixed tools refused one before they became aliases, and
+    :func:`alias_limit` keeps that rule. The generic read clamps the same
+    value instead. Each alias is checked on its own, because one wired to
+    :func:`clamp_limit` would silently serve a clamped page.
+    """
+    storage, raw = stores
+    agent = _agent(storage, tmp_path)
+    for index in range(1, 4):
+        await raw.graph.add_node(_extracted(index, "action_item", created_at=_stamp(index)))
+        await raw.graph.add_node(_extracted(index, "decision", created_at=_stamp(index)))
+    if alias.feature == "MemoryFeature":
+        owner = _memory(agent)
+    else:
+        owner = await _strategic(agent)
+    arguments = {"limit": limit}
+    if alias.tool == "recall_interactions":
+        arguments["person_concept_id"] = CONCEPT
+
+    refused = await getattr(owner, alias.tool)(**arguments)
+
+    assert refused.status is ToolResultStatus.ERROR, refused
+    assert refused.data["refused"] == "bad_limit", refused
+    assert f"limit must be in [1, {MAX_PAGE_SIZE}], got {limit}" in refused.error
+    assert refused.data["deprecated_alias"]["tool"] == alias.tool
 
 
 async def test_an_alias_filter_cannot_replace_the_reads_own(stores, tmp_path):

@@ -163,11 +163,34 @@ A close that overruns the budget raises `ConnectionError` and logs the same
 message once at WARNING, with what the close had to do (#3460):
 
 ```text
-SQLite connection close did not complete within 1.01s (elapsed=1.012s budget=1.01s database=kestrel_prime.db journal_mode=wal wal_bytes=2525592 wal_pages=613)
+SQLite connection close did not complete within 1.01s (elapsed=1.012s budget=1.01s retire_wait=0.000s checkpoint>=1.011s close=not-started queued_wait=0.001s past_deadline=0.002s database=kestrel_prime.db journal_mode=wal wal_bytes=2525592 wal_pages=613)
 ```
 
 - `elapsed` is measured from the start of the close; `budget` is the
   configured budget.
+- The next five fields say where `elapsed` went (#4000). `retire_wait` is
+  the time the backend's close waited for a cancelled write's drain before
+  closing the connection; nothing else is counted there. `checkpoint` is
+  the worker's native close, timed on the worker: for the last connection to
+  a WAL database, SQLite runs the final checkpoint inside it. `close` is the
+  time after the native close returned, for the worker's exit and the
+  close's acknowledgement. `queued_wait` runs from starting this
+  connection's close until the worker began the native close, so a worker
+  still running an earlier statement shows there.
+- `queued_wait=not-queued` means this close did not start the native close
+  itself: it joined a close task started elsewhere, either a close of the
+  same connection that an earlier caller left retained or one its own caller
+  supplied (as the SQLAlchemy factory does when it retires its drivers).
+  That task's time before this close began is then in `checkpoint` and
+  `close`, not in `retire_wait`.
+- A phase still running is written `>=` its time so far, and one not reached
+  `not-started`. For a connection whose native close is not timed (one
+  another opener created), `checkpoint`, `close` and `queued_wait` are all
+  `unknown`, except that a close that joined another's task still writes
+  `queued_wait=not-queued`.
+- `past_deadline` is how long after the close's deadline the overrun was
+  seen. Above zero, the event loop ran nothing when the deadline fell, or a
+  wait before it did not stop at the deadline.
 - `database` is the file's basename only, never its path.
 - `journal_mode` is what SQLite reported when the backend set it at connect.
   It is `unknown` where the opener does not set it: cold reads, backup
@@ -186,13 +209,72 @@ A worker that outlives the window reports the same fields after
 `SQLite worker did not terminate`.
 
 Either overrun raises `SQLiteCloseOverrunError`, a `ConnectionError`, and the
-backend keeps the close until its worker exits. A file-backed snapshot read
-(one made while another task holds the write transaction) has its rows before
-its connection closes. If that close overruns and the read itself succeeded,
-the read returns its rows and logs a second WARNING. It does not raise a
-`QueryError` (#3782). The read still fails when the read itself failed, when
-the overrun carries control evidence, or when the reading task was cancelled
-during the close.
+backend keeps the close until its worker exits. The backend's close then also
+reports `SQLite connection worker did not retire by its close deadline; its
+retirement is unconfirmed` (`SQLiteWorkerNotRetiredError`, a
+`ConnectionError`), and `connect` refuses with the same error until that
+retirement is confirmed. It is a result: nothing waits on the retirement
+there. An `AsyncDatabase` close whose cached SQLAlchemy engine has not retired
+reports that beside any other close error, an overrun included (#4000). It
+never replaces a caller's own cancellation: a close whose only outcome is
+that withdrawal still ends in `CancelledError`, as before.
+
+An overrun is only an overrun report (`is_close_overrun_report`) when it
+carries no control or COMMIT-outcome evidence and its explicit causes carry
+nothing but its own report. That is:
+
+- its own deadline, meaning the `TimeoutError` its timer raised and that
+  timer's cancellation, both marked where the timer fired. Any other timeout
+  or cancellation it carries, such as a drain's or an I/O `ETIMEDOUT`, is a
+  failure;
+- `SQLiteWorkerNotRetiredError`;
+- an `interrupt()` that failed with `Cannot operate on a closed database`.
+  For a connection that times its native close, this counts only once that
+  close is recorded as started. Connections opened here, snapshot reads'
+  included, are timed. An untimed connection, such as a SQLAlchemy engine's
+  aiosqlite connection, cannot show where its close was, and its interrupt
+  is accepted as before.
+
+An exception group only carries its members, and each member is judged on
+its own. An overrun that carries any other failure is that failure too, and
+is raised (#4000).
+
+In agent shutdown, a storage close that overruns while the bounded shutdown
+tail's `storage-close` step still watches it leaves the durable cleanup
+degraded, and the agent records that result: every later shutdown of the same
+agent returns and reports it (`durable cleanup was DEGRADED`). A caller whose
+own deadline fell during the close receives its cancellation; it is not kept,
+so no later shutdown or lifespan teardown raises it (#4000). That holds when a
+tail step's admission was refused as well: the refusal is raised to that
+caller together with its withdrawal, and its teardown does not then wait for
+the close it withdrew from.
+
+The tail may instead stop watching the close before it ends: its step guard
+runs out, or the caller's deadline, by default the durable tail's own, leaves
+it no time. The close is
+then retained, and the first later shutdown or completion join that sees it
+end classifies it, once; every observer of it, concurrent ones included, gets
+that result. It is recorded as degraded, as above, only when it ended in an
+overrun report, its task was never asked to cancel, and the primary database
+explicitly reports no connection retirement pending. A retirement it cannot
+read, because primary storage, its database or the property is missing,
+counts as pending (fail closed). While the worker the close left running has
+not been confirmed retired, the overrun is raised to that observer and to
+every later one, `SQLiteCloseOverrunError` as before #4000 and never a
+`CancelledError`, so a later shutdown and the lifespan teardown fail with it.
+Releases that depend on that retirement are #4328. A retained close that
+failed, carries control evidence, or whose task was asked to cancel is raised
+as well. Each classification is logged once with the overrun's cause chain. A
+storage close run by the dispatcher-fenced continuation is not covered: an
+overrun there still raises after the continuation's single retry (#4322).
+
+A file-backed snapshot read (one made while another task holds the write
+transaction) has its rows before its connection closes. If that close
+overruns and the read itself succeeded, the read returns its rows and logs a
+second WARNING. It does not raise a `QueryError` (#3782). The read still
+fails when the read itself failed, when the overrun is not only an overrun
+report (it carries control evidence or another failure), or when the reading
+task was cancelled during the close.
 
 ## SQLAlchemy Layer
 
@@ -304,6 +386,30 @@ returns only once the named index really exists on the named table, and raises
 otherwise — `IF NOT EXISTS` is satisfied by the name alone, which is unique per
 database on SQLite and per schema on PostgreSQL, so a same-named index on
 another table would otherwise make the DDL a silent no-op.
+
+### Reporting a pending #4257 ownership repair
+
+`_init_schema` runs the one-time `ownership_4257_repair` on every database it
+opens, the host-features database included. A refused or failed attempt is
+logged at ERROR and boot continues with the repair pending. Two surfaces
+report it while its marker is missing (#4293):
+
+- **Health** (`check_ownership_repair`, kept in `health_log`) gives this
+  process's reason. A database error is named by its classes and SQLSTATE
+  only, such as `failed: QueryError from UniqueViolationError (SQLSTATE
+  23505)`: a PostgreSQL DETAIL line quotes the key's values, a `concept:` id
+  holds label text, and every agent on a shared database reads the same
+  check. The driver's text stays in the ERROR line. An adapter that cannot
+  say whether a transaction is open is refused on every start, so health
+  reports it as a failure, not a warning. A database the guard cannot
+  identify is recorded too, and its ERROR is logged once per process.
+- **Doctor** reports each agent database and the host-features database as
+  pending, without a reason: the reason lives only in the process that made
+  the attempt. Doctor is usually run while the host is down, so its warning
+  names the ERROR line to look for, `Ownership repair ownership_4257_repair
+  (#4257) is pending`, rather than health.
+
+This amends rv-4257-3, which had doctor report the reason as well.
 
 ## Retrieval Surfaces
 

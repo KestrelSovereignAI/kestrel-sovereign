@@ -265,8 +265,10 @@ async def test_actual_first_admission_control_preserves_durable_unresolved_gener
         async def turn(self, request_id=None):
             raise AssertionError("failed admission must not enter cognition")
 
+    from kestrel_sovereign.stop.invocation import open_distributed_invocation_store
+
     database = await AsyncDatabase.sqlite(str(tmp_path / "admission.db"))
-    store = DistributedInvocationStore(database)
+    store = await open_distributed_invocation_store(database)
     await store.ensure_schema()
     recorded = []
     register = store.register
@@ -279,6 +281,7 @@ async def test_actual_first_admission_control_preserves_durable_unresolved_gener
     error = control_error(control, carrier)
     store.read_owner = AsyncMock(side_effect=error)
     registry = DistributedInvocationRegistry(store)
+    registry.start()
     agent = Agent("original-agent")
     registry.attach(agent)
     try:

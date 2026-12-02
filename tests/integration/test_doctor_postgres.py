@@ -124,7 +124,8 @@ def runtime_db():
         # A database the runtime has opened has #2649 recorded, which is what
         # makes a *missing* ownership witness permanent rather than pending.
         cursor.execute(
-            "INSERT INTO schema_backfills (name) VALUES ('ownership_2649')"
+            "INSERT INTO schema_backfills (name) "
+            "VALUES ('ownership_2649'), ('ownership_4257_repair')"
         )
 
     def seed(
@@ -235,7 +236,8 @@ def _seed_project(tmp_path: Path, anchored_hash: str) -> Path:
         # of step a fourth time.
         connection.executescript(core_schema_sql("sqlite"))
         connection.execute(
-            "INSERT INTO schema_backfills (name) VALUES ('ownership_2649')"
+            "INSERT INTO schema_backfills (name) "
+            "VALUES ('ownership_2649'), ('ownership_4257_repair')"
         )
         connection.execute(
             "INSERT INTO graph_nodes VALUES (?, 'agent', ?, ?)",

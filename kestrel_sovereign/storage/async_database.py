@@ -7,14 +7,20 @@ All queries use SQLite-style ? placeholders - automatically converted for Postgr
 import asyncio
 import hashlib
 import logging
+import os
 import re
 import sqlite3
+import weakref
 from contextlib import asynccontextmanager, closing
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from kestrel_sovereign.execution_custody import (
+    ExecutionCommitOutcomeError,
     execution_terminal_error,
+    is_execution_control_error,
 )
 from .db.after_commit import AfterCommitCallback, call_after_backend_commit
 from .db.sqlite import (
@@ -38,10 +44,19 @@ from .conversation_created_at import (
 from .db import (
     ConnectionError,
     DatabaseBackend,
+    DatabaseError,
     SQLiteBackend,
     TransactionError,
     get_backend,
     normalize_schema,
+)
+from .node_scope import (
+    FREE_SUFFIX_PREFIXES,
+    SCOPED_ID_PREFIXES,
+    TOKEN_SUFFIX_PREFIXES,
+    scoped_id_head_sql,
+    scoped_id_remainder_sql,
+    scoped_id_sql,
 )
 from .session_id_column import backfill_statement
 from . import node_type_registry
@@ -77,6 +92,23 @@ class DatabaseInitializationCleanupError(ConnectionError):
         self.initialization_error = initialization_error
         self.cleanup_error = cleanup_error
         self.retirement_owner = retirement_owner
+
+
+def _only_caller_withdrawal(errors: List[BaseException | None]) -> bool:
+    """Whether a close's only outcomes are plain cancellations.
+
+    A plain cancellation carries no explicit cause and no execution control
+    evidence: ``execution_terminal_error`` would deliver it as the close's
+    outcome only while no other error is present. A cancellation carrying a
+    cause or control evidence is not plain; neither is any other error.
+    """
+    present = [error for error in errors if error is not None]
+    return bool(present) and all(
+        isinstance(error, asyncio.CancelledError)
+        and error.__cause__ is None
+        and not is_execution_control_error(error)
+        for error in present
+    )
 
 
 async def _close_owned_database(db: "AsyncDatabase", operation_error: BaseException | None = None) -> None:
@@ -307,6 +339,304 @@ def _backfill_lock_id(name: str) -> int:
     """
     payload = _BACKFILL_LOCK_DOMAIN + name.encode("utf-8")
     return int.from_bytes(hashlib.sha256(payload).digest()[:8], "big", signed=True)
+
+
+#: ``schema_backfills`` marker of the #4257 ownership repair.
+OWNERSHIP_4257_REPAIR = "ownership_4257_repair"
+
+#: Every owner row the #4257 repair removed or added, with every column of
+#: both owner tables: deleting its ``added`` rows and re-inserting its
+#: ``removed`` rows restores both tables exactly. Operator-only: no store
+#: method, tool or agent-bound read touches it, because a ``concept:`` node id
+#: carries label text. Created inside the repair's own lock and transaction,
+#: never in ``CORE_SCHEMA`` (a parallel ``CREATE TABLE IF NOT EXISTS`` races
+#: on PostgreSQL).
+_OWNERSHIP_REPAIR_LEDGER_DDL = """
+CREATE TABLE IF NOT EXISTS ownership_repair_ledger (
+    repair TEXT NOT NULL,
+    action TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    rule TEXT NOT NULL,
+    node_id TEXT,
+    source_id TEXT,
+    target_id TEXT,
+    label TEXT,
+    agent_id TEXT NOT NULL,
+    decided_by TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    CHECK (
+        (kind = 'node' AND node_id IS NOT NULL
+            AND source_id IS NULL AND target_id IS NULL AND label IS NULL)
+        OR (kind = 'edge' AND node_id IS NULL
+            AND source_id IS NOT NULL AND target_id IS NOT NULL
+            AND label IS NOT NULL)
+    )
+)
+"""
+
+
+def _ownerless_edge_owners_sql(restriction: str = "") -> str:
+    """SELECT each ownerless edge whose endpoints have exactly one common owner.
+
+    Rows are ``(source_id, target_id, label, agent_id)``, ``agent_id`` being
+    that one owner. An ownerless legacy edge can be assigned only then.
+    Existing edge ownership is authoritative and independent of endpoint
+    ownership: rerunning this must never grant a newly-added common node owner
+    access to another tenant's already-owned edge payload.
+
+    The #2649 backfill takes every such edge; the #4257 repair passes a
+    ``restriction`` over ``e`` (graph_edges) that bounds it to edges at the
+    nodes it removed.
+    """
+    bound = f"AND ({restriction}) " if restriction else ""
+    return (
+        "SELECT e.source_id, e.target_id, e.label, MIN(src.agent_id) AS agent_id "
+        "FROM graph_edges e "
+        "JOIN graph_node_owners src ON src.node_id = e.source_id "
+        "JOIN graph_node_owners dst "
+        "  ON dst.node_id = e.target_id "
+        " AND dst.agent_id = src.agent_id "
+        "WHERE NOT EXISTS ("
+        "  SELECT 1 FROM graph_edge_owners existing_owner "
+        "  WHERE existing_owner.source_id = e.source_id "
+        "    AND existing_owner.target_id = e.target_id "
+        "    AND existing_owner.label = e.label"
+        ") "
+        + bound
+        + "GROUP BY e.source_id, e.target_id, e.label "
+        "HAVING COUNT(DISTINCT src.agent_id) = 1"
+    )
+
+
+_SQLSTATE = re.compile(r"[0-9A-Z]{5}")
+
+
+def database_error_summary(error: BaseException) -> str:
+    """Name a database error by its classes and SQLSTATE, never by its text.
+
+    A driver's text can carry row data: a PostgreSQL constraint error ends in a
+    DETAIL line quoting the key's values, and a ``concept:`` node id holds
+    label text. This names the error and each error it was raised from
+    (``QueryError from UniqueViolationError``), plus the first SQLSTATE among
+    them, so a surface every agent on a shared database reads (health,
+    ``health_log``) can say what failed without saying which row. The full
+    text belongs in the log alone (#4293).
+    """
+    names: List[str] = []
+    sqlstate: Optional[str] = None
+    seen: Set[int] = set()
+    current: Optional[BaseException] = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        names.append(type(current).__name__)
+        code = getattr(current, "sqlstate", None)
+        if sqlstate is None and isinstance(code, str) and _SQLSTATE.fullmatch(code):
+            sqlstate = code
+        current = current.__cause__
+    summary = " from ".join(names)
+    return summary if sqlstate is None else f"{summary} (SQLSTATE {sqlstate})"
+
+
+class OwnershipRepairError(RuntimeError):
+    """The #4257 ownership repair refused to run, or failed and rolled back.
+
+    A refusal is raised before the repair writes anything; a database failure
+    inside it is raised after its own transaction has rolled back. Either way
+    nothing it did remains. ``_init_schema`` catches exactly this error, logs
+    it and continues boot; every other error propagates.
+
+    ``str()`` is the full account, for the ERROR log. ``reason`` is what is
+    kept for health: a refusal's own words, or for a database failure its
+    error classes and SQLSTATE (:func:`database_error_summary`), never the
+    driver's text.
+    """
+
+    def __init__(self, message: str, *, reason: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.reason = message if reason is None else reason
+
+
+@dataclass(frozen=True)
+class OwnershipRepairState:
+    """Whether the #4257 repair is still pending on one database (F3).
+
+    ``attempted`` and ``reason`` describe this process only: an attempt in
+    progress has no reason yet, and a refusal or failure keeps its reason here
+    until the process ends. Another process, or one that never attempted the
+    repair, knows only that it is pending.
+
+    ``refused_on_every_start`` is the exception: a backend that cannot say
+    whether a transaction is open is refused by F1 every time, so no start can
+    run the repair there. ``reason`` then says so even before an attempt.
+    """
+
+    pending: bool
+    attempted: bool = False
+    reason: Optional[str] = None
+    refused_on_every_start: bool = False
+
+
+@dataclass
+class _OwnershipRepairAttempt:
+    """This process's attempt at the #4257 repair on one database."""
+
+    #: The refusal or failure, once there is one.
+    reason: Optional[str] = None
+    #: The connection an in-memory database's key names. Its ``id`` can be
+    #: reused once the connection is collected, so the entry checks it is
+    #: still the same object.
+    connection: Optional["weakref.ReferenceType[Any]"] = None
+
+
+#: Each database this process attempted the #4257 repair on, by key (S5). An
+#: entry exists while an attempt runs and after it is refused or fails, so a
+#: ``from_pool()`` burst attempts at most once per process. A success removes
+#: its entry: the marker is the durable truth, and the next process start
+#: retries a database whose marker is missing.
+_OWNERSHIP_REPAIR_ATTEMPTS: Dict[Tuple[Any, ...], _OwnershipRepairAttempt] = {}
+
+#: The entry recorded, once per process, when a database could not be
+#: identified for the guard (``_ownership_repair_key`` failed). Nothing tells
+#: one unidentified database from another, so the first one's ERROR stands for
+#: all of them and is not logged again; each database object keeps its own
+#: reason for health (#4293).
+_UNIDENTIFIED_OWNERSHIP_REPAIR: Tuple[str] = ("unidentified",)
+
+#: The opening of every ERROR line the #4257 repair logs while it is pending.
+#: Doctor, which cannot read another process's reason, names this line.
+OWNERSHIP_4257_PENDING_LOG = f"Ownership repair {OWNERSHIP_4257_REPAIR} (#4257) is pending"
+
+#: Why no start can run the repair on a backend that cannot say whether a
+#: transaction is open, before this process has attempted it there.
+_OWNERSHIP_REPAIR_ALWAYS_REFUSED = (
+    "this database adapter cannot say whether a transaction is open, and the "
+    "repair runs only when none is, so every start refuses it"
+)
+
+
+def sqlite_ownership_repair_key(path: str) -> Tuple[str, str]:
+    """The guard key of a SQLite database file: its real path.
+
+    Two spellings of one file (relative, absolute, through a symbolic link)
+    share one key.
+    """
+    return ("sqlite", os.path.realpath(path))
+
+
+def _ownership_repair_attempt(
+    key: Tuple[Any, ...], connection: Any
+) -> Optional[_OwnershipRepairAttempt]:
+    """This process's attempt for ``key``, unless it belonged to a dead connection."""
+    attempt = _OWNERSHIP_REPAIR_ATTEMPTS.get(key)
+    if (
+        attempt is not None
+        and attempt.connection is not None
+        and attempt.connection() is not connection
+    ):
+        del _OWNERSHIP_REPAIR_ATTEMPTS[key]
+        return None
+    return attempt
+
+
+def _transaction_origin(error: BaseException) -> BaseException:
+    """``error`` without the ``TransactionError`` an owning transaction wrapped it in."""
+    origin = error
+    while isinstance(origin, TransactionError) and isinstance(
+        origin.__cause__, Exception
+    ):
+        origin = origin.__cause__
+    return origin
+
+
+def _ownership_repair_failure(error: Exception) -> BaseException:
+    """What an error inside the #4257 repair becomes at its boundary (F2).
+
+    Execution control, ``ExecutionCommitOutcomeError`` included, is returned
+    unchanged: whether the repair committed is then unknown. A database
+    failure becomes :class:`OwnershipRepairError`, whose message carries the
+    driver's text for the log and whose ``reason`` carries only its classes
+    and SQLSTATE. Anything else, such as a ``TypeError``, is a defect in the
+    repair and is returned as raised, not as the ``TransactionError`` the
+    owning transaction wrapped it in, so it propagates and fails loudly.
+    """
+    if is_execution_control_error(error) or isinstance(
+        error, ExecutionCommitOutcomeError
+    ):
+        return error
+    origin = _transaction_origin(error)
+    if isinstance(origin, OwnershipRepairError):
+        return origin
+    if isinstance(origin, (DatabaseError, sqlite3.Error)):
+        failure = OwnershipRepairError(
+            f"failed: {type(origin).__name__}: {origin}",
+            reason=f"failed: {database_error_summary(origin)}",
+        )
+        failure.__cause__ = error
+        return failure
+    return origin
+
+
+#: The counts the #4257 repair logs, in the order it logs them. ``U`` is the
+#: number of removed nodes left with no owner row at all.
+_OWNERSHIP_4257_COUNTS = ("K1", "K2", "D1", "D2", "D3", "E1", "E2", "U")
+
+
+def _ownership_4257_rule(
+    node_id: str,
+    owner: str,
+    prefix: str,
+    tag: Any,
+    roots: Set[str],
+) -> Tuple[str, Optional[str]]:
+    """Judge one candidate owner row of the #4257 repair: ``(rule, decided_by)``.
+
+    A candidate is an owner row ``(N, X)`` where ``N`` begins ``P || X || ':'``
+    for an id-family prefix ``P`` and the rest of ``N`` is empty or holds a
+    ``:``: a row the old prefix loop could write and the twin cannot.
+    ``tag`` is the node's ``properties.agent_id``. The rules are disjoint,
+    and each is checked whole, in this order:
+
+    ====  ==================================================  ======  ==========
+    rule  condition                                           action  decided_by
+    ====  ==================================================  ======  ==========
+    D1    tag non-empty and not X                             delete  the tag
+    D2    tag empty; P is ``message:``, ``action:`` or        delete  P
+          ``graduation:``; the rest of N holds a ``:``
+    D3    tag empty; P is ``concept:`` or ``decision:``;      delete  longest Y
+          another root Y begins ``X || ':'`` and N begins
+          ``P || Y || ':'``
+    K1    tag = X                                             keep
+    K2    anything else                                       keep    (counted)
+    ====  ==================================================  ======  ==========
+
+    D1 rests on the tag and D2 on the suffix a token family always writes.
+    D3 is a tie-break in favour of the longer root, not a contradiction:
+    ``concept:{X}:b:foo`` is X's concept ``b:foo`` or Y's ``foo``, and nothing
+    in the row says which. Keeping X's row would leave two owners on one node,
+    and the repair never runs again. A root is an owner row whose node id is
+    its agent id.
+    """
+    tag = None if tag is None else str(tag)
+    if tag and tag != owner:
+        return "D1", tag
+    # A token family never writes ':' in its suffix, so a remainder holding
+    # one is a longer DID's id. An empty remainder is no such evidence:
+    # ``{P}{X}:`` can name only X, so it falls through to K2 (rv-4257-4).
+    remainder = node_id[len(prefix) + len(owner) + 1:]
+    if not tag and prefix in TOKEN_SUFFIX_PREFIXES and ":" in remainder:
+        return "D2", prefix
+    if not tag and prefix in FREE_SUFFIX_PREFIXES:
+        longer = [
+            root for root in roots
+            if root != owner
+            and root.startswith(owner + ":")
+            and node_id.startswith(prefix + root + ":")
+        ]
+        if longer:
+            return "D3", max(longer, key=len)
+    if tag == owner:
+        return "K1", None
+    return "K2", None
 
 
 # Core schema - written in SQLite style, converted for PostgreSQL
@@ -1163,6 +1493,9 @@ class AsyncDatabase:
         # dialect-specific connection retirement have completed.
         self._sovereign_sqla_factory = None
         self._sovereign_sqla_retirement_owner = None
+        # Why this database could not be identified for the #4257 repair's
+        # guard, while it cannot (``_attempt_ownership_4257_repair``).
+        self._ownership_repair_unidentified: Optional[str] = None
 
     @classmethod
     async def from_connected_backend(
@@ -1516,6 +1849,13 @@ class AsyncDatabase:
         # only the first post-upgrade run enters the serialized runner below.
         if not await self._backfill_completed("ownership_2649"):
             await self._run_ownership_backfills_once("ownership_2649")
+        # #4257: before that backfill compared ids whole, its prefix loop could
+        # give one agent owner rows for the nodes of another whose DID extends
+        # its own. A database that ran it keeps those rows until this one-time
+        # repair removes the ones something contradicts. Same steady-state fast
+        # path as above; a refused or failed repair is logged and boot goes on.
+        if not await self._backfill_completed(OWNERSHIP_4257_REPAIR):
+            await self._attempt_ownership_4257_repair()
 
         # Soft-delete migration (#763): add deleted_at to conversation_history
         # for databases created before soft-delete shipped. Idempotent — does
@@ -1932,6 +2272,14 @@ class AsyncDatabase:
         ownership was previously inferred from endpoint membership, which is
         unsafe for cross-tenant links and loses valid edges to shared nodes.
         This migration records only mechanically provable ownership.
+
+        An id proves its owner only as ``{family}:{agent}:{s}`` with ``s``
+        non-empty and colon-free, compared whole (``node_scope``): a DID can
+        extend another, so a prefix match would hand ``did:test:a`` the nodes
+        of ``did:test:a:b`` (#4257). An id whose remainder holds ``:``, or a
+        ``concept:``/``decision:`` id whose root nests under another root,
+        gets its owner from ``properties.agent_id`` (the first statement
+        below) or stays unowned.
         """
 
         def insert_ignore(table: str, columns: str, select_sql: str) -> str:
@@ -1976,10 +2324,25 @@ class AsyncDatabase:
             )
 
             # These writers encode the complete agent DID between a stable
-            # prefix and the next colon.  Compare by exact prefix length rather
-            # than LIKE so hostile '%'/'_' identifiers cannot act as wildcards.
-            for prefix in ("message:", "concept:", "action:", "decision:", "graduation:"):
-                prefix_len = len(prefix)
+            # prefix and a colon-free suffix.  The scoped-id twin compares the
+            # agent part whole, by exact length rather than LIKE, so hostile
+            # '%'/'_' identifiers cannot act as wildcards and a DID extending
+            # another root's DID is not read as that root's id (#4257).  A
+            # concept or decision suffix may itself hold ':', so under a root
+            # that nests in a shorter root such an id cannot say whose it is:
+            # those roots are skipped, and the node is owned through its tag
+            # or not at all.
+            for prefix in SCOPED_ID_PREFIXES:
+                nested_root_skip = (
+                    " AND NOT EXISTS ("
+                    "  SELECT 1 FROM graph_node_owners shorter "
+                    "  WHERE shorter.node_id = shorter.agent_id "
+                    "    AND substr(roots.agent_id, 1, length(shorter.agent_id) + 1) "
+                    "        = shorter.agent_id || ':'"
+                    ")"
+                    if prefix in FREE_SUFFIX_PREFIXES
+                    else ""
+                )
                 await self.execute(
                     insert_ignore(
                         "graph_node_owners",
@@ -1987,10 +2350,15 @@ class AsyncDatabase:
                         "SELECT n.node_id, roots.agent_id "
                         "FROM graph_nodes n "
                         "JOIN graph_node_owners roots ON roots.node_id = roots.agent_id "
-                        "WHERE substr(n.node_id, 1, ? + length(roots.agent_id) + 1) "
-                        "= ? || roots.agent_id || ':'",
+                        "WHERE "
+                        + scoped_id_sql(
+                            self.backend_type,
+                            node_id="n.node_id",
+                            prefix=prefix,
+                            agent_id="roots.agent_id",
+                        )
+                        + nested_root_skip,
                     ),
-                    (prefix_len, prefix),
                 )
 
             # The pre-v2 identity importer namespaced relationship and skill
@@ -2116,29 +2484,11 @@ class AsyncDatabase:
                 )
             )
 
-            # An ownerless legacy edge can be assigned only when its endpoints
-            # have exactly one common owner.  Existing edge ownership is
-            # authoritative and independent of endpoint ownership: rerunning
-            # this migration must never grant a newly-added common node owner
-            # access to another tenant's already-owned edge payload.
             await self.execute(
                 insert_ignore(
                     "graph_edge_owners",
                     "source_id, target_id, label, agent_id",
-                    "SELECT e.source_id, e.target_id, e.label, MIN(src.agent_id) "
-                    "FROM graph_edges e "
-                    "JOIN graph_node_owners src ON src.node_id = e.source_id "
-                    "JOIN graph_node_owners dst "
-                    "  ON dst.node_id = e.target_id "
-                    " AND dst.agent_id = src.agent_id "
-                    "WHERE NOT EXISTS ("
-                    "  SELECT 1 FROM graph_edge_owners existing_owner "
-                    "  WHERE existing_owner.source_id = e.source_id "
-                    "    AND existing_owner.target_id = e.target_id "
-                    "    AND existing_owner.label = e.label"
-                    ") "
-                    "GROUP BY e.source_id, e.target_id, e.label "
-                    "HAVING COUNT(DISTINCT src.agent_id) = 1",
+                    _ownerless_edge_owners_sql(),
                 )
             )
 
@@ -3787,6 +4137,351 @@ class AsyncDatabase:
             await self._backfill_document_chunk_ownership()
             await self._mark_backfill_completed(name)
 
+    def _ownership_repair_connection(self) -> Optional[Any]:
+        """The connection an unshared database is keyed by, else ``None``.
+
+        A SQLite file is shared by every connection that opens it and is keyed
+        by its path. An in-memory database, or a backend with no file, exists
+        only on its own connection, so its key is that connection.
+        """
+        if self.backend_type == "postgres":
+            return None
+        if self.backend_type == "sqlite":
+            path = getattr(self._backend, "db_path", None)
+            if isinstance(path, str) and path and path != ":memory:":
+                return None
+        return self._backend
+
+    async def _ownership_repair_key(self) -> Tuple[Any, ...]:
+        """The key of this database in the per-process #4257 guard (S5).
+
+        SQLite: the real path of the file. PostgreSQL: the host, port and
+        database name the server reports for this session, never the DSN,
+        which carries credentials and can spell one database many ways. The
+        port is the server's own setting, which a Unix-socket session also
+        reports (its address is NULL). The current schema is part of it,
+        because two schemas of one database hold two sets of owner tables. An
+        in-memory database: its connection.
+        """
+        connection = self._ownership_repair_connection()
+        if connection is not None:
+            return ("connection", self.backend_type, id(connection))
+        if self.backend_type == "sqlite":
+            return sqlite_ownership_repair_key(self._backend.db_path)
+        row = await self._backend.fetch_one(
+            "SELECT host(inet_server_addr()), current_setting('port'), "
+            "current_database(), current_schema()"
+        )
+        return ("postgres", *row)
+
+    async def ownership_repair_state(self) -> OwnershipRepairState:
+        """Whether the #4257 repair is pending here, and why if this process knows.
+
+        Read by health (F3). A reason never carries a driver's text, only
+        error classes and a SQLSTATE (#4293). Query failures propagate to the
+        caller, except that a database this process could not identify reports
+        that, as it did at boot.
+        """
+        if await self._backfill_completed(OWNERSHIP_4257_REPAIR):
+            return OwnershipRepairState(pending=False)
+        refused = self.owns_open_transaction is None
+        unidentified = self._ownership_repair_unidentified
+        try:
+            key = await self._ownership_repair_key()
+        except Exception as error:
+            if unidentified is None or not isinstance(
+                _ownership_repair_failure(error), OwnershipRepairError
+            ):
+                raise
+            attempt = None
+        else:
+            attempt = _ownership_repair_attempt(
+                key, self._ownership_repair_connection()
+            )
+        if attempt is not None:
+            reason = attempt.reason
+        elif unidentified is not None:
+            reason = unidentified
+        else:
+            return OwnershipRepairState(
+                pending=True,
+                reason=_OWNERSHIP_REPAIR_ALWAYS_REFUSED if refused else None,
+                refused_on_every_start=refused,
+            )
+        return OwnershipRepairState(
+            pending=True,
+            attempted=True,
+            reason=reason,
+            refused_on_every_start=refused,
+        )
+
+    async def _attempt_ownership_4257_repair(self) -> None:
+        """Attempt the #4257 repair at most once per process for this database.
+
+        A refusal or a database failure (:class:`OwnershipRepairError`) is
+        logged with its traceback and kept for health; boot continues with the
+        repair pending, and the next process start retries it (P1, F2, F3).
+        A database that cannot be identified for the guard is recorded too, so
+        health names why, and its ERROR is logged once per process, not on
+        every ``_init_schema`` (#4293). Every other error propagates unchanged.
+        """
+        try:
+            key = await self._ownership_repair_key()
+        except Exception as error:
+            failure = _ownership_repair_failure(error)
+            if not isinstance(failure, OwnershipRepairError):
+                raise failure
+            self._record_unidentified_ownership_repair(error, failure)
+            return
+        self._ownership_repair_unidentified = None
+        connection = self._ownership_repair_connection()
+        if _ownership_repair_attempt(key, connection) is not None:
+            return
+        attempt = _OwnershipRepairAttempt(
+            connection=None if connection is None else weakref.ref(connection)
+        )
+        _OWNERSHIP_REPAIR_ATTEMPTS[key] = attempt
+        try:
+            await self._repair_ownership_4257()
+        except OwnershipRepairError as error:
+            attempt.reason = error.reason
+            logger.error(
+                "%s: the attempt %s. Boot continues; the next start of this "
+                "process retries it.",
+                OWNERSHIP_4257_PENDING_LOG, error, exc_info=True,
+            )
+            return
+        except BaseException:
+            if _OWNERSHIP_REPAIR_ATTEMPTS.get(key) is attempt:
+                del _OWNERSHIP_REPAIR_ATTEMPTS[key]
+            raise
+        if _OWNERSHIP_REPAIR_ATTEMPTS.get(key) is attempt:
+            del _OWNERSHIP_REPAIR_ATTEMPTS[key]
+
+    def _record_unidentified_ownership_repair(
+        self, error: Exception, failure: OwnershipRepairError
+    ) -> None:
+        """Record that this database could not be identified for the repair.
+
+        Health reads the reason from this database object. The ERROR is logged
+        for the first such database in the process only: the guard cannot tell
+        one unidentified database from another, and a ``from_pool()`` burst
+        would otherwise log it on every request.
+        """
+        reason = (
+            "could not identify this database for it: "
+            f"{database_error_summary(_transaction_origin(error))}"
+        )
+        self._ownership_repair_unidentified = reason
+        if _UNIDENTIFIED_OWNERSHIP_REPAIR in _OWNERSHIP_REPAIR_ATTEMPTS:
+            return
+        _OWNERSHIP_REPAIR_ATTEMPTS[_UNIDENTIFIED_OWNERSHIP_REPAIR] = (
+            _OwnershipRepairAttempt(reason=reason)
+        )
+        logger.error(
+            "%s: this database could not be identified for it, so it was not "
+            "attempted (%s). Later databases this process cannot identify are "
+            "not logged again.",
+            OWNERSHIP_4257_PENDING_LOG, failure, exc_info=True,
+        )
+
+    async def _repair_ownership_4257(self) -> Optional[Dict[str, int]]:
+        """Remove the owner rows the old backfill loop wrote against the evidence (#4257).
+
+        The rule table is :func:`_ownership_4257_rule`. Every removal, and
+        every edge-owner row the repair adds, is written to the
+        ``ownership_repair_ledger`` first; the edge-owner rows it adds are
+        inserted from those ledger rows, so the table and its ledger cannot
+        diverge. One transaction holds the ledger, the owner changes and the
+        marker, under ``migration_lock``: a failure leaves none of them.
+
+        It runs only when this task has no transaction open here (F1). Inside
+        one, SQLite would join the caller's transaction and a failure part-way
+        would commit with it; an unknown answer refuses too. A refusal or a
+        database failure raises :class:`OwnershipRepairError`; execution
+        control propagates unchanged; any other error is a defect and
+        propagates as itself. Returns the counts it logged, or ``None`` when a
+        rival had already completed the repair.
+        """
+        if self.owns_open_transaction is not False:
+            raise OwnershipRepairError(
+                "was refused: it runs only with no transaction open on this "
+                "database, and this task holds one (or the backend cannot say)"
+            )
+        counts: Optional[Dict[str, int]] = None
+        try:
+            async with self.migration_lock(OWNERSHIP_4257_REPAIR):
+                # A rival initializer may have finished while this one waited.
+                if await self._backfill_completed(OWNERSHIP_4257_REPAIR):
+                    return None
+                counts = await self._apply_ownership_4257_repair()
+                await self._mark_backfill_completed(OWNERSHIP_4257_REPAIR)
+        except Exception as error:
+            raise _ownership_repair_failure(error)
+        logger.info(
+            "Ownership repair %s (#4257) complete: K1=%d K2=%d D1=%d D2=%d "
+            "D3=%d E1=%d E2=%d U=%d",
+            OWNERSHIP_4257_REPAIR,
+            *(counts[rule] for rule in _OWNERSHIP_4257_COUNTS),
+        )
+        return counts
+
+    async def _apply_ownership_4257_repair(self) -> Dict[str, int]:
+        """The repair's writes, inside the caller's lock; returns its counts."""
+        recorded_at = datetime.now(timezone.utc).isoformat()
+        run = (OWNERSHIP_4257_REPAIR, recorded_at)
+        counts = dict.fromkeys(_OWNERSHIP_4257_COUNTS, 0)
+        await self.execute(_OWNERSHIP_REPAIR_LEDGER_DDL)
+
+        roots = {
+            row[0]
+            for row in await self.fetchall(
+                "SELECT agent_id FROM graph_node_owners WHERE node_id = agent_id"
+            )
+        }
+        tag = (
+            "(n.properties::jsonb->>'agent_id')"
+            if self.backend_type == "postgres"
+            else "json_extract(n.properties, '$.agent_id')"
+        )
+        removals: List[Tuple[str, str, str, str]] = []
+        for prefix in SCOPED_ID_PREFIXES:
+            could_name = scoped_id_head_sql(
+                node_id="o.node_id", prefix=prefix, agent_id="o.agent_id"
+            )
+            clean_rest = scoped_id_remainder_sql(
+                self.backend_type,
+                node_id="o.node_id",
+                prefix=prefix,
+                agent_id="o.agent_id",
+            )
+            # The rows the old loop could write and the twin cannot: the id
+            # begins P || X || ':' and the rest is empty or holds ':'.
+            candidates = await self.fetchall(
+                f"SELECT o.node_id, o.agent_id, {tag} "
+                "FROM graph_node_owners o "
+                "LEFT JOIN graph_nodes n ON n.node_id = o.node_id "
+                f"WHERE {could_name} AND NOT {clean_rest}"
+            )
+            for node_id, owner, node_tag in candidates:
+                rule, decided_by = _ownership_4257_rule(
+                    node_id, owner, prefix, node_tag, roots
+                )
+                counts[rule] += 1
+                if decided_by is not None:
+                    removals.append((rule, node_id, owner, decided_by))
+
+        for rule, node_id, owner, decided_by in removals:
+            await self.execute(
+                "INSERT INTO ownership_repair_ledger "
+                "(repair, action, kind, rule, node_id, agent_id, decided_by, "
+                "recorded_at) VALUES (?, 'removed', 'node', ?, ?, ?, ?, ?)",
+                (OWNERSHIP_4257_REPAIR, rule, node_id, owner, decided_by, recorded_at),
+            )
+
+        removed_nodes = (
+            "SELECT removed.node_id FROM ownership_repair_ledger removed "
+            "WHERE removed.repair = ? AND removed.recorded_at = ? "
+            "AND removed.kind = 'node' AND removed.action = 'removed' "
+            "AND removed.rule IN ({rules})"
+        )
+        proven = removed_nodes.format(rules="'D1', 'D2'")
+        tied = removed_nodes.format(rules="'D3'")
+
+        # E1: X's edge-owner rows at a node X no longer owns.
+        await self.execute(
+            "INSERT INTO ownership_repair_ledger "
+            "(repair, action, kind, rule, source_id, target_id, label, agent_id, "
+            "decided_by, recorded_at) "
+            "SELECT CAST(? AS TEXT), 'removed', 'edge', 'E1', geo.source_id, "
+            "geo.target_id, geo.label, geo.agent_id, MIN(removed.node_id), "
+            "CAST(? AS TEXT) "
+            "FROM graph_edge_owners geo "
+            "JOIN ownership_repair_ledger removed "
+            "  ON removed.repair = ? AND removed.recorded_at = ? "
+            " AND removed.kind = 'node' AND removed.action = 'removed' "
+            " AND removed.agent_id = geo.agent_id "
+            " AND (removed.node_id = geo.source_id "
+            "      OR removed.node_id = geo.target_id) "
+            "GROUP BY geo.source_id, geo.target_id, geo.label, geo.agent_id",
+            run + run,
+        )
+        await self.execute(
+            "DELETE FROM graph_node_owners WHERE EXISTS ("
+            "  SELECT 1 FROM ownership_repair_ledger removed "
+            "  WHERE removed.repair = ? AND removed.recorded_at = ? "
+            "    AND removed.kind = 'node' AND removed.action = 'removed' "
+            "    AND removed.node_id = graph_node_owners.node_id "
+            "    AND removed.agent_id = graph_node_owners.agent_id"
+            ")",
+            run,
+        )
+
+        # E2: an ownerless edge at a node removed under D1 or D2 now has one
+        # common owner. Not at a D3 node: a tie-break proves no ownership, and
+        # re-arming its edge would give the longer root a payload it could not
+        # read before. Evaluated before the E1 rows go, so an edge whose only
+        # owner E1 removes counts as owned and is not handed to another agent.
+        await self.execute(
+            "INSERT INTO ownership_repair_ledger "
+            "(repair, action, kind, rule, source_id, target_id, label, agent_id, "
+            "decided_by, recorded_at) "
+            "SELECT CAST(? AS TEXT), 'added', 'edge', 'E2', granted.source_id, "
+            "granted.target_id, granted.label, granted.agent_id, "
+            f"CASE WHEN granted.source_id IN ({proven}) "
+            "THEN granted.source_id ELSE granted.target_id END, "
+            "CAST(? AS TEXT) "
+            "FROM ("
+            + _ownerless_edge_owners_sql(
+                f"(e.source_id IN ({proven}) OR e.target_id IN ({proven})) "
+                f"AND e.source_id NOT IN ({tied}) "
+                f"AND e.target_id NOT IN ({tied})"
+            )
+            + ") granted",
+            (OWNERSHIP_4257_REPAIR,) + run + (recorded_at,) + run * 4,
+        )
+        await self.execute(
+            "DELETE FROM graph_edge_owners WHERE EXISTS ("
+            "  SELECT 1 FROM ownership_repair_ledger removed "
+            "  WHERE removed.repair = ? AND removed.recorded_at = ? "
+            "    AND removed.kind = 'edge' AND removed.action = 'removed' "
+            "    AND removed.source_id = graph_edge_owners.source_id "
+            "    AND removed.target_id = graph_edge_owners.target_id "
+            "    AND removed.label = graph_edge_owners.label "
+            "    AND removed.agent_id = graph_edge_owners.agent_id"
+            ")",
+            run,
+        )
+        await self.execute(
+            "INSERT INTO graph_edge_owners (source_id, target_id, label, agent_id) "
+            "SELECT added.source_id, added.target_id, added.label, added.agent_id "
+            "FROM ownership_repair_ledger added "
+            "WHERE added.repair = ? AND added.recorded_at = ? "
+            "AND added.kind = 'edge' AND added.action = 'added'",
+            run,
+        )
+
+        for rule, count in await self.fetchall(
+            "SELECT rule, COUNT(*) FROM ownership_repair_ledger "
+            "WHERE repair = ? AND recorded_at = ? AND kind = 'edge' "
+            "GROUP BY rule",
+            run,
+        ):
+            counts[rule] = int(count)
+        unowned = await self.fetchone(
+            "SELECT COUNT(DISTINCT removed.node_id) "
+            "FROM ownership_repair_ledger removed "
+            "WHERE removed.repair = ? AND removed.recorded_at = ? "
+            "AND removed.kind = 'node' AND removed.action = 'removed' "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM graph_node_owners remaining "
+            "  WHERE remaining.node_id = removed.node_id"
+            ")",
+            run,
+        )
+        counts["U"] = int(unowned[0])
+        return counts
+
     async def _migrate_add_column(
         self, table: str, column: str, col_def: str
     ) -> None:
@@ -4195,7 +4890,12 @@ class AsyncDatabase:
         )
         if retirement_owner is not None:
             if retirement_owner.retirement_pending:
-                if not any(error is not None for error in errors):
+                # Reported beside any other close error too: a primary close
+                # overrun, say, is about another resource and must not hide
+                # this one (#4000). A caller's own withdrawal, alone, stays
+                # its outcome: this error would otherwise be selected in its
+                # place, and a cancelled close would end in ConnectionError.
+                if not _only_caller_withdrawal(errors):
                     errors.append(ConnectionError(
                         "SQLAlchemy engine or connection retirement is still "
                         "pending after the primary database connection closed"

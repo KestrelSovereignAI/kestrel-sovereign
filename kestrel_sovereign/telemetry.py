@@ -10,10 +10,19 @@ Configuration via standard OTEL environment variables:
     OTEL_SERVICE_NAME            - Service name (default: kestrel-sovereign)
     OTEL_TRACES_SAMPLER          - Sampling strategy
     KESTREL_TRACING_ENABLED      - Master switch (default: auto-detect)
+    OTEL_PYTHON_FASTAPI_EXCLUDED_URLS / OTEL_PYTHON_EXCLUDED_URLS
+                                 - Extra request URLs to leave untraced
+                                   (comma-separated regexes)
+
+HTTP request spans come from FastAPI's native telemetry. Every Kestrel FastAPI
+application is built with :func:`fastapi_telemetry_config`, whose
+:func:`untraced_request` hook decides which requests get no span.
 """
+import functools
 import json
 import logging
 import os
+import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import Enum
@@ -85,27 +94,131 @@ def is_tracing_enabled() -> bool:
     return bool(os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT"))
 
 
-def _instrument_fastapi(app) -> None:
-    from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
-    from kestrel_sovereign.security.access_log import PRIVATE_CAPABILITY_URL_PATTERN
+#: Console status reads the UI polls every few seconds. Each is a content-free
+#: GET; traced, they were ~94% of all exported spans and buried the agent
+#: traces (#4278). Matched for GET/HEAD only: ``POST /api/host/hold`` engages
+#: a Hold and stays traced. ``/health`` and the approval queue are also polled
+#: per agent, through the ``/api/agents/<name>`` prefix.
+_POLLED_STATUS_PATH = re.compile(
+    r"\A(?:"
+    r"/api/agents"
+    r"|/api/host/stop/status"
+    r"|/api/host/stop/circuit"
+    r"|/api/host/hold"
+    r"|(?:/api/agents/[^/]+)?/health"
+    r"|(?:/api/agents/[^/]+)?/api/security/pending"
+    r")/?\Z"
+)
+_POLLING_METHODS = frozenset({"GET", "HEAD"})
 
-    # Preserve OTel's instrumentation-specific-over-generic environment rule.
-    # Exclude before span construction; a request hook runs after raw URL and
-    # header capture and cannot reliably erase those values on every error.
-    configured = os.environ.get("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS",
-                                os.environ.get("OTEL_PYTHON_EXCLUDED_URLS", ""))
-    excluded = ",".join(value for value in (configured, PRIVATE_CAPABILITY_URL_PATTERN) if value)
-    FastAPIInstrumentor.instrument_app(app, excluded_urls=excluded)
+
+@functools.lru_cache(maxsize=8)
+def _compile_excluded_urls(configured: str) -> Optional[re.Pattern[str]]:
+    patterns = [part.strip() for part in configured.split(",") if part.strip()]
+    if not patterns:
+        return None
+    try:
+        return re.compile("|".join(patterns))
+    except re.error as exc:
+        raise ValueError(
+            f"OTEL_PYTHON_FASTAPI_EXCLUDED_URLS / OTEL_PYTHON_EXCLUDED_URLS is not "
+            f"a valid comma-separated regex list: {exc}"
+        ) from exc
 
 
-def setup_tracing(app=None) -> bool:
+def _operator_excluded_urls() -> Optional[re.Pattern[str]]:
+    # OTel contrib's names and precedence: the FastAPI-specific variable wins
+    # over the generic one. Comma-separated regexes, searched in the full URL.
+    return _compile_excluded_urls(
+        os.environ.get(
+            "OTEL_PYTHON_FASTAPI_EXCLUDED_URLS",
+            os.environ.get("OTEL_PYTHON_EXCLUDED_URLS", ""),
+        )
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _fixed_untraced_rules():
+    # Imported on first request, not at module import: telemetry is imported
+    # by nearly everything, and these pull in the Phoenix supervisor's HTTP stack.
+    from kestrel_sovereign.phoenix_supervisor import PHOENIX_ROOT_PATH
+    from kestrel_sovereign.security.access_log import (
+        PRIVATE_CAPABILITY_URL_PATTERN,
+        query_carries_credentials,
+    )
+
+    return (
+        re.compile(PRIVATE_CAPABILITY_URL_PATTERN),
+        query_carries_credentials,
+        PHOENIX_ROOT_PATH,
+    )
+
+
+def _request_url(scope) -> str:
+    # The URL OTel contrib matched its excluded URLs against, so operator
+    # patterns written for it keep their meaning: scheme://host[:port]path.
+    host, port = scope.get("server") or ("0.0.0.0", 80)
+    authority = host if str(port) == "80" else f"{host}:{port}"
+    return f"{scope.get('scheme', 'http')}://{authority}{scope.get('path', '')}"
+
+
+def untraced_request(scope) -> bool:
+    """FastAPI native telemetry ``exclude`` hook: True means no span at all.
+
+    FastAPI records the raw ``url.path`` and ``url.query`` when the request
+    starts, before any handler, middleware or the access-log redactor runs, so
+    the only safe place to keep a request out of the trace store is here.
+    One predicate for every reason, checked in this order:
+
+    - private capability routes (artifacts, visual computer, MCP OAuth and
+      consent, legacy workflow artifacts), on any method;
+    - any request whose query names a credential (the names the access-log
+      redactor covers). FastAPI records ``url.query`` with only its own short
+      list of names redacted, so such a request is not traced at all;
+    - operator patterns from the OTel excluded-URL variables;
+    - the host's own Phoenix proxy, so viewing traces does not create traces;
+    - console status polling, GET and HEAD only.
+    """
+    private, query_carries_credentials, phoenix_root = _fixed_untraced_rules()
+    # The decoded ASGI path, which is what FastAPI records. The private
+    # pattern also recognizes encoded segments a double-escaped target leaves.
+    path = scope.get("path", "")
+    if private.search(path):
+        return True
+    if query_carries_credentials(scope.get("query_string", b"")):
+        return True
+    operator = _operator_excluded_urls()
+    if operator is not None and operator.search(_request_url(scope)):
+        return True
+    if path == phoenix_root or path.startswith(phoenix_root + "/"):
+        return True
+    return (
+        scope.get("type") == "http"
+        and scope.get("method", "").upper() in _POLLING_METHODS
+        and _POLLED_STATUS_PATH.match(path) is not None
+    )
+
+
+def fastapi_telemetry_config() -> Dict[str, Any]:
+    """FastAPI native telemetry settings for every Kestrel FastAPI app.
+
+    Pass as ``FastAPI(telemetry=fastapi_telemetry_config())``. FastAPI turns
+    its request spans on by itself once a global tracer provider exists, so
+    an app built without this hook traces every request unfiltered. Raises
+    ``ValueError`` here, at app construction, on an invalid operator pattern,
+    rather than failing every request later.
+    """
+    _operator_excluded_urls()
+    return {"exclude": untraced_request}
+
+
+def setup_tracing() -> bool:
     """Initialize OpenTelemetry tracing.
 
     Call once during server startup. If OTEL packages are not installed
-    or tracing is disabled, this is a silent no-op.
-
-    Args:
-        app: Optional FastAPI app instance for auto-instrumentation.
+    or tracing is disabled, this is a silent no-op. HTTP request spans need
+    no setup here: FastAPI emits them through the global provider this
+    installs, filtered by :func:`untraced_request`.
 
     Returns:
         True if tracing was successfully initialized, False otherwise.
@@ -134,14 +247,6 @@ def setup_tracing(app=None) -> bool:
         set_global_textmap(propagator)
 
         _tracer = trace.get_tracer("kestrel-sovereign")
-
-        # Auto-instrument FastAPI if app is provided
-        if app is not None:
-            try:
-                _instrument_fastapi(app)
-                logger.info("FastAPI auto-instrumentation enabled")
-            except ImportError:
-                logger.debug("opentelemetry-instrumentation-fastapi not installed, skipping")
 
         endpoint = _resolved_otlp_endpoint()
         logger.info(

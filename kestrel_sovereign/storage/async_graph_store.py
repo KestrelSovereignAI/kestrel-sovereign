@@ -27,10 +27,17 @@ from dataclasses import dataclass
 
 from .async_database import AsyncDatabase
 from .async_conversation_store import _rows_affected
+from .session_grouping import bytewise_sql
 
 logger = logging.getLogger(__name__)
 
-_DELETE_ID_BATCH = 500
+#: The most ids one ``IN (...)`` list binds. SQLite binds at most 32,766
+#: parameters a statement by default, and asyncpg 32,767 (PostgreSQL's own
+#: limit is 65,535), so a read that knows more ids than this fetches them in
+#: chunks of it rather than erroring at the backend's limit (#4260).
+MAX_NODE_IDS_PER_QUERY = 500
+
+_DELETE_ID_BATCH = MAX_NODE_IDS_PER_QUERY
 _GRAPH_NODE_RESERVATION_SHARDS = 128
 _GRAPH_NODE_RESERVATION_KEY_BY_SHARD = tuple(
     int.from_bytes(
@@ -900,6 +907,41 @@ class Edge:
     target_id: str
     label: str
     properties: Optional[Dict[str, Any]] = None
+
+
+#: An edge property a keyset edge read may order by: a plain name, because it
+#: is written into the SQL JSON path.
+_EDGE_ORDER_PROPERTY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+@dataclass(frozen=True)
+class EdgePagePosition:
+    """Where a page of :meth:`AsyncGraphStore.query_in_edges` ended.
+
+    That read orders one target's edges of one label by a string property
+    newest first, edges without a string value last, then by ``source_id``.
+    The target and label fix every key column of an edge but its source, so
+    a position is the last edge's ``(stamp, source_id)`` and the next page
+    starts strictly after it: every edge is read exactly once (#4260).
+    """
+
+    stamp: Optional[str]
+    source_id: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source_id, str) or not self.source_id:
+            raise ValueError("an edge page position names a source id")
+        if self.stamp is not None and not isinstance(self.stamp, str):
+            raise ValueError("an edge page position's stamp is a string or absent")
+
+    @classmethod
+    def after(cls, edge: Edge, order_property: str) -> "EdgePagePosition":
+        """The position just past ``edge`` in the order by ``order_property``.
+
+        A value that is not a string orders as absent, as the read's SQL does.
+        """
+        stamp = (edge.properties or {}).get(order_property)
+        return cls(stamp=stamp if isinstance(stamp, str) else None, source_id=edge.source_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1819,6 +1861,23 @@ class AsyncGraphStore:
             return f"({column}::jsonb)->>'{path}'"
         return f"json_extract({column}, '$.{path}')"
 
+    def _json_string(self, column: str, path: str) -> str:
+        """``column``'s JSON value at ``path`` when it is a string, else NULL.
+
+        :meth:`_json_extract` returns a number as a number on SQLite and as its
+        text on PostgreSQL, so the two would order it differently. An order
+        both backends share reads only string values.
+        """
+        if self.db.backend_type == "postgres":
+            return (
+                f"CASE WHEN jsonb_typeof(({column}::jsonb)->'{path}') = 'string' "
+                f"THEN ({column}::jsonb)->>'{path}' END"
+            )
+        return (
+            f"CASE WHEN json_type({column}, '$.{path}') = 'text' "
+            f"THEN json_extract({column}, '$.{path}') END"
+        )
+
     def _created_order(self, *, keyset: bool = False) -> str:
         """The ``ORDER BY`` terms of a created-ordered node read.
 
@@ -1873,6 +1932,9 @@ class AsyncGraphStore:
             node_ids: Only these node ids, so a read that already knows which
                 nodes it wants (the ones a node's edges name, #4155) fetches
                 them in one bounded query. An empty sequence matches nothing.
+                At most :data:`MAX_NODE_IDS_PER_QUERY` of them: a longer list
+                is refused before any SQL, and the caller fetches it in
+                chunks (#4260).
 
         Returns:
             List of matching :class:`GraphNode` instances.
@@ -1891,6 +1953,11 @@ class AsyncGraphStore:
             node_ids = tuple(node_ids)
             if not all(isinstance(value, str) for value in node_ids):
                 raise ValueError("node_ids must be node id strings")
+            if len(node_ids) > MAX_NODE_IDS_PER_QUERY:
+                raise ValueError(
+                    f"node_ids names {len(node_ids)} ids; one query binds at most "
+                    f"{MAX_NODE_IDS_PER_QUERY}, so fetch them in chunks of that size"
+                )
             if not node_ids:
                 return []
         if len(node_types) == 1:
@@ -2563,3 +2630,77 @@ class AsyncGraphStore:
             ])
         
         return edges
+
+    async def query_in_edges(
+        self,
+        target_id: str,
+        label: str,
+        *,
+        order_property: str,
+        limit: int,
+        after: Optional[EdgePagePosition] = None,
+    ) -> List[Edge]:
+        """One keyset page of the ``label`` edges into ``target_id``.
+
+        Ordered by ``properties[order_property]`` newest first when it is a
+        string, edges without a string value last, then by ``source_id``.
+        Both compare by code point on SQLite and PostgreSQL alike
+        (:func:`bytewise_sql`), whatever the database collation. The target
+        and label leave the source as the only key column, so the order is
+        total and a page starts strictly after ``after``.
+
+        :meth:`get_edges` returns every edge of a node at once; this reads
+        ``limit`` of them (clamped to 1-10000), through the
+        ``idx_graph_edges_target`` index and a fixed handful of bound
+        parameters however many edges the target has (#4260). It is scoped
+        by the edge owner table, as :meth:`get_edges` is.
+        """
+        for name, value in (("target_id", target_id), ("label", label)):
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"{name} must be a non-empty string")
+        if not isinstance(order_property, str) or not _EDGE_ORDER_PROPERTY.fullmatch(
+            order_property
+        ):
+            raise ValueError("order_property must be a plain property name")
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError("limit must be an integer")
+        if after is not None and not isinstance(after, EdgePagePosition):
+            raise ValueError("after must be an EdgePagePosition")
+        limit = max(1, min(limit, 10000))
+
+        backend = self.db.backend_type
+        stamp = self._json_string("properties", order_property)
+        ordered_stamp = bytewise_sql(backend, f"({stamp})")
+        ordered_source = bytewise_sql(backend, "source_id")
+        scope, scope_params = self._edge_scope()
+        clauses = ["target_id = ?", "label = ?", scope]
+        params: List[Any] = [target_id, label, *scope_params]
+        if after is not None:
+            # The position's own edge and every edge before it are excluded:
+            # newer stamps, the same stamp with a smaller source, and (past an
+            # unstamped edge) every stamped one.
+            if after.stamp is None:
+                clauses.append(f"(({stamp}) IS NULL AND {ordered_source} > ?)")
+                params.append(after.source_id)
+            else:
+                clauses.append(
+                    f"({ordered_stamp} < ? OR ({ordered_stamp} = ? AND {ordered_source} > ?) "
+                    f"OR ({stamp}) IS NULL)"
+                )
+                params.extend((after.stamp, after.stamp, after.source_id))
+        params.append(limit)
+        rows = await self.db.fetchall(
+            "SELECT source_id, target_id, label, properties FROM graph_edges "
+            f"WHERE {' AND '.join(clauses)} "
+            f"ORDER BY {ordered_stamp} DESC NULLS LAST, {ordered_source} LIMIT ?",
+            tuple(params),
+        )
+        return [
+            Edge(
+                source_id=row[0],
+                target_id=row[1],
+                label=row[2],
+                properties=json.loads(row[3]) if row[3] else None,
+            )
+            for row in rows
+        ]
