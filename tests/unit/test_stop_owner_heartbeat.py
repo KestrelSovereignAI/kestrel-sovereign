@@ -717,24 +717,43 @@ _RESTART_REASON = (
 )
 
 
-def _fenced_restart_reason(restart_clause: str) -> re.Pattern:
+# Where a lapsed identity's lease went (#4300): its last accepted renewal was
+# slow, or it finished on time and the gap came after it.
+_M2_CAUSE = (
+    r"its last accepted renewal (?:took \d+\.\d s(?:, \d+\.\d s of it in "
+    r"\w+)?, so the lease ran out inside it|finished on time, taking "
+    r"\d+\.\d s(?:, \d+\.\d s of it in \w+)?, and the gap came after it: "
+    r"the next attempt began \d+\.\d s after it finished)"
+)
+_M2_LAPSE = (
+    r"owner lease not renewed for \d+\.\d s \(lease is "
+    + re.escape(f"{_HEALTHY_LEASE_SECONDS:.1f}")
+    + r" s\): the heartbeat's next attempt began a lease or more after "
+    r"its last accepted renewal, so it renewed nothing; " + _M2_CAUSE
+)
+
+
+def _fenced_restart_reason(state: str) -> re.Pattern:
     """Health's reason once a restarted thread found the identity lapsed.
 
-    The lapse the heartbeat published (#4280, M2) with no failure of its own,
-    its clock gaps (#4081), then the restart failure that still stands for
-    the fenced owner (rv-4280-6, P1), then any re-establishment failure.
+    The lapse the heartbeat published (#4280, M2), naming where the lease
+    went and no failure of its own (#4300), its clock gaps (#4081), then the
+    restart failure that still stands for the fenced owner (rv-4280-6, P1):
+    the heartbeat's ``state`` when that failure was recorded, dated as a
+    snapshot (#4300, group ``age``), then any re-establishment failure.
     """
 
     return re.compile(
-        r"epoch 1: owner lease not renewed for \d+\.\d s \(lease is "
-        + re.escape(f"{_HEALTHY_LEASE_SECONDS:.1f}")
-        + r" s\): the heartbeat's next attempt began a lease or more after "
-        r"its last accepted renewal, so it renewed nothing; "
-        r"(?:fewer than two observed renewals have read the clocks, so "
+        r"epoch 1: "
+        + _M2_LAPSE
+        + r"; (?:fewer than two observed renewals have read the clocks, so "
         r"their gaps are unknown|between the last two observed renewals "
         r"the wall clock moved [+-]\d+\.\d s and the monotonic clock "
         r"[+-]\d+\.\d s(?:: clock discontinuity)?); "
-        + re.escape(restart_clause)
+        r"the owner heartbeat was restarted and has not renewed the owner "
+        r"lease; when that failure was recorded, (?P<age>\d+\.\d) s ago, the "
+        r"heartbeat's state was: "
+        + re.escape(state)
         + r"(?:; re-establishment failed: .+)?\Z"
     )
 
@@ -811,11 +830,7 @@ async def test_a_failed_restart_stays_unhealthy_through_the_next_restart_until_a
             for status, _reason, ready in observed
         )
         # Every sample, fenced or not, names the restart that died (#3987).
-        died_clause = (
-            "the owner heartbeat was restarted and has not renewed the owner "
-            "lease: " + died
-        )
-        unnamed = [reason for _status, reason, _ready in observed if died_clause not in reason]
+        unnamed = [reason for _status, reason, _ready in observed if died not in reason]
         assert not unnamed, (
             "health did not name the failed restart from the third launch "
             f"until ownership was re-established: {sorted(set(unnamed))}"
@@ -823,10 +838,10 @@ async def test_a_failed_restart_stays_unhealthy_through_the_next_restart_until_a
         # Two shapes. Before the M2 fence (about a poll after the launch, so
         # possibly never sampled): the dead restart, then the third thread's
         # state. After it: the lapse with its clock gaps (#4081), the dead
-        # restart, then any re-establishment failure. The fence lasts until
-        # renewals succeed.
+        # restart as recorded, then any re-establishment failure. The fence
+        # lasts until renewals succeed.
         unfenced = _RESTART_REASON + died + "; the next restart has not renewed it yet: "
-        fenced = _fenced_restart_reason(died_clause)
+        fenced = _fenced_restart_reason(died)
         shapes = [
             "fenced" if fenced.match(reason) else
             "unfenced" if reason.startswith(unfenced) else reason
@@ -836,6 +851,13 @@ async def test_a_failed_restart_stays_unhealthy_through_the_next_restart_until_a
         assert not unshaped, sorted(set(unshaped))
         assert shapes[-1] == "fenced"
         assert "unfenced" not in shapes[shapes.index("fenced"):], shapes
+        # The third thread is alive, so "the heartbeat thread has exited" is
+        # a snapshot of the second, named as one (#4300). The relay recorded
+        # it just before the third launch, and ``after_loop`` was read once
+        # the sampling loop ended, a lease and 0.2 s after that launch.
+        recorded = fenced.match(after_loop[1])
+        assert recorded is not None, after_loop[1]
+        assert float(recorded["age"]) >= _HEALTHY_LEASE_SECONDS, after_loop[1]
         # The ConnectionError is named as why ownership could not be
         # re-established: the lapsed identity is never renewed again.
         connection = (
@@ -959,9 +981,7 @@ async def test_a_heartbeat_thread_that_cannot_be_started_is_named_until_one_rene
         # failed start, then why re-establishment failed.
         publish_gate.open()
         await _wait_for(lambda: registry._lease_lost)
-        fenced = _fenced_restart_reason(
-            _RESTART_REASON.removeprefix("epoch 1: ") + cannot_start
-        )
+        fenced = _fenced_restart_reason(cannot_start)
         status, reason, ready = _server_owner_health(agent)
         assert (status, ready) == ("self_fenced", False)
         assert fenced.match(reason), reason
@@ -2582,19 +2602,19 @@ async def test_a_lapse_the_heartbeat_finds_first_names_its_failed_renewal(
         failures = [started for started, ok in attempts if not ok]
         assert failures and min(failures) >= last.started
         assert heartbeat.launches == 1
-        assert lapse.over.reason.endswith(
-            "the heartbeat's next attempt began a lease or more after its last "
-            "accepted renewal, so it renewed nothing; its last renewal failed "
-            "(ConnectionError)"
+        assert re.fullmatch(
+            _M2_LAPSE + re.escape("; its last renewal failed (ConnectionError)"),
+            lapse.over.reason,
         ), lapse.over.reason
 
         registry._observe_owner_heartbeat()
         assert len(registry.fences) == 1
         reason = registry.owner_fence_reason
         assert reason.startswith("epoch 1: owner lease not renewed for "), reason
-        assert (
-            "so it renewed nothing; its last renewal failed (ConnectionError); "
-        ) in reason, reason
+        assert re.search(
+            "; " + _M2_CAUSE + re.escape("; its last renewal failed (ConnectionError); "),
+            reason,
+        ), reason
         with pytest.raises(InvocationSelfFencedError):
             await asyncio.wait_for(turn, timeout=10)
     finally:

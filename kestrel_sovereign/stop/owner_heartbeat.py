@@ -59,14 +59,17 @@ one phase at a time, each lasting until the next is entered: ``open`` from the
 start of an attempt that opens its connections, then the phases its renewal
 enters (:meth:`OwnerHeartbeat.enter_phase`). On SQLite those are ``slot_wait``
 until ``BEGIN IMMEDIATE`` returns with the lease file's writer slot,
-``write``, ``commit`` and then ``inventory``, the read of the owner's
+``write``, ``commit``, ``clock``, the one read of the lease store's clock
+after the statement, and then ``inventory``, the read of the owner's
 generations after the lease statement committed. On PostgreSQL the renewal
 names ``open`` until its transaction holds a connection: the heartbeat's pool
 connects only when a transaction first asks it for a connection, and connects
 again after losing one. Then ``write`` (a wait for the lease row's lock is
-inside it), ``commit`` and ``inventory``. A fence reason names the phase the
-attempt in flight is in and how long it has been in it, and an attempt that
-takes a quarter of the lease or more logs every phase's duration once it
+inside it), ``commit``, ``clock`` and ``inventory``. A renewal that changed no
+row reads its row back in ``commit`` and then, when it found the row ended or
+missing, reads the clock in ``clock`` (#4300). A fence reason names the phase
+the attempt in flight is in and how long it has been in it, and an attempt
+that takes a quarter of the lease or more logs every phase's duration once it
 finishes.
 
 An identity's lease can be over (#4280): declared ended by a peer, its row
@@ -74,7 +77,10 @@ missing, or lapsed, when the heartbeat's next attempt begins a lease or more
 after the identity's last accepted renewal. None of these is a failure or
 control. The heartbeat issues nothing further for that identity, publishes the
 outcome for the registry to fence on, and keeps running for the next identity.
-What the heartbeat knows of each identity (its newest accepted renewal, and
+A lapse names where the lease went, from the identity's last accepted renewal
+(#4300): that renewal took the lease or more, named with the phase it spent
+longest in, or it finished on time and the gap came after it. What the
+heartbeat knows of each identity (its newest accepted renewal, and
 whether its lease is over) is kept on the heartbeat, not on its thread, so a
 restarted thread keeps it.
 """
@@ -109,8 +115,18 @@ PHASE_SLOT_WAIT = "slot_wait"
 PHASE_WRITE = "write"
 PHASE_INVENTORY = "inventory"
 PHASE_COMMIT = "commit"
+# The one read of the lease store's clock a renewal takes after its statement
+# (#4300), so a read that hangs is not named as the commit before it.
+PHASE_CLOCK = "clock"
 RENEWAL_PHASES = frozenset(
-    {PHASE_OPEN, PHASE_SLOT_WAIT, PHASE_WRITE, PHASE_INVENTORY, PHASE_COMMIT}
+    {
+        PHASE_OPEN,
+        PHASE_SLOT_WAIT,
+        PHASE_WRITE,
+        PHASE_INVENTORY,
+        PHASE_COMMIT,
+        PHASE_CLOCK,
+    }
 )
 
 # A finished attempt that took this fraction of the lease or more logs a
@@ -246,11 +262,15 @@ class OwnerLeaseOver:
     """A renewal attempt that found its owner identity's lease over (#4280).
 
     ``outcome`` is :data:`LEASE_ENDED`, :data:`LEASE_MISSING` or
-    :data:`LEASE_LAPSED`; ``reason`` is the fence reason it gives.
+    :data:`LEASE_LAPSED`; ``reason`` is the fence reason it gives. ``clock``
+    is the lease store's clock reading a renewal that changed no row took
+    after its read-back (#4300), so the fence can name how far the clocks
+    moved up to it; ``None`` when it took none, as a lapse never does.
     """
 
     outcome: str
     reason: str
+    clock: Any = None
 
     def __post_init__(self) -> None:
         if self.outcome not in LEASE_OVER_OUTCOMES:
@@ -736,7 +756,8 @@ class OwnerHeartbeat:
                         f"{started - accepted.started:.1f} s (lease is "
                         f"{self._lease_seconds:.1f} s): the heartbeat's next "
                         "attempt began a lease or more after its last "
-                        "accepted renewal, so it renewed nothing"
+                        "accepted renewal, so it renewed nothing; "
+                        + _lapse_cause(accepted, started, self._lease_seconds)
                     )
                     if failed is not None:
                         reason += f"; its last renewal failed ({failed})"
@@ -863,6 +884,36 @@ class OwnerHeartbeat:
         )
 
 
+def _lapse_cause(accepted: OwnerRenewal, started: float, lease: float) -> str:
+    """Where a lapsed identity's lease went, from its last accepted renewal.
+
+    ``accepted`` is that renewal, kept per identity on the heartbeat with
+    each phase it entered and the seconds it spent there; ``started`` is when
+    the attempt that found the lapse began. A renewal that took the lease or more is named as slow, with the
+    phase it spent longest in. Otherwise it finished on time and the gap came
+    after it, which is named with its length. The longest phase is named too
+    once the renewal took a quarter lease or more, as a slow renewal's
+    warning does (#4300). Built from this record only, never from
+    :meth:`OwnerHeartbeat.describe`, which reads the thread as it is now.
+    """
+
+    took = accepted.finished - accepted.started
+    spent = ""
+    if accepted.phases and took >= lease * _SLOW_RENEWAL_LEASE_FRACTION:
+        name, seconds = max(accepted.phases, key=lambda entry: entry[1])
+        spent = f", {seconds:.1f} s of it in {name}"
+    if took >= lease:
+        return (
+            f"its last accepted renewal took {took:.1f} s{spent}, so the lease "
+            "ran out inside it"
+        )
+    return (
+        f"its last accepted renewal finished on time, taking {took:.1f} "
+        f"s{spent}, and the gap came after it: the next attempt began "
+        f"{started - accepted.finished:.1f} s after it finished"
+    )
+
+
 def _log_over(renewal: OwnerRenewal) -> None:
     """Log, once per identity, that its lease is over and why."""
 
@@ -901,6 +952,7 @@ __all__ = [
     "LEASE_ENDED",
     "LEASE_LAPSED",
     "LEASE_MISSING",
+    "PHASE_CLOCK",
     "PHASE_COMMIT",
     "PHASE_INVENTORY",
     "PHASE_OPEN",

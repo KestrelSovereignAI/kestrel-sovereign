@@ -12,6 +12,7 @@ unless it is marked SQLite.
 """
 
 import asyncio
+import logging
 import os
 import re
 import sqlite3
@@ -27,6 +28,7 @@ from uuid import uuid4
 import pytest
 
 from kestrel_sovereign.agent.invocation import InvocationSelfFencedError
+from kestrel_sovereign.execution_custody import ExecutionCommitOutcomeError
 from kestrel_sovereign.host_features.storage import (
     prepare_host_database,
     stop_owner_lease_database_path,
@@ -45,6 +47,8 @@ from kestrel_sovereign.stop.owner_heartbeat import (
     LEASE_ENDED,
     LEASE_LAPSED,
     LEASE_MISSING,
+    PHASE_CLOCK,
+    PHASE_WRITE,
     THREAD_NAME,
     OwnerHeartbeat,
     OwnerLeaseOver,
@@ -60,6 +64,7 @@ from kestrel_sovereign.storage.database_clock import (
 )
 from tests.unit.test_distributed_stop_invocations import (
     _HEALTHY_LEASE_SECONDS,
+    _HeartbeatThreadGate,
     _PublishOverGate,
     _RenewalGate,
     _ReplicaAgent,
@@ -84,6 +89,13 @@ _PROMPT_LEASE = 2.0
 _GAPS = (
     r"between the last two observed renewals the wall clock moved "
     r"([+-][0-9.]+) s and the monotonic clock ([+-][0-9.]+) s"
+)
+# A renewal that changed no row reads the clocks after its read-back, and its
+# fence names the gaps from the last observed renewal to it (#4300).
+_DECLINED_GAPS = (
+    r"between the last observed renewal and the renewal that changed no row "
+    r"the wall clock moved ([+-][0-9.]+) s and the monotonic clock "
+    r"([+-][0-9.]+) s"
 )
 
 
@@ -729,8 +741,13 @@ async def test_s2b_a_committed_declaration_fences_the_owner_at_its_next_renewal(
 
     assert fenced_at - declared_at < _PROMPT
     assert _fence_reason(registry).startswith("owner lease was declared ended")
-    assert re.search(_GAPS, _fence_reason(registry))
-    assert registry._heartbeat.lease_over(owner_id).over.outcome == LEASE_ENDED
+    # The gaps run to the renewal that changed no row, which read the clocks
+    # after its read-back (#4300).
+    assert re.search(_DECLINED_GAPS + "$", _fence_reason(registry)), (
+        _fence_reason(registry)
+    )
+    over = registry._heartbeat.lease_over(owner_id).over
+    assert over.outcome == LEASE_ENDED and over.clock is not None
     # Its renewal changed nothing: the row is as the declaration left it.
     row = await peer.lease.read(owner_id)
     assert row.ended and row.renewed_at == row.ended_at
@@ -1132,8 +1149,16 @@ async def test_s9_a_wall_clock_jump_with_a_stop_declaring_first_fences_as_declar
         with pytest.raises(InvocationSelfFencedError):
             await asyncio.wait_for(turn, timeout=10)
         assert registry.fences[0][0] - opened_at < _PROMPT
-        assert _fence_reason(registry).startswith("owner lease was declared ended")
-        assert re.search(_GAPS, _fence_reason(registry))
+        reason = _fence_reason(registry)
+        assert reason.startswith("owner lease was declared ended"), reason
+        # The jump is named (#4300): the renewal that changed no row read the
+        # clocks after its read-back, and the gaps run from the last renewal
+        # before the jump to it. Before #4300 they were the two renewals
+        # before the jump, with no discontinuity.
+        gaps = re.search(_DECLINED_GAPS + ": clock discontinuity$", reason)
+        assert gaps is not None, reason
+        assert float(gaps.group(1)) >= 5.0, reason
+        assert registry._heartbeat.lease_over(owner_id).over.clock is not None
         # Nothing put the generation back.
         assert await _row_owner(
             database, generation_id, "stop_active_invocations"
@@ -1593,8 +1618,11 @@ async def test_s16b_a_deleted_lease_row_is_missing_and_never_recreated(stop_data
     await asyncio.sleep(25 * _POLL)
 
     assert _fence_reason(registry).startswith("owner lease row is missing")
-    assert re.search(_GAPS, _fence_reason(registry)), _fence_reason(registry)
-    assert registry._heartbeat.lease_over(owner_id).over.outcome == LEASE_MISSING
+    assert re.search(_DECLINED_GAPS + "$", _fence_reason(registry)), (
+        _fence_reason(registry)
+    )
+    over = registry._heartbeat.lease_over(owner_id).over
+    assert over.outcome == LEASE_MISSING and over.clock is not None
     assert await store.lease.read(owner_id) is None
 
 
@@ -2146,3 +2174,682 @@ async def test_x2_the_opener_a_sqlite_store_names_is_exported_by_the_stop_packag
     await store.ensure_schema()
     assert store.lease_db is not database
     assert await store.lease.read("no-such-owner") is None
+
+
+# --------------------------------------------------------------------------
+# #4300: what a fence reason says about why. Every owner below still fences;
+# only what the reason names changes.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    "found", ["ended", "missing", "read_back_failed", "clock_read_failed"]
+)
+async def test_4300_a_declined_renewal_reads_the_clock_once_after_its_read_back(
+    stop_database, monkeypatch, found
+):
+    """M3 as #4300 changes it: a renewal that changed no row is followed by
+    one read-back and, when that read-back found the row ended or missing,
+    one read of the lease store's clock, in that order, and no other read of
+    either. A failed read-back takes no clock reading and says so; so does a
+    reading that failed. The reading is carried on the outcome for the
+    fence."""
+
+    _database, store = await stop_database.store()
+    owner_id, _generation_id = await _lease_owner_with_generation(store, stale=False)
+    if found == "missing":
+        await store.lease_db.execute(
+            "DELETE FROM stop_owner_leases WHERE owner_id = ?", (owner_id,)
+        )
+    else:
+        await store.lease_db.execute(
+            "UPDATE stop_owner_leases SET ended_at = renewed_at WHERE owner_id = ?",
+            (owner_id,),
+        )
+    calls: list[str] = []
+    read = StopOwnerLeaseStore.read
+    read_clock = invocation_module.database_clock
+
+    async def read_back(lease, owner):
+        calls.append("read-back")
+        if found == "read_back_failed":
+            raise ConnectionError("read-back unavailable")
+        return await read(lease, owner)
+
+    async def clock(database):
+        calls.append("clock")
+        if found == "clock_read_failed":
+            raise ConnectionError("clock unavailable")
+        return await read_clock(database)
+
+    monkeypatch.setattr(StopOwnerLeaseStore, "read", read_back)
+    before = await read_clock(store.lease_db)
+    monkeypatch.setattr(invocation_module, "database_clock", clock)
+
+    over = await store.poll_owner(owner_id, insert=False)
+
+    assert isinstance(over, OwnerLeaseOver)
+    if found == "read_back_failed":
+        assert calls == ["read-back"]
+        assert over.reason == (
+            "owner lease was declared ended: its renewal changed no row and the "
+            "read-back failed (ConnectionError), so it took no clock reading"
+        )
+        assert over.outcome == LEASE_ENDED and over.clock is None
+        return
+    assert calls == ["read-back", "clock"]
+    declared = (
+        "owner lease row is missing: its renewal changed no row and found no "
+        "lease row"
+        if found == "missing"
+        else "owner lease was declared ended: its renewal changed no row and the "
+        "lease row has ended_at set"
+    )
+    assert over.outcome == (LEASE_MISSING if found == "missing" else LEASE_ENDED)
+    if found == "clock_read_failed":
+        assert over.clock is None
+        assert over.reason == (
+            f"{declared}; its clock read failed (ConnectionError), so it took no "
+            "clock reading"
+        )
+        return
+    assert over.reason == declared
+    assert over.clock is not None
+    # Read on the lease store's clock during the attempt.
+    after = await read_clock(store.lease_db)
+    assert before <= over.clock.database_now <= after
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_4300_a_declared_ended_fence_whose_read_back_failed_says_no_clock_reading(
+    stop_database, monkeypatch
+):
+    """A Stop declares the owner ended and the owner's read-back of its
+    declined renewal fails: the fence says it took no clock reading, and the
+    gaps it names are labelled as the last two observed renewals', never as
+    reaching the renewal that changed no row (#4300)."""
+
+    failing = threading.Event()
+    read = StopOwnerLeaseStore.read
+
+    async def read_back(lease, owner):
+        # Only the heartbeat's declined renewal reads a lease row on its
+        # thread; the test's own reads run on the test's thread.
+        if failing.is_set() and threading.current_thread().name == THREAD_NAME:
+            raise ConnectionError("read-back unavailable")
+        return await read(lease, owner)
+
+    monkeypatch.setattr(StopOwnerLeaseStore, "read", read_back)
+    _database, store, registry, agent, turn, _generation_id = await _turning_owner(
+        stop_database, lease=_PROMPT_LEASE
+    )
+    owner_id = registry._owner_id
+    try:
+        # Set first, so the first renewal declined is the one that fails.
+        failing.set()
+        await store.lease_db.execute(
+            "UPDATE stop_owner_leases SET ended_at = renewed_at WHERE owner_id = ?",
+            (owner_id,),
+        )
+        with pytest.raises(InvocationSelfFencedError):
+            await asyncio.wait_for(turn, timeout=10)
+
+        reason = _fence_reason(registry)
+        assert re.fullmatch(
+            re.escape(
+                "owner lease was declared ended: its renewal changed no row and "
+                "the read-back failed (ConnectionError), so it took no clock "
+                "reading; "
+            )
+            + _GAPS
+            + "(: clock discontinuity)?",
+            reason,
+        ), reason
+        over = registry._heartbeat.lease_over(owner_id).over
+        assert over.outcome == LEASE_ENDED and over.clock is None
+    finally:
+        failing.clear()
+        await _finish(agent, turn)
+
+
+def _lapsing_heartbeat(renew, *, interval: float, lease: float) -> OwnerHeartbeat:
+    """A heartbeat over ``renew``, with no database, on ``lease``."""
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def no_database():
+        yield None
+
+    return OwnerHeartbeat(
+        no_database, renew, interval_seconds=interval, lease_seconds=lease
+    )
+
+
+def _describe_calls_on_the_heartbeat_thread(monkeypatch) -> list[float]:
+    """Record every ``describe()`` the heartbeat thread itself makes.
+
+    The lapse reason must not come from it (#4300): ``_launch`` assigns the
+    new thread only after ``thread.start()``, so a restarted thread's first
+    attempt could still read the previous, exited thread there.
+    """
+
+    calls: list[float] = []
+    describe = OwnerHeartbeat.describe
+
+    def recording(heartbeat, now, lease_seconds):
+        if threading.current_thread().name == THREAD_NAME:
+            calls.append(now)
+        return describe(heartbeat, now, lease_seconds)
+
+    monkeypatch.setattr(OwnerHeartbeat, "describe", recording)
+    return calls
+
+
+_M2_LAPSE = (
+    "owner lease not renewed for {lapsed:.1f} s (lease is {lease:.1f} s): the "
+    "heartbeat's next attempt began a lease or more after its last accepted "
+    "renewal, so it renewed nothing; "
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_4300_a_lapse_names_a_slow_last_accepted_renewal_and_its_phase(
+    monkeypatch,
+):
+    """An idle owner's last accepted renewal takes more than a lease, most of
+    it in ``write``; the next attempt finds the identity lapsed (M2). The
+    lapse names that renewal as slow, with the phase it spent longest in,
+    read from the record the heartbeat keeps of it (#4300). Before #4300 the
+    phases were only in a separate slow-renewal warning."""
+
+    describes = _describe_calls_on_the_heartbeat_thread(monkeypatch)
+    slow = threading.Event()
+    slow.set()
+    heartbeat: OwnerHeartbeat | None = None
+
+    async def renew(_databases, owner_id):
+        if slow.is_set():
+            slow.clear()
+            heartbeat.enter_phase(PHASE_WRITE)
+            await asyncio.sleep(_LEASE + 0.1)
+        return ("inventory", owner_id)
+
+    heartbeat = _lapsing_heartbeat(renew, interval=_POLL, lease=_LEASE)
+    heartbeat.start("slow-owner")
+    try:
+        await _wait_for(lambda: heartbeat.lease_over("slow-owner") is not None)
+        lapse = heartbeat.lease_over("slow-owner")
+        accepted = heartbeat.latest_accepted("slow-owner")
+
+        took = accepted.finished - accepted.started
+        assert took >= _LEASE
+        phase, spent = max(accepted.phases, key=lambda entry: entry[1])
+        assert phase == PHASE_WRITE
+        assert lapse.over.outcome == LEASE_LAPSED
+        assert lapse.over.reason == _M2_LAPSE.format(
+            lapsed=lapse.started - accepted.started, lease=_LEASE
+        ) + (
+            f"its last accepted renewal took {took:.1f} s, {spent:.1f} s of it "
+            "in write, so the lease ran out inside it"
+        )
+        assert describes == []
+    finally:
+        assert await heartbeat.stop(timeout=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_4300_a_lapse_after_an_on_time_renewal_names_the_gap_after_it(
+    monkeypatch,
+):
+    """The last accepted renewal finishes at once, and the heartbeat's next
+    attempt begins more than a lease later (its interval here is longer than
+    the lease, as a paused thread's would be). The lapse says that renewal
+    finished on time and the gap came after it, naming the gap (#4300)."""
+
+    describes = _describe_calls_on_the_heartbeat_thread(monkeypatch)
+    # Long enough that a renewal doing nothing never takes a quarter of it,
+    # which would add its longest phase to the reason.
+    lease = _PROMPT_LEASE
+
+    async def renew(_databases, owner_id):
+        return ("inventory", owner_id)
+
+    heartbeat = _lapsing_heartbeat(renew, interval=lease + 0.1, lease=lease)
+    heartbeat.start("paused-owner")
+    try:
+        await _wait_for(lambda: heartbeat.lease_over("paused-owner") is not None)
+        lapse = heartbeat.lease_over("paused-owner")
+        accepted = heartbeat.latest_accepted("paused-owner")
+
+        took = accepted.finished - accepted.started
+        gap = lapse.started - accepted.finished
+        assert took < lease / 4
+        assert gap >= lease - took
+        assert lapse.over.outcome == LEASE_LAPSED
+        assert lapse.over.reason == _M2_LAPSE.format(
+            lapsed=lapse.started - accepted.started, lease=lease
+        ) + (
+            f"its last accepted renewal finished on time, taking {took:.1f} s, "
+            f"and the gap came after it: the next attempt began {gap:.1f} s "
+            "after it finished"
+        )
+        assert describes == []
+    finally:
+        assert await heartbeat.stop(timeout=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_4300_a_generation_removed_under_a_healthy_owner_fences_as_lost(
+    stop_database,
+):
+    """A generation's row is removed while the heartbeat renews on time and
+    nothing on the loop observes it for more than a lease, as a blocked loop
+    would (S12's setup). The removed generation keeps the basis it had, a
+    lease old by then, but the owner's heartbeat had just renewed: the fence
+    names the generation lost, not a lapse whose own reason says the last
+    renewal finished a moment ago (#4300). A row removed by anything else,
+    such as a reaper from before #4280, fences the same way."""
+
+    # A lease long enough that the heartbeat, renewing every poll, stays
+    # well inside it on a loaded runner.
+    lease = _PROMPT_LEASE
+    database, _store, registry, agent, turn, generation_id = await _turning_owner(
+        stop_database, lease=lease
+    )
+    heartbeat = registry._heartbeat
+    owner_id = registry._owner_id
+    try:
+        # From here only this test's own call observes the heartbeat.
+        await _stop_relay(registry)
+        basis = registry._renewed_at[generation_id]
+        await database.execute(
+            "DELETE FROM stop_active_invocations WHERE generation_id = ?",
+            (generation_id,),
+        )
+        removed_at = time.monotonic()
+        await _wait_for(
+            lambda: time.monotonic() - basis >= lease + _POLL
+            and heartbeat.latest_accepted(owner_id).started > removed_at
+        )
+        last = heartbeat.latest_accepted(owner_id)
+        # A healthy owner: renewed within the lease, its lease not over, and
+        # its newest inventory without the removed row.
+        assert generation_id not in last.poll.live_generation_ids
+        assert time.monotonic() - last.started < lease
+        assert heartbeat.lease_over(owner_id) is None
+        assert registry.fences == [], _no_fence(registry)
+
+        registry._observe_owner_heartbeat()
+
+        assert len(registry.fences) == 1, registry.fences
+        reason = _fence_reason(registry)
+        assert reason.startswith(
+            "durable generation was lost: the owner heartbeat's renewal found "
+            "it removed; "
+        ), reason
+        assert re.search(_GAPS + "(: clock discontinuity)?$", reason), reason
+        with pytest.raises(InvocationSelfFencedError):
+            await asyncio.wait_for(turn, timeout=10)
+    finally:
+        await _finish(agent, turn)
+
+
+# --------------------------------------------------------------------------
+# #4300, from Nellie's review ar-4336-1 (P2-1 to P2-3). Diagnostics only:
+# what an attempt and a fence say, never whether the owner fences.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("raised_by", ["clock_read", "read_back"])
+async def test_4300_control_raised_after_a_declined_renewal_is_terminal_control(
+    stop_database, monkeypatch, raised_by
+):
+    """A renewal that changed no row reads its row back, and the read-back,
+    or the clock read after it, raises execution control (P2-1). That is
+    control, as from the lease statement (#3889), never a clock read or
+    read-back that failed: the identity's lease is not published as over.
+    The heartbeat keeps the exception on the attempt and renews nothing more,
+    for that identity or the next, so ownership is not re-established; the
+    registry retains it as terminal control and fences on it, and both the
+    fence reason and the heartbeat's own state name it."""
+
+    raised: list[BaseException] = []
+    read_back = threading.Event()
+    read = StopOwnerLeaseStore.read
+    read_clock = invocation_module.database_clock
+
+    def raise_control_once():
+        if not raised:
+            raised.append(ExecutionCommitOutcomeError("unknown"))
+            raise raised[-1]
+
+    async def reading_back(lease, owner):
+        # Only a declined renewal reads a lease row on the heartbeat's thread.
+        if threading.current_thread().name == THREAD_NAME:
+            read_back.set()
+            if raised_by == "read_back":
+                raise_control_once()
+        return await read(lease, owner)
+
+    async def clock(database):
+        if (
+            raised_by == "clock_read"
+            and read_back.is_set()
+            and threading.current_thread().name == THREAD_NAME
+        ):
+            raise_control_once()
+        return await read_clock(database)
+
+    attempts: list[str] = []
+
+    async def counting(original, store, owner_id, **kwargs):
+        attempts.append(owner_id)
+        return await original(store, owner_id, **kwargs)
+
+    monkeypatch.setattr(StopOwnerLeaseStore, "read", reading_back)
+    monkeypatch.setattr(invocation_module, "database_clock", clock)
+    _patch_heartbeat_renewal(monkeypatch, counting)
+    # Not the fixture's registry: this one's close raises the control, which
+    # the test asserts, so the fixture must not close it again.
+    _database, store = await stop_database.store()
+    registry = DistributedInvocationRegistry(
+        store, poll_seconds=_POLL, owner_lease_seconds=_PROMPT_LEASE
+    )
+    _record_fences(registry)
+    registry.start()
+    heartbeat = registry._heartbeat
+    owner_id = registry._owner_id
+    closed = False
+    try:
+        await _wait_for(lambda: heartbeat.latest_accepted(owner_id) is not None)
+        await store.lease_db.execute(
+            "UPDATE stop_owner_leases SET ended_at = renewed_at WHERE owner_id = ?",
+            (owner_id,),
+        )
+        await _wait_for(lambda: registry._lease_lost)
+
+        (control,) = raised
+        latest = heartbeat.latest()
+        assert latest.owner_id == owner_id
+        assert latest.control is control
+        assert latest.failure == "ExecutionCommitOutcomeError"
+        # Never published as over: it is not an ended lease whose clock read
+        # or read-back failed.
+        assert latest.over is None and heartbeat.lease_over(owner_id) is None
+        assert registry._terminal_control is control
+        assert registry.owner_lifecycle_status == "self_fenced"
+        assert len(registry.fences) == 1, registry.fences
+        assert _fence_reason(registry).startswith(
+            "original execution control retained by Stop settlement; "
+        ), _fence_reason(registry)
+        assert registry.owner_fence_reason.startswith(
+            "epoch 1: original execution control retained by Stop settlement; "
+        ), registry.owner_fence_reason
+        assert heartbeat.describe(time.monotonic(), _PROMPT_LEASE) == (
+            "its last renewal raised execution control "
+            "(ExecutionCommitOutcomeError), which is never retried"
+        )
+
+        # The heartbeat halts: no attempt for that identity or the candidate
+        # it was pointed at, so ownership is not re-established.
+        made = len(attempts)
+        await asyncio.sleep(25 * _POLL)
+        assert len(attempts) == made
+        assert heartbeat.latest() is latest
+        assert heartbeat.latest_accepted(registry._candidate_owner_id) is None
+        assert registry._owner_id == owner_id and registry._lease_lost
+
+        later = _ReplicaAgent(f"did:test:later-{_suffix()}")
+        with pytest.raises(ExecutionCommitOutcomeError) as refused:
+            await registry.register(later, "later-turn", 1)
+        assert refused.value is control
+
+        closed = True
+        with pytest.raises(ExecutionCommitOutcomeError) as at_close:
+            await registry.close()
+        assert at_close.value is control
+        assert not heartbeat.alive
+    finally:
+        if not closed:
+            try:
+                await registry.close()
+            except ExecutionCommitOutcomeError:
+                pass
+
+
+class _ClockReadGate(_HeartbeatThreadGate):
+    """Hold the owner heartbeat's next read of the lease store's clock.
+
+    Once :meth:`arm` is called, the next clock read on the heartbeat's thread
+    waits at the gate, inside the renewal's ``clock`` phase, until the test
+    opens it. With ``after_read_back`` only a read that follows a read-back
+    is held: the clock read of a renewal that changed no row.
+    """
+
+    def __init__(self, monkeypatch, *, after_read_back: bool):
+        super().__init__("clock gate", "the renewal's clock read")
+        self._armed = threading.Event()
+        self._read_back = threading.Event()
+        read = StopOwnerLeaseStore.read
+        read_clock = invocation_module.database_clock
+
+        async def reading_back(lease, owner):
+            if threading.current_thread().name == THREAD_NAME:
+                self._read_back.set()
+            return await read(lease, owner)
+
+        async def clock(database):
+            if (
+                threading.current_thread().name == THREAD_NAME
+                and self._armed.is_set()
+                and (self._read_back.is_set() or not after_read_back)
+            ):
+                self._armed.clear()
+                self.wait_if_held()
+            return await read_clock(database)
+
+        monkeypatch.setattr(StopOwnerLeaseStore, "read", reading_back)
+        monkeypatch.setattr(invocation_module, "database_clock", clock)
+
+    def arm(self) -> None:
+        self.hold()
+        self._armed.set()
+
+
+# What ``describe()`` says of an attempt held in its clock read.
+_IN_CLOCK = (
+    r"its renewal has been in flight for [0-9.]+ s, ([0-9.]+) s of it in "
+    + PHASE_CLOCK
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("renewal", ["declined", "accepted"])
+async def test_4300_a_held_clock_read_is_named_in_its_own_phase(
+    stop_database, monkeypatch, caplog, renewal
+):
+    """A renewal's clock read hangs past the lease with a generation in
+    flight (P2-2). The attempt is named as in ``clock``, not in the
+    ``commit`` before it: by ``describe()``, in the lapse fence's reason, and,
+    once it finishes, in the slow-renewal warning's phases. ``declined`` is
+    the read a renewal that changed no row takes after its read-back (#4300);
+    ``accepted`` is the read after the statement (#4280, M1), the same read
+    on the same connection. Before this fix both were counted in
+    ``commit``."""
+
+    caplog.set_level(logging.WARNING, logger="kestrel_sovereign.stop.owner_heartbeat")
+    declined = renewal == "declined"
+    gate = _ClockReadGate(monkeypatch, after_read_back=declined)
+    _database, store, registry, agent, turn, _generation_id = await _turning_owner(
+        stop_database
+    )
+    heartbeat = registry._heartbeat
+    owner_id = registry._owner_id
+    try:
+        # From here only this test's own call observes, so the lapse is
+        # judged once the attempt is in its clock read: a relay could judge
+        # it first, while a loaded runner held the attempt in ``commit``.
+        await _stop_relay(registry)
+        gate.arm()
+        if declined:
+            await store.lease_db.execute(
+                "UPDATE stop_owner_leases SET ended_at = renewed_at "
+                "WHERE owner_id = ?",
+                (owner_id,),
+            )
+        assert await asyncio.to_thread(gate.parked.wait, 10), (
+            "no clock read reached the clock gate within 10 s"
+        )
+        # The held attempt has not finished: the newest accepted renewal is
+        # the one before it, and the generation's lease runs from it at the
+        # latest (its basis is an accepted renewal's start, #4280 M5).
+        last = heartbeat.latest_accepted(owner_id)
+        assert registry._oldest_lease_renewal() <= last.started
+        await _wait_for(lambda: time.monotonic() - last.started >= _LEASE + _POLL)
+        assert registry.fences == [], _no_fence(registry)
+
+        # The registry fences on the lapse, naming the clock read.
+        registry._observe_owner_heartbeat()
+        assert len(registry.fences) == 1, registry.fences
+        reason = _fence_reason(registry)
+        assert re.match(
+            r"owner lease not renewed for [0-9.]+ s \(lease is [0-9.]+ s\): "
+            + _IN_CLOCK
+            + "; ",
+            reason,
+        ), reason
+        with pytest.raises(InvocationSelfFencedError):
+            await asyncio.wait_for(turn, timeout=10)
+
+        # Held a lease and more, it is still named as in clock.
+        await asyncio.sleep(_LEASE + _SLACK)
+        described = heartbeat.describe(time.monotonic(), _LEASE)
+        in_clock = re.fullmatch(_IN_CLOCK, described)
+        assert in_clock is not None, described
+        assert float(in_clock.group(1)) >= _LEASE, described
+        gate.open()
+
+        # Once it finishes, its warning puts that time in clock, after
+        # commit: before the inventory, or last for a declined renewal.
+        phases = re.compile(
+            r"Its phases: (?:slot_wait|open) [0-9.]+ s, write [0-9.]+ s, "
+            r"commit [0-9.]+ s, clock ([0-9.]+) s"
+            + ("$" if declined else r", inventory [0-9.]+ s$")
+        )
+
+        def warned_a_lease_in_clock() -> bool:
+            return any(
+                (match := phases.search(record.getMessage())) is not None
+                and float(match.group(1)) >= _LEASE
+                for record in caplog.records
+                if record.getMessage().startswith(
+                    "Distributed Stop owner renewal was slow"
+                )
+            )
+
+        await _wait_for(warned_a_lease_in_clock)
+        if declined:
+            over = heartbeat.lease_over(owner_id)
+            assert over is not None and over.over.outcome == LEASE_ENDED
+            assert over.over.clock is not None
+            assert over.phases[-1][0] == PHASE_CLOCK
+        else:
+            # The fence pointed the heartbeat at a fresh identity while the
+            # attempt was held, so the held attempt is the owner's newest.
+            accepted = heartbeat.latest_accepted(owner_id)
+            assert accepted is not last
+            assert [name for name, _seconds in accepted.phases][-2:] == [
+                PHASE_CLOCK,
+                "inventory",
+            ]
+    finally:
+        gate.release()
+        await _finish(agent, turn)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("registry_state", ["fenced", "unfenced"])
+async def test_4300_an_over_outcome_about_another_identity_leaves_the_clock_state(
+    stop_database, monkeypatch, registry_state
+):
+    """The current owner's row goes missing: its over outcome folds in its
+    newest accepted renewal, which nothing on the loop had observed, and
+    fences. The heartbeat then renews the candidate identity the registry
+    will be re-established under, and that row goes missing too. That
+    outcome is not about the current owner, so it fences nothing, and it
+    leaves the registry's clock state as it was (P2-3): before this fix the
+    newest accepted renewal, the candidate's, was folded in before the check
+    that the outcome was about the current owner.
+
+    ``fenced`` observes it as it arrives, on the fenced registry. A fenced
+    registry returns before it compares owners, so ``unfenced`` observes it
+    with the registry marked unfenced first, which pins the owner check
+    itself. That state is set directly: one heartbeat thread cannot produce
+    it, since it renews a candidate only while the registry is fenced, and
+    never renews an identity again once a newer one has been renewed."""
+
+    _database, store, registry = await stop_database.owner(lease=_PROMPT_LEASE)
+    await _wait_for(lambda: registry._clock_gaps is not None)
+    # From here only this test's own calls observe the heartbeat.
+    await _stop_relay(registry)
+    heartbeat = registry._heartbeat
+    owner_id = registry._owner_id
+    folded = registry._clock_renewal
+    await _wait_for(lambda: heartbeat.latest_accepted(owner_id) is not folded)
+    await store.lease_db.execute(
+        "DELETE FROM stop_owner_leases WHERE owner_id = ?", (owner_id,)
+    )
+    await _wait_for(lambda: heartbeat.lease_over(owner_id) is not None)
+    newest = heartbeat.latest_accepted(owner_id)
+
+    # The current owner's outcome: folded, then fenced.
+    registry._observe_owner_heartbeat()
+
+    assert len(registry.fences) == 1, registry.fences
+    assert _fence_reason(registry).startswith("owner lease row is missing"), (
+        _fence_reason(registry)
+    )
+    assert registry._clock_renewal is newest
+    candidate = registry._candidate_owner_id
+    assert candidate != owner_id
+
+    await _wait_for(lambda: heartbeat.latest_accepted(candidate) is not None)
+    await store.lease_db.execute(
+        "DELETE FROM stop_owner_leases WHERE owner_id = ?", (candidate,)
+    )
+    await _wait_for(lambda: heartbeat.lease_over(candidate) is not None)
+    over = heartbeat.lease_over(candidate)
+    assert heartbeat.latest() is over
+    assert over.over.outcome == LEASE_MISSING and over.over.clock is not None
+    unfolded = heartbeat.latest_renewed()
+    assert unfolded.owner_id == candidate and unfolded is not newest
+    before = (
+        registry._clock_renewal,
+        registry._clock_reading,
+        registry._clock_gaps,
+    )
+    fence_reason = registry._fence_reason
+    if registry_state == "unfenced":
+        monkeypatch.setattr(registry, "_lease_lost", False)
+
+    # Another identity's outcome: nothing fences, nothing is folded.
+    assert registry._heartbeat_attempt() is over
+
+    assert registry._clock_renewal is before[0]
+    assert registry._clock_reading is before[1]
+    assert registry._clock_gaps is before[2]
+    assert len(registry.fences) == 1, registry.fences
+    assert registry._fence_reason == fence_reason
+    assert registry._owner_id == owner_id
+    assert registry._lease_lost is (registry_state == "fenced")
