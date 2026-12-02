@@ -387,6 +387,30 @@ otherwise — `IF NOT EXISTS` is satisfied by the name alone, which is unique pe
 database on SQLite and per schema on PostgreSQL, so a same-named index on
 another table would otherwise make the DDL a silent no-op.
 
+### Reporting a pending #4257 ownership repair
+
+`_init_schema` runs the one-time `ownership_4257_repair` on every database it
+opens, the host-features database included. A refused or failed attempt is
+logged at ERROR and boot continues with the repair pending. Two surfaces
+report it while its marker is missing (#4293):
+
+- **Health** (`check_ownership_repair`, kept in `health_log`) gives this
+  process's reason. A database error is named by its classes and SQLSTATE
+  only, such as `failed: QueryError from UniqueViolationError (SQLSTATE
+  23505)`: a PostgreSQL DETAIL line quotes the key's values, a `concept:` id
+  holds label text, and every agent on a shared database reads the same
+  check. The driver's text stays in the ERROR line. An adapter that cannot
+  say whether a transaction is open is refused on every start, so health
+  reports it as a failure, not a warning. A database the guard cannot
+  identify is recorded too, and its ERROR is logged once per process.
+- **Doctor** reports each agent database and the host-features database as
+  pending, without a reason: the reason lives only in the process that made
+  the attempt. Doctor is usually run while the host is down, so its warning
+  names the ERROR line to look for, `Ownership repair ownership_4257_repair
+  (#4257) is pending`, rather than health.
+
+This amends rv-4257-3, which had doctor report the reason as well.
+
 ## Retrieval Surfaces
 
 | Surface | Data | Search path |
