@@ -26,10 +26,12 @@ from pathlib import Path
 from kestrel_sdk.native_a2a.types import TaskState
 
 from kestrel_sdk.tools.base import AgentTool, ToolSchema, ToolParameter, ToolCategory
+from kestrel_sovereign.a2a.projections import embedded_json_value
 from kestrel_sovereign.features.model import ModelAgent
 from kestrel_sovereign.llm.service import LLMService
 from kestrel_sovereign.kestrel_agent import KestrelAgent
 from kestrel_sovereign.privacy import PrivacyMode
+from kestrel_sovereign.tools.effect_journal import ToolEffectJournalUnavailable
 from tests.integration.live_routes import (
     TEST_TIMEOUT_SECONDS,
     bounded_live_call,
@@ -335,25 +337,80 @@ async def test_task_manager_routes_command(kestrel_agent):
     assert skill_id == "list_models"
 
 
+_TOOL_EFFECT_CLAIMS = (
+    "SELECT operation_digest, claim_id, parent_claim_id, state FROM tool_effect_claims"
+)
+
+
+def _execute_list_models(agent):
+    return agent.task_manager.execute_skill(
+        agent_id="ModelAgent", skill_id="list_models", args={}, sync=True
+    )
+
+
 @pytest.mark.asyncio
 async def test_task_manager_execute_skill(kestrel_agent, usable_model_list, live_call_budget):
-    """Verify TaskManager can execute skills directly."""
+    """TaskManager runs a Feature skill inside a tool-effect turn and journals it.
+
+    Since #3999 a Feature skill runs only inside an open tool-effect turn.
+    ``drive_native`` opens one, as a real Agent request does (#4309).
+    """
+    database = kestrel_agent.tool_effect_store.database
+    claims_before = set(await database.fetchall(_TOOL_EFFECT_CLAIMS))
+
     task = await bounded_live_call(
-        kestrel_agent.task_manager.execute_skill(
-            agent_id="ModelAgent",
-            skill_id="list_models",
-            args={},
-            sync=True
-        ),
+        drive_native(kestrel_agent, lambda: _execute_list_models(kestrel_agent)),
         budget=live_call_budget,
         what="TaskManager execute_skill(ModelAgent, list_models)",
         waiting_on=describe_discovery_routes(kestrel_agent.llm_service),
     )
 
-    assert task is not None
+    # The skill ran: its task completed with the models it listed.
     assert task.status.state == TaskState.TASK_STATE_COMPLETED
-    assert task.artifacts is not None
-    assert len(task.artifacts) > 0
+    artifact, = task.artifacts
+    assert artifact.name == "list_models_result"
+    part, = artifact.parts
+    embedded, result = embedded_json_value(part)
+    assert embedded is True
+    assert result["success"] is True
+    assert isinstance(result["data"]["models"], list)
+    assert result["data"]["count"] > 0
+
+    # Its effect is journalled: the turn claimed exactly one top-level effect,
+    # which returned, and the turn's operation closed.
+    new_claims = set(await database.fetchall(_TOOL_EFFECT_CLAIMS)) - claims_before
+    assert len(new_claims) == 1, new_claims
+    (operation_digest, _claim_id, parent_claim_id, state), = new_claims
+    assert parent_claim_id is None
+    assert state == "RETURNED_OK"
+    assert await database.fetchone(
+        "SELECT state FROM tool_effect_operations WHERE operation_digest = ?",
+        (operation_digest,),
+    ) == ("CLOSED",)
+
+
+@pytest.mark.asyncio
+async def test_task_manager_execute_skill_refused_outside_a_tool_effect_turn(
+    kestrel_agent, live_call_budget
+):
+    """Outside a tool-effect turn a Feature skill is refused before it runs (#3999, #4309)."""
+    database = kestrel_agent.tool_effect_store.database
+    tasks = kestrel_agent.task_manager.task_store.backend
+    claims_before = set(await database.fetchall(_TOOL_EFFECT_CLAIMS))
+    tasks_before = set(await tasks.fetch_all("SELECT id FROM a2a_tasks"))
+
+    with pytest.raises(ToolEffectJournalUnavailable, match="tool_effect_attempt_unavailable"):
+        # Bounded: were the refusal gone, the skill would reach live routes.
+        await bounded_live_call(
+            _execute_list_models(kestrel_agent),
+            budget=live_call_budget,
+            what="TaskManager execute_skill(ModelAgent, list_models) outside a turn",
+            waiting_on=describe_discovery_routes(kestrel_agent.llm_service),
+        )
+
+    # Refused before admission: no task was created and no effect claimed.
+    assert set(await tasks.fetch_all("SELECT id FROM a2a_tasks")) == tasks_before
+    assert set(await database.fetchall(_TOOL_EFFECT_CLAIMS)) == claims_before
 
 
 # ============================================================================
