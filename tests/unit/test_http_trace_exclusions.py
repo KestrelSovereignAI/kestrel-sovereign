@@ -9,6 +9,8 @@ config against a local in-memory exporter; nothing is published.
 
 from __future__ import annotations
 
+import tomllib
+
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -167,6 +169,15 @@ async def test_no_setting_collects_a_credential_query(traced_app, path):
     assert await _traced_paths(app, exporter, "GET", path, params={"access_token": "x"}) == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/api/agents", "/phoenix/graphql"])
+async def test_no_setting_overrides_an_operator_exclusion(traced_app, monkeypatch, path):
+    app, exporter = traced_app
+    app.state.http_trace_settings = telemetry.HttpTraceSettings(status_polling=True, phoenix_proxy=True)
+    monkeypatch.setenv("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS", path)
+    assert await _traced_paths(app, exporter, "GET", path) == []
+
+
 @pytest.fixture
 def tracing_toml(tmp_path, monkeypatch):
     """Write the kestrel.toml that the real section loader reads."""
@@ -200,7 +211,9 @@ def test_the_example_config_is_valid_and_shows_the_defaults(tracing_toml):
     from pathlib import Path
 
     example = Path(telemetry.__file__).resolve().parents[1] / "kestrel.toml.example"
-    tracing_toml(example.read_text(encoding="utf-8"))
+    text = example.read_text(encoding="utf-8")
+    tracing_toml(text)
+    assert tomllib.loads(text)["tracing"] == {"status_polling": False, "phoenix_proxy": False}
     assert telemetry.load_http_trace_settings() == telemetry.HttpTraceSettings()
 
 
