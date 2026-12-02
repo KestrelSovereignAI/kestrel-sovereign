@@ -26,11 +26,14 @@ from kestrel_sovereign.stop.invocation import open_distributed_invocation_store
 from kestrel_sovereign.host_features.storage import stop_owner_lease_database_path
 from kestrel_sovereign.agent.invocation import InvocationSelfFencedError
 from kestrel_sovereign.stop.owner_heartbeat import (
+    LEASE_ENDED,
+    LEASE_MISSING,
     PHASE_OPEN,
     PHASE_SLOT_WAIT,
     PHASE_WRITE,
     THREAD_NAME,
     OwnerHeartbeat,
+    OwnerLeaseOver,
 )
 from kestrel_sovereign.storage.async_database import AsyncDatabase
 from kestrel_sovereign.storage.db.sqlite import SQLiteBackend
@@ -378,9 +381,10 @@ async def test_a_slow_renewal_logs_every_phase_and_a_quick_one_nothing(caplog):
         assert await slow.stop(timeout=10)
 
     (warning,) = _slow_renewal_warnings(caplog)
-    assert "(lease is 0.4 s) and renewed" in warning, warning
-    phases = re.search(
-        r"Its phases: open [0-9.]+ s, slot_wait ([0-9.]+) s, write [0-9.]+ s$",
+    phases = re.fullmatch(
+        r"Distributed Stop owner renewal was slow: it took [0-9.]+ s \(lease is "
+        r"0\.4 s\) and renewed\. Its phases: open [0-9.]+ s, slot_wait "
+        r"([0-9.]+) s, write [0-9.]+ s",
         warning,
     )
     assert phases is not None, warning
@@ -389,6 +393,56 @@ async def test_a_slow_renewal_logs_every_phase_and_a_quick_one_nothing(caplog):
         r"its last renewal took [0-9.]+ s, ([0-9.]+) s of it in slot_wait",
         description,
     ), description
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("outcome", [LEASE_ENDED, LEASE_MISSING])
+async def test_4337_a_slow_declined_renewal_is_named_declined_not_renewed(
+    caplog, outcome
+):
+    """A slow attempt that found its identity's lease over (ended or
+    missing) carries no failure, and renewed nothing. Its slow-renewal
+    warning says it declined and names that outcome; before #4337 it said
+    the attempt had renewed."""
+
+    caplog.set_level(logging.WARNING, logger="kestrel_sovereign.stop.owner_heartbeat")
+    lease = 0.4
+
+    @asynccontextmanager
+    async def opener():
+        yield object()
+
+    async def renew(_database, _owner_id):
+        heartbeat.enter_phase(PHASE_WRITE)
+        await asyncio.sleep(lease + 0.05)
+        return OwnerLeaseOver(outcome, f"owner lease is {outcome} (test)")
+
+    owner_id = f"owner-whose-lease-is-{outcome}"
+    # One attempt only: the identity's lease is over, so nothing follows it.
+    heartbeat = OwnerHeartbeat(
+        opener, renew, interval_seconds=0.01, lease_seconds=lease
+    )
+    heartbeat.start(owner_id)
+    try:
+        await _wait_for(lambda: heartbeat.lease_over(owner_id) is not None)
+    finally:
+        assert await heartbeat.stop(timeout=10)
+
+    declined = heartbeat.lease_over(owner_id)
+    assert declined.over.outcome == outcome
+    assert declined.failure is None and not declined.accepted
+    (warning,) = _slow_renewal_warnings(caplog)
+    phases = re.fullmatch(
+        r"Distributed Stop owner renewal was slow: it took [0-9.]+ s \(lease is "
+        r"0\.4 s\) and declined: it found the lease "
+        + outcome
+        + r", so it renewed nothing\. Its phases: open [0-9.]+ s, write "
+        r"([0-9.]+) s",
+        warning,
+    )
+    assert phases is not None, warning
+    assert float(phases.group(1)) >= lease
 
 
 def test_an_unknown_renewal_phase_is_refused():

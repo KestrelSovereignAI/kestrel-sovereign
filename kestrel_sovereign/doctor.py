@@ -161,8 +161,12 @@ def diagnose(project_dir: Path) -> DoctorReport:
     _check_constitution_drift(readings, report, resolved)
     _check_anchor_consistency(readings, report)
     _check_ownership_repair(readings, report)
-    _check_sqlite_hold_readiness(resolved, project_dir, report)
-    _check_host_ownership_repair(resolved, project_dir, report)
+    host_state_verified = _check_sqlite_hold_readiness(
+        resolved, project_dir, report
+    )
+    _check_host_ownership_repair(
+        resolved, project_dir, report, host_state_verified=host_state_verified
+    )
     _check_postgres_hold_readiness(resolved, project_dir, readings, report)
     _check_legacy_identity_exports(project_dir, report)
     _check_native_a2a_publication(multi_agent, project_dir, resolved, report)
@@ -213,7 +217,11 @@ def _ownership_repair_pending(database: str) -> str:
 
 
 def _check_host_ownership_repair(
-    env: dict[str, str], project_dir: Path, report: DoctorReport
+    env: dict[str, str],
+    project_dir: Path,
+    report: DoctorReport,
+    *,
+    host_state_verified: bool,
 ) -> None:
     """Report a pending #4257 ownership repair on the host-features database.
 
@@ -225,8 +233,16 @@ def _check_host_ownership_repair(
 
     An absent database is a first boot, which has nothing to repair. A
     database the host would refuse to open is reported by
-    ``_check_sqlite_hold_readiness``.
+    ``_check_sqlite_hold_readiness``. So is one that check could not verify
+    (``host_state_verified`` is false), such as one with an incomplete WAL
+    sidecar pair: its failure already makes doctor say not ready, and this
+    check reads the same database, so it adds no second report of the same
+    fault (#4341). It skips whatever that check failed on, so a pending
+    repair on a database that failed for another reason is reported once
+    that failure is resolved and the check passes.
     """
+    if not host_state_verified:
+        return
     from kestrel_sovereign.private_storage import PrivateStorageError
 
     try:
@@ -1245,8 +1261,11 @@ def _check_sqlite_hold_readiness(
     env: dict[str, str],
     project_dir: Path,
     report: DoctorReport,
-) -> None:
-    """Verify the mandatory local Hold database and external sidecars."""
+) -> bool:
+    """Verify the mandatory local Hold database and external sidecars.
+
+    Returns whether the host state was verified; a failure is reported here.
+    """
 
     from kestrel_sovereign.hold.state import validate_sqlite_hold_readiness
     from kestrel_sovereign.host_features.storage import (
@@ -1296,8 +1315,9 @@ def _check_sqlite_hold_readiness(
         validate_sqlite_core_schema_readiness(readiness_database)
     except Exception as exc:  # noqa: BLE001 - typed failure becomes readiness
         report.fail.append(f"SQLite host readiness NOT verified: {exc}")
-        return
+        return False
     report.ok.append(f"SQLite host state verified at {database}")
+    return True
 
 
 def _check_postgres_hold_readiness(

@@ -2740,9 +2740,16 @@ async def test_4300_a_held_clock_read_is_named_in_its_own_phase(
         gate.open()
 
         # Once it finishes, its warning puts that time in clock, after
-        # commit: before the inventory, or last for a declined renewal.
+        # commit: before the inventory, or last for a declined renewal. A
+        # declined renewal is named as such, never as renewed (#4337).
         phases = re.compile(
-            r"Its phases: (?:slot_wait|open) [0-9.]+ s, write [0-9.]+ s, "
+            r"\) and "
+            + (
+                r"declined: it found the lease ended, so it renewed nothing"
+                if declined
+                else "renewed"
+            )
+            + r"\. Its phases: (?:slot_wait|open) [0-9.]+ s, write [0-9.]+ s, "
             r"commit [0-9.]+ s, clock ([0-9.]+) s"
             + ("$" if declined else r", inventory [0-9.]+ s$")
         )

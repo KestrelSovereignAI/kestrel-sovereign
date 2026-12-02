@@ -868,9 +868,6 @@ class OwnerHeartbeat:
         took = renewal.finished - renewal.started
         if lease is None or took < lease * _SLOW_RENEWAL_LEASE_FRACTION:
             return
-        outcome = (
-            "renewed" if renewal.failure is None else f"failed ({renewal.failure})"
-        )
         phases = ", ".join(
             f"{name} {seconds:.2f} s" for name, seconds in renewal.phases
         )
@@ -879,9 +876,27 @@ class OwnerHeartbeat:
             "%.1f s) and %s. Its phases: %s",
             took,
             lease,
-            outcome,
+            _attempt_outcome(renewal),
             phases or "none named",
         )
+
+
+def _attempt_outcome(renewal: OwnerRenewal) -> str:
+    """How a finished attempt ended, as the slow-renewal warning names it.
+
+    A declined attempt, one that found its identity's lease over (ended or
+    missing), carries no failure but renewed nothing, so it is named from
+    ``over`` (#4337).
+    """
+
+    if renewal.failure is not None:
+        return f"failed ({renewal.failure})"
+    if renewal.over is not None:
+        return (
+            f"declined: it found the lease {renewal.over.outcome}, so it "
+            "renewed nothing"
+        )
+    return "renewed"
 
 
 def _lapse_cause(accepted: OwnerRenewal, started: float, lease: float) -> str:
