@@ -1,6 +1,7 @@
 """Signed ASGI disconnect retires idle sources, not durable business tasks."""
 
 import asyncio
+import contextvars
 import errno
 import json
 import os
@@ -18,8 +19,13 @@ from kestrel_sovereign.execution_custody import (
     execution_evidence_carriers,
     is_execution_control_error,
 )
+from tests.shared.task_wait import task_outcome, unless_task_ends, until_tasks_end
 from tests.unit.test_a2a_native_http import wire as wire  # noqa: PLC0414
 from tests.utils.native_a2a_security import PRINCIPAL, send
+
+# The lifecycle lease the current task is inside, so a subscription
+# acquisition can mark the very lease it ran in (#4313).
+_ACQUISITION_LEASE = contextvars.ContextVar("_ACQUISITION_LEASE", default=None)
 
 
 async def signed_native_request(wire, params, *, method, sdk_operation, rest_path, disconnected, respond):
@@ -175,8 +181,9 @@ async def test_acquired_subscription_retires_before_failed_authority_exit_return
     original_subscribe = wire.manager.subscribe
     original_lease = wire.handler.guard.lifecycle_lease
     closing, release = asyncio.Event(), asyncio.Event()
-    progressed = asyncio.Event()
+    progressed, fired = asyncio.Event(), asyncio.Event()
     sources, wrappers, descriptors, owner_tasks, close_tasks, close_errors = [], [], [], [], [], []
+    acquisition_leases = []
     lease_error = HTTPException(403, detail="actual lease exit after subscription acquisition")
     armed = True
 
@@ -205,19 +212,43 @@ async def test_acquired_subscription_retires_before_failed_authority_exit_return
                     raise
 
     def acquire(*args, **kwargs):
+        lease = _ACQUISITION_LEASE.get()
+        acquisition_leases.append(lease)
+        if lease is not None:
+            lease["acquired"] = True
         source = witnessed_subscription(*args, **kwargs)
         wrappers.append(source)
         return source
 
     @asynccontextmanager
     async def fail_original_lease_exit():
+        # Armed on the acquisition itself: the exit that fails is the one of
+        # the lease the subscription was acquired in, whatever the subscriber
+        # registry holds at that moment.
         nonlocal armed
-        async with original_lease():
-            yield
-        if armed and wire.manager._subscribers:
+        lease = {"acquired": False}
+        token = _ACQUISITION_LEASE.set(lease)
+        try:
+            async with original_lease():
+                yield
+        finally:
+            _ACQUISITION_LEASE.reset(token)
+        if armed and lease["acquired"]:
             armed = False
             assert not wire.admission.lock.locked()
+            fired.set()
             raise lease_error
+
+    def pending():
+        outside = sum(lease is None for lease in acquisition_leases)
+        return (
+            f"subscription acquisitions: {len(acquisition_leases)} ({outside} outside any lease); "
+            f"sources started: {len(sources)}; source retiring: {closing.is_set()}; "
+            f"registered subscribers: {sorted(wire.manager._subscribers)}"
+        )
+
+    def report():
+        return pending() + "; request " + task_outcome(request_task)
 
     monkeypatch.setattr(wire.manager, "subscribe", acquire)
     monkeypatch.setattr(wire.handler, "guard", replace(wire.handler.guard, lifecycle_lease=fail_original_lease_exit))
@@ -237,19 +268,23 @@ async def test_acquired_subscription_retires_before_failed_authority_exit_return
     request_task = asyncio.create_task(actual_request())
     request_task.add_done_callback(lambda _: progressed.set())
     try:
-        async with asyncio.timeout(5):
-            await progressed.wait()
-        assert not armed, "The request never reached the injected acquisition lease exit"
-        assert len(sources) == len(wrappers) == 1
+        # The injected exit itself, or the request ending without reaching it.
+        await unless_task_ends(fired.wait(), request_task, step="the injected acquisition lease exit", state=pending)
+        assert not armed, "The request never reached the injected acquisition lease exit: " + report()
+        # The acquired source begins retiring, or the request ends first.
+        await unless_task_ends(progressed.wait(), request_task, step="retirement of the acquired source", state=pending)
+        assert len(sources) == len(wrappers) == 1, report()
         if request_task.done():
             outcome, = await asyncio.gather(request_task, return_exceptions=True)
-            assert isinstance(outcome, BaseException)
-            assert any(error is lease_error for error in execution_evidence_carriers(outcome))
-        assert closing.is_set(), "The actual request exited without retiring its acquired source"
+            assert isinstance(outcome, BaseException), report()
+            assert any(error is lease_error for error in execution_evidence_carriers(outcome)), report()
+        assert closing.is_set(), "The actual request exited without retiring its acquired source: " + report()
         if retirement != "clean":
             assert not request_task.done()
             os.fstat(descriptors[0])
         release.set()
+        await until_tasks_end((request_task,), step="the failed request to return once its source is released",
+                              state=pending)
         outcome, = await asyncio.gather(request_task, return_exceptions=True)
         assert isinstance(outcome, BaseException) and is_execution_control_error(outcome)
         assert any(error is lease_error for error in execution_evidence_carriers(outcome))
