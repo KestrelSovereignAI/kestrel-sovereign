@@ -315,7 +315,8 @@ async def test_legacy_graph_ownership_backfill_is_precise_and_idempotent(tmp_pat
             (episode_id, "episode", "legacy-episode-node", "{}"),
         )
         await storage.db.execute(
-            "INSERT INTO graph_edges VALUES (?, ?, ?, ?)",
+            "INSERT INTO graph_edges (source_id, target_id, label, properties) "
+            "VALUES (?, ?, ?, ?)",
             (agent_a, episode_id, "remembers", "{}"),
         )
         await storage.db._backfill_graph_ownership()

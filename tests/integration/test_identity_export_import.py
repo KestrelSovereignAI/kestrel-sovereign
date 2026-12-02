@@ -347,7 +347,8 @@ class TestIdentityExporter:
                 ],
             )
             conn.executemany(
-                "INSERT INTO graph_edges VALUES (?, ?, ?, ?)",
+                "INSERT INTO graph_edges (source_id, target_id, label, properties) "
+                "VALUES (?, ?, ?, ?)",
                 [
                     (agent_id, user_id, "known_user", "{}"),
                     (agent_id, skill_id, "has_skill", "{}"),
@@ -459,7 +460,8 @@ class TestIdentityExporter:
             (namespaced_user,),
         )
         await db.execute(
-            "INSERT INTO graph_edges VALUES (?, ?, 'known_user', '{}')",
+            "INSERT INTO graph_edges (source_id, target_id, label, properties) "
+            "VALUES (?, ?, 'known_user', '{}')",
             (agent_id, namespaced_user),
         )
         await db.execute(

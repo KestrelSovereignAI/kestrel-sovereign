@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from kestrel_sovereign.execution_custody import (
     ExecutionCommitOutcomeError,
@@ -60,6 +60,9 @@ from .node_scope import (
 )
 from .session_id_column import backfill_statement
 from . import node_type_registry
+
+if TYPE_CHECKING:
+    from .graph_edge_order import EdgeOrderDialect
 
 logger = logging.getLogger(__name__)
 
@@ -1774,6 +1777,9 @@ class AsyncDatabase:
                 family, "graph_nodes", created_at_columns,
                 where=f"node_type = '{node_type}'",
             )
+        # The in-edge order column, derived by the database from each edge's
+        # properties and indexed in the order a linked recall pages (#4283).
+        await self.ensure_graph_edge_order()
 
         # Cache-effectiveness observability (#3019). Existing model_usage
         # databases predate these provider-reported counters, so the greenfield
@@ -3102,6 +3108,183 @@ class AsyncDatabase:
         if created:
             logger.info("%s: created index %s(%s)", table, wanted, columns)
 
+    async def ensure_graph_edge_order(self) -> None:
+        """Install ``graph_edges.recorded_at``, its triggers, backfill and index (#4283).
+
+        In the order C4 of rv-4283-1 sets, each step through the migration
+        API:
+
+        1. **The column and its triggers, in one** ``migration_lock``
+           **transaction.** The column never exists without the triggers that
+           derive it, so no row is ever written to it underived. Objects of a
+           superseded rule are retired after the current ones are created, as
+           :meth:`ensure_session_projection_schema` retires its own.
+        2. **The backfill, in batches** (:meth:`_backfill_graph_edge_order`).
+           The triggers already derive every row written from step 1 on, so
+           the backfill only has to reach rows that existed before it.
+        3. **The index** that serves :meth:`AsyncGraphStore.query_in_edges`,
+           built once over derived values.
+
+        WHAT is installed is :mod:`kestrel_sovereign.storage.graph_edge_order`'s
+        to say; this method owns HOW. Like every step of ``_init_schema`` it
+        probes before taking any lock, so a current database pays a handful of
+        catalogue reads and nothing more.
+        """
+        from .graph_edge_order import (
+            EDGE_ORDER_COLUMN,
+            EDGE_ORDER_INDEX,
+            EDGE_ORDER_MECHANISM_LOCK,
+            EDGE_ORDER_NAME_PREFIX,
+            EDGE_TABLE,
+            edge_order_backfill_marker,
+            edge_order_index_columns,
+            edge_order_mechanism,
+        )
+
+        # Rendered for the library that will run the triggers: on SQLite the
+        # rule's JSON guard depends on its version (graph_edge_order).
+        dialect = await self.graph_edge_order_dialect()
+        mechanism = edge_order_mechanism(dialect)
+        wanted_triggers = {obj.name for obj in mechanism if obj.kind == "trigger"}
+        wanted_functions = {obj.name for obj in mechanism if obj.kind == "function"}
+
+        async def installed() -> Tuple[Set[str], Dict[str, str]]:
+            return (
+                await self._trigger_family(EDGE_ORDER_NAME_PREFIX, EDGE_TABLE),
+                await self._function_family(EDGE_ORDER_NAME_PREFIX),
+            )
+
+        triggers, functions = await installed()
+        if (
+            not await self._column_exists(EDGE_TABLE, EDGE_ORDER_COLUMN)
+            or triggers != wanted_triggers
+            or set(functions) != wanted_functions
+        ):
+            async with self.migration_lock(EDGE_ORDER_MECHANISM_LOCK):
+                # Re-probed under the lock: a concurrent initializer may have
+                # installed all of it while this one waited.
+                await self._migrate_add_column(EDGE_TABLE, EDGE_ORDER_COLUMN, "TEXT")
+                triggers, functions = await installed()
+                # Functions before the triggers that execute them, and the
+                # superseded objects retired in the same transaction, so a
+                # writer outside it sees the old set or the new one and never
+                # a table with no trigger deriving the column.
+                for obj in mechanism:
+                    if obj.kind == "function" and obj.name not in functions:
+                        await self._backend.execute(obj.ddl)
+                        logger.info("created function %s (#4283)", obj.name)
+                for obj in mechanism:
+                    if obj.kind == "trigger" and obj.name not in triggers:
+                        await self._backend.execute(obj.ddl)
+                        logger.info("created trigger %s (#4283)", obj.name)
+                for name in sorted(triggers - wanted_triggers):
+                    await self._backend.execute(self._drop_trigger_sql(name, EDGE_TABLE))
+                    logger.info("retired superseded trigger %s (#4283)", name)
+                # No CASCADE: a dependency this did not account for raises
+                # rather than taking a live trigger down with it.
+                for name, arguments in sorted(functions.items()):
+                    if name not in wanted_functions:
+                        await self._backend.execute(
+                            f"DROP FUNCTION IF EXISTS {self._quoted(name)}({arguments})"
+                        )
+                        logger.info("retired superseded function %s (#4283)", name)
+
+        # Outside the lock deliberately: the statements have committed, so this
+        # reads what the next boot would read.
+        triggers, functions = await installed()
+        if (
+            not await self._column_exists(EDGE_TABLE, EDGE_ORDER_COLUMN)
+            or triggers != wanted_triggers
+            or set(functions) != wanted_functions
+        ):
+            raise RuntimeError(
+                f"{EDGE_TABLE}.{EDGE_ORDER_COLUMN} is not maintained by the "
+                f"triggers this build defines (installed: {sorted(triggers)}, "
+                f"{sorted(functions)}; wanted: {sorted(wanted_triggers)}, "
+                f"{sorted(wanted_functions)}). Without them the in-edge order "
+                "would be read from a column nothing keeps current."
+            )
+
+        marker = edge_order_backfill_marker(dialect)
+        if not await self._backfill_completed(marker):
+            await self._backfill_graph_edge_order(marker, dialect)
+        await self.ensure_index(
+            EDGE_ORDER_INDEX, EDGE_TABLE, edge_order_index_columns(self.backend_type)
+        )
+
+    async def graph_edge_order_dialect(self) -> "EdgeOrderDialect":
+        """The dialect :meth:`ensure_graph_edge_order` renders its DDL for (#4283).
+
+        On SQLite, the version of the library this connection runs, asked of
+        the library itself (``sqlite_version()``) rather than of Python's
+        module, since that library is what compiles the triggers.
+        """
+        from .graph_edge_order import EdgeOrderDialect
+
+        if self.backend_type == "postgres":
+            return EdgeOrderDialect("postgres")
+        row = await self._backend.fetch_one("SELECT sqlite_version()")
+        return EdgeOrderDialect.sqlite(str(row[0]))
+
+    async def _backfill_graph_edge_order(
+        self, marker: str, dialect: "EdgeOrderDialect"
+    ) -> None:
+        """Derive ``recorded_at`` for every existing edge, a batch at a time.
+
+        Edges are walked in primary-key order, :data:`EDGE_ORDER_BACKFILL_BATCH`
+        at a time, each batch its own ``migration_lock`` transaction, so no
+        transaction holds the table for the whole walk and an interrupted walk
+        keeps the batches it finished. The marker is written with the last
+        batch.
+
+        A batch writes only the rows whose column differs from the derived
+        value. That is what makes concurrent walkers converge rather than
+        multiply the work: each walks from its own start, but a range another
+        walker already derived has nothing left to write. And a walker stops
+        at its next batch once any walker has written the marker.
+        """
+        from .graph_edge_order import (
+            EDGE_ORDER_BACKFILL_BATCH,
+            EDGE_ORDER_COLUMN,
+            EDGE_TABLE,
+            edge_order_derived_sql,
+        )
+
+        derived = edge_order_derived_sql(dialect, "properties")
+        differs = "IS DISTINCT FROM" if self.backend_type == "postgres" else "IS NOT"
+        key = "(source_id, target_id, label)"
+        after: Optional[Tuple[str, str, str]] = None
+        batches = 0
+        while True:
+            async with self.migration_lock(marker):
+                if await self._backfill_completed(marker):
+                    return
+                lower = f"{key} > (?, ?, ?)" if after is not None else "1 = 1"
+                lower_params = tuple(after) if after is not None else ()
+                keys = await self._backend.fetch_all(
+                    f"SELECT source_id, target_id, label FROM {EDGE_TABLE} "
+                    f"WHERE {lower} ORDER BY source_id, target_id, label LIMIT ?",
+                    lower_params + (EDGE_ORDER_BACKFILL_BATCH,),
+                )
+                if keys:
+                    last = keys[-1]
+                    upper = (last[0], last[1], last[2])
+                    await self._backend.execute(
+                        f"UPDATE {EDGE_TABLE} SET {EDGE_ORDER_COLUMN} = {derived} "
+                        f"WHERE {lower} AND {key} <= (?, ?, ?) "
+                        f"AND {EDGE_ORDER_COLUMN} {differs} {derived}",
+                        lower_params + upper,
+                    )
+                    batches += 1
+                    after = upper
+                if len(keys) < EDGE_ORDER_BACKFILL_BATCH:
+                    await self._mark_backfill_completed(marker)
+                    logger.info(
+                        "%s: derived %s for existing edges in %d batch(es) (#4283)",
+                        EDGE_TABLE, EDGE_ORDER_COLUMN, batches,
+                    )
+                    return
+
     async def ensure_session_projection_schema(self) -> None:
         """Create the #2959 projection's tables, triggers and indexes. (#2959)
 
@@ -3579,6 +3762,26 @@ class AsyncDatabase:
             (),
         )
         return {row[0] for row in (rows or []) if str(row[0]).startswith(prefix)}
+
+    async def _function_family(self, prefix: str) -> Dict[str, str]:
+        """Every function named with ``prefix``, mapped to its argument list.
+
+        :meth:`_trigger_function_family` with any signature, for a mechanism
+        whose functions are not all trigger functions (#4283). The argument
+        list is ``pg_get_function_identity_arguments``, which is what a
+        ``DROP FUNCTION`` needs to name one function unambiguously. Empty on
+        SQLite, which has no function objects. ``current_schema()`` for the
+        reason :meth:`_trigger_function_family` gives.
+        """
+        if self.backend_type != "postgres":
+            return {}
+        rows = await self._backend.fetch_all(
+            "SELECT p.proname, pg_get_function_identity_arguments(p.oid) "
+            "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+            "WHERE n.nspname = current_schema() AND starts_with(p.proname, ?)",
+            (prefix,),
+        )
+        return {row[0]: row[1] for row in (rows or [])}
 
     async def _index_name_owner(self, name: str, table: str) -> Optional[str]:
         """Which relation already holds the index name ``name``, if any.
