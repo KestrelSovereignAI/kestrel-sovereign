@@ -479,6 +479,27 @@ async def test_malformed_begin_result_never_loses_original_authorization_owner(c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("same_handle", [True, False])
+async def test_scope_expansion_requires_new_approval_and_retires_original_owner(
+        controller, monkeypatch, same_handle):
+    b = controller
+    original = b.runtime.begin
+
+    async def refuse(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        return {"handle": result["handle"] if same_handle else object(),
+                "disposition": "additional_scope_approval_required"}
+
+    monkeypatch.setattr(b.runtime, "begin", refuse)
+    response = await begin(b)
+    assert response.status_code == (409 if same_handle else 500)
+    code = "mcp_oauth_additional_scope_approval_required" if same_handle else "mcp_oauth_service_error"
+    assert response.json() == {"error": {"code": code}}
+    assert b.runtime.retired == list(b.runtime.states)
+    assert b.host._pending == {}
+
+
+@pytest.mark.asyncio
 async def test_cancel_consumes_before_awaiting_feature_join(controller, monkeypatch):
     b = controller
     initial = await begin(b)
