@@ -851,10 +851,10 @@ two totals as `details.fences_cancelled_work` and
 | Reason the `FENCED` line gives | What happened |
 |---|---|
 | `owner lease not renewed for N s (lease is L s): <heartbeat state>` | The registry found no accepted renewal within the lease. The rest says why: the heartbeat thread exited, naming why; a renewal has been in flight for `N` s, naming the phase it is in and how long it has been there (`its renewal has been in flight for 2.0 s, 1.9 s of it in slot_wait`); a renewal took the lease or more, naming the phase it spent longest in; or the last renewal failed, naming the exception and how long ago the last successful renewal started. A failed attempt alone never fences: renewals that succeeded while the loop was blocked still hold the lease. |
-| `owner lease not renewed for N s (lease is L s): the heartbeat's next attempt began a lease or more after its last accepted renewal, so it renewed nothing` | The heartbeat itself found the gap: its next attempt began a lease or more after that identity's last accepted renewal, so it issued no renewal and never renews that identity again. It fences whichever thread runs first, even when the loop was blocked too. `; its last renewal failed (<exception type>)` follows when that thread's own last attempt at the identity failed: renewals that kept failing past the lease, noticed by the heartbeat before the registry, which would have named the same failure. An idle owner is fenced this way too, with 0 generations in flight, and is re-established under a new identity; a turn arriving then is admitted under the new identity. |
-| `owner lease was declared ended: its renewal changed no row and the lease row has ended_at set` | A waiting Stop on some replica judged this owner's lease a lease old by the database clock and declared it ended. The renewal that followed changed nothing. The Stop's generations were moved to the unresolved ledger. `... and the read-back failed (<exception type>)` means the renewal changed no row and its check of why failed: it is treated as ended. |
-| `owner lease row is missing: its renewal changed no row and found no lease row` | The owner's lease row is gone. Rows are never deleted, so the lease file was replaced or restored apart from the host database, or a row was removed by hand. The row is never recreated for that identity. |
-| `durable generation was lost: the owner heartbeat's renewal found it removed` | A renewal's inventory no longer had an in-flight generation. Another replica retired it, as a Stop on a host from before #4280 can (see [Distributed Stop owner lease upgrade](#distributed-stop-owner-lease-upgrade-4280)), or it was removed by hand. |
+| `owner lease not renewed for N s (lease is L s): the heartbeat's next attempt began a lease or more after its last accepted renewal, so it renewed nothing; <where the lease went>` | The heartbeat itself found the gap: its next attempt began a lease or more after that identity's last accepted renewal, so it issued no renewal and never renews that identity again. It fences whichever thread runs first, even when the loop was blocked too. Where the lease went is read from that last accepted renewal (#4300): `its last accepted renewal took T s, P s of it in <phase>, so the lease ran out inside it` when the renewal itself took the lease or more, or `its last accepted renewal finished on time, taking T s, and the gap came after it: the next attempt began G s after it finished` otherwise, such as a thread that was paused or restarted. The phase is named whenever the renewal took a quarter of the lease or more. `; its last renewal failed (<exception type>)` follows when that thread's own last attempt at the identity failed: renewals that kept failing past the lease, noticed by the heartbeat before the registry, which would have named the same failure. An idle owner is fenced this way too, with 0 generations in flight, and is re-established under a new identity; a turn arriving then is admitted under the new identity. |
+| `owner lease was declared ended: its renewal changed no row and the lease row has ended_at set` | A waiting Stop on some replica judged this owner's lease a lease old by the database clock and declared it ended. The renewal that followed changed nothing. The Stop's generations were moved to the unresolved ledger. `... and the read-back failed (<exception type>), so it took no clock reading` means the renewal changed no row and its check of why failed: it is treated as ended. `; its clock read failed (<exception type>), so it took no clock reading` means the check found the row ended but the clock read after it failed. |
+| `owner lease row is missing: its renewal changed no row and found no lease row` | The owner's lease row is gone. Rows are never deleted, so the lease file was replaced or restored apart from the host database, or a row was removed by hand. The row is never recreated for that identity. `; its clock read failed (<exception type>), so it took no clock reading` means the clock read after that check failed. |
+| `durable generation was lost: the owner heartbeat's renewal found it removed` | A renewal's inventory no longer had an in-flight generation. Another replica retired it, as a Stop on a host from before #4280 can (see [Distributed Stop owner lease upgrade](#distributed-stop-owner-lease-upgrade-4280)), or it was removed by hand. It is named so even when the server's loop had not observed the heartbeat for a lease: before #4300 that case was named as a lapse whose own reason said the last renewal had just finished. |
 | `original execution control retained by Stop settlement` | See below. |
 
 None of the lease outcomes fences on a clock alone: the renewal is one
@@ -881,6 +881,15 @@ is the Stop database's, read once by each renewal; the monotonic clock is the
 process's own. Before two renewals have been observed the reason says the gaps
 are unknown.
 
+A renewal that changed no row (`declared ended`, `row is missing`) reads the
+lease store's clock once more, after its read-back and only then (#4300). Its
+reason ends instead with the gaps from the last observed renewal to it:
+`between the last observed renewal and the renewal that changed no row the
+wall clock moved +W s and the monotonic clock +M s`, with the same `: clock
+discontinuity` tag. When its read-back or that clock read failed, its reason
+says it `took no clock reading`, and the gaps are the last two observed
+renewals' as above.
+
 #### Host sleep and other clock discontinuities
 `renewed_at` is written and judged by the lease store's wall clock, while the
 owner judges its own lease by `time.monotonic()`. A host that sleeps stops the
@@ -896,8 +905,10 @@ go on. Only a Stop that is waiting when the wall clock jumps can end the owner:
 its declaration judges `renewed_at` a lease old by the database clock and
 declares the lease ended before the owner's next renewal. The owner then fences
 with `owner lease was declared ended`, and the Stop is honoured. That window is
-one poll interval, an accepted cost. Every fence reason still ends with both
-clocks' gaps.
+one poll interval, an accepted cost. That reason ends with the gaps from the
+last renewal before the sleep to the renewal that changed no row after it, so
+it carries the `clock discontinuity` tag (#4300), unless that renewal took no
+clock reading.
 
 A declaration never waits for the host database: it runs on the lease store,
 on its own, before the Stop database's transaction, as one compare-and-swap on
@@ -959,8 +970,11 @@ of the identity's last accepted renewal. A thread that starts a lease or more
 after it, as the host's own restart of a failed restart always does, finds the
 identity lapsed (#4280) and fences the idle owner. Health then names the
 lapse, followed by the restart failure it still holds (`; the owner heartbeat
-was restarted and has not renewed the owner lease: …`) and, once
-re-establishing ownership has been attempted, `; re-establishment failed: …`.
+was restarted and has not renewed the owner lease; when that failure was
+recorded, N s ago, the heartbeat's state was: …`) and, once re-establishing
+ownership has been attempted, `; re-establishment failed: …`. The state it
+names is the one read when the restart was found to have failed, which a
+newer thread may have moved on from (#4300).
 It clears when ownership is re-established under a new identity and epoch.
 
 A heartbeat thread that renewed the owner and then exited, while no turn is in
