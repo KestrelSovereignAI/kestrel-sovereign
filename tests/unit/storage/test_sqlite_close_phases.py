@@ -298,10 +298,17 @@ async def test_an_overrun_reports_only_an_interrupt_that_found_its_close_begun(
     )
 
 
-def _deadline_timeout() -> TimeoutError:
+def _asyncio_shaped_timeout() -> TimeoutError:
     """A ``TimeoutError`` shaped as ``asyncio.timeout`` raises it."""
     deadline = TimeoutError()
     deadline.__cause__ = asyncio.CancelledError()
+    return deadline
+
+
+def _deadline_timeout() -> TimeoutError:
+    """The close's own deadline, marked where its timer fired."""
+    deadline = _asyncio_shaped_timeout()
+    sqlite_backend_module._mark_close_deadline(deadline)
     return deadline
 
 
@@ -311,8 +318,15 @@ def _deadline_timeout() -> TimeoutError:
         (_deadline_timeout, True),
         (lambda: TimeoutError(errno.ETIMEDOUT, "an I/O timeout"), False),
         (lambda: TimeoutError("a timeout with no deadline behind it"), False),
+        # Shaped exactly as asyncio.timeout raises it, but not this close's
+        # own timer: a drain's deadline, say. A failure of its own.
+        (_asyncio_shaped_timeout, False),
+        (asyncio.CancelledError, False),
     ],
-    ids=["its-deadline", "an-io-timeout", "an-uncaused-timeout"],
+    ids=[
+        "its-deadline", "an-io-timeout", "an-uncaused-timeout",
+        "another-asyncio-timeout", "a-bare-cancellation",
+    ],
 )
 def test_only_the_overruns_own_deadline_is_part_of_its_report(
     carried, only_an_overrun
@@ -329,3 +343,33 @@ def test_only_the_overruns_own_deadline_is_part_of_its_report(
     assert (
         sqlite_backend_module.is_close_overrun_report(overrun) is only_an_overrun
     )
+
+
+@pytest.mark.asyncio
+async def test_a_worker_exit_wait_that_times_out_marks_its_own_deadline():
+    """The worker-exit wait raises its overrun from its own timer's
+    ``TimeoutError``, marked where that timer fired, so the overrun is only an
+    overrun report (#4000). Unmarked, the same timeout would read as another
+    failure the overrun carries."""
+
+    class _StuckWorker:
+        def is_alive(self):
+            return True
+
+    class _Connection:
+        _thread = _StuckWorker()
+
+    diagnostics = sqlite_backend_module._SQLiteCloseDiagnostics(
+        started_at=asyncio.get_running_loop().time(),
+        database="worker-exit.db",
+        journal_mode="wal",
+        wal=None,
+    )
+    with pytest.raises(SQLiteCloseOverrunError) as raised:
+        await sqlite_backend_module._wait_for_aiosqlite_worker_shutdown(
+            _Connection(), timeout_s=0.01, diagnostics=diagnostics,
+        )
+
+    deadline = raised.value.__cause__
+    assert isinstance(deadline, TimeoutError)
+    assert sqlite_backend_module.is_close_overrun_report(raised.value)

@@ -838,6 +838,19 @@ class SQLiteWorkerNotRetiredError(ConnectionError):
 #: where the close was, not that anything failed (#4000).
 _INTERRUPT_AFTER_NATIVE_CLOSE_BEGAN = "_kestrel_sqlite_interrupt_after_native_close_began"
 
+#: Marks the ``TimeoutError`` a close's own deadline raised, and the timer
+#: cancellation that caused it. Only these are that close's deadline: any
+#: other ``asyncio`` timeout or cancellation an overrun carries, such as a
+#: drain's, is a failure of its own (#4000).
+_CLOSE_DEADLINE = "_kestrel_sqlite_close_deadline"
+
+
+def _mark_close_deadline(deadline: TimeoutError) -> None:
+    """Mark ``deadline``, raised by a close's own timer, and its cause."""
+    setattr(deadline, _CLOSE_DEADLINE, True)
+    if isinstance(deadline.__cause__, asyncio.CancelledError):
+        setattr(deadline.__cause__, _CLOSE_DEADLINE, True)
+
 
 def _mark_interrupt_after_native_close_began(
     error: BaseException, native: object
@@ -847,6 +860,9 @@ def _mark_interrupt_after_native_close_began(
     Only a ``ProgrammingError`` saying the database is closed qualifies, and
     for a connection that times its native close, only once that close is
     recorded as started: a handle something else closed is not this close.
+    An untimed connection (one another opener created, such as a snapshot
+    read's) cannot show where its close was, and its interrupt is accepted
+    as before (#3782).
     """
     if not isinstance(error, sqlite3.ProgrammingError):
         return
@@ -861,25 +877,22 @@ def _mark_interrupt_after_native_close_began(
 def _is_close_overrun_companion(error: BaseException) -> bool:
     """Whether ``error`` is part of a close overrun's own report.
 
-    The overrun itself, its deadline (a ``TimeoutError`` caused by the
-    timer's own cancellation; any other ``TimeoutError``, such as an I/O
-    ``ETIMEDOUT``, is a failure), the worker it left running not being
-    retired, and an interrupt that found the native close already begun. A
+    The overrun itself; its own deadline, the ``TimeoutError`` its timer
+    raised and that timer's cancellation, both marked where the timer fired
+    (any other timeout or cancellation, such as a drain's or an I/O
+    ``ETIMEDOUT``, is a failure); the worker it left running not being
+    retired; and an interrupt that found the native close already begun. A
     group only carries its members, and each member is judged on its own.
     """
-    if isinstance(error, TimeoutError):
-        return isinstance(error.__cause__, asyncio.CancelledError)
+    marks = vars(error)
+    if isinstance(error, (TimeoutError, asyncio.CancelledError)):
+        return marks.get(_CLOSE_DEADLINE) is True
     return (
         isinstance(
             error,
-            (
-                SQLiteCloseOverrunError,
-                SQLiteWorkerNotRetiredError,
-                asyncio.CancelledError,
-                BaseExceptionGroup,
-            ),
+            (SQLiteCloseOverrunError, SQLiteWorkerNotRetiredError, BaseExceptionGroup),
         )
-        or vars(error).get(_INTERRUPT_AFTER_NATIVE_CLOSE_BEGAN) is True
+        or marks.get(_INTERRUPT_AFTER_NATIVE_CLOSE_BEGAN) is True
     )
 
 
@@ -951,6 +964,7 @@ async def _wait_for_aiosqlite_worker_shutdown(
         )
         if diagnostics is None:
             raise ConnectionError(summary) from exc
+        _mark_close_deadline(exc)
         raise _close_overrun_error(
             summary, diagnostics, asyncio.get_running_loop().time()
         ) from exc

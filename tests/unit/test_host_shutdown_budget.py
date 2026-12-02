@@ -764,6 +764,11 @@ async def test_joining_a_retained_tail_step_records_only_a_close_overrun_as_degr
         did="did:test:retained-tail-step",
         storage_path=str(tmp_path / "unopened-agent.db"),
     )
+    # Primary storage reports its connection retired: only then is an
+    # overrun recorded as degraded (an unreadable retirement is raised).
+    agent._raw_storage = SimpleNamespace(
+        db=SimpleNamespace(connection_retirement_pending=False)
+    )
     if ending == "failure":
         ended = OSError("the retained tail step failed")
     else:
@@ -823,6 +828,9 @@ async def test_concurrent_observers_of_one_held_retained_close_get_the_same_resu
     agent = KestrelAgent(
         did="did:test:concurrent-completion-observers",
         storage_path=str(tmp_path / "unopened-agent.db"),
+    )
+    agent._raw_storage = SimpleNamespace(
+        db=SimpleNamespace(connection_retirement_pending=False)
     )
     if retirement == "confirmed-between-observers":
         readings = iter((True, False))
@@ -895,6 +903,7 @@ async def test_a_close_overrun_carrying_another_failure_is_raised_and_its_chain_
     else:
         deadline = TimeoutError()
         deadline.__cause__ = asyncio.CancelledError()
+        sqlite_backend_module._mark_close_deadline(deadline)
         ended.__cause__ = BaseExceptionGroup(
             "original execution terminal evidence", [deadline, hidden]
         )
@@ -1043,3 +1052,29 @@ async def test_without_a_scheduled_backup_the_owed_snapshot_goes_out_at_the_next
         "remote_snapshot_owed_since"
     ] is None, "the owed marker was not cleared on disk"
     assert "Owed remote snapshot" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("raw_storage", "pending"),
+    [
+        (None, True),
+        (SimpleNamespace(), True),
+        (SimpleNamespace(db=SimpleNamespace()), True),
+        (SimpleNamespace(db=SimpleNamespace(connection_retirement_pending=None)), True),
+        (SimpleNamespace(db=SimpleNamespace(connection_retirement_pending=True)), True),
+        (SimpleNamespace(db=SimpleNamespace(connection_retirement_pending=False)), False),
+    ],
+    ids=["no-storage", "no-database", "no-property", "unknown", "pending", "retired"],
+)
+def test_only_an_explicit_retirement_reads_as_retired(tmp_path, raw_storage, pending):
+    """Primary storage's retirement is read live and fails closed (#4000):
+    only the database explicitly reporting its connection retired counts as
+    retired. Anything it cannot read is unconfirmed, so a retained overrun is
+    raised as on main rather than recorded as degraded."""
+    agent = KestrelAgent(
+        did="did:test:retirement-reader",
+        storage_path=str(tmp_path / "unopened-agent.db"),
+    )
+    agent._raw_storage = raw_storage
+
+    assert agent._primary_storage_retirement_pending() is pending

@@ -9981,12 +9981,15 @@ Expected Duration: {expected_duration}
         """Whether primary storage still owns an unretired connection (#4000).
 
         Read live from the primary database: an overrunning close leaves its
-        worker, or a SQLAlchemy engine's, running until it exits. With no
-        primary storage there is nothing left to retire.
+        worker, or a SQLAlchemy engine's, running until it exits. Only an
+        explicit ``False`` from that database counts as retired. Primary
+        storage, its database or the property being missing cannot confirm
+        a retirement, so it reads as pending and the overrun is raised as
+        on main (#4000, fail closed).
         """
         storage = vars(self).get("_raw_storage")
         database = getattr(storage, "db", None)
-        return getattr(database, "connection_retirement_pending", False) is True
+        return getattr(database, "connection_retirement_pending", None) is not False
 
     def _record_retained_tail_close_overrun(self, owner, outcome) -> bool:
         """Classify a retained tail step that ended in a close overrun (#4000).
