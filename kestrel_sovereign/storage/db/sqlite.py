@@ -860,9 +860,9 @@ def _mark_interrupt_after_native_close_began(
     Only a ``ProgrammingError`` saying the database is closed qualifies, and
     for a connection that times its native close, only once that close is
     recorded as started: a handle something else closed is not this close.
-    An untimed connection (one another opener created, such as a snapshot
-    read's) cannot show where its close was, and its interrupt is accepted
-    as before (#3782).
+    An untimed connection (one another opener created, such as a SQLAlchemy
+    engine's aiosqlite connection; snapshot reads' are timed) cannot show
+    where its close was, and its interrupt is accepted as before.
     """
     if not isinstance(error, sqlite3.ProgrammingError):
         return

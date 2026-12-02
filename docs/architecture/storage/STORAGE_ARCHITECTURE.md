@@ -230,9 +230,10 @@ nothing but its own report. That is:
 - `SQLiteWorkerNotRetiredError`;
 - an `interrupt()` that failed with `Cannot operate on a closed database`.
   For a connection that times its native close, this counts only once that
-  close is recorded as started. An untimed connection, one another opener
-  created such as a snapshot read's, cannot show where its close was, and
-  its interrupt is accepted as before (#3782).
+  close is recorded as started. Connections opened here, snapshot reads'
+  included, are timed. An untimed connection, such as a SQLAlchemy engine's
+  aiosqlite connection, cannot show where its close was, and its interrupt
+  is accepted as before.
 
 An exception group only carries its members, and each member is judged on
 its own. An overrun that carries any other failure is that failure too, and
