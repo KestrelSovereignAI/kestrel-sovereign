@@ -53,6 +53,7 @@ def test_multiple_clients_cannot_claim_the_same_endpoint():
     ("http://localhost:8897", True, []),
     ("http://127.0.0.1:8897", True, [REGISTRATION]),
     ("http://localhost:0", True, [REGISTRATION]),
+    ("http://localhost:80", True, [REGISTRATION]),
     ("http://localhost:65536", True, [REGISTRATION]),
     ("http://localhost:8897/", True, [REGISTRATION]),
     ("http://localhost:8897@other.example", True, [REGISTRATION]),
