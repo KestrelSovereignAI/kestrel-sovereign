@@ -87,7 +87,11 @@ from kestrel_sovereign.stop.invocation import (
     OWNER_SELF_FENCED,
     OwnerFenceCounts,
 )
-from kestrel_sovereign.telemetry import fastapi_telemetry_config, setup_tracing
+from kestrel_sovereign.telemetry import (
+    fastapi_telemetry_config,
+    load_http_trace_settings,
+    setup_tracing,
+)
 
 
 def load_server_dotenv(package_dir: Path = Path(__file__).parent) -> None:
@@ -3546,6 +3550,9 @@ async def _lifespan_startup(app: FastAPI):
     app.state.fleet_host = fleet_host
     if fleet_host:
         _require_multi_agent_host_api_key(os.environ)
+    # Before any resource opens, so a bad [tracing] section leaves nothing to
+    # clean up.
+    app.state.http_trace_settings = load_http_trace_settings()
     from kestrel_sovereign.a2a.native_publication import (
         NativeHostingConfiguration,
         validate_native_fleet_options,
