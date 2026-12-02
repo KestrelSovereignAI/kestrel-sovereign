@@ -838,8 +838,10 @@ class SaveFeature(Feature):
             "read does not serve, why."
         ),
         category=ToolCategory.MEMORY,
-        # One word: a command routes by its first word, and "!recall" is
-        # recall's, so "!recall types" would run a search for "types".
+        # One word, so the command-policy token names this command. Routing
+        # follows the longest registered prefix (#4253), but the policy gates
+        # still key on a command's first word (#4306): they would judge
+        # "!recall types" as "!recall" while routing sent it here.
         command_prefix="!recall-types"
     )
     async def recall_types(self) -> ToolResult:
