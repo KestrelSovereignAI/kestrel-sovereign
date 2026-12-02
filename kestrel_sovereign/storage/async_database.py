@@ -408,6 +408,35 @@ def _ownerless_edge_owners_sql(restriction: str = "") -> str:
     )
 
 
+_SQLSTATE = re.compile(r"[0-9A-Z]{5}")
+
+
+def database_error_summary(error: BaseException) -> str:
+    """Name a database error by its classes and SQLSTATE, never by its text.
+
+    A driver's text can carry row data: a PostgreSQL constraint error ends in a
+    DETAIL line quoting the key's values, and a ``concept:`` node id holds
+    label text. This names the error and each error it was raised from
+    (``QueryError from UniqueViolationError``), plus the first SQLSTATE among
+    them, so a surface every agent on a shared database reads (health,
+    ``health_log``) can say what failed without saying which row. The full
+    text belongs in the log alone (#4293).
+    """
+    names: List[str] = []
+    sqlstate: Optional[str] = None
+    seen: Set[int] = set()
+    current: Optional[BaseException] = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        names.append(type(current).__name__)
+        code = getattr(current, "sqlstate", None)
+        if sqlstate is None and isinstance(code, str) and _SQLSTATE.fullmatch(code):
+            sqlstate = code
+        current = current.__cause__
+    summary = " from ".join(names)
+    return summary if sqlstate is None else f"{summary} (SQLSTATE {sqlstate})"
+
+
 class OwnershipRepairError(RuntimeError):
     """The #4257 ownership repair refused to run, or failed and rolled back.
 
@@ -415,7 +444,16 @@ class OwnershipRepairError(RuntimeError):
     inside it is raised after its own transaction has rolled back. Either way
     nothing it did remains. ``_init_schema`` catches exactly this error, logs
     it and continues boot; every other error propagates.
+
+    ``str()`` is the full account, for the ERROR log. ``reason`` is what is
+    kept for health: a refusal's own words, or for a database failure its
+    error classes and SQLSTATE (:func:`database_error_summary`), never the
+    driver's text.
     """
+
+    def __init__(self, message: str, *, reason: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.reason = message if reason is None else reason
 
 
 @dataclass(frozen=True)
@@ -426,11 +464,16 @@ class OwnershipRepairState:
     progress has no reason yet, and a refusal or failure keeps its reason here
     until the process ends. Another process, or one that never attempted the
     repair, knows only that it is pending.
+
+    ``refused_on_every_start`` is the exception: a backend that cannot say
+    whether a transaction is open is refused by F1 every time, so no start can
+    run the repair there. ``reason`` then says so even before an attempt.
     """
 
     pending: bool
     attempted: bool = False
     reason: Optional[str] = None
+    refused_on_every_start: bool = False
 
 
 @dataclass
@@ -451,6 +494,24 @@ class _OwnershipRepairAttempt:
 #: its entry: the marker is the durable truth, and the next process start
 #: retries a database whose marker is missing.
 _OWNERSHIP_REPAIR_ATTEMPTS: Dict[Tuple[Any, ...], _OwnershipRepairAttempt] = {}
+
+#: The entry recorded, once per process, when a database could not be
+#: identified for the guard (``_ownership_repair_key`` failed). Nothing tells
+#: one unidentified database from another, so the first one's ERROR stands for
+#: all of them and is not logged again; each database object keeps its own
+#: reason for health (#4293).
+_UNIDENTIFIED_OWNERSHIP_REPAIR: Tuple[str] = ("unidentified",)
+
+#: The opening of every ERROR line the #4257 repair logs while it is pending.
+#: Doctor, which cannot read another process's reason, names this line.
+OWNERSHIP_4257_PENDING_LOG = f"Ownership repair {OWNERSHIP_4257_REPAIR} (#4257) is pending"
+
+#: Why no start can run the repair on a backend that cannot say whether a
+#: transaction is open, before this process has attempted it there.
+_OWNERSHIP_REPAIR_ALWAYS_REFUSED = (
+    "this database adapter cannot say whether a transaction is open, and the "
+    "repair runs only when none is, so every start refuses it"
+)
 
 
 def sqlite_ownership_repair_key(path: str) -> Tuple[str, str]:
@@ -477,30 +538,38 @@ def _ownership_repair_attempt(
     return attempt
 
 
+def _transaction_origin(error: BaseException) -> BaseException:
+    """``error`` without the ``TransactionError`` an owning transaction wrapped it in."""
+    origin = error
+    while isinstance(origin, TransactionError) and isinstance(
+        origin.__cause__, Exception
+    ):
+        origin = origin.__cause__
+    return origin
+
+
 def _ownership_repair_failure(error: Exception) -> BaseException:
     """What an error inside the #4257 repair becomes at its boundary (F2).
 
     Execution control, ``ExecutionCommitOutcomeError`` included, is returned
     unchanged: whether the repair committed is then unknown. A database
-    failure becomes :class:`OwnershipRepairError`. Anything else, such as a
-    ``TypeError``, is a defect in the repair and is returned as raised, not as
-    the ``TransactionError`` the owning transaction wrapped it in, so it
-    propagates and fails loudly.
+    failure becomes :class:`OwnershipRepairError`, whose message carries the
+    driver's text for the log and whose ``reason`` carries only its classes
+    and SQLSTATE. Anything else, such as a ``TypeError``, is a defect in the
+    repair and is returned as raised, not as the ``TransactionError`` the
+    owning transaction wrapped it in, so it propagates and fails loudly.
     """
     if is_execution_control_error(error) or isinstance(
         error, ExecutionCommitOutcomeError
     ):
         return error
-    origin: BaseException = error
-    while isinstance(origin, TransactionError) and isinstance(
-        origin.__cause__, Exception
-    ):
-        origin = origin.__cause__
+    origin = _transaction_origin(error)
     if isinstance(origin, OwnershipRepairError):
         return origin
     if isinstance(origin, (DatabaseError, sqlite3.Error)):
         failure = OwnershipRepairError(
-            f"failed: {type(origin).__name__}: {origin}"
+            f"failed: {type(origin).__name__}: {origin}",
+            reason=f"failed: {database_error_summary(origin)}",
         )
         failure.__cause__ = error
         return failure
@@ -1424,6 +1493,9 @@ class AsyncDatabase:
         # dialect-specific connection retirement have completed.
         self._sovereign_sqla_factory = None
         self._sovereign_sqla_retirement_owner = None
+        # Why this database could not be identified for the #4257 repair's
+        # guard, while it cannot (``_attempt_ownership_4257_repair``).
+        self._ownership_repair_unidentified: Optional[str] = None
 
     @classmethod
     async def from_connected_backend(
@@ -4105,16 +4177,42 @@ class AsyncDatabase:
     async def ownership_repair_state(self) -> OwnershipRepairState:
         """Whether the #4257 repair is pending here, and why if this process knows.
 
-        Read by health (F3). Query failures propagate to the caller.
+        Read by health (F3). A reason never carries a driver's text, only
+        error classes and a SQLSTATE (#4293). Query failures propagate to the
+        caller, except that a database this process could not identify reports
+        that, as it did at boot.
         """
         if await self._backfill_completed(OWNERSHIP_4257_REPAIR):
             return OwnershipRepairState(pending=False)
-        key = await self._ownership_repair_key()
-        attempt = _ownership_repair_attempt(key, self._ownership_repair_connection())
-        if attempt is None:
-            return OwnershipRepairState(pending=True)
+        refused = self.owns_open_transaction is None
+        unidentified = self._ownership_repair_unidentified
+        try:
+            key = await self._ownership_repair_key()
+        except Exception as error:
+            if unidentified is None or not isinstance(
+                _ownership_repair_failure(error), OwnershipRepairError
+            ):
+                raise
+            attempt = None
+        else:
+            attempt = _ownership_repair_attempt(
+                key, self._ownership_repair_connection()
+            )
+        if attempt is not None:
+            reason = attempt.reason
+        elif unidentified is not None:
+            reason = unidentified
+        else:
+            return OwnershipRepairState(
+                pending=True,
+                reason=_OWNERSHIP_REPAIR_ALWAYS_REFUSED if refused else None,
+                refused_on_every_start=refused,
+            )
         return OwnershipRepairState(
-            pending=True, attempted=True, reason=attempt.reason
+            pending=True,
+            attempted=True,
+            reason=reason,
+            refused_on_every_start=refused,
         )
 
     async def _attempt_ownership_4257_repair(self) -> None:
@@ -4123,7 +4221,9 @@ class AsyncDatabase:
         A refusal or a database failure (:class:`OwnershipRepairError`) is
         logged with its traceback and kept for health; boot continues with the
         repair pending, and the next process start retries it (P1, F2, F3).
-        Every other error propagates unchanged.
+        A database that cannot be identified for the guard is recorded too, so
+        health names why, and its ERROR is logged once per process, not on
+        every ``_init_schema`` (#4293). Every other error propagates unchanged.
         """
         try:
             key = await self._ownership_repair_key()
@@ -4131,12 +4231,9 @@ class AsyncDatabase:
             failure = _ownership_repair_failure(error)
             if not isinstance(failure, OwnershipRepairError):
                 raise failure
-            logger.error(
-                "Ownership repair %s (#4257) is pending: this database could "
-                "not be identified for it, so it was not attempted (%s)",
-                OWNERSHIP_4257_REPAIR, failure, exc_info=True,
-            )
+            self._record_unidentified_ownership_repair(error, failure)
             return
+        self._ownership_repair_unidentified = None
         connection = self._ownership_repair_connection()
         if _ownership_repair_attempt(key, connection) is not None:
             return
@@ -4147,11 +4244,11 @@ class AsyncDatabase:
         try:
             await self._repair_ownership_4257()
         except OwnershipRepairError as error:
-            attempt.reason = str(error)
+            attempt.reason = error.reason
             logger.error(
-                "Ownership repair %s (#4257) is pending: the attempt %s. Boot "
-                "continues; the next start of this process retries it.",
-                OWNERSHIP_4257_REPAIR, error, exc_info=True,
+                "%s: the attempt %s. Boot continues; the next start of this "
+                "process retries it.",
+                OWNERSHIP_4257_PENDING_LOG, error, exc_info=True,
             )
             return
         except BaseException:
@@ -4160,6 +4257,33 @@ class AsyncDatabase:
             raise
         if _OWNERSHIP_REPAIR_ATTEMPTS.get(key) is attempt:
             del _OWNERSHIP_REPAIR_ATTEMPTS[key]
+
+    def _record_unidentified_ownership_repair(
+        self, error: Exception, failure: OwnershipRepairError
+    ) -> None:
+        """Record that this database could not be identified for the repair.
+
+        Health reads the reason from this database object. The ERROR is logged
+        for the first such database in the process only: the guard cannot tell
+        one unidentified database from another, and a ``from_pool()`` burst
+        would otherwise log it on every request.
+        """
+        reason = (
+            "could not identify this database for it: "
+            f"{database_error_summary(_transaction_origin(error))}"
+        )
+        self._ownership_repair_unidentified = reason
+        if _UNIDENTIFIED_OWNERSHIP_REPAIR in _OWNERSHIP_REPAIR_ATTEMPTS:
+            return
+        _OWNERSHIP_REPAIR_ATTEMPTS[_UNIDENTIFIED_OWNERSHIP_REPAIR] = (
+            _OwnershipRepairAttempt(reason=reason)
+        )
+        logger.error(
+            "%s: this database could not be identified for it, so it was not "
+            "attempted (%s). Later databases this process cannot identify are "
+            "not logged again.",
+            OWNERSHIP_4257_PENDING_LOG, failure, exc_info=True,
+        )
 
     async def _repair_ownership_4257(self) -> Optional[Dict[str, int]]:
         """Remove the owner rows the old backfill loop wrote against the evidence (#4257).

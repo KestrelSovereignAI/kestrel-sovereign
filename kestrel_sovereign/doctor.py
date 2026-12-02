@@ -27,10 +27,11 @@ Checks performed:
     fail-closed integrity audit safe-modes an agent on either at boot;
     doctor surfaces them pre-upgrade so operators can reanchor first
     (#2616) — see ``_check_anchor_consistency``.
-  - For each runtime database, the one-time #4257 ownership repair has
-    completed. A pending repair is a warning: boot runs it, and a refused or
-    failed attempt names its reason in that process's log and health — see
-    ``_check_ownership_repair``.
+  - For each runtime database, and the host-features database, the one-time
+    #4257 ownership repair has completed. A pending repair is a warning
+    without a reason: boot runs it, and a refused or failed attempt names its
+    reason in an ERROR line of that start's log, which the warning names —
+    see ``_check_ownership_repair`` and ``_check_host_ownership_repair``.
   - PostgreSQL hosts provide a reachable
     ``KESTREL_HOLD_EVIDENCE_DATABASE_URL`` on an independent cluster, and
     both runtime roles can read ``pg_catalog.pg_control_system()`` so that
@@ -161,6 +162,7 @@ def diagnose(project_dir: Path) -> DoctorReport:
     _check_anchor_consistency(readings, report)
     _check_ownership_repair(readings, report)
     _check_sqlite_hold_readiness(resolved, project_dir, report)
+    _check_host_ownership_repair(resolved, project_dir, report)
     _check_postgres_hold_readiness(resolved, project_dir, readings, report)
     _check_legacy_identity_exports(project_dir, report)
     _check_native_a2a_publication(multi_agent, project_dir, resolved, report)
@@ -178,8 +180,11 @@ def _check_ownership_repair(
     Boot runs the repair once and records its marker. A database without the
     marker has not run it yet, or its last attempt was refused or failed and
     boot went on. Why is known only to the process that attempted it, which
-    logged it and reports it through health; doctor, a separate process, can
-    say only that the repair is pending.
+    logged it at ERROR and reports it through health; doctor, a separate
+    process, can say only that the repair is pending. This amends rv-4257-3,
+    which had doctor report the reason too. Doctor is usually run while the
+    host is down, when health cannot be reached, so the warning names the
+    ERROR line to look for in that start's log (#4293).
 
     A reading taken from the anchor because the PostgreSQL runtime holds
     nothing for the agent yet is skipped: the runtime database is the one boot
@@ -194,12 +199,108 @@ def _check_ownership_repair(
         if key in seen or source.ownership_repaired:
             continue
         seen.add(key)
-        report.warn.append(
-            f"{source.describe()}: the #4257 ownership repair "
-            f"({_OWNERSHIP_REPAIR}) has not completed. The next start runs "
-            "it; if an attempt was refused or failed, the process that made "
-            "it logged why and reports it in its health checks."
+        report.warn.append(_ownership_repair_pending(source.describe()))
+
+
+def _ownership_repair_pending(database: str) -> str:
+    """Doctor's warning for a database whose #4257 repair has not completed."""
+    return (
+        f"{database}: the #4257 ownership repair ({_OWNERSHIP_REPAIR}) has "
+        "not completed. The next start runs it. If an earlier start's attempt "
+        "was refused or failed, that start's log says why in an ERROR line "
+        f"beginning '{_OWNERSHIP_REPAIR_PENDING_LOG}'."
+    )
+
+
+def _check_host_ownership_repair(
+    env: dict[str, str], project_dir: Path, report: DoctorReport
+) -> None:
+    """Report a pending #4257 ownership repair on the host-features database.
+
+    The host opens that SQLite database (``build_host_context``) and boot runs
+    the repair there as on an agent's database. Host health cannot be reached
+    while the host is down, which is when doctor is run, so doctor reads the
+    marker here the way ``_check_ownership_repair`` reads each agent's
+    (#4293). It opens the database read-only and creates nothing.
+
+    An absent database is a first boot, which has nothing to repair. A
+    database the host would refuse to open is reported by
+    ``_check_sqlite_hold_readiness``.
+    """
+    from kestrel_sovereign.private_storage import PrivateStorageError
+
+    try:
+        database = _sqlite_host_database_to_open(
+            env, project_dir, _sqlite_hold_database_path(env, project_dir)
         )
+    except (PrivateStorageError, OSError):
+        # The host refuses this store, or it cannot be inspected; the
+        # readiness check fails on the same condition.
+        return
+    database = Path(os.path.abspath(database))
+    where = f"host-features database {database}"
+    recorded = _read_sqlite_ownership_markers(database)
+    if recorded is None:
+        return
+    if isinstance(recorded, _UnreadableDB):
+        report.warn.append(
+            f"{where}: the #4257 ownership repair ({_OWNERSHIP_REPAIR}) could "
+            f"not be checked ({recorded.reason})"
+        )
+        return
+    if _OWNERSHIP_REPAIR not in recorded:
+        report.warn.append(_ownership_repair_pending(where))
+
+
+def _read_sqlite_ownership_markers(database: Path) -> set[str] | _UnreadableDB | None:
+    """The ownership markers a SQLite database records, read without changing it.
+
+    ``None`` when the database does not exist. It follows the diagnostic-open
+    contract of ``validate_sqlite_core_schema_readiness``: ``immutable=1``
+    without a WAL, ``mode=ro`` with a complete WAL pair, and a refusal for an
+    incomplete pair or a rollback journal, either of which a read-only open
+    would change or misread.
+    """
+    if not database.exists():
+        return None
+    wal_present = Path(f"{database}-wal").exists()
+    shm_present = Path(f"{database}-shm").exists()
+    if Path(f"{database}-journal").exists() or wal_present != shm_present:
+        return _UnreadableDB(
+            reason=(
+                "it has a rollback journal or an incomplete WAL sidecar pair, "
+                "which a read-only check cannot open without changing it; the "
+                "next start recovers it"
+            )
+        )
+    flags = "mode=ro" if wal_present else "mode=ro&immutable=1"
+    try:
+        with closing(
+            sqlite3.connect(f"{database.as_uri()}?{flags}", uri=True)
+        ) as conn:
+            conn.execute("PRAGMA query_only = ON")
+            return _recorded_ownership_markers(conn)
+    except sqlite3.DatabaseError as exc:
+        return _UnreadableDB(reason=f"DB unreadable ({exc})")
+    except sqlite3.Error as exc:
+        return _UnreadableDB(reason=f"sqlite error ({exc})")
+
+
+def _recorded_ownership_markers(conn: sqlite3.Connection) -> set[str]:
+    """Which ownership markers a SQLite ``schema_backfills`` holds, if it exists."""
+    markers = conn.execute(
+        "SELECT 1 FROM sqlite_master "
+        "WHERE type='table' AND name='schema_backfills'"
+    ).fetchone()
+    if markers is None:
+        return set()
+    return {
+        name
+        for (name,) in conn.execute(
+            "SELECT name FROM schema_backfills WHERE name IN (?, ?)",
+            (_OWNERSHIP_BACKFILL, _OWNERSHIP_REPAIR),
+        ).fetchall()
+    }
 
 
 def _check_native_a2a_publication(
@@ -1092,6 +1193,43 @@ def _sqlite_hold_database_path(env: dict[str, str], project_dir: Path) -> Path:
     return _sqlite_default_host_database_path(env, project_dir)
 
 
+def _sqlite_host_database_to_open(
+    env: dict[str, str], project_dir: Path, database: Path
+) -> Path:
+    """The host-features database the next start opens.
+
+    ``database`` itself, unless its path is implicit and the start would
+    first migrate the one earlier store it finds there; then that store.
+    Raises ``HostStorageError`` where the start would refuse to choose.
+    """
+    from kestrel_sovereign.host_features.storage import (
+        validate_host_database_migration_readiness,
+    )
+
+    configured_host_path = runtime_path_env(
+        HOST_DB_PATH_ENV, environ=env, base=project_dir
+    )
+    launcher_derived_path = runtime_path_env(
+        DERIVED_HOST_DB_PATH_ENV, environ=env, base=project_dir
+    )
+    if configured_host_path and launcher_derived_path != configured_host_path:
+        return database
+    sources: list[tuple[str, Path]] = []
+    if runtime_path_env(AGENT_DB_PATH_ENV, environ=env, base=project_dir):
+        sources.append(
+            (
+                "previous default host database",
+                _sqlite_default_host_database_path(env, project_dir),
+            )
+        )
+    sources.append(("legacy host database", project_dir / "kestrel_host.db"))
+    selected_source = validate_host_database_migration_readiness(
+        database,
+        tuple(sources),
+    )
+    return database if selected_source is None else selected_source[1]
+
+
 def _selected_hold_backend(env: dict[str, str]) -> str:
     """Resolve the configured Hold backend exactly as host startup does."""
 
@@ -1113,7 +1251,6 @@ def _check_sqlite_hold_readiness(
     from kestrel_sovereign.hold.state import validate_sqlite_hold_readiness
     from kestrel_sovereign.host_features.storage import (
         sqlite_family,
-        validate_host_database_migration_readiness,
         validate_host_database_parent_readiness,
         validate_sqlite_family_private,
     )
@@ -1127,32 +1264,12 @@ def _check_sqlite_hold_readiness(
         configured_host_path = runtime_path_env(
             HOST_DB_PATH_ENV, environ=env, base=project_dir
         )
-        launcher_derived_path = runtime_path_env(
-            DERIVED_HOST_DB_PATH_ENV, environ=env, base=project_dir
-        )
         agent_data_root = runtime_path_env(
             AGENT_DB_PATH_ENV, environ=env, base=project_dir
         )
-        path_is_implicit = not configured_host_path or (
-            launcher_derived_path == configured_host_path
+        readiness_database = _sqlite_host_database_to_open(
+            env, project_dir, database
         )
-        readiness_database = database
-        if path_is_implicit:
-            sources: list[tuple[str, Path]] = []
-            if agent_data_root:
-                sources.append(
-                    (
-                        "previous default host database",
-                        _sqlite_default_host_database_path(env, project_dir),
-                    )
-                )
-            sources.append(("legacy host database", project_dir / "kestrel_host.db"))
-            selected_source = validate_host_database_migration_readiness(
-                database,
-                tuple(sources),
-            )
-            if selected_source is not None:
-                _source_label, readiness_database = selected_source
         if _selected_hold_backend(env) == "sqlite":
             validate_sqlite_hold_readiness(
                 readiness_database,
@@ -1622,22 +1739,7 @@ def _has_ownership_ledger(source: _GovernanceSource) -> bool:
                     "SELECT 1 FROM sqlite_master "
                     "WHERE type='table' AND name='graph_node_owners'"
                 ).fetchone()
-                markers = conn.execute(
-                    "SELECT 1 FROM sqlite_master "
-                    "WHERE type='table' AND name='schema_backfills'"
-                ).fetchone()
-                recorded = (
-                    set()
-                    if markers is None
-                    else {
-                        name
-                        for (name,) in conn.execute(
-                            "SELECT name FROM schema_backfills "
-                            "WHERE name IN (?, ?)",
-                            (_OWNERSHIP_BACKFILL, _OWNERSHIP_REPAIR),
-                        ).fetchall()
-                    }
-                )
+                recorded = _recorded_ownership_markers(conn)
         except sqlite3.DatabaseError as exc:
             return _UnreadableDB(reason=f"DB unreadable ({exc})")
         except sqlite3.Error as exc:
@@ -3411,6 +3513,13 @@ _OWNERSHIP_BACKFILL = "ownership_2649"
 #: (``OWNERSHIP_4257_REPAIR``). Spelled here, like the marker above, so doctor
 #: does not import the storage stack it diagnoses.
 _OWNERSHIP_REPAIR = "ownership_4257_repair"
+
+#: The opening of the ERROR line a start logs when its #4257 repair attempt is
+#: refused or fails (``OWNERSHIP_4257_PENDING_LOG``), spelled here for the
+#: same reason. The rest of that line gives the reason doctor cannot read.
+_OWNERSHIP_REPAIR_PENDING_LOG = (
+    f"Ownership repair {_OWNERSHIP_REPAIR} (#4257) is pending"
+)
 
 
 @dataclass(frozen=True)

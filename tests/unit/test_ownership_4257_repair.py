@@ -27,6 +27,7 @@ from kestrel_sovereign.features import registered_recall
 from kestrel_sovereign.features.health.checks import check_ownership_repair
 from kestrel_sovereign.storage import async_database
 from kestrel_sovereign.storage.async_database import (
+    OWNERSHIP_4257_PENDING_LOG,
     OWNERSHIP_4257_REPAIR,
     AsyncDatabase,
     OwnershipRepairError,
@@ -739,10 +740,13 @@ async def test_r6a_a_failed_repair_rolls_back_logs_once_and_is_not_retried(
     assert await _node_owners(db) == owners
     assert await _edge_owners(db) == edges
     assert await _ledger(db) == ledger
-    assert len(_repair_errors(caplog)) == 1
+    (error_line,) = _repair_errors(caplog)
+    # The ERROR line carries the full text, and begins as doctor says (#4293).
+    assert error_line.getMessage().startswith(OWNERSHIP_4257_PENDING_LOG)
+    assert "injected database failure" in error_line.getMessage()
     state = await db.ownership_repair_state()
     assert state.pending and state.attempted
-    assert "injected database failure" in state.reason
+    assert state.reason == "failed: QueryError"
 
     attempts = []
     real_repair = db._repair_ownership_4257
@@ -872,14 +876,22 @@ async def test_r6e_health_reports_a_pending_repair_and_its_reason(
     failed = await check_ownership_repair(db)
     assert failed["status"] == "warn"
     assert OWNERSHIP_4257_REPAIR in failed["message"]
-    assert "injected for health" in failed["message"]
-    assert failed["details"]["reason"] is not None
+    assert "its last attempt in this process failed: QueryError" in failed["message"]
+    assert failed["details"]["reason"] == "failed: QueryError"
+    # The driver's text stays in the ERROR log (#4293).
+    assert "injected for health" not in json.dumps(failed)
 
 
 async def test_r6e_doctor_reports_a_pending_repair_without_a_reason(tmp_path):
+    """Amended by #4293: doctor names the ERROR line, not health checks.
+
+    rv-4257-3 had doctor report the reason; only the attempting process holds
+    it, and doctor usually runs while the host, and so health, is down.
+    """
     from kestrel_sovereign import doctor
 
     assert doctor._OWNERSHIP_REPAIR == OWNERSHIP_4257_REPAIR
+    assert doctor._OWNERSHIP_REPAIR_PENDING_LOG == OWNERSHIP_4257_PENDING_LOG
     path = tmp_path / "kestrel_prime.db"
     db = await AsyncDatabase.sqlite(str(path))
     try:
@@ -914,6 +926,8 @@ async def test_r6e_doctor_reports_a_pending_repair_without_a_reason(tmp_path):
     (warning,) = report.warn
     assert OWNERSHIP_4257_REPAIR in warning and "has not completed" in warning
     assert "in-process only" not in warning
+    assert f"ERROR line beginning '{OWNERSHIP_4257_PENDING_LOG}'" in warning
+    assert "health" not in warning
 
 
 async def test_r6f_two_spellings_of_one_sqlite_file_share_one_guard(
@@ -949,7 +963,8 @@ async def test_r6f_two_spellings_of_one_sqlite_file_share_one_guard(
         monkeypatch.setattr(second, "_repair_ownership_4257", counted)
         await second._attempt_ownership_4257_repair()
         assert attempts == [], "the other spelling attempted the repair again"
-        assert "injected for the guard" in (await second.ownership_repair_state()).reason
+        state = await second.ownership_repair_state()
+        assert state.attempted and state.reason == "failed: QueryError"
     finally:
         await second.close()
         await first.close()
@@ -1122,3 +1137,344 @@ def test_doctor_runs_the_ownership_repair_check(tmp_path, monkeypatch):
     monkeypatch.setattr(doctor, "_check_semantic_registry", lambda report: None)
     doctor.diagnose(tmp_path)
     assert calls == [[]]
+
+
+# ---------------------------------------------------------------------------
+# #4293: how a pending or failed repair is reported (F3)
+# ---------------------------------------------------------------------------
+
+
+#: A node id as PostgreSQL quotes it in a constraint error's DETAIL line. A
+#: ``concept:`` id holds label text, so it must not reach health.
+_SECRET_NODE = f"concept:{B}:a private label"
+
+
+def _postgres_unique_violation():
+    """A real asyncpg UniqueViolationError whose text carries a DETAIL line."""
+    import asyncpg
+
+    return asyncpg.UniqueViolationError.new({
+        "C": "23505",
+        "M": 'duplicate key value violates unique constraint "graph_node_owners_pkey"',
+        "D": f"Key (node_id, agent_id)=({_SECRET_NODE}, {A}) already exists.",
+    })
+
+
+async def _health_log_text(db, monkeypatch):
+    """Run the health feature once on ``db``; return what ``health_log`` kept."""
+    from types import SimpleNamespace
+
+    from kestrel_sovereign.features.health.feature import HealthFeature
+
+    monkeypatch.setattr(HealthFeature, "_start_background_loop", lambda self: None)
+    agent = SimpleNamespace(
+        did=A, agent_id=A, _raw_storage=SimpleNamespace(db=db), storage=None,
+        bootstrap_service=None, context_manager=None, dispatcher=None,
+        llm_service=None, memory_retriever=None, memory_consolidator=None,
+    )
+    feature = HealthFeature(agent)
+    await feature.initialize()
+    result = await feature._run_health()
+    rows = await db.fetchall(
+        "SELECT checks_json FROM health_log WHERE id = ?", (result["id"],)
+    )
+    assert len(rows) == 1, "the health run was not kept in health_log"
+    (ownership,) = [c for c in result["checks"] if c["name"] == "ownership_repair"]
+    return rows[0][0], ownership
+
+
+async def test_4293_health_names_a_postgres_error_by_class_and_sqlstate_only(
+    open_database, monkeypatch, caplog
+):
+    """P2-2: the DETAIL line's key values stay in the ERROR log."""
+    db = await open_database()
+    await db.execute(
+        "DELETE FROM schema_backfills WHERE name = ?", (OWNERSHIP_4257_REPAIR,)
+    )
+    driver = _postgres_unique_violation()
+
+    async def fail():
+        raise QueryError(f"Query failed: {driver}\nQuery: INSERT ...") from driver
+
+    monkeypatch.setattr(db, "_apply_ownership_4257_repair", fail)
+    caplog.set_level(logging.INFO, logger=async_database.logger.name)
+    await db._init_schema()
+
+    (error_line,) = _repair_errors(caplog)
+    assert _SECRET_NODE in error_line.getMessage(), "the ERROR log keeps the text"
+
+    check = await check_ownership_repair(db)
+    reason = "failed: QueryError from UniqueViolationError (SQLSTATE 23505)"
+    assert check["details"]["reason"] == reason
+    assert reason in check["message"]
+    kept, ownership = await _health_log_text(db, monkeypatch)
+    assert ownership["details"]["reason"] == reason
+    for surface in (json.dumps(check), kept):
+        for fragment in (_SECRET_NODE, "a private label", "already exists",
+                         "duplicate key", "DETAIL"):
+            assert fragment not in surface, (fragment, surface)
+
+
+async def test_4293_a_real_constraint_error_reaches_health_without_its_key(
+    open_database, monkeypatch, caplog
+):
+    """P2-2 on the database itself: PostgreSQL quotes the key; health must not."""
+    db = await open_database()
+    await db.execute(
+        "DELETE FROM schema_backfills WHERE name = ?", (OWNERSHIP_4257_REPAIR,)
+    )
+
+    async def duplicate():
+        for _ in range(2):
+            await db.execute(
+                "INSERT INTO graph_node_owners (node_id, agent_id) VALUES (?, ?)",
+                (_SECRET_NODE, A),
+            )
+
+    monkeypatch.setattr(db, "_apply_ownership_4257_repair", duplicate)
+    caplog.set_level(logging.INFO, logger=async_database.logger.name)
+    await db._attempt_ownership_4257_repair()
+
+    assert await _owners_of(db, _SECRET_NODE) == set(), "the repair rolled back"
+    (error_line,) = _repair_errors(caplog)
+    check = await check_ownership_repair(db)
+    reason = check["details"]["reason"]
+    if db.backend_type == "postgres":
+        assert _SECRET_NODE in error_line.getMessage()
+        assert "UniqueViolationError" in reason and "(SQLSTATE 23505)" in reason
+    else:
+        assert "UNIQUE constraint failed" in error_line.getMessage()
+        assert "IntegrityError" in reason and "SQLSTATE" not in reason
+    kept, _ownership = await _health_log_text(db, monkeypatch)
+    for surface in (json.dumps(check), kept):
+        assert _SECRET_NODE not in surface and "a private label" not in surface
+        assert "constraint" not in surface
+
+
+async def test_4293_a_state_read_failure_reaches_health_without_its_text(
+    open_database, monkeypatch
+):
+    db = await open_database()
+    driver = _postgres_unique_violation()
+
+    async def unreadable():
+        raise QueryError(f"Query failed: {driver}") from driver
+
+    monkeypatch.setattr(db, "ownership_repair_state", unreadable)
+    check = await check_ownership_repair(db)
+    assert check["status"] == "warn"
+    assert check["message"] == (
+        "Ownership repair state could not be read: "
+        "QueryError from UniqueViolationError (SQLSTATE 23505)"
+    )
+    assert _SECRET_NODE not in json.dumps(check)
+
+
+def test_4293_the_summary_carries_no_text_and_a_well_formed_sqlstate_only():
+    from kestrel_sovereign.storage.async_database import database_error_summary
+
+    driver = _postgres_unique_violation()
+    wrapped = QueryError(f"Query failed: {driver}")
+    wrapped.__cause__ = driver
+    assert database_error_summary(wrapped) == (
+        "QueryError from UniqueViolationError (SQLSTATE 23505)"
+    )
+
+    class Odd(Exception):
+        sqlstate = "not a code: Key (x)=(secret)"
+
+    assert database_error_summary(Odd("secret text")) == "Odd"
+    loop = QueryError("a")
+    loop.__cause__ = loop
+    assert database_error_summary(loop) == "QueryError"
+
+
+class _UnknownAdapter:
+    """A backend adapter that is neither SQLite nor PostgreSQL (F1's ``None``).
+
+    It delegates every call to a real backend but cannot say whether a
+    transaction is open, and has no file to key the guard by.
+    """
+
+    backend_type = "custom"
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):
+        if name in ("owns_open_transaction", "db_path"):
+            raise AttributeError(name)
+        return getattr(self._inner, name)
+
+
+async def test_4293_an_adapter_refused_on_every_start_fails_health(open_database):
+    """P3-3(a): F1 refuses it every time, so health must not read ``pass``."""
+    db = await open_database()
+    await db.execute(
+        "DELETE FROM schema_backfills WHERE name = ?", (OWNERSHIP_4257_REPAIR,)
+    )
+    custom = AsyncDatabase(_UnknownAdapter(db.backend))
+    assert custom.owns_open_transaction is None
+
+    before = await check_ownership_repair(custom)
+    assert before["status"] == "fail", before
+    assert before["details"]["refused_on_every_start"] is True
+    assert before["details"]["attempted"] is False
+    assert "cannot say whether a transaction is open" in before["message"]
+
+    await custom._attempt_ownership_4257_repair()
+    assert not await _marker(custom)
+    after = await check_ownership_repair(custom)
+    assert after["status"] == "fail", after
+    assert after["details"]["attempted"] is True
+    assert after["details"]["reason"].startswith("was refused")
+    assert "no start can run it here" in after["message"]
+
+    # A known adapter with the same pending marker is only a warning.
+    assert (await check_ownership_repair(db))["status"] == "warn"
+
+
+async def test_4293_an_unidentified_database_is_recorded_and_logged_once(
+    open_database, monkeypatch, caplog
+):
+    """P3-3(b): health names why, and boot does not log the ERROR again."""
+    db = await open_database()
+    await db.execute(
+        "DELETE FROM schema_backfills WHERE name = ?", (OWNERSHIP_4257_REPAIR,)
+    )
+    driver = _postgres_unique_violation()
+
+    async def unidentifiable():
+        raise QueryError(f"Query failed: {driver}") from driver
+
+    monkeypatch.setattr(db, "_ownership_repair_key", unidentifiable)
+    caplog.set_level(logging.INFO, logger=async_database.logger.name)
+    await db._init_schema()
+    await db._init_schema()
+
+    (error_line,) = _repair_errors(caplog)
+    assert error_line.getMessage().startswith(OWNERSHIP_4257_PENDING_LOG)
+    reason = (
+        "could not identify this database for it: "
+        "QueryError from UniqueViolationError (SQLSTATE 23505)"
+    )
+    for check in [await check_ownership_repair(db)]:
+        assert check["status"] == "warn"
+        assert check["details"] == {
+            "marker": OWNERSHIP_4257_REPAIR, "attempted": True,
+            "reason": reason, "refused_on_every_start": False,
+        }
+        assert "has not attempted" not in check["message"]
+        assert _SECRET_NODE not in json.dumps(check)
+
+    # Another database object this process cannot identify keeps its own
+    # reason but logs nothing more.
+    other = await open_database()
+    await other.execute(
+        "DELETE FROM schema_backfills WHERE name = ?", (OWNERSHIP_4257_REPAIR,)
+    )
+    monkeypatch.setattr(other, "_ownership_repair_key", unidentifiable)
+    await other._attempt_ownership_4257_repair()
+    assert len(_repair_errors(caplog)) == 1
+    assert (await other.ownership_repair_state()).reason == reason
+
+    # Identified again, the record stands until an attempt replaces it, even
+    # one that execution control interrupts and so leaves no record.
+    monkeypatch.delattr(db, "_ownership_repair_key")
+    state = await db.ownership_repair_state()
+    assert state.attempted and state.reason == reason
+
+    async def interrupted():
+        raise ExecutionCommitOutcomeError("unknown")
+
+    monkeypatch.setattr(db, "_repair_ownership_4257", interrupted)
+    with pytest.raises(ExecutionCommitOutcomeError):
+        await db._attempt_ownership_4257_repair()
+    state = await db.ownership_repair_state()
+    assert not state.attempted and state.reason is None, state
+    monkeypatch.delattr(db, "_repair_ownership_4257")
+    await db._init_schema()
+    assert await _marker(db)
+    assert (await check_ownership_repair(db))["status"] == "pass"
+
+
+async def test_4293_doctor_reports_a_pending_repair_on_the_host_features_database(
+    tmp_path,
+):
+    """P3-2: doctor reads the host-features database read-only."""
+    import sqlite3
+    from contextlib import closing
+
+    from kestrel_sovereign import doctor
+
+    host_dir = tmp_path / "host-data"
+    host_dir.mkdir(mode=0o700)
+    path = host_dir / "host-features.db"
+    env = {"KESTREL_HOST_DB_PATH": str(path), "HOME": str(tmp_path / "home")}
+
+    def report_for(environment=env):
+        report = doctor.DoctorReport()
+        doctor._check_host_ownership_repair(environment, tmp_path, report)
+        return report
+
+    assert report_for().warn == [], "an absent database is a first boot"
+    db = await AsyncDatabase.sqlite(str(path))
+    await db.close()
+    assert report_for().warn == []
+
+    with closing(sqlite3.connect(str(path))) as conn, conn:
+        conn.execute(
+            "DELETE FROM schema_backfills WHERE name = ?", (OWNERSHIP_4257_REPAIR,)
+        )
+    files = sorted(entry.name for entry in host_dir.iterdir())
+    content = path.read_bytes()
+    report = report_for()
+    assert report.ready
+    (warning,) = report.warn
+    assert warning.startswith(f"host-features database {path}:")
+    assert OWNERSHIP_4257_REPAIR in warning and "has not completed" in warning
+    assert f"ERROR line beginning '{OWNERSHIP_4257_PENDING_LOG}'" in warning
+    assert sorted(entry.name for entry in host_dir.iterdir()) == files
+    assert path.read_bytes() == content, "doctor changed the host database"
+
+    # The implicit location, under the agent-data root, is read the same way.
+    data_root = tmp_path / "agent_data"
+    (data_root / "host-data").mkdir(parents=True, mode=0o700)
+    implicit = data_root / "host-data" / "host-features.db"
+    path.rename(implicit)
+    (warning,) = report_for(
+        {"KESTREL_DB_PATH": str(data_root), "HOME": str(tmp_path / "home")}
+    ).warn
+    assert warning.startswith(f"host-features database {implicit}:")
+
+    # With no database there yet, the start migrates the legacy store, so
+    # that is the one doctor reads.
+    legacy = tmp_path / "kestrel_host.db"
+    implicit.rename(legacy)
+    legacy_env = {"HOME": str(tmp_path / "home")}
+    (warning,) = report_for(legacy_env).warn
+    assert warning.startswith(f"host-features database {legacy}:")
+    legacy.rename(implicit)
+
+    # A database a read-only check cannot open without changing it is named.
+    wal = implicit.with_name(implicit.name + "-wal")
+    wal.write_bytes(b"")
+    (warning,) = report_for(
+        {"KESTREL_DB_PATH": str(data_root), "HOME": str(tmp_path / "home")}
+    ).warn
+    assert "could not be checked" in warning
+    assert not implicit.with_name(implicit.name + "-shm").exists()
+
+
+def test_4293_doctor_runs_the_host_ownership_repair_check(tmp_path, monkeypatch):
+    from kestrel_sovereign import doctor
+
+    calls = []
+    monkeypatch.setattr(
+        doctor, "_check_host_ownership_repair",
+        lambda env, project_dir, report: calls.append(project_dir),
+    )
+    monkeypatch.setattr(doctor, "_check_core_lock", lambda report: None)
+    monkeypatch.setattr(doctor, "_check_semantic_registry", lambda report: None)
+    doctor.diagnose(tmp_path)
+    assert calls == [tmp_path]
