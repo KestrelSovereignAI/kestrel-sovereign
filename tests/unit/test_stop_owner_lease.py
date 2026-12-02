@@ -18,6 +18,7 @@ import sqlite3
 import stat
 import threading
 import time
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -257,6 +258,63 @@ class _HeldRenewals:
         assert await asyncio.to_thread(self.entered.wait, 10)
 
 
+@dataclass(frozen=True)
+class _Attempt:
+    """One renewal attempt the owner heartbeat issued, as the test saw it.
+
+    ``began`` and ``finished`` are when it entered the renewal and returned;
+    ``outcome`` is ``accepted``, the lease-over outcome it found, or the type
+    name of what it raised. ``finished`` is ``None`` while it is out.
+    """
+
+    owner_id: str
+    began: float
+    finished: float | None = None
+    outcome: str | None = None
+
+
+class _RenewalAttempts:
+    """Record every renewal attempt the owner heartbeat issues (#4318).
+
+    An attempt that issues no statement (M2's lapse) never enters the
+    renewal, so it is not recorded.
+    """
+
+    def __init__(self, monkeypatch):
+        self._lock = threading.Lock()
+        self._attempts: list[_Attempt] = []
+        _patch_heartbeat_renewal(monkeypatch, self._renew)
+
+    async def _renew(self, original, store, owner_id, **kwargs):
+        with self._lock:
+            index = len(self._attempts)
+            self._attempts.append(_Attempt(owner_id, time.monotonic()))
+        outcome = "accepted"
+        try:
+            result = await original(store, owner_id, **kwargs)
+            if isinstance(result, OwnerLeaseOver):
+                outcome = result.outcome
+            return result
+        except BaseException as error:
+            outcome = type(error).__name__
+            raise
+        finally:
+            with self._lock:
+                self._attempts[index] = replace(
+                    self._attempts[index], finished=time.monotonic(), outcome=outcome
+                )
+
+    def out_since(self, instant: float) -> list[_Attempt]:
+        """Every attempt that was out at ``instant`` or began after it."""
+
+        with self._lock:
+            return [
+                attempt
+                for attempt in self._attempts
+                if attempt.finished is None or attempt.finished > instant
+            ]
+
+
 async def _lease_row(store, owner_id: str):
     return await store.lease.read(owner_id)
 
@@ -347,11 +405,31 @@ async def test_step0_the_host_and_lease_files_are_wal_as_the_heartbeat_opens_the
 @pytest.mark.asyncio
 @pytest.mark.timeout(60)
 async def test_s1_a_held_stop_database_lock_does_not_fence_and_a_later_mark_arrives(
-    stop_database,
+    stop_database, monkeypatch
 ):
+    """A writer holding the Stop database (on PostgreSQL, a lock on the
+    owner's generation row) holds no renewal back, so it cannot fence the
+    owner. The test waits, with the lock held, for the heartbeat's renewals
+    to go through it, two leases' worth: it does not bet a 0.5 s lease on no
+    commit taking that long (#4318). On PostgreSQL it also asserts that no
+    session waited on the held lock; on SQLite a write waiting for the held
+    writer slot fails or never returns while it is held, which the progress
+    check sees. A lapse a slow runner causes is not the lock's, so it is
+    allowed; any fence must be such a lapse. A Stop mark committed after the
+    hold is delivered through a renewal."""
+
+    attempts = _RenewalAttempts(monkeypatch)
     database, store, registry = await stop_database.owner()
+    heartbeat = registry._heartbeat
     agent = _ReplicaAgent(f"did:test:s1-{_suffix()}")
-    agent.cancel_current_request = MagicMock(return_value=True)
+    # Each cancellation, with the renewal the registry last observed.
+    cancelled = []
+    agent.cancel_current_request = MagicMock(
+        side_effect=lambda **kwargs: cancelled.append(
+            (kwargs, registry._observed_renewal)
+        )
+        or True
+    )
     generation_id = await _admit(registry, agent)
     peer_database, peer = await stop_database.store()
     holder = transaction = None
@@ -378,11 +456,74 @@ async def test_s1_a_held_stop_database_lock_does_not_fence_and_a_later_mark_arri
                 generation_id,
             )
         held_at = time.monotonic()
-        while time.monotonic() - held_at < 3 * _LEASE:
-            assert not registry.fences, _no_fence(registry)
-            await asyncio.sleep(_POLL)
-        accepted = registry._heartbeat.latest_accepted(registry._owner_id)
-        assert accepted.started > held_at + 2 * _LEASE
+
+        def state() -> str:
+            return (
+                "the heartbeat: "
+                f"{heartbeat.describe(time.monotonic(), _LEASE)}; renewal "
+                f"attempts out since the lock was taken: "
+                f"{attempts.out_since(held_at)}; fences: {registry.fences}"
+            )
+
+        def through(attempt) -> bool:
+            return attempt.outcome == "accepted" and attempt.began > held_at + 2 * _LEASE
+
+        # On PostgreSQL the database says whether anything waited on the held
+        # lock: nothing in this test may, so a renewal it delayed, then let
+        # through, is caught however fast the runner is.
+        waiters: list[int] = []
+        sampling = asyncio.Event()
+
+        async def sample_waiters() -> None:
+            holder_pid = holder.get_server_pid()
+            while not sampling.is_set():
+                waiting = int(
+                    await peer_database.fetchval(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE ? = ANY(pg_blocking_pids(pid))",
+                        (holder_pid,),
+                    )
+                )
+                if waiting:
+                    waiters.append(waiting)
+                await asyncio.sleep(_POLL)
+
+        sampler = (
+            asyncio.create_task(sample_waiters())
+            if stop_database.backend == "postgres"
+            else None
+        )
+        try:
+            await _wait_for(
+                lambda: any(through(attempt) for attempt in attempts.out_since(held_at)),
+                cause=lambda: (
+                    "no renewal that began two leases into the held lock was "
+                    f"accepted while it was held; {state()}"
+                ),
+            )
+        finally:
+            sampling.set()
+            if sampler is not None:
+                await sampler
+        assert not waiters, (
+            f"sessions waited on the held lock while it was held: {waiters}; "
+            f"{state()}"
+        )
+        # Attempts are sequential: every one out during the hold, up to that
+        # renewal, has finished. Each went through the lock.
+        out = attempts.out_since(held_at)
+        progressed = next(attempt for attempt in out if through(attempt))
+        held_back = [
+            attempt
+            for attempt in out
+            if attempt.began <= progressed.began and attempt.outcome != "accepted"
+        ]
+        assert not held_back, f"the held lock held renewals back; {state()}"
+        # A fence meanwhile can only be a lapse a slow runner caused.
+        assert all(
+            reason.startswith("owner lease not renewed for ")
+            for _at, reason in registry.fences
+        ), state()
         if stop_database.backend == "sqlite":
             holder.rollback()
             holder.close()
@@ -393,12 +534,31 @@ async def test_s1_a_held_stop_database_lock_does_not_fence_and_a_later_mark_arri
                 await holder.close()
         holder = None
 
-        await peer.mark_turn(agent.agent_id, "turn")
-        marked_at = time.monotonic()
-        await _wait_for(lambda: agent.cancel_current_request.called, timeout=10)
-        assert time.monotonic() - marked_at < _LEASE
-        agent.cancel_current_request.assert_called_with(request_id="turn", generation=1)
-        assert not registry.fences, _no_fence(registry)
+        # A turn admitted after the hold, under whichever owner then holds the
+        # lease, gets the mark through a renewal's inventory.
+        after_hold_id = await _admit(registry, agent, "after-hold")
+        await peer.mark_turn(agent.agent_id, "after-hold")
+
+        def delivered():
+            return next(
+                (
+                    entry
+                    for entry in cancelled
+                    if entry[0].get("request_id") == "after-hold"
+                ),
+                None,
+            )
+
+        await _wait_for(
+            lambda: delivered() is not None,
+            cause=lambda: f"the Stop mark was never delivered; {state()}",
+        )
+        call, carrier = delivered()
+        assert call == {"request_id": "after-hold", "generation": 1}
+        assert (
+            carrier is not None
+            and after_hold_id in carrier.poll.stop_generation_ids
+        ), f"the turn was cancelled, not by a renewal carrying its mark; {state()}"
     finally:
         if holder is not None:
             if stop_database.backend == "sqlite":
@@ -697,7 +857,7 @@ async def test_s5_a_frozen_owner_is_reaped_one_lease_after_its_last_renewal(
         assert await _row_owner(database, generation_id, "stop_unresolved_invocations")
         assert (await peer.lease.read(registry._owner_id)).ended
     finally:
-        gate.open()
+        gate.release()
 
 
 # --------------------------------------------------------------------------
@@ -930,7 +1090,7 @@ async def test_s8_a_wall_clock_jump_with_no_stop_waiting_fences_nothing(
         assert await asyncio.wait_for(turn, timeout=10) == "clock-turn"
         assert not registry.fences, _no_fence(registry)
     finally:
-        gate.open()
+        gate.release()
         await _finish(agent, turn)
 
 
@@ -979,7 +1139,7 @@ async def test_s9_a_wall_clock_jump_with_a_stop_declaring_first_fences_as_declar
             database, generation_id, "stop_active_invocations"
         ) is None
     finally:
-        gate.open()
+        gate.release()
         await _finish(agent, turn)
 
 
@@ -1018,7 +1178,7 @@ async def test_s10_a_lost_generation_fences_naming_both_clock_gaps(
         assert float(gaps.group(2)) < lease
         assert (gaps.group(3) is not None) is bool(jump_seconds), reason
     finally:
-        gate.open()
+        gate.release()
         await _finish(agent, turn)
 
 
@@ -1281,6 +1441,12 @@ async def test_s21_an_old_reaper_retiring_a_live_generation_fences_the_owner_and
 async def test_s14_a_slow_lease_statement_fences_one_lease_after_it_began(
     stop_database, monkeypatch
 ):
+    """M1: the lease runs from a renewal's start. A statement that takes 0.75
+    of a lease, then succeeds, with no later renewal, fences a lease after the
+    renewal began: after its start's lease runs out, and before a lease from
+    the statement's return would. The bounds are those two instants, not
+    wall-clock slack on a loaded runner (#4326)."""
+
     # A long lease: the slow statement (0.75 of it) ends a quarter lease
     # before the previous renewal's lease runs out, which leaves the fold
     # room to move the basis on a loaded runner.
@@ -1288,7 +1454,10 @@ async def test_s14_a_slow_lease_statement_fences_one_lease_after_it_began(
     _database, _store, registry = await stop_database.owner(lease=lease_seconds)
     agent = _ReplicaAgent(f"did:test:s14-{_suffix()}")
     await _admit(registry, agent)
+    heartbeat = registry._heartbeat
     slow, slow_done, failing = threading.Event(), threading.Event(), threading.Event()
+    # When the slow statement returned, on the heartbeat thread.
+    returned: list[float] = []
     original = StopOwnerLeaseStore.renew
 
     async def slow_renew(lease, owner_id, phase=None):
@@ -1298,6 +1467,7 @@ async def test_s14_a_slow_lease_statement_fences_one_lease_after_it_began(
             try:
                 return await original(lease, owner_id, phase)
             finally:
+                returned.append(time.monotonic())
                 failing.set()
                 slow_done.set()
         return await original(lease, owner_id, phase)
@@ -1310,19 +1480,39 @@ async def test_s14_a_slow_lease_statement_fences_one_lease_after_it_began(
     monkeypatch.setattr(StopOwnerLeaseStore, "renew", slow_renew)
     _patch_heartbeat_renewal(monkeypatch, failing_after)
     slow.set()
-    assert await asyncio.to_thread(slow_done.wait, 10)
-    await _wait_for(
-        lambda: registry._heartbeat.latest_renewed().finished
-        - registry._heartbeat.latest_renewed().started
-        >= 0.7 * lease_seconds
+    assert await asyncio.to_thread(slow_done.wait, 10), (
+        "the slow lease statement never returned"
     )
-    slow_renewal = registry._heartbeat.latest_renewed()
+    statement_returned = returned[0]
+    # Every attempt after the slow one fails, so the newest accepted renewal
+    # to finish after the statement returned is the slow renewal itself.
+    await _wait_for(
+        lambda: (renewal := heartbeat.latest_renewed()) is not None
+        and renewal.finished >= statement_returned,
+        cause=lambda: f"the slow renewal was never accepted: {heartbeat.latest()}",
+    )
+    slow_renewal = heartbeat.latest_renewed()
+    # Its phase timings show the statement held it 0.75 of a lease.
+    longest_phase, longest = max(slow_renewal.phases, key=lambda phase: phase[1])
+    assert longest >= 0.75 * lease_seconds - 0.001, slow_renewal.phases
 
     fenced_at = await _wait_fence(registry)
 
-    assert fenced_at - slow_renewal.started >= lease_seconds - 0.02
-    assert fenced_at - slow_renewal.started < lease_seconds + _SLACK
-    assert _fence_reason(registry).startswith("owner lease not renewed for ")
+    reason = _fence_reason(registry)
+    assert reason.startswith("owner lease not renewed for "), reason
+    # Not before a lease from the renewal's start: the slow renewal was folded
+    # in, and nothing older fenced.
+    assert fenced_at - slow_renewal.started >= lease_seconds, (
+        f"fenced {fenced_at - slow_renewal.started:.3f} s after the slow "
+        f"renewal began, before its lease ran out: {reason}"
+    )
+    # Before a lease from the statement's return: the lease ran from the
+    # renewal's start, not from when its statement finished (M1).
+    assert fenced_at < statement_returned + lease_seconds, (
+        f"fenced {fenced_at - statement_returned:.3f} s after the slow "
+        f"statement returned, a lease or more ({longest_phase} took "
+        f"{longest:.3f} s): the lease ran from the renewal's finish: {reason}"
+    )
 
 
 @pytest.mark.asyncio
