@@ -35,6 +35,7 @@ from tests.integration.test_native_mcp_publication import (
 from tests.integration.test_native_mcp_publication import (
     publication as _publication,
 )
+from tests.shared.task_wait import task_outcome, unless_task_ends, until_tasks_end
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
 assistant_agent = _assistant_agent
@@ -271,31 +272,40 @@ async def test_native_raw_result_holds_privacy_until_actual_body_delivery(public
             return await client.call_tool("probe_private_memory_delivery", {})
 
     original_call = asyncio.create_task(call())
-    entered = asyncio.create_task(body_entered.wait())
-    transition = observer = None
+    transition = None
     try:
-        await asyncio.wait({entered, original_call}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
-        assert body_entered.is_set(), "Original native memory result did not reach actual body delivery"
+        # Actual body delivery itself, or the call ending without reaching it.
+        await unless_task_ends(body_entered.wait(), original_call,
+                               step="actual body delivery of the original native memory result")
+        assert body_entered.is_set(), (
+            "Original native memory result did not reach actual body delivery; call "
+            + task_outcome(original_call))
         transition = asyncio.create_task(owner.agent.set_privacy_mode(PrivacyMode.EPHEMERAL))
+
+        def gate_state():
+            return f"gate locked: {gate.locked()}, waiting writers: {gate._lock._waiting_writers}"
 
         async def queued_transition():
             while not gate._lock._waiting_writers:
                 await asyncio.sleep(0)
 
-        observer = asyncio.create_task(queued_transition())
-        await asyncio.wait({observer, transition}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+        # The transition queues behind the delivery's lease, or it lands first.
+        await unless_task_ends(queued_transition(), transition,
+                               step="the privacy transition to queue behind the delivery", state=gate_state)
         protected = gate.locked() and not transition.done() and gate._lock._waiting_writers > 0
+        protection = gate_state() + "; transition " + task_outcome(transition)
         release.set()
+        await until_tasks_end((original_call, transition),
+                              step="the call and the transition to finish after delivery", state=gate_state)
         result, transition_result = await asyncio.gather(original_call, transition, return_exceptions=True)
     finally:
         release.set()
-        for task in (entered, observer):
-            if task is not None:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
         await asyncio.gather(original_call, *([transition] if transition is not None else []), return_exceptions=True)
-    assert protected, "Privacy transition landed before original native private bytes were physically delivered"
-    assert not isinstance(result, BaseException) and not isinstance(transition_result, BaseException)
+    assert protected, (
+        "Privacy transition landed before original native private bytes were physically delivered; "
+        + protection)
+    assert not isinstance(result, BaseException) and not isinstance(transition_result, BaseException), (
+        f"call: {result!r}; transition: {transition_result!r}")
     assert not result.is_error and private in result.model_dump_json()
     if execution == "probe":
         assert len(callback_finished) == 1 and result.structured_content == {"memory": private}

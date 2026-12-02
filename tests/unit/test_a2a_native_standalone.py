@@ -29,6 +29,7 @@ from kestrel_sovereign.a2a.native_standalone import (
 )
 from kestrel_sovereign.features.peers.directory import PeerRequester
 from kestrel_sovereign.identity.runtime_identity import AgentIdentity
+from tests.shared.task_wait import task_outcome, unless_task_ends, until_tasks_end
 from tests.utils.native_a2a import signing_identity
 from tests.utils.native_a2a_security import (
     EXTENSIONS,
@@ -160,6 +161,30 @@ def install_passthrough_middleware(app):
     app.add_middleware(BaseHTTPMiddleware, dispatch=dispatch)
 
 
+async def settle_inprocess_exchanges(transport):
+    """Close the in-process transport once its original sources have retired.
+
+    An exchange's close waits for its original ASGI sources only until the
+    client's read deadline. Past it, close reports those exact owner Tasks as
+    pending retirement debt and keeps the exchange: a slow host, not a leak.
+    Wait for the owners the debt names, then close again (#4330). Returns the
+    settling close's error, which re-reports original failure evidence, or None.
+    """
+    from kestrel_sovereign.execution_custody import execution_cleanup_debts
+
+    while True:
+        try:
+            await transport.aclose()
+        except BaseException as error:
+            pending = [owner for _, owner in execution_cleanup_debts(error)
+                       if isinstance(owner, asyncio.Future) and not owner.done()]
+            if not pending:
+                return error
+            await until_tasks_end(pending, step="the original ASGI owners its close reported pending to retire")
+        else:
+            return None
+
+
 @pytest.mark.parametrize("protocol", ["JSONRPC", "HTTP+JSON"])
 @pytest.mark.parametrize("inprocess", [False, True])
 async def test_one_runtime_serves_signed_card_and_sdk_tasks_without_an_agent_manager(
@@ -211,8 +236,17 @@ async def test_inprocess_signed_sdk_observes_initial_and_progress_before_complet
                 await events.put(event)
 
         consuming = create_owned_task(collect())
+
+        async def next_event(expected):
+            # The next streamed event itself, or the SDK stream ending first.
+            delivered, event = await unless_task_ends(events.get(), consuming, step=f"the {expected} event")
+            if not delivered and not events.empty():
+                delivered, event = True, events.get_nowait()
+            assert delivered, f"The signed SDK stream ended before its {expected} event: " + task_outcome(consuming)
+            return event
+
         try:
-            initial = await asyncio.wait_for(events.get(), 1)
+            initial = await next_event("initial")
             assert initial.HasField("task")
             task_id = initial.task.id
             assert initial.task.status.state == TaskState.TASK_STATE_SUBMITTED
@@ -221,7 +255,7 @@ async def test_inprocess_signed_sdk_observes_initial_and_progress_before_complet
                 task_id, TaskState.TASK_STATE_WORKING,
                 recipient_agent_id=p.admission.scope.recipient_id,
             )
-            progress = await asyncio.wait_for(events.get(), 1)
+            progress = await next_event("progress")
             assert progress.HasField("status_update")
             assert progress.status_update.status.state == TaskState.TASK_STATE_WORKING
             assert not consuming.done()
@@ -229,9 +263,10 @@ async def test_inprocess_signed_sdk_observes_initial_and_progress_before_complet
                 task_id, response="Actual completion after observed progress",
                 agent_name=p.recipient.did, recipient_agent_id=p.admission.scope.recipient_id,
             )
-            async with asyncio.timeout(2):
-                outcome = await await_owned_task(consuming)
-            assert outcome.error is None
+            # Completion is the stream's own end: the event under assertion.
+            await until_tasks_end((consuming,), step="the signed SDK stream to end after completion")
+            outcome = await await_owned_task(consuming)
+            assert outcome.error is None, "The signed SDK stream failed after completion: " + task_outcome(consuming)
             assert not p.admission.manager._subscribers
             assert not transport.exchanges
         finally:
@@ -589,7 +624,11 @@ async def test_inprocess_signed_upload_admission_failure_is_not_only_a_protocol_
         with fault, pytest.raises(BaseException) as observed:
             async for _ in client.send_message(send(p.admission)):
                 pytest.fail("An upload admission failure delivered a normal signed reply")
+        late = await settle_inprocess_exchanges(transport)
     assert any(error is failure for error in execution_evidence_carriers(observed.value))
+    # A close that reported pending retirement kept its exchange; settling it
+    # re-reports that same original failure, never new retirement debt.
+    assert late is None or any(error is failure for error in execution_evidence_carriers(late)), late
     fault.assert_terminal_unstarted()
     assert await p.admission.backend.fetch_all("SELECT id FROM a2a_tasks") == []
     assert not transport.exchanges
