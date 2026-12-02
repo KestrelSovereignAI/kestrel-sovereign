@@ -94,6 +94,23 @@ class DatabaseInitializationCleanupError(ConnectionError):
         self.retirement_owner = retirement_owner
 
 
+def _only_caller_withdrawal(errors: List[BaseException | None]) -> bool:
+    """Whether a close's only outcomes are plain cancellations.
+
+    A plain cancellation carries no explicit cause and no execution control
+    evidence: ``execution_terminal_error`` would deliver it as the close's
+    outcome only while no other error is present. A cancellation carrying a
+    cause or control evidence is not plain; neither is any other error.
+    """
+    present = [error for error in errors if error is not None]
+    return bool(present) and all(
+        isinstance(error, asyncio.CancelledError)
+        and error.__cause__ is None
+        and not is_execution_control_error(error)
+        for error in present
+    )
+
+
 async def _close_owned_database(db: "AsyncDatabase", operation_error: BaseException | None = None) -> None:
     """Settle the one owned close through repeated cancellation on every exit."""
     from kestrel_sovereign.execution_custody import bind_execution_cleanup
@@ -4749,7 +4766,12 @@ class AsyncDatabase:
         )
         if retirement_owner is not None:
             if retirement_owner.retirement_pending:
-                if not any(error is not None for error in errors):
+                # Reported beside any other close error too: a primary close
+                # overrun, say, is about another resource and must not hide
+                # this one (#4000). A caller's own withdrawal, alone, stays
+                # its outcome: this error would otherwise be selected in its
+                # place, and a cancelled close would end in ConnectionError.
+                if not _only_caller_withdrawal(errors):
                     errors.append(ConnectionError(
                         "SQLAlchemy engine or connection retirement is still "
                         "pending after the primary database connection closed"

@@ -15,6 +15,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 
+from .close_timing import CloseTimedSQLiteConnection
+
 _ORIGINAL_POSTGRES_CONNECT = ContextVar('original_postgres_journal_connect', default=None)
 
 
@@ -366,7 +368,7 @@ class _NativeJournalSQLiteCursor(sqlite3.Cursor):
         return super().execute(query, parameters)
 
 
-class _NativeJournalSQLiteConnection(sqlite3.Connection):
+class _NativeJournalSQLiteConnection(CloseTimedSQLiteConnection):
     def __init__(self, *args, **kwargs):
         self._journal_configuration_lock = threading.RLock()
         self._journal_programs_configured = False

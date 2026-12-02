@@ -314,13 +314,32 @@ async def test_a_stalled_cloud_call_fails_on_its_bound_and_frees_the_queue(
             client_timeout=600.0 if door == "stream" else TURN_BOUND,
         )
 
+        # The call's bound and its attempt's are both TURN_BOUND, and the
+        # call's is armed first. On the wall clock, a loaded worker that takes
+        # TURN_BOUND to get from the call to its attempt fires the call's
+        # bound before the attempt's is in force, and the turn fails with the
+        # call's timeout instead of the attempt's. The clock is pinned, and it
+        # moves only once the request is waiting on the endpoint: the attempt
+        # is then the bound in force, whatever the worker's load.
         loop = asyncio.get_running_loop()
-        started = loop.time()
-        with pytest.raises(LLMError) as raised:
-            await asyncio.wait_for(
-                _turn(agent, door, "What is on my calendar?", "s1"), HANG_GUARD,
+        with pinned_loop_clock() as clock:
+            started = loop.time()
+            turn = asyncio.create_task(
+                _turn(agent, door, "What is on my calendar?", "s1"),
             )
-        elapsed = loop.time() - started
+            try:
+                await await_within_hang_guard(
+                    endpoint.stalled.wait(), step="the stalled request",
+                )
+                assert not turn.done()
+                clock.advance(TURN_BOUND + 0.1)
+                with pytest.raises(LLMError) as raised:
+                    await await_within_hang_guard(turn, step="the stalled turn")
+                elapsed = loop.time() - started
+            finally:
+                if not turn.done():
+                    turn.cancel()
+                await asyncio.gather(turn, return_exceptions=True)
 
         assert recorded_bounds == [(TURN_BOUND, None)]
         assert TURN_BOUND <= elapsed < TURN_BOUND + 10

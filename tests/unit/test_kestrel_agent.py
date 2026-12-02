@@ -2033,26 +2033,33 @@ class TestLifecycle:
             assert not dispatcher._durable_shutdown_completion.done()
             assert agent._durable_shutdown_continuation is not None
             original_continuation = agent._durable_shutdown_continuation
-            original_withdrawal = agent._shutdown_control
-            assert isinstance(original_withdrawal, asyncio.CancelledError)
+            # The outer caller's deadline withdrawal reached that caller as
+            # its timeout. The agent keeps no record of it, so no later
+            # completion waiter raises it again (#4000).
+            assert vars(agent).get("_shutdown_control") is None
             if continuation_failure == "cancel":
                 original_continuation.cancel("withdraw original cleanup observer")
                 await asyncio.gather(original_continuation, return_exceptions=True)
 
             allow_release.set()
-            with pytest.raises(asyncio.CancelledError) as observed:
-                await asyncio.wait_for(agent.wait_for_shutdown_completion(), timeout=3.0)
-            assert observed.value is original_withdrawal
+            completion = asyncio.wait_for(
+                agent.wait_for_shutdown_completion(), timeout=3.0
+            )
+            if continuation_failure == "cancel":
+                # This waiter observed the cancelled cleanup observer before
+                # its retry closed storage, and reports that to itself only.
+                with pytest.raises(asyncio.CancelledError):
+                    await completion
+            else:
+                await completion
             assert storage_close_attempts == ["closed"]
             assert dispatcher._durable_shutdown_completion.done()
             assert agent._durable_shutdown_continuation.done()
             assert not agent._durable_shutdown_continuation.cancelled(), (
                 "physical completion must not become a cancelled owner merely "
-                "because the Agent retains an earlier observer withdrawal"
+                "because an earlier observer was withdrawn"
             )
-            with pytest.raises(asyncio.CancelledError) as repeated:
-                await agent.wait_for_shutdown_completion()
-            assert repeated.value is original_withdrawal
+            await agent.wait_for_shutdown_completion()
             assert storage_close_attempts == ["closed"]
         finally:
             allow_release.set()
