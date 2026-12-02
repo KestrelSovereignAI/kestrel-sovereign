@@ -51,14 +51,11 @@ from kestrel_sovereign.identity.local_anchor import (
 from kestrel_sovereign.identity.runtime_identity import IdentityReadinessError
 from kestrel_sovereign.kestrel_agent import (
     KestrelAgent,
-    StorageRetirementUnconfirmedError,
-    agent_storage_retirement_unconfirmed,
     arm_host_authority_deadline,
     await_agent_shutdown_completion,
     await_lifecycle_task_completion,
     disarm_host_authority_deadline,
     expire_host_authority_deadline,
-    is_storage_retirement_unconfirmed_report,
 )
 from kestrel_sovereign.kestrel_config.constants import SHUTDOWN_TIMEOUT
 from kestrel_sovereign.llm.lifecycle import (
@@ -667,9 +664,6 @@ class QuarantinedShutdownReaper:
     #: calls it once the host shutdown budget is spent (#4028).
     cancel_remote_work: Optional[Callable[[str], List[str]]] = None
     remote_work_cancelled: bool = False
-    #: The cleanup ended only in ``StorageRetirementUnconfirmedError``: not a
-    #: failure, and not complete either (#4000). Its record stays unsafe.
-    storage_retirement_unconfirmed: bool = False
 
 
 @dataclass(frozen=True)
@@ -683,23 +677,6 @@ class QuarantinedShutdownHistory:
     started_monotonic: float
     completed_monotonic: float
     failure: Optional[str]
-    storage_retirement_unconfirmed: bool = False
-
-
-@dataclass(frozen=True)
-class UnconfirmedStorageRetirement:
-    """A removed agent whose storage worker has not been seen to exit (#4000).
-
-    The agent shut down, but a primary storage close ran past its budget and
-    left its worker running, so its database may still be in use. Until that
-    worker exits, nothing may refund its delegated budget or offboard its
-    runtime directory. The agent itself is kept only to read that live.
-    """
-
-    agent_name: str
-    canonical_agent_name: str
-    agent_id: Optional[str]
-    agent: object
 
 
 @dataclass
@@ -1614,12 +1591,6 @@ class AgentManager:
         # Retain those tasks independently of ``_agents`` so removal/restart
         # has a finite control-plane bound without abandoning durable state.
         self._quarantined_shutdown_reapers: dict[str, QuarantinedShutdownReaper] = {}
-        # Removed agents whose storage retirement is unconfirmed, by
-        # ``id(agent)`` (#4000). Read live: one whose worker has exited is
-        # dropped, and its hold and runtime may then be released.
-        self._unconfirmed_storage_retirements: dict[
-            int, UnconfirmedStorageRetirement
-        ] = {}
         # The loop time after which the terminal drain cancels the remote
         # work a quarantined shutdown still waits on (#4028). The server arms
         # it from the host shutdown budget; None waits without a budget.
@@ -6437,63 +6408,6 @@ class AgentManager:
             or self._unsafe_quarantined_shutdown_failure_overflow_reserved
         )
 
-    def _retain_unconfirmed_storage_retirement(
-        self, name: str, agent: KestrelAgent
-    ) -> None:
-        """Keep a removed ``agent`` whose storage retirement is unconfirmed.
-
-        Its delegated hold and runtime directory stay unreleased until its
-        storage worker is seen to exit (#4000).
-        """
-        agent_id = _loaded_agent_did(agent)
-        self._unconfirmed_storage_retirements[id(agent)] = (
-            UnconfirmedStorageRetirement(
-                agent_name=name,
-                canonical_agent_name=self._canonical_agent_name(name),
-                agent_id=agent_id if isinstance(agent_id, str) and agent_id else None,
-                agent=agent,
-            )
-        )
-
-    def _pending_storage_retirements(
-        self, name: Optional[str] = None, agent_id: Optional[str] = None
-    ) -> list[UnconfirmedStorageRetirement]:
-        """Removed agents whose storage retirement is still unconfirmed.
-
-        Read live: an agent whose storage worker has since exited is dropped
-        here, so its hold and runtime may be released. With ``name`` or
-        ``agent_id``, only the agents that name or that DID identify (#4000).
-        """
-        canonical = None if name is None else self._canonical_agent_name(name)
-        pending = []
-        for key, record in tuple(self._unconfirmed_storage_retirements.items()):
-            if not agent_storage_retirement_unconfirmed(record.agent):
-                self._unconfirmed_storage_retirements.pop(key, None)
-                continue
-            if (
-                (canonical is None and agent_id is None)
-                or record.canonical_agent_name == canonical
-                or (agent_id is not None and record.agent_id == agent_id)
-            ):
-                pending.append(record)
-        return pending
-
-    def _refuse_release_while_storage_retirement_unconfirmed(
-        self, name: str, agent_id: Optional[str]
-    ) -> None:
-        """Refuse to refund ``name``'s hold or offboard its runtime directory
-        while an agent it names has a storage worker still running (#4000).
-
-        The caller holds the lock that orders it after the removal which
-        recorded that retirement, and checks before it changes anything.
-        """
-        if self._pending_storage_retirements(name, agent_id):
-            raise RuntimeError(
-                f"Agent {name!r} storage retirement is unconfirmed: its storage "
-                "worker has not exited, so its delegated budget stays held and "
-                "its runtime is not offboarded; removal was refused."
-            )
-
     def _active_quarantined_cleanup_name_is_reserved(
         self, canonical_name: str
     ) -> bool:
@@ -8908,16 +8822,6 @@ class AgentManager:
                 )
                 authority = self.scheduler_authority_for(agent_id)
                 if current is None:
-                    if offboard_runtime:
-                        # Offboarding by identity deletes the runtime tree of
-                        # an agent that is not published. One removed while
-                        # its storage worker still runs keeps that tree until
-                        # the worker exits. Refuse before revoking anything:
-                        # the removal that recorded it held the A2A lifecycle
-                        # lock this check holds (#4000).
-                        self._refuse_release_while_storage_retirement_unconfirmed(
-                            name, agent_id
-                        )
                     # DELETE won the race with a cold scheduler load. Revoke
                     # desired state while the lifecycle writers are held, then
                     # admit destructive I/O only after releasing them. The
@@ -9152,12 +9056,6 @@ class AgentManager:
                 shutdown_reaper, withdrawals=withdrawals,
             )
             if failure is not None:
-                if agent_storage_retirement_unconfirmed(agent):
-                    # A cleanup handed off before its outcome was known can
-                    # end with the storage worker still running: no later
-                    # removal may offboard this agent's runtime, or refund a
-                    # hold left for it, until that worker exits (#4000).
-                    self._retain_unconfirmed_storage_retirement(name, agent)
                 raise execution_finite_error(
                     failure, *withdrawals, retain_originals=True,
                     isolate_control_originals=True,
@@ -9648,12 +9546,6 @@ class AgentManager:
                 record.failure = _bounded_shutdown_metadata(
                     f"{public_exception_type_name(failure)}: {failure}"
                 )
-                # Its storage worker is still running: the record stays
-                # unsafe, holding the name, but a drain does not report it
-                # as a failure (#4000).
-                record.storage_retirement_unconfirmed = (
-                    is_storage_retirement_unconfirmed_report(failure)
-                )
         # Do not keep a completed Task: it retains coroutine locals and,
         # on failure, the full traceback. Operators still receive a
         # bounded history entry with the safety outcome.
@@ -9666,7 +9558,6 @@ class AgentManager:
             started_monotonic=record.started_monotonic,
             completed_monotonic=record.completed_monotonic or time.monotonic(),
             failure=record.failure,
-            storage_retirement_unconfirmed=record.storage_retirement_unconfirmed,
         )
         if history.failure is None:
             self._quarantined_shutdown_history.append(history)
@@ -9693,15 +9584,6 @@ class AgentManager:
                 "Quarantined shutdown reaper %s completed for agent %r",
                 record.reaper_id,
                 record.agent_name,
-            )
-        elif record.storage_retirement_unconfirmed:
-            logger.warning(
-                "Quarantined shutdown reaper %s is not complete for agent %r: "
-                "its storage retirement is unconfirmed, so its quarantine and "
-                "any delegated budget stay held: %s",
-                record.reaper_id,
-                record.agent_name,
-                record.failure,
             )
         else:
             logger.error(
@@ -10156,12 +10038,6 @@ class AgentManager:
                         join_originals.append(record.publication_error)
                     self._observe_quarantined_cleanup_completion(record, record.task)
                     cancelled = cancelled or join_cancelled
-                    if is_storage_retirement_unconfirmed_report(failure):
-                        # Not a failure, and not complete (#4000): the agent's
-                        # storage worker is still running. Its record stays
-                        # unsafe, keeping its quarantine and name, and the
-                        # fleet is reported incomplete.
-                        continue
                     classified_outcome = False
                     if failure is not None:
                         join_originals.append(failure)
@@ -10271,12 +10147,7 @@ class AgentManager:
             # outcome is still unresolved terminal cleanup, so surface every
             # unacknowledged failure exactly once alongside failures observed live.
             for reaper_id, record in self._unsafe_quarantined_shutdown_failures.items():
-                # One whose storage retirement is unconfirmed is not complete,
-                # not failed; its record is kept as it is (#4000).
-                if (
-                    reaper_id not in observed_reapers
-                    and not record.storage_retirement_unconfirmed
-                ):
+                if reaper_id not in observed_reapers:
                     record_retained_failure(
                         owner="Quarantined shutdown reaper",
                         owner_id=reaper_id,
@@ -10458,12 +10329,6 @@ class AgentManager:
                 unpublished_hold = name not in self._agents and name in self._child_budgets
                 if unpublished_hold:
                     unpublished_agent_id = self._budgeted_child_agent_id(name)
-                    # A hold left by an agent whose storage worker is still
-                    # running is not released, nor its runtime offboarded,
-                    # until that worker exits (#4000).
-                    self._refuse_release_while_storage_retirement_unconfirmed(
-                        name, unpublished_agent_id
-                    )
                     if offboard_runtime:
                         unpublished_config = self._created_configs.get(name)
                         hosted_factory = self._hosted_agent_runtime_factory_configured(
@@ -10567,9 +10432,6 @@ class AgentManager:
                 shutdown_timed_out = False
                 shutdown_handed_off = False
                 budget_handed_off = False
-                # The shutdown finished, but its storage close overran and the
-                # worker it left running has not retired (#4000).
-                storage_retirement_unconfirmed = False
                 ordinary_budget_release = None
                 try:
                     await asyncio.wait_for(
@@ -10713,67 +10575,18 @@ class AgentManager:
                                 terminal, *removal_withdrawals, retain_originals=True,
                                 prefer_cancellation=True, isolate_control_originals=True,
                             )
-                        if not isinstance(terminal, StorageRetirementUnconfirmedError):
-                            logger.warning(
-                                "Agent '%s' shutdown task failed; retaining it until "
-                                "cleanup can be confirmed: %s",
-                                name,
-                                terminal,
-                                exc_info=(
-                                    type(terminal),
-                                    terminal,
-                                    terminal.__traceback__,
-                                ),
-                            )
-                            return False
-                        # Not a failure, and not a release either (#4000):
-                        # routing may go, but the cleanup is quarantined, the
-                        # delegated budget stays held and nothing is offboarded.
-                        storage_retirement_unconfirmed = True
-                        shutdown_handed_off = (
-                            self._handoff_shutdown_to_quarantined_reaper(
-                                name=name,
-                                agent=agent,
-                                shutdown_task=shutdown_task,
-                                offboard_runtime=offboard_runtime,
-                                retire_persistent_registration=(
-                                    offboarding_admission is not None
-                                    or self._has_exact_persistent_spawn_registration(
-                                        name,
-                                        _loaded_agent_did(agent),
-                                    )
-                                ),
-                            )
-                        )
-                        if not shutdown_handed_off:
-                            logger.warning(
-                                "Agent '%s' storage retirement is unconfirmed and "
-                                "its cleanup cannot be quarantined; retaining it: %s",
-                                name,
-                                terminal,
-                            )
-                            return False
-                        # Every later refund of its hold, or offboarding of its
-                        # runtime, waits for its storage worker to exit.
-                        self._retain_unconfirmed_storage_retirement(name, agent)
-                        if offboard_runtime and offboarding_admission is not None:
-                            offboarding_admission.started = True
-                        if offboard_runtime:
-                            handoff_offboarding_pending = RuntimeOffboardingRetainedError(
-                                agent_name=name,
-                                agent_id=_loaded_agent_did(agent) or "<unknown>",
-                                runtime_path=_agent_runtime_path(agent),
-                                cause=terminal,
-                                cleanup_pending=True,
-                            )
                         logger.warning(
-                            "Agent '%s' shut down with its durable cleanup DEGRADED "
-                            "and its storage retirement unconfirmed; routing is "
-                            "withdrawn, cleanup is quarantined and its delegated "
-                            "budget stays held: %s",
+                            "Agent '%s' shutdown task failed; retaining it until "
+                            "cleanup can be confirmed: %s",
                             name,
                             terminal,
+                            exc_info=(
+                                type(terminal),
+                                terminal,
+                                terminal.__traceback__,
+                            ),
                         )
+                        return False
                     if shutdown_timed_out and shutdown_failure is None:
                         logger.warning(
                             "Agent '%s' exceeded its shutdown budget but completed "
@@ -10787,10 +10600,7 @@ class AgentManager:
                     # owner and closed storage. Legacy lifecycle implementations
                     # remain on this conservative path; KestrelAgent's explicit
                     # handoff contract above is what permits bounded removal.
-                    # A storage retirement still unconfirmed leaves offboarding
-                    # to the quarantined reaper if the worker has exited by the
-                    # time it runs, and otherwise to the first removal after.
-                    if offboard_runtime and not storage_retirement_unconfirmed:
+                    if offboard_runtime:
                         # Admit the destructive worker while the manager lock still
                         # linearizes this removal, but never await filesystem I/O
                         # here. The public wrapper joins it only after scheduler,
@@ -10822,12 +10632,7 @@ class AgentManager:
                 self._revoke_a2a_hosted_policy(agent)
                 if vars(agent).get("_agent_manager") is self:
                     agent._agent_manager = None
-                # An agent whose storage retirement is unconfirmed is not
-                # released, so neither is its delegated budget (#4000). The
-                # hold stays in ``_child_budgets``: every removal of it, a
-                # fleet shutdown's included, is refused until the storage
-                # worker has exited, and the first one after refunds it.
-                if shutdown_handed_off and not storage_retirement_unconfirmed:
+                if shutdown_handed_off:
                     # Keep both quarantine handoffs under the same lock that
                     # linearizes terminal sealing.  This synchronous fence is
                     # still immediately after routing withdrawal, as before.
@@ -10836,7 +10641,7 @@ class AgentManager:
                             name, agent_id=_loaded_agent_did(agent) or "<unknown>"
                         )
                     )
-                if not budget_handed_off and not storage_retirement_unconfirmed:
+                if not budget_handed_off:
                     # Admission is deliberately before we release ``_lock``. A
                     # terminal drain that follows routing withdrawal can then
                     # either observe this exact ordinary release or seal before a
@@ -15638,19 +15443,6 @@ class AgentManager:
             try:
                 if unpublished_hold:
                     async with self._lock:
-                        if self._pending_storage_retirements(
-                            name, self._budgeted_child_agent_id(name)
-                        ):
-                            # Not a failure, and not a release (#4000): the
-                            # hold stays until the storage worker of the agent
-                            # it was delegated to exits. The fleet is reported
-                            # incomplete below.
-                            logger.warning(
-                                "Agent %r storage retirement is unconfirmed; "
-                                "its delegated budget stays held",
-                                name,
-                            )
-                            return
                         admitted_budget_release = self._start_child_budget_release(name)
                     release_cancelled = await self._await_child_budget_release_cancellation_safe(
                         admitted_budget_release.task
@@ -15944,19 +15736,12 @@ class AgentManager:
 
         remaining_agents = list(self._agents)
         remaining_holds = list(self._child_budgets)
-        # Shut down but not released: each storage worker is still running,
-        # so its quarantine, and any hold it has, are kept (#4000).
-        unretired = sorted(
-            {record.agent_name for record in self._pending_storage_retirements()}
-        )
-        if remaining_agents or remaining_holds or unretired:
+        if remaining_agents or remaining_holds:
             logger.warning(
                 "Fleet shutdown incomplete; agents still published=%s, "
-                "delegated holds still active=%s, storage retirement "
-                "unconfirmed=%s",
+                "delegated holds still active=%s",
                 remaining_agents,
                 remaining_holds,
-                unretired,
             )
         else:
             logger.info("All agents shut down")

@@ -215,37 +215,13 @@ by default the durable tail's own, falls while the close is running. The
 close is then retained, and whichever later shutdown or completion join sees
 its overrun records it the same way instead of raising it. Every later
 shutdown of the same agent returns and reports the result (`durable cleanup
-was DEGRADED`). Concurrent joins of one retained close see the same result. A
-caller whose own deadline fell during the close receives its cancellation,
-also when the tail raises a refused step admission with it; it is not kept,
-so no later shutdown or lifespan teardown raises it (#4000). Only an overrun
-is recorded this way: a retained close that failed, carries control evidence,
-or whose task was asked to cancel is still raised to whoever joins it. So is
-an overrun whose causes carry anything besides its deadline, its
-unconfirmed retirement and an interrupt that found the native close already
-begun, and the retained step is logged with its whole cause chain either
-way. A storage close run by the dispatcher-fenced continuation is not
-covered: an overrun there still raises after the continuation's single retry
-(#4322).
-
-Degraded is not released. While the worker such an overrun left running has
-not exited, the agent's storage retirement is unconfirmed, and every lifecycle
-join reports `StorageRetirementUnconfirmedError`, its own outcome: the shutdown
-itself did not fail. A caller may withdraw the agent's routing and revoke its
-A2A policy, but it keeps the agent held. The fleet manager's removal hands the
-cleanup to its quarantine, which keeps the name reserved until an operator
-acknowledges it, keeps the agent's delegated budget held, and does not offboard
-the runtime directory. A removal that already handed off its cleanup is
-reaped the same way. While the worker runs, every later removal that would
-refund that budget or offboard the runtime, by name or by the agent's DID, is
-refused, and a fleet shutdown leaves the hold. The fleet's terminal drain
-reports such a cleanup as not complete, not as a failure (`Fleet shutdown
-incomplete ... storage retirement unconfirmed=[...]`), so the lifespan
-teardown returns. The first removal after the worker exits refunds the hold
-and offboards the runtime. The standalone server reports the agent not
-completed and keeps it, without failing the lifespan teardown, and a
-standalone Hold-bound shutdown reports the outcome after closing its Hold
-context. Once the worker has exited, the same join reports nothing.
+was DEGRADED`). A caller whose own deadline fell during the close receives its
+cancellation; it is not kept, so no later shutdown or lifespan teardown raises
+it (#4000). Only an overrun is recorded this way: a retained close that
+failed, carries control evidence, or whose task was asked to cancel is still
+raised to whoever joins it. A storage close run by the dispatcher-fenced
+continuation is not covered: an overrun there still raises after the
+continuation's single retry (#4322).
 
 A file-backed snapshot read (one made while another task holds the write
 transaction) has its rows before its connection closes. If that close
