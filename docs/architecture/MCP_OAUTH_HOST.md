@@ -36,16 +36,18 @@ the public parent's identity; the parent serves the callback page and assets.
 `registered_clients`. Each registration binds a public client ID to an exact
 issuer, authorization endpoint and set of server URLs. Core checks the returned
 resource, client ID and redirect parameters against that registration.
-The provider profile can specify whether its authorization URL uses the
-`resource` parameter. Keep client secrets in the feature's secret custody.
+The registration's `resource_parameter` field controls whether its authorization
+URL uses the `resource` parameter and defaults to true. Keep client secrets in
+the feature's secret custody.
 The origin belongs only in its dedicated variable. The policy schema in
 `kestrel_sovereign/mcp_oauth.py` owns the defaults and limits.
 
 A loopback-bound Console can set `loopback_registered_only` and choose an
 explicit `http://localhost:<port>` origin when its vendor allows that redirect.
 This mode requires an operator-configured registration for each authorization.
-The host accepts OAuth HTTP requests only on the exact origin from a loopback
-peer. Register that same callback and bind the Console to loopback.
+The host accepts OAuth HTTP requests only on the exact origin from a direct
+loopback peer and rejects forwarding headers. Register that same callback and
+bind the Console to loopback.
 
 `GET /oauth/mcp/client-metadata.json` serves the public Client ID Metadata
 Document with `application_type=web`, public token authentication (`none`),

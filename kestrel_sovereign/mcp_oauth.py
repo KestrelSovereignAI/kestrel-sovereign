@@ -34,6 +34,7 @@ from kestrel_sovereign.mcp_task_actions import MCPTaskMutationRound
 from kestrel_sovereign.mcp_task_store import (
     MCPTaskConflict, MCPTaskObservationRefused, MCPTaskPayloadLimit, RECOVERABLE_OBSERVATION_BLOCKS,
 )
+from kestrel_sovereign.security.bootstrap_access import forwarding_header_names
 from kestrel_sovereign.security.capability_authority import (
     AsyncReaderWriterLock, HostCapabilityAccessDenied, HostCapabilityAuthority,
     require_current_feature_host, require_raw_capability_disclosure,
@@ -78,7 +79,7 @@ class MCPOAuthRegisteredClient(BaseModel):
             raise ValueError("MCP OAuth registration requires a printable client ID")
         for url in (self.issuer, self.authorization_endpoint, *self.server_urls):
             _https_endpoint(url)
-            if urlsplit(url).query:
+            if "?" in url:
                 raise ValueError("MCP OAuth registration endpoints must be query-free")
         if _oauth_url_origin(self.issuer) != _oauth_url_origin(self.authorization_endpoint):
             raise ValueError("The registered authorization endpoint must belong to its issuer")
@@ -172,6 +173,7 @@ class MCPOAuthHostPolicy(BaseModel):
             return True
         url = request.url
         return (request.client is not None and request.client.host in {"127.0.0.1", "::1"}
+                and not forwarding_header_names(request.headers.keys())
                 and f"{url.scheme}://{url.netloc}" == self.console_origin)
 
     def registered_client(self, server_url: str) -> MCPOAuthRegisteredClient | None:

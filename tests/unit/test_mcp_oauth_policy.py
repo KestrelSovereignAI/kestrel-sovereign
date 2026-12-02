@@ -32,6 +32,7 @@ def test_registered_clients_from_env_are_immutable_and_keep_public_identity():
 @pytest.mark.parametrize("change", [
     {"client_id": "not printable"}, {"issuer": "https://issuer.example/?x=1"},
     {"authorization_endpoint": "https://other.example/authorize"},
+    {"authorization_endpoint": "https://issuer.example/authorize?"},
     {"server_urls": ["https://resource.example/mcp?login"]},
     {"server_urls": ["https://resource.example/mcp"] * 2},
 ])
