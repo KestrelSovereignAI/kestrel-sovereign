@@ -14,6 +14,7 @@ import aiosqlite
 import pytest
 
 import kestrel_sovereign.storage.db.sqlite as sqlite_backend_module
+from kestrel_sovereign.execution_custody import execution_evidence_carriers
 from kestrel_sovereign.storage.db import (
     ConnectionError,
     QueryError,
@@ -3502,6 +3503,78 @@ class TestAsyncDatabase:
                 await storage._backend.close()
 
     @pytest.mark.asyncio
+    async def test_a_cancelled_close_beside_a_pending_factory_stays_cancelled(
+        self, tmp_path,
+    ):
+        """The pending-factory error never replaces a caller's withdrawal.
+
+        The SQLAlchemy retirement still pending is reported beside any other
+        close error, a primary close overrun included (#4000). Beside a plain
+        cancellation alone it would be selected in that cancellation's place,
+        so a caller timing out a storage close would get ConnectionError
+        rather than its own cancellation.
+        """
+        from sqlalchemy.ext.asyncio import create_async_engine
+
+        from kestrel_sovereign.storage.async_storage import AsyncStorage
+        from kestrel_sovereign.storage.sqla.session import (
+            SovereignSqlaSessionFactory,
+        )
+
+        disposal_started = asyncio.Event()
+        release_disposal = asyncio.Event()
+        # A real non-connecting PostgreSQL engine supplies the native event
+        # surface. Only the disposal acknowledgement is held.
+        event_engine = create_async_engine(
+            "postgresql+asyncpg://disposable@127.0.0.1:1/disposable"
+        )
+
+        class PendingPostgresEngine:
+            dialect = event_engine.dialect
+            sync_engine = event_engine.sync_engine
+
+            async def dispose(self):
+                disposal_started.set()
+                await release_disposal.wait()
+                await event_engine.dispose()
+
+        storage = AsyncStorage(str(tmp_path / "cancelled-close-pending.db"))
+        await storage.initialize()
+        db = storage.db
+        assert db is not None
+        factory = SovereignSqlaSessionFactory(PendingPostgresEngine())
+        db._sovereign_sqla_factory = factory
+        close_task = asyncio.create_task(storage.close())
+
+        try:
+            await asyncio.wait_for(disposal_started.wait(), timeout=5.0)
+            close_task.cancel()
+            done, _ = await asyncio.wait({close_task}, timeout=5.0)
+            assert close_task in done, "the cancelled close did not return"
+
+            # The engine's disposal is still held: its retirement is pending
+            # while the primary connection has closed.
+            assert factory.retirement_pending
+            assert db.connection_retirement_pending
+            assert not storage._backend.is_connected
+            assert close_task.cancelled(), (
+                "a cancelled close ended in "
+                f"{close_task.exception()!r} instead of its cancellation"
+            )
+        finally:
+            release_disposal.set()
+            if factory._engine_dispose_task is not None:
+                await asyncio.gather(
+                    factory._engine_dispose_task, return_exceptions=True
+                )
+            await asyncio.gather(close_task, return_exceptions=True)
+            await db.finalize_retired_sqla_factory()
+            if storage._backend.is_connected:
+                await storage._backend.close()
+
+        assert not db.connection_retirement_pending
+
+    @pytest.mark.asyncio
     async def test_closed_sqla_factory_reference_cannot_reopen_worker(
         self, tmp_path,
     ):
@@ -3922,12 +3995,21 @@ class TestAsyncDatabase:
                                 close_task,
                                 step="database close after the factory deadline",
                             )
-                        assert isinstance(
-                            close_error.value.__cause__, RuntimeError
-                        )
-                        assert "injected factory dispose error" in str(
-                            close_error.value.__cause__
-                        )
+                        # Both are reported under the overrun: the disposal
+                        # failure, and the factory retirement still pending,
+                        # which an overrun no longer drops (#4000).
+                        carried = [
+                            str(error)
+                            for error in execution_evidence_carriers(
+                                close_error.value.__cause__
+                            )
+                        ]
+                        assert "injected factory dispose error" in carried
+                        assert any(
+                            "SQLAlchemy engine or connection retirement is "
+                            "still pending" in error
+                            for error in carried
+                        ), carried
 
                         assert not db.backend.is_connected
                         assert factory_worker.is_alive()

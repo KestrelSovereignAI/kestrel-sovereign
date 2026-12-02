@@ -169,17 +169,25 @@ SQLite connection close did not complete within 1.01s (elapsed=1.012s budget=1.0
 - `elapsed` is measured from the start of the close; `budget` is the
   configured budget.
 - The next five fields say where `elapsed` went (#4000). `retire_wait` is
-  the time the close waited for earlier work on the connection, such as a
-  cancelled write's drain, before starting its own close. `checkpoint` is
+  the time the backend's close waited for a cancelled write's drain before
+  closing the connection; nothing else is counted there. `checkpoint` is
   the worker's native close, timed on the worker: for the last connection to
   a WAL database, SQLite runs the final checkpoint inside it. `close` is the
   time after the native close returned, for the worker's exit and the
   close's acknowledgement. `queued_wait` runs from starting this
   connection's close until the worker began the native close, so a worker
-  still running an earlier statement shows there. A phase still running is
-  written `>=` its time so far, one not reached `not-started`, and both are
-  `unknown` for a connection whose native close is not timed (one another
-  opener created).
+  still running an earlier statement shows there.
+- `queued_wait=not-queued` means this close did not start the native close
+  itself: it joined a close task started elsewhere, either a close of the
+  same connection that an earlier caller left retained or one its own caller
+  supplied (as the SQLAlchemy factory does when it retires its drivers).
+  That task's time before this close began is then in `checkpoint` and
+  `close`, not in `retire_wait`.
+- A phase still running is written `>=` its time so far, and one not reached
+  `not-started`. For a connection whose native close is not timed (one
+  another opener created), `checkpoint`, `close` and `queued_wait` are all
+  `unknown`, except that a close that joined another's task still writes
+  `queued_wait=not-queued`.
 - `past_deadline` is how long after the close's deadline the overrun was
   seen. Above zero, the event loop ran nothing when the deadline fell, or a
   wait before it did not stop at the deadline.
@@ -203,33 +211,55 @@ A worker that outlives the window reports the same fields after
 Either overrun raises `SQLiteCloseOverrunError`, a `ConnectionError`, and the
 backend keeps the close until its worker exits. The backend's close then also
 reports `SQLite connection worker did not retire by its close deadline; its
-retirement is unconfirmed`, and `connect` refuses with the same message until
-that retirement is confirmed. It is a result: nothing waits on the retirement
-there.
+retirement is unconfirmed` (`SQLiteWorkerNotRetiredError`, a
+`ConnectionError`), and `connect` refuses with the same error until that
+retirement is confirmed. It is a result: nothing waits on the retirement
+there. An `AsyncDatabase` close whose cached SQLAlchemy engine has not retired
+reports that beside any other close error, an overrun included (#4000). It
+never replaces a caller's own cancellation: a close whose only outcome is
+that withdrawal still ends in `CancelledError`, as before.
 
-In agent shutdown, a storage close that overruns in the bounded shutdown
-tail's `storage-close` step leaves the durable cleanup degraded, and the
-agent records that result. The shutdown may stop watching
-the close before it ends: its step guard runs out, or its caller's deadline,
-by default the durable tail's own, falls while the close is running. The
-close is then retained, and whichever later shutdown or completion join sees
-its overrun records it the same way instead of raising it. Every later
-shutdown of the same agent returns and reports the result (`durable cleanup
-was DEGRADED`). A caller whose own deadline fell during the close receives its
-cancellation; it is not kept, so no later shutdown or lifespan teardown raises
-it (#4000). Only an overrun is recorded this way: a retained close that
-failed, carries control evidence, or whose task was asked to cancel is still
-raised to whoever joins it. A storage close run by the dispatcher-fenced
-continuation is not covered: an overrun there still raises after the
-continuation's single retry (#4322).
+An overrun is only an overrun report (`is_close_overrun_report`) when it
+carries no control or COMMIT-outcome evidence and its explicit causes carry
+nothing but its own report: its deadline, `SQLiteWorkerNotRetiredError`, and
+an `interrupt()` that found the native close already begun (`Cannot operate
+on a closed database`). An overrun that carries any other failure is that
+failure too, and is raised (#4000).
+
+In agent shutdown, a storage close that overruns while the bounded shutdown
+tail's `storage-close` step still watches it leaves the durable cleanup
+degraded, and the agent records that result: every later shutdown of the same
+agent returns and reports it (`durable cleanup was DEGRADED`). A caller whose
+own deadline fell during the close receives its cancellation; it is not kept,
+so no later shutdown or lifespan teardown raises it (#4000). That holds when a
+tail step's admission was refused as well: the refusal is raised to that
+caller together with its withdrawal, and its teardown does not then wait for
+the close it withdrew from.
+
+The tail may instead stop watching the close before it ends: its step guard
+runs out, or the caller's deadline, by default the durable tail's own, leaves
+it no time. The close is
+then retained, and the first later shutdown or completion join that sees it
+end classifies it, once; every observer of it, concurrent ones included, gets
+that result. It is recorded as degraded, as above, only when it ended in an
+overrun report, its task was never asked to cancel, and the primary database
+no longer has a connection retirement pending. While the worker the close
+left running has not retired, the overrun is raised to that observer and to
+every later one, `SQLiteCloseOverrunError` as before #4000 and never a
+`CancelledError`, so a later shutdown and the lifespan teardown fail with it.
+Releases that depend on that retirement are #4328. A retained close that
+failed, carries control evidence, or whose task was asked to cancel is raised
+as well. Each classification is logged once with the overrun's cause chain. A
+storage close run by the dispatcher-fenced continuation is not covered: an
+overrun there still raises after the continuation's single retry (#4322).
 
 A file-backed snapshot read (one made while another task holds the write
 transaction) has its rows before its connection closes. If that close
 overruns and the read itself succeeded, the read returns its rows and logs a
 second WARNING. It does not raise a `QueryError` (#3782). The read still
-fails when the read itself failed, when
-the overrun carries control evidence, or when the reading task was cancelled
-during the close.
+fails when the read itself failed, when the overrun is not only an overrun
+report (it carries control evidence or another failure), or when the reading
+task was cancelled during the close.
 
 ## SQLAlchemy Layer
 

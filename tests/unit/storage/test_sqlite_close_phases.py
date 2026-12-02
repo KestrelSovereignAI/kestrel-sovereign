@@ -10,6 +10,7 @@ a late deadline each land in their own phase.
 """
 
 import asyncio
+import errno
 import re
 import sqlite3
 import threading
@@ -248,3 +249,83 @@ async def test_an_overrun_behind_a_cancelled_write_reports_its_retire_wait(
     message = str(_overrun(raised.value))
     assert _seconds(message, "retire_wait") >= _SHORT_WINDOW_S
     assert "checkpoint=not-started close=not-started" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("interrupt_error", "only_an_overrun"),
+    [
+        # CPython clears the handle as its native close begins, so interrupt()
+        # then finds a closed database: where the close was, not a failure.
+        (sqlite3.ProgrammingError("Cannot operate on a closed database."), True),
+        (sqlite3.OperationalError("the interrupt itself failed"), False),
+    ],
+)
+async def test_an_overrun_reports_only_an_interrupt_that_found_its_close_begun(
+    tmp_path, short_close_window, interrupt_error, only_an_overrun
+):
+    """An overrun inside the native close is only an overrun report when the
+    interrupt it attempted failed because that close had begun (#4000). Any
+    other interrupt failure it carries is a failure of its own."""
+    path = tmp_path / "held-native.db"
+    backend = SQLiteBackend(str(path))
+    entered, release = threading.Event(), threading.Event()
+
+    class InterruptAfterCloseBegan(_native_close_held_inside(entered, release)):
+        def interrupt(self):
+            raise interrupt_error
+
+    connection = await backend._acquire_connection(
+        str(path), factory=InterruptAfterCloseBegan,
+    )
+    worker = aiosqlite_worker(connection)
+    try:
+        with pytest.raises(ConnectionError) as raised:
+            await sqlite_backend_module._close_aiosqlite_connection(
+                connection,
+                retained_closes=backend._retired_connection_closes,
+                diagnostics=backend._close_diagnostics(),
+            )
+        assert entered.is_set()
+    finally:
+        release.set()
+        await _join_retirement(backend, worker)
+
+    overrun = _overrun(raised.value)
+    assert overrun.__cause__ is interrupt_error
+    assert (
+        sqlite_backend_module.is_close_overrun_report(overrun) is only_an_overrun
+    )
+
+
+def _deadline_timeout() -> TimeoutError:
+    """A ``TimeoutError`` shaped as ``asyncio.timeout`` raises it."""
+    deadline = TimeoutError()
+    deadline.__cause__ = asyncio.CancelledError()
+    return deadline
+
+
+@pytest.mark.parametrize(
+    ("carried", "only_an_overrun"),
+    [
+        (_deadline_timeout, True),
+        (lambda: TimeoutError(errno.ETIMEDOUT, "an I/O timeout"), False),
+        (lambda: TimeoutError("a timeout with no deadline behind it"), False),
+    ],
+    ids=["its-deadline", "an-io-timeout", "an-uncaused-timeout"],
+)
+def test_only_the_overruns_own_deadline_is_part_of_its_report(
+    carried, only_an_overrun
+):
+    """An overrun's deadline is a ``TimeoutError`` caused by the timer's own
+    cancellation (#4000). ``TimeoutError`` is also the ``OSError`` for
+    ``ETIMEDOUT``: an overrun that carries one of those carries a failure,
+    and is not only an overrun report."""
+    overrun = SQLiteCloseOverrunError(
+        "SQLite connection close did not complete within 1.01s"
+    )
+    overrun.__cause__ = carried()
+
+    assert (
+        sqlite_backend_module.is_close_overrun_report(overrun) is only_an_overrun
+    )
