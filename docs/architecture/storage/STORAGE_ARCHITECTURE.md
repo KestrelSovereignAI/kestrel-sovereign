@@ -221,10 +221,22 @@ that withdrawal still ends in `CancelledError`, as before.
 
 An overrun is only an overrun report (`is_close_overrun_report`) when it
 carries no control or COMMIT-outcome evidence and its explicit causes carry
-nothing but its own report: its deadline, `SQLiteWorkerNotRetiredError`, and
-an `interrupt()` that found the native close already begun (`Cannot operate
-on a closed database`). An overrun that carries any other failure is that
-failure too, and is raised (#4000).
+nothing but its own report. That is:
+
+- its own deadline, meaning the `TimeoutError` its timer raised and that
+  timer's cancellation, both marked where the timer fired. Any other timeout
+  or cancellation it carries, such as a drain's or an I/O `ETIMEDOUT`, is a
+  failure;
+- `SQLiteWorkerNotRetiredError`;
+- an `interrupt()` that failed with `Cannot operate on a closed database`.
+  For a connection that times its native close, this counts only once that
+  close is recorded as started. An untimed connection, one another opener
+  created such as a snapshot read's, cannot show where its close was, and
+  its interrupt is accepted as before (#3782).
+
+An exception group only carries its members, and each member is judged on
+its own. An overrun that carries any other failure is that failure too, and
+is raised (#4000).
 
 In agent shutdown, a storage close that overruns while the bounded shutdown
 tail's `storage-close` step still watches it leaves the durable cleanup
@@ -243,8 +255,10 @@ then retained, and the first later shutdown or completion join that sees it
 end classifies it, once; every observer of it, concurrent ones included, gets
 that result. It is recorded as degraded, as above, only when it ended in an
 overrun report, its task was never asked to cancel, and the primary database
-no longer has a connection retirement pending. While the worker the close
-left running has not retired, the overrun is raised to that observer and to
+explicitly reports no connection retirement pending. A retirement it cannot
+read, because primary storage, its database or the property is missing,
+counts as pending (fail closed). While the worker the close left running has
+not been confirmed retired, the overrun is raised to that observer and to
 every later one, `SQLiteCloseOverrunError` as before #4000 and never a
 `CancelledError`, so a later shutdown and the lifespan teardown fail with it.
 Releases that depend on that retirement are #4328. A retained close that
