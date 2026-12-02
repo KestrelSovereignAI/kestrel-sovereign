@@ -224,6 +224,28 @@ async def test_host_startup_refuses_a_bad_tracing_section(tracing_toml, monkeypa
     assert opened == []
 
 
+@pytest.mark.asyncio
+async def test_host_startup_applies_the_configured_settings(tracing_toml, monkeypatch):
+    """Wiring: what startup loads is what the request filter reads."""
+    from kestrel_sovereign import server
+
+    class SettingsApplied(Exception):
+        pass
+
+    async def stop_before_resources(app):
+        raise SettingsApplied
+
+    monkeypatch.setattr(server, "_initialize_stop_receipts", stop_before_resources)
+    tracing_toml("[tracing]\nstatus_polling = true\n")
+    app = FastAPI()
+    with pytest.raises(SettingsApplied):
+        async with server.lifespan(app):
+            pass
+    poll = {"type": "http", "method": "GET", "path": "/api/agents", "query_string": b"", "app": app}
+    assert telemetry.untraced_request(poll) is False
+    assert telemetry.untraced_request({**poll, "path": "/phoenix/graphql"}) is True
+
+
 def test_an_invalid_operator_pattern_fails_at_app_construction(monkeypatch):
     monkeypatch.setenv("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS", "/ok,(unclosed")
     with pytest.raises(ValueError, match="OTEL_PYTHON_FASTAPI_EXCLUDED_URLS"):
