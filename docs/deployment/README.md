@@ -779,15 +779,19 @@ volume's write latency, can hold a renewal back now.
 A renewal says where its time goes (#4081). The attempt in flight is in one
 phase at a time: `open` while the heartbeat opens its connections; on SQLite
 `slot_wait` until `BEGIN IMMEDIATE` returns with the lease file's writer slot,
-then `write`, `commit`, and `inventory`, the read of the owner's generations
-from the Stop database after the lease statement committed. On PostgreSQL
-every attempt begins in `open` until its transaction holds a connection: the
-heartbeat's pool connects only when its first transaction asks it for a
-connection, and again after it loses one, so connecting to the database is
-`open`. Then `write`, where a wait for a lock on the owner's lease row falls,
-`commit` and `inventory`. Time in `slot_wait` means another connection held
-the lease file's writer slot; time in `commit` is the commit itself, so the
-volume's write latency. An attempt that takes a quarter of the lease or more
+then `write`, `commit`, `clock`, the one read of the lease store's clock after
+the statement, and `inventory`, the read of the owner's generations from the
+Stop database after the lease statement committed. On PostgreSQL every attempt
+begins in `open` until its transaction holds a connection: the heartbeat's
+pool connects only when its first transaction asks it for a connection, and
+again after it loses one, so connecting to the database is `open`. Then
+`write`, where a wait for a lock on the owner's lease row falls, `commit`,
+`clock` and `inventory`. A renewal that changed no row reads its row back in
+`commit`, then reads the clock in `clock` (#4300). Time in `slot_wait` means
+another connection held the lease file's writer slot; time in `commit` is the
+commit itself, so the volume's write latency, or, for a renewal that changed
+no row, its read-back; time in `clock` is the clock read, which before #4300
+was counted in `commit`. An attempt that takes a quarter of the lease or more
 logs one `WARNING` once it finishes, `Distributed Stop owner renewal was
 slow`, with every phase's duration.
 
@@ -864,14 +868,17 @@ renewal that changes its row proves no declaration had committed.
 - `original execution control retained by Stop settlement`: a renewal raised
   execution control, such as a lost COMMIT acknowledgement
   (`ExecutionCommitOutcomeError`), logged just before by the heartbeat as
-  `renewal raised execution control`. Unlike an ordinary error it is never
-  retried: the heartbeat renews nothing more, every later admission is refused
-  with that error, and shutdown raises it, as before the heartbeat had a
-  thread of its own. An admission in progress receives that error too, not a
-  self-fence. No turn is recorded as completed after it, even one whose
-  completion was already waiting for the database: each turn's row is kept as
-  unresolved, so a Stop for it returns `unreachable`. Ownership is not
-  re-established in that process; it admits work again only after a restart.
+  `renewal raised execution control`. That includes control raised by the
+  read-back or the clock read of a renewal that changed no row, which then
+  fences as control, never as `declared ended` or `row is missing` (#4300).
+  Unlike an ordinary error it is never retried: the heartbeat renews nothing
+  more, every later admission is refused with that error, and shutdown raises
+  it, as before the heartbeat had a thread of its own. An admission in
+  progress receives that error too, not a self-fence. No turn is recorded as
+  completed after it, even one whose completion was already waiting for the
+  database: each turn's row is kept as unresolved, so a Stop for it returns
+  `unreachable`. Ownership is not re-established in that process; it admits
+  work again only after a restart.
 
 Every reason ends with how far the two clocks moved between the last two
 renewals the registry observed: `between the last two observed renewals the

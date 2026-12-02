@@ -59,14 +59,17 @@ one phase at a time, each lasting until the next is entered: ``open`` from the
 start of an attempt that opens its connections, then the phases its renewal
 enters (:meth:`OwnerHeartbeat.enter_phase`). On SQLite those are ``slot_wait``
 until ``BEGIN IMMEDIATE`` returns with the lease file's writer slot,
-``write``, ``commit`` and then ``inventory``, the read of the owner's
+``write``, ``commit``, ``clock``, the one read of the lease store's clock
+after the statement, and then ``inventory``, the read of the owner's
 generations after the lease statement committed. On PostgreSQL the renewal
 names ``open`` until its transaction holds a connection: the heartbeat's pool
 connects only when a transaction first asks it for a connection, and connects
 again after losing one. Then ``write`` (a wait for the lease row's lock is
-inside it), ``commit`` and ``inventory``. A fence reason names the phase the
-attempt in flight is in and how long it has been in it, and an attempt that
-takes a quarter of the lease or more logs every phase's duration once it
+inside it), ``commit``, ``clock`` and ``inventory``. A renewal that changed no
+row reads its row back in ``commit`` and then, when it found the row ended or
+missing, reads the clock in ``clock`` (#4300). A fence reason names the phase
+the attempt in flight is in and how long it has been in it, and an attempt
+that takes a quarter of the lease or more logs every phase's duration once it
 finishes.
 
 An identity's lease can be over (#4280): declared ended by a peer, its row
@@ -112,8 +115,18 @@ PHASE_SLOT_WAIT = "slot_wait"
 PHASE_WRITE = "write"
 PHASE_INVENTORY = "inventory"
 PHASE_COMMIT = "commit"
+# The one read of the lease store's clock a renewal takes after its statement
+# (#4300), so a read that hangs is not named as the commit before it.
+PHASE_CLOCK = "clock"
 RENEWAL_PHASES = frozenset(
-    {PHASE_OPEN, PHASE_SLOT_WAIT, PHASE_WRITE, PHASE_INVENTORY, PHASE_COMMIT}
+    {
+        PHASE_OPEN,
+        PHASE_SLOT_WAIT,
+        PHASE_WRITE,
+        PHASE_INVENTORY,
+        PHASE_COMMIT,
+        PHASE_CLOCK,
+    }
 )
 
 # A finished attempt that took this fraction of the lease or more logs a
@@ -939,6 +952,7 @@ __all__ = [
     "LEASE_ENDED",
     "LEASE_LAPSED",
     "LEASE_MISSING",
+    "PHASE_CLOCK",
     "PHASE_COMMIT",
     "PHASE_INVENTORY",
     "PHASE_OPEN",

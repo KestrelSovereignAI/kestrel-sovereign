@@ -110,13 +110,14 @@ async def test_fence_reason_names_slot_wait(tmp_path, caplog):
         assert waited is not None, reason
         assert float(waited.group(1)) >= _HEALTHY_LEASE_SECONDS, reason
 
-        # Once the slot is free the attempt finishes, and logs its phases.
+        # Once the slot is free the attempt finishes, and logs its phases:
+        # the clock read after the statement in a phase of its own (#4300).
         holder.rollback()
         holder.close()
         holder = None
         phases = re.compile(
             r"Its phases: slot_wait ([0-9.]+) s, write [0-9.]+ s, "
-            r"commit [0-9.]+ s, inventory [0-9.]+ s$"
+            r"commit [0-9.]+ s, clock [0-9.]+ s, inventory [0-9.]+ s$"
         )
 
         def waited_a_lease_for_the_slot() -> bool:
@@ -261,11 +262,12 @@ async def test_fence_reason_names_open_while_postgres_connects(
         assert in_open is not None, message
         assert float(in_open.group(1)) >= _HEALTHY_LEASE_SECONDS, message
 
-        # Once connected, the attempt's phases put the wait in open.
+        # Once connected, the attempt's phases put the wait in open, and the
+        # clock read after the statement in a phase of its own (#4300).
         release.set()
         phases = re.compile(
             r"Its phases: open ([0-9.]+) s, write [0-9.]+ s, "
-            r"commit [0-9.]+ s, inventory [0-9.]+ s$"
+            r"commit [0-9.]+ s, clock [0-9.]+ s, inventory [0-9.]+ s$"
         )
 
         def connected_after_a_lease_in_open() -> bool:

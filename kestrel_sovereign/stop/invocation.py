@@ -54,6 +54,7 @@ from kestrel_sovereign.storage.database_clock import (
 from .owner_heartbeat import (
     LEASE_ENDED,
     LEASE_MISSING,
+    PHASE_CLOCK,
     PHASE_COMMIT,
     PHASE_INVENTORY,
     PHASE_OPEN,
@@ -244,6 +245,18 @@ class _ClockReading:
 
     database_now: datetime
     monotonic: float
+
+    @classmethod
+    async def read(cls, lease_db: Any, phase: PhaseReporter) -> "_ClockReading":
+        """Read both clocks on ``lease_db``, in the attempt's ``clock`` phase.
+
+        Both renewal paths read the clock here, so a read that hangs is named
+        as the clock read in the fence reason and the slow-renewal warning,
+        never as the ``commit`` before it (#4300).
+        """
+
+        phase(PHASE_CLOCK)
+        return cls(await database_clock(lease_db), time.monotonic())
 
     def gaps_since(self, earlier: "_ClockReading") -> _ClockGaps:
         return _ClockGaps(
@@ -1202,8 +1215,10 @@ class DistributedInvocationStore:
         heartbeat's own thread and connections (#3889). ``phase`` is told each
         phase as it enters it (#4081): on SQLite ``slot_wait`` until the lease
         file's ``BEGIN IMMEDIATE`` returns, on PostgreSQL ``open`` until the
-        transaction holds a connection; then ``write``, ``commit`` and
-        ``inventory``.
+        transaction holds a connection; then ``write``, ``commit``, ``clock``
+        (the clock read, #4300) and ``inventory``. A renewal that changed no
+        row reads its row back in ``commit``, then reads the clock in
+        ``clock``.
         """
 
         owner_id = _required_identity(owner_id, "owner identity")
@@ -1242,25 +1257,36 @@ class DistributedInvocationStore:
             await lease.insert_if_absent(owner_id)
         changed = await lease.renew(owner_id, phase)
         if changed == 0:
-            return await self._renewal_declined(lease, owner_id)
-        reading = _ClockReading(await database_clock(lease.db), time.monotonic())
+            return await self._renewal_declined(lease, owner_id, enter)
+        reading = await _ClockReading.read(lease.db, enter)
         enter(PHASE_INVENTORY)
         return await self._owner_inventory(owner_id, clock=reading)
 
     @staticmethod
     async def _renewal_declined(
-        lease: StopOwnerLeaseStore, owner_id: str
+        lease: StopOwnerLeaseStore, owner_id: str, phase: PhaseReporter
     ) -> OwnerLeaseOver:
         """Read back a renewal that changed no row (#4280, M3).
 
         A read-back that finds the row ended or missing is followed by one
-        read of the lease store's clock, and nothing else (#4300). The fence
-        then names how far both clocks moved from the last observed renewal
-        to this attempt: the one place a clock discontinuity still fences,
-        a Stop that declared the lease ended across a host sleep, would
-        otherwise name only the gaps from before the jump. A read-back that
-        failed is not followed by that read, and its reason says it took no
-        clock reading; so does one whose clock read failed.
+        read of the lease store's clock, in the attempt's ``clock`` phase, and
+        nothing else (#4300). The fence then names how far both clocks moved
+        from the last observed renewal to this attempt: the one place a clock
+        discontinuity still fences, a Stop that declared the lease ended
+        across a host sleep, would otherwise name only the gaps from before
+        the jump. A read-back that failed is not followed by that read, and
+        its reason says it took no clock reading; so does one whose clock read
+        failed.
+
+        An error carrying execution control (``is_execution_control_error``)
+        is not one of those failures: from the read-back, or from the clock
+        read after it, it is raised, as from the lease statement (#3889). The
+        identity's lease is then never published as over. The heartbeat keeps
+        that exception on the attempt and renews nothing more, for this
+        identity or any later one, so ownership is not re-established in this
+        process. The registry fences on it, and retains it as terminal
+        control unless it is a pure refusal of scopes this process does not
+        hold (``_retain_terminal_control``).
         """
 
         try:
@@ -1292,7 +1318,7 @@ class DistributedInvocationStore:
                 "and the lease row has ended_at set"
             )
         try:
-            reading = _ClockReading(await database_clock(lease.db), time.monotonic())
+            reading = await _ClockReading.read(lease.db, phase)
         except Exception as error:
             if is_execution_control_error(error):
                 raise
@@ -2061,15 +2087,10 @@ class DistributedInvocationRegistry:
         elif renewal is not None and renewal.over is not None:
             # Declared ended, missing, or lapsed (#4280): that identity is
             # never renewed again. It fences only the owner it was about.
-            clock = renewal.over.clock
-            if clock is not None:
-                # The gaps run from the newest accepted renewal, folded in
-                # even when the loop has not observed it yet (#4300).
-                renewed = heartbeat.latest_renewed()
-                if renewed is not None:
-                    self._fold_clock_reading(renewed)
             self._fail_closed_owner(
-                renewal.over.reason, owner_id=renewal.owner_id, clock=clock
+                renewal.over.reason,
+                owner_id=renewal.owner_id,
+                clock=renewal.over.clock,
             )
         return renewal
 
@@ -2806,7 +2827,12 @@ class DistributedInvocationRegistry:
         moved between the last two observed renewals, naming a clock
         discontinuity when the wall clock outran the monotonic one (#4081).
         ``clock`` is the reading of a renewal that changed no row; the gaps
-        then run from the last observed renewal to it instead (#4300).
+        then run from the last observed renewal to it instead (#4300), with
+        the heartbeat's newest accepted renewal folded in first, even when
+        the loop has not observed it yet. That fold is made only here, once
+        the observation is known to fence the current owner, so an outcome
+        about an owner that has been replaced, or one already fenced, leaves
+        the clock state as it was.
         Each fence is counted by whether it cancelled in-flight work, and the
         ``FENCED`` line names both totals, so an idle owner's fence is not
         read as one that cancelled turns (#4295).
@@ -2816,6 +2842,12 @@ class DistributedInvocationRegistry:
             return
         if owner_id is not None and owner_id != self._owner_id:
             return
+        if clock is not None:
+            # The gaps run from the newest accepted renewal (#4300).
+            heartbeat = self._heartbeat
+            renewed = heartbeat.latest_renewed() if heartbeat is not None else None
+            if renewed is not None:
+                self._fold_clock_reading(renewed)
         self._lease_lost = True
         reason = f"{reason}; {self._clock_gap_clause(clock)}"
         self._fence_reason = reason
