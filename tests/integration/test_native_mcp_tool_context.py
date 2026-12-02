@@ -438,22 +438,29 @@ async def test_native_private_delivery_expires_without_abandoning_its_original_o
         async with Client(streamable_http_client(owner.resource, http_client=http), mode="2026-07-28") as client:
             return await client.call_tool("probe_bounded_private_delivery", {})
 
-    original = asyncio.create_task(call())
-    observer = asyncio.create_task(entered.wait())
+    def delivery_state():
+        return (f"body sends released: {release.is_set()}, bodies delivered: {len(delivered)}, "
+                f"callers active: {[request.active for request in requests]}, "
+                f"registered callers: {len(owner._tool_callers)}, gate locked: {gate.locked()}")
+
+    original = asyncio.create_task(call(), name="bounded-native-delivery-call")
     try:
-        await asyncio.wait({original, observer}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
-        reached_body = entered.is_set()
-        await asyncio.wait({original}, timeout=5)
-        completed = original.done()
+        # Actual body delivery itself, or the call ending without reaching it.
+        await unless_task_ends(entered.wait(), original, state=delivery_state,
+                               step="physical body delivery of the original bounded native result")
+        assert entered.is_set(), (
+            "Original bounded native result never reached physical body delivery; call "
+            + task_outcome(original))
+        # Its body send stays blocked: only the configured operation deadline
+        # can end the call (native private HTTP delivery must not ignore it).
+        await until_tasks_end((original,), state=delivery_state,
+                              step="the call ending at its configured operation deadline")
         retired = len(requests) == 1 and not requests[0].active and not owner._tool_callers
         unlocked = not gate.locked()
         escaped = bool(delivered)
     finally:
         release.set()
-        observer.cancel()
-        results = await asyncio.gather(original, observer, return_exceptions=True)
-    assert reached_body, "Original bounded native result never reached physical body delivery"
-    assert completed, "Native private HTTP delivery ignored its configured operation deadline"
+        results = await asyncio.gather(original, return_exceptions=True)
     assert retired and unlocked, "Expired native delivery retained its original caller or privacy lease"
     assert not escaped, "Expired native memory bytes escaped the blocked physical send"
     assert isinstance(results[0], BaseException), "Expired native memory delivery reported successful completion"
