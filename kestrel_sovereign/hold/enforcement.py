@@ -284,6 +284,11 @@ async def complete_bound_agent_shutdown(
     A settled Agent failure is not ownership of its caller's Hold context.
     A genuinely pending original Agent Task, however, still depends on it.
     Neither case authorizes a replacement Agent or native closer.
+
+    An Agent whose storage retirement is unconfirmed has no pending Task
+    that uses the context, so the context still closes; the Agent is not
+    released, and its ``StorageRetirementUnconfirmedError`` is raised with
+    the rest of the outcome (#4000).
     """
     from kestrel_sovereign.execution_custody import execution_finite_error, is_execution_control_error
     from kestrel_sovereign.kestrel_agent import (

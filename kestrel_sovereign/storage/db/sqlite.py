@@ -41,6 +41,7 @@ from kestrel_sovereign.execution_custody import (
     _capture_host_identity_anchor_access,
     current_execution_custody,
     execution_commit_outcome,
+    execution_evidence_carriers,
     execution_terminal_error,
     is_execution_control_error,
     require_execution_backend,
@@ -816,20 +817,87 @@ class SQLiteCloseOverrunError(ConnectionError):
     """
 
 
+class SQLiteRetirementUnconfirmedError(ConnectionError):
+    """A connection's worker did not retire by its close deadline.
+
+    A result, not a wait: nothing waits for the retirement. Raised by a close
+    about the connection whose close just overran, and by a connect or an
+    acquisition about an earlier one, which the backend keeps until its
+    worker exits (#4000).
+    """
+
+
+#: Set on the error ``interrupt()`` raised when the connection's own native
+#: close had already begun: CPython clears the handle before it calls
+#: ``sqlite3_close_v2``, so the interrupt finds a closed database. Evidence
+#: of where the close was, not a failure of it (#4000).
+_INTERRUPT_AFTER_NATIVE_CLOSE_BEGAN = "_kestrel_sqlite_interrupt_after_native_close_began"
+
+
+def _mark_interrupt_after_native_close_began(
+    error: BaseException, native: object
+) -> None:
+    """Mark ``error`` if ``interrupt()`` raised it because the close began.
+
+    Only a ``ProgrammingError`` qualifies, and only when the connection's
+    timed native close records its start or, for a connection that does not
+    time its close, when the error says the database is closed.
+    """
+    if not isinstance(error, sqlite3.ProgrammingError):
+        return
+    times = native_close_times(native)
+    began = (
+        times[0] is not None if times is not None
+        else "closed database" in str(error)
+    )
+    if began:
+        setattr(error, _INTERRUPT_AFTER_NATIVE_CLOSE_BEGAN, True)
+
+
+def _is_close_overrun_companion(error: BaseException) -> bool:
+    """Whether ``error`` is part of a close overrun's own report.
+
+    The overrun, its deadline (``TimeoutError``, caused by the timer's own
+    cancellation), the unconfirmed retirement of the worker it left running,
+    and an interrupt that found the native close already begun. A group only
+    carries its members, which are judged on their own.
+    """
+    return (
+        isinstance(
+            error,
+            (
+                SQLiteCloseOverrunError,
+                SQLiteRetirementUnconfirmedError,
+                TimeoutError,
+                asyncio.CancelledError,
+                BaseExceptionGroup,
+            ),
+        )
+        or vars(error).get(_INTERRUPT_AFTER_NATIVE_CLOSE_BEGAN) is True
+    )
+
+
 def is_close_overrun_report(error: Optional[BaseException]) -> bool:
     """Whether ``error`` only reports that a close ran past its budget.
 
     A ``SQLiteCloseOverrunError`` with no control or COMMIT-outcome evidence
     behind it: the close was slow, and its owner keeps it until the worker
-    exits. Nothing the connection did failed, so a caller whose own work
-    succeeded reports the overrun rather than failing on it: a snapshot read
-    returns its rows (#3782), and an agent shutdown records its durable
-    cleanup as degraded (#4000).
+    exits. Every error its explicit causes carry must be part of that report
+    (``_is_close_overrun_companion``): an overrun that carries any other
+    failure is not a report, so that failure is raised, not hidden (#4000).
+    Nothing the connection did failed, so a caller whose own work succeeded
+    reports the overrun rather than failing on it: a snapshot read returns
+    its rows (#3782), and an agent shutdown records its durable cleanup as
+    degraded (#4000).
     """
     return (
         isinstance(error, SQLiteCloseOverrunError)
         and not is_execution_control_error(error)
         and execution_commit_outcome(error) is None
+        and all(
+            _is_close_overrun_companion(carrier)
+            for carrier in execution_evidence_carriers(error)
+        )
     )
 
 
@@ -1244,6 +1312,7 @@ async def _finish_aiosqlite_connection_close(
                 interrupt_error = exc
         except Exception as exc:
             interrupt_error = exc
+            _mark_interrupt_after_native_close_began(exc, diagnostics.phases.native)
         if cancel_close_task_on_timeout:
             close_task.cancel()
         _retain_aiosqlite_close(
@@ -1722,7 +1791,7 @@ class SQLiteBackend(DatabaseBackend):
             # A result, not a wait: nothing here waits for the retirement.
             # From close, it is about the connection whose close just overran;
             # from connect or acquisition, about an earlier one (#4000).
-            raise ConnectionError(
+            raise SQLiteRetirementUnconfirmedError(
                 "SQLite connection worker did not retire by its close "
                 "deadline; its retirement is unconfirmed"
             )

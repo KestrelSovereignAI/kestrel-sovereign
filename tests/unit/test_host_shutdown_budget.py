@@ -41,6 +41,7 @@ from kestrel_sovereign.execution_custody import (
 from kestrel_sovereign.kestrel_agent import (
     KestrelAgent,
     agent_shutdown_completion_owners,
+    await_agent_shutdown_completion,
 )
 from kestrel_sovereign.multi_agent import agent_manager as agent_manager_module
 from kestrel_sovereign.multi_agent import process_manager
@@ -394,16 +395,20 @@ def _hold_native_close(connection):
 
 
 async def _later_shutdowns_return_degraded(agent, name, host_budget, caplog):
-    """Run a later shutdown, then a lifespan teardown, of ``agent``: each must
-    return the durable cleanup's recorded DEGRADED result, raising nothing."""
+    """Run a later shutdown, then a lifespan teardown of ``agent`` as the
+    standalone server's agent and one as a fleet's: each must return the
+    durable cleanup's recorded DEGRADED result, raising nothing."""
     later = len(caplog.records)
     try:
         await agent.shutdown()
-        async with _serving_host(agent, name, topology="single") as (
-            _manager, driver,
-        ):
-            await asyncio.wait_for(driver.shutdown(), host_budget)
-            assert not driver.should_exit, "the lifespan teardown failed"
+        for topology in ("single", "fleet"):
+            async with _serving_host(agent, name, topology=topology) as (
+                _manager, driver,
+            ):
+                await asyncio.wait_for(driver.shutdown(), host_budget)
+                assert not driver.should_exit, (
+                    f"the {topology} lifespan teardown failed"
+                )
     except (
         asyncio.CancelledError, sqlite_backend_module.SQLiteCloseOverrunError,
     ) as raised:
@@ -414,7 +419,7 @@ async def _later_shutdowns_return_degraded(agent, name, host_budget, caplog):
         if record.getMessage().startswith("Kestrel Agent")
         and "shutdown" in record.getMessage()
     ]
-    assert len(reported) == 2 and all(
+    assert len(reported) == 3 and all(
         message.startswith(
             "Kestrel Agent async shutdown complete, but durable cleanup "
             "was DEGRADED"
@@ -677,6 +682,731 @@ async def test_joining_a_retained_tail_step_records_only_a_close_overrun_as_degr
         assert not agent._durable_shutdown_tail_tasks
     else:
         assert not agent._durable_cleanup_degraded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "observer", ["wait_for_shutdown_completion", "await_agent_shutdown_completion"]
+)
+async def test_concurrent_observers_of_one_held_retained_close_get_the_same_result(
+    tmp_path, observer
+):
+    """Two observers that both joined one retained storage-close step while it
+    was still held get the same result when it ends in a close overrun
+    (#4000). The first to resume records the overrun as degraded and stops
+    retaining the step; the second must not then read the step as never
+    retained and raise the overrun."""
+    agent = KestrelAgent(
+        did="did:test:concurrent-completion-observers",
+        storage_path=str(tmp_path / "unopened-agent.db"),
+    )
+    ended = sqlite_backend_module.SQLiteCloseOverrunError(
+        "SQLite connection close did not complete within 1.01s"
+    )
+    held = asyncio.Event()
+
+    async def step():
+        await held.wait()
+        raise ended
+
+    retained = asyncio.create_task(step())
+    agent._durable_shutdown_tail_tasks.add(retained)
+
+    def observe():
+        if observer == "wait_for_shutdown_completion":
+            return agent.wait_for_shutdown_completion()
+        return await_agent_shutdown_completion(agent)
+
+    observers = asyncio.gather(observe(), observe(), return_exceptions=True)
+    # Both observers take the still-held step as pending before it ends.
+    for _turn in range(20):
+        await asyncio.sleep(0)
+    assert not retained.done()
+    held.set()
+    first, second = await await_within_hang_guard(
+        observers, step="the two completion observers"
+    )
+
+    assert not isinstance(first, BaseException), first
+    assert not isinstance(second, BaseException), (
+        f"the second observer raised what the first recorded: {second!r}"
+    )
+    assert first == second
+    assert agent._durable_cleanup_degraded
+    assert not agent._durable_shutdown_tail_tasks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("carried", ["as-its-cause", "beside-its-deadline"])
+async def test_a_close_overrun_carrying_another_failure_is_raised_and_its_chain_logged(
+    tmp_path, caplog, carried
+):
+    """An overrun whose explicit causes carry another failure is not only an
+    overrun (#4000). A retained step that ended in it is raised to its
+    observer, not recorded as degraded, and the step's whole cause chain is
+    logged, so the other failure shows."""
+    caplog.set_level(logging.WARNING)
+    agent = KestrelAgent(
+        did="did:test:overrun-carrying-failure",
+        storage_path=str(tmp_path / "unopened-agent.db"),
+    )
+    hidden = OSError("the retired SQLAlchemy factory could not be finalized")
+    ended = sqlite_backend_module.SQLiteCloseOverrunError(
+        "SQLite connection close did not complete within 1.01s"
+    )
+    if carried == "as-its-cause":
+        ended.__cause__ = hidden
+    else:
+        deadline = TimeoutError()
+        deadline.__cause__ = asyncio.CancelledError()
+        ended.__cause__ = BaseExceptionGroup(
+            "original execution terminal evidence", [deadline, hidden]
+        )
+
+    assert not sqlite_backend_module.is_close_overrun_report(ended)
+
+    async def step():
+        raise ended
+
+    retained = asyncio.create_task(step())
+    await asyncio.wait({retained})
+    agent._durable_shutdown_tail_tasks.add(retained)
+
+    with pytest.raises(BaseException) as raised:
+        await agent.wait_for_shutdown_completion()
+    assert hidden in tuple(_explicit_control_chain(raised.value))
+    assert not agent._durable_cleanup_degraded
+    logged = [
+        record for record in caplog.records
+        if record.exc_info is not None and record.exc_info[1] is ended
+    ]
+    assert logged, "the retained step's overrun was not logged with its chain"
+    assert (
+        "OSError: the retired SQLAlchemy factory could not be finalized"
+        in caplog.text
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_removal_whose_native_close_is_still_held_keeps_its_quarantine_and_budget(
+    tmp_path, caplog, monkeypatch
+):
+    """A removal whose agent shut down while its primary storage worker is
+    still inside its native close does not release the agent (#4000). Its
+    routing may be withdrawn, but its cleanup stays quarantined, its delegated
+    budget stays held, and its runtime directory is not offboarded."""
+    from kestrel_sovereign.features import isolated_runtime
+
+    caplog.set_level(logging.INFO)
+    name = "BudgetHeldRemoval"
+    async with booted_agent(
+        tmp_path, name=name, provenance="test:host_shutdown_budget",
+        features=set(),
+    ) as agent:
+        loop = asyncio.get_running_loop()
+        connection = agent._raw_storage.db.backend._connection
+        worker = aiosqlite_worker(connection)
+        entered, release = _hold_native_close(connection)
+        finish_close = sqlite_backend_module._finish_aiosqlite_connection_close
+        armed = loop.create_future()
+
+        async def finish_on_a_held_clock(conn, **kwargs):
+            if conn is not connection:
+                return await finish_close(conn, **kwargs)
+            # The close's deadline passes only where the test moves the clock.
+            with pinned_loop_clock() as clock:
+                armed.set_result((clock, kwargs["deadline"]))
+                return await finish_close(conn, **kwargs)
+
+        monkeypatch.setattr(
+            sqlite_backend_module,
+            "_finish_aiosqlite_connection_close",
+            finish_on_a_held_clock,
+        )
+        offboarded = []
+
+        def offboard(target):
+            offboarded.append(target)
+            return isolated_runtime.RuntimeNamespaceCleanupOutcome.REMOVED
+
+        monkeypatch.setattr(
+            isolated_runtime, "remove_agent_runtime_namespace", offboard
+        )
+        refunded = []
+
+        async def refund(delegated, parent_wallet):
+            refunded.append(delegated)
+            return 0
+
+        monkeypatch.setattr(agent_manager_module, "release_delegated_wallet", refund)
+        manager = AgentManager()
+        manager._agents[name] = agent
+        manager._agent_names[agent.did] = name
+        hold = (
+            SimpleNamespace(
+                name="delegated", allocation=SimpleNamespace(child_did=agent.did)
+            ),
+            SimpleNamespace(name="parent"),
+        )
+        manager._child_budgets[name] = hold
+        # Offboarding by identity, which a removal of the hold alone (or by
+        # the agent's DID) admits, is recorded here instead of run.
+        identity_offboards = []
+
+        def offboard_by_identity(
+            *, name, agent_id, config=None, retire_persistent_registration=False
+        ):
+            identity_offboards.append(agent_id)
+
+            async def removed():
+                return isolated_runtime.RuntimeNamespaceCleanupOutcome.REMOVED
+
+            return manager._register_runtime_offboarding(
+                removed, name=name, agent_id=agent_id, runtime_path=None
+            )
+
+        monkeypatch.setattr(
+            manager, "_start_agent_runtime_offboarding_identity", offboard_by_identity
+        )
+
+        # The quarantined cleanup starts only once a fleet shutdown's terminal
+        # drain does, so that shutdown's sweep meets the hold before the
+        # cleanup has reported anything.
+        handoff = KestrelAgent.handoff_shutdown_to_reaper
+        cleanup_may_run = asyncio.Event()
+
+        def handoff_held_until_the_drain(self, shutdown_task):
+            async def held():
+                await cleanup_may_run.wait()
+                return await handoff(self, shutdown_task)
+
+            return asyncio.create_task(held())
+
+        monkeypatch.setattr(
+            KestrelAgent, "handoff_shutdown_to_reaper", handoff_held_until_the_drain
+        )
+        drain = manager._drain_quarantined_shutdowns_while_locked
+
+        async def drain_after_the_sweep(**kwargs):
+            cleanup_may_run.set()
+            return await drain(**kwargs)
+
+        monkeypatch.setattr(
+            manager, "_drain_quarantined_shutdowns_while_locked", drain_after_the_sweep
+        )
+
+        removal = asyncio.create_task(
+            manager.remove_agent(name, offboard_runtime=True)
+        )
+        try:
+            clock, close_deadline = await await_within_hang_guard(
+                armed, step="the primary storage close arming its deadline"
+            )
+            await wait_for_thread_event(
+                entered, step="the primary native close holding on its worker"
+            )
+            clock.advance(close_deadline - loop.time() + 0.05)
+            await await_within_hang_guard(
+                asyncio.wait({removal}), step="the removal"
+            )
+            assert worker.is_alive(), "the held native close returned early"
+
+            # Routing may go: it stops new work and can be restored.
+            assert name not in manager._agents
+            # The quarantine is held: its cleanup did not complete, so the
+            # name stays reserved until an operator acknowledges it.
+            assert manager._quarantined_cleanup_name_is_reserved(
+                manager._canonical_agent_name(name)
+            ), "the removal released the quarantine"
+            # The budget is held: never refunded, still owned by the manager.
+            assert not refunded, "the removal refunded the delegated budget"
+            assert manager._child_budgets.get(name) is hold
+            # Nothing was offboarded while the database may be in use.
+            assert not offboarded, "the removal offboarded the runtime directory"
+            assert isinstance(
+                removal.exception(),
+                agent_manager_module.RuntimeOffboardingRetainedError,
+            ), removal.exception()
+            assert removal.exception().cleanup_pending
+
+            # A fleet shutdown sweeps the hold while the cleanup has not yet
+            # reported anything. It leaves the hold, reports the agent not
+            # complete, and does not fail on it.
+            await await_within_hang_guard(
+                manager.shutdown_all(), step="the fleet shutdown"
+            )
+            assert cleanup_may_run.is_set()
+            [incomplete] = [
+                record.getMessage() for record in caplog.records
+                if record.getMessage().startswith("Fleet shutdown incomplete")
+            ]
+            assert f"storage retirement unconfirmed=['{name}']" in incomplete, (
+                incomplete
+            )
+            assert worker.is_alive(), "the held native close returned early"
+            assert not refunded, "the fleet shutdown refunded the delegated budget"
+            assert manager._child_budgets.get(name) is hold
+            # The cleanup ended with the storage retirement unconfirmed: its
+            # record stays unsafe, and the name stays reserved.
+            [unsafe] = manager._unsafe_quarantined_shutdown_failures.values()
+            assert "StorageRetirementUnconfirmedError" in unsafe.failure
+            assert unsafe.storage_retirement_unconfirmed
+            assert manager._quarantined_cleanup_name_is_reserved(
+                manager._canonical_agent_name(name)
+            )
+
+            # A later removal of the same agent, a DELETE retried, one naming
+            # its DID or a parent's cascade, finds its storage retirement still
+            # unconfirmed: it is refused, and refunds and offboards nothing.
+            for known_agent_id in (None, agent.did):
+                with pytest.raises(
+                    RuntimeError, match="storage retirement is unconfirmed"
+                ):
+                    await await_within_hang_guard(
+                        manager.remove_agent(
+                            name, offboard_runtime=True,
+                            known_agent_id=known_agent_id,
+                        ),
+                        step="a later removal of the unreleased agent",
+                    )
+            assert worker.is_alive(), "the held native close returned early"
+            assert not refunded, "a later removal refunded the delegated budget"
+            assert manager._child_budgets.get(name) is hold
+            assert not offboarded and not identity_offboards, (
+                "a later removal offboarded the runtime directory"
+            )
+        finally:
+            cleanup_may_run.set()
+            release.set()
+        await await_within_hang_guard(
+            asyncio.to_thread(worker.join, HANG_GUARD_SECONDS),
+            step="joining the primary connection's worker",
+        )
+        assert not worker.is_alive()
+        assert not offboarded and not identity_offboards
+
+        # Once the worker has exited, the agent's storage is released: a later
+        # removal refunds the hold and offboards the runtime directory.
+        assert await await_within_hang_guard(
+            manager.remove_agent(name, offboard_runtime=True),
+            step="the removal once the worker has exited",
+        )
+        assert refunded == [hold[0]]
+        assert name not in manager._child_budgets
+        assert identity_offboards == [agent.did]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observed", ["live", "retained"])
+@pytest.mark.parametrize("ending", ["unconfirmed", "unconfirmed-carrying-a-failure"])
+async def test_a_terminal_drain_reports_only_an_unconfirmed_storage_retirement_as_not_complete(
+    observed, ending
+):
+    """A quarantined cleanup that ended only in an unconfirmed storage
+    retirement is not complete, and not failed (#4000): a terminal drain,
+    whether it joins the cleanup or finds its record, keeps that record
+    unsafe and does not raise. One whose report carries another failure is
+    raised as before."""
+    from kestrel_sovereign.kestrel_agent import StorageRetirementUnconfirmedError
+
+    manager = AgentManager()
+    ended = StorageRetirementUnconfirmedError("its storage is not yet released")
+    if ending == "unconfirmed-carrying-a-failure":
+        ended.__cause__ = OSError("the storage close failed")
+    may_end = asyncio.Event()
+
+    async def cleanup():
+        await may_end.wait()
+        raise ended
+
+    task = asyncio.create_task(cleanup())
+    manager._retain_quarantined_cleanup(
+        name="Unretired", agent_id="did:test:unretired", task=task
+    )
+    if observed == "retained":
+        may_end.set()
+        await asyncio.wait({task})
+        await asyncio.sleep(0)
+        assert not manager._quarantined_shutdown_reapers
+        drain = asyncio.create_task(manager.drain_quarantined_shutdowns())
+    else:
+        drain = asyncio.create_task(manager.drain_quarantined_shutdowns())
+        for _turn in range(20):
+            await asyncio.sleep(0)
+        assert not task.done() and manager._quarantined_shutdown_reapers, (
+            "the drain did not find the cleanup still running"
+        )
+        may_end.set()
+    await await_within_hang_guard(asyncio.wait({drain}), step="the terminal drain")
+
+    [unsafe] = manager._unsafe_quarantined_shutdown_failures.values()
+    assert manager._quarantined_cleanup_name_is_reserved(
+        manager._canonical_agent_name("Unretired")
+    )
+    if ending == "unconfirmed":
+        assert drain.exception() is None, drain.exception()
+        assert unsafe.storage_retirement_unconfirmed
+    else:
+        assert isinstance(drain.exception(), BaseExceptionGroup), drain.exception()
+        assert not unsafe.storage_retirement_unconfirmed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("topology", ["fleet", "single"])
+async def test_a_lifespan_teardown_whose_native_close_is_still_held_keeps_the_agent_and_returns(
+    tmp_path, host_budget, caplog, monkeypatch, topology
+):
+    """A host whose agent's primary native close is still held when its
+    lifespan teardown ends keeps that agent, and the teardown returns (#4000).
+    The agent shut down, but its storage retirement is unconfirmed: a fleet's
+    terminal drain keeps its cleanup quarantined and reports the fleet
+    incomplete, and the standalone server reports the agent not completed.
+    Neither fails the lifespan."""
+    caplog.set_level(logging.INFO)
+    name = "BudgetHeldTeardown"
+    async with booted_agent(
+        tmp_path, name=name, provenance="test:host_shutdown_budget",
+        features=set(),
+    ) as agent:
+        loop = asyncio.get_running_loop()
+        connection = agent._raw_storage.db.backend._connection
+        worker = aiosqlite_worker(connection)
+        entered, release = _hold_native_close(connection)
+        finish_close = sqlite_backend_module._finish_aiosqlite_connection_close
+        armed = loop.create_future()
+
+        async def finish_on_a_held_clock(conn, **kwargs):
+            if conn is not connection:
+                return await finish_close(conn, **kwargs)
+            # The close's deadline passes only where the test moves the clock.
+            with pinned_loop_clock() as clock:
+                armed.set_result((clock, kwargs["deadline"]))
+                return await finish_close(conn, **kwargs)
+
+        monkeypatch.setattr(
+            sqlite_backend_module,
+            "_finish_aiosqlite_connection_close",
+            finish_on_a_held_clock,
+        )
+        try:
+            async with _serving_host(agent, name, topology=topology) as (
+                manager, driver,
+            ):
+                teardown = asyncio.create_task(
+                    asyncio.wait_for(driver.shutdown(), host_budget)
+                )
+                clock, close_deadline = await await_within_hang_guard(
+                    armed, step="the primary storage close arming its deadline"
+                )
+                await wait_for_thread_event(
+                    entered,
+                    step="the primary native close holding on its worker",
+                )
+                clock.advance(close_deadline - loop.time() + 0.05)
+                await await_within_hang_guard(
+                    teardown, step="the lifespan teardown"
+                )
+                assert worker.is_alive(), "the held native close returned early"
+                assert not driver.should_exit, "the lifespan teardown failed"
+                assert "Application shutdown complete." in caplog.text
+                if topology == "fleet":
+                    assert name not in manager._agents
+                    assert manager._quarantined_cleanup_name_is_reserved(
+                        manager._canonical_agent_name(name)
+                    ), "the teardown released the agent's quarantine"
+                    [incomplete] = [
+                        record.getMessage() for record in caplog.records
+                        if record.getMessage().startswith(
+                            "Fleet shutdown incomplete"
+                        )
+                    ]
+                    assert (
+                        f"storage retirement unconfirmed=['{name}']" in incomplete
+                    ), incomplete
+                else:
+                    assert driver.config.app.state.agent is agent, (
+                        "the teardown released the agent"
+                    )
+                    assert "Agent shutdown is not complete" in caplog.text
+        finally:
+            release.set()
+        await await_within_hang_guard(
+            asyncio.to_thread(worker.join, HANG_GUARD_SECONDS),
+            step="joining the primary connection's worker",
+        )
+        assert not worker.is_alive()
+
+
+@pytest.mark.asyncio
+async def test_a_callers_deadline_in_the_tail_after_a_refused_storage_admission_stays_bounded(
+    tmp_path, host_budget, caplog, monkeypatch
+):
+    """A caller whose deadline falls in the durable tail after a storage
+    step's admission was refused gets a bounded teardown (#4000). The tail
+    raises the refusal together with that caller's own withdrawal, so the
+    teardown does not go on to join, without any bound, the storage close the
+    caller withdrew from. The withdrawal is still not kept for a later
+    teardown."""
+    from kestrel_sovereign import _async_ownership
+
+    caplog.set_level(logging.INFO)
+    refused = RuntimeError("the storage pre-close admission was refused")
+    create_owned_task = _async_ownership.create_owned_task
+
+    def refuse_the_storage_preclose(coro, *args, **kwargs):
+        if getattr(coro, "__qualname__", "").endswith(".run_preclose"):
+            coro.close()
+            raise refused
+        return create_owned_task(coro, *args, **kwargs)
+
+    body_completed = False
+    exit_failure = None
+    try:
+        async with booted_agent(
+            tmp_path, name="BudgetRefusedAdmission",
+            provenance="test:host_shutdown_budget", features=set(),
+        ) as agent:
+            loop = asyncio.get_running_loop()
+            connection = agent._raw_storage.db.backend._connection
+            worker = aiosqlite_worker(connection)
+            entered, release = _hold_native_close(connection)
+            finish_close = sqlite_backend_module._finish_aiosqlite_connection_close
+            run_tail = agent._run_durable_shutdown_tail
+            armed = loop.create_future()
+            step_may_finish = asyncio.Event()
+            tail_reserves = []
+
+            async def tail_recording_its_reserve(tail_reserve, **kwargs):
+                tail_reserves.append(tail_reserve)
+                return await run_tail(tail_reserve, **kwargs)
+
+            async def finish_on_a_held_clock(conn, **kwargs):
+                if conn is not connection:
+                    return await finish_close(conn, **kwargs)
+                with pinned_loop_clock() as clock:
+                    armed.set_result(clock)
+                    try:
+                        return await finish_close(conn, **kwargs)
+                    finally:
+                        # The storage-close step cannot finish while the first
+                        # teardown runs: one that waits for it waits until the
+                        # hang guard fails it.
+                        await step_may_finish.wait()
+
+            monkeypatch.setattr(
+                agent, "_run_durable_shutdown_tail", tail_recording_its_reserve
+            )
+            monkeypatch.setattr(
+                sqlite_backend_module,
+                "_finish_aiosqlite_connection_close",
+                finish_on_a_held_clock,
+            )
+            monkeypatch.setattr(
+                _async_ownership, "create_owned_task", refuse_the_storage_preclose
+            )
+            caller_deadlines = []
+
+            async def first_teardown():
+                async with asyncio.timeout(None) as deadline:
+                    caller_deadlines.append(deadline)
+                    await agent.shutdown()
+
+            first = asyncio.create_task(first_teardown())
+            try:
+                clock = await await_within_hang_guard(
+                    armed, step="the primary storage close arming its deadline"
+                )
+                await wait_for_thread_event(
+                    entered, step="the primary native close holding on its worker"
+                )
+                # The caller's deadline falls at the tail's own: the storage
+                # close it withdraws from has no time left in the tail.
+                [tail_reserve] = tail_reserves
+                caller_deadlines[0].reschedule(loop.time() + tail_reserve)
+                clock.advance(tail_reserve)
+                await await_within_hang_guard(
+                    asyncio.wait({first}),
+                    step="the first caller's teardown after its deadline",
+                    seconds=10.0,
+                )
+                [retained] = agent._durable_shutdown_tail_tasks
+                assert not retained.done(), (
+                    "the first teardown waited for the storage close its caller "
+                    "withdrew from"
+                )
+            finally:
+                step_may_finish.set()
+                release.set()
+
+            raised = first.exception()
+            assert raised is not None
+            reported = tuple(_explicit_control_chain(raised))
+            assert refused in reported
+            withdrawals = [
+                error for error in reported
+                if isinstance(error, asyncio.CancelledError)
+            ]
+            assert withdrawals, "the tail did not report the caller's withdrawal"
+            await await_within_hang_guard(
+                asyncio.wait({retained}), step="the retained storage-close step"
+            )
+            await await_within_hang_guard(
+                asyncio.to_thread(worker.join, HANG_GUARD_SECONDS),
+                step="joining the primary connection's worker",
+            )
+            assert not worker.is_alive()
+            monkeypatch.undo()
+            # The refusal stays this agent's control evidence; the first
+            # caller's withdrawal does not.
+            with pytest.raises(BaseException) as later:
+                await agent.shutdown()
+            assert not isinstance(later.value, asyncio.CancelledError), later.value
+            kept = tuple(_explicit_control_chain(later.value))
+            assert refused in kept
+            assert all(
+                withdrawal not in kept for withdrawal in withdrawals
+            ), "a later teardown raised the first caller's withdrawal"
+            body_completed = True
+    except Exception as error:
+        # The fixture's own final teardown reports the refusal again. It must
+        # not stand in for a failure of the body, which it would replace.
+        exit_failure = error
+    if not body_completed:
+        raise AssertionError(
+            "the test body failed; the fixture's teardown then raised "
+            f"{exit_failure!r}"
+        ) from exit_failure
+    assert exit_failure is not None
+    assert refused in tuple(_explicit_control_chain(exit_failure))
+
+
+class _ShutdownLeavingStorageUnretired:
+    """An agent whose teardown returns while its storage worker never retires."""
+
+    def __init__(self):
+        self._raw_storage = SimpleNamespace(
+            db=SimpleNamespace(connection_retirement_pending=True)
+        )
+        self.teardowns = 0
+
+    async def shutdown(self):
+        self.teardowns += 1
+
+    async def wait_for_shutdown_completion(self):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_a_single_agent_whose_storage_retirement_is_unconfirmed_is_not_completed():
+    """The standalone server's teardown does not report an agent completed
+    while its storage retirement is unconfirmed (#4000): it keeps the agent,
+    and the teardown itself does not fail."""
+    from kestrel_sovereign.kestrel_agent import StorageRetirementUnconfirmedError
+
+    agent = _ShutdownLeavingStorageUnretired()
+    errors = []
+    assert await server._shutdown_single_agent(agent, finite_errors=errors) is False
+    assert errors == []
+    assert agent.teardowns == 1
+    assert await server._shutdown_single_agent(agent) is False
+
+    app = SimpleNamespace(state=SimpleNamespace(agent=agent))
+    await server._shutdown_server_agents(app)
+    assert app.state.agent is agent, "the teardown released an unreleased agent"
+
+    agent._raw_storage.db.connection_retirement_pending = False
+    errors = []
+    assert await server._shutdown_single_agent(agent, finite_errors=errors) is True
+    assert errors == []
+    with pytest.raises(StorageRetirementUnconfirmedError):
+        await await_agent_shutdown_completion(_ShutdownLeavingStorageUnretired())
+
+
+class _HandedOffShutdownLeavingStorageUnretired:
+    """An agent whose handed-off cleanup ends with its storage unretired."""
+
+    did = "did:test:handed-off-storage-unretired"
+
+    def __init__(self):
+        self._raw_storage = SimpleNamespace(
+            db=SimpleNamespace(connection_retirement_pending=True)
+        )
+
+    def handoff_shutdown_to_reaper(self, shutdown_task):
+        from kestrel_sovereign.kestrel_agent import StorageRetirementUnconfirmedError
+
+        async def reap():
+            await shutdown_task
+            raise StorageRetirementUnconfirmedError("its storage is not yet released")
+
+        return asyncio.create_task(reap())
+
+
+@pytest.mark.asyncio
+async def test_a_handed_off_cleanup_that_leaves_storage_unretired_refuses_a_later_offboarding(
+    monkeypatch,
+):
+    """A removal whose shutdown was handed to quarantine before its outcome
+    was known can end with the agent's storage worker still running (#4000).
+    A later removal by the agent's DID is then refused, and offboards
+    nothing, until that worker exits."""
+    name = "HandedOffUnretired"
+    manager = AgentManager()
+    agent = _HandedOffShutdownLeavingStorageUnretired()
+    identity_offboards = []
+
+    def offboard_by_identity(**kwargs):
+        identity_offboards.append(kwargs["agent_id"])
+        raise AssertionError("a later removal offboarded the runtime directory")
+
+    monkeypatch.setattr(
+        manager, "_start_agent_runtime_offboarding_identity", offboard_by_identity
+    )
+    shutdown_task = asyncio.get_running_loop().create_future()
+    shutdown_task.set_result(None)
+    assert manager._handoff_shutdown_to_quarantined_reaper(
+        name=name, agent=agent, shutdown_task=shutdown_task, offboard_runtime=True,
+    )
+    [record] = manager._quarantined_shutdown_reapers.values()
+    await await_within_hang_guard(
+        asyncio.wait({record.task}), step="the quarantined cleanup"
+    )
+    await asyncio.sleep(0)
+
+    with pytest.raises(RuntimeError, match="storage retirement is unconfirmed"):
+        await await_within_hang_guard(
+            manager.remove_agent(
+                name, offboard_runtime=True, known_agent_id=agent.did
+            ),
+            step="a later removal by the agent's DID",
+        )
+    assert not identity_offboards
+
+    # Once the worker has exited, the agent is no longer held back.
+    agent._raw_storage.db.connection_retirement_pending = False
+    assert manager._pending_storage_retirements(name, agent.did) == []
+
+
+@pytest.mark.asyncio
+async def test_hold_enforcement_reports_an_unconfirmed_storage_retirement(monkeypatch):
+    """A standalone Hold-bound teardown whose agent's storage retirement is
+    unconfirmed still closes its Hold context, which nothing pending uses, and
+    reports the agent as not released (#4000)."""
+    from kestrel_sovereign.hold import enforcement
+    from kestrel_sovereign.kestrel_agent import StorageRetirementUnconfirmedError
+
+    closed = []
+
+    async def close_context(context):
+        closed.append(context)
+
+    monkeypatch.setattr(enforcement, "close_bound_host_context", close_context)
+    context = SimpleNamespace(name="standalone-hold-context")
+    with pytest.raises(StorageRetirementUnconfirmedError):
+        await enforcement.complete_bound_agent_shutdown(
+            _ShutdownLeavingStorageUnretired(), context
+        )
+    assert closed == [context]
 
 
 @pytest.mark.asyncio

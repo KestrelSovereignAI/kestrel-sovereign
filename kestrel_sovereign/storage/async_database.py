@@ -4749,11 +4749,13 @@ class AsyncDatabase:
         )
         if retirement_owner is not None:
             if retirement_owner.retirement_pending:
-                if not any(error is not None for error in errors):
-                    errors.append(ConnectionError(
-                        "SQLAlchemy engine or connection retirement is still "
-                        "pending after the primary database connection closed"
-                    ))
+                # Reported beside any other close error too: a primary close
+                # overrun, say, is about another resource and must not hide
+                # this one (#4000).
+                errors.append(ConnectionError(
+                    "SQLAlchemy engine or connection retirement is still "
+                    "pending after the primary database connection closed"
+                ))
             else:
                 # This finalizer has no suspension and native retirement has
                 # already settled. Harvest its reporting inline, never in an

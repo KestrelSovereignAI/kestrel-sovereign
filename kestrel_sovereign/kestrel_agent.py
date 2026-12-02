@@ -152,6 +152,7 @@ from kestrel_sovereign.command_policy import (
 )
 from kestrel_sovereign.execution_custody import (
     _explicit_control_chain,
+    execution_evidence_carriers,
     execution_native_source_error,
     execution_observation_error,
     execution_observer_cancellations,
@@ -632,6 +633,51 @@ async def await_lifecycle_task_completion(
     return cancelled, failure
 
 
+class StorageRetirementUnconfirmedError(RuntimeError):
+    """An agent's shutdown finished, but its storage is not yet released.
+
+    The durable cleanup ended DEGRADED: a primary storage close ran past its
+    budget, and the worker it left running has not been seen to exit. Its
+    database file may still be in use. This is its own outcome, not a
+    failure of any step (#4000). A lifecycle caller treats the agent as not
+    yet released: it may withdraw routing and revoke protocol policy, which
+    stop new work and can be undone, but it keeps the agent's quarantine and
+    delegated budget held, and it does not offboard the runtime directory.
+    """
+
+
+def is_storage_retirement_unconfirmed_report(error: BaseException | None) -> bool:
+    """Whether ``error`` only reports an unconfirmed storage retirement.
+
+    A ``StorageRetirementUnconfirmedError`` with no control evidence and
+    nothing else among its explicit causes: the agent is not yet released,
+    and nothing failed (#4000). Anything that carries more, a withdrawal or
+    another failure included, is reported as before.
+    """
+    return (
+        isinstance(error, StorageRetirementUnconfirmedError)
+        and not is_execution_control_error(error)
+        and all(
+            isinstance(carrier, StorageRetirementUnconfirmedError)
+            for carrier in execution_evidence_carriers(error)
+        )
+    )
+
+
+def agent_storage_retirement_unconfirmed(agent: object) -> bool:
+    """Whether ``agent``'s primary storage still owns an unretired connection.
+
+    Read live, so a worker that has since exited is released. A pending
+    retirement is only left by a close that did not finish (#4000).
+    """
+    try:
+        storage = vars(agent).get("_raw_storage")
+    except TypeError:
+        return False
+    database = getattr(storage, "db", None)
+    return getattr(database, "connection_retirement_pending", False) is True
+
+
 def agent_shutdown_completion_owners(
     agent: object, *, include_continuation: bool = True,
     observed_errors: tuple[BaseException, ...] = (),
@@ -726,6 +772,16 @@ async def await_agent_shutdown_completion(
                         await join_original(owner)
                 # Joining can publish original child debts even when the
                 # parent's terminal observer could not publish its callback.
+    if agent_storage_retirement_unconfirmed(agent):
+        # Every owner is joined, and the shutdown may even have returned,
+        # but a storage close it recorded as DEGRADED left a worker running.
+        # Report that outcome to every lifecycle caller: none may treat the
+        # agent as released while its database may still be in use (#4000).
+        errors.append(StorageRetirementUnconfirmedError(
+            "agent shutdown left its durable cleanup DEGRADED: a primary "
+            "storage close ran past its budget and its worker has not "
+            "retired, so the agent's storage is not yet released"
+        ))
     if finite_errors is not None:
         finite_errors.extend(errors)
         finite_errors.extend(value for value in observed if all(value is not old for old in finite_errors))
@@ -9973,28 +10029,41 @@ Expected Duration: {expected_duration}
     def _record_retained_tail_close_overrun(self, owner, outcome) -> bool:
         """Record a retained tail step that ended in a close overrun (#4000).
 
-        A durable tail step its observer stopped watching (the guard or the
-        caller's deadline left it no time) is retained and joined later. If
-        it ended only in a close overrun, as ``is_close_overrun_report``
-        defines one, the close was slow and nothing failed. The durable
-        cleanup is recorded as degraded, as when the tail sees the overrun
-        itself, and True is returned: the overrun is not raised to this or
-        any later observer. Any other outcome, a step whose own Task was
-        asked to cancel included, returns False and is reported as before.
+        ``owner`` is a durable tail step its observer stopped watching (the
+        guard or the caller's deadline left it no time), retained and joined
+        later; the caller decides that before it awaits the step, so every
+        concurrent observer classifies it alike. If it ended only in a close
+        overrun, as ``is_close_overrun_report`` defines one, the close was
+        slow and nothing failed. The durable cleanup is recorded as degraded,
+        as when the tail sees the overrun itself, and True is returned: the
+        overrun is not raised to this or any later observer. Any other
+        outcome, a step whose own Task was asked to cancel included, returns
+        False and is reported as before. Both are logged with their cause
+        chain, so an overrun that carries another failure shows it.
         """
-        from kestrel_sovereign.storage.db.sqlite import is_close_overrun_report
+        from kestrel_sovereign.storage.db.sqlite import (
+            SQLiteCloseOverrunError,
+            is_close_overrun_report,
+        )
 
-        if (
-            owner not in self._durable_shutdown_tail_tasks
-            or not is_close_overrun_report(outcome.error)
-            or owner.cancelling()
-        ):
+        error = outcome.error
+        if not isinstance(error, SQLiteCloseOverrunError):
+            return False
+        exc_info = (type(error), error, error.__traceback__)
+        if not is_close_overrun_report(error) or owner.cancelling():
+            logging.warning(
+                "A durable shutdown step retained past its observer ended in a "
+                "close overrun that is not only an overrun; it is reported: %s",
+                error,
+                exc_info=exc_info,
+            )
             return False
         self._durable_cleanup_degraded = True
         logging.warning(
             "A durable shutdown step retained past its observer ended in a "
             "close overrun; durable cleanup is recorded DEGRADED: %s",
-            outcome.error,
+            error,
+            exc_info=exc_info,
         )
         return True
 
@@ -10069,6 +10138,14 @@ Expected Duration: {expected_duration}
             # whose terminal callback has not yet run. Only their original
             # outcomes enter the shared native-control inventory.
             if pending:
+                # Whether each owner is a retained tail step is read before
+                # any await. A concurrent observer that resumes first may
+                # classify that step and stop retaining it; this observer
+                # must still classify the same outcome the same way (#4000).
+                retained_tail_steps = {
+                    owner for owner in pending
+                    if owner in self._durable_shutdown_tail_tasks
+                }
                 for owner in pending:
                     try:
                         outcome = await await_owned_task(owner, defer_cancellation=defer_cancellation)
@@ -10077,8 +10154,9 @@ Expected Duration: {expected_duration}
                         raise_finite_control()
                         raise
                     observed_owners.add(owner)
-                    overran = self._record_retained_tail_close_overrun(
-                        owner, outcome,
+                    retained_tail_step = owner in retained_tail_steps
+                    overran = retained_tail_step and (
+                        self._record_retained_tail_close_overrun(owner, outcome)
                     )
                     if outcome.error is not None and not overran:
                         finite_outcomes.append(outcome.error)
@@ -10086,7 +10164,7 @@ Expected Duration: {expected_duration}
                         finite_outcomes.append(outcome.cancellation)
                     self._remember_shutdown_control(
                         outcome.error,
-                        retain_cancellation=owner in self._durable_shutdown_tail_tasks,
+                        retain_cancellation=retained_tail_step,
                     )
                     physical = owned_task_error(owner)
                     if (overran or physical is None or is_execution_control_error(physical)
@@ -11146,14 +11224,20 @@ Expected Duration: {expected_duration}
 
         state = {"cancelled": False, "degraded": False}
         admission_failures: list[BaseException] = []
+        # This tail's caller withdrawing (its deadline or cancellation): owed
+        # to that caller alone, never kept in the agent's shutdown control.
+        caller_withdrawals: list[BaseException] = []
 
         def tail_result(degraded=None):
             # Independent tail steps get their attempt before an admission
             # fault is surfaced. Early ownership-transfer returns still report
             # that same failure, never silently convert it into degraded success.
+            # A caller that withdrew meanwhile is reported in the same error,
+            # so its shutdown stays bounded by that withdrawal (#4000).
             if admission_failures:
                 raise execution_terminal_error(
                     vars(self).get("_shutdown_control"), *admission_failures,
+                    *caller_withdrawals,
                     retain_originals=True, isolate_control_originals=True,
                 )
             return state["cancelled"], state["degraded"] if degraded is None else degraded
@@ -11326,12 +11410,15 @@ Expected Duration: {expected_duration}
             """Note this tail's caller withdrawing, without keeping it (#4000).
 
             The withdrawal is that caller's own deadline or cancellation, and
-            it reaches that caller only, through ``state["cancelled"]``. Kept
-            in the agent's shutdown control, every later shutdown raised it
-            again, though no deadline of its own had passed. Control evidence
-            the withdrawal carries is kept as before.
+            it reaches that caller only: through ``state["cancelled"]``, or in
+            the error ``tail_result`` raises. Kept in the agent's shutdown
+            control, every later shutdown raised it again, though no deadline
+            of its own had passed. Control evidence the withdrawal carries is
+            kept as before.
             """
             state["cancelled"] = True
+            if all(withdrawal is not prior for prior in caller_withdrawals):
+                caller_withdrawals.append(withdrawal)
             self._remember_shutdown_control(withdrawal, retain_originals=True)
 
         async def _bounded(

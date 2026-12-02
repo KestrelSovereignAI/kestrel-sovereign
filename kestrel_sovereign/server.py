@@ -59,6 +59,7 @@ from kestrel_sovereign.execution_custody import (
 )
 from kestrel_sovereign.kestrel_agent import (
     KestrelAgent,
+    StorageRetirementUnconfirmedError,
     agent_shutdown_completion_owners,
     await_agent_shutdown_completion,
     await_lifecycle_task_completion,
@@ -2208,6 +2209,11 @@ async def _shutdown_single_agent(
     With ``remote_work_deadline`` every join of a retained tail, including
     one an earlier teardown left, waits only until then before the remote
     work it waits on is cancelled, as the fleet drain does.
+
+    A shutdown that leaves the agent's storage retirement unconfirmed
+    (``StorageRetirementUnconfirmedError``) did not fail, but the agent is
+    not released either: it reports not completed (False), so its owner
+    keeps it, and the teardown itself does not fail (#4000).
     """
     cancelled = False
     failures, withdrawals = [], []
@@ -2243,16 +2249,36 @@ async def _shutdown_single_agent(
         cancelled = await _cancel_remote_work_past_deadline(
             agent, remote_work_deadline, withdrawals,
         ) or cancelled
+    final_join = len(failures)
     cancelled = await await_agent_shutdown_completion(agent, withdrawals=withdrawals, finite_errors=failures) or cancelled
+    # Only the final join says whether storage retirement is still unconfirmed;
+    # an earlier join's report of it is superseded. It is an outcome, not a
+    # failure of this teardown.
+    retirement_unconfirmed = [
+        failure for failure in failures[final_join:]
+        if isinstance(failure, StorageRetirementUnconfirmedError)
+    ]
+    failures = [
+        failure for failure in failures
+        if not isinstance(failure, StorageRetirementUnconfirmedError)
+    ]
+    if retirement_unconfirmed:
+        logger.warning(
+            "Agent shutdown is not complete: %s; the agent is kept until its "
+            "storage worker is seen to exit.",
+            retirement_unconfirmed[0],
+        )
     if finite_errors is not None:
         finite_errors.extend(failures)
         finite_errors.extend(withdrawals)
-        return not failures and not cancelled
+        return not failures and not cancelled and not retirement_unconfirmed
     failure = execution_finite_error(*failures, *withdrawals)
     if failure is not None and (not isinstance(failure, asyncio.CancelledError) or is_execution_control_error(failure)):
         raise failure
     if cancelled:
         raise failure if isinstance(failure, asyncio.CancelledError) else withdrawals[-1] if withdrawals else asyncio.CancelledError()
+    if retirement_unconfirmed:
+        return False
 
 
 def _attach_stop_runtime(app: FastAPI, agent) -> None:

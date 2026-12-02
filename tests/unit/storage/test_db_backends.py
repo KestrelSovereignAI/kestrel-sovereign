@@ -14,6 +14,7 @@ import aiosqlite
 import pytest
 
 import kestrel_sovereign.storage.db.sqlite as sqlite_backend_module
+from kestrel_sovereign.execution_custody import execution_evidence_carriers
 from kestrel_sovereign.storage.db import (
     ConnectionError,
     QueryError,
@@ -3922,12 +3923,21 @@ class TestAsyncDatabase:
                                 close_task,
                                 step="database close after the factory deadline",
                             )
-                        assert isinstance(
-                            close_error.value.__cause__, RuntimeError
-                        )
-                        assert "injected factory dispose error" in str(
-                            close_error.value.__cause__
-                        )
+                        # Both are reported under the overrun: the disposal
+                        # failure, and the factory retirement still pending,
+                        # which an overrun no longer drops (#4000).
+                        carried = [
+                            str(error)
+                            for error in execution_evidence_carriers(
+                                close_error.value.__cause__
+                            )
+                        ]
+                        assert "injected factory dispose error" in carried
+                        assert any(
+                            "SQLAlchemy engine or connection retirement is "
+                            "still pending" in error
+                            for error in carried
+                        ), carried
 
                         assert not db.backend.is_connected
                         assert factory_worker.is_alive()
