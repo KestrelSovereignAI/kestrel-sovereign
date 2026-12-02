@@ -79,7 +79,82 @@ def _patch_heartbeat_renewal(monkeypatch, replacement):
     monkeypatch.setattr(DistributedInvocationStore, "poll_owner", renewal)
 
 
-class _RenewalGate:
+class _HeartbeatThreadGate:
+    """Hold work on the owner heartbeat's thread until the test opens the gate.
+
+    The work calls :meth:`wait_if_held` on the heartbeat thread. While the
+    gate is held, that sets ``parked`` and waits, so the work goes no further
+    until the test calls :meth:`open`.
+
+    Work still waiting ``timeout`` seconds after it parked is recorded as late
+    and goes on waiting. Nothing is asserted on the heartbeat thread: an
+    assertion there kills the thread, or fails the renewal it was in, and the
+    test then fails later with a less useful message. :meth:`open`, on the
+    test's own task, fails the test by name instead (#4302, #4312). A test
+    calls :meth:`release` in its ``finally``, so held work is never left
+    waiting.
+
+    ``name`` names the gate, and ``held`` the work it holds, in that failure.
+    """
+
+    def __init__(self, name: str, held: str, *, timeout: float = 10.0):
+        self._name = name
+        self._held = held
+        self._timeout = timeout
+        self._lock = threading.Lock()
+        self._open = threading.Event()
+        self._open.set()
+        self._timed_out = False
+        self.parked = threading.Event()
+
+    @property
+    def timed_out(self) -> bool:
+        """Whether held work has waited past ``timeout``."""
+
+        with self._lock:
+            return self._timed_out
+
+    def hold(self) -> None:
+        """Make the next work to reach the gate wait there until :meth:`open`."""
+
+        self.parked.clear()
+        self._open.clear()
+
+    def wait_if_held(self) -> bool:
+        """On the heartbeat thread: wait here while the gate is held.
+
+        Returns whether the gate was held when the work reached it.
+        """
+
+        if self._open.is_set():
+            return False
+        self.parked.set()
+        if not self._open.wait(self._timeout):
+            with self._lock:
+                if not self._open.is_set():
+                    self._timed_out = True
+            self._open.wait()
+        return True
+
+    def open(self) -> None:
+        """Let held work through; fail if it waited past ``timeout``."""
+
+        with self._lock:
+            self._open.set()
+            timed_out = self._timed_out
+        if timed_out:
+            raise AssertionError(
+                f"the {self._name} timed out: {self._held} waited more than "
+                f"{self._timeout:g} s at it before the test opened it"
+            )
+
+    def release(self) -> None:
+        """Let any held work through without judging it, for cleanup."""
+
+        self._open.set()
+
+
+class _RenewalGate(_HeartbeatThreadGate):
     """Park the owner heartbeat's renewals before they begin, then release them.
 
     Every renewal passes through :func:`_patch_heartbeat_renewal`. While the
@@ -87,22 +162,17 @@ class _RenewalGate:
     the owner's lease ages as if its heartbeat had stopped. Admission waits
     for the identity's first accepted renewal (#4280, L1a), so a test closes
     the gate only after it has admitted. ``finished`` is set by the first
-    renewal to finish after the gate opens.
+    renewal to finish after the gate opens. A renewal held past ``timeout``
+    fails the test at :meth:`open`, never on the heartbeat thread (#4312).
     """
 
-    def __init__(self, monkeypatch):
-        self._open = threading.Event()
-        self._open.set()
-        self.parked = threading.Event()
+    def __init__(self, monkeypatch, *, timeout: float = 10.0):
+        super().__init__("renewal gate", "the heartbeat's renewal", timeout=timeout)
         self.finished = threading.Event()
         _patch_heartbeat_renewal(monkeypatch, self._renew)
 
     async def _renew(self, original, store, owner_id, **kwargs):
-        released = False
-        if not self._open.is_set():
-            self.parked.set()
-            assert self._open.wait(timeout=30)
-            released = True
+        released = self.wait_if_held()
         result = await original(store, owner_id, **kwargs)
         if released:
             self.finished.set()
@@ -111,82 +181,36 @@ class _RenewalGate:
     async def close(self) -> None:
         """Close the gate and wait until a renewal is parked at it."""
 
-        self.parked.clear()
         self.finished.clear()
-        self._open.clear()
-        assert await asyncio.to_thread(self.parked.wait, 30)
+        self.hold()
+        assert await asyncio.to_thread(self.parked.wait, 10), (
+            "no renewal reached the renewal gate within 10 s of its closing"
+        )
 
-    def open(self) -> None:
-        self._open.set()
 
-
-class _PublishOverGate:
+class _PublishOverGate(_HeartbeatThreadGate):
     """Hold the owner heartbeat's lease-over publication until the test opens it.
 
     Every ``OwnerHeartbeat._publish_over`` passes through the gate, on the
     heartbeat thread. While the gate is held, a publication sets ``parked``
     and waits, so nothing learns that the identity's lease is over until the
-    test calls :meth:`open`.
-
-    A publication still waiting ``timeout`` seconds after it parked is
-    recorded as late and goes on waiting. Nothing is asserted on the
-    heartbeat thread: that would kill the thread, and the test would fail
-    later with a less useful message. :meth:`open`, on the test's own task,
-    fails the test by name instead (#4302). A test calls :meth:`release` in
-    its ``finally``, so a held publication is never left waiting.
+    test calls :meth:`open`. A publication held past ``timeout`` fails the
+    test at :meth:`open`, never on the heartbeat thread (#4302).
     """
 
     def __init__(self, monkeypatch, *, timeout: float = 10.0):
-        self._timeout = timeout
-        self._lock = threading.Lock()
-        self._open = threading.Event()
-        self._open.set()
-        self._timed_out = False
-        self.parked = threading.Event()
+        super().__init__(
+            "publish gate",
+            "the heartbeat's lease-over publication",
+            timeout=timeout,
+        )
         publish_over = OwnerHeartbeat._publish_over
 
         def gated(heartbeat, owner_id, started, over):
-            if not self._open.is_set():
-                self.parked.set()
-                if not self._open.wait(self._timeout):
-                    with self._lock:
-                        if not self._open.is_set():
-                            self._timed_out = True
-                    self._open.wait()
+            self.wait_if_held()
             return publish_over(heartbeat, owner_id, started, over)
 
         monkeypatch.setattr(OwnerHeartbeat, "_publish_over", gated)
-
-    @property
-    def timed_out(self) -> bool:
-        """Whether a held publication has waited past ``timeout``."""
-
-        with self._lock:
-            return self._timed_out
-
-    def hold(self) -> None:
-        """Make the next publication wait at the gate until :meth:`open`."""
-
-        self.parked.clear()
-        self._open.clear()
-
-    def open(self) -> None:
-        """Let a held publication through; fail if it waited past ``timeout``."""
-
-        with self._lock:
-            self._open.set()
-            timed_out = self._timed_out
-        if timed_out:
-            raise AssertionError(
-                "the publish gate timed out: the heartbeat's lease-over "
-                f"publication waited more than {self._timeout:g} s at it "
-                "before the test opened it"
-            )
-
-    def release(self) -> None:
-        """Let any held publication through without judging it, for cleanup."""
-
-        self._open.set()
 
 
 async def _open_sqlite_stop_store(path):
@@ -903,11 +927,19 @@ async def test_owner_that_cannot_renew_self_fences_and_refuses_new_work(
         await second_db.close()
 
 
-async def _wait_for(predicate, *, timeout: float = 10.0) -> None:
+async def _wait_for(predicate, *, timeout: float = 10.0, cause=None) -> None:
+    """Wait until ``predicate()`` holds, for at most ``timeout`` seconds.
+
+    On timeout the failure says why when ``cause`` is given: it is called
+    then, and its text is the message.
+    """
+
     deadline = asyncio.get_running_loop().time() + timeout
     while not predicate():
         if asyncio.get_running_loop().time() >= deadline:
-            raise AssertionError("condition was not reached")
+            raise AssertionError(
+                "condition was not reached" if cause is None else cause()
+            )
         await asyncio.sleep(0.01)
 
 
@@ -1513,7 +1545,7 @@ async def test_single_row_admission_does_not_refresh_owner_wide_lease(
             await registry.register(agent, "third-turn", 3)
         assert registry._lease_lost is True
     finally:
-        gate.open()
+        gate.release()
         await registry.close()
         await db.close()
 
@@ -1593,7 +1625,7 @@ async def test_registration_that_outlasts_existing_owner_lease_self_fences(
         assert rows == [(older_generation_id,)]
     finally:
         release_insert.set()
-        gate.open()
+        gate.release()
         if admission is not None:
             await asyncio.gather(admission, return_exceptions=True)
         await registry.close()
@@ -1670,7 +1702,7 @@ async def test_first_registration_rejects_row_reaped_during_delayed_reply(
         assert await owner_store.remaining(ticket.generation_ids) == ()
     finally:
         release_reply.set()
-        gate.open()
+        gate.release()
         await asyncio.gather(admission, return_exceptions=True)
         await registry.close()
         await peer_store.close_lease_database()
@@ -1724,7 +1756,7 @@ async def test_public_turn_binding_rejects_expired_local_owner_lease(
         )
         assert row == (None,)
     finally:
-        gate.open()
+        gate.release()
         await registry.close()
         await db.close()
 
@@ -1789,7 +1821,7 @@ async def test_public_turn_binding_rejects_lease_expiring_during_sql(
         assert registry._lease_lost is True
     finally:
         release_reply.set()
-        gate.open()
+        gate.release()
         if binding is not None:
             await asyncio.gather(binding, return_exceptions=True)
         await registry.close()

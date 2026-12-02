@@ -17,6 +17,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -55,6 +56,7 @@ from kestrel_sovereign.stop.owner_heartbeat import (
     LEASE_LAPSED,
     THREAD_NAME,
     OwnerHeartbeat,
+    OwnerLeaseOver,
     independent_database_opener,
 )
 from kestrel_sovereign.stop.receipt import STOP_OWNER_LEASE_SECONDS
@@ -62,7 +64,9 @@ from kestrel_sovereign.storage.async_database import AsyncDatabase
 from kestrel_sovereign.storage.database_clock import database_clock
 from tests.unit.test_distributed_stop_invocations import (
     _HEALTHY_LEASE_SECONDS,
+    _HeartbeatThreadGate,
     _PublishOverGate,
+    _RenewalGate,
     _SelfFencingReplicaAgent,
     _open_sqlite_stop_store,
     _patch_heartbeat_renewal,
@@ -1058,6 +1062,73 @@ async def test_a_publish_gate_that_times_out_fails_the_test_at_its_open(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(60)
+@pytest.mark.parametrize("opened", ["in_time", "late"])
+async def test_a_renewal_gate_that_times_out_fails_the_test_at_its_open(
+    monkeypatch, opened
+):
+    """The renewal gate parks the heartbeat's renewal on the heartbeat thread.
+    Opened in time, it lets the renewal through and fails nothing. Held past
+    its timeout, it keeps holding the renewal and asserts nothing on that
+    thread: no attempt fails there and the thread stays alive. The test's own
+    ``open()`` fails instead, naming the gate (#4312)."""
+
+    async def poll_owner(_store, owner_id, **_kwargs):
+        return ("inventory", owner_id)
+
+    # The gate wraps the renewal it finds when it is made: this stand-in, so
+    # the real heartbeat below renews without a database.
+    monkeypatch.setattr(DistributedInvocationStore, "poll_owner", poll_owner)
+    timeout = 0.05 if opened == "late" else 10.0
+    renewal_gate = _RenewalGate(monkeypatch, timeout=timeout)
+
+    @asynccontextmanager
+    async def no_database():
+        yield None
+
+    async def renew(_database, owner_id):
+        return await DistributedInvocationStore.poll_owner(None, owner_id)
+
+    # No lease: nothing lapses however long the gate holds the renewal.
+    heartbeat = OwnerHeartbeat(no_database, renew, interval_seconds=0.01)
+    heartbeat.start("gated-owner")
+    try:
+        await _wait_for(lambda: heartbeat.latest_accepted("gated-owner") is not None)
+        await renewal_gate.close()
+        # A renewal is parked in flight, so nothing else finishes meanwhile.
+        before = heartbeat.latest()
+        if opened == "late":
+            await _wait_for(
+                lambda: renewal_gate.timed_out
+                or heartbeat.latest() is not before
+                or not heartbeat.alive,
+                cause=lambda: "the renewal gate never recorded its timeout",
+            )
+            # Past its timeout the renewal is still held, on a thread still
+            # alive: no attempt failed or finished at the gate.
+            assert heartbeat.alive
+            assert heartbeat.latest() is before, heartbeat.latest()
+            assert not renewal_gate.finished.is_set()
+            with pytest.raises(AssertionError) as late:
+                renewal_gate.open()
+            assert str(late.value) == (
+                "the renewal gate timed out: the heartbeat's renewal waited "
+                "more than 0.05 s at it before the test opened it"
+            )
+        else:
+            renewal_gate.open()
+            assert not renewal_gate.timed_out
+        # Either way the held renewal goes through and is accepted.
+        assert await asyncio.to_thread(renewal_gate.finished.wait, 10)
+        await _wait_for(lambda: heartbeat.latest() is not before)
+        assert heartbeat.alive
+        assert heartbeat.latest().accepted, heartbeat.latest()
+    finally:
+        renewal_gate.release()
+        assert await heartbeat.stop(timeout=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
 async def test_an_admission_never_restarts_the_heartbeat_for_a_lapsed_owner(
     tmp_path, monkeypatch
 ):
@@ -1224,87 +1295,227 @@ async def test_close_stops_and_joins_the_heartbeat(tmp_path):
     assert not heartbeat.alive
 
 
+# The reply gate is held from this long before the lease the registry folded
+# in before the stall runs out (#4304). The heartbeat then has an attempt out,
+# or begins one within its 0.02 s interval, before that lease ends. The held
+# renewal lasts this long plus however long its statement had already run, so
+# the attempt after it stays inside its 0.5 s lease (M2) unless that statement
+# had run about 0.28 s; the test then fails naming the lapse.
+_REPLY_HELD_BEFORE_EXPIRY = 0.2
+
+
+@dataclass(frozen=True, slots=True)
+class _HeldReply:
+    """The renewal whose reply the reply gate held, as it happened (#4304).
+
+    Recorded on the heartbeat thread by the renewal itself, never recovered
+    afterwards from ``OwnerHeartbeat.latest()``, which by then may name the
+    attempt after it. ``entered`` is read before the renewal's statement is
+    issued, so it is no earlier than the attempt's ``OwnerRenewal.started``;
+    ``released`` is read when the gate let the reply go, so it is no later
+    than the attempt's ``finished``. ``accepted`` is whether the held call
+    returned an inventory rather than finding its lease over.
+    """
+
+    entered: float
+    released: float
+    accepted: bool
+
+    def relative_to(self, moment: float) -> str:
+        return (
+            f"the held renewal began {self.entered - moment:+.3f} s and its "
+            f"reply was released {self.released - moment:+.3f} s from the end "
+            f"of the folded lease ({'accepted' if self.accepted else 'not accepted'})"
+        )
+
+
+def _spin_until(predicate, *, cause, timeout: float = 10.0) -> None:
+    """Wait for ``predicate()`` while keeping the event loop blocked.
+
+    For a test that stalls the loop on purpose: it never yields, so nothing
+    on the loop runs meanwhile. On timeout it fails with ``cause()``.
+    """
+
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError(cause())
+        time.sleep(0.002)
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(60)
-@pytest.mark.parametrize("renewal_reply_delay", [0.0, 0.35])
+@pytest.mark.parametrize(
+    "held_reply",
+    [False, True],
+    ids=["prompt_replies", "a_reply_held_across_the_lease"],
+)
 async def test_a_failed_attempt_after_a_stall_keeps_the_renewals_made_during_it(
-    tmp_path, monkeypatch, renewal_reply_delay
+    tmp_path, monkeypatch, held_reply
 ):
     """The renewals made while the loop was blocked hold the lease, even when
-    the attempt just before the loop resumed failed."""
+    the attempt just before the loop resumed failed.
+
+    The scenario is established, not assumed (#4047, #4304). The owner is
+    healthy until the turn has started; the loop is then blocked until a
+    completed renewal began after the lease folded in before the stall ran
+    out, and until an attempt after it failed. ``held_reply`` holds the reply
+    of the renewal out as that lease runs out until it has, as a slow genuine
+    reply would: the newest completed renewal at that moment began before it.
+    Only that reply is held, so no renewal is slowed past its lease.
+    """
 
     db, store, registry = await _owner_registry(
         tmp_path / "failed-after-stall.db",
         poll_seconds=0.02,
         owner_lease_seconds=_HEALTHY_LEASE_SECONDS,
     )
+    _record_fences(registry)
     agent = _SelfFencingReplicaAgent("did:test:renewed-during-stall")
     registry.attach(agent)
     failing = threading.Event()
-    delay_replies = threading.Event()
-    delay_replies.set()
+    reply_gate = _HeartbeatThreadGate("reply gate", "a renewal's reply")
+    held_replies: list[_HeldReply] = []
 
     async def failable(original, store, owner_id, **kwargs):
         if failing.is_set():
             raise ConnectionError("injected renewal failure")
-        delayed = delay_replies.is_set()
+        entered = time.monotonic()
         poll = await original(store, owner_id, **kwargs)
-        if delayed:
-            await asyncio.sleep(renewal_reply_delay)
+        if reply_gate.wait_if_held():
+            held_replies.append(
+                _HeldReply(
+                    entered,
+                    time.monotonic(),
+                    not isinstance(poll, OwnerLeaseOver),
+                )
+            )
         return poll
 
     _patch_heartbeat_renewal(monkeypatch, failable)
     registry.start()
+    heartbeat = registry._heartbeat
+
+    def describe() -> str:
+        return (
+            f"the heartbeat: "
+            f"{heartbeat.describe(time.monotonic(), _HEALTHY_LEASE_SECONDS)}; "
+            f"fences: {registry.fences}"
+        )
+
     turn = asyncio.create_task(agent.run_turn("held-turn"))
     try:
-        await asyncio.wait_for(agent.operation_started.wait(), timeout=10)
+        await _wait_for(
+            lambda: agent.operation_started.is_set() or turn.done(),
+            cause=lambda: f"the turn did not start within 10 s; {describe()}",
+        )
+        assert not turn.done(), f"the turn ended before it started; {describe()}"
         generation_id = _generation_of(registry, agent, "held-turn")
-        heartbeat = registry._heartbeat
 
-        # Keep the loop blocked until a real completed renewal began after
-        # the lease it last folded in expired. A fixed sleep does not produce
-        # that scenario when a genuine renewal's reply is slow.
+        # Block the loop. The lease the registry folded in before the stall
+        # began no later than the stall did, so it has run out by
+        # ``expired_at``.
         stalled_at = time.monotonic()
-        deadline = time.monotonic() + 10
-        while True:
-            renewed = heartbeat.latest_renewed()
-            if renewed is not None and renewed.started > stalled_at + _HEALTHY_LEASE_SECONDS:
-                break
-            assert time.monotonic() < deadline, "no original renewal crossed the stalled lease"
-            time.sleep(0.002)
+        expired_at = stalled_at + _HEALTHY_LEASE_SECONDS
+        held = None
+        if held_reply:
+            hold_at = expired_at - _REPLY_HELD_BEFORE_EXPIRY
+            time.sleep(max(0.0, hold_at - time.monotonic()))
+            held_from = time.monotonic()
+            reply_gate.hold()
+            _spin_until(
+                reply_gate.parked.is_set,
+                cause=lambda: f"no renewal's reply reached the reply gate; {describe()}",
+            )
+            while time.monotonic() <= expired_at:
+                time.sleep(0.002)
+            reply_gate.open()
+            # The held renewal records itself as its reply leaves the gate.
+            _spin_until(
+                lambda: bool(held_replies),
+                cause=lambda: (
+                    f"the held renewal's reply never left the reply gate; {describe()}"
+                ),
+            )
+            (held,) = held_replies
+            assert held.accepted, held.relative_to(expired_at)
+            assert held_from < expired_at, (
+                f"the test held the reply gate {held_from - expired_at:+.3f} s "
+                "from the end of the folded lease, not before it: the test's "
+                "own thread ran late, so no reply could be held across that end"
+            )
+            assert held.entered < expired_at < held.released, (
+                f"{held.relative_to(expired_at)}: it did not span that end, so "
+                "the heartbeat had no attempt out from when the gate was held, "
+                f"{held_from - expired_at:+.3f} s from it"
+            )
+
+        owner_id = registry._owner_id
+        _spin_until(
+            lambda: (
+                (renewal := heartbeat.latest_renewed()) is not None
+                and renewal.started > expired_at
+            )
+            or heartbeat.lease_over(owner_id) is not None,
+            cause=lambda: (
+                "no renewal that began after the folded lease ran out "
+                f"completed; {describe()}"
+            ),
+        )
+        lapsed = heartbeat.lease_over(owner_id)
+        assert lapsed is None, (
+            "the owner's lease ran out on the heartbeat before a renewal "
+            f"crossed the folded lease (M2): {lapsed.over.reason}; "
+            f"{held.relative_to(expired_at) if held else 'no reply was held'}; "
+            f"{describe()}"
+        )
         failing.set()
-        deadline = time.monotonic() + 10
-        while heartbeat.latest().failure is None:
-            assert time.monotonic() < deadline, "no renewal attempt failed"
-            time.sleep(0.002)
+        _spin_until(
+            lambda: heartbeat.latest().failure is not None,
+            cause=lambda: f"no renewal attempt failed; {describe()}",
+        )
         renewed = heartbeat.latest_renewed()
+        observed_at = time.monotonic()
         # The situation the fix is for: the newest attempt failed, the newest
-        # success is well inside the lease, and the lease the loop folded in
-        # before the stall is older than a lease.
-        assert renewed.started > stalled_at + _HEALTHY_LEASE_SECONDS
-        assert time.monotonic() - renewed.started < _HEALTHY_LEASE_SECONDS
+        # success began after the folded lease ran out and is inside its own
+        # lease, and the lease the loop folded in before the stall is older
+        # than a lease.
+        assert renewed.started > expired_at, renewed
+        if held is not None:
+            assert held.entered < expired_at < renewed.started, (
+                f"{held.relative_to(expired_at)}; the newest completed renewal "
+                f"began {renewed.started - expired_at:+.3f} s from that end"
+            )
+        assert observed_at - renewed.started < _HEALTHY_LEASE_SECONDS, (
+            f"the newest completed renewal began "
+            f"{observed_at - renewed.started:.3f} s before the failed attempt "
+            f"was observed, a lease or more: it took "
+            f"{renewed.finished - renewed.started:.3f} s, in {renewed.phases}"
+        )
         assert generation_id in renewed.poll.live_generation_ids
-        assert time.monotonic() - registry._renewed_at[generation_id] >= (
+        assert observed_at - registry._renewed_at[generation_id] >= (
             _HEALTHY_LEASE_SECONDS
         )
 
         registry._observe_owner_heartbeat()
         assert not registry._lease_lost, registry.owner_fence_reason
         assert registry._renewed_at[generation_id] == renewed.started
-        # The failed-attempt observation above is synchronous and complete.
-        # End the test-owned reply delay/failure before recovery: a new late
-        # reply must not turn the healthy recovery phase into a second expiry.
-        delay_replies.clear()
+
+        # Renewals go through again, and the registry folds in a later one.
         failing.clear()
-        await _wait_for(lambda: heartbeat.latest().failure is None)
-        await asyncio.sleep(0.1)
-        assert registry.owner_lifecycle_status == "healthy"
+        await _wait_for(
+            lambda: registry._renewed_at.get(generation_id, 0.0) > renewed.started
+            or registry.fences,
+            cause=lambda: f"the registry folded in no later renewal; {describe()}",
+        )
+        assert not registry.fences, describe()
+        assert registry.owner_lifecycle_status == "healthy", describe()
         assert not turn.done()
         agent.release_operation.set()
         assert await turn == "held-turn"
         assert registry.owner_epoch == 1
     finally:
-        delay_replies.clear()
+        reply_gate.release()
         failing.clear()
         agent.release_operation.set()
         await asyncio.gather(turn, return_exceptions=True)
