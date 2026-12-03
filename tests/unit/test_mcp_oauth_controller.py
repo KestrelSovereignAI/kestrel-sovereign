@@ -479,21 +479,28 @@ async def test_malformed_begin_result_never_loses_original_authorization_owner(c
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("same_handle", [True, False])
+@pytest.mark.parametrize("result_kind", ["approved-handle", "wrong-handle", "extra-field", "mixed-result"])
 async def test_scope_expansion_requires_new_approval_and_retires_original_owner(
-        controller, monkeypatch, same_handle):
+        controller, monkeypatch, result_kind):
     b = controller
     original = b.runtime.begin
 
     async def refuse(*args, **kwargs):
         result = await original(*args, **kwargs)
-        return {"handle": result["handle"] if same_handle else object(),
-                "disposition": "additional_scope_approval_required"}
+        refused = {"handle": result["handle"], "disposition": "additional_scope_approval_required"}
+        if result_kind == "wrong-handle":
+            refused["handle"] = object()
+        elif result_kind == "extra-field":
+            refused["unexpected"] = True
+        elif result_kind == "mixed-result":
+            refused.update(result)
+        return refused
 
     monkeypatch.setattr(b.runtime, "begin", refuse)
     response = await begin(b)
-    assert response.status_code == (409 if same_handle else 500)
-    code = "mcp_oauth_additional_scope_approval_required" if same_handle else "mcp_oauth_service_error"
+    valid = result_kind == "approved-handle"
+    assert response.status_code == (409 if valid else 500)
+    code = "mcp_oauth_additional_scope_approval_required" if valid else "mcp_oauth_service_error"
     assert response.json() == {"error": {"code": code}}
     assert b.runtime.retired == list(b.runtime.states)
     assert b.host._pending == {}
@@ -552,9 +559,19 @@ async def test_maintenance_cannot_retire_an_admitted_exchange_at_browser_deadlin
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('condition,expected', [('expired', 410), ('withdrawn', 403)])
-async def test_maintenance_preserves_inflight_begin_then_retires_original_before_delivery(controller, condition, expected):
+@pytest.mark.parametrize('scope_refusal', [False, True])
+async def test_maintenance_preserves_inflight_begin_then_retires_original_before_delivery(
+        controller, condition, expected, scope_refusal, monkeypatch):
     b = controller
     b.app.state.mcp_oauth_policy = MCPOAuthHostPolicy(console_origin='https://console.example', authorization_seconds=1.0)
+    if scope_refusal:
+        original = b.runtime.begin
+
+        async def refuse(*args, **kwargs):
+            started = await original(*args, **kwargs)
+            return {"handle": started["handle"], "disposition": "additional_scope_approval_required"}
+
+        monkeypatch.setattr(b.runtime, 'begin', refuse)
     b.runtime.release = asyncio.Event()
     first = asyncio.create_task(begin(b))
     try:

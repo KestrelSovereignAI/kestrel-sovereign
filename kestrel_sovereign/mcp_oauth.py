@@ -1110,18 +1110,17 @@ class MCPOAuthHost:
             started = _runtime_message(_AuthorizationStart, raw).root
             if started.handle is not pending.handle:
                 raise MCPOAuthRuntimeError("MCP OAuth authorization changed its original host owner")
-            if isinstance(started, _AuthorizationNeedsScopeApproval):
-                check()
-                raise MCPOAuthRequestError(409, "mcp_oauth_additional_scope_approval_required")
-            try:
-                self._validate_started(started, value)
-            except ValueError:
-                raise MCPOAuthRuntimeError("invalid MCP OAuth feature authorization binding") from None
             check()
             if pending.withdrawn:
                 raise HostCapabilityAccessDenied("original MCP OAuth authorization was withdrawn")
             if pending.expires_at <= self.authority.clock():
                 raise MCPOAuthRequestError(410, "mcp_oauth_operation_expired")
+            if isinstance(started, _AuthorizationNeedsScopeApproval):
+                raise MCPOAuthRequestError(409, "mcp_oauth_additional_scope_approval_required")
+            try:
+                self._validate_started(started, value)
+            except ValueError:
+                raise MCPOAuthRuntimeError("invalid MCP OAuth feature authorization binding") from None
             pending.state_hash = hashlib.sha256(started.state.encode("utf-8")).digest()
             pending.issuer = started.issuer
             reader.opened_operation = identifier
