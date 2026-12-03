@@ -2,7 +2,8 @@
 
 ``tests/shared/stall_sampler.py`` reads a held GIL, a slow garbage collection
 and a stopped process apart by the CPU time a stall used. These make the first
-two on demand; a test makes the third by stopping a child process of its own.
+two on demand, and measure what they made; a test makes the third by stopping a
+child process of its own.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import functools
 import gc
 import itertools
 import time
+from typing import NamedTuple
 
 #: How many items a calibration run consumes: a few milliseconds' worth.
 _CALIBRATION_ITEMS = 2_000_000
@@ -61,44 +63,68 @@ def hold_gil(seconds: float) -> tuple[float, float]:
     return wall, cpu
 
 
+class SlowCollection(NamedTuple):
+    """What :func:`collect_slowly` measured."""
+
+    #: ``time.monotonic()`` seconds around the whole collection.
+    duration: float
+    #: ``(wall, cpu)`` around each finalizer's hold, in the order they ran:
+    #: ``time.monotonic()`` and ``time.process_time()`` seconds.
+    holds: tuple[tuple[float, float], ...]
+
+
 class _SlowFinalizer:
     """A cycle only the collector frees, whose finalizer takes its time.
 
     With ``items``, the finalizer spins in one :func:`_consume` call of that
-    many items, keeping the GIL; without, it sleeps ``seconds``.
+    many items, keeping the GIL; without, it sleeps ``seconds``. It appends
+    the hold's ``(wall, cpu)`` to ``holds``.
     """
 
-    def __init__(self, seconds: float, items: int | None) -> None:
+    def __init__(self, seconds: float, items: int | None, holds: list) -> None:
         self.cycle = self
         self.seconds = seconds
         self.items = items
+        self.holds = holds
 
     def __del__(self) -> None:
+        wall, cpu = time.monotonic(), time.process_time()
         if self.items is None:
             time.sleep(self.seconds)
         else:
             _consume(itertools.repeat(None, self.items))
+        self.holds.append((time.monotonic() - wall, time.process_time() - cpu))
 
 
-def collect_slowly(seconds: float, *, holding_the_gil: bool = False) -> float:
-    """Run one full collection that takes about ``seconds``.
+def collect_slowly(
+    seconds: float, *, holding_the_gil: bool = False, finalizers: int = 1,
+) -> SlowCollection:
+    """Run one full collection whose ``finalizers`` each take about ``seconds``.
 
-    The collection runs a finalizer that sleeps (releasing the GIL) or, with
-    ``holding_the_gil``, spins for about ``seconds`` in one C call calibrated
-    beforehand, so no other thread runs until it returns. Automatic collection
-    is paused meanwhile, so it is this explicit collection that frees the cycle.
+    Each finalizer sleeps (releasing the GIL) or, with ``holding_the_gil``,
+    spins for about ``seconds`` in one C call calibrated beforehand, so no
+    other thread runs until it returns. Automatic collection is paused
+    meanwhile, so it is this explicit collection that frees the cycles.
+
+    A collection is not one GIL hold, even when its finalizers hold it: its
+    finalizers and gc callbacks are Python bytecode, where the interpreter can
+    hand the GIL to another thread. Between two finalizers it usually does.
+    So can the bytecode after a long traversal of the process's heap, as on a
+    long-lived CI worker (#4321). Only each finalizer's own C call is one hold.
 
     Returns:
-        The collection's ``time.monotonic()`` duration.
+        The collection's duration and each finalizer's hold.
     """
     items = _items_for(seconds) if holding_the_gil else None
+    holds: list[tuple[float, float]] = []
     enabled = gc.isenabled()
     gc.disable()
     try:
-        _SlowFinalizer(seconds, items)
+        for _ in range(finalizers):
+            _SlowFinalizer(seconds, items, holds)
         began = time.monotonic()
         gc.collect()
-        return time.monotonic() - began
+        return SlowCollection(time.monotonic() - began, tuple(holds))
     finally:
         if enabled:
             gc.enable()

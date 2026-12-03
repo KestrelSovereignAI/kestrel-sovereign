@@ -82,6 +82,12 @@ How to read a stall record
   held the GIL.
 * **CPU advancing without one**: something else held the GIL, such as a C call
   that does not release it.
+* **One collection can be several consecutive stalls.** Its gc callbacks and
+  finalizers are Python bytecode, where another thread, this sampler
+  included, can take the GIL. A stall that ended with the collection still
+  running has ``gc_collections`` 0 and carries the collection time so far. The
+  collection's ``gc`` record is written after them: read its ``duration_s``
+  against their ``gc_s`` together, not against one stall's.
 * **CPU frozen** (``cpu_s`` near zero) **is ambiguous**: either the whole
   process was descheduled, or a thread was blocked inside a C call while
   holding the GIL (a lock or I/O wait in code that did not release it). This

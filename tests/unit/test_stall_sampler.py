@@ -44,9 +44,16 @@ from tests.utils.ci_budget import CI_WORKFLOW
 STALL_SECONDS = 0.9
 #: How long a slow collection's finalizer takes: past the 0.25 s threshold.
 SLOW_COLLECTION_SECONDS = 0.35
-#: How long a collection keeps the GIL. It cannot retry a hold that comes out
-#: short, so it asks for more than :data:`STALL_SECONDS`.
+#: How long a collection's finalizer keeps the GIL. It cannot retry a hold that
+#: comes out short, so it asks for more than :data:`STALL_SECONDS`.
 GIL_COLLECTION_SECONDS = 1.2
+#: How long a hold must last to be a stall by itself: one sampling interval
+#: plus the stall threshold is 0.6 s, and the rest is margin. A calibrated hold
+#: can come out at well under what it asked for (0.75 s of 1.2 s, seen locally).
+STALL_SIZED_HOLD_SECONDS = 0.7
+#: How much of a stall during a collection may be something else: at most one
+#: sampling interval before the collection began, and setting it up.
+NOT_COLLECTING_SECONDS = 0.25
 #: CPU time a frozen process may still show over a stall: the sampler's own
 #: few samples around it.
 FROZEN_CPU_SECONDS = 0.05
@@ -77,21 +84,35 @@ def _of_kind(records: list[dict], kind: str) -> list[dict]:
     return [record for record in records if record["kind"] == kind]
 
 
-def _sampled(path: Path, work, **options) -> list[dict]:
-    """Run ``work`` while a sampler writes to ``path``; return what it wrote."""
-    with path.open("w", encoding="utf-8") as stream:
-        sampler = StallSampler(
-            stream, worker="probe", context=lambda: ("probe::test", "call"), **options,
-        )
-        sampler.start()
-        try:
-            # Let the sampler take its first sample before the stall.
-            time.sleep(0.25)
-            work()
-            # Let it resume and write what it saw.
-            time.sleep(0.25)
-        finally:
-            sampler.stop()
+def _sampled(path: Path, work, *, automatic_collection: bool = True, **options) -> list[dict]:
+    """Run ``work`` while a sampler writes to ``path``; return what it wrote.
+
+    With ``automatic_collection`` false, the interpreter's own collections are
+    paused for the whole window, so the only collections in it are those
+    ``work`` runs. On a long-lived CI worker an automatic full collection can
+    take seconds (#4321's own records): one in the window would be a second
+    ``gc`` record, and collection time no probe made.
+    """
+    paused = not automatic_collection and gc.isenabled()
+    if paused:
+        gc.disable()
+    try:
+        with path.open("w", encoding="utf-8") as stream:
+            sampler = StallSampler(
+                stream, worker="probe", context=lambda: ("probe::test", "call"), **options,
+            )
+            sampler.start()
+            try:
+                # Let the sampler take its first sample before the stall.
+                time.sleep(0.25)
+                work()
+                # Let it resume and write what it saw.
+                time.sleep(0.25)
+            finally:
+                sampler.stop()
+    finally:
+        if paused:
+            gc.enable()
     return _records(path)
 
 
@@ -193,15 +214,16 @@ def test_a_stopped_process_is_a_stall_with_frozen_cpu(tmp_path):
 
 
 def test_a_slow_collection_is_a_gc_record(tmp_path):
-    durations = []
+    slow_collections = []
     records = _sampled(
         tmp_path / "stalls.jsonl",
-        lambda: durations.append(collect_slowly(SLOW_COLLECTION_SECONDS)),
+        lambda: slow_collections.append(collect_slowly(SLOW_COLLECTION_SECONDS)),
+        automatic_collection=False,
     )
 
-    (duration,) = durations
+    ((duration, _),) = slow_collections
     collections_ = _of_kind(records, "gc")
-    assert len(collections_) == 1, (durations, records)
+    assert len(collections_) == 1, (slow_collections, records)
     (collection,) = collections_
     assert collection["duration_s"] == pytest.approx(duration, abs=SLACK_SECONDS), collection
     assert collection["generation"] == 2, collection
@@ -214,27 +236,55 @@ def test_a_slow_collection_is_a_gc_record(tmp_path):
 
 
 @requires_gil
-def test_a_stall_during_a_collection_carries_the_collection_time(tmp_path):
-    """What "CPU advancing with a slow-collection record" looks like."""
-    durations = []
+@pytest.mark.parametrize("finalizers", [1, 2], ids=["one-finalizer", "two-finalizers"])
+def test_a_stall_during_a_collection_carries_the_collection_time(tmp_path, finalizers):
+    """What "CPU advancing with a slow-collection record" looks like.
+
+    One collection can be several stalls. Its finalizers and gc callbacks are
+    Python bytecode, where the interpreter can hand the GIL to the sampler: on
+    CI a long-lived worker's collection traversed its heap for ~2 s, then its
+    finalizer's bytecode let the sampler in, and one 3.6 s collection was two
+    stalls (#4321, run 47029416189). Two finalizers make that split here, most
+    times. So this asserts what holds however the collection is split: each
+    finalizer's hold, one C call, lies in a stall that carries it as collection
+    and CPU time; every stall was the collection; and together they carry no
+    more collection time than it took. A stall that ended with the collection
+    still running carries what it had run so far.
+    """
+    slow_collections = []
     records = _sampled(
         tmp_path / "stalls.jsonl",
-        lambda: durations.append(collect_slowly(GIL_COLLECTION_SECONDS, holding_the_gil=True)),
+        lambda: slow_collections.append(
+            collect_slowly(GIL_COLLECTION_SECONDS, holding_the_gil=True, finalizers=finalizers),
+        ),
+        automatic_collection=False,
     )
 
-    (duration,) = durations
+    ((_, holds),) = slow_collections
+    assert len(holds) == finalizers, slow_collections
+    assert min(wall for wall, _ in holds) >= STALL_SIZED_HOLD_SECONDS, (
+        f"a hold came out too short to be a stall by itself: {slow_collections}"
+    )
     (collection,) = _of_kind(records, "gc")
-    # Long enough to be a stall: late by more than the threshold, with margin.
-    assert collection["duration_s"] >= 0.75, f"durations {durations}, records {records}"
+    assert collection["generation"] == 2, collection
+    assert collection["duration_s"] >= sum(wall for wall, _ in holds) - SLACK_SECONDS, (
+        slow_collections, collection,
+    )
     stalls = _of_kind(records, "stall")
-    assert len(stalls) == 1, f"durations {durations}, collection {collection}, stalls {stalls}"
-    (stall,) = stalls
-    # Most of the stall was the collection. Before the collection began there
-    # is at most one sampling interval, and setting it up.
-    assert stall["gc_s"] >= 0.5, (stall, collection)
-    assert stall["gc_s"] >= stall["wall_s"] - 0.25, (stall, collection)
-    assert stall["gc_s"] <= collection["duration_s"] + SLACK_SECONDS, (stall, collection)
-    assert stall["cpu_s"] >= 0.25, stall
+    context = f"collection {collection}, holds {holds}, stalls {stalls}"
+    for stall in stalls:
+        # Each was the collection, but for at most one sampling interval
+        # before it began; and none carries more collection time than it took.
+        assert stall["wall_s"] - NOT_COLLECTING_SECONDS <= stall["gc_s"], context
+        assert stall["gc_s"] <= stall["wall_s"] + SLACK_SECONDS, context
+    assert sum(stall["gc_s"] for stall in stalls) <= collection["duration_s"] + SLACK_SECONDS, (
+        context
+    )
+    for wall, cpu in holds:
+        assert any(
+            stall["gc_s"] >= wall - HANDOFF_SECONDS and stall["cpu_s"] >= cpu - HANDOFF_SECONDS
+            for stall in stalls
+        ), f"no stall carries the hold ({wall:.3f} s, {cpu:.3f} s CPU): {context}"
 
 
 def test_records_past_the_limit_are_counted_and_not_written(tmp_path):
