@@ -32,7 +32,6 @@ import json
 import re
 import sys
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import Iterator, Optional
 
@@ -207,7 +206,6 @@ def _module(name: str, source: str, *, is_package: bool = False) -> _Module:
     return _Module(name, tree, _bindings(tree, name, is_package), _callables(tree))
 
 
-@lru_cache(maxsize=1)
 def _package_modules() -> dict[str, _Module]:
     modules = {}
     for path in sorted(PACKAGE_ROOT.rglob("*.py")):
@@ -218,6 +216,17 @@ def _package_modules() -> dict[str, _Module]:
             name, path.read_text(encoding="utf-8"), is_package=is_package
         )
     return modules
+
+
+@pytest.fixture(scope="module")
+def package_modules() -> dict[str, _Module]:
+    """The package, parsed once for this module's tests and released after them.
+
+    Not an ``lru_cache``: a process-wide cache kept every parse tree of the
+    package, over a million objects, alive for the rest of the worker's run,
+    and every later full garbage collection traversed them (#4355).
+    """
+    return _package_modules()
 
 
 def _dotted(node: ast.AST) -> Optional[list[str]]:
@@ -378,10 +387,10 @@ def import_time_home_lookups(
     return sorted(found)
 
 
-def test_no_package_module_looks_up_the_home_directory_at_import():
+def test_no_package_module_looks_up_the_home_directory_at_import(package_modules):
     found = [
         f"{module}:{line}: {kind}"
-        for module, line, kind in import_time_home_lookups(_package_modules())
+        for module, line, kind in import_time_home_lookups(package_modules)
     ]
     assert not found, (
         "These consult the home directory when the module is imported, so the "
@@ -482,12 +491,12 @@ else:
 '''
 
 
-def test_the_guard_detects_every_import_time_form():
+def test_the_guard_detects_every_import_time_form(package_modules):
     # A scan that found nothing would pass vacuously. Every line marked
     # "import-time" in the consumer must be found, and nothing else; the
     # helpers module does its lookups only when called.
     modules = {
-        **_package_modules(),
+        **package_modules,
         "kestrel_probe": _module("kestrel_probe", "", is_package=True),
         "kestrel_probe.helpers": _module("kestrel_probe.helpers", _PROBE_HELPERS),
         "kestrel_probe.consumer": _module("kestrel_probe.consumer", _PROBE_CONSUMER),
