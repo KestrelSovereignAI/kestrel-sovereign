@@ -1,155 +1,244 @@
-"""The edge order mechanism's pure parts: its SQLite dialect and stamp transport (#4283).
+"""The edge order mechanism's pure parts: its one rule, rendered (#4283).
 
-``graph_edges.recorded_at`` is derived by the backend's own JSON reader, which
-on SQLite reads JSON5 from 3.42.0. The trigger asks that reader whether it
-parses a document before asking it for the value, and the question has to be
-put with a function the library has. The database-backed behaviour is in
+``graph_edges.recorded_at`` is derived by triggers whose SQLite rule is
+rendered the same whatever the library: one-argument ``json_valid`` decides
+whether a document is read at all (rv-4283-3), and a stamp holding an encoded
+surrogate has no value. The database-backed behaviour is in
 ``tests/integration/test_graph_edge_order_backends.py``.
 """
 
 from __future__ import annotations
 
+import inspect
+import json
+import re
 import sqlite3
 
 import pytest
 
 from kestrel_sovereign.storage.graph_edge_order import (
-    EdgeOrderDialect,
-    edge_order_backfill_marker,
+    EDGE_ORDER_BACKFILL_MARKER,
+    EDGE_ORDER_NAME_PREFIX,
+    _holds_encoded_surrogate_sql,
     edge_order_derived_sql,
-    edge_order_fingerprint,
     edge_order_mechanism,
-    edge_order_stamp_from_column,
-    edge_order_stamp_placeholder,
-    edge_order_stamp_select,
-    edge_order_stamp_value,
 )
 
 
-@pytest.mark.parametrize(
-    "version, reads_json5",
-    [("3.37.2", False), ("3.41.2", False), ("3.42.0", True), ("3.50.4", True), ("3.53.1", True)],
-)
-def test_a_sqlite_dialect_reads_json5_from_3_42_0(version, reads_json5):
-    dialect = EdgeOrderDialect.sqlite(version)
-    assert dialect.sqlite_version == tuple(int(part) for part in version.split("."))
-    assert dialect.reads_json5 is reads_json5
+def test_the_mechanism_is_named_by_backend_and_role_alone():
+    """No library version, fingerprint or other input reaches a name or the marker.
+
+    A database file opened by one SQLite library and then another therefore
+    finds the objects and the marker it expects, and runs one rule (P3 of the
+    #4283 self-review).
+    """
+    sqlite_objects = edge_order_mechanism("sqlite")
+    assert [(o.kind, o.name) for o in sqlite_objects] == [
+        ("trigger", f"{EDGE_ORDER_NAME_PREFIX}insert"),
+        ("trigger", f"{EDGE_ORDER_NAME_PREFIX}update"),
+    ]
+    assert [(o.kind, o.name) for o in edge_order_mechanism("postgres")] == [
+        ("function", f"{EDGE_ORDER_NAME_PREFIX}value"),
+        ("function", f"{EDGE_ORDER_NAME_PREFIX}stamp"),
+        ("trigger", f"{EDGE_ORDER_NAME_PREFIX}stamp"),
+    ]
+    assert EDGE_ORDER_BACKFILL_MARKER == "graph_edges_recorded_at_backfill_4283"
+    assert list(inspect.signature(edge_order_mechanism).parameters) == ["backend_type"]
+    assert list(inspect.signature(edge_order_derived_sql).parameters) == [
+        "backend_type", "document",
+    ]
 
 
-def test_the_guard_is_a_function_the_library_has():
-    """``json_error_position`` from 3.42.0, ``json_valid`` before it, never both."""
-    before = edge_order_derived_sql(EdgeOrderDialect.sqlite("3.41.2"), "properties")
-    since = edge_order_derived_sql(EdgeOrderDialect.sqlite("3.42.0"), "properties")
-    assert "json_valid(properties)" in before and "json_error_position" not in before
-    assert "json_error_position(properties) = 0" in since and "json_valid" not in since
-    for dialect in (EdgeOrderDialect.sqlite("3.41.2"), EdgeOrderDialect.sqlite("3.42.0")):
-        derived = edge_order_derived_sql(dialect, "NEW.properties")
-        for obj in edge_order_mechanism(dialect):
-            assert derived in obj.ddl, obj.name
+def test_the_rendering_ignores_the_sqlite_library(monkeypatch):
+    """The process's SQLite version reaches nothing the mechanism renders."""
+    rendered = []
+    for version, info in (("3.35.5", (3, 35, 5)), ("3.53.1", (3, 53, 1))):
+        monkeypatch.setattr(sqlite3, "sqlite_version", version)
+        monkeypatch.setattr(sqlite3, "sqlite_version_info", info)
+        rendered.append((
+            edge_order_mechanism("sqlite"),
+            edge_order_derived_sql("sqlite", "properties"),
+        ))
+    assert rendered[0] == rendered[1]
 
 
-def test_the_fingerprint_follows_the_ddl_not_the_version():
-    """A library across 3.42.0 is a different mechanism; one on the same side is not."""
-    old, new, newer = (
-        EdgeOrderDialect.sqlite(version) for version in ("3.41.2", "3.42.0", "3.50.4")
+def test_the_sqlite_guard_is_one_argument_json_valid():
+    """One guard, rendered exactly, in every trigger and in the backfill."""
+    derived = edge_order_derived_sql("sqlite", "NEW.properties")
+    value = "json_extract(NEW.properties, '$.recorded_at')"
+    assert derived == (
+        "CASE WHEN json_valid(NEW.properties) THEN "
+        "CASE WHEN json_type(NEW.properties, '$.recorded_at') = 'text' "
+        f"AND NOT hex(replace(replace({value}, X'DA', X'00'), X'DB', X'00')) "
+        "GLOB '*ED[AB]*' "
+        f"THEN {value} END END"
     )
-    assert edge_order_fingerprint(new) == edge_order_fingerprint(newer)
-    assert edge_order_fingerprint(old) != edge_order_fingerprint(new)
-    assert edge_order_backfill_marker(old) != edge_order_backfill_marker(new)
-    assert {obj.name for obj in edge_order_mechanism(old)}.isdisjoint(
-        obj.name for obj in edge_order_mechanism(new)
-    )
-    assert edge_order_fingerprint(EdgeOrderDialect("postgres")) not in {
-        edge_order_fingerprint(old), edge_order_fingerprint(new)
-    }
+    for obj in edge_order_mechanism("sqlite"):
+        assert derived in obj.ddl, obj.name
 
 
-@pytest.mark.parametrize(
-    "backend, version",
-    [
-        ("postgres", (3, 42, 0)),
-        ("sqlite", None),
-        ("sqlite", (3, 42)),
-        ("sqlite", (3, 42, True)),
-        ("sqlite", "3.42.0"),
-        ("mysql", None),
-    ],
-)
-def test_a_dialect_refuses_what_it_cannot_render(backend, version):
-    with pytest.raises(ValueError):
-        EdgeOrderDialect(backend, version)
+@pytest.mark.parametrize("backend", ["mysql", "", None])
+def test_an_unknown_backend_is_refused(backend):
+    with pytest.raises(ValueError, match="no edge order mechanism"):
+        edge_order_mechanism(backend)
+    with pytest.raises(ValueError, match="no edge order mechanism"):
+        edge_order_derived_sql(backend, "properties")
 
 
-@pytest.mark.parametrize("version", ["", "3", "3.42", "3.x.0", "three"])
-def test_a_sqlite_version_that_is_not_one_is_refused(version):
-    with pytest.raises(ValueError, match="not a SQLite version"):
-        EdgeOrderDialect.sqlite(version)
+def _derive(connection, document):
+    derived = edge_order_derived_sql("sqlite", "?")
+    return connection.execute(
+        f"SELECT {derived}", (document,) * derived.count("?")
+    ).fetchone()[0]
 
 
-#: Documents on which the readers of the SQLite releases this host runs
-#: disagree with one-argument ``json_valid``, or raise.
-_DOCUMENTS = [
-    '{"recorded_at": "2026"}',
-    '{"recorded_at": "2026", "s": NaN}',
-    '{"recorded_at": "2026", "s": -Infinity}',
-    '{recorded_at: "2026"}',
-    '{"recorded_at": "2026",}',
-    "{'recorded_at': '2026'}",
-    '{"recorded_at": "2026"} // a comment',
-    '{"recorded_at": ',
-    "",
-    "[" * 1001 + "]" * 1001,
-    "[1]",
-    '"2026"',
-    '{"recorded_at": 7}',
-    '{"recorded_at": "a\\u0000b"}',
-    None,
-    b'{"recorded_at": "2026"}',
-    b"\x00\x01",
+#: Documents Python's ``json.dumps`` writes for a float that is not finite.
+_NOT_FINITE = [
+    json.dumps({"recorded_at": "2026-01-01", "score": value})
+    for value in (float("nan"), float("inf"), float("-inf"))
 ]
 
 
-def test_the_guard_holds_exactly_when_this_librarys_reader_parses():
-    """C1 on SQLite, against the library the process runs.
+def test_json_valid_refuses_nan_and_infinity_on_this_sqlite():
+    """C2 of rv-4283-3, on the library this process runs.
 
-    The derived value is what ``json_type`` / ``json_extract`` read where they
-    parse the document, and NULL where they raise, and evaluating it never
-    raises (C2).
+    ``json_type`` reads these from SQLite 3.42.0, as JSON5; one-argument
+    ``json_valid`` refuses them, so the rule gives NULL. This checks the
+    library the process runs; the same was measured on SQLite 3.35.5, 3.37.2,
+    3.40.0, 3.45.1, 3.46.1, 3.50.4 and 3.53.1 (#4283).
     """
     connection = sqlite3.connect(":memory:")
     try:
         version = connection.execute("SELECT sqlite_version()").fetchone()[0]
-        derived = edge_order_derived_sql(EdgeOrderDialect.sqlite(version), "?")
-        for document in _DOCUMENTS:
-            parameters = (document,) * derived.count("?")
-            value = connection.execute(f"SELECT {derived}", parameters).fetchone()[0]
-            try:
-                kind, text = connection.execute(
-                    "SELECT json_type(?, '$.recorded_at'), json_extract(?, '$.recorded_at')",
-                    (document, document),
-                ).fetchone()
-            except sqlite3.OperationalError:
-                assert value is None, document
-                continue
-            assert value == (text if kind == "text" else None), document
+        for document in _NOT_FINITE:
+            assert any(token in document for token in ("NaN", "Infinity")), document
+            assert connection.execute("SELECT json_valid(?)", (document,)).fetchone()[0] == 0, (
+                version, document,
+            )
+            assert _derive(connection, document) is None, (version, document)
+        assert _derive(connection, json.dumps({"recorded_at": "2026-01-01"})) == "2026-01-01"
     finally:
         connection.close()
 
 
-def test_sqlite_carries_a_stamp_as_its_bytes():
-    """A lone surrogate and an embedded NUL survive the round trip exactly."""
-    for stamp in ("2026-07-01T00:00:00+00:00", "a\x00b", "\ud800", "\udfff\ud800", "café"):
-        bound = edge_order_stamp_value("sqlite", stamp)
-        assert isinstance(bound, bytes)
-        assert edge_order_stamp_from_column("sqlite", bound) == stamp
-    assert edge_order_stamp_from_column("sqlite", None) is None
-    assert edge_order_stamp_select("sqlite") == "CAST(recorded_at AS BLOB)"
-    assert edge_order_stamp_placeholder("sqlite") == "CAST(? AS TEXT)"
+#: Documents the guard must refuse, accept, or survive without raising.
+_DOCUMENTS = [
+    *_NOT_FINITE,
+    '{"recorded_at": "2026"}',
+    '{recorded_at: "2026"}',
+    '{"recorded_at": "2026",}',
+    "{'recorded_at': '2026'}",
+    '{"recorded_at": "2026"} // a comment',
+    '{"recorded_at": "2026", "h": 0x1F}',
+    '{"recorded_at": ',
+    "",
+    "[" * 1001 + "]" * 1001,
+    "[" * 100_000 + "]" * 100_000,
+    "[1]",
+    '"2026"',
+    '{"recorded_at": 7}',
+    '{"recorded_at": "a\tb"}',
+    '{"recorded_at": "\\ud800"}',
+    '{"recorded_at": "2026\\udfff\\ud800"}',
+    '{"recorded_at": "\\ud83d\\ude00"}',
+    '{"recorded_at": "2026", "s": "\\ud800"}',
+    None,
+    b'{"recorded_at": "2026"}',
+    b"\x00\x01",
+    b'{"ab":1}',
+    7,
+]
 
 
-def test_postgres_carries_a_stamp_as_text():
-    assert edge_order_stamp_value("postgres", "2026") == "2026"
-    assert edge_order_stamp_from_column("postgres", "2026") == "2026"
-    assert edge_order_stamp_from_column("postgres", None) is None
-    assert edge_order_stamp_select("postgres") == "recorded_at"
-    assert edge_order_stamp_placeholder("postgres") == "?"
+#: An encoded surrogate: the byte ED, then a byte from A0 to BF.
+_ENCODED_SURROGATE = re.compile(rb"\xed[\xa0-\xbf]")
+
+
+def test_the_rule_reads_only_what_json_valid_accepts_and_never_raises():
+    """C1 and C2 on SQLite, against the library the process runs.
+
+    Where ``json_valid`` refuses a document the value is NULL; where it
+    accepts one, the value is what ``json_type`` / ``json_extract`` read, a
+    string or NULL, and NULL for a string holding an encoded surrogate.
+    Evaluating the rule never raises.
+    """
+    connection = sqlite3.connect(":memory:")
+    derived = edge_order_derived_sql("sqlite", "?")
+    try:
+        for document in _DOCUMENTS:
+            # As bytes, as json_extract's value is read below: it can hold a
+            # surrogate's encoding, which Python cannot decode as text.
+            value = connection.execute(
+                f"SELECT CAST(({derived}) AS BLOB)", (document,) * derived.count("?")
+            ).fetchone()[0]
+            if not connection.execute("SELECT json_valid(?)", (document,)).fetchone()[0]:
+                assert value is None, document
+                continue
+            kind, text = connection.execute(
+                "SELECT json_type(?, '$.recorded_at'), "
+                "CAST(json_extract(?, '$.recorded_at') AS BLOB)",
+                (document, document),
+            ).fetchone()
+            readable = kind == "text" and not _ENCODED_SURROGATE.search(text)
+            assert value == (text if readable else None), document
+    finally:
+        connection.close()
+
+
+def test_the_surrogate_check_matches_the_byte_pair_and_nothing_else():
+    """Every two-byte sequence, at an even and at an odd offset.
+
+    The check reads the bytes through ``hex``, whose digit pairs a GLOB
+    cannot count; an odd offset is where it could match what is not an
+    encoded surrogate (a byte ending in E, then DA or DB).
+    """
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.execute("CREATE TEMP TABLE sample (v BLOB)")
+        samples = [
+            prefix + bytes((first, second))
+            for prefix in (b"", b"~")
+            for first in range(256)
+            for second in range(256)
+        ]
+        connection.executemany("INSERT INTO sample VALUES (?)", [(v,) for v in samples])
+        check = _holds_encoded_surrogate_sql("CAST(v AS TEXT)")
+        results = connection.execute(f"SELECT v, {check} FROM sample").fetchall()
+        assert len(results) == len(samples)
+        wrong = [
+            value.hex() for value, holds in results
+            if bool(holds) != bool(_ENCODED_SURROGATE.search(value))
+        ]
+        assert wrong == []
+    finally:
+        connection.close()
+
+
+def test_a_stamp_has_no_value_exactly_when_it_holds_a_lone_surrogate():
+    """Every code point of the Basic Multilingual Plane, escaped, as a stamp.
+
+    Alone, after ``~`` (a byte ending in E) and after U+00CE (whose encoding
+    ends in the byte 8E): the stamp is that text, except where the code point
+    is a surrogate, where it has no value. A surrogate pair is one character.
+    """
+    connection = sqlite3.connect(":memory:")
+    derived = edge_order_derived_sql("sqlite", "document")
+    try:
+        connection.execute("CREATE TEMP TABLE sample (document TEXT, want TEXT)")
+        samples = []
+        for code_point in range(1, 0x10000):
+            for prefix in ("", "~", "\u00ce"):
+                document = json.dumps({"recorded_at": prefix + chr(code_point)})
+                surrogate = 0xD800 <= code_point <= 0xDFFF
+                samples.append((document, None if surrogate else prefix + chr(code_point)))
+        samples.append(('{"recorded_at": "\\ud83d\\ude00"}', "\U0001F600"))
+        samples.append(('{"recorded_at": "\\ud83d\\ud83d\\ude00"}', None))
+        # The documents are ASCII: json.dumps escapes every other character.
+        connection.executemany("INSERT INTO sample VALUES (?, ?)", samples)
+        wrong = connection.execute(
+            f"SELECT document, want, CAST(({derived}) AS BLOB) FROM sample "
+            f"WHERE ({derived}) IS NOT want"
+        ).fetchall()
+        assert wrong == []
+    finally:
+        connection.close()

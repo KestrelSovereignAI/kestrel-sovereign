@@ -31,10 +31,6 @@ from .graph_edge_order import (
     EDGE_ORDER_COLUMN,
     EDGE_ORDER_PROPERTY,
     edge_order_by_sql,
-    edge_order_stamp_from_column,
-    edge_order_stamp_placeholder,
-    edge_order_stamp_select,
-    edge_order_stamp_value,
     edge_order_terms,
 )
 
@@ -955,8 +951,10 @@ class EdgePagePosition:
     ``recorded_at`` stamp newest first, edges without one last, then by
     ``source_id``. The target and label fix every key column of an edge but
     its source, so a position is the last edge's ``(stamp, source_id)`` and
-    the next page starts strictly after it: every edge is read exactly once
-    (#4260).
+    the next page starts strictly after it: while the edges do not change,
+    every edge is read exactly once (#4260). An edge whose stamp changes
+    between two pages can be read on both or on neither, as with any keyset
+    read; one page never returns an edge twice.
     """
 
     stamp: Optional[str]
@@ -2711,7 +2709,6 @@ class AsyncGraphStore:
 
         backend = self.db.backend_type
         stamp, source = edge_order_terms(backend)
-        placeholder = edge_order_stamp_placeholder(backend)
         scope, scope_params = self._edge_scope()
         edges = (["target_id = ?", "label = ?", scope], (target_id, label, *scope_params))
         unstamped = f"{EDGE_ORDER_COLUMN} IS NULL"
@@ -2725,18 +2722,23 @@ class AsyncGraphStore:
         # Past a stamped edge: older stamps, and the same stamp with a later
         # source. ``<=`` is the range the index seeks to; the other clause
         # only skips the edges of that one stamp the position is past.
-        bound_stamp = edge_order_stamp_value(backend, after.stamp)
         page = await self._in_edge_range(
             edges,
-            [f"{stamp} <= {placeholder}", f"({stamp} < {placeholder} OR {source} > ?)"],
-            (bound_stamp, bound_stamp, after.source_id),
+            [f"{stamp} <= ?", f"({stamp} < ? OR {source} > ?)"],
+            (after.stamp, after.stamp, after.source_id),
             limit,
         )
         if len(page) == limit:
             return page
-        return page + await self._in_edge_range(
-            edges, [unstamped], (), limit - len(page)
-        )
+        # The unstamped edges, from the first. The two statements read at two
+        # moments, so an edge this page already returned as stamped can have
+        # lost its stamp in between and be returned again here; it is dropped.
+        # At most len(page) can be, so reading ``limit`` leaves enough.
+        returned = {edge.source_id for edge in page}
+        rest = await self._in_edge_range(edges, [unstamped], (), limit)
+        return page + [edge for edge in rest if edge.source_id not in returned][
+            : limit - len(page)
+        ]
 
     async def _in_edge_range(
         self,
@@ -2750,12 +2752,10 @@ class AsyncGraphStore:
         Each edge carries the stamp it was ordered by, as the column holds it.
         """
         where, where_params = edges
-        backend = self.db.backend_type
         rows = await self.db.fetchall(
-            "SELECT source_id, target_id, label, properties, "
-            f"{edge_order_stamp_select(backend)} FROM graph_edges "
-            f"WHERE {' AND '.join([*where, *clauses])} "
-            f"ORDER BY {edge_order_by_sql(backend)} LIMIT ?",
+            f"SELECT source_id, target_id, label, properties, {EDGE_ORDER_COLUMN} "
+            f"FROM graph_edges WHERE {' AND '.join([*where, *clauses])} "
+            f"ORDER BY {edge_order_by_sql(self.db.backend_type)} LIMIT ?",
             (*where_params, *params, limit),
         )
         return [
@@ -2764,7 +2764,7 @@ class AsyncGraphStore:
                 target_id=row[1],
                 label=row[2],
                 properties=json.loads(row[3]) if row[3] else None,
-                stamp=edge_order_stamp_from_column(backend, row[4]),
+                stamp=row[4],
             )
             for row in rows
         ]

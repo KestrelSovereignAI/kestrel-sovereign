@@ -387,6 +387,118 @@ otherwise — `IF NOT EXISTS` is satisfied by the name alone, which is unique pe
 database on SQLite and per schema on PostgreSQL, so a same-named index on
 another table would otherwise make the DDL a silent no-op.
 
+### The derived `graph_edges.recorded_at` column
+
+`graph_edges.recorded_at` is a derived copy of the edge's
+`properties.recorded_at`, added so a linked recall can page a concept's
+in-edges through an index rather than sorting all of them on every page
+(#4283). `AsyncGraphStore.query_in_edges` orders by it, newest first and
+unstamped last, then by source, both by code point. The index is
+`(target_id, label, recorded_at DESC NULLS LAST, source_id)`. The rule and the
+DDL live in `kestrel_sovereign.storage.graph_edge_order`.
+
+**The database fills the column.** Triggers derive it on every insert and on
+every update that names `properties` or `recorded_at`. On PostgreSQL this is a
+`BEFORE` trigger; on SQLite, an `AFTER INSERT` trigger and an
+`AFTER UPDATE OF properties, recorded_at` trigger. A value a writer supplies is
+replaced by the derived one. No writer sets the column, so the identity
+importer, the continuity verifier and raw SQL are covered as the store is.
+The table now has five columns, so a positional
+`INSERT INTO graph_edges VALUES (?, ?, ?, ?)` fails: name the columns.
+
+**One rule.** The column holds the string value of `properties.recorded_at`
+when the backend accepts the document as JSON, and NULL otherwise: no key, a
+value that is not a string, NULL properties, or a refused document. PostgreSQL
+accepts what `::jsonb` parses. SQLite accepts what one-argument `json_valid`
+accepts; the same guard is used whatever the library. A refused document's
+edge orders as unstamped on that backend, whatever its `recorded_at` says, and
+no write raises on one. Before #4283 the read's ordering raised on a document
+neither backend parses, and SQLite 3.42 and later read JSON5 documents as
+stamped; both now order as unstamped.
+
+**The column holds only text a reader can decode.** SQLite's `json_extract`
+decodes an escaped lone surrogate (`\ud800`) to the surrogate's three-byte
+encoding, which is not UTF-8. A column holding it could not be read as text,
+so `SELECT *` on `graph_edges`, which is what the Database Explorer runs, would
+fail on every page holding that edge, although its `properties` (where the
+escape is plain ASCII) read without error. So on SQLite a stamp whose bytes
+hold an encoded surrogate (the byte `ED` followed by a byte from `A0` to `BF`)
+is NULL. PostgreSQL gives the same: `jsonb` refuses the escape, and the whole
+document with it. A surrogate elsewhere in the document leaves SQLite's stamp
+as it is.
+
+One case remains on SQLite: its JSON functions do not check that a document's
+own bytes are UTF-8, so a writer that binds `properties` as bytes that are not
+UTF-8 (a BLOB) puts the same bytes in the column, and a generic reader of
+`graph_edges.recorded_at` then meets text that is not UTF-8. No in-tree writer
+binds bytes: each binds the text `json.dumps` makes, which escapes every
+character outside ASCII, or `{}`, or NULL.
+
+The read still decodes each edge's properties with Python's `json` module.
+That reads `NaN`, `Infinity`, the escapes in the table below and large
+numbers, so what a writer using `json.dumps` produces is read back without
+error. It raises, as it did before #4283, on a document `json` does not read:
+text that is not JSON, the other JSON5 forms, a raw control character in a
+string, a leading byte-order mark, and nesting past the interpreter's
+recursion limit (measured: 1501 levels raise on Python 3.11.1 and read on
+3.14.2).
+
+The documents each backend refuses:
+
+| Document | SQLite | PostgreSQL |
+|---|---|---|
+| Not JSON: truncated, empty, a syntax error, a leading byte-order mark | refused | refused |
+| JSON5: `NaN`, `Infinity` and `-Infinity` (what `json.dumps` writes for a float that is not finite), unquoted or single-quoted keys, trailing commas, comments, hex numbers, a leading `+` or `.`, a trailing `.`, leading zeros, `\x` escapes | refused | refused |
+| A raw control character (tab, newline, U+0001 measured) inside a string | refused | refused |
+| An escaped NUL (`\u0000`) anywhere in the document | accepted | refused |
+| An escaped lone surrogate (`\ud800`) in the `recorded_at` string | accepted; the stamp is NULL | refused |
+| An escaped lone surrogate anywhere else in the document | accepted | refused |
+| A number beyond the range of PostgreSQL's `numeric` (`1e999999`) | accepted | refused |
+| More than 1000 levels deep, counting the outer object | refused on 3.45.1 and later; up to 2000 levels accepted on 3.40.0 and earlier (3.41 to 3.44 not measured) | accepted (measured to 5000 on PostgreSQL 16); refused past the server's stack depth limit (100000 levels measured) |
+| A document over `jsonb`'s size limits | not measured | refused by the error class the trigger catches; not measured |
+| A BLOB holding JSON text | accepted, read as that text | does not apply |
+| A BLOB holding SQLite's binary JSONB | refused (measured on 3.45.1 and 3.50.4) | does not apply |
+
+`resolved_from` is a free-text concept label, so on PostgreSQL a label holding
+a NUL or a lone surrogate makes its edge order as unstamped.
+
+**The rule's text does not depend on the SQLite library.** The trigger DDL,
+the object names and the backfill marker are the same for every library, so a
+file opened by one library and then another runs the same rule throughout and
+is not derived again because the library changed. What the rule gives was
+measured on SQLite 3.35.5, 3.37.2, 3.40.0, 3.45.1, 3.46.1, 3.50.4 and 3.53.1
+over 46 documents covering the classes above, and over every code point of the
+Basic Multilingual Plane but NUL as a stamp, alone and after two other
+characters (196,605 documents, NULL exactly for the surrogates on every
+library). The libraries agree on all of them except two classes, where their
+own JSON functions differ:
+
+- 1001 to 2000 levels deep, which 3.40.0 and earlier accept and 3.45.1 and
+  later refuse;
+- a stamp containing an escaped NUL, which `json_extract` on 3.40.0 and
+  earlier ends at the NUL.
+
+For these two classes an edge keeps the value of the library that last wrote
+its `properties` or `recorded_at`, until one of them is written again. A file
+moved from one side of that line to the other and back keeps the other
+side's values for such edges. The one-argument `json_valid` guard cannot
+close either class, since both are the libraries' own answers. The store's
+only writer of stamped edges (`schema_router`) writes `datetime.isoformat()`
+stamps and flat properties, so it produces neither; the other in-tree writers
+write `{}`, NULL, or copy an existing edge's properties. The project declares
+no minimum SQLite version. Conversation writes use `RETURNING`
+unconditionally, so 3.35.0 is the effective floor.
+
+**Migration.** `AsyncDatabase.ensure_graph_edge_order` adds the column and its
+triggers in one `migration_lock` transaction. It then backfills existing edges
+in batches, each batch its own transaction, under the marker
+`graph_edges_recorded_at_backfill_4283`, and builds the index through
+`ensure_index`. A trigger or function carrying the `graph_edges_recorded_at_`
+prefix that is not the mechanism's own is retired. A boot that has to change
+the set of triggers clears the marker in the same transaction, so the backfill
+derives every edge again: rows written while the set was wrong may hold a value
+the rule does not give.
+
 ### Reporting a pending #4257 ownership repair
 
 `_init_schema` runs the one-time `ownership_4257_repair` on every database it

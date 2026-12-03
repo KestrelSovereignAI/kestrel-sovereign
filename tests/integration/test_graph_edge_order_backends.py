@@ -16,11 +16,14 @@ batches; C5, the read is an index walk with no sort.
 from __future__ import annotations
 
 import json
+import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
+
+from kestrel_sovereign.endpoints.database import query_database_table
 
 from kestrel_sovereign.identity.continuity_verifier import (
     AuditTrail,
@@ -38,14 +41,11 @@ from kestrel_sovereign.storage.async_graph_store import (
     InEdge,
 )
 from kestrel_sovereign.storage.graph_edge_order import (
+    EDGE_ORDER_BACKFILL_MARKER,
     EDGE_ORDER_INDEX,
     EDGE_ORDER_NAME_PREFIX,
     EDGE_ORDER_PROPERTY,
-    EdgeOrderDialect,
-    edge_order_backfill_marker,
     edge_order_mechanism,
-    edge_order_stamp_from_column,
-    edge_order_stamp_select,
 )
 from tests.utils.postgres_schema import (
     disposable_postgres_schema,
@@ -71,25 +71,36 @@ CREATE TABLE IF NOT EXISTS graph_edges (
 )
 """
 
-#: Nesting deeper than SQLite's JSON parser accepts (1000) and than
-#: PostgreSQL's stack allows (it raises ``stack depth limit exceeded``).
+#: Nesting deeper than any SQLite library's JSON parser accepts (1000 levels
+#: from 3.45.1, 2000 on 3.35.5 to 3.40.0) and than PostgreSQL's stack allows
+#: (it raises ``stack depth limit exceeded``).
 _DEEP = "[" * 100_000 + "]" * 100_000
 
-@dataclass(frozen=True)
-class _ReadAsJson5:
-    """SQLite's value for a JSON5 document: what ``json_type`` reads from 3.42.0.
+#: A stamped object nested 1501 levels deep: inside the limit of SQLite 3.40.0
+#: and earlier, past the limit of 3.45.1 and later.
+_NESTED_1501 = '{"recorded_at": "2026", "d": ' + "[" * 1500 + "]" * 1500 + "}"
 
-    Before 3.42.0 SQLite's reader refuses JSON5, as PostgreSQL's does, and the
-    column is NULL.
+
+@dataclass(frozen=True)
+class _ReadByLibrary:
+    """SQLite's value for a document whose value differs by SQLite library.
+
+    The rule is the same on every library, but the libraries' JSON functions
+    disagree on two classes of document (``STORAGE_ARCHITECTURE.md``):
+    ``json_valid``'s nesting limit, and ``json_extract`` on a string holding
+    an escaped NUL, which 3.40.0 and earlier end at the NUL. The column holds
+    what this library gives, which must be one of ``allowed``: the value from
+    3.45.1 on first, then the value up to 3.40.0.
     """
 
-    value: str
+    allowed: tuple
 
 
 #: ``(properties, SQLite value, PostgreSQL value)``: what the column holds for
-#: each document. The rows differing by backend are documents one backend's
-#: JSON reader refuses and the other's reads (``graph_edge_order``): the value
-#: is what the old read ordered by where it parsed, and NULL where it raised.
+#: each document. The rows differing by backend are documents one backend
+#: refuses as JSON and the other accepts (``graph_edge_order``): the value is
+#: the string stamp where the backend accepts the document, and NULL where it
+#: refuses it.
 DOCUMENTS = [
     (json.dumps({"recorded_at": "2026-07-01T00:00:00+00:00"}),
      "2026-07-01T00:00:00+00:00", "2026-07-01T00:00:00+00:00"),
@@ -101,28 +112,45 @@ DOCUMENTS = [
     (json.dumps({"recorded_at": {"at": "2026"}}), None, None),
     (json.dumps({"other": "2026"}), None, None),
     (None, None, None),
-    # Neither backend's reader parses these: both old reads raised.
+    # Neither backend accepts these: both old reads raised.
     ('{"recorded_at": ', None, None),
     ("", None, None),
     (_DEEP, None, None),
-    # JSON5, which SQLite's reader parses from 3.42.0 and PostgreSQL's does
-    # not. NaN and Infinity are what json.dumps writes for a float that is not
-    # finite.
-    ('{"recorded_at": "2026", "s": NaN}', _ReadAsJson5("2026"), None),
-    ('{"recorded_at": "2026", "s": -Infinity}', _ReadAsJson5("2026"), None),
-    ('{recorded_at: "2026"}', _ReadAsJson5("2026"), None),
-    ('{"recorded_at": "2026",}', _ReadAsJson5("2026"), None),
-    ("{'recorded_at': '2026'}", _ReadAsJson5("2026"), None),
+    # JSON5, which neither backend accepts. SQLite's json_type reads it from
+    # 3.42.0, so the old read ordered these as stamped there; one-argument
+    # json_valid refuses them on every library (rv-4283-3). NaN and Infinity
+    # are what json.dumps writes for a float that is not finite.
+    ('{"recorded_at": "2026", "s": NaN}', None, None),
+    ('{"recorded_at": "2026", "s": Infinity}', None, None),
+    ('{"recorded_at": "2026", "s": -Infinity}', None, None),
+    ('{recorded_at: "2026"}', None, None),
+    ('{"recorded_at": "2026",}', None, None),
+    ("{'recorded_at': '2026'}", None, None),
+    ('{"recorded_at": "a\tb"}', None, None),
     # JSON, but not an object.
     ("[1]", None, None),
     ('"2026"', None, None),
     ("5", None, None),
     ("null", None, None),
-    # PostgreSQL's jsonb refuses these; SQLite reads them. A lone surrogate
-    # is stored as its three-byte encoding, which the read carries as bytes.
-    ('{"recorded_at": "a\\u0000b"}', "a\x00b", None),
-    ('{"recorded_at": "\\ud800"}', "\ud800", None),
+    # PostgreSQL's jsonb refuses these; SQLite accepts them.
+    ('{"recorded_at": "a\\u0000b"}', _ReadByLibrary(("a\x00b", "a")), None),
+    ('{"recorded_at": "2026", "s": "\\ud800"}', "2026", None),
     ('{"recorded_at": "2026", "n": 1e999999}', "2026", None),
+    # A stamp holding a lone surrogate: jsonb refuses the document, and
+    # SQLite, which decodes the escape to three bytes that are not UTF-8,
+    # refuses the value, so the column holds only text a reader can decode.
+    ('{"recorded_at": "\\ud800"}', None, None),
+    ('{"recorded_at": "2026\\udfff"}', None, None),
+    ('{"recorded_at": "\\udfff\\ud800"}', None, None),
+    ('{"recorded_at": "\\ud800\\u0041"}', None, None),
+    # Not a lone surrogate: a pair is one character, U+1F600; U+D55C's
+    # encoding begins with the byte ED; U+06C0's, the byte DB, follows ``~``,
+    # a byte ending in E, so the hex holds EDB at an odd offset.
+    ('{"recorded_at": "\\ud83d\\ude00"}', "\U0001F600", "\U0001F600"),
+    ('{"recorded_at": "~\\u06c0"}', "~\u06c0", "~\u06c0"),
+    ('{"recorded_at": "\\ud55c"}', "\ud55c", "\ud55c"),
+    # PostgreSQL reads this depth; SQLite from 3.45.1 refuses it.
+    (_NESTED_1501, _ReadByLibrary((None, "2026")), "2026"),
 ]
 
 
@@ -201,27 +229,40 @@ async def db(location):
 
 
 async def _stamp(db, source_id, target_id=TARGET, label=LABEL):
-    """The edge's column value, read as the store reads it."""
+    """The edge's column value, read as text, as the store reads it."""
     row = await db.fetchone(
-        f"SELECT {edge_order_stamp_select(db.backend_type)} FROM graph_edges "
+        "SELECT recorded_at FROM graph_edges "
         "WHERE source_id = ? AND target_id = ? AND label = ?",
         (source_id, target_id, label),
     )
     assert row is not None, f"no edge from {source_id}"
-    return edge_order_stamp_from_column(db.backend_type, row[0])
+    return row[0]
 
 
-def _expected(dialect, sqlite_value, postgres_value):
-    if dialect.backend_type == "postgres":
+async def _library_reads(db, properties, allowed):
+    """What this SQLite library's ``json_valid`` and ``json_extract`` give.
+
+    Asserted to be one of ``allowed``, the values the measured libraries give.
+    """
+    row = await db.fetchone(
+        "SELECT CASE WHEN json_valid(?) THEN json_extract(?, '$.recorded_at') END",
+        (properties, properties),
+    )
+    value = row[0]
+    assert value in allowed, (value, allowed)
+    return value
+
+
+async def _expected(db, properties, sqlite_value, postgres_value):
+    if db.backend_type == "postgres":
         return postgres_value
-    if isinstance(sqlite_value, _ReadAsJson5):
-        return sqlite_value.value if dialect.reads_json5 else None
+    if isinstance(sqlite_value, _ReadByLibrary):
+        return await _library_reads(db, properties, sqlite_value.allowed)
     return sqlite_value
 
 
 async def test_the_column_holds_the_string_stamp_and_null_otherwise(db):
     """C1 and C2: one rule, and no document makes an insert or an update fail."""
-    dialect = await db.graph_edge_order_dialect()
     for n, (properties, sqlite_value, postgres_value) in enumerate(DOCUMENTS):
         inserted, updated = f"ins:{n:02d}", f"upd:{n:02d}"
         await db.execute(
@@ -239,9 +280,23 @@ async def test_the_column_holds_the_string_stamp_and_null_otherwise(db):
             "WHERE source_id = ? AND target_id = ? AND label = ?",
             (properties, updated, TARGET, LABEL),
         )
-        want = _expected(dialect, sqlite_value, postgres_value)
+        want = await _expected(db, properties, sqlite_value, postgres_value)
         assert await _stamp(db, inserted) == want, (n, properties[:40] if properties else None)
         assert await _stamp(db, updated) == want, (n, properties[:40] if properties else None)
+    if db.backend_type == "sqlite":
+        # SQLite stores what a writer binds, bytes included; PostgreSQL's TEXT
+        # column takes no bytes. A BLOB holding JSON text is read as that text.
+        for source, blob, want in (
+            ("blob-json", b'{"recorded_at": "2026"}', "2026"),
+            ("blob-other", b"\x00\x01", None),
+            ("blob-short", b'{"ab":1}', None),
+        ):
+            await db.execute(
+                "INSERT INTO graph_edges (source_id, target_id, label, properties) "
+                "VALUES (?, ?, ?, ?)",
+                (source, TARGET, LABEL, blob),
+            )
+            assert await _stamp(db, source) == want, source
 
 
 async def _owned_node(graph, node_id):
@@ -414,11 +469,12 @@ async def test_an_upgrade_derives_existing_edges_in_batches(location, monkeypatc
         "INSERT INTO graph_edges (source_id, target_id, label, properties) VALUES (?, ?, ?, ?)",
         [(source, TARGET, LABEL, properties) for source, properties in existing],
     )
-    marker = edge_order_backfill_marker(await old.graph_edge_order_dialect())
+    marker = EDGE_ORDER_BACKFILL_MARKER
     await old.close()
 
     monkeypatch.setattr(graph_edge_order, "EDGE_ORDER_BACKFILL_BATCH", 3)
     batches = []
+    written_behind = []
     original_lock = AsyncDatabase.migration_lock
 
     @asynccontextmanager
@@ -432,6 +488,12 @@ async def test_an_upgrade_derives_existing_edges_in_batches(location, monkeypatc
                     "VALUES (?, ?, ?, ?)",
                     ("m00", TARGET, LABEL, json.dumps({"recorded_at": "2026-06-30"})),
                 )
+                # Read before the backfill's next batch runs: only a trigger
+                # can have derived it yet.
+                row = await self._backend.fetch_one(
+                    "SELECT recorded_at FROM graph_edges WHERE source_id = ?", ("m00",)
+                )
+                written_behind.append(row[0])
         async with original_lock(self, name):
             yield
 
@@ -440,8 +502,10 @@ async def test_an_upgrade_derives_existing_edges_in_batches(location, monkeypatc
     monkeypatch.setattr(AsyncDatabase, "migration_lock", original_lock)
 
     # The ten existing rows walked three at a time, the last batch short. The
-    # edge written behind the walk was never walked.
+    # edge written behind the walk was derived by the trigger when it was
+    # written, before the next batch ran.
     assert len(batches) == 4
+    assert written_behind == ["2026-06-30"]
     assert await db.fetchone("SELECT 1 FROM schema_backfills WHERE name = ?", (marker,))
     stamps = {
         row[0]: row[1]
@@ -479,67 +543,147 @@ async def test_an_upgrade_derives_existing_edges_in_batches(location, monkeypatc
 async def _installed(db):
     triggers = await db._trigger_family(EDGE_ORDER_NAME_PREFIX, "graph_edges")
     functions = await db._function_family(EDGE_ORDER_NAME_PREFIX)
-    return triggers, set(functions)
+    return triggers, functions
 
 
-async def test_a_superseded_rule_is_retired_and_its_edges_derived_again(db):
-    """Objects of another rule are dropped, and the current rule's backfill reruns.
-
-    A database that ran a different rule holds that rule's triggers (here one
-    that writes a constant) and its backfill marker, not this one's. The next
-    boot installs the current objects, retires the others, and derives every
-    existing edge again.
-    """
-    dialect = await db.graph_edge_order_dialect()
-    mechanism = edge_order_mechanism(dialect)
-    wanted = (
+def _wanted(db):
+    mechanism = edge_order_mechanism(db.backend_type)
+    return (
         {obj.name for obj in mechanism if obj.kind == "trigger"},
-        {obj.name for obj in mechanism if obj.kind == "function"},
+        {(obj.name, obj.arguments) for obj in mechanism if obj.kind == "function"},
     )
-    assert await _installed(db) == wanted
-    stale = f"{EDGE_ORDER_NAME_PREFIX}stamp_00000000"
+
+
+async def _overloads(db, name):
+    """How many functions in the case's schema are called ``name``, counted directly."""
+    row = await db.fetchone(
+        "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+        "WHERE n.nspname = current_schema() AND p.proname = ?",
+        (name,),
+    )
+    return row[0]
+
+
+async def _marker_present(db):
+    return await db.fetchone(
+        "SELECT 1 FROM schema_backfills WHERE name = ?", (EDGE_ORDER_BACKFILL_MARKER,)
+    ) is not None
+
+
+async def test_edges_written_while_the_triggers_were_wrong_are_derived_again(db):
+    """A boot that has to restore the trigger set derives every edge again.
+
+    There is one backfill marker, so a completed backfill is not repeated
+    because a boot happened, or because another SQLite library opened the
+    file. But a database whose triggers went missing, or gained a foreign one
+    carrying the mechanism's name prefix, holds rows written while nothing
+    derived them, or while something else did. The boot that restores the set
+    clears the marker in the same transaction, and the backfill derives those
+    rows again.
+    """
+    stamped = lambda value: json.dumps({"recorded_at": value})  # noqa: E731
+    assert await _installed(db) == _wanted(db)
+    assert await _marker_present(db)
+    for obj in edge_order_mechanism(db.backend_type):
+        if obj.kind == "trigger":
+            await db.execute(db._drop_trigger_sql(obj.name, "graph_edges"))
+    # With no trigger the column keeps whatever the writer put in it.
+    await db.execute(
+        "INSERT INTO graph_edges (source_id, target_id, label, properties, recorded_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        ("unmaintained", TARGET, LABEL, stamped("2026-05-01"), "forged"),
+    )
+    assert await _stamp(db, "unmaintained") == "forged"
+    foreign = f"{EDGE_ORDER_NAME_PREFIX}foreign"
     if db.backend_type == "postgres":
         await db.execute(
-            f"CREATE FUNCTION {stale}() RETURNS trigger LANGUAGE plpgsql AS "
+            f"CREATE FUNCTION {foreign}() RETURNS trigger LANGUAGE plpgsql AS "
             "$s$ BEGIN NEW.recorded_at := 'stale'; RETURN NEW; END; $s$"
         )
         await db.execute(
-            f"CREATE FUNCTION {EDGE_ORDER_NAME_PREFIX}value_00000000(document text) "
+            f"CREATE FUNCTION {EDGE_ORDER_NAME_PREFIX}extra(document text) "
             "RETURNS text LANGUAGE sql AS $s$ SELECT 'stale' $s$"
         )
+        # An overload of the mechanism's own function name is foreign too.
         await db.execute(
-            f"CREATE TRIGGER {stale} BEFORE INSERT OR UPDATE ON graph_edges "
-            f"FOR EACH ROW EXECUTE FUNCTION {stale}()"
+            f"CREATE FUNCTION {EDGE_ORDER_NAME_PREFIX}value(document jsonb) "
+            "RETURNS text LANGUAGE sql AS $s$ SELECT 'stale' $s$"
+        )
+        assert await _overloads(db, f"{EDGE_ORDER_NAME_PREFIX}value") == 2
+        await db.execute(
+            f"CREATE TRIGGER {foreign} BEFORE INSERT OR UPDATE ON graph_edges "
+            f"FOR EACH ROW EXECUTE FUNCTION {foreign}()"
         )
     else:
         await db.execute(
-            f"CREATE TRIGGER {stale} AFTER INSERT ON graph_edges FOR EACH ROW "
+            f"CREATE TRIGGER {foreign} AFTER INSERT ON graph_edges FOR EACH ROW "
             "BEGIN UPDATE graph_edges SET recorded_at = 'stale' "
             "WHERE source_id = NEW.source_id AND target_id = NEW.target_id "
             "AND label = NEW.label; END"
         )
-    for obj in mechanism:
-        if obj.kind == "trigger":
-            await db.execute(db._drop_trigger_sql(obj.name, "graph_edges"))
     await db.execute(
         "INSERT INTO graph_edges (source_id, target_id, label, properties) VALUES (?, ?, ?, ?)",
-        ("written-under-stale", TARGET, LABEL, json.dumps({"recorded_at": "2026-05-01"})),
+        ("under-foreign", TARGET, LABEL, stamped("2026-05-02")),
     )
-    assert await _stamp(db, "written-under-stale") == "stale"
-    await db.execute(
-        "DELETE FROM schema_backfills WHERE name = ?",
-        (edge_order_backfill_marker(dialect),),
-    )
+    assert await _stamp(db, "under-foreign") == "stale"
+    assert await _marker_present(db)
 
     await db.ensure_graph_edge_order()
 
-    assert await _installed(db) == wanted
-    assert await _stamp(db, "written-under-stale") == "2026-05-01"
+    assert await _installed(db) == _wanted(db)
+    if db.backend_type == "postgres":
+        assert await _overloads(db, f"{EDGE_ORDER_NAME_PREFIX}value") == 1
+        assert await _overloads(db, f"{EDGE_ORDER_NAME_PREFIX}extra") == 0
+    assert await _marker_present(db)
+    assert await _stamp(db, "unmaintained") == "2026-05-01"
+    assert await _stamp(db, "under-foreign") == "2026-05-02"
     await db.execute(
         "INSERT INTO graph_edges (source_id, target_id, label, properties) VALUES (?, ?, ?, ?)",
-        ("written-after", TARGET, LABEL, json.dumps({"recorded_at": "2026-05-02"})),
+        ("written-after", TARGET, LABEL, stamped("2026-05-03")),
     )
-    assert await _stamp(db, "written-after") == "2026-05-02"
+    assert await _stamp(db, "written-after") == "2026-05-03"
+
+
+async def test_a_foreign_trigger_alone_changes_the_set_and_derives_again(db, monkeypatch):
+    """The mechanism intact beside a foreign trigger is still a changed set.
+
+    None of the mechanism's own objects is missing, but a trigger carrying its
+    name prefix also wrote to the table. The boot retires it, clears the
+    marker in the same transaction, and the backfill runs again.
+    """
+    foreign = f"{EDGE_ORDER_NAME_PREFIX}foreign"
+    if db.backend_type == "postgres":
+        await db.execute(
+            f"CREATE FUNCTION {foreign}() RETURNS trigger LANGUAGE plpgsql AS "
+            "$s$ BEGIN RETURN NEW; END; $s$"
+        )
+        await db.execute(
+            f"CREATE TRIGGER {foreign} BEFORE INSERT ON graph_edges "
+            f"FOR EACH ROW EXECUTE FUNCTION {foreign}()"
+        )
+    else:
+        await db.execute(
+            f"CREATE TRIGGER {foreign} AFTER INSERT ON graph_edges BEGIN SELECT 1; END"
+        )
+    triggers, _ = await _installed(db)
+    assert triggers == _wanted(db)[0] | {foreign}
+    assert await _marker_present(db)
+    taken = []
+    original_lock = AsyncDatabase.migration_lock
+
+    @asynccontextmanager
+    async def recording_lock(self, name):
+        taken.append(name)
+        async with original_lock(self, name):
+            yield
+
+    monkeypatch.setattr(AsyncDatabase, "migration_lock", recording_lock)
+    await db.ensure_graph_edge_order()
+    monkeypatch.setattr(AsyncDatabase, "migration_lock", original_lock)
+
+    assert await _installed(db) == _wanted(db)
+    assert EDGE_ORDER_BACKFILL_MARKER in taken, taken
+    assert await _marker_present(db)
 
 
 async def test_the_read_refuses_any_other_order(db):
@@ -565,10 +709,10 @@ async def test_the_read_refuses_any_other_order(db):
 
 
 #: In-edges whose documents Python's ``json.loads`` reads, so the read can
-#: return them, including every document the two backends' readers disagree
-#: on. A stamp derived again in Python disagrees with the column on these: on
-#: PostgreSQL ``b`` to ``j`` are unstamped while Python reads a string stamp,
-#: and on SQLite ``m`` to ``o`` have properties that are not an object.
+#: return them, including every document a backend refuses that Python reads.
+#: A stamp derived again in Python disagrees with the column on these: ``b``
+#: to ``d``, ``h`` and ``i`` are unstamped on both backends while Python reads
+#: a string stamp, and ``f``, ``g`` and ``j`` too on PostgreSQL.
 PAGED_DOCUMENTS = [
     ("a", json.dumps({"recorded_at": "2025-01-01"})),
     ("b", '{"recorded_at": "2026-01-01", "score": NaN}'),
@@ -591,13 +735,12 @@ PAGED_DOCUMENTS = [
 
 
 def _column_order(stamps):
-    """The read's order over column values: newest first by code point, unstamped last."""
+    """The read's order over column values: newest first by code point, unstamped last.
 
-    def code_points(stamp):
-        return stamp.encode("utf-8", "surrogatepass")
-
+    Python compares strings by code point, as the read does.
+    """
     stamped = sorted((source for source, stamp in stamps.items() if stamp is not None))
-    stamped.sort(key=lambda source: code_points(stamps[source]), reverse=True)
+    stamped.sort(key=lambda source: stamps[source], reverse=True)
     unstamped = sorted(source for source, stamp in stamps.items() if stamp is None)
     return stamped + unstamped
 
@@ -618,14 +761,16 @@ async def test_every_page_is_cut_from_the_column_and_the_read_ends(db):
     )
     graph = AsyncGraphStore(db)
     stamps = {source: await _stamp(db, source) for source, _ in PAGED_DOCUMENTS}
-    # The documents the backends disagree on are where the two rules diverged.
+    # The documents a backend refuses are where a stamp read again in Python
+    # would diverge from the column.
     if db.backend_type == "postgres":
         assert all(stamps[source] is None for source in "bcdfghij"), stamps
     else:
-        assert stamps["f"] == "a\x00b" and stamps["h"] == "\ud800", stamps
-        assert stamps["i"] == "\udfff\ud800" and stamps["j"] == "2024-01-01", stamps
-        if (await db.graph_edge_order_dialect()).reads_json5:
-            assert stamps["b"] == stamps["c"] == stamps["d"] == "2026-01-01", stamps
+        assert all(stamps[source] is None for source in "bcdhi"), stamps
+        documents = dict(PAGED_DOCUMENTS)
+        for source, allowed in (("f", ("a\x00b", "a")), ("g", ("a\x00a", "a"))):
+            assert stamps[source] == await _library_reads(db, documents[source], allowed)
+        assert stamps["j"] == "2024-01-01", stamps
     expected = _column_order(stamps)
 
     whole = await graph.query_in_edges(
@@ -638,58 +783,191 @@ async def test_every_page_is_cut_from_the_column_and_the_read_ends(db):
         assert [edge.source_id for edge in seen] == expected, limit
 
 
-async def test_a_database_another_sqlite_library_booted_is_derived_again(tmp_path):
-    """The SQLite DDL is rendered for the library that runs it.
+async def test_one_page_never_returns_an_edge_twice(db, monkeypatch):
+    """A page that crosses into the unstamped edges reads them in a second statement.
 
-    A database last booted by a library on the other side of 3.42.0 carries
-    that library's triggers and backfill marker. A trigger calling a function
-    this library lacks would fail every write, and one rendered for the
-    other reader orders JSON5 documents by its rule, not this library's. The
-    next boot replaces them and derives every edge again.
+    An edge the first statement returned as stamped can lose its stamp before
+    the second runs. It is then among the unstamped edges the second reads,
+    and is dropped there: the page holds each edge once and is still full.
     """
-    db = await AsyncDatabase.sqlite(str(tmp_path / "kestrel.db"))
-    try:
-        current = await db.graph_edge_order_dialect()
-        if not current.reads_json5:
-            pytest.skip(
-                f"SQLite {current.sqlite_version} cannot run the 3.42.0 mechanism, "
-                "so it cannot stand in for the database such a library left"
+    await db.execute_many(
+        "INSERT INTO graph_edges (source_id, target_id, label, properties) VALUES (?, ?, ?, ?)",
+        [
+            ("a", TARGET, LABEL, json.dumps({"recorded_at": "2026-01-02"})),
+            ("b", TARGET, LABEL, json.dumps({"recorded_at": "2026-01-01"})),
+            ("c", TARGET, LABEL, json.dumps({"other": 1})),
+            ("d", TARGET, LABEL, json.dumps({"other": 2})),
+        ],
+    )
+    graph = AsyncGraphStore(db)
+    original = graph._in_edge_range
+    statements = []
+
+    async def unstamp_b_between_statements(*args, **kwargs):
+        edges = await original(*args, **kwargs)
+        statements.append([edge.source_id for edge in edges])
+        if len(statements) == 1:
+            await db.execute(
+                "UPDATE graph_edges SET properties = ? "
+                "WHERE source_id = ? AND target_id = ? AND label = ?",
+                (json.dumps({"other": 0}), "b", TARGET, LABEL),
             )
-        # What a pre-3.42.0 library leaves: its own triggers and marker.
-        other = EdgeOrderDialect("sqlite", (3, 41, 2))
-        for obj in edge_order_mechanism(current):
-            await db.execute(db._drop_trigger_sql(obj.name, "graph_edges"))
-        for obj in edge_order_mechanism(other):
-            await db.execute(obj.ddl)
-        await db.execute(
-            "DELETE FROM schema_backfills WHERE name = ?",
-            (edge_order_backfill_marker(current),),
-        )
-        await db.execute(
-            "INSERT INTO schema_backfills (name) VALUES (?)",
-            (edge_order_backfill_marker(other),),
-        )
-        nan = '{"recorded_at": "2026-01-01", "score": NaN}'
-        await db.execute(
-            "INSERT INTO graph_edges (source_id, target_id, label, properties) VALUES (?, ?, ?, ?)",
-            ("before", TARGET, LABEL, nan),
-        )
-        assert await _stamp(db, "before") is None
+        return edges
 
-        await db.ensure_graph_edge_order()
+    monkeypatch.setattr(graph, "_in_edge_range", unstamp_b_between_statements)
+    page = await graph.query_in_edges(
+        TARGET, LABEL, order_property=EDGE_ORDER_PROPERTY, limit=3,
+        after=EdgePagePosition(stamp="2026-01-02", source_id="a"),
+    )
+    assert statements == [["b"], ["b", "c", "d"]]
+    assert [edge.source_id for edge in page] == ["b", "c", "d"]
+    assert page[0].stamp == "2026-01-01"
 
-        triggers = await db._trigger_family(EDGE_ORDER_NAME_PREFIX, "graph_edges")
-        assert triggers == {
-            obj.name for obj in edge_order_mechanism(current) if obj.kind == "trigger"
-        }
-        assert await _stamp(db, "before") == "2026-01-01"
-        await db.execute(
-            "INSERT INTO graph_edges (source_id, target_id, label, properties) VALUES (?, ?, ?, ?)",
-            ("after", TARGET, LABEL, nan),
-        )
-        assert await _stamp(db, "after") == "2026-01-01"
-    finally:
-        await db.close()
+
+#: ``(name, properties, unstamped on SQLite, unstamped on PostgreSQL)``.
+#: Every document carries a string stamp newer than any accepted edge's, and
+#: is written by the graph store, so it is the text ``json.dumps`` makes of
+#: it: ``NaN`` and ``Infinity`` for a float that is not finite, ``\u0000`` and
+#: ``\ud800`` escapes for a NUL and a lone surrogate. PostgreSQL refuses every
+#: one of these documents. SQLite refuses the first three, accepts the NUL and
+#: the surrogate in ``resolved_from``, and gives no value to a stamp that
+#: itself holds a lone surrogate.
+REFUSED_DOCUMENTS = [
+    ("nan", {"recorded_at": "2026-02-01", "score": float("nan")}, True, True),
+    ("inf", {"recorded_at": "2026-02-01", "score": float("inf")}, True, True),
+    ("ninf", {"recorded_at": "2026-02-01", "score": float("-inf")}, True, True),
+    ("nul", {"recorded_at": "2026-02-01", "resolved_from": "Al\x00ice"}, False, True),
+    ("surrogate", {"recorded_at": "2026-02-01", "resolved_from": "Al\ud800ice"}, False, True),
+    ("stamp-surrogate", {"recorded_at": "2026-02-01\ud800"}, True, True),
+]
+
+#: Edges both backends accept: two stamped, one not.
+ACCEPTED_DOCUMENTS = [
+    ("new", {"recorded_at": "2026-01-02"}),
+    ("old", {"recorded_at": "2026-01-01"}),
+    ("plain", {"resolved_from": "Alice"}),
+]
+
+
+async def test_a_refused_document_orders_as_unstamped(db):
+    """rv-4283-3: a document the backend refuses orders as unstamped there.
+
+    Each edge is written through the graph store, then written again through
+    its conflict branch; no write raises. The read returns every edge with its
+    properties, and no read raises. An edge whose document the backend
+    refuses has no stamp, so it orders among the unstamped edges by source
+    whatever its ``recorded_at`` says, and every page at limits 1, 2 and 3
+    reads each edge once. On PostgreSQL that includes a NUL and a lone
+    surrogate in ``resolved_from``, a free-text concept label; SQLite accepts
+    both and stamps them. A stamp holding a lone surrogate has no value on
+    either backend.
+    """
+    graph = AsyncGraphStore(db, agent_id=AGENT)
+    await _owned_node(graph, TARGET)
+    documents = [(name, props) for name, props, *_ in REFUSED_DOCUMENTS] + ACCEPTED_DOCUMENTS
+    source = {name: f"src:{AGENT}:{name}" for name, _ in documents}
+    for name, properties in documents:
+        await _owned_node(graph, source[name])
+        await graph.add_edge(source[name], TARGET, LABEL, properties=properties)
+        await graph.add_edge(source[name], TARGET, LABEL, properties=properties)
+
+    postgres = db.backend_type == "postgres"
+    without_stamp = {
+        name for name, _, on_sqlite, on_postgres in REFUSED_DOCUMENTS
+        if (on_postgres if postgres else on_sqlite)
+    }
+    assert without_stamp == (
+        {"nan", "inf", "ninf", "nul", "surrogate", "stamp-surrogate"}
+        if postgres else {"nan", "inf", "ninf", "stamp-surrogate"}
+    )
+    want = {
+        name: None if name in without_stamp else properties.get(EDGE_ORDER_PROPERTY)
+        for name, properties in documents
+    }
+    assert {name: await _stamp(db, source[name]) for name, _ in documents} == want
+    stamped = ["nul", "surrogate", "new", "old"] if not postgres else ["new", "old"]
+    unstamped = sorted(name for name, stamp in want.items() if stamp is None)
+    expected = [source[name] for name in stamped + unstamped]
+
+    whole = await graph.query_in_edges(
+        TARGET, LABEL, order_property=EDGE_ORDER_PROPERTY, limit=100
+    )
+    assert [edge.source_id for edge in whole] == expected
+    by_source = {edge.source_id: edge for edge in whole}
+    for name, properties in documents:
+        edge = by_source[source[name]]
+        assert edge.stamp == want[name], name
+        # As JSON text, since NaN is unequal to itself.
+        assert json.dumps(edge.properties, sort_keys=True) == json.dumps(
+            properties, sort_keys=True
+        ), name
+    for limit in (1, 2, 3):
+        seen = await _every_page(graph, limit, len(expected))
+        assert [edge.source_id for edge in seen] == expected, limit
+
+
+async def test_a_generic_reader_reads_every_column_of_every_edge(db):
+    """The column holds only text a reader decodes, as ``properties`` is.
+
+    The Database Explorer reads ``graph_edges`` with ``SELECT *``. SQLite
+    decodes an escaped lone surrogate to three bytes that are not UTF-8, so a
+    stamp holding one would be a column Python's driver cannot read as text,
+    on an edge whose ``properties`` it reads, and every explorer page holding
+    the edge would fail (an HTTP 500). The stamp has no value instead, as on
+    PostgreSQL. ``SELECT *`` runs on both backends; the explorer itself on
+    SQLite, since on PostgreSQL it reads the public schema only.
+    """
+    graph = AsyncGraphStore(db, agent_id=AGENT)
+    await _owned_node(graph, TARGET)
+    documents = {
+        "stamp-surrogate": {"recorded_at": "2026-02-01\ud800"},
+        "lone-low": {"recorded_at": "\udc00"},
+        "other-surrogate": {"recorded_at": "2026-02-02", "resolved_from": "Al\ud800ice"},
+        "pair": {"recorded_at": "2026-02-03\U0001F600"},
+        "plain": {"recorded_at": "2026-02-04"},
+    }
+    want = {
+        "stamp-surrogate": None,
+        "lone-low": None,
+        # PostgreSQL refuses the whole document; SQLite reads the stamp.
+        "other-surrogate": None if db.backend_type == "postgres" else "2026-02-02",
+        "pair": "2026-02-03\U0001F600",
+        "plain": "2026-02-04",
+    }
+    source = {name: f"src:{AGENT}:{name}" for name in documents}
+    for name, properties in documents.items():
+        await _owned_node(graph, source[name])
+        await graph.add_edge(source[name], TARGET, LABEL, properties=properties)
+
+    if db.backend_type == "sqlite":
+        columns = [row[1] for row in await db.fetchall("PRAGMA table_info(graph_edges)")]
+    else:
+        columns = [row[0] for row in await db.fetchall(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = 'graph_edges' "
+            "ORDER BY ordinal_position"
+        )]
+    rows = await db.fetchall("SELECT * FROM graph_edges")
+    by_source = {row[columns.index("source_id")]: row for row in rows}
+    assert {
+        name: by_source[source[name]][columns.index("recorded_at")] for name in documents
+    } == want
+    if db.backend_type != "sqlite":
+        # The explorer reads PostgreSQL's public schema only, and this case
+        # runs in a schema of its own.
+        return
+
+    storage = SimpleNamespace(db=db, agent_id=AGENT, privacy_config=None)
+    request = SimpleNamespace(
+        state=SimpleNamespace(agent=SimpleNamespace(storage=storage, agent_id=AGENT))
+    )
+    page = await query_database_table(
+        request, "graph_edges", limit=50, offset=0, search=None
+    )
+    explored = {row["source_id"]: row for row in page["rows"]}
+    assert {name: explored[source[name]]["recorded_at"] for name in documents} == want
+    for name, properties in documents.items():
+        assert json.loads(explored[source[name]]["properties"]) == properties, name
 
 
 async def _seed_for_plans(db):
@@ -756,8 +1034,6 @@ async def test_every_page_statement_is_an_index_walk_with_no_sort(db, monkeypatc
     assert len(issued) == 5, [sql for sql, _ in issued]
 
     for sql, params in issued:
-        order = sql.split("ORDER BY", 1)[1]
-        assert "properties" not in order and "recorded_at" in order, sql
         if db.backend_type == "postgres":
             rows = await db.fetchall("EXPLAIN " + sql, params)
             plan = "\n".join(str(row[0]) for row in rows)
@@ -766,5 +1042,11 @@ async def test_every_page_statement_is_an_index_walk_with_no_sort(db, monkeypatc
         else:
             rows = await db.fetchall("EXPLAIN QUERY PLAN " + sql, params)
             plan = "\n".join(str(row[-1]) for row in rows)
-            assert f"SEARCH graph_edges USING INDEX {EDGE_ORDER_INDEX}_" in plan, plan
+            # SQLite before 3.36.0 prints "SEARCH TABLE graph_edges".
+            assert re.search(
+                rf"SEARCH (TABLE )?graph_edges USING (COVERING )?INDEX {EDGE_ORDER_INDEX}_",
+                plan,
+            ), plan
             assert "TEMP B-TREE" not in plan, plan
+        order = sql.split("ORDER BY", 1)[1]
+        assert "properties" not in order and "recorded_at" in order, sql
