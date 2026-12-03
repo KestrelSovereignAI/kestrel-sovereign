@@ -21,7 +21,7 @@ import json
 import hmac
 import re
 import secrets
-from typing import Self
+from typing import Literal, Self
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
@@ -47,7 +47,7 @@ from kestrel_sovereign.storage.db.interface import TransactionError
 from kestrel_sovereign.storage.privacy_wrapper import require_durable_persistence_gate
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, RootModel, ValidationError, field_validator, model_validator
 from starlette.responses import JSONResponse
 from kestrel_sdk.resources import ResourceConflict, ResourceOutcomeUnknown
 from kestrel_sovereign.security.csrf import CSRFError
@@ -340,6 +340,15 @@ class _AuthorizationStarted(_StrictMessage):
     issuer: str = Field(min_length=1, max_length=4096)
     resource: str = Field(min_length=1, max_length=4096)
     scopes: list[str] = Field(min_length=1, max_length=32)
+
+
+class _AuthorizationNeedsScopeApproval(_StrictMessage):
+    handle: object = Field(exclude=True, repr=False)
+    disposition: Literal["additional_scope_approval_required"]
+
+
+class _AuthorizationStart(RootModel[_AuthorizationStarted | _AuthorizationNeedsScopeApproval]):
+    """The feature either prepared the original consent or refused excess scope."""
 
 
 class _DisconnectStatus(_StrictMessage):
@@ -1098,18 +1107,20 @@ class MCPOAuthHost:
             pending.handed_off = True
             raw = await begin(context, check, request_value, identity,
                 authorization_handle=pending.handle)
-            started = _runtime_message(_AuthorizationStarted, raw)
+            started = _runtime_message(_AuthorizationStart, raw).root
             if started.handle is not pending.handle:
                 raise MCPOAuthRuntimeError("MCP OAuth authorization changed its original host owner")
-            try:
-                self._validate_started(started, value)
-            except ValueError:
-                raise MCPOAuthRuntimeError("invalid MCP OAuth feature authorization binding") from None
             check()
             if pending.withdrawn:
                 raise HostCapabilityAccessDenied("original MCP OAuth authorization was withdrawn")
             if pending.expires_at <= self.authority.clock():
                 raise MCPOAuthRequestError(410, "mcp_oauth_operation_expired")
+            if isinstance(started, _AuthorizationNeedsScopeApproval):
+                raise MCPOAuthRequestError(409, "mcp_oauth_additional_scope_approval_required")
+            try:
+                self._validate_started(started, value)
+            except ValueError:
+                raise MCPOAuthRuntimeError("invalid MCP OAuth feature authorization binding") from None
             pending.state_hash = hashlib.sha256(started.state.encode("utf-8")).digest()
             pending.issuer = started.issuer
             reader.opened_operation = identifier

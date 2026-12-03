@@ -95,8 +95,13 @@ def withdraw_authorizations(): ...  # synchronous, returns None
 ```
 
 `identity` contains the host policy fields and `client_document`. `begin` returns
-exactly `{handle, authorization_url, state, issuer, resource, scopes}`, echoing the
-original handle. Core owns expiry; the runtime does not return `expires_at`.
+`{handle, authorization_url, state, issuer, resource, scopes}` for prepared
+consent. If a well-formed request exceeds the approved scopes, it returns
+`{handle, disposition: "additional_scope_approval_required"}` before returning
+a consent URL or starting token exchange. Both results echo the original handle.
+Core retires the refused attempt and returns HTTP 409 with
+`mcp_oauth_additional_scope_approval_required`. An operator must explicitly
+approve an expanded grant in a new attempt. Core owns expiry.
 Complete and Connect return `{connection_id, server_url, issuer, resource, scopes,
 state, connected}`; List returns a list of those same status dictionaries. The
 canonical strict schemas and state vocabulary live in `mcp_oauth.py`. Disconnect
