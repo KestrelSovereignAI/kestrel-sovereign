@@ -81,6 +81,16 @@ class HostFeatureConfigError(RuntimeError):
     """The host could not read the feature configuration it was asked to apply."""
 
 
+class DurableShutdownContinuationError(RuntimeError):
+    """The durable shutdown continuation failed again after its one retry.
+
+    Dispatcher release and storage close are unconfirmed. Its ``__cause__`` is
+    the retry's own failure, unchanged. It is a report, not a lifecycle
+    outcome: nothing gates on this type, and a caller that catches
+    ``RuntimeError`` handles it as before (#4322).
+    """
+
+
 class _BackgroundShutdownControl(RuntimeError):
     """Private strongest-source/fact inventory, not completed-worker history."""
 
@@ -10075,6 +10085,11 @@ Expected Duration: {expected_duration}
         A retained tail step that ended only in a close overrun, once primary
         storage has retired its connections, is recorded as degraded cleanup
         and not raised (#4000); its other outcomes are reported as before.
+        This waiter raises ``CancelledError`` only when it was cancelled
+        itself. A continuation that fails, or that a third party cancels, is
+        retried once: if the retry closes storage the join succeeds, and if
+        it fails too, :class:`DurableShutdownContinuationError` is raised from
+        the retry's failure (#4322).
         """
         retried_failure = False
         finite_outcomes: list[BaseException] = []
@@ -10165,19 +10180,28 @@ Expected Duration: {expected_duration}
                 await close_context_before_report()
                 raise_finite_control()
                 return
+            # Read before the join: only a cancellation of this waiter itself
+            # raises its count while it waits (#4322).
+            withdrawals_before = current.cancelling()
             try:
                 await asyncio.shield(continuation)
             except asyncio.CancelledError as cancellation:
-                finite_outcomes.append(cancellation)
                 self._remember_shutdown_control(cancellation)
-                if not continuation.done() or not continuation.cancelled():
-                    # Preserve earlier original outcomes with this actual
-                    # caller withdrawal. The continuation remains retained.
+                withdrew = current.cancelling() > withdrawals_before
+                if withdrew or not continuation.done() or not continuation.cancelled():
+                    # This waiter was cancelled: that withdrawal is its own
+                    # outcome. Preserve earlier original outcomes with it.
+                    # The continuation remains retained.
+                    finite_outcomes.append(cancellation)
                     raise_finite_control()
                     raise
+                # A third party cancelled the continuation. That is not this
+                # waiter's outcome (#4322): like any other failure, only its
+                # control evidence is kept, and it retries once, with that same
+                # owner's native outcome as the cause if the retry fails too.
+                if is_execution_control_error(cancellation):
+                    finite_outcomes.append(cancellation)
                 raise_finite_control(control_only=True)
-                # An original continuation cancellation retains the existing
-                # single cleanup retry, with that same owner's native outcome.
                 failure: BaseException = owned_task_error(continuation) or cancellation
             except Exception as exc:
                 # The one existing retry can resolve an ordinary observer
@@ -10194,7 +10218,7 @@ Expected Duration: {expected_duration}
                 return
 
             if retried_failure:
-                raise RuntimeError(
+                raise DurableShutdownContinuationError(
                     "Durable shutdown continuation failed after its retry; "
                     "dispatcher release and storage close are unconfirmed"
                 ) from failure

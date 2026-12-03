@@ -17,7 +17,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from decimal import Decimal
 
 from kestrel_sovereign.features.peers.directory import PeerRequester
-from kestrel_sovereign.kestrel_agent import KestrelAgent, _load_prompt_file
+import kestrel_sovereign.storage.db.sqlite as sqlite_backend_module
+from kestrel_sovereign.kestrel_agent import (
+    DurableShutdownContinuationError,
+    KestrelAgent,
+    _load_prompt_file,
+    await_agent_shutdown_completion,
+)
 from kestrel_sovereign.storage import AsyncStorage, PrivacyEnforcingStorage
 from kestrel_sovereign.storage.async_graph_store import NodeSwapResult
 from kestrel_sovereign.agent.streaming import (
@@ -40,6 +46,7 @@ from kestrel_sovereign.signals import DurableSignalStore
 from tests.utils.aiosqlite_workers import (
     CloseStage,
     aiosqlite_worker,
+    block_aiosqlite_native_close,
     delay_aiosqlite_worker_exit,
     observe_bounded_close_stages,
     wait_for_lifecycle_checkpoint,
@@ -49,6 +56,7 @@ from tests.utils.virtual_clock import (
     await_within_hang_guard,
     observe_asyncio_waits,
     pinned_loop_clock,
+    wait_for_thread_event,
 )
 
 
@@ -1128,6 +1136,176 @@ class TestNotifications:
         assert len(agent._pending_task_notifications) == 0
 
 
+async def _bare_agent_whose_dispatcher_release_waits(tmp_path, did, storage):
+    """A bare agent on a real durable dispatcher whose owner release waits.
+
+    The dispatcher's ledger is its own SQLite file. Its durable owner release
+    sets ``release_entered`` and then waits for ``allow_release``, so a
+    shutdown cancelled meanwhile leaves the agent-owned continuation owning
+    the close of ``storage``. Retire it with
+    :func:`_retire_bare_agent_dispatcher`.
+    """
+    from kestrel_sovereign.signals import (
+        OrderedLockManager,
+        SignalDispatcher,
+        SignalLogStore,
+        SourceRegistry,
+    )
+    from kestrel_sovereign.storage.db import SQLiteBackend
+
+    agent = KestrelAgent(did=did, storage_path=str(tmp_path / "agent.db"))
+    backend = SQLiteBackend(str(tmp_path / "ledger.db"))
+    await backend.connect()
+    log_store = SignalLogStore(backend)
+    await log_store.initialize()
+    dispatcher = SignalDispatcher(
+        agent=agent,
+        registry=SourceRegistry(),
+        lock_manager=OrderedLockManager(),
+        store=log_store,
+    )
+    await dispatcher.initialize_durable_delivery()
+    agent.dispatcher = dispatcher
+
+    original_release = dispatcher._durable_store.release_initial_reservations
+    release_entered, allow_release = asyncio.Event(), asyncio.Event()
+
+    async def block_release(*args, **kwargs):
+        release_entered.set()
+        await allow_release.wait()
+        return await original_release(*args, **kwargs)
+
+    dispatcher._durable_store.release_initial_reservations = block_release
+    agent.features = {}
+    agent.llm_service = None
+    agent.task_manager = None
+    agent.memory_system = None
+    agent._sync_service = None
+    agent.storage = storage
+    return SimpleNamespace(
+        agent=agent,
+        dispatcher=dispatcher,
+        backend=backend,
+        original_release=original_release,
+        release_entered=release_entered,
+        allow_release=allow_release,
+    )
+
+
+async def _retire_bare_agent_dispatcher(harness, *tasks):
+    """Let the dispatcher release finish, settle ``tasks`` and the agent's
+    continuation, and close the dispatcher's ledger."""
+    harness.allow_release.set()
+    dispatcher = harness.dispatcher
+    dispatcher._durable_store.release_initial_reservations = harness.original_release
+    try:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await dispatcher.shutdown_durable_delivery()
+        continuation = harness.agent._durable_shutdown_continuation
+        if continuation is not None:
+            await asyncio.gather(continuation, return_exceptions=True)
+    finally:
+        if harness.backend._connection is not None:
+            await harness.backend.close()
+
+
+async def _cancel_a_shutdown_leaving_its_continuation(harness) -> asyncio.Task:
+    """Cancel a first shutdown during its durable dispatcher release.
+
+    Returns the continuation that shutdown left owning the storage close,
+    still waiting for the dispatcher release.
+    """
+    agent = harness.agent
+    first = asyncio.create_task(agent.shutdown())
+    try:
+        await await_within_hang_guard(
+            harness.release_entered.wait(), step="the dispatcher release"
+        )
+        first.cancel("the first caller's deadline")
+        with pytest.raises(asyncio.CancelledError):
+            await await_within_hang_guard(first, step="the cancelled first shutdown")
+    finally:
+        if not first.done():
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+    continuation = agent._durable_shutdown_continuation
+    assert continuation is not None and not continuation.done()
+    return continuation
+
+
+def _record_joins_of_the_continuation(agent, monkeypatch) -> asyncio.Event:
+    """An event set once an observer joins the agent's current continuation.
+
+    The completion join shields the continuation and awaits that shield
+    without yielding first, so once the event is set the observer is parked
+    on the continuation.
+    """
+    joined = asyncio.Event()
+    shield = asyncio.shield
+
+    def recording_shield(awaitable):
+        outer = shield(awaitable)
+        if awaitable is agent._durable_shutdown_continuation:
+            joined.set()
+        return outer
+
+    monkeypatch.setattr(asyncio, "shield", recording_shield)
+    return joined
+
+
+class _StorageWhoseFirstCloseIsHeld:
+    """Primary storage whose first close waits for ``allow_first_close``.
+
+    ``closes`` records how each close ended: ``"cancelled"`` while held, or
+    ``"closed"``.
+    """
+
+    def __init__(self, closes: list[str]):
+        self.closes = closes
+        self.close_entered = asyncio.Event()
+        self.allow_first_close = asyncio.Event()
+
+    async def close(self):
+        if not self.closes and not self.close_entered.is_set():
+            self.close_entered.set()
+            try:
+                await self.allow_first_close.wait()
+            except asyncio.CancelledError:
+                self.closes.append("cancelled")
+                raise
+        self.closes.append("closed")
+
+
+class _StorageClosingABackendOnAHeldClock:
+    """Primary storage over a real SQLite backend.
+
+    Its first close runs with the loop clock pinned, so the backend's close
+    deadline passes only where the test advances ``held_clock``'s clock.
+    ``failures`` records what each close raised.
+    """
+
+    def __init__(self, backend, connection):
+        self.backend = backend
+        self.connection = connection
+        self.held_clock = asyncio.get_running_loop().create_future()
+        self.failures: list[BaseException] = []
+
+    async def close(self):
+        try:
+            if self.held_clock.done():
+                await self.backend.close()
+                return
+            with observe_bounded_close_stages() as stages, pinned_loop_clock() as clock:
+                self.held_clock.set_result((clock, stages))
+                await self.backend.close()
+        except BaseException as failure:
+            self.failures.append(failure)
+            raise
+
+
 # =============================================================================
 # Tests for Lifecycle Methods
 # =============================================================================
@@ -1954,52 +2132,16 @@ class TestLifecycle:
         leaked SQLite worker. A withdrawn cleanup observer may be retried, but
         it must join the same dispatcher owner and close storage only once.
         """
-        from kestrel_sovereign.signals import (
-            OrderedLockManager,
-            SignalDispatcher,
-            SignalLogStore,
-            SourceRegistry,
-        )
-        from kestrel_sovereign.storage.db import SQLiteBackend
-
-        agent = KestrelAgent(
-            did="did:test:cancelled-agent-shutdown",
-            storage_path=str(tmp_path / "cancelled-agent-shutdown.db"),
-        )
-        backend = SQLiteBackend(str(tmp_path / "cancelled-agent-ledger.db"))
-        await backend.connect()
-        log_store = SignalLogStore(backend)
-        await log_store.initialize()
-        dispatcher = SignalDispatcher(
-            agent=agent,
-            registry=SourceRegistry(),
-            lock_manager=OrderedLockManager(),
-            store=log_store,
-        )
-        await dispatcher.initialize_durable_delivery()
-        agent.dispatcher = dispatcher
-
-        original_release = dispatcher._durable_store.release_initial_reservations
-        release_entered = asyncio.Event()
-        allow_release = asyncio.Event()
         storage_close_attempts: list[str] = []
-
-        async def block_release(*args, **kwargs):
-            release_entered.set()
-            await allow_release.wait()
-            return await original_release(*args, **kwargs)
 
         class _Storage:
             async def close(self):
                 storage_close_attempts.append("closed")
 
-        dispatcher._durable_store.release_initial_reservations = block_release
-        agent.features = {}
-        agent.llm_service = None
-        agent.task_manager = None
-        agent.memory_system = None
-        agent._sync_service = None
-        agent.storage = _Storage()
+        harness = await _bare_agent_whose_dispatcher_release_waits(
+            tmp_path, "did:test:cancelled-agent-shutdown", _Storage()
+        )
+        agent, dispatcher = harness.agent, harness.dispatcher
 
         if continuation_failure == "error":
             original_completion = agent._complete_durable_shutdown_continuation
@@ -2021,7 +2163,7 @@ class TestLifecycle:
         try:
             # Enter the actual tail before starting the outer observer clock;
             # otherwise this tests prefix versus tail timing by accident.
-            await asyncio.wait_for(release_entered.wait(), timeout=3.0)
+            await asyncio.wait_for(harness.release_entered.wait(), timeout=3.0)
             with pytest.raises(asyncio.TimeoutError):
                 await asyncio.wait_for(shutdown, timeout=0.05)
 
@@ -2041,17 +2183,13 @@ class TestLifecycle:
                 original_continuation.cancel("withdraw original cleanup observer")
                 await asyncio.gather(original_continuation, return_exceptions=True)
 
-            allow_release.set()
-            completion = asyncio.wait_for(
+            harness.allow_release.set()
+            # A third party cancelling the cleanup observer is not this
+            # waiter's outcome. Its retry closed storage, so the join
+            # succeeds and raises no CancelledError (#4322).
+            await asyncio.wait_for(
                 agent.wait_for_shutdown_completion(), timeout=3.0
             )
-            if continuation_failure == "cancel":
-                # This waiter observed the cancelled cleanup observer before
-                # its retry closed storage, and reports that to itself only.
-                with pytest.raises(asyncio.CancelledError):
-                    await completion
-            else:
-                await completion
             assert storage_close_attempts == ["closed"]
             assert dispatcher._durable_shutdown_completion.done()
             assert agent._durable_shutdown_continuation.done()
@@ -2062,20 +2200,233 @@ class TestLifecycle:
             await agent.wait_for_shutdown_completion()
             assert storage_close_attempts == ["closed"]
         finally:
-            allow_release.set()
-            dispatcher._durable_store.release_initial_reservations = original_release
-            try:
-                if not shutdown.done():
-                    shutdown.cancel()
-                await asyncio.gather(shutdown, return_exceptions=True)
-                await dispatcher.shutdown_durable_delivery()
-                if agent._durable_shutdown_continuation is not None:
-                    await asyncio.gather(
-                        agent._durable_shutdown_continuation, return_exceptions=True
+            await _retire_bare_agent_dispatcher(harness, shutdown)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "observer", ["wait_for_shutdown_completion", "shutdown", "lifecycle join"]
+    )
+    async def test_a_third_party_cancelling_the_continuation_is_not_its_waiters_outcome(
+        self, tmp_path, monkeypatch, observer
+    ):
+        """An observer joining the continuation when a third party cancels
+        it was not itself cancelled, so it raises no ``CancelledError``
+        (#4322). It retries once; that retry closes storage, so it succeeds:
+        ``shutdown()`` returns without reporting itself cancelled, and the
+        lifecycle join reports neither a cancellation nor a failure."""
+        closes: list[str] = []
+        harness = await _bare_agent_whose_dispatcher_release_waits(
+            tmp_path, "did:test:continuation-cancelled-by-a-third-party",
+            _StorageWhoseFirstCloseIsHeld(closes),
+        )
+        agent = harness.agent
+        storage = agent.storage
+        joined = _record_joins_of_the_continuation(agent, monkeypatch)
+        finite_errors: list[BaseException] = []
+        joining = None
+        try:
+            continuation = await _cancel_a_shutdown_leaving_its_continuation(
+                harness
+            )
+            harness.allow_release.set()
+            await await_within_hang_guard(
+                storage.close_entered.wait(),
+                step="the continuation's first storage close",
+            )
+            joining = asyncio.create_task(
+                {
+                    "wait_for_shutdown_completion": agent.wait_for_shutdown_completion,
+                    "shutdown": agent.shutdown,
+                    "lifecycle join": lambda: await_agent_shutdown_completion(
+                        agent, finite_errors=finite_errors
+                    ),
+                }[observer]()
+            )
+            await await_within_hang_guard(
+                joined.wait(), step=f"the {observer} joining the continuation"
+            )
+
+            continuation.cancel("a third party withdraws the continuation")
+            outcome = await await_within_hang_guard(
+                joining, step=f"the {observer} after the third party's cancel"
+            )
+
+            assert continuation.cancelled()
+            assert closes == ["cancelled", "closed"]
+            retry = agent._durable_shutdown_continuation
+            assert retry is not continuation
+            assert retry.done() and retry.exception() is None
+            if observer == "lifecycle join":
+                assert outcome is False, "the lifecycle join reported itself cancelled"
+                assert finite_errors == []
+        finally:
+            storage.allow_first_close.set()
+            await _retire_bare_agent_dispatcher(
+                harness, *(() if joining is None else (joining,))
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("observer", ["wait_for_shutdown_completion", "shutdown"])
+    @pytest.mark.parametrize("continuation_ends", ["running", "cancelled-too"])
+    async def test_a_waiter_cancelled_while_joining_the_continuation_raises_its_own_cancellation(
+        self, tmp_path, monkeypatch, observer, continuation_ends
+    ):
+        """A waiter that is cancelled itself while it joins the continuation
+        raises its own ``CancelledError`` (#4322), even when a third party
+        cancels the continuation at the same moment. It leaves without
+        retrying the continuation, which a later join still completes."""
+        closes: list[str] = []
+        harness = await _bare_agent_whose_dispatcher_release_waits(
+            tmp_path, "did:test:continuation-waiter-cancelled",
+            _StorageWhoseFirstCloseIsHeld(closes),
+        )
+        agent = harness.agent
+        storage = agent.storage
+        joined = _record_joins_of_the_continuation(agent, monkeypatch)
+        joining = None
+        try:
+            continuation = await _cancel_a_shutdown_leaving_its_continuation(
+                harness
+            )
+            harness.allow_release.set()
+            await await_within_hang_guard(
+                storage.close_entered.wait(),
+                step="the continuation's first storage close",
+            )
+            joining = asyncio.create_task(getattr(agent, observer)())
+            await await_within_hang_guard(
+                joined.wait(), step=f"the {observer} joining the continuation"
+            )
+
+            if continuation_ends == "cancelled-too":
+                continuation.cancel("a third party withdraws the continuation")
+            joining.cancel("the waiter's own withdrawal")
+            with pytest.raises(asyncio.CancelledError) as raised:
+                await await_within_hang_guard(
+                    joining, step=f"the cancelled {observer}"
+                )
+
+            assert raised.value.args == ("the waiter's own withdrawal",)
+            # The cancelled waiter did not retry the continuation.
+            assert agent._durable_shutdown_continuation is continuation
+            if continuation_ends == "running":
+                assert not continuation.done()
+                assert closes == []
+                storage.allow_first_close.set()
+                await await_within_hang_guard(
+                    agent.wait_for_shutdown_completion(),
+                    step="a later join of the running continuation",
+                )
+                assert closes == ["closed"]
+            else:
+                assert continuation.cancelled()
+                assert closes == ["cancelled"]
+                await await_within_hang_guard(
+                    agent.wait_for_shutdown_completion(),
+                    step="a later join retrying the cancelled continuation",
+                )
+                assert closes == ["cancelled", "closed"]
+        finally:
+            storage.allow_first_close.set()
+            await _retire_bare_agent_dispatcher(
+                harness, *(() if joining is None else (joining,))
+            )
+
+    @pytest.mark.asyncio
+    async def test_a_storage_close_overrun_in_the_continuation_is_raised_as_its_named_error(
+        self, tmp_path
+    ):
+        """The native close of the storage the continuation closes is held
+        past its deadline. The close overruns; the waiter's one retry finds
+        the worker still in that native close and fails too. The waiter
+        raises ``DurableShutdownContinuationError``, a ``RuntimeError``,
+        from the retry's own failure (#4322). A later ``shutdown()`` and a
+        lifecycle join raise the same, and once the worker has retired a
+        later join closes storage."""
+        from kestrel_sovereign.storage.db import SQLiteBackend
+
+        primary = SQLiteBackend(str(tmp_path / "primary.db"))
+        await primary.connect()
+        connection = primary._ensure_connected()
+        worker = aiosqlite_worker(connection)
+        entered, release = block_aiosqlite_native_close(connection)
+        storage = _StorageClosingABackendOnAHeldClock(primary, connection)
+        harness = await _bare_agent_whose_dispatcher_release_waits(
+            tmp_path, "did:test:continuation-close-overrun", storage
+        )
+        agent = harness.agent
+        waiter = None
+        try:
+            await _cancel_a_shutdown_leaving_its_continuation(harness)
+            harness.allow_release.set()
+            waiter = asyncio.create_task(agent.wait_for_shutdown_completion())
+            clock, stages = await await_within_hang_guard(
+                storage.held_clock, step="the continuation's storage close"
+            )
+            await wait_for_thread_event(
+                entered, step="the native close holding on its worker"
+            )
+            await stages.reached(connection, CloseStage.CONNECTION_CLOSE)
+            # The close's deadline passes while its native close is held.
+            clock.advance(stages.deadlines[connection] - clock.time() + 0.05)
+            with pytest.raises(DurableShutdownContinuationError) as raised:
+                await await_within_hang_guard(
+                    waiter, step="the continuation's waiter"
+                )
+
+            overrun, retried = storage.failures
+            assert isinstance(
+                overrun, sqlite_backend_module.SQLiteCloseOverrunError
+            ), overrun
+            assert isinstance(
+                retried, sqlite_backend_module.SQLiteWorkerNotRetiredError
+            ), retried
+            assert isinstance(raised.value, RuntimeError)
+            assert raised.value.__cause__ is retried
+            assert worker.is_alive() and primary.connection_retirement_pending
+
+            # A later shutdown and a lifecycle join see the same, while the
+            # worker is still in its native close.
+            for later in (
+                agent.shutdown,
+                lambda: await_agent_shutdown_completion(agent),
+            ):
+                seen = len(storage.failures)
+                with pytest.raises(DurableShutdownContinuationError) as again:
+                    await await_within_hang_guard(
+                        later(), step="a later observer of the continuation"
                     )
-            finally:
-                if backend._connection is not None:
-                    await backend.close()
+                assert len(storage.failures) > seen
+                assert again.value.__cause__ is storage.failures[-1]
+                assert isinstance(
+                    again.value.__cause__,
+                    sqlite_backend_module.SQLiteWorkerNotRetiredError,
+                ), again.value.__cause__
+            assert worker.is_alive()
+
+            release.set()
+            await await_within_hang_guard(
+                asyncio.to_thread(worker.join, _HANG_GUARD_SECONDS),
+                step="joining the primary connection's worker",
+            )
+            assert not worker.is_alive()
+            failed = len(storage.failures)
+            await await_within_hang_guard(
+                agent.wait_for_shutdown_completion(),
+                step="a join after the worker retired",
+            )
+            assert len(storage.failures) == failed
+            assert not primary.connection_retirement_pending
+        finally:
+            release.set()
+            await _retire_bare_agent_dispatcher(
+                harness, *(() if waiter is None else (waiter,))
+            )
+            if worker.is_alive():
+                await await_within_hang_guard(
+                    asyncio.to_thread(worker.join, _HANG_GUARD_SECONDS),
+                    step="joining the primary connection's worker",
+                )
 
     @pytest.mark.asyncio
     async def test_boot_rollback_retries_owner_release_before_storage_close(
