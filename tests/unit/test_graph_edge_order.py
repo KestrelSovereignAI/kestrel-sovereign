@@ -9,6 +9,7 @@ surrogate has no value. The database-backed behaviour is in
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import re
@@ -16,37 +17,119 @@ import sqlite3
 
 import pytest
 
+from kestrel_sovereign.storage import graph_edge_order
 from kestrel_sovereign.storage.graph_edge_order import (
-    EDGE_ORDER_BACKFILL_MARKER,
     EDGE_ORDER_NAME_PREFIX,
+    EDGE_ORDER_VERSION,
     _holds_encoded_surrogate_sql,
+    edge_order_backfill_marker,
     edge_order_derived_sql,
     edge_order_mechanism,
 )
 
+_BACKENDS = ("sqlite", "postgres")
 
-def test_the_mechanism_is_named_by_backend_and_role_alone():
-    """No library version, fingerprint or other input reaches a name or the marker.
 
-    A database file opened by one SQLite library and then another therefore
-    finds the objects and the marker it expects, and runs one rule (P3 of the
-    #4283 self-review).
+def test_the_mechanism_is_named_by_version_and_role_alone():
+    """Version 1's exact names: prefix, version, role, and nothing else.
+
+    No library version or boot-time fingerprint reaches a name or the marker,
+    so a database file opened by one SQLite library and then another finds
+    the objects and the marker it expects (P3 of the #4283 self-review). The
+    version is a constant of the build (rv-4283-4).
     """
-    sqlite_objects = edge_order_mechanism("sqlite")
-    assert [(o.kind, o.name) for o in sqlite_objects] == [
-        ("trigger", f"{EDGE_ORDER_NAME_PREFIX}insert"),
-        ("trigger", f"{EDGE_ORDER_NAME_PREFIX}update"),
+    assert EDGE_ORDER_VERSION == 1
+    assert [(o.kind, o.name) for o in edge_order_mechanism("sqlite")] == [
+        ("trigger", "graph_edges_recorded_at_v1_insert"),
+        ("trigger", "graph_edges_recorded_at_v1_update"),
     ]
     assert [(o.kind, o.name) for o in edge_order_mechanism("postgres")] == [
-        ("function", f"{EDGE_ORDER_NAME_PREFIX}value"),
-        ("function", f"{EDGE_ORDER_NAME_PREFIX}stamp"),
-        ("trigger", f"{EDGE_ORDER_NAME_PREFIX}stamp"),
+        ("function", "graph_edges_recorded_at_v1_value"),
+        ("function", "graph_edges_recorded_at_v1_stamp"),
+        ("trigger", "graph_edges_recorded_at_v1_stamp"),
     ]
-    assert EDGE_ORDER_BACKFILL_MARKER == "graph_edges_recorded_at_backfill_4283"
+    assert edge_order_backfill_marker() == "graph_edges_recorded_at_v1_backfill"
     assert list(inspect.signature(edge_order_mechanism).parameters) == ["backend_type"]
     assert list(inspect.signature(edge_order_derived_sql).parameters) == [
         "backend_type", "document",
     ]
+    assert list(inspect.signature(edge_order_backfill_marker).parameters) == []
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_every_name_and_the_marker_follow_the_version(backend, monkeypatch):
+    """A bumped version renames every object and the marker, and nothing else.
+
+    Read when each name is made, so a later version's objects and marker can
+    never be mistaken for this one's, and a walker of one version can only
+    mark its own version done (rv-4283-4).
+    """
+    def names():
+        return [o.name for o in edge_order_mechanism(backend)] + [
+            edge_order_backfill_marker()
+        ]
+
+    current = names()
+    assert all(name.startswith(f"{EDGE_ORDER_NAME_PREFIX}v1_") for name in current)
+    monkeypatch.setattr(graph_edge_order, "EDGE_ORDER_VERSION", 2)
+    bumped = names()
+    assert bumped == [
+        name.replace(f"{EDGE_ORDER_NAME_PREFIX}v1_", f"{EDGE_ORDER_NAME_PREFIX}v2_", 1)
+        for name in current
+    ]
+    assert not set(bumped) & set(current)
+
+
+def _rendering(backend: str) -> str:
+    """Everything the mechanism renders for ``backend``, in one text.
+
+    Each object's kind, role, name, arguments and DDL; the backfill's value
+    SQL; and the marker.
+    """
+    lines = [
+        f"marker {edge_order_backfill_marker()}",
+        f"backfill {edge_order_derived_sql(backend, 'properties')}",
+    ]
+    for obj in edge_order_mechanism(backend):
+        lines.append(f"{obj.kind} {obj.role} {obj.name}({obj.arguments}) {obj.ddl}")
+    return "\n".join(lines)
+
+
+#: The SHA-256 of :func:`_rendering`, by ``EDGE_ORDER_VERSION`` and backend.
+#: Boot compares objects by name alone, so a change to what is rendered must
+#: come with a new version, or a database that already runs the old DDL would
+#: keep it. When the rendering changes: bump ``EDGE_ORDER_VERSION`` and append
+#: that version's entry. Never edit an existing entry: a database somewhere
+#: runs exactly that version's DDL.
+RENDERED_SHA256 = {
+    1: {
+        "sqlite": "a641724b09f3481ddc0b5f08c7c893ce89cb70623d04faa085307bf1b7126dc8",
+        "postgres": "d184173ac1fc1598132fdefd5d557b73d85396dd836a392e461f466c3fb181d9",
+    },
+}
+
+
+def test_every_version_up_to_the_current_one_is_pinned():
+    """The pins are the versions' history: one entry per version, none skipped."""
+    assert sorted(RENDERED_SHA256) == list(range(1, EDGE_ORDER_VERSION + 1)), (
+        f"EDGE_ORDER_VERSION is {EDGE_ORDER_VERSION}: pin every version up to it, "
+        "appending the new version's entry"
+    )
+    assert all(set(pins) == set(_BACKENDS) for pins in RENDERED_SHA256.values())
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_the_rendered_ddl_is_pinned_to_its_version(backend):
+    """A change to the rendered DDL without a new version fails here (rv-4283-4)."""
+    digest = hashlib.sha256(_rendering(backend).encode("utf-8")).hexdigest()
+    pinned = RENDERED_SHA256.get(EDGE_ORDER_VERSION, {}).get(backend)
+    assert digest == pinned, (
+        f"the {backend} rendering of edge order version {EDGE_ORDER_VERSION} "
+        f"hashes to {digest}, but that version is pinned to {pinned}. A changed "
+        "rule or DDL needs a new version: bump EDGE_ORDER_VERSION in "
+        "kestrel_sovereign/storage/graph_edge_order.py and append its entry "
+        "to RENDERED_SHA256; do not edit an existing entry."
+    )
 
 
 def test_the_rendering_ignores_the_sqlite_library(monkeypatch):

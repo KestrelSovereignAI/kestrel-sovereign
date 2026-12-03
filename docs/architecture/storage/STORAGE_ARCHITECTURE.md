@@ -400,9 +400,23 @@ DDL live in `kestrel_sovereign.storage.graph_edge_order`.
 **The database fills the column.** Triggers derive it on every insert and on
 every update that names `properties` or `recorded_at`. On PostgreSQL this is a
 `BEFORE` trigger; on SQLite, an `AFTER INSERT` trigger and an
-`AFTER UPDATE OF properties, recorded_at` trigger. A value a writer supplies is
-replaced by the derived one. No writer sets the column, so the identity
-importer, the continuity verifier and raw SQL are covered as the store is.
+`AFTER UPDATE OF properties, recorded_at` trigger. No writer sets the column,
+so the identity importer, the continuity verifier and raw SQL are covered as
+the store is. Once the writing statement has finished, the row holds the
+derived value, whatever value the writer supplied. When the statement itself
+sees it differs by backend:
+
+- On PostgreSQL the `BEFORE` trigger sets the value before the row is
+  written, so the statement sees the derived value: `RETURNING recorded_at`
+  reports it.
+- SQLite cannot assign a row in a `BEFORE` trigger, so the `AFTER` trigger
+  corrects the row once it is written, and the writing statement does not see
+  the correction: `RETURNING recorded_at` reports the value the statement
+  wrote, not the derived one: the writer's own value; for an `INSERT` that
+  does not name the column, its default, NULL; for an `UPDATE` that does not
+  name it, the previous value. Read the row again after the statement to see
+  the derived value.
+
 The table now has five columns, so a positional
 `INSERT INTO graph_edges VALUES (?, ?, ?, ?)` fails: name the columns.
 
@@ -440,21 +454,29 @@ numbers, so what a writer using `json.dumps` produces is read back without
 error. It raises, as it did before #4283, on a document `json` does not read:
 text that is not JSON, the other JSON5 forms, a raw control character in a
 string, a leading byte-order mark, and nesting past the interpreter's
-recursion limit (measured: 1501 levels raise on Python 3.11.1 and read on
-3.14.2).
+recursion limit (measured: an object 1001 levels deep raises on Python
+3.11.14, and reads on 3.12.12, 3.13.11 and 3.14.2).
 
-The documents each backend refuses:
+The documents each backend refuses. Where only one backend refuses a
+document, the edge orders as unstamped on that backend and by its stamp on
+the other. No write raises on either backend. No read raises either, except
+where Python's `json` cannot decode the properties, as above: on Python 3.11
+that includes the nesting-depth class. Each of those four classes (the
+escaped NUL, the lone surrogate elsewhere in the document, `1e999999` and the
+nesting depth) has a test on both backends,
+`test_a_class_one_backend_refuses_orders_as_unstamped_there` in
+`tests/integration/test_graph_edge_order_backends.py`:
 
 | Document | SQLite | PostgreSQL |
 |---|---|---|
 | Not JSON: truncated, empty, a syntax error, a leading byte-order mark | refused | refused |
 | JSON5: `NaN`, `Infinity` and `-Infinity` (what `json.dumps` writes for a float that is not finite), unquoted or single-quoted keys, trailing commas, comments, hex numbers, a leading `+` or `.`, a trailing `.`, leading zeros, `\x` escapes | refused | refused |
 | A raw control character (tab, newline, U+0001 measured) inside a string | refused | refused |
-| An escaped NUL (`\u0000`) anywhere in the document | accepted | refused |
+| An escaped NUL (`\u0000`) anywhere in the document | accepted | refused: the edge is unstamped on PostgreSQL only |
 | An escaped lone surrogate (`\ud800`) in the `recorded_at` string | accepted; the stamp is NULL | refused |
-| An escaped lone surrogate anywhere else in the document | accepted | refused |
-| A number beyond the range of PostgreSQL's `numeric` (`1e999999`) | accepted | refused |
-| More than 1000 levels deep, counting the outer object | refused on 3.45.1 and later; up to 2000 levels accepted on 3.40.0 and earlier (3.41 to 3.44 not measured) | accepted (measured to 5000 on PostgreSQL 16); refused past the server's stack depth limit (100000 levels measured) |
+| An escaped lone surrogate anywhere else in the document | accepted | refused: the edge is unstamped on PostgreSQL only |
+| A number beyond the range of PostgreSQL's `numeric` (`1e999999`) | accepted | refused: the edge is unstamped on PostgreSQL only |
+| More than 1000 levels deep, counting the outer object | refused on 3.45.1 and later: the edge is unstamped on SQLite only; up to 2000 levels accepted on 3.40.0 and earlier (3.41 to 3.44 not measured) | accepted (measured to 5000 on PostgreSQL 16); refused past the server's stack depth limit (100000 levels measured), where both backends refuse |
 | A document over `jsonb`'s size limits | not measured | refused by the error class the trigger catches; not measured |
 | A BLOB holding JSON text | accepted, read as that text | does not apply |
 | A BLOB holding SQLite's binary JSONB | refused (measured on 3.45.1 and 3.50.4) | does not apply |
@@ -489,15 +511,42 @@ write `{}`, NULL, or copy an existing edge's properties. The project declares
 no minimum SQLite version. Conversation writes use `RETURNING`
 unconditionally, so 3.35.0 is the effective floor.
 
-**Migration.** `AsyncDatabase.ensure_graph_edge_order` adds the column and its
-triggers in one `migration_lock` transaction. It then backfills existing edges
-in batches, each batch its own transaction, under the marker
-`graph_edges_recorded_at_backfill_4283`, and builds the index through
-`ensure_index`. A trigger or function carrying the `graph_edges_recorded_at_`
-prefix that is not the mechanism's own is retired. A boot that has to change
-the set of triggers clears the marker in the same transaction, so the backfill
-derives every edge again: rows written while the set was wrong may hold a value
-the rule does not give.
+**Versioned names.** Every trigger and function of the mechanism, and its
+backfill marker, is named `graph_edges_recorded_at_v<N>_<role>`: version 1's
+SQLite triggers are `graph_edges_recorded_at_v1_insert` and
+`graph_edges_recorded_at_v1_update`, its PostgreSQL value function, trigger
+function and trigger `graph_edges_recorded_at_v1_value`,
+`graph_edges_recorded_at_v1_stamp` and `graph_edges_recorded_at_v1_stamp`, and
+its marker `graph_edges_recorded_at_v1_backfill`. `N` is
+`EDGE_ORDER_VERSION`, a constant of the build rather than a fingerprint
+computed at boot. `tests/unit/test_graph_edge_order.py` pins a hash of each
+backend's rendered DDL to it and fails when the DDL changes and the version
+does not, so a change to the rule renames every object and the marker. Boot
+still compares the installed objects with the build's by name.
+
+**Migration.** `AsyncDatabase.ensure_graph_edge_order` adds the column and
+this version's triggers in one `migration_lock` transaction. It then backfills
+existing edges in batches, each batch its own transaction, under this
+version's marker, and builds the index through `ensure_index`. Every trigger,
+function and `schema_backfills` marker carrying the `graph_edges_recorded_at_`
+prefix that is not this version's is retired in the transaction that installs
+this version's objects. So an upgrade from version 1 to version 2 drops
+version 1's triggers, functions and marker in the same transaction that
+creates version 2's, and version 1's triggers never fire beside version 2's. A
+boot that has to change the set of triggers also clears its own version's
+marker in that transaction, so the backfill derives every edge again: rows
+written while the set was wrong may hold a value the rule does not give.
+
+The marker carries the version, so a version 1 walker still running when
+version 2 installs can only mark version 1 done, which version 2 never reads.
+On SQLite its later writes are re-derived by version 2's triggers, which also
+fire on an update of `recorded_at`. On PostgreSQL its next batch that reads
+any edges calls version 1's value function, which version 2's install
+dropped, and raises; a final batch that reads none calls nothing and marks
+version 1 done.
+Version 2's own walk derives every edge. A database is meant to be upgraded by one build
+at a time: booting an older build again retires the newer version's objects
+as foreign and derives every edge under the older rule.
 
 ### Reporting a pending #4257 ownership repair
 

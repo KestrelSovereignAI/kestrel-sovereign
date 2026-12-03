@@ -952,9 +952,11 @@ class EdgePagePosition:
     ``source_id``. The target and label fix every key column of an edge but
     its source, so a position is the last edge's ``(stamp, source_id)`` and
     the next page starts strictly after it: while the edges do not change,
-    every edge is read exactly once (#4260). An edge whose stamp changes
-    between two pages can be read on both or on neither, as with any keyset
-    read; one page never returns an edge twice.
+    every edge is read exactly once (#4260). As with any keyset read, an edge
+    whose stamp changes while the edges are paged can be read twice or not at
+    all, whether the change falls between two pages or between the two
+    statements of one page (:meth:`AsyncGraphStore.query_in_edges` says
+    which). One page never returns an edge twice.
     """
 
     stamp: Optional[str]
@@ -2684,10 +2686,36 @@ class AsyncGraphStore:
         stops after ``limit`` entries (clamped to 1-10000), with no sort,
         however many edges the target has (#4283), and it binds a fixed
         handful of parameters (#4260). Each statement's predicate is a range
-        the index can seek to: the rest of the stamped edges, then, once they
-        run out, the unstamped ones, so a page that crosses from the one to
-        the other runs two statements. It is scoped by the edge owner table,
-        as :meth:`get_edges` is.
+        the index can seek to. The first page reads its range in one
+        statement. A page past a stamped edge reads the rest of the stamped
+        edges, then, once they run out, the unstamped ones from the first, so
+        when it crosses from the one to the other it runs two statements. It
+        is scoped by the edge owner table, as :meth:`get_edges` is.
+
+        **A stamp that changes while edges are paged.** While the edges do
+        not change, every edge is read exactly once. As with any keyset read,
+        an edge whose stamp changes can be read twice or not at all, whether
+        the change falls between two pages or between the two statements of
+        one page, which read at two moments:
+
+        - Between pages: an edge already read whose new place is past the
+          position is read again; an edge not yet read whose new place is
+          before the position is never read. An edge whose place stays on the
+          same side of the position is read once.
+        - Within one page, an edge that loses its stamp after the first
+          statement ran is among the unstamped edges the second reads. If the
+          first statement returned it, it is dropped there, so the page holds
+          it once; if an earlier page returned it, it is read again, on this
+          page or, past this page's limit, on a later one.
+        - Within one page, an edge that gains a stamp after the first statement
+          ran is in neither statement's range, so this page does not return
+          it. A later page returns it only when this page ended on a stamped
+          edge (its second statement returned nothing new) and the new stamp
+          orders after that edge; past an unstamped edge, every later page
+          reads only unstamped edges.
+        - A stamp that changes to another stamp after the first statement ran
+          touches no range the second statement reads; it affects later pages
+          as a change between pages does.
 
         ``order_property`` must be :data:`EDGE_ORDER_PROPERTY`: it is the
         order a caller's positions are cut in, and the only one this read

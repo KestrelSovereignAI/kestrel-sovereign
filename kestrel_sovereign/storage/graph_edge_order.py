@@ -14,8 +14,14 @@ and ``UPDATE``, the continuity verifier's migration record, and raw SQL. A
 column every writer had to fill would be wrong wherever one forgot, and a
 test listing the known writers cannot catch an unknown one. So triggers
 derive it on every insert, and on every update that names ``properties`` or
-``recorded_at``: a value a writer supplies is replaced by the derived one, and
-no writer can skip the derivation (rv-4283-1, rv-4283-2).
+``recorded_at``, and no writer can skip the derivation (rv-4283-1, rv-4283-2).
+Once the writing statement has finished, the row holds the derived value,
+whatever value a writer supplied. On PostgreSQL a ``BEFORE`` trigger sets it
+before the row is written, so the statement itself sees it too (a
+``RETURNING`` clause reports it). SQLite cannot assign a row in a ``BEFORE``
+trigger, so an ``AFTER`` trigger corrects the row once it is written: the
+statement that wrote it does not see the correction, and its ``RETURNING``
+clause reports the value the statement wrote.
 
 **One rule** (C1): the column is the string value of ``properties.recorded_at``.
 Anything else is NULL: a missing key, a value that is not a string, NULL
@@ -63,12 +69,24 @@ functions differ: two classes of document, which the storage document names
 (``json_valid``'s nesting limit, and ``json_extract`` on a string holding an
 escaped NUL).
 
-**How the objects are kept current.** Boot checks the mechanism's objects by
-name. Any object carrying :data:`EDGE_ORDER_NAME_PREFIX` that is not one of
-them is retired, and a boot that changes the set of triggers derives every
-edge again. So a later change to the rule renames the triggers (and, on
-PostgreSQL, the functions): the old objects are then retired and every edge
-is derived under the new rule.
+**Versioned names.** Every object of the mechanism (each trigger, and on
+PostgreSQL each function) and its backfill marker is named
+:data:`EDGE_ORDER_NAME_PREFIX`, then ``v`` and :data:`EDGE_ORDER_VERSION`, then
+its role (rv-4283-4). The version is a constant of the build, not a
+fingerprint computed at boot: ``tests/unit/test_graph_edge_order.py`` pins a
+hash of what each backend renders to it, and fails when the rendering changes
+and the version does not. A change to the rule therefore renames every object
+and the marker.
+
+**How the objects are kept current.** Boot compares the installed objects and
+markers with this build's by name, and changes nothing when they match. Any
+trigger, function or ``schema_backfills`` marker carrying the prefix that is
+not this build's is retired, in the transaction that installs this build's
+objects, so another version's triggers never fire beside these. A boot that
+changes the set of triggers clears the marker too, so every edge is derived
+again under the installed rule. Because the marker carries the version, a
+walker of another version finishing after this version's install marks its
+own version done, never this one.
 
 **A page position is the column, read back.** The read never derives a stamp
 again in Python: a second implementation of the rule would disagree with the
@@ -93,18 +111,22 @@ EDGE_ORDER_COLUMN = EDGE_ORDER_PROPERTY
 #: The table the column, its triggers and its index live on.
 EDGE_TABLE = "graph_edges"
 
-#: Every trigger (and, on PostgreSQL, every function) of the mechanism is
-#: named with this prefix, then its role. An object with the prefix that is
-#: not one of these is not this mechanism's current object, and boot retires
-#: it.
+#: Every trigger (and, on PostgreSQL, every function) of the mechanism and
+#: its backfill marker is named with this prefix, then the version, then its
+#: role. A trigger, function or marker with the prefix that is not one of this
+#: build's is not current, and boot retires it.
 EDGE_ORDER_NAME_PREFIX = "graph_edges_recorded_at_"
 
-#: The ``migration_lock`` the column and its triggers are installed under.
-EDGE_ORDER_MECHANISM_LOCK = "graph_edges_recorded_at_4283"
+#: The version of everything the mechanism renders: the trigger and function
+#: DDL, the backfill's value SQL and the marker. It is in every object's name
+#: and in the marker's. Bump it with any change to what is rendered; a test
+#: pins a hash of each backend's rendering to it (rv-4283-4).
+EDGE_ORDER_VERSION = 1
 
-#: The ``schema_backfills`` marker of the backfill, and the ``migration_lock``
-#: each of its batches holds.
-EDGE_ORDER_BACKFILL_MARKER = "graph_edges_recorded_at_backfill_4283"
+#: The ``migration_lock`` the column and its triggers are installed under.
+#: Deliberately not versioned: it is what serializes one version's install
+#: against another's.
+EDGE_ORDER_MECHANISM_LOCK = "graph_edges_recorded_at_4283"
 
 #: The index family that serves the read; ``ensure_index`` appends the
 #: fingerprint of its definition, as it does for every index it creates.
@@ -149,7 +171,21 @@ def _require_backend(backend_type: str) -> None:
 
 
 def _name(role: str) -> str:
-    return f"{EDGE_ORDER_NAME_PREFIX}{role}"
+    """The name of this version's object (or marker) with ``role``.
+
+    The version is read when the name is made, not when the module is
+    imported, so every name follows :data:`EDGE_ORDER_VERSION`.
+    """
+    return f"{EDGE_ORDER_NAME_PREFIX}v{EDGE_ORDER_VERSION}_{role}"
+
+
+def edge_order_backfill_marker() -> str:
+    """This version's ``schema_backfills`` marker, and the lock its batches hold.
+
+    It carries the version, so a walker of one version can only ever mark
+    that version's backfill done (rv-4283-4).
+    """
+    return _name("backfill")
 
 
 def _holds_encoded_surrogate_sql(value: str) -> str:
@@ -310,14 +346,15 @@ def edge_order_index_columns(backend_type: str) -> str:
 
 __all__ = [
     "EDGE_ORDER_BACKFILL_BATCH",
-    "EDGE_ORDER_BACKFILL_MARKER",
     "EDGE_ORDER_COLUMN",
     "EDGE_ORDER_INDEX",
     "EDGE_ORDER_MECHANISM_LOCK",
     "EDGE_ORDER_NAME_PREFIX",
     "EDGE_ORDER_PROPERTY",
+    "EDGE_ORDER_VERSION",
     "EDGE_TABLE",
     "EdgeOrderObject",
+    "edge_order_backfill_marker",
     "edge_order_by_sql",
     "edge_order_derived_sql",
     "edge_order_index_columns",

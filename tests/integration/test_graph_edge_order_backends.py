@@ -15,8 +15,10 @@ batches; C5, the read is an index walk with no sort.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+import sys
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -40,11 +42,13 @@ from kestrel_sovereign.storage.async_graph_store import (
     GraphNode,
     InEdge,
 )
+from kestrel_sovereign.storage.db.interface import QueryError, TransactionError
 from kestrel_sovereign.storage.graph_edge_order import (
-    EDGE_ORDER_BACKFILL_MARKER,
     EDGE_ORDER_INDEX,
+    EDGE_ORDER_MECHANISM_LOCK,
     EDGE_ORDER_NAME_PREFIX,
     EDGE_ORDER_PROPERTY,
+    edge_order_backfill_marker,
     edge_order_mechanism,
 )
 from tests.utils.postgres_schema import (
@@ -407,6 +411,43 @@ async def test_every_writer_ends_with_the_derived_stamp(db):
     assert await _stamp(db, "forged") == "2026-04-02"
 
 
+async def test_only_postgresql_shows_the_derived_value_to_the_writing_statement(db):
+    """Where the derived value is visible to the statement that wrote the row.
+
+    On PostgreSQL the ``BEFORE`` trigger sets it before the row is written, so
+    ``RETURNING`` reports it. On SQLite the ``AFTER`` trigger corrects the row
+    once it is written, so ``RETURNING`` reports what the statement wrote: the
+    writer's own value; for an INSERT that does not name the column, its
+    default, NULL; for an UPDATE that does not name it, the previous value. On
+    both, the row holds the derived value once the statement has finished
+    (``STORAGE_ARCHITECTURE.md``).
+    """
+    postgres = db.backend_type == "postgres"
+    async with db.transaction():
+        inserted = await db.fetchone(
+            "INSERT INTO graph_edges (source_id, target_id, label, properties, recorded_at) "
+            "VALUES (?, ?, ?, ?, ?) RETURNING recorded_at",
+            ("returning", TARGET, LABEL, json.dumps({"recorded_at": "2026-08-01"}), "forged"),
+        )
+    assert inserted[0] == ("2026-08-01" if postgres else "forged")
+    assert await _stamp(db, "returning") == "2026-08-01"
+    async with db.transaction():
+        updated = await db.fetchone(
+            "UPDATE graph_edges SET properties = ? WHERE source_id = ? RETURNING recorded_at",
+            (json.dumps({"recorded_at": "2026-08-02"}), "returning"),
+        )
+    assert updated[0] == ("2026-08-02" if postgres else "2026-08-01")
+    assert await _stamp(db, "returning") == "2026-08-02"
+    async with db.transaction():
+        unnamed = await db.fetchone(
+            "INSERT INTO graph_edges (source_id, target_id, label, properties) "
+            "VALUES (?, ?, ?, ?) RETURNING recorded_at",
+            ("unnamed", TARGET, LABEL, json.dumps({"recorded_at": "2026-08-03"})),
+        )
+    assert unnamed[0] == ("2026-08-03" if postgres else None)
+    assert await _stamp(db, "unnamed") == "2026-08-03"
+
+
 def _python_order(edges):
     """The read's order, computed in Python: a non-string stamp is absent."""
 
@@ -469,7 +510,7 @@ async def test_an_upgrade_derives_existing_edges_in_batches(location, monkeypatc
         "INSERT INTO graph_edges (source_id, target_id, label, properties) VALUES (?, ?, ?, ?)",
         [(source, TARGET, LABEL, properties) for source, properties in existing],
     )
-    marker = EDGE_ORDER_BACKFILL_MARKER
+    marker = edge_order_backfill_marker()
     await old.close()
 
     monkeypatch.setattr(graph_edge_order, "EDGE_ORDER_BACKFILL_BATCH", 3)
@@ -564,10 +605,26 @@ async def _overloads(db, name):
     return row[0]
 
 
-async def _marker_present(db):
+async def _marker_present(db, marker=None):
     return await db.fetchone(
-        "SELECT 1 FROM schema_backfills WHERE name = ?", (EDGE_ORDER_BACKFILL_MARKER,)
+        "SELECT 1 FROM schema_backfills WHERE name = ?",
+        (marker or edge_order_backfill_marker(),),
     ) is not None
+
+
+async def _markers(db):
+    """Every ``schema_backfills`` marker carrying the mechanism's prefix."""
+    rows = await db.fetchall("SELECT name FROM schema_backfills")
+    return {row[0] for row in rows if row[0].startswith(EDGE_ORDER_NAME_PREFIX)}
+
+
+def _own_function(db, role):
+    """The name of the mechanism's own PostgreSQL function with ``role``."""
+    (name,) = [
+        obj.name for obj in edge_order_mechanism(db.backend_type)
+        if obj.kind == "function" and obj.role == role
+    ]
+    return name
 
 
 async def test_edges_written_while_the_triggers_were_wrong_are_derived_again(db):
@@ -606,10 +663,10 @@ async def test_edges_written_while_the_triggers_were_wrong_are_derived_again(db)
         )
         # An overload of the mechanism's own function name is foreign too.
         await db.execute(
-            f"CREATE FUNCTION {EDGE_ORDER_NAME_PREFIX}value(document jsonb) "
+            f"CREATE FUNCTION {_own_function(db, 'value')}(document jsonb) "
             "RETURNS text LANGUAGE sql AS $s$ SELECT 'stale' $s$"
         )
-        assert await _overloads(db, f"{EDGE_ORDER_NAME_PREFIX}value") == 2
+        assert await _overloads(db, _own_function(db, "value")) == 2
         await db.execute(
             f"CREATE TRIGGER {foreign} BEFORE INSERT OR UPDATE ON graph_edges "
             f"FOR EACH ROW EXECUTE FUNCTION {foreign}()"
@@ -632,7 +689,7 @@ async def test_edges_written_while_the_triggers_were_wrong_are_derived_again(db)
 
     assert await _installed(db) == _wanted(db)
     if db.backend_type == "postgres":
-        assert await _overloads(db, f"{EDGE_ORDER_NAME_PREFIX}value") == 1
+        assert await _overloads(db, _own_function(db, "value")) == 1
         assert await _overloads(db, f"{EDGE_ORDER_NAME_PREFIX}extra") == 0
     assert await _marker_present(db)
     assert await _stamp(db, "unmaintained") == "2026-05-01"
@@ -682,8 +739,358 @@ async def test_a_foreign_trigger_alone_changes_the_set_and_derives_again(db, mon
     monkeypatch.setattr(AsyncDatabase, "migration_lock", original_lock)
 
     assert await _installed(db) == _wanted(db)
-    assert EDGE_ORDER_BACKFILL_MARKER in taken, taken
+    assert edge_order_backfill_marker() in taken, taken
     assert await _marker_present(db)
+
+
+async def test_a_foreign_marker_alone_is_retired_and_nothing_walked_again(db, monkeypatch):
+    """A marker carrying the prefix that is not this version's is retired.
+
+    One a walker of another version wrote after this version installed is
+    the case: the boot retires it in the mechanism's transaction. The trigger
+    set did not change, so this version's marker stays and no edge is walked
+    again.
+    """
+    marker = edge_order_backfill_marker()
+    await db.execute(
+        "INSERT INTO graph_edges (source_id, target_id, label, properties) VALUES (?, ?, ?, ?)",
+        ("e01", TARGET, LABEL, json.dumps({"recorded_at": "2026-07-01"})),
+    )
+    stray = f"{EDGE_ORDER_NAME_PREFIX}v0_backfill"
+    await db._mark_backfill_completed(stray)
+    assert await _markers(db) == {marker, stray}
+    taken = []
+    original_lock = AsyncDatabase.migration_lock
+
+    @asynccontextmanager
+    async def recording_lock(self, name):
+        taken.append(name)
+        async with original_lock(self, name):
+            yield
+
+    monkeypatch.setattr(AsyncDatabase, "migration_lock", recording_lock)
+    await db.ensure_graph_edge_order()
+    monkeypatch.setattr(AsyncDatabase, "migration_lock", original_lock)
+
+    assert taken == [EDGE_ORDER_MECHANISM_LOCK]
+    assert await _markers(db) == {marker}
+    assert await _installed(db) == _wanted(db)
+
+
+class _InjectedFailure(Exception):
+    """Raised inside an install transaction, to show it is all or nothing."""
+
+
+def _simulate_version_2(monkeypatch):
+    """Make this build render a version 2 whose rule differs from version 1's.
+
+    Version 2's stamp is version 1's with ``v2:`` in front, so each edge's
+    value shows which version's rule derived it. Its names and marker come
+    from the module's own naming, read after the version is bumped.
+    """
+    rule = graph_edge_order._string_stamp_sql
+
+    def version_2_rule(backend_type, document):
+        return f"('v2:' || ({rule(backend_type, document)}))"
+
+    monkeypatch.setattr(graph_edge_order, "EDGE_ORDER_VERSION", 2)
+    monkeypatch.setattr(graph_edge_order, "_string_stamp_sql", version_2_rule)
+
+
+def _version_2(stamp):
+    return None if stamp is None else f"v2:{stamp}"
+
+
+#: Existing edges for the version tests: stamped ones, and unstamped ones
+#: whose value is NULL under every version.
+VERSIONED_EDGES = [
+    (f"e{n:02d}", json.dumps({"recorded_at": f"2026-07-{n:02d}"}) if n % 4 else json.dumps({"n": n}))
+    for n in range(1, 11)
+]
+VERSION_1_STAMPS = {
+    source: json.loads(properties).get("recorded_at") for source, properties in VERSIONED_EDGES
+}
+
+
+async def _stamps(db):
+    return {
+        row[0]: row[1]
+        for row in await db.fetchall("SELECT source_id, recorded_at FROM graph_edges")
+    }
+
+
+async def _objects(db):
+    """Every trigger, function and marker carrying the mechanism's prefix."""
+    triggers, functions = await _installed(db)
+    return triggers, functions, await _markers(db)
+
+
+def _version_objects(db, *, marked=True):
+    """What :func:`_objects` reports with exactly the current version installed."""
+    triggers, functions = _wanted(db)
+    return triggers, functions, {edge_order_backfill_marker()} if marked else set()
+
+
+async def test_a_new_version_replaces_the_old_in_one_transaction(db, monkeypatch):
+    """rv-4283-4: version 2's install retires version 1 in the same transaction.
+
+    A failure at the install's last statement leaves version 1 exactly as it
+    was: nothing of version 2 exists and nothing of version 1 is gone. The
+    install that commits leaves version 2's objects and marker alone, so
+    version 1's triggers cannot fire beside version 2's, and version 2's walk
+    derives every existing edge under its own rule. An edge written or
+    updated afterwards gets version 2's value.
+    """
+    await db.execute_many(
+        "INSERT INTO graph_edges (source_id, target_id, label, properties) VALUES (?, ?, ?, ?)",
+        [(source, TARGET, LABEL, properties) for source, properties in VERSIONED_EDGES],
+    )
+    version_1 = _version_objects(db)
+    assert await _objects(db) == version_1
+    assert await _stamps(db) == VERSION_1_STAMPS
+
+    _simulate_version_2(monkeypatch)
+    version_2 = _version_objects(db)
+    assert not (version_1[0] | version_1[2]) & (version_2[0] | version_2[2])
+    original_execute = db._backend.execute
+    seen_inside = []
+
+    async def fail_at_marker_retirement(sql, *args, **kwargs):
+        if sql.startswith("DELETE FROM schema_backfills"):
+            # Read on the install's own connection, inside its transaction:
+            # version 2 exists and version 1's triggers and functions are gone.
+            seen_inside.append(await _installed(db))
+            raise _InjectedFailure(sql)
+        return await original_execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(db._backend, "execute", fail_at_marker_retirement)
+    # The install's transaction reports the failure as its own.
+    with pytest.raises(TransactionError) as raised:
+        await db.ensure_graph_edge_order()
+    monkeypatch.setattr(db._backend, "execute", original_execute)
+    assert isinstance(raised.value.__cause__, _InjectedFailure), raised.value
+    assert seen_inside == [_wanted(db)]
+    # One failure undid all of it: the install was one transaction.
+    assert await _objects(db) == version_1
+    assert await _stamps(db) == VERSION_1_STAMPS
+
+    await db.ensure_graph_edge_order()
+    assert await _objects(db) == version_2
+    assert await _stamps(db) == {
+        source: _version_2(stamp) for source, stamp in VERSION_1_STAMPS.items()
+    }
+    await db.execute(
+        "INSERT INTO graph_edges (source_id, target_id, label, properties) VALUES (?, ?, ?, ?)",
+        ("after", TARGET, LABEL, json.dumps({"recorded_at": "2026-09-01"})),
+    )
+    await db.execute(
+        "UPDATE graph_edges SET properties = ? WHERE source_id = ?",
+        (json.dumps({"recorded_at": "2026-09-02"}), "e01"),
+    )
+    assert await _stamp(db, "after") == "v2:2026-09-01"
+    assert await _stamp(db, "e01") == "v2:2026-09-02"
+
+
+@pytest.fixture
+async def postgres_location(tmp_path):
+    async with _location("postgres", tmp_path) as where:
+        yield where
+
+
+async def _lock_waiters(probe):
+    """How many sessions wait for a lock on this case's ``graph_edges``.
+
+    ``'graph_edges'::regclass`` resolves through the probe's search path, the
+    case's own schema, and the database is this one, so no other case's
+    table is counted.
+    """
+    row = await probe.fetchone(
+        "SELECT count(*) FROM pg_locks WHERE NOT granted "
+        "AND relation = 'graph_edges'::regclass "
+        "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+    )
+    return row[0]
+
+
+async def _settle(*tasks):
+    """Cancel what is still running and wait for every task to end.
+
+    For a failing case: a task held in a transaction or a walk would
+    otherwise outlive it, holding locks its schema's teardown waits for.
+    Outcomes are collected, never raised; the case's own assertion is the
+    failure.
+    """
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.native_postgres
+async def test_a_version_install_never_deadlocks_a_reader_that_then_writes(
+    postgres_location, monkeypatch
+):
+    """PostgreSQL: the install takes the table's strongest lock first.
+
+    A transaction that read ``graph_edges`` holds ``ACCESS SHARE`` on it.
+    Version 2's install creates its trigger (``SHARE ROW EXCLUSIVE``) and
+    drops version 1's (``ACCESS EXCLUSIVE``). Had it created first, it would
+    hold the one lock while waiting on the reader for the other, and the
+    reader's write would then wait on it: a deadlock, which PostgreSQL ends
+    by aborting one of them. Locking the table first, the install holds
+    nothing the reader waits for, so the reader's write goes ahead of it,
+    commits, and the install then completes.
+    """
+    db = await postgres_location.open()
+    await db.execute_many(
+        "INSERT INTO graph_edges (source_id, target_id, label, properties) VALUES (?, ?, ?, ?)",
+        [(source, TARGET, LABEL, properties) for source, properties in VERSIONED_EDGES],
+    )
+    reader = await postgres_location.open(schema_initializer=_no_schema)
+    probe = await postgres_location.open(schema_initializer=_no_schema)
+    has_read, write = asyncio.Event(), asyncio.Event()
+
+    async def read_then_write():
+        async with reader.transaction():
+            await reader.fetchall("SELECT source_id FROM graph_edges")
+            has_read.set()
+            await write.wait()
+            await reader.execute(
+                "UPDATE graph_edges SET properties = ? WHERE source_id = ?",
+                (json.dumps({"recorded_at": "2026-09-03"}), "e01"),
+            )
+
+    reading = asyncio.create_task(read_then_write())
+    installing = None
+    try:
+        await asyncio.wait_for(has_read.wait(), timeout=30)
+        _simulate_version_2(monkeypatch)
+        installing = asyncio.create_task(db.ensure_graph_edge_order())
+        for _ in range(600):
+            if await _lock_waiters(probe):
+                break
+            await asyncio.sleep(0.05)
+        # The install waits for the reader, which still holds its read lock.
+        assert await _lock_waiters(probe) == 1
+        write.set()
+        await asyncio.wait_for(reading, timeout=30)
+        await asyncio.wait_for(installing, timeout=30)
+    finally:
+        write.set()
+        await _settle(*(task for task in (reading, installing) if task is not None))
+
+    assert await _objects(db) == _version_objects(db)
+    # The reader's write committed under version 1's trigger; version 2's
+    # walk then derived it again.
+    assert await _stamp(db, "e01") == "v2:2026-09-03"
+
+
+class _Hold:
+    """Holds one database's backfill walk before its ``at``-th batch."""
+
+    def __init__(self, at: int) -> None:
+        self.at = at
+        self.batches = 0
+        self.reached = asyncio.Event()
+        self.release = asyncio.Event()
+
+
+async def test_an_older_walker_finishing_after_a_new_install_does_not_mark_it_done(
+    location, monkeypatch
+):
+    """Nellie's race (PR #4350): version 1's walker finishes after version 2 installs.
+
+    Version 1's boot walks the existing edges three at a time and is held
+    before its second batch, its first batch derived under version 1's rule.
+    Version 2 then installs and is held before its walk's first batch, which
+    reads the marker again under its lock, as every batch does. Version 1's
+    walker resumes and finishes. Had the versions shared a marker, it would
+    mark the backfill done, version 2's first batch would find it and stop,
+    and the edges of version 1's first batch would keep version 1's values for
+    good.
+
+    Version 1 can only mark version 1 done. On SQLite it finishes: its later
+    writes are re-derived by version 2's triggers, and it marks version 1. On
+    PostgreSQL its next batch calls version 1's value function, which version
+    2's install dropped, and raises. Either way version 2's walk derives
+    every edge, and the next boot retires a version 1 marker written after the
+    install.
+    """
+    old = await location.open(schema_initializer=_pre_4283_schema)
+    await old.execute_many(
+        "INSERT INTO graph_edges (source_id, target_id, label, properties) VALUES (?, ?, ?, ?)",
+        [(source, TARGET, LABEL, properties) for source, properties in VERSIONED_EDGES],
+    )
+    await old.close()
+    monkeypatch.setattr(graph_edge_order, "EDGE_ORDER_BACKFILL_BATCH", 3)
+    version_1_marker = edge_order_backfill_marker()
+    first_batch = [source for source, _ in VERSIONED_EDGES[:3]]
+
+    # Each database is held in its walk, told apart by the order in which
+    # they first walk; the walk's lock is the marker, whatever it is named.
+    holds = [_Hold(at=2), _Hold(at=1)]
+    version_1_hold, version_2_hold = holds
+    walking = {}
+    original_lock = AsyncDatabase.migration_lock
+
+    @asynccontextmanager
+    async def holding_lock(self, name):
+        if name.startswith(EDGE_ORDER_NAME_PREFIX) and name != EDGE_ORDER_MECHANISM_LOCK:
+            hold = walking.get(id(self))
+            if hold is None:
+                hold = walking[id(self)] = holds.pop(0)
+            hold.batches += 1
+            if hold.batches == hold.at:
+                hold.reached.set()
+                await hold.release.wait()
+        async with original_lock(self, name):
+            yield
+
+    monkeypatch.setattr(AsyncDatabase, "migration_lock", holding_lock)
+    tasks = [asyncio.create_task(location.open())]
+    version_1 = tasks[0]
+    try:
+        await asyncio.wait_for(version_1_hold.reached.wait(), timeout=60)
+        probe = await location.open(schema_initializer=_no_schema)
+        held_at = await _stamps(probe)
+        assert {source: held_at[source] for source in first_batch} == {
+            source: VERSION_1_STAMPS[source] for source in first_batch
+        }
+        assert all(held_at[source] is None for source, _ in VERSIONED_EDGES[3:])
+
+        _simulate_version_2(monkeypatch)
+        tasks.append(asyncio.create_task(location.open()))
+        version_2 = tasks[1]
+        await asyncio.wait_for(version_2_hold.reached.wait(), timeout=60)
+        assert await _objects(probe) == _version_objects(probe, marked=False)
+
+        version_1_hold.release.set()
+        if location.backend == "sqlite":
+            await asyncio.wait_for(version_1, timeout=60)
+            assert await _markers(probe) == {version_1_marker}
+        else:
+            with pytest.raises(TransactionError, match="does not exist") as raised:
+                await asyncio.wait_for(version_1, timeout=60)
+            assert isinstance(raised.value.__cause__, QueryError), raised.value
+            assert await _markers(probe) == set()
+        # Only version 2's walk can still correct version 1's first batch.
+        finished_at = await _stamps(probe)
+        assert {source: finished_at[source] for source in first_batch} == {
+            source: VERSION_1_STAMPS[source] for source in first_batch
+        }
+
+        version_2_hold.release.set()
+        db = await asyncio.wait_for(version_2, timeout=60)
+    finally:
+        version_1_hold.release.set()
+        version_2_hold.release.set()
+        await _settle(*tasks)
+    monkeypatch.setattr(AsyncDatabase, "migration_lock", original_lock)
+    assert await _stamps(db) == {
+        source: _version_2(stamp) for source, stamp in VERSION_1_STAMPS.items()
+    }
+    assert await _marker_present(db)
+    await db.ensure_graph_edge_order()
+    assert await _objects(db) == _version_objects(db)
 
 
 async def test_the_read_refuses_any_other_order(db):
@@ -901,6 +1308,137 @@ async def test_a_refused_document_orders_as_unstamped(db):
         assert json.dumps(edge.properties, sort_keys=True) == json.dumps(
             properties, sort_keys=True
         ), name
+    for limit in (1, 2, 3):
+        seen = await _every_page(graph, limit, len(expected))
+        assert [edge.source_id for edge in seen] == expected, limit
+
+
+#: A stamped object 1001 levels deep, counting the outer object: one past the
+#: limit of SQLite's ``json_valid`` from 3.45.1, inside PostgreSQL's.
+_NESTED_1001 = '{"recorded_at": "2026-03-01", "d": ' + "[" * 1000 + "]" * 1000 + "}"
+
+
+@dataclass(frozen=True)
+class _Divergent:
+    """A class of document one backend refuses and the other accepts.
+
+    ``refused_by`` names the backend whose JSON reader refuses it; for the
+    nesting depth that is SQLite's ``json_valid`` from 3.45.1, which this
+    library is asked (``STORAGE_ARCHITECTURE.md``).
+    """
+
+    properties: str
+    refused_by: str
+
+
+#: The four classes rv-4283-4 names. Each carries a stamp newer than any
+#: accepted edge's, so where it is refused its edge moves from first to among
+#: the unstamped edges.
+DIVERGENT_CLASSES = {
+    "escaped-nul": _Divergent(
+        '{"recorded_at": "2026-03-01", "resolved_from": "Al\\u0000ice"}', "postgres"
+    ),
+    "surrogate-elsewhere": _Divergent(
+        '{"recorded_at": "2026-03-01", "resolved_from": "Al\\ud800ice"}', "postgres"
+    ),
+    "huge-number": _Divergent('{"recorded_at": "2026-03-01", "n": 1e999999}', "postgres"),
+    "nesting-depth": _Divergent(_NESTED_1001, "sqlite"),
+}
+
+
+async def _sqlite_refuses_by_depth(db, properties):
+    """Whether this SQLite library's ``json_valid`` refuses ``properties``.
+
+    Measured: 3.45.1 and later refuse 1001 levels, 3.40.0 and earlier accept
+    up to 2000; 3.41 to 3.44 were not measured, so there the library is
+    asked and either answer is accepted.
+    """
+    version = tuple(
+        int(part)
+        for part in (await db.fetchone("SELECT sqlite_version()"))[0].split(".")[:3]
+    )
+    refused = not (await db.fetchone("SELECT json_valid(?)", (properties,)))[0]
+    if version >= (3, 45, 1):
+        assert refused, version
+    elif version <= (3, 40, 0):
+        assert not refused, version
+    return refused
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "escaped-nul",
+        "surrogate-elsewhere",
+        "huge-number",
+        # The read decodes each edge's properties with Python's json, which
+        # raises past the interpreter's recursion limit on Python 3.11, as it
+        # did before #4283 (STORAGE_ARCHITECTURE.md); 3.12 and later read it.
+        pytest.param(
+            "nesting-depth",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 12),
+                reason="Python 3.11's json cannot read 1001 levels",
+            ),
+        ),
+    ],
+)
+async def test_a_class_one_backend_refuses_orders_as_unstamped_there(db, name):
+    """rv-4283-4: each class of document only one backend refuses, on both backends.
+
+    The document is written by a raw INSERT and by a raw UPDATE of an edge
+    that was stamped; no write raises. On the backend that refuses it, both
+    edges have no stamp and order among the unstamped edges by source; on
+    the other, both carry the document's stamp and order first. The read
+    returns every edge with its properties, at limits 1, 2, 3 and 100, each
+    once, and no read raises.
+    """
+    case = DIVERGENT_CLASSES[name]
+    rows = [
+        ("divergent-inserted", case.properties),
+        ("divergent-updated", json.dumps({"recorded_at": "2026-01-03"})),
+        ("new", json.dumps({"recorded_at": "2026-01-02"})),
+        ("old", json.dumps({"recorded_at": "2026-01-01"})),
+        ("plain", json.dumps({"resolved_from": "Alice"})),
+    ]
+    await db.execute_many(
+        "INSERT INTO graph_edges (source_id, target_id, label, properties) VALUES (?, ?, ?, ?)",
+        [(source, TARGET, LABEL, properties) for source, properties in rows],
+    )
+    await db.execute(
+        "UPDATE graph_edges SET properties = ? WHERE source_id = ?",
+        (case.properties, "divergent-updated"),
+    )
+    if db.backend_type == "sqlite" and case.refused_by == "sqlite":
+        refused = await _sqlite_refuses_by_depth(db, case.properties)
+    else:
+        refused = db.backend_type == case.refused_by
+    divergent = {"divergent-inserted", "divergent-updated"}
+    want = {
+        "divergent-inserted": None if refused else "2026-03-01",
+        "divergent-updated": None if refused else "2026-03-01",
+        "new": "2026-01-02",
+        "old": "2026-01-01",
+        "plain": None,
+    }
+    assert {source: await _stamp(db, source) for source in want} == want
+    expected = (
+        ["new", "old", "divergent-inserted", "divergent-updated", "plain"]
+        if refused
+        else ["divergent-inserted", "divergent-updated", "new", "old", "plain"]
+    )
+    assert _column_order(want) == expected
+
+    graph = AsyncGraphStore(db)
+    whole = await graph.query_in_edges(
+        TARGET, LABEL, order_property=EDGE_ORDER_PROPERTY, limit=100
+    )
+    assert [edge.source_id for edge in whole] == expected
+    for edge in whole:
+        assert edge.stamp == want[edge.source_id], edge.source_id
+        document = case.properties if edge.source_id in divergent else dict(rows)[edge.source_id]
+        # As JSON text: 1e999999 reads as infinity, which json writes back.
+        assert json.dumps(edge.properties) == json.dumps(json.loads(document)), edge.source_id
     for limit in (1, 2, 3):
         seen = await _every_page(graph, limit, len(expected))
         assert [edge.source_id for edge in seen] == expected, limit

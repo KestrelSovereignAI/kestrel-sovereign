@@ -3111,39 +3111,45 @@ class AsyncDatabase:
         In the order C4 of rv-4283-1 sets, each step through the migration
         API:
 
-        1. **The column and its triggers, in one** ``migration_lock``
-           **transaction.** The column never exists without the triggers that
-           derive it, so no row is ever written to it underived. An object
-           carrying the mechanism's name prefix that is not one of its own is
-           retired in the same transaction, after the current ones exist.
+        1. **The column and this version's triggers, in one**
+           ``migration_lock`` **transaction.** The column never exists without
+           the triggers that derive it, so no row is ever written to it
+           underived. Every trigger, function and ``schema_backfills`` marker
+           that carries the mechanism's name prefix but is not this version's
+           is retired in the same transaction, after this version's objects
+           exist: a writer sees the old version or the new one, never both and
+           never neither (rv-4283-4). A boot that had to change the set of
+           triggers also clears this version's marker in that transaction,
+           because rows written while the set was wrong may hold a value the
+           rule does not give, and the backfill then derives every edge again.
         2. **The backfill, in batches** (:meth:`_backfill_graph_edge_order`).
            The triggers already derive every row written from step 1 on, so
-           the backfill only has to reach rows that existed before it. There
-           is one marker, for every library and every boot: the rule does not
-           depend on the library (rv-4283-3). A boot that had to change the
-           set of triggers clears it in the same transaction, because rows
-           written while that set was wrong may hold a value the rule does not
-           give, and the backfill then derives every edge again.
+           the backfill only has to reach rows that existed before it. Its
+           marker carries the version, so no other version's walker can mark
+           it done.
         3. **The index** that serves :meth:`AsyncGraphStore.query_in_edges`,
            built once over derived values.
 
         WHAT is installed is :mod:`kestrel_sovereign.storage.graph_edge_order`'s
-        to say; this method owns HOW. Like every step of ``_init_schema`` it
-        probes before taking any lock, so a current database pays a handful of
-        catalogue reads and nothing more.
+        to say; this method owns HOW. Objects and markers are compared by name:
+        the names carry the version, and a change to what is rendered bumps it.
+        Like every step of ``_init_schema`` it probes before taking any lock,
+        so a current database pays a handful of catalogue reads and nothing
+        more.
         """
         from .graph_edge_order import (
-            EDGE_ORDER_BACKFILL_MARKER,
             EDGE_ORDER_COLUMN,
             EDGE_ORDER_INDEX,
             EDGE_ORDER_MECHANISM_LOCK,
             EDGE_ORDER_NAME_PREFIX,
             EDGE_TABLE,
+            edge_order_backfill_marker,
             edge_order_index_columns,
             edge_order_mechanism,
         )
 
         mechanism = edge_order_mechanism(self.backend_type)
+        marker = edge_order_backfill_marker()
         wanted_triggers = {obj.name for obj in mechanism if obj.kind == "trigger"}
         wanted_functions = {
             (obj.name, obj.arguments) for obj in mechanism if obj.kind == "function"
@@ -3155,15 +3161,26 @@ class AsyncDatabase:
                 await self._function_family(EDGE_ORDER_NAME_PREFIX),
             )
 
+        async def foreign_markers() -> Set[str]:
+            return await self._backfill_marker_family(EDGE_ORDER_NAME_PREFIX) - {marker}
+
         triggers, functions = await installed()
         if (
             not await self._column_exists(EDGE_TABLE, EDGE_ORDER_COLUMN)
             or triggers != wanted_triggers
             or functions != wanted_functions
+            or await foreign_markers()
         ):
             async with self.migration_lock(EDGE_ORDER_MECHANISM_LOCK):
                 # Re-probed under the lock: a concurrent initializer may have
-                # installed all of it while this one waited.
+                # installed all of it while this one waited. The column is
+                # added first and unconditionally: on PostgreSQL ``ADD COLUMN
+                # IF NOT EXISTS`` takes the table's ACCESS EXCLUSIVE lock even
+                # when the column exists. Every later statement here then runs
+                # under the strongest lock already held, so none upgrades one.
+                # An install that took CREATE TRIGGER's lock first and DROP
+                # TRIGGER's after it would deadlock with a transaction that
+                # read the table and then writes it.
                 await self._migrate_add_column(EDGE_TABLE, EDGE_ORDER_COLUMN, "TEXT")
                 triggers, functions = await installed()
                 # Functions before the triggers that execute them, and the
@@ -3188,14 +3205,20 @@ class AsyncDatabase:
                         f"DROP FUNCTION IF EXISTS {self._quoted(name)}({arguments})"
                     )
                     logger.info("retired foreign function %s(%s) (#4283)", name, arguments)
+                retired = await foreign_markers()
                 if triggers != wanted_triggers:
+                    retired.add(marker)
+                for name in sorted(retired):
                     await self._backend.execute(
-                        "DELETE FROM schema_backfills WHERE name = ?",
-                        (EDGE_ORDER_BACKFILL_MARKER,),
+                        "DELETE FROM schema_backfills WHERE name = ?", (name,)
                     )
+                    logger.info("cleared backfill marker %s (#4283)", name)
 
         # Outside the lock deliberately: the statements have committed, so this
-        # reads what the next boot would read.
+        # reads what the next boot would read. Markers are not checked here:
+        # a walker of another version that is still running may write its own
+        # marker again, which changes nothing this version reads, and the next
+        # boot retires it.
         triggers, functions = await installed()
         if (
             not await self._column_exists(EDGE_TABLE, EDGE_ORDER_COLUMN)
@@ -3211,7 +3234,7 @@ class AsyncDatabase:
                 "current."
             )
 
-        if not await self._backfill_completed(EDGE_ORDER_BACKFILL_MARKER):
+        if not await self._backfill_completed(marker):
             await self._backfill_graph_edge_order()
         await self.ensure_index(
             EDGE_ORDER_INDEX, EDGE_TABLE, edge_order_index_columns(self.backend_type)
@@ -3224,23 +3247,37 @@ class AsyncDatabase:
         at a time, each batch its own ``migration_lock`` transaction, so no
         transaction holds the table for the whole walk and an interrupted walk
         keeps the batches it finished. The marker is written with the last
-        batch.
+        batch. A batch writes only the rows whose column differs from the
+        derived value.
 
-        A batch writes only the rows whose column differs from the derived
-        value, so concurrent walkers converge: each walks from its own start
-        and evaluates the rule again, but a range another walker already
-        derived has nothing left to write. And a walker stops at its next
-        batch once any walker has written the marker.
+        Walkers do not share their progress. Each walker that finds the marker
+        unwritten walks from the first row, and reads and evaluates every
+        batch again, whether or not another walker already derived it; only
+        the writes are skipped, since a derived row no longer differs. The
+        result converges: every walker writes the value the one rule gives,
+        and a walker stops at its next batch once any walker has written the
+        marker. (That concurrent walkers repeat the reads is a known cost,
+        tracked on its own.)
+
+        The marker, and so the lock each batch holds, carry the version. If
+        another version installs while this walker runs, this walker can only
+        mark this version done, which the other version never reads (rv-4283-4).
+        On SQLite its later writes are re-derived by the other version's
+        triggers, which also fire on an update of ``recorded_at``. On
+        PostgreSQL its next batch that reads any edges calls this version's
+        value function, which that install dropped, and raises, whether or not
+        any edge differs; a final batch that reads none calls nothing and marks
+        this version done.
         """
         from .graph_edge_order import (
             EDGE_ORDER_BACKFILL_BATCH,
-            EDGE_ORDER_BACKFILL_MARKER,
             EDGE_ORDER_COLUMN,
             EDGE_TABLE,
+            edge_order_backfill_marker,
             edge_order_derived_sql,
         )
 
-        marker = EDGE_ORDER_BACKFILL_MARKER
+        marker = edge_order_backfill_marker()
         derived = edge_order_derived_sql(self.backend_type, "properties")
         differs = "IS DISTINCT FROM" if self.backend_type == "postgres" else "IS NOT"
         key = "(source_id, target_id, label)"
@@ -3774,6 +3811,16 @@ class AsyncDatabase:
             (prefix,),
         )
         return {(row[0], row[1]) for row in (rows or [])}
+
+    async def _backfill_marker_family(self, prefix: str) -> Set[str]:
+        """Every ``schema_backfills`` marker named with ``prefix`` (#4283).
+
+        The marker table is small, so it is read whole and filtered here, for
+        the reason :meth:`_trigger_family` gives about ``LIKE`` and
+        underscores.
+        """
+        rows = await self._backend.fetch_all("SELECT name FROM schema_backfills", ())
+        return {row[0] for row in (rows or []) if str(row[0]).startswith(prefix)}
 
     async def _index_name_owner(self, name: str, table: str) -> Optional[str]:
         """Which relation already holds the index name ``name``, if any.
