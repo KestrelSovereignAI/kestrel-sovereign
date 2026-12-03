@@ -19,7 +19,7 @@ Auto-generated file-tree + per-file purpose index. Always-loaded context for the
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
 **Generated:** 2026-12-03
-**Scope:** 3991 tracked files (3063 `.py`, 404 `.md`, 524 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Scope:** 3993 tracked files (3065 `.py`, 404 `.md`, 524 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -3965,6 +3965,8 @@ Repo entry points and standard project files.
   - `class TrackedResource`; `class ResourceRegistry`; `def track_runpod(pod_id, name, cost_per_hr)`; `def track_docker(container_id, image)`; `def track_subprocess(process, name)`; `def track_tempdir(path)`; `def untrack(key)`
 - **tests/shared/rotation_ceremony.py** — Reusable, isolated post-ceremony test material.
   - `class PostCeremonyMaterial`; `class PostCeremonyTemplate`; `def build_post_ceremony_template(storage_dir)`
+- **tests/shared/session_retention.py** — Release what a test session would otherwise hold until it ends (#4355).
+  - `def clear_fastapi_classification_caches()`; `def release_reporter_statistics(config)`; `def freeze_session_setup()`; `class SessionRetention`; `def register(config)`
 - **tests/shared/sqlite_retirement.py** — Observe physical retirement of real, module-local SQLite test connections.
   - `def owned_sqlite_observers(request, monkeypatch)`
 - **tests/shared/stall_probes.py** — Deterministic stalls for the stall sampler's tests (#4321).
@@ -5360,7 +5362,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_implicit_sessions.py** — Tests for implicit session_id derivation in AsyncConversationStore.
   - `async def store()`; `class TestImplicitSessionDerivation`; `class TestSessionGapBoundary`; `class TestSessionIdRetrieval`; `class TestErrorIsolation`; `class TestSessionGapMinutesCentralized`; `class TestSearchHistorySessionScoping`
 - **tests/unit/test_import_time_home_paths.py** — Paths derived from the home directory resolve when called, not at import (#3104).
-  - `def test_each_path_follows_the_home_in_force_when_called(resolve, relative, tmp_path, monkeypatch)`; `def test_cached_context_limits_are_read_from_the_cache_file_in_force(tmp_path, monkeypatch)`; `def import_time_home_lookups(modules, names)`; `def test_no_package_module_looks_up_the_home_directory_at_import()`; `def test_the_guard_detects_every_import_time_form()`
+  - `def test_each_path_follows_the_home_in_force_when_called(resolve, relative, tmp_path, monkeypatch)`; `def test_cached_context_limits_are_read_from_the_cache_file_in_force(tmp_path, monkeypatch)`; `def package_modules()`; `def import_time_home_lookups(modules, names)`; `def test_no_package_module_looks_up_the_home_directory_at_import(package_modules)`; `def test_the_guard_detects_every_import_time_form(package_modules)`
 - **tests/unit/test_import_validation_runner.py** — Contracts for import validation timing and project-environment selection.
   - `def test_parse_collection_summary_accepts_pytest_summary_forms(summary, expected)`; `def test_collection_parser_uses_last_complete_summary_not_node_id_text()`; `def test_validate_imports_times_direct_pytest_and_pins_summary_environment(monkeypatch, capsys)`; `def test_plain_assert_collection_still_fails_on_a_broken_import(monkeypatch, tmp_path, capsys)`; `def test_validate_imports_enforces_pytest_duration_not_process_wall_time(monkeypatch)`; `def test_validate_imports_rejects_real_pytest_over_budget_summary(monkeypatch, capsys)`; `def test_validate_imports_warns_before_collection_budget(monkeypatch, capsys)`; `def test_successful_unparseable_collection_reports_parser_failure(monkeypatch, capsys)`; `…`
 - **tests/unit/test_inception_atomicity.py** — Inception must record an agent atomically with its governing edge (#2867).
@@ -6133,6 +6135,8 @@ Repo entry points and standard project files.
   - `async def store(tmp_path, sqlite_database_factory)`; `async def test_latest_row_a_wake_prompt_is_not_joined(store)`; `async def test_latest_row_the_reply_to_a_wake_is_not_joined(store)`; `async def test_a_long_chain_with_a_person_far_back_is_not_joined(store)`; `async def test_a_notice_newer_than_the_chain_does_not_vouch_for_it(store)`; `async def test_latest_row_a_person_turn_is_joined(store)`; `async def test_reply_tool_or_system_row_in_a_person_conversation_is_joined(store, trailing_role)`; `async def test_a_person_turn_after_a_wake_in_the_same_session_is_joined(store)`; `…`
 - **tests/unit/test_session_log.py** — Tests for provider-neutral Strategic Memory session-log outcomes.
   - `class TestReviewLatency`; `async def test_session_log_reports_all_prs_as_provider_neutral_outcomes()`
+- **tests/unit/test_session_retention.py** — What a finished test leaves is not kept until the session ends (#4355).
+  - `def test_this_session_releases_what_finished_tests_leave(pytestconfig)`; `def test_a_recorded_warning_does_not_keep_its_source(tmp_path, workers)`; `def test_the_report_still_reads_the_source_before_it_is_dropped(tmp_path, monkeypatch)`; `def test_fastapi_does_not_keep_a_finished_tests_dependencies(tmp_path)`; `def test_only_a_worker_releases_its_reports_and_deselected_items(tmp_path, workers, kept)`; `def test_the_import_time_census_does_not_keep_the_package_parse(tmp_path)`; `def test_session_setup_is_frozen_and_what_tests_build_is_not(tmp_path, workers)`
 - **tests/unit/test_session_training_lifecycle.py** — Deterministic race contracts for the session-backed training adapters (#2524).
   - `class FakeRemote`; `class FakeRunPodNotFound`; `class FakeManagedNotFound`; `class FakeRunPodProvider`; `class FakeManagedRunPodProvider`; `class FakeRunPodManager`; `class FakeVastSDK`; `class FakeVastManager`; `…`
 - **tests/unit/test_settlement_original_admission.py** — Original Stop generation retirement on settlement admission/publication refusal.
