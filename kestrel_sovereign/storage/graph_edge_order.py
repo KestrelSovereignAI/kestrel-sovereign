@@ -23,13 +23,14 @@ trigger, so an ``AFTER`` trigger corrects the row once it is written: the
 statement that wrote it does not see the correction, and its ``RETURNING``
 clause reports the value the statement wrote.
 
-**One rule** (C1): the column is the string value of ``properties.recorded_at``.
-Anything else is NULL: a missing key, a value that is not a string, NULL
-properties, and a document the backend refuses as JSON. The read before
-#4283 raised on a document it could not parse; the column is NULL for it
-instead, because a trigger must never fail a write that succeeds without it
-(C2). So each backend is asked whether it accepts the document before it is
-asked for the value:
+**One rule** (C1): the column is the string value of ``properties.recorded_at``
+when that string is at most :data:`EDGE_ORDER_MAX_STAMP_BYTES` (64) bytes of
+UTF-8. Anything else is NULL: a missing key, a value that is not a string, a
+longer string, NULL properties, and a document the backend refuses as JSON.
+The read before #4283 raised on a document it could not parse; the column
+is NULL for it instead, because a trigger must never fail a write that
+succeeds without it (C2). So each backend is asked whether it accepts the
+document before it is asked for the value:
 
 - PostgreSQL accepts what ``::jsonb`` parses. The cast raises on anything
   else, so the rule runs inside a plpgsql block that turns exactly those
@@ -55,6 +56,23 @@ document whose own bytes are not UTF-8, which SQLite's JSON functions do not
 check: a writer that binds ``properties`` as such bytes stores them in the
 column too. Every in-tree writer binds the text ``json.dumps`` makes, which
 escapes every character outside ASCII.
+
+**A stamp is at most 64 bytes** (rv-4283-5). The index holds the stamp, and
+a PostgreSQL btree index row is capped at 2,704 bytes: without a bound, an
+edge whose stamp is a long incompressible string would fail its write at the
+index, outside the trigger's guard, and an existing one would stop every boot
+at ``CREATE INDEX``. So a string over 64 bytes orders as unstamped, as a
+non-string does, on both backends. Exactly 64 bytes is kept. The length is
+counted in bytes, not characters, on both: ``octet_length`` on PostgreSQL, and
+the length of the value cast to a BLOB on SQLite, where ``length`` of text
+counts characters and stops at a NUL. Both count bytes of the database's
+text encoding: UTF-8 in a SQLite database Kestrel creates, and in a
+PostgreSQL database created with the UTF8 encoding. The store's only writer
+of stamped edges writes ``datetime.now(timezone.utc).isoformat()``, at most
+32 bytes. The bound is part of the rule the triggers and the backfill share,
+so the two cannot differ on it. It bounds the stamp only: the index also
+holds ``target_id``, ``label`` and ``source_id``, and
+``STORAGE_ARCHITECTURE.md`` says what a long key does.
 
 The classes of document each backend refuses are listed in
 ``docs/architecture/storage/STORAGE_ARCHITECTURE.md``. A refused document's
@@ -107,6 +125,12 @@ from .session_grouping import bytewise_sql
 #: from it. One name for both: the column is that property, materialised.
 EDGE_ORDER_PROPERTY = "recorded_at"
 EDGE_ORDER_COLUMN = EDGE_ORDER_PROPERTY
+
+#: The longest stamp the column holds, in bytes of the database's text
+#: encoding: UTF-8 in the databases the module docstring names (rv-4283-5). A
+#: longer string orders as unstamped. Part of the rendered rule, so a change
+#: to it is a change of version.
+EDGE_ORDER_MAX_STAMP_BYTES = 64
 
 #: The table the column, its triggers and its index live on.
 EDGE_TABLE = "graph_edges"
@@ -207,28 +231,49 @@ def _holds_encoded_surrogate_sql(value: str) -> str:
     )
 
 
-def _string_stamp_sql(backend_type: str, document: str) -> str:
-    """``document``'s JSON ``recorded_at`` when it is a string, else NULL.
+def _within_stamp_bound_sql(backend_type: str, value: str) -> str:
+    """Whether the string ``value`` is at most :data:`EDGE_ORDER_MAX_STAMP_BYTES` bytes.
 
-    ``json_extract`` returns a number as a number on SQLite and PostgreSQL's
+    Bytes on both backends, never characters (rv-4283-5). PostgreSQL's
+    ``octet_length`` counts the bytes of text. SQLite's ``length`` counts the
+    characters of text and stops at a NUL, but counts every byte of a BLOB,
+    so the value is cast to one first.
+    """
+    if backend_type == "postgres":
+        return f"octet_length({value}) <= {EDGE_ORDER_MAX_STAMP_BYTES}"
+    return f"length(CAST({value} AS BLOB)) <= {EDGE_ORDER_MAX_STAMP_BYTES}"
+
+
+def _string_stamp_sql(backend_type: str, document: str) -> str:
+    """``document``'s JSON ``recorded_at`` when it is a short string, else NULL.
+
+    The one derivation: every SQLite trigger, both PostgreSQL functions (the
+    trigger function and the backfill's value function) and the SQLite
+    backfill render this. Only a string of at most
+    :data:`EDGE_ORDER_MAX_STAMP_BYTES` bytes is read. ``json_extract`` returns a number as a number on SQLite and PostgreSQL's
     ``->>`` returns its text, so the two would order it differently; only
     string values are read. On PostgreSQL this expression raises on text that
     is not JSON, so it is only ever evaluated inside the guarded functions
     below. On SQLite the guard is the CASE that runs first, one-argument
     ``json_valid``, so ``json_type`` is never reached for a document it
     refused; a string holding an encoded surrogate is NULL too (the module
-    docstring says why).
+    docstring says why). The bound is written before the surrogate check, so
+    that SQLite, which stops at the first false term, does not hex a long
+    string; the value does not depend on the order.
     """
     _require_backend(backend_type)
     if backend_type == "postgres":
+        value = f"({document}::jsonb)->>'{EDGE_ORDER_PROPERTY}'"
         return (
             f"CASE WHEN jsonb_typeof(({document}::jsonb)->'{EDGE_ORDER_PROPERTY}') "
-            f"= 'string' THEN ({document}::jsonb)->>'{EDGE_ORDER_PROPERTY}' END"
+            f"= 'string' AND {_within_stamp_bound_sql(backend_type, value)} "
+            f"THEN {value} END"
         )
     value = f"json_extract({document}, '$.{EDGE_ORDER_PROPERTY}')"
     return (
         f"CASE WHEN json_valid({document}) THEN "
         f"CASE WHEN json_type({document}, '$.{EDGE_ORDER_PROPERTY}') = 'text' "
+        f"AND {_within_stamp_bound_sql(backend_type, value)} "
         f"AND NOT {_holds_encoded_surrogate_sql(value)} "
         f"THEN {value} END END"
     )
@@ -348,6 +393,7 @@ __all__ = [
     "EDGE_ORDER_BACKFILL_BATCH",
     "EDGE_ORDER_COLUMN",
     "EDGE_ORDER_INDEX",
+    "EDGE_ORDER_MAX_STAMP_BYTES",
     "EDGE_ORDER_MECHANISM_LOCK",
     "EDGE_ORDER_NAME_PREFIX",
     "EDGE_ORDER_PROPERTY",

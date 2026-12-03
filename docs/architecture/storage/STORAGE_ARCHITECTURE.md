@@ -394,8 +394,9 @@ another table would otherwise make the DDL a silent no-op.
 in-edges through an index rather than sorting all of them on every page
 (#4283). `AsyncGraphStore.query_in_edges` orders by it, newest first and
 unstamped last, then by source, both by code point. The index is
-`(target_id, label, recorded_at DESC NULLS LAST, source_id)`. The rule and the
-DDL live in `kestrel_sovereign.storage.graph_edge_order`.
+`(target_id, label, recorded_at DESC NULLS LAST, source_id)`: it holds the
+whole key, `target_id`, `label` and `source_id`, as well as the stamp. The
+rule and the DDL live in `kestrel_sovereign.storage.graph_edge_order`.
 
 **The database fills the column.** Triggers derive it on every insert and on
 every update that names `properties` or `recorded_at`. On PostgreSQL this is a
@@ -421,14 +422,59 @@ The table now has five columns, so a positional
 `INSERT INTO graph_edges VALUES (?, ?, ?, ?)` fails: name the columns.
 
 **One rule.** The column holds the string value of `properties.recorded_at`
-when the backend accepts the document as JSON, and NULL otherwise: no key, a
-value that is not a string, NULL properties, or a refused document. PostgreSQL
+when the backend accepts the document as JSON and the string is at most 64
+bytes of UTF-8, and NULL otherwise: no key, a value that is not a string, a
+longer string, NULL properties, or a refused document. PostgreSQL
 accepts what `::jsonb` parses. SQLite accepts what one-argument `json_valid`
 accepts; the same guard is used whatever the library. A refused document's
 edge orders as unstamped on that backend, whatever its `recorded_at` says, and
 no write raises on one. Before #4283 the read's ordering raised on a document
 neither backend parses, and SQLite 3.42 and later read JSON5 documents as
 stamped; both now order as unstamped.
+
+**A stamp is at most 64 bytes** (rv-4283-5). A string over 64 bytes of UTF-8
+orders as unstamped, as a value that is not a string does, on both backends;
+exactly 64 bytes is a stamp. The length is counted in bytes, never
+characters: `octet_length` on PostgreSQL, and on SQLite the length of the
+value cast to a BLOB, since `length` of text counts characters and stops at a
+NUL. Both count bytes of the database's text encoding, which is UTF-8 in a
+SQLite database Kestrel creates and in a PostgreSQL database created with the
+UTF8 encoding. The bound is part of the one rule, so the triggers and the
+backfill apply it alike, and an edge an older release wrote with a longer
+stamp is backfilled as unstamped. The store's only writer of stamped edges
+(`schema_router`) writes `datetime.now(timezone.utc).isoformat()`, at most 32
+bytes. Without the bound, on PostgreSQL an edge stamped with a long string the
+server cannot compress would fail its write at the index, outside the
+trigger's guard, and an existing one would stop every boot at `CREATE INDEX`;
+a 6,000-byte stamp of random letters and digits does both.
+
+**The named exception: a long key on PostgreSQL** (rv-4283-5). The stamp
+bound cannot make every row of the index fit, because the index also holds
+`target_id`, `label` and `source_id`. PostgreSQL caps a btree index row at
+2,704 bytes (on its default 8 kB page, after compression), and the primary
+key `(source_id, target_id, label)` holds the same key without the stamp. So
+on PostgreSQL an edge whose key, in text the server cannot compress, is within
+about 64 bytes of that cap fits the primary key and fails this index. Its
+write raises `index row size … exceeds btree version 4 maximum 2704 for index
+"idx_graph_edges_target_recorded_at_…"` (SQLSTATE 54000), where the same write
+succeeded before #4283. With a 33-byte target, an 8-byte label and a 64-byte
+stamp, a 2,584-byte source writes, 2,585 to 2,649 bytes fail this index, and
+2,650 fails the primary key, as it did before; unstamped, only 2,641 to 2,649
+fail this index. `test_a_key_at_the_window_edge_writes_or_fails_by_the_index_name`
+in `tests/integration/test_graph_edge_order_backends.py` pins both edges of
+the window.
+
+**An existing such edge stops the boot.** The backfill finishes, and its
+batches stay committed; then `CREATE INDEX` fails by the index's name, and
+every later boot fails the same way until the edge is removed or its key
+shortened, and every transaction that was open when that happened has ended:
+`CREATE INDEX` still indexes a removed row while a transaction that could see
+it is open. There is no degraded boot that serves without the index.
+`test_an_existing_key_in_the_window_stops_every_boot` pins a boot on each
+side of the window's edge. A byte bound on graph node and edge ids, which
+would keep such keys out, is
+[#4357](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/4357).
+SQLite has no row cap, so neither applies there.
 
 **The column holds only text a reader can decode.** SQLite's `json_extract`
 decodes an escaped lone surrogate (`\ud800`) to the surrogate's three-byte

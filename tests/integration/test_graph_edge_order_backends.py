@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import re
+import string
 import sys
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -45,10 +47,12 @@ from kestrel_sovereign.storage.async_graph_store import (
 from kestrel_sovereign.storage.db.interface import QueryError, TransactionError
 from kestrel_sovereign.storage.graph_edge_order import (
     EDGE_ORDER_INDEX,
+    EDGE_ORDER_MAX_STAMP_BYTES,
     EDGE_ORDER_MECHANISM_LOCK,
     EDGE_ORDER_NAME_PREFIX,
     EDGE_ORDER_PROPERTY,
     edge_order_backfill_marker,
+    edge_order_derived_sql,
     edge_order_mechanism,
 )
 from tests.utils.postgres_schema import (
@@ -79,6 +83,47 @@ CREATE TABLE IF NOT EXISTS graph_edges (
 #: from 3.45.1, 2000 on 3.35.5 to 3.40.0) and than PostgreSQL's stack allows
 #: (it raises ``stack depth limit exceeded``).
 _DEEP = "[" * 100_000 + "]" * 100_000
+
+
+def _incompressible(length: int, seed: int) -> str:
+    """``length`` random letters and digits: ASCII text PostgreSQL cannot compress.
+
+    PostgreSQL compresses a long value before it indexes it. Text it cannot
+    compress reaches an index at its full length, which is what the btree's
+    row cap measures. Seeded, so every run writes the same text.
+    """
+    return "".join(random.Random(seed).choices(string.ascii_letters + string.digits, k=length))
+
+
+#: The stamp bound of rv-4283-5, in UTF-8 bytes: ``(stamp, kept)``. A string
+#: of at most 64 bytes is a stamp and a longer one orders as unstamped, on both
+#: backends. Counted in bytes, never characters: "é" is two bytes, "€" three
+#: and "😀" four, so several strings below hold fewer than 64 characters and
+#: more than 64 bytes. The 6000-byte ASCII stamp cannot be compressed: were it
+#: a stamp, its index row would pass PostgreSQL's 2,704-byte btree cap and the
+#: write would fail at the index.
+STAMP_BOUND = [
+    ("a" * 63, True),
+    ("a" * 64, True),
+    ("a" * 65, False),
+    (_incompressible(6000, 6000), False),
+    ("é" * 31 + "a", True),  # 63 bytes, 32 characters
+    ("é" * 32, True),  # 64 bytes, 32 characters
+    ("é" * 32 + "a", False),  # 65 bytes, 33 characters
+    ("é" * 33, False),  # 66 bytes, 33 characters
+    ("€" * 21 + "a", True),  # 64 bytes, 22 characters
+    ("€" * 22, False),  # 66 bytes, 22 characters
+    ("\U0001F600" * 16, True),  # 64 bytes, 16 characters
+    ("\U0001F600" * 16 + "a", False),  # 65 bytes, 17 characters
+    ("é" * 3000, False),  # 6000 bytes, 3000 characters
+]
+assert [len(stamp.encode("utf-8")) for stamp, _ in STAMP_BOUND] == [
+    63, 64, 65, 6000, 63, 64, 65, 66, 64, 66, 64, 65, 6000
+]
+assert all(
+    (len(stamp.encode("utf-8")) <= EDGE_ORDER_MAX_STAMP_BYTES) == kept
+    for stamp, kept in STAMP_BOUND
+)
 
 #: A stamped object nested 1501 levels deep: inside the limit of SQLite 3.40.0
 #: and earlier, past the limit of 3.45.1 and later.
@@ -155,6 +200,14 @@ DOCUMENTS = [
     ('{"recorded_at": "\\ud55c"}', "\ud55c", "\ud55c"),
     # PostgreSQL reads this depth; SQLite from 3.45.1 refuses it.
     (_NESTED_1501, _ReadByLibrary((None, "2026")), "2026"),
+    # The stamp bound, as json.dumps writes each stamp (escaping every
+    # character outside ASCII), and as raw UTF-8.
+    *(
+        (json.dumps({"recorded_at": stamp}, ensure_ascii=ascii_only),)
+        + ((stamp,) * 2 if kept else (None, None))
+        for stamp, kept in STAMP_BOUND
+        for ascii_only in (True, False)
+    ),
 ]
 
 
@@ -265,8 +318,25 @@ async def _expected(db, properties, sqlite_value, postgres_value):
     return sqlite_value
 
 
+async def _backfill_derives(db, properties):
+    """What the backfill's derivation gives ``properties``, evaluated directly.
+
+    The backfill writes the column with an ``UPDATE`` that fires the update
+    trigger, which derives the value again, so an upgrade cannot show that
+    the backfill's own derivation applies the rule: this asks it directly.
+    """
+    derived = edge_order_derived_sql(db.backend_type, "?")
+    row = await db.fetchone(f"SELECT {derived}", (properties,) * derived.count("?"))
+    return row[0]
+
+
 async def test_the_column_holds_the_string_stamp_and_null_otherwise(db):
-    """C1 and C2: one rule, and no document makes an insert or an update fail."""
+    """C1 and C2: one rule, and no document makes an insert or an update fail.
+
+    The triggers and the backfill apply the one rule: each document's column
+    value, derived on insert and on update, is what the backfill derives.
+    That includes the stamp bound of rv-4283-5 (``STAMP_BOUND``).
+    """
     for n, (properties, sqlite_value, postgres_value) in enumerate(DOCUMENTS):
         inserted, updated = f"ins:{n:02d}", f"upd:{n:02d}"
         await db.execute(
@@ -285,8 +355,10 @@ async def test_the_column_holds_the_string_stamp_and_null_otherwise(db):
             (properties, updated, TARGET, LABEL),
         )
         want = await _expected(db, properties, sqlite_value, postgres_value)
-        assert await _stamp(db, inserted) == want, (n, properties[:40] if properties else None)
-        assert await _stamp(db, updated) == want, (n, properties[:40] if properties else None)
+        shown = (n, properties[:40] if properties else None)
+        assert await _stamp(db, inserted) == want, shown
+        assert await _stamp(db, updated) == want, shown
+        assert await _backfill_derives(db, properties) == want, shown
     if db.backend_type == "sqlite":
         # SQLite stores what a writer binds, bytes included; PostgreSQL's TEXT
         # column takes no bytes. A BLOB holding JSON text is read as that text.
@@ -301,6 +373,7 @@ async def test_the_column_holds_the_string_stamp_and_null_otherwise(db):
                 (source, TARGET, LABEL, blob),
             )
             assert await _stamp(db, source) == want, source
+            assert await _backfill_derives(db, blob) == want, source
 
 
 async def _owned_node(graph, node_id):
@@ -579,6 +652,164 @@ async def test_an_upgrade_derives_existing_edges_in_batches(location, monkeypatc
     monkeypatch.setattr(AsyncDatabase, "migration_lock", any_lock)
     await db.ensure_graph_edge_order()
     assert taken == []
+
+
+async def test_an_existing_over_long_stamp_is_backfilled_unstamped_and_the_index_builds(
+    location,
+):
+    """rv-4283-5: edges an older release wrote with long stamps do not stop the boot.
+
+    The database is created as every release before #4283 left it, holding an
+    edge for each stamp of ``STAMP_BOUND``: 63, 64, 65 and 6000 bytes, ASCII
+    and multi-byte. On PostgreSQL the 6000-byte ASCII stamp is text the server
+    cannot compress: backfilled as a stamp, its index row would pass the
+    btree's 2,704-byte cap and ``CREATE INDEX`` would fail on every boot. The
+    backfill derives every stamp over 64 bytes as NULL, the index is built,
+    and those edges order as unstamped.
+    """
+    old = await location.open(schema_initializer=_pre_4283_schema)
+    existing = {f"m{n:02d}": stamp for n, (stamp, _) in enumerate(STAMP_BOUND)}
+    await old.execute_many(
+        "INSERT INTO graph_edges (source_id, target_id, label, properties) VALUES (?, ?, ?, ?)",
+        [
+            (source, TARGET, LABEL, json.dumps({"recorded_at": stamp}))
+            for source, stamp in existing.items()
+        ],
+    )
+    await old.close()
+
+    db = await location.open()
+    want = {
+        source: stamp if kept else None
+        for (source, stamp), (_, kept) in zip(existing.items(), STAMP_BOUND)
+    }
+    assert {source: await _stamp(db, source) for source in existing} == want
+    assert len(await db._index_family(EDGE_ORDER_INDEX, "graph_edges")) == 1
+    graph = AsyncGraphStore(db)
+    expected = _column_order(want)
+    for limit in (1, 2, 3, 100):
+        seen = await _every_page(graph, limit, len(expected))
+        assert [edge.source_id for edge in seen] == expected, limit
+        assert {edge.source_id: edge.stamp for edge in seen} == want, limit
+
+
+#: PostgreSQL's btree index row cap on its default 8 kB page, in bytes.
+_BTREE_ROW_CAP = 2704
+
+
+async def _refused_by(db, source_id, properties):
+    """The index whose row cap refuses this edge's insert, or None when it is written."""
+    try:
+        await db.execute(
+            "INSERT INTO graph_edges (source_id, target_id, label, properties) "
+            "VALUES (?, ?, ?, ?)",
+            (source_id, TARGET, LABEL, properties),
+        )
+    except QueryError as error:
+        assert getattr(error.__cause__, "sqlstate", None) == "54000", repr(error)
+        refused = re.search(rf'maximum {_BTREE_ROW_CAP} for index "([^"]+)"', str(error))
+        assert refused, str(error)
+        return refused.group(1)
+    return None
+
+
+#: A 64-byte stamp, the longest the column holds, and no stamp.
+_LONGEST_STAMP = json.dumps({"recorded_at": "s" * EDGE_ORDER_MAX_STAMP_BYTES})
+_NO_STAMP = json.dumps({"other": 1})
+
+
+@pytest.mark.native_postgres
+async def test_a_key_at_the_window_edge_writes_or_fails_by_the_index_name(postgres_location):
+    """PostgreSQL: the named exception of rv-4283-5, pinned at the window's edges.
+
+    The index holds the whole key (``target_id``, ``label`` and ``source_id``)
+    as well as the stamp, so an edge whose key is within about 64 bytes of the
+    btree's 2,704-byte row cap fits the primary key and fails this index
+    (#4357). With this case's target (33 bytes) and label (8), a row of this
+    index is an 8-byte header (16 with the null bitmap of an unstamped edge),
+    then the target, the label and the stamp, each behind a 1-byte length,
+    then the source behind a 4-byte length aligned to 4: the source plus 120
+    bytes with a 64-byte stamp, plus 64 with none. A primary-key row is the
+    source plus 55. Each row is rounded up to 8 and refused past 2,704. So:
+
+    - with a 64-byte stamp, a 2,584-byte source writes, 2,585 to 2,649 fit the
+      primary key and fail this index, and 2,650 fails the primary key;
+    - unstamped, 2,640 writes and 2,641 to 2,649 fail this index.
+    """
+    # The lengths below are this target's and label's.
+    assert (len(TARGET.encode("utf-8")), len(LABEL.encode("utf-8"))) == (33, 8)
+    db = await postgres_location.open()
+    (index,) = await db._index_family(EDGE_ORDER_INDEX, "graph_edges")
+    (primary_key,) = await db.fetchone(
+        "SELECT conindid::regclass::text FROM pg_constraint "
+        "WHERE conrelid = 'graph_edges'::regclass AND contype = 'p'"
+    )
+    cases = [
+        (_LONGEST_STAMP, 2584, None),
+        (_LONGEST_STAMP, 2585, index),
+        (_LONGEST_STAMP, 2649, index),
+        (_LONGEST_STAMP, 2650, primary_key),
+        (_NO_STAMP, 2640, None),
+        (_NO_STAMP, 2641, index),
+        (_NO_STAMP, 2649, index),
+        (_NO_STAMP, 2650, primary_key),
+    ]
+    outcomes = [
+        (properties, length, await _refused_by(db, _incompressible(length, n), properties))
+        for n, (properties, length, _) in enumerate(cases)
+    ]
+    assert outcomes == cases
+    assert await _stamp(db, _incompressible(2584, 0)) == "s" * EDGE_ORDER_MAX_STAMP_BYTES
+
+
+async def _pre_4283_edges(location, edges):
+    """Write ``(source_id, properties)`` edges into a pre-#4283 ``graph_edges``."""
+    old = await location.open(schema_initializer=_pre_4283_schema)
+    await old.execute_many(
+        "INSERT INTO graph_edges (source_id, target_id, label, properties) VALUES (?, ?, ?, ?)",
+        [(source, TARGET, LABEL, properties) for source, properties in edges],
+    )
+    return old
+
+
+@pytest.mark.native_postgres
+async def test_an_existing_key_in_the_window_stops_every_boot(postgres_location, tmp_path):
+    """PostgreSQL: an edge in the window, written before #4283, stops every boot.
+
+    The backfill derives its stamp and commits, then ``CREATE INDEX`` fails by
+    the index's name, on this boot and the next: there is no degraded boot.
+    A database whose longest key is at the window's edge boots and builds the
+    index. (Each side has a database of its own: a deleted row is still
+    indexed while any transaction that could see it is open, so removing it
+    and booting again would depend on what else the server is running.)
+    """
+    assert (len(TARGET.encode("utf-8")), len(LABEL.encode("utf-8"))) == (33, 8)
+    at_edge, in_window = _incompressible(2584, 1), _incompressible(2585, 2)
+    old = await _pre_4283_edges(
+        postgres_location, [(at_edge, _LONGEST_STAMP), (in_window, _LONGEST_STAMP)]
+    )
+    for _ in range(2):
+        with pytest.raises(TransactionError) as stopped:
+            await postgres_location.open()
+        cause = stopped.value
+        while cause is not None and getattr(cause, "sqlstate", None) != "54000":
+            cause = cause.__cause__
+        assert cause is not None, repr(stopped.value)
+        assert re.search(
+            rf'maximum {_BTREE_ROW_CAP} for index "{EDGE_ORDER_INDEX}_[0-9a-f]{{8}}"',
+            str(stopped.value),
+        ), str(stopped.value)
+    assert {
+        row[0]: row[1]
+        for row in await old.fetchall("SELECT source_id, recorded_at FROM graph_edges")
+    } == {at_edge: "s" * EDGE_ORDER_MAX_STAMP_BYTES, in_window: "s" * EDGE_ORDER_MAX_STAMP_BYTES}
+    assert not await old._index_family(EDGE_ORDER_INDEX, "graph_edges")
+
+    async with _location("postgres", tmp_path) as clean:
+        await _pre_4283_edges(clean, [(at_edge, _LONGEST_STAMP)])
+        db = await clean.open()
+        assert len(await db._index_family(EDGE_ORDER_INDEX, "graph_edges")) == 1
+        assert await _stamp(db, at_edge) == "s" * EDGE_ORDER_MAX_STAMP_BYTES
 
 
 async def _installed(db):

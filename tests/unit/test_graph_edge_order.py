@@ -19,6 +19,7 @@ import pytest
 
 from kestrel_sovereign.storage import graph_edge_order
 from kestrel_sovereign.storage.graph_edge_order import (
+    EDGE_ORDER_MAX_STAMP_BYTES,
     EDGE_ORDER_NAME_PREFIX,
     EDGE_ORDER_VERSION,
     _holds_encoded_surrogate_sql,
@@ -100,11 +101,12 @@ def _rendering(backend: str) -> str:
 #: come with a new version, or a database that already runs the old DDL would
 #: keep it. When the rendering changes: bump ``EDGE_ORDER_VERSION`` and append
 #: that version's entry. Never edit an existing entry: a database somewhere
-#: runs exactly that version's DDL.
+#: runs exactly that version's DDL. (Version 1's entry was edited once, for
+#: the stamp bound of rv-4283-5, before any release carried it.)
 RENDERED_SHA256 = {
     1: {
-        "sqlite": "a641724b09f3481ddc0b5f08c7c893ce89cb70623d04faa085307bf1b7126dc8",
-        "postgres": "d184173ac1fc1598132fdefd5d557b73d85396dd836a392e461f466c3fb181d9",
+        "sqlite": "8cac290f4abe6461b70f32757fb1793a6fa2498f8937241552923a9c9d56933f",
+        "postgres": "c62eac596c6229ad9c210d7fa9184585ac1aaab73867668bf6c2e984fc0fa56c",
     },
 }
 
@@ -152,12 +154,51 @@ def test_the_sqlite_guard_is_one_argument_json_valid():
     assert derived == (
         "CASE WHEN json_valid(NEW.properties) THEN "
         "CASE WHEN json_type(NEW.properties, '$.recorded_at') = 'text' "
+        f"AND length(CAST({value} AS BLOB)) <= 64 "
         f"AND NOT hex(replace(replace({value}, X'DA', X'00'), X'DB', X'00')) "
         "GLOB '*ED[AB]*' "
         f"THEN {value} END END"
     )
     for obj in edge_order_mechanism("sqlite"):
         assert derived in obj.ddl, obj.name
+
+
+def test_the_stamp_bound_is_64_bytes_in_every_derivation_on_both_backends():
+    """rv-4283-5: one bound, in bytes, in each trigger and in the backfill.
+
+    SQLite counts the bytes of the value cast to a BLOB, and PostgreSQL its
+    ``octet_length``: never ``length`` of text, which counts characters on
+    both and stops at a NUL on SQLite. On PostgreSQL the rule is in the two
+    functions, and the backfill calls the value function.
+    """
+    assert EDGE_ORDER_MAX_STAMP_BYTES == 64
+    sqlite_bound = "length(CAST(json_extract({}, '$.recorded_at') AS BLOB)) <= 64"
+    postgres_bound = "octet_length(({}::jsonb)->>'recorded_at') <= 64"
+    # ``(bound, how often)``: a SQLite trigger derives the value in its WHEN
+    # clause and again in its UPDATE.
+    deriving = {
+        ("sqlite", "trigger", "insert"): (sqlite_bound.format("NEW.properties"), 2),
+        ("sqlite", "trigger", "update"): (sqlite_bound.format("NEW.properties"), 2),
+        ("postgres", "function", "value"): (postgres_bound.format("document"), 1),
+        ("postgres", "function", "stamp"): (postgres_bound.format("NEW.properties"), 1),
+    }
+    checked = set()
+    for backend in _BACKENDS:
+        for obj in edge_order_mechanism(backend):
+            if (backend, obj.kind) == ("postgres", "trigger"):
+                continue  # executes the stamp function
+            bound, times = deriving[(backend, obj.kind, obj.role)]
+            assert obj.ddl.count(bound) == times, obj.name
+            checked.add((backend, obj.kind, obj.role))
+    assert checked == set(deriving)
+    assert edge_order_derived_sql("sqlite", "properties").count(
+        sqlite_bound.format("properties")
+    ) == 1
+    (value,) = [
+        obj for obj in edge_order_mechanism("postgres")
+        if (obj.kind, obj.role) == ("function", "value")
+    ]
+    assert edge_order_derived_sql("postgres", "properties") == f"{value.name}(properties)"
 
 
 @pytest.mark.parametrize("backend", ["mysql", "", None])
@@ -204,9 +245,20 @@ def test_json_valid_refuses_nan_and_infinity_on_this_sqlite():
         connection.close()
 
 
+#: Stamps either side of the 64-byte bound, ASCII and multi-byte: "é" is two
+#: bytes of UTF-8, "€" three and "😀" four.
+_BOUND_STAMPS = [
+    "a" * 63, "a" * 64, "a" * 65, "a" * 6000,
+    "é" * 31 + "a", "é" * 32, "é" * 32 + "a", "é" * 33,
+    "€" * 21 + "a", "€" * 22,
+    "\U0001F600" * 16, "\U0001F600" * 16 + "a", "é" * 3000,
+]
+
 #: Documents the guard must refuse, accept, or survive without raising.
 _DOCUMENTS = [
     *_NOT_FINITE,
+    *(json.dumps({"recorded_at": stamp}) for stamp in _BOUND_STAMPS),
+    *(json.dumps({"recorded_at": stamp}, ensure_ascii=False) for stamp in _BOUND_STAMPS),
     '{"recorded_at": "2026"}',
     '{recorded_at: "2026"}',
     '{"recorded_at": "2026",}',
@@ -242,8 +294,8 @@ def test_the_rule_reads_only_what_json_valid_accepts_and_never_raises():
 
     Where ``json_valid`` refuses a document the value is NULL; where it
     accepts one, the value is what ``json_type`` / ``json_extract`` read, a
-    string or NULL, and NULL for a string holding an encoded surrogate.
-    Evaluating the rule never raises.
+    string or NULL, and NULL for a string over 64 bytes or holding an encoded
+    surrogate. Evaluating the rule never raises.
     """
     connection = sqlite3.connect(":memory:")
     derived = edge_order_derived_sql("sqlite", "?")
@@ -262,7 +314,11 @@ def test_the_rule_reads_only_what_json_valid_accepts_and_never_raises():
                 "CAST(json_extract(?, '$.recorded_at') AS BLOB)",
                 (document, document),
             ).fetchone()
-            readable = kind == "text" and not _ENCODED_SURROGATE.search(text)
+            readable = (
+                kind == "text"
+                and len(text) <= EDGE_ORDER_MAX_STAMP_BYTES
+                and not _ENCODED_SURROGATE.search(text)
+            )
             assert value == (text if readable else None), document
     finally:
         connection.close()
