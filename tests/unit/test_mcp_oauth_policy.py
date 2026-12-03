@@ -9,6 +9,60 @@ from kestrel_sovereign.mcp_oauth import (
     MCPOAuthAuthorizationRequest, MCPOAuthCallback, MCPOAuthConnectionStatus, MCPOAuthHostPolicy,
 )
 
+REGISTRATION = {
+    "client_id": "owned-registration",
+    "issuer": "https://issuer.example",
+    "authorization_endpoint": "https://issuer.example/authorize",
+    "server_urls": ["https://resource.example/mcp"],
+}
+
+
+def test_registered_clients_from_env_are_immutable_and_keep_public_identity():
+    policy = MCPOAuthHostPolicy.from_environment({
+        "KESTREL_MCP_OAUTH_CONSOLE_ORIGIN": "https://console.example",
+        "KESTREL_MCP_OAUTH_POLICY": json.dumps({"registered_clients": [REGISTRATION]}),
+    })
+    found = policy.registered_client("https://resource.example/mcp")
+    assert found.client_id == "owned-registration"
+    assert policy.registered_clients == (found,)
+    assert found.server_urls == ("https://resource.example/mcp",)
+    assert policy.client_document()["client_id"] == "https://console.example/oauth/mcp/client-metadata.json"
+
+
+@pytest.mark.parametrize("change", [
+    {"client_id": "not printable"}, {"issuer": "https://issuer.example/?x=1"},
+    {"authorization_endpoint": "https://other.example/authorize"},
+    {"authorization_endpoint": "https://issuer.example/authorize?"},
+    {"server_urls": ["https://resource.example/mcp?login"]},
+    {"server_urls": ["https://resource.example/mcp"] * 2},
+])
+def test_registered_client_validates_identity_and_exact_endpoints(change):
+    with pytest.raises(ValidationError):
+        MCPOAuthHostPolicy(console_origin="https://console.example", registered_clients=[REGISTRATION | change])
+
+
+def test_multiple_clients_cannot_claim_the_same_endpoint():
+    with pytest.raises(ValidationError, match="only one registered client"):
+        MCPOAuthHostPolicy(console_origin="https://console.example",
+            registered_clients=[REGISTRATION, REGISTRATION | {"client_id": "other"}])
+
+
+@pytest.mark.parametrize(("origin", "enabled", "registrations"), [
+    ("http://localhost:8897", False, [REGISTRATION]),
+    ("https://console.example", True, [REGISTRATION]),
+    ("http://localhost:8897", True, []),
+    ("http://127.0.0.1:8897", True, [REGISTRATION]),
+    ("http://localhost:0", True, [REGISTRATION]),
+    ("http://localhost:80", True, [REGISTRATION]),
+    ("http://localhost:65536", True, [REGISTRATION]),
+    ("http://localhost:8897/", True, [REGISTRATION]),
+    ("http://localhost:8897@other.example", True, [REGISTRATION]),
+])
+def test_loopback_mode_requires_an_exact_localhost_port_and_registration(origin, enabled, registrations):
+    with pytest.raises(ValidationError):
+        MCPOAuthHostPolicy(console_origin=origin, loopback_registered_only=enabled,
+                           registered_clients=registrations)
+
 
 @pytest.mark.parametrize("origin,canonical", [
     ("https://console.example", "https://console.example"),

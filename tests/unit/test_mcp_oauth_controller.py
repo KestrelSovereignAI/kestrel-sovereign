@@ -9,7 +9,7 @@ import asyncio
 import base64
 from datetime import timedelta
 import json
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from itsdangerous import TimestampSigner
 import pytest
@@ -29,6 +29,7 @@ class HostContractConsumer:
         self.started = asyncio.Event()
         self.release = None
         self.modify_url = None
+        self.modify_binding = lambda value: value
         self.fail_completion = False
         self.fail_close = False
         self.withdrawals = 0
@@ -47,15 +48,21 @@ class HostContractConsumer:
         self.started.set()
         if self.release is not None:
             await self.release.wait()
-        parameters = dict(client_id=identity["client_document"]["client_id"],
+        registration = next((client for client in identity["registered_clients"]
+                             if request["server_url"] in client["server_urls"]), None)
+        resource = ("https://resource.example" if registration is None else request["server_url"])
+        parameters = dict(client_id=(identity["client_document"]["client_id"] if registration is None
+                                     else registration["client_id"]),
             redirect_uri=identity["client_document"]["redirect_uris"][0],
             response_type="code", code_challenge_method="S256", code_challenge="a" * 43,
-            state=state, resource="https://resource.example", scope="read")
+            state=state, scope="read")
+        if registration is None or registration["resource_parameter"]:
+            parameters["resource"] = resource
         url = "https://issuer.example/authorize?" + urlencode(parameters)
         if self.modify_url is not None:
             url = self.modify_url(url)
-        return dict(handle=handle, authorization_url=url, state=state,
-            issuer="https://issuer.example", resource="https://resource.example", scopes=["read"])
+        return self.modify_binding(dict(handle=handle, authorization_url=url, state=state,
+            issuer="https://issuer.example", resource=resource, scopes=["read"]))
 
     async def complete(self, handle, context, check, value):
         check()
@@ -117,6 +124,67 @@ async def begin(b, *, headers=None, body=None):
 
 def callback_body(b):
     return dict(state=next(iter(b.runtime.states.values())), code="private-owned-code", iss="https://issuer.example")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("change", "status"), [
+    (None, 200), ("with_resource", 200), ("client_id", 500), ("resource", 500),
+    ("client_secret", 500), ("path", 500), ("issuer_binding", 500), ("resource_binding", 500),
+])
+async def test_registered_client_redirect_is_scoped_to_its_resource(controller, change, status):
+    b = controller
+    b.app.state.mcp_oauth_policy = MCPOAuthHostPolicy(console_origin="https://console.example",
+        registered_clients=[{
+            "client_id": "owned-registration", "issuer": "https://issuer.example",
+            "authorization_endpoint": "https://issuer.example/authorize",
+            "server_urls": ["https://resource.example/mcp"],
+            "resource_parameter": change == "with_resource",
+        }])
+    if change == "client_id":
+        b.runtime.modify_url = lambda url: url.replace("owned-registration", "other")
+    elif change == "resource":
+        b.runtime.modify_url = lambda url: url + "&resource=https%3A%2F%2Fresource.example%2Fmcp"
+    elif change == "client_secret":
+        b.runtime.modify_url = lambda url: url + "&client_secret=private-owned-marker"
+    elif change == "path":
+        b.runtime.modify_url = lambda url: url.replace("/authorize?", "/other?")
+    elif change == "issuer_binding":
+        b.runtime.modify_binding = lambda value: value | {"issuer": "https://issuer.example/"}
+    elif change == "resource_binding":
+        b.runtime.modify_binding = lambda value: value | {"resource": "https://resource.example/other"}
+    result = await begin(b)
+    assert result.status_code == status, result.text
+    if status == 200:
+        fields = parse_qs(urlsplit(result.json()["authorization_url"]).query)
+        assert fields["client_id"] == ["owned-registration"]
+        assert fields.get("resource") == (["https://resource.example/mcp"] if change == "with_resource" else None)
+    else:
+        assert "private-owned-marker" not in result.text
+        assert not b.host._pending and len(b.runtime.retired) == 1
+
+
+@pytest.mark.asyncio
+async def test_loopback_authorize_accepts_only_the_registered_resource_on_the_exact_loopback_origin(controller):
+    b = controller
+    b.app.state.mcp_oauth_policy = MCPOAuthHostPolicy(
+        console_origin="http://localhost:8897", loopback_registered_only=True,
+        registered_clients=[{
+            "client_id": "owned-registration", "issuer": "https://issuer.example",
+            "authorization_endpoint": "https://issuer.example/authorize",
+            "server_urls": ["https://resource.example/mcp"], "resource_parameter": False,
+        }])
+    refused_origin = await begin(b)
+    assert refused_origin.status_code == 403
+    assert not b.runtime.calls
+    b.client.base_url = "http://localhost:8897"
+    unregistered = await begin(b, body={"server_url": "https://resource.example/other", "scopes": ["read"]})
+    assert unregistered.status_code == 400
+    assert unregistered.json()["error"]["code"] == "mcp_oauth_registration_required"
+    assert not b.runtime.calls
+    result = await begin(b)
+    assert result.status_code == 200
+    fields = parse_qs(urlsplit(result.json()["authorization_url"]).query)
+    assert fields["redirect_uri"] == ["http://localhost:8897/oauth/mcp/callback"]
 
 
 @pytest.mark.asyncio

@@ -21,14 +21,17 @@ _CALLBACK_HTML = """<!doctype html>
 
 def _policy(request: Request) -> MCPOAuthHostPolicy:
     value = getattr(request.app.state, "mcp_oauth_policy", None)
-    if not isinstance(value, MCPOAuthHostPolicy):
+    if not isinstance(value, MCPOAuthHostPolicy) or not value.accepts_request(request):
         raise HTTPException(status_code=404, detail="mcp_oauth_unconfigured")
     return value
 
 
 @router.get(MCP_OAUTH_CLIENT_METADATA_PATH)
 async def client_metadata(request: Request):
-    return JSONResponse(_policy(request).client_document(), headers=OAUTH_BROWSER_HEADERS)
+    policy = _policy(request)
+    if policy.loopback_registered_only:
+        raise HTTPException(status_code=404, detail="mcp_oauth_unconfigured")
+    return JSONResponse(policy.client_document(), headers=OAUTH_BROWSER_HEADERS)
 
 
 @router.get(MCP_OAUTH_CALLBACK_PATH, response_class=HTMLResponse)

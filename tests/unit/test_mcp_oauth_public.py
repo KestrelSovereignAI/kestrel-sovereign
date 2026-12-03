@@ -47,6 +47,32 @@ def test_native_server_wires_public_identity_and_callback_routes():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("origin", "peer", "headers", "response"), [
+    ("http://localhost:8897", "127.0.0.1", {}, 200),
+    ("http://localhost:8897", "::1", {}, 200),
+    ("http://localhost:8898", "127.0.0.1", {}, 404),
+    ("http://localhost:8897", "192.0.2.1", {}, 404),
+    ("http://localhost:8897", None, {}, 404),
+    ("http://localhost:8897", "127.0.0.1", {"Forwarded": "for=192.0.2.1"}, 404),
+    ("http://localhost:8897", "::1", {"X-Forwarded-For": "192.0.2.1"}, 404),
+])
+async def test_loopback_callback_requires_the_exact_local_peer_and_serves_no_cimd(origin, peer, headers, response):
+    app = FastAPI()
+    app.state.mcp_oauth_policy = MCPOAuthHostPolicy(
+        console_origin="http://localhost:8897", loopback_registered_only=True,
+        registered_clients=[{
+            "client_id": "owned-registration", "issuer": "https://issuer.example",
+            "authorization_endpoint": "https://issuer.example/authorize",
+            "server_urls": ["https://resource.example/mcp"],
+        }])
+    app.include_router(router)
+    transport = httpx2.ASGITransport(app=app, client=(peer, 12345) if peer is not None else None)
+    async with httpx2.AsyncClient(transport=transport, base_url=origin, headers=headers) as client:
+        assert (await client.get("/oauth/mcp/callback")).status_code == response
+        assert (await client.get("/oauth/mcp/client-metadata.json")).status_code == 404
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("suffix", ["", "/", "/unrouted"])
 async def test_callback_access_log_redacts_all_parameters_at_actual_send_seam(suffix):
     import re
