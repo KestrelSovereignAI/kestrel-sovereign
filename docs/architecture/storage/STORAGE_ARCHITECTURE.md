@@ -265,8 +265,11 @@ every later one, `SQLiteCloseOverrunError` as before #4000 and never a
 Releases that depend on that retirement are #4328. A retained close that
 failed, carries control evidence, or whose task was asked to cancel is raised
 as well. Each classification is logged once with the overrun's cause chain. A
-storage close run by the dispatcher-fenced continuation is not covered: an
-overrun there still raises after the continuation's single retry (#4322).
+storage close run by the dispatcher-fenced continuation is not covered: its
+join retries the continuation once, and while the worker is still in its
+native close that retry fails too. The join then raises
+`DurableShutdownContinuationError`, a `RuntimeError`, from the retry's own
+failure (#4322).
 
 A file-backed snapshot read (one made while another task holds the write
 transaction) has its rows before its connection closes. If that close
