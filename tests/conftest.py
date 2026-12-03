@@ -61,6 +61,7 @@ from tests.shared.environment_guard import (
     register as _register_environment_guard,
     unset_environment,
 )
+from tests.shared.session_retention import register as _register_session_retention
 from kestrel_sovereign import paths
 from tests.shared.host_runtime_isolation import (
     ISOLATION_DIRNAME,
@@ -199,6 +200,9 @@ def pytest_configure(config):
     # up before this conftest's, several of which use monkeypatch, so the
     # guard sees every monkeypatch undone before it compares (#3671).
     _register_environment_guard(config)
+    # What finished tests would otherwise keep alive until the session ends,
+    # making every full garbage collection longer (#4355).
+    _register_session_retention(config)
     REFUSAL_RECORDER.install()
     # The allow-list's third root: an explicit --basetemp may lie outside the
     # system temporary directory, and every tmp_path lives below it.
