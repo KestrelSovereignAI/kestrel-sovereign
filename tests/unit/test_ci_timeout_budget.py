@@ -15,12 +15,17 @@ changed, which is the one thing a reader can already see.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import faulthandler
+import json
 import re
 import shlex
+import threading
 
 import pytest
 import yaml
 
+from tests.shared.stall_sampler import THREAD_NAME, StallSampler
 from tests.utils.ci_budget import CI_WORKFLOW, budget_basis_pattern
 
 
@@ -250,6 +255,82 @@ def test_owned_lifespan_observer_requires_finite_positive_interval(tmp_path, int
         ObservedHost(None, 'unused', tmp_path, shutdown_trace_interval=interval)
 
 
+@contextmanager
+def _process_crash_timer_untouched(owner):
+    """Fail if anything changes the process-wide crash timer while ``owner`` runs.
+
+    tests/shared/hang_backstop.py (#3669) owns faulthandler's one timer. A call
+    to either entry point raises where it is made and is recorded with its
+    thread, so one made on a background thread, whose exception that thread
+    alone sees, still fails the block when it ends.
+    """
+    calls = []
+
+    def process_timer_is_not_owned(*args, **kwargs):
+        calls.append(threading.current_thread().name)
+        raise AssertionError(f'{owner} changed the process-wide crash timer')
+
+    with pytest.MonkeyPatch.context() as boundary:
+        boundary.setattr(faulthandler, 'dump_traceback_later', process_timer_is_not_owned)
+        boundary.setattr(faulthandler, 'cancel_dump_traceback_later', process_timer_is_not_owned)
+        yield
+    assert not calls, (
+        f'{owner} changed the process-wide crash timer, on thread(s) {calls}'
+    )
+
+
+def _sample_under_the_crash_timer_guard(sampler_class, path):
+    """A stall sampler's whole life, start to stop, inside the guard.
+
+    It sees a held GIL and a slow collection, so its sampling thread and its
+    gc callback both run the paths that write records.
+    """
+    from tests.shared.stall_probes import collect_slowly, hold_gil
+
+    with path.open('w', encoding='utf-8') as stream:
+        with _process_crash_timer_untouched('Stall sampler'):
+            sampler = sampler_class(stream, worker='guarded')
+            sampler.start()
+            try:
+                hold_gil(0.8)
+                collect_slowly(0.3)
+                # Let the sampler resume and write what it saw.
+                threading.Event().wait(0.3)
+            finally:
+                sampler.stop()
+    return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+
+
+def test_the_stall_sampler_leaves_the_process_crash_timer_alone(tmp_path):
+    """rv-4321-1: the hang backstop stays the timer's only owner (#4321)."""
+    records = _sample_under_the_crash_timer_guard(StallSampler, tmp_path / 'stalls.jsonl')
+
+    kinds = [record['kind'] for record in records]
+    assert 'stall' in kinds and 'gc' in kinds, records
+
+
+def test_the_crash_timer_guard_reaches_the_stall_samplers_thread(tmp_path):
+    """The positive control: a sampler that arms the timer is caught.
+
+    Its thread swallows the guard's exception, as a sampling loop could, so
+    only the guard's record of the call can fail the test.
+    """
+
+    class ArmsTheCrashTimer(StallSampler):
+        def _tick(self, previous, current):
+            super()._tick(previous, current)
+            try:
+                faulthandler.dump_traceback_later(3600)
+            except AssertionError:
+                pass
+
+    with pytest.raises(AssertionError) as raised:
+        _sample_under_the_crash_timer_guard(ArmsTheCrashTimer, tmp_path / 'stalls.jsonl')
+    assert str(raised.value).startswith(
+        f"Stall sampler changed the process-wide crash timer, on thread(s) ['{THREAD_NAME}'"
+    ), raised.value
+
+
 async def _wait_for_original_shutdown_snapshots(caplog):
     import asyncio
 
@@ -277,15 +358,7 @@ def _assert_original_shutdown_diagnostics(tmp_path, capfd, caplog):
 
     observed = ObservedHost(FastAPI(lifespan=lifespan), 'unused', tmp_path,
         shutdown_trace_interval=0.025)
-    import faulthandler
-    import pytest
-
-    def process_timer_is_not_owned(*args, **kwargs):
-        raise AssertionError('Lifespan observer changed the process-wide crash timer')
-
-    with pytest.MonkeyPatch.context() as boundary:
-        boundary.setattr(faulthandler, 'dump_traceback_later', process_timer_is_not_owned)
-        boundary.setattr(faulthandler, 'cancel_dump_traceback_later', process_timer_is_not_owned)
+    with _process_crash_timer_untouched('Lifespan observer'):
         with TestClient(observed):
             assert phases == ['startup']
     assert phases == ['startup', 'shutdown']

@@ -835,6 +835,20 @@ jobs:
           # and a missing URL stops the session before collection. See
           # tests/shared/postgres_requirement.py.
           KESTREL_REQUIRE_POSTGRES_TESTS: "1"
+          # Opt-in diagnostic (#4321): each worker records scheduling stalls
+          # and slow garbage collections here. It changes no deadline; see
+          # tests/shared/stall_sampler.py for how to read a record.
+          KESTREL_TEST_STALL_DIAGNOSTICS_DIR: stall-diagnostics
+
+      - name: Upload stall diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          # Not ``unit-shard-*``: unit-shard-coverage downloads those as manifests.
+          name: stall-diagnostics-unit-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: stall-diagnostics/
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Run voice playback JavaScript tests
         if: matrix.shard == 1
@@ -1165,6 +1179,17 @@ jobs:
           RUNPOD_API_KEY: ""
           XAI_API_KEY: ""
           GITHUB_PAT: ${{ secrets.GH_PAT }}
+          # Opt-in stall diagnostic (#4321); see the unit-tests job.
+          KESTREL_TEST_STALL_DIAGNOSTICS_DIR: stall-diagnostics
+
+      - name: Upload stall diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: stall-diagnostics-integration-${{ github.run_attempt }}
+          path: stall-diagnostics/
+          if-no-files-found: warn
+          retention-days: 14
 
   # Native fixture consumers own disposable schemas and must not silently skip
   # when the generic integration job provides DATABASE_URL but not the explicit
@@ -1317,6 +1342,17 @@ jobs:
           REPLICATE_API_TOKEN: ""
           RUNPOD_API_KEY: ""
           XAI_API_KEY: ""
+          # Opt-in stall diagnostic (#4321); see the unit-tests job.
+          KESTREL_TEST_STALL_DIAGNOSTICS_DIR: stall-diagnostics
+
+      - name: Upload stall diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: stall-diagnostics-native-postgres-${{ github.run_attempt }}
+          path: stall-diagnostics/
+          if-no-files-found: warn
+          retention-days: 14
 
   # Offline LLM adapter tests (live credential-gated cases intentionally skip).
   #

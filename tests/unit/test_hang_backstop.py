@@ -18,6 +18,7 @@ import textwrap
 
 import pytest
 
+from tests.shared import stall_sampler
 from tests.shared.child_pytest import run_child_pytest
 
 #: The child's per-test timeout and backstop grace, in seconds.
@@ -111,6 +112,40 @@ HANGS = {
 #: timer when a phase fails.
 HANG_AFTER_A_FAILURE = "test_teardown_hangs_after_a_failure"
 
+#: The child conftest with the stall diagnostic (#4321) installed as
+#: ``tests/conftest.py`` installs it.
+SAMPLED_CHILD_CONFTEST = CHILD_CONFTEST + textwrap.dedent(
+    """
+
+    from tests.shared import stall_sampler
+
+    _configure_backstop = pytest_configure
+
+
+    def pytest_configure(config):
+        _configure_backstop(config)
+        stall_sampler.register(config)
+    """
+)
+
+#: A hang inside one C call that never releases the GIL: neither
+#: pytest-timeout nor any Python thread can run until it ends.
+GIL_HANG = "test_the_gil_is_held_forever"
+GIL_PROBES = PROBES + textwrap.dedent(
+    f"""
+
+
+    def {GIL_HANG}():
+        import collections
+        import itertools
+
+        # Long enough for any sampler thread to run first: one that re-armed
+        # faulthandler's timer would have replaced the backstop's by now.
+        time.sleep(0.3)
+        collections.deque(itertools.repeat(None, 10 ** 15), maxlen=0)
+    """
+)
+
 
 def _run_child(
     tmp_path,
@@ -119,6 +154,7 @@ def _run_child(
     method: str | None = "signal",
     probes: str = PROBES,
     select: tuple[str, ...] = (),
+    conftest: str = CHILD_CONFTEST,
 ) -> str:
     """The child's output, stdout and stderr in one stream as in a CI log.
 
@@ -127,7 +163,7 @@ def _run_child(
     """
     completed = run_child_pytest(
         tmp_path,
-        conftest=CHILD_CONFTEST,
+        conftest=conftest,
         test_file="test_probes.py",
         source=probes,
         args=[
@@ -285,3 +321,69 @@ def test_without_pytest_timeout_loaded_the_backstop_stays_out_of_the_way(tmp_pat
 
     assert output.startswith("exit status 0\n"), output
     assert "1 passed" in output, output
+
+
+# -- With the stall diagnostic on (#4321) -------------------------------------
+#
+# rv-4321-1: the diagnostic must not take the backstop's timer. These hangs are
+# the ones a sampler re-arming faulthandler's timer would have left running:
+# its re-arm replaces the backstop's deadline, and while a C call keeps the
+# GIL nothing can re-arm it.
+
+
+@requires_signal_method
+@pytest.mark.timeout(SUBPROCESS_TIMEOUT_SECONDS + 15)
+def test_with_the_stall_diagnostic_on_each_hang_is_still_a_named_failure_with_its_stack(
+    tmp_path, monkeypatch,
+):
+    diagnostics = tmp_path / "diagnostics"
+    monkeypatch.setenv(stall_sampler.ENV_VAR, str(diagnostics))
+    child = tmp_path / "child"
+    child.mkdir()
+    hangs = {"test_timeout_is_swallowed": "test_timeout_is_swallowed", GIL_HANG: GIL_HANG}
+
+    output = _run_child(
+        child, workers=2, probes=GIL_PROBES, conftest=SAMPLED_CHILD_CONFTEST,
+        select=(*hangs, "test_passes"),
+    )
+
+    assert output.startswith("exit status 1\n"), output
+    reports = _crash_reports(output)
+    assert set(reports) == set(hangs), output
+    for name, frame in hangs.items():
+        (report,) = reports[name]
+        assert report.count("Timeout (") == 1, (name, report)
+        assert _hung_frame(frame).search(report), (name, report)
+    assert re.search(r"=+ 2 failed, 1 passed in [\d.]+s", output), output
+    # The diagnostic ran in every worker; the two the backstop ended sent no
+    # summary, and their files hold what they recorded before.
+    assert f"stall diagnostic (#4321): {diagnostics}" in output, output
+    assert output.count("ended without a summary") == 2, output
+    files = sorted(diagnostics.glob("stalls-gw*.jsonl"))
+    assert len(files) >= 3, files
+    for path in files:
+        assert path.read_text(encoding="utf-8").startswith('{"kind": "header"'), path
+
+
+@requires_signal_method
+@pytest.mark.timeout(SUBPROCESS_TIMEOUT_SECONDS + 15)
+def test_with_the_stall_diagnostic_on_a_held_gil_still_ends_a_serial_run_with_its_stack(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv(stall_sampler.ENV_VAR, str(tmp_path / "diagnostics"))
+    child = tmp_path / "child"
+    child.mkdir()
+
+    output = _run_child(
+        child, workers=0, probes=GIL_PROBES, conftest=SAMPLED_CHILD_CONFTEST,
+        select=(GIL_HANG,),
+    )
+
+    assert output.startswith("exit status 1\n"), output
+    assert re.search(rf"::{GIL_HANG} Timeout \(", output), output
+    assert output.count("Timeout (0:") == 1, output
+    assert _hung_frame(GIL_HANG).search(output), output
+    # The sampler was running alongside: its thread is in the dump.
+    assert re.search(
+        r'^  File "[^"\n]*stall_sampler\.py", line \d+ in _run$', output, re.M,
+    ), output
