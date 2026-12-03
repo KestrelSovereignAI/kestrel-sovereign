@@ -3954,6 +3954,66 @@ async def test_sqlite_doctor_rejects_missing_hold_history_anchor(
     assert any("Hold history anchor" in item for item in report.fail), report.fail
 
 
+@pytest.mark.asyncio
+async def test_4341_an_incomplete_wal_pair_on_the_host_database_is_reported_once(
+    tmp_path,
+):
+    """An incomplete WAL sidecar pair on the host-features database fails host
+    readiness, and that failure is the fault's one report: the #4257
+    ownership-repair check reads the same database and defers to it. Before
+    #4341 it also warned that the repair "could not be checked". With the
+    host state verified, the same check still reads the database and reports
+    its pending repair."""
+
+    from kestrel_sovereign.host_features.context import (
+        build_host_context,
+        close_host_context_resources,
+    )
+    from kestrel_sovereign.storage.async_database import OWNERSHIP_4257_REPAIR
+
+    _seed_ready(tmp_path)
+    host_dir = tmp_path / "host-data"
+    host_dir.mkdir(mode=0o700)
+    host_db = host_dir / "host-features.db"
+    context = await build_host_context(db_path=str(host_db))
+    assert context.hold_store is not None, context.backend_error
+    await close_host_context_resources(context)
+    with (tmp_path / ".env").open("a", encoding="utf-8") as env_file:
+        env_file.write(f"KESTREL_HOST_DB_PATH={host_db}\n")
+    with closing(sqlite3.connect(str(host_db))) as conn, conn:
+        conn.execute(
+            "DELETE FROM schema_backfills WHERE name = ?", (OWNERSHIP_4257_REPAIR,)
+        )
+    wal = Path(f"{host_db}-wal")
+    shm = Path(f"{host_db}-shm")
+    assert not wal.exists() and not shm.exists()
+    naming_the_host_database = f"host-features database {host_db}:"
+
+    verified = diagnose(tmp_path)
+    assert verified.ready, verified.fail
+    (pending,) = [
+        item for item in verified.warn if item.startswith(naming_the_host_database)
+    ]
+    assert "has not completed" in pending, pending
+
+    wal.write_bytes(b"")
+    if os.name != "nt":
+        wal.chmod(0o600)
+    report = diagnose(tmp_path)
+
+    assert not report.ready
+    reports = [
+        item for item in report.fail + report.warn if "WAL sidecar pair" in item
+    ]
+    assert len(reports) == 1, reports
+    assert reports[0] in report.fail, reports
+    assert reports[0].startswith("SQLite host readiness NOT verified"), reports
+    assert not [
+        item for item in report.warn if item.startswith(naming_the_host_database)
+    ], report.warn
+    assert not shm.exists(), "doctor created the missing SHM sidecar"
+
+
 def test_sqlite_doctor_rejects_fresh_explicit_target_in_nonprivate_parent(
     tmp_path,
 ):

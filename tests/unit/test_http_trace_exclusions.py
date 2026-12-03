@@ -9,6 +9,8 @@ config against a local in-memory exporter; nothing is published.
 
 from __future__ import annotations
 
+import tomllib
+
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -131,6 +133,130 @@ async def test_an_ordinary_query_is_still_traced(traced_app):
     app, exporter = traced_app
     path = "/api/conversations/messages/m1"
     assert await _traced_paths(app, exporter, "GET", path, params={"limit": "200", "session": "s1"}) == [path]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", POLLED_GETS)
+async def test_status_polling_is_collected_when_configured(traced_app, path):
+    app, exporter = traced_app
+    app.state.http_trace_settings = telemetry.HttpTraceSettings(status_polling=True)
+    assert await _traced_paths(app, exporter, "GET", path) == [path]
+    # Each setting governs only its own requests.
+    assert await _traced_paths(app, exporter, "POST", "/phoenix/graphql") == []
+
+
+@pytest.mark.asyncio
+async def test_the_phoenix_proxy_is_collected_when_configured(traced_app):
+    app, exporter = traced_app
+    app.state.http_trace_settings = telemetry.HttpTraceSettings(phoenix_proxy=True)
+    assert await _traced_paths(app, exporter, "POST", "/phoenix/graphql") == ["/phoenix/graphql"]
+    assert await _traced_paths(app, exporter, "GET", "/api/agents") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/api/artifacts/some-id", "/phoenix/api/artifacts/some-id"])
+async def test_no_setting_collects_a_private_route(traced_app, path):
+    app, exporter = traced_app
+    app.state.http_trace_settings = telemetry.HttpTraceSettings(status_polling=True, phoenix_proxy=True)
+    assert await _traced_paths(app, exporter, "GET", path) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/api/agents", "/phoenix/graphql"])
+async def test_no_setting_collects_a_credential_query(traced_app, path):
+    app, exporter = traced_app
+    app.state.http_trace_settings = telemetry.HttpTraceSettings(status_polling=True, phoenix_proxy=True)
+    assert await _traced_paths(app, exporter, "GET", path, params={"access_token": "x"}) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/api/agents", "/phoenix/graphql"])
+async def test_no_setting_overrides_an_operator_exclusion(traced_app, monkeypatch, path):
+    app, exporter = traced_app
+    app.state.http_trace_settings = telemetry.HttpTraceSettings(status_polling=True, phoenix_proxy=True)
+    monkeypatch.setenv("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS", path)
+    assert await _traced_paths(app, exporter, "GET", path) == []
+
+
+@pytest.fixture
+def tracing_toml(tmp_path, monkeypatch):
+    """Write the kestrel.toml that the real section loader reads."""
+    from kestrel_sovereign import config
+
+    monkeypatch.setattr(config, "_project_root_for_config", lambda: tmp_path)
+    return lambda text: (tmp_path / "kestrel.toml").write_text(text, encoding="utf-8")
+
+
+def test_settings_default_to_off_without_a_section(tracing_toml):
+    tracing_toml("[llm]\n")
+    assert telemetry.load_http_trace_settings() == telemetry.HttpTraceSettings(False, False)
+
+
+def test_settings_are_read_from_kestrel_toml(tracing_toml):
+    tracing_toml("[tracing]\nstatus_polling = true\n")
+    assert telemetry.load_http_trace_settings() == telemetry.HttpTraceSettings(True, False)
+
+
+@pytest.mark.parametrize(
+    "body,message",
+    [("status_poling = true", "status_poling"), ('phoenix_proxy = "yes"', "phoenix_proxy must be true or false")],
+)
+def test_a_bad_tracing_section_is_refused(tracing_toml, body, message):
+    tracing_toml(f"[tracing]\n{body}\n")
+    with pytest.raises(ValueError, match=message):
+        telemetry.load_http_trace_settings()
+
+
+def test_the_example_config_is_valid_and_shows_the_defaults(tracing_toml):
+    from pathlib import Path
+
+    example = Path(telemetry.__file__).resolve().parents[1] / "kestrel.toml.example"
+    text = example.read_text(encoding="utf-8")
+    tracing_toml(text)
+    assert tomllib.loads(text)["tracing"] == {"status_polling": False, "phoenix_proxy": False}
+    assert telemetry.load_http_trace_settings() == telemetry.HttpTraceSettings()
+
+
+@pytest.mark.asyncio
+async def test_host_startup_refuses_a_bad_tracing_section(tracing_toml, monkeypatch):
+    """Wiring: the host's own lifespan reads the section, before it opens the
+    stop-receipt store (the first resource), and does not start on a bad one."""
+    from kestrel_sovereign import server
+
+    opened = []
+
+    async def open_store(app):
+        opened.append(app)
+
+    monkeypatch.setattr(server, "_initialize_stop_receipts", open_store)
+    tracing_toml("[tracing]\nstatus_poling = true\n")
+    app = FastAPI()
+    with pytest.raises(ValueError, match="status_poling"):
+        async with server.lifespan(app):
+            pass
+    assert opened == []
+
+
+@pytest.mark.asyncio
+async def test_host_startup_applies_the_configured_settings(tracing_toml, monkeypatch):
+    """Wiring: what startup loads is what the request filter reads."""
+    from kestrel_sovereign import server
+
+    class SettingsApplied(Exception):
+        pass
+
+    async def stop_before_resources(app):
+        raise SettingsApplied
+
+    monkeypatch.setattr(server, "_initialize_stop_receipts", stop_before_resources)
+    tracing_toml("[tracing]\nstatus_polling = true\n")
+    app = FastAPI()
+    with pytest.raises(SettingsApplied):
+        async with server.lifespan(app):
+            pass
+    poll = {"type": "http", "method": "GET", "path": "/api/agents", "query_string": b"", "app": app}
+    assert telemetry.untraced_request(poll) is False
+    assert telemetry.untraced_request({**poll, "path": "/phoenix/graphql"}) is True
 
 
 def test_an_invalid_operator_pattern_fails_at_app_construction(monkeypatch):

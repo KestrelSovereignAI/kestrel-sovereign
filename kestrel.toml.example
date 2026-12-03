@@ -162,6 +162,18 @@ include_repos = ["jaslogic1/RemoteCares"]
 exclude_repos = []
 
 # =============================================================================
+# Tracing - HTTP requests left out of the trace store by default
+# =============================================================================
+# Set to true and restart the host to collect them. Agent, LLM, tool and A2A
+# spans are always collected. An unknown key here stops the host from starting.
+[tracing]
+# Console status polling (/health, /api/agents, hold/stop status, approvals):
+# thousands of spans an hour while a console is open.
+status_polling = false
+# Requests through the /phoenix proxy. Viewing traces then records traces.
+phoenix_proxy = false
+
+# =============================================================================
 # Model Catalog - Manual Overrides Only
 # =============================================================================
 # Retrieval is intentionally default-off: semantic assertion recall requires a

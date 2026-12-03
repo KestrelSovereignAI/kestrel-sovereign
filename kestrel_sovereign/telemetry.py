@@ -16,7 +16,9 @@ Configuration via standard OTEL environment variables:
 
 HTTP request spans come from FastAPI's native telemetry. Every Kestrel FastAPI
 application is built with :func:`fastapi_telemetry_config`, whose
-:func:`untraced_request` hook decides which requests get no span.
+:func:`untraced_request` hook decides which requests get no span. The
+``[tracing]`` section of kestrel.toml (:class:`HttpTraceSettings`) turns
+collection of the high-volume requests on.
 """
 import functools
 import json
@@ -25,6 +27,7 @@ import os
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, fields
 from enum import Enum
 from typing import Any, Dict, Optional
 
@@ -94,9 +97,59 @@ def is_tracing_enabled() -> bool:
     return bool(os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT"))
 
 
+TRACING_SECTION = "tracing"
+
+
+@dataclass(frozen=True)
+class HttpTraceSettings:
+    """Which high-volume HTTP requests are collected: kestrel.toml ``[tracing]``.
+
+    Both default to off. Neither setting reaches the private-route, credential
+    or operator exclusions, which :func:`untraced_request` checks first.
+    """
+
+    #: Console status reads (:data:`_POLLED_STATUS_PATH`).
+    status_polling: bool = False
+    #: Requests through the host's own ``/phoenix`` proxy. Viewing traces
+    #: then records traces.
+    phoenix_proxy: bool = False
+
+
+def load_http_trace_settings() -> HttpTraceSettings:
+    """Read ``[tracing]``; raise ``ValueError`` on an unknown key or non-boolean.
+
+    A mistyped setting would otherwise look like a setting that does nothing.
+    """
+    from kestrel_sovereign.config import load_section
+
+    section = load_section(TRACING_SECTION)
+    known = {field.name for field in fields(HttpTraceSettings)}
+    unknown = sorted(set(section) - known)
+    if unknown:
+        raise ValueError(
+            f"kestrel.toml [{TRACING_SECTION}] has unknown setting(s) "
+            f"{', '.join(unknown)}; known settings: {', '.join(sorted(known))}"
+        )
+    for name, value in section.items():
+        if not isinstance(value, bool):
+            raise ValueError(
+                f"kestrel.toml [{TRACING_SECTION}] {name} must be true or false, "
+                f"not {value!r}"
+            )
+    return HttpTraceSettings(**section)
+
+
+def _http_trace_settings(scope) -> HttpTraceSettings:
+    # FastAPI puts the app on the scope before it consults the hook. An app
+    # whose startup has not set them (or a bare test app) gets the defaults.
+    app = scope.get("app")
+    settings = getattr(getattr(app, "state", None), "http_trace_settings", None)
+    return settings if settings is not None else HttpTraceSettings()
+
+
 #: Console status reads the UI polls every few seconds. Each is a content-free
 #: GET; traced, they were ~94% of all exported spans and buried the agent
-#: traces (#4278). Matched for GET/HEAD only: ``POST /api/host/hold`` engages
+#: traces (#4278), so they are collected only on request. Matched for GET/HEAD only: ``POST /api/host/hold`` engages
 #: a Hold and stays traced. ``/health`` and the approval queue are also polled
 #: per agent, through the ``/api/agents/<name>`` prefix.
 _POLLED_STATUS_PATH = re.compile(
@@ -176,8 +229,10 @@ def untraced_request(scope) -> bool:
       redactor covers). FastAPI records ``url.query`` with only its own short
       list of names redacted, so such a request is not traced at all;
     - operator patterns from the OTel excluded-URL variables;
-    - the host's own Phoenix proxy, so viewing traces does not create traces;
-    - console status polling, GET and HEAD only.
+    - the host's own Phoenix proxy, so viewing traces does not create traces,
+      unless ``[tracing] phoenix_proxy`` collects it;
+    - console status polling, GET and HEAD only, unless ``[tracing]
+      status_polling`` collects it.
     """
     private, query_carries_credentials, phoenix_root = _fixed_untraced_rules()
     # The decoded ASGI path, which is what FastAPI records. The private
@@ -190,10 +245,12 @@ def untraced_request(scope) -> bool:
     operator = _operator_excluded_urls()
     if operator is not None and operator.search(_request_url(scope)):
         return True
+    settings = _http_trace_settings(scope)
     if path == phoenix_root or path.startswith(phoenix_root + "/"):
-        return True
+        return not settings.phoenix_proxy
     return (
-        scope.get("type") == "http"
+        not settings.status_polling
+        and scope.get("type") == "http"
         and scope.get("method", "").upper() in _POLLING_METHODS
         and _POLLED_STATUS_PATH.match(path) is not None
     )

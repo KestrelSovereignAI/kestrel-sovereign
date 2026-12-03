@@ -1414,7 +1414,9 @@ async def test_4293_doctor_reports_a_pending_repair_on_the_host_features_databas
 
     def report_for(environment=env):
         report = doctor.DoctorReport()
-        doctor._check_host_ownership_repair(environment, tmp_path, report)
+        doctor._check_host_ownership_repair(
+            environment, tmp_path, report, host_state_verified=True
+        )
         return report
 
     assert report_for().warn == [], "an absent database is a first boot"
@@ -1472,7 +1474,9 @@ def test_4293_doctor_runs_the_host_ownership_repair_check(tmp_path, monkeypatch)
     calls = []
     monkeypatch.setattr(
         doctor, "_check_host_ownership_repair",
-        lambda env, project_dir, report: calls.append(project_dir),
+        lambda env, project_dir, report, *, host_state_verified: calls.append(
+            project_dir
+        ),
     )
     monkeypatch.setattr(doctor, "_check_core_lock", lambda report: None)
     monkeypatch.setattr(doctor, "_check_semantic_registry", lambda report: None)
