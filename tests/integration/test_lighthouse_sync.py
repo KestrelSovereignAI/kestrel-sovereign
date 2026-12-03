@@ -13,7 +13,10 @@ from unittest.mock import AsyncMock, Mock, patch, MagicMock
 
 from kestrel_sovereign.storage.car_builder import CARBuilder
 from kestrel_sovereign.storage.sync.retention import RetentionPolicy
+from kestrel_sovereign.storage.sync.snapshot_crypto import seal_bytes
 from kestrel_sovereign.storage.sync.targets import LighthouseTarget, SyncResult
+
+pytestmark = pytest.mark.usefixtures("env_with_master_key")
 
 
 LIGHTHOUSE_REST_CLIENT = "kestrel_sovereign.storage.providers.lighthouse_rest.LighthouseRestClient"
@@ -154,7 +157,7 @@ class TestSyncSnapshot:
         assert result.success is True
         assert result.bytes_synced == 23
         assert result.metadata["cid"] == "QmSnapshot123"
-        assert result.metadata["format"] == "car-v1/raw-sqlite"
+        assert result.metadata["format"] == "car-v1/kestrel-snapshot-v1"
         assert target._latest_cid == "QmSnapshot123"
         mock_client.upload_car.assert_awaited_once()
         upload_car_kwargs = mock_client.upload_car.await_args.kwargs
@@ -167,7 +170,7 @@ class TestSyncSnapshot:
         manifest = target._load_local_manifest()
         assert manifest is not None
         assert manifest["snapshot_cid"] == "QmSnapshot123"
-        assert manifest["snapshot_format"] == "car-v1/raw-sqlite"
+        assert manifest["snapshot_format"] == "car-v1/kestrel-snapshot-v1"
         assert manifest["raw_snapshot_size"] == len(b"SQLite database content")
         assert manifest["snapshot_payload_cid"].startswith("b")
         assert re.fullmatch(
@@ -258,7 +261,7 @@ class TestRestoreSnapshot:
         dest = tmp_path / "restored.db"
         db_content = b"restored database content"
 
-        mock_client = _mock_rest_client(download_content=db_content)
+        mock_client = _mock_rest_client(download_content=seal_bytes("agent-1", db_content))
 
         with patch.dict("os.environ", {"LIGHTHOUSE_STATE_CID": "QmExplicit123"}):
             with patch(
@@ -278,7 +281,7 @@ class TestRestoreSnapshot:
         dest = tmp_path / "restored.db"
         db_content = b"restored database content"
         builder = CARBuilder()
-        payload_cid = builder.add_raw_block(db_content)
+        payload_cid = builder.add_raw_block(seal_bytes("agent-1", db_content))
         builder.set_root(payload_cid)
 
         mock_client = _mock_rest_client(download_content=builder.build())
@@ -303,7 +306,7 @@ class TestRestoreSnapshot:
 
         target._save_local_manifest({"snapshot_cid": "QmFromManifest"})
 
-        mock_client = _mock_rest_client(download_content=db_content)
+        mock_client = _mock_rest_client(download_content=seal_bytes("agent-1", db_content))
 
         with patch(
             LIGHTHOUSE_REST_CLIENT,
@@ -352,7 +355,7 @@ class TestRestoreSnapshot:
         dest = tmp_path / "nested" / "dir" / "restored.db"
         target._save_local_manifest({"snapshot_cid": "QmNested"})
 
-        mock_client = _mock_rest_client(download_content=b"data")
+        mock_client = _mock_rest_client(download_content=seal_bytes("agent-1", b"data"))
 
         with patch(
             LIGHTHOUSE_REST_CLIENT,

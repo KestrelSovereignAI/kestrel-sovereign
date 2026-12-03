@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from kestrel_sovereign.storage.sync.snapshot_crypto import SNAPSHOT_ENCRYPTION, seal_bytes
 from kestrel_sovereign.storage.sync.targets import (
     TrustTier,
     SyncTarget,
@@ -22,6 +23,8 @@ from kestrel_sovereign.storage.sync.targets import (
     LighthouseTarget,
     S3Target,
 )
+
+pytestmark = pytest.mark.usefixtures("env_with_master_key")
 from kestrel_sovereign.storage.sync.service import SyncService
 
 
@@ -139,7 +142,11 @@ class TestSovereignIPFSTarget:
             with open(db_path, "rb") as f:
                 content_hash = hashlib.sha256(f.read()).hexdigest()
 
-            manifest = {"content_hash": content_hash, "cid": "QmTest"}
+            manifest = {
+                "content_hash": content_hash,
+                "cid": "QmTest",
+                "snapshot_encryption": SNAPSHOT_ENCRYPTION,
+            }
             target._save_local_manifest(manifest)
 
             result = await target.sync_snapshot(db_path)
@@ -225,7 +232,7 @@ class TestSovereignIPFSTarget:
             target._save_local_manifest({"cid": "QmRestoreCID"})
 
             mock_response = MagicMock()
-            mock_response.content = b"fake-sqlite-data"
+            mock_response.content = seal_bytes("test", b"fake-sqlite-data")
             mock_response.raise_for_status = MagicMock()
 
             mock_client = AsyncMock()

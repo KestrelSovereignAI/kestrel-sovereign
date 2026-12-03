@@ -15,7 +15,14 @@ from kestrel_sovereign.storage.sync.retention import (
     classify,
     parse_timestamp,
 )
-from kestrel_sovereign.storage.sync.targets import SyncTarget, SyncResult, TrustTier
+from kestrel_sovereign._async_ownership import run_blocking_operation
+from kestrel_sovereign.storage.sync.snapshot_crypto import SNAPSHOT_ENCRYPTION, seal_bytes
+from kestrel_sovereign.storage.sync.targets import (
+    SyncTarget,
+    SyncResult,
+    TrustTier,
+    _offloaded_snapshot_bytes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,8 +31,7 @@ class S3Target(SyncTarget):
     """
     Amazon S3 / S3-compatible storage target.
 
-    Stores database snapshots and WAL segments in S3,
-    compatible with Litestream's format.
+    Stores encrypted database snapshots and WAL segments in S3.
     """
 
     def __init__(
@@ -36,6 +42,7 @@ class S3Target(SyncTarget):
         endpoint_url: Optional[str] = None,
         access_key_id: Optional[str] = None,
         secret_access_key: Optional[str] = None,
+        agent_id: str = "default",
     ):
         """
         Initialize S3 target.
@@ -47,6 +54,7 @@ class S3Target(SyncTarget):
             endpoint_url: Custom endpoint for S3-compatible services
             access_key_id: AWS access key (uses env var if not provided)
             secret_access_key: AWS secret key (uses env var if not provided)
+            agent_id: The agent whose backup key seals what is uploaded
         """
         self.bucket = bucket
         self.prefix = prefix.rstrip("/") + "/"
@@ -54,6 +62,7 @@ class S3Target(SyncTarget):
         self.endpoint_url = endpoint_url
         self._access_key_id = access_key_id
         self._secret_access_key = secret_access_key
+        self.agent_id = agent_id
         self._client = None
 
     kind = "s3"
@@ -89,15 +98,13 @@ class S3Target(SyncTarget):
         return self._client
 
     async def sync_snapshot(self, db_path: Path) -> SyncResult:
-        """Upload full database snapshot to S3."""
+        """Upload an encrypted, consistent database snapshot to S3."""
         timestamp = datetime.now(timezone.utc)
 
         try:
             client = await self._get_client()
 
-            # Read database file
-            with open(db_path, "rb") as f:
-                data = f.read()
+            data, _content_hash = await _offloaded_snapshot_bytes(db_path, self.agent_id)
 
             # Upload with timestamp in key
             key = f"{self.prefix}snapshots/{timestamp.strftime('%Y%m%d_%H%M%S')}.db"
@@ -105,7 +112,7 @@ class S3Target(SyncTarget):
                 Bucket=self.bucket,
                 Key=key,
                 Body=data,
-                Metadata={"source_path": str(db_path)},
+                Metadata={"snapshot_encryption": SNAPSHOT_ENCRYPTION},
             )
 
             # Update latest pointer
@@ -142,7 +149,7 @@ class S3Target(SyncTarget):
             )
 
     async def sync_wal(self, wal_path: Path, position: int) -> SyncResult:
-        """Upload WAL segment to S3."""
+        """Upload an encrypted WAL segment to S3."""
         timestamp = datetime.now(timezone.utc)
 
         try:
@@ -167,8 +174,9 @@ class S3Target(SyncTarget):
             await client.put_object(
                 Bucket=self.bucket,
                 Key=key,
-                Body=data,
+                Body=await run_blocking_operation(seal_bytes, self.agent_id, data),
                 Metadata={
+                    "snapshot_encryption": SNAPSHOT_ENCRYPTION,
                     "position": str(position),
                     "size": str(len(data)),
                 },

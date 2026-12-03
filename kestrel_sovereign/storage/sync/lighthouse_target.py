@@ -38,11 +38,17 @@ from kestrel_sovereign.storage.sync.retention import (
     load_retention_policy,
     parse_timestamp,
 )
+from kestrel_sovereign.storage.sync.snapshot_crypto import (
+    SNAPSHOT_ENCRYPTION,
+    SnapshotCryptoError,
+)
 from kestrel_sovereign.storage.sync.targets import (
     SyncResult,
     SyncTarget,
     TrustTier,
     _offloaded_snapshot_file,
+    already_uploaded,
+    restore_downloaded_snapshot,
 )
 
 if TYPE_CHECKING:
@@ -104,7 +110,7 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
     # Tag prefix for filtering uploads via Lighthouse API
     SNAPSHOT_TAG = "kestrel-state"
     MANIFEST_TAG = "kestrel-manifest"
-    SNAPSHOT_FORMAT_CAR_V1 = "car-v1/raw-sqlite"
+    SNAPSHOT_FORMAT_CAR_V1 = f"car-v1/{SNAPSHOT_ENCRYPTION}"
     SNAPSHOT_NAME_PREFIX = "kestrel_state"
     MANIFEST_NAME_PREFIX = "kestrel_manifest"
 
@@ -151,8 +157,10 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
         return TrustTier.DELEGATED
 
     async def sync_snapshot(self, db_path: Path) -> SyncResult:
-        """Upload snapshot to Lighthouse and update manifest.
+        """Upload an encrypted snapshot to Lighthouse and update manifest.
 
+        Lighthouse serves an upload to anyone with its CID, so only a sealed
+        snapshot is sent; without ``KESTREL_DATA_KEY`` the upload fails.
         Uses sqlite3.backup() for a consistent snapshot and skips upload
         if the content hash matches the previous upload. The snapshot stays
         on disk and its CAR is streamed from the file in bounded chunks:
@@ -167,15 +175,11 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
             )
 
             # Use sqlite3.backup() for consistent snapshot (safe with active WAL)
-            async with _offloaded_snapshot_file(db_path) as snapshot:
-                snapshot_path = snapshot.path
-                digest = snapshot.sha256
-                raw_size = snapshot.size
-
+            async with _offloaded_snapshot_file(db_path, self.agent_id) as snapshot:
                 # Skip upload if content unchanged
-                content_hash = digest.hex()
+                content_hash = snapshot.content_hash
                 manifest = self._load_local_manifest()
-                if manifest and manifest.get("content_hash") == content_hash:
+                if already_uploaded(manifest, content_hash):
                     logger.debug(f"Snapshot unchanged (hash={content_hash[:12]}), skipping upload")
                     return SyncResult(
                         success=True,
@@ -191,7 +195,9 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
                     tag = f"{self.SNAPSHOT_TAG}-{self.agent_id}"
                     timestamp_token = self._timestamp_token(timestamp)
                     snapshot_filename = self._structured_snapshot_filename(timestamp_token)
-                    body, payload_cid = self._snapshot_car_body(digest, snapshot_path, raw_size)
+                    body, payload_cid = self._snapshot_car_body(
+                        snapshot.sha256, snapshot.path, snapshot.size
+                    )
                     with body:
                         pruned_first = await self._make_room(client, body.length)
                         try:
@@ -224,13 +230,17 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
                         "snapshot_size": size,
                         "snapshot_format": self.SNAPSHOT_FORMAT_CAR_V1,
                         "snapshot_payload_cid": payload_cid,
-                        "raw_snapshot_size": raw_size,
+                        "snapshot_encryption": SNAPSHOT_ENCRYPTION,
+                        "raw_snapshot_size": snapshot.raw_size,
                         "uploaded_at": timestamp.isoformat(),
                         "upload_name": snapshot_filename,
                         "source_file": db_path.name,
-                        "content_hash": content_hash,
                     }
-                    await self._upload_manifest(client, new_manifest)
+                    # The uploaded manifest is as public as the snapshot; the
+                    # database's own hash stays on this host.
+                    await self._upload_manifest(
+                        client, new_manifest, local_only={"content_hash": content_hash}
+                    )
                 finally:
                     await close_native_execution_stream(client, retain_originals=True)
 
@@ -382,8 +392,15 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
         failure.__cause__ = error
         return failure
 
-    async def _upload_manifest(self, client: Any, manifest: Dict[str, Any]) -> None:
-        """Upload manifest file to Lighthouse and save locally."""
+    async def _upload_manifest(
+        self,
+        client: Any,
+        manifest: Dict[str, Any],
+        *,
+        local_only: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Upload manifest file to Lighthouse and save it locally, the local
+        copy with ``local_only`` added."""
         try:
             manifest_bytes = json.dumps(manifest, indent=2).encode("utf-8")
             tag = f"{self.MANIFEST_TAG}-{self.agent_id}"
@@ -400,6 +417,7 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
             )
 
             manifest_cid = result.get("Hash") or result.get("cid")
+            manifest.update(local_only or {})
             manifest["manifest_cid"] = manifest_cid
             manifest["manifest_upload_name"] = manifest_filename
             self._save_local_manifest(manifest)
@@ -410,6 +428,7 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
             logger.warning(
                 "Failed to upload manifest (snapshot is safe): %s: %s", type(e).__name__, e
             )
+            manifest.update(local_only or {})
             self._save_local_manifest(manifest)
 
     async def restore_snapshot(self, dest_path: Path) -> Optional[SyncResult]:
@@ -426,6 +445,11 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
 
         Returns:
             SyncResult if restore succeeded, None if no snapshot found
+
+        Raises:
+            SnapshotCryptoError: A snapshot was found and downloaded but this
+                host cannot open it. Not a failed result: a caller that reads
+                one as "no snapshot" would start the agent empty.
         """
         timestamp = datetime.now(timezone.utc)
 
@@ -455,24 +479,24 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
 
             content = self._extract_snapshot_content(content)
 
-            # Write to destination
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(dest_path, "wb") as f:
-                f.write(content)
-
-            logger.info(
-                f"Restored {len(content)} bytes from Lighthouse to {dest_path}"
+            written = await restore_downloaded_snapshot(
+                self.agent_id, content, dest_path, self.name
             )
+
+            logger.info(f"Restored {written} bytes from Lighthouse to {dest_path}")
 
             return SyncResult(
                 success=True,
                 target_name=self.name,
-                bytes_synced=len(content),
+                bytes_synced=written,
                 frames_synced=0,
                 timestamp=timestamp,
                 metadata={"cid": snapshot_cid, "action": "restore"},
             )
 
+        except SnapshotCryptoError as e:
+            logger.error("Cannot open the Lighthouse snapshot: %s: %s", type(e).__name__, e)
+            raise
         except Exception as e:
             # The same empty-message timeout as the upload door (#3189).
             logger.error(
@@ -502,7 +526,7 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
         return UploadBody([prefix, snapshot_path]), payload_cid
 
     def _build_snapshot_car(self, content: bytes) -> tuple[bytes, str]:
-        """Pack a SQLite snapshot held in memory as a single-block CAR archive:
+        """Pack a snapshot held in memory as a single-block CAR archive:
         the same bytes ``_snapshot_car_body`` streams for a file holding it."""
         prefix, payload_cid = single_raw_block_car_prefix(
             hashlib.sha256(content).digest(), len(content)
@@ -564,7 +588,7 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
         return self._upload_filename(upload) == f"manifest_{self.agent_id}.json"
 
     def _extract_snapshot_content(self, content: bytes) -> bytes:
-        """Return raw SQLite bytes from CAR snapshots, preserving legacy raw files."""
+        """Return the snapshot inside a CAR, preserving legacy files that are not one."""
         try:
             reader = CARReader(content)
             if not reader.verify():
@@ -576,7 +600,7 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
             return root_block
         except Exception as e:
             logger.debug(
-                "Downloaded snapshot is not a CAR archive; treating as raw SQLite: %s",
+                "Downloaded snapshot is not a CAR archive; treating it as the snapshot itself: %s",
                 e,
             )
             return content

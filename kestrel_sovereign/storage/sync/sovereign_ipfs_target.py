@@ -14,11 +14,17 @@ from typing import Any, Dict, Optional
 
 from kestrel_sovereign.storage.sync.manifest_manager import ManifestManagerMixin
 from kestrel_sovereign.storage.sync.retention import RetentionPolicy
+from kestrel_sovereign.storage.sync.snapshot_crypto import (
+    SNAPSHOT_ENCRYPTION,
+    SnapshotCryptoError,
+)
 from kestrel_sovereign.storage.sync.targets import (
     SyncTarget,
     SyncResult,
     TrustTier,
     _offloaded_snapshot_bytes,
+    already_uploaded,
+    restore_downloaded_snapshot,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,15 +70,17 @@ class SovereignIPFSTarget(ManifestManagerMixin, SyncTarget):
         return self._client
 
     async def sync_snapshot(self, db_path: Path) -> SyncResult:
-        """Upload consistent snapshot via Kubo /api/v0/add?pin=true."""
+        """Upload an encrypted, consistent snapshot via Kubo /api/v0/add?pin=true."""
         timestamp = datetime.now(timezone.utc)
 
         try:
-            content, content_hash = await _offloaded_snapshot_bytes(db_path)
+            content, content_hash = await _offloaded_snapshot_bytes(
+                db_path, self.agent_id
+            )
 
             # Content-hash dedup
             manifest = self._load_local_manifest()
-            if manifest and manifest.get("content_hash") == content_hash:
+            if already_uploaded(manifest, content_hash):
                 logger.debug(f"Sovereign IPFS snapshot unchanged (hash={content_hash[:12]}), skipping")
                 return SyncResult(
                     success=True,
@@ -90,7 +98,7 @@ class SovereignIPFSTarget(ManifestManagerMixin, SyncTarget):
             response = await client.post(
                 f"{self.api_url}/api/v0/add",
                 params={"pin": "true", "quieter": "true"},
-                files={"file": (filename, content, "application/x-sqlite3")},
+                files={"file": (filename, content, "application/octet-stream")},
             )
             response.raise_for_status()
             result_data = response.json()
@@ -104,6 +112,7 @@ class SovereignIPFSTarget(ManifestManagerMixin, SyncTarget):
                 "agent_id": self.agent_id,
                 "cid": cid,
                 "content_hash": content_hash,
+                "snapshot_encryption": SNAPSHOT_ENCRYPTION,
                 "size": len(content),
                 "uploaded_at": timestamp.isoformat(),
             }
@@ -181,23 +190,26 @@ class SovereignIPFSTarget(ManifestManagerMixin, SyncTarget):
             response.raise_for_status()
             content = response.content
 
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(dest_path, "wb") as f:
-                f.write(content)
+            written = await restore_downloaded_snapshot(
+                self.agent_id, content, dest_path, self.name
+            )
 
             logger.info(
-                f"Restored snapshot from sovereign IPFS: {cid} ({len(content)} bytes)"
+                f"Restored snapshot from sovereign IPFS: {cid} ({written} bytes)"
             )
 
             return SyncResult(
                 success=True,
                 target_name=self.name,
-                bytes_synced=len(content),
+                bytes_synced=written,
                 frames_synced=0,
                 timestamp=timestamp,
                 metadata={"cid": cid},
             )
 
+        except SnapshotCryptoError as e:
+            logger.error("Cannot open the sovereign IPFS snapshot: %s: %s", type(e).__name__, e)
+            raise
         except Exception as e:
             logger.warning(f"Sovereign IPFS restore failed: {e}")
             return None

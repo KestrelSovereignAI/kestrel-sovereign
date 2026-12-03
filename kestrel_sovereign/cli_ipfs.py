@@ -565,9 +565,17 @@ def _cmd_pin(args) -> int:
     """``kestrel ipfs pin [--api-url URL] [--manifest PATH]``.
 
     Default behaviour — iterate ``agent_data/*/kestrel_prime.db``,
-    snapshot each DB into a tempfile, POST to the IPFS API's
-    ``/api/v0/add?pin=true``. Matches the bash predecessor.
+    snapshot each DB into a tempfile, seal it under that agent's backup key,
+    POST to the IPFS API's ``/api/v0/add?pin=true``. A node serves what it
+    pins to anyone with the CID, so an agent that cannot be identified, or
+    a host with no ``KESTREL_DATA_KEY``, pins nothing.
     """
+    from kestrel_sovereign.identity.local_anchor import (
+        AgentDIDLookupMode,
+        read_anchor_agent_did_sync,
+    )
+    from kestrel_sovereign.storage.sync.snapshot_crypto import SnapshotCryptoError, seal
+
     api_url: str = getattr(args, "api_url", None) or _DEFAULT_IPFS_API
     manifest_arg: Optional[str] = getattr(args, "manifest", None)
 
@@ -616,13 +624,23 @@ def _cmd_pin(args) -> int:
             prefix=f"ipfs-{agent_name}-", suffix=".db", delete=False,
         ) as tmp:
             tmp_path = Path(tmp.name)
+        sealed_path = tmp_path.with_suffix(".sealed")
         try:
-            _snapshot_sqlite(db_path, tmp_path)
-            size = tmp_path.stat().st_size
+            try:
+                did = read_anchor_agent_did_sync(
+                    str(entry), mode=AgentDIDLookupMode.INSPECTION
+                )
+                _snapshot_sqlite(db_path, tmp_path)
+                with open(tmp_path, "rb") as raw, open(sealed_path, "wb") as sealed:
+                    seal(did, raw, sealed)
+            except (SnapshotCryptoError, ValueError, RuntimeError, sqlite3.Error, OSError) as e:
+                print(f"  {agent_name}: FAILED, not pinned - {e}")
+                continue
+            size = sealed_path.stat().st_size
             try:
                 cid = _ipfs_add_file(
                     api_url,
-                    tmp_path,
+                    sealed_path,
                     name=f"{agent_name}/kestrel_prime.db",
                     timeout=120.0,
                 )
@@ -632,10 +650,11 @@ def _cmd_pin(args) -> int:
                 continue
             print(f"  {agent_name}: {cid} ({_format_size(size)})")
         finally:
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+            for path in (tmp_path, sealed_path):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     if not found_any:
         print(

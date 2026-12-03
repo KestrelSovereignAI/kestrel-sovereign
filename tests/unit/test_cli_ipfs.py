@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+import tempfile
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -419,7 +420,89 @@ def test_pin_unreachable_api_errors(tmp_path, monkeypatch, capsys):
     assert "Cannot reach IPFS API" in err
 
 
-def test_pin_iterates_agents_and_prints_cid(tmp_path, monkeypatch, capsys):
+@pytest.fixture
+def known_agents(env_with_master_key, monkeypatch):
+    """Every agent directory holds the birth record of ``did:test:<name>``."""
+    from kestrel_sovereign.identity import local_anchor
+
+    monkeypatch.setattr(
+        local_anchor,
+        "read_anchor_agent_did_sync",
+        lambda storage_dir, *, mode: f"did:test:{Path(storage_dir).name}",
+    )
+
+
+def _pin(tmp_path, monkeypatch):
+    """Run ``pin``; return (exit code, the bytes sent to IPFS)."""
+    sent: list[bytes] = []
+    monkeypatch.setattr(
+        cli_ipfs, "_ipfs_api_get", lambda url, path, *, timeout=5.0: {"ID": "QmPeer"}
+    )
+
+    def add(api_url, file_path, *, name, timeout=120.0):
+        sent.append(Path(file_path).read_bytes())
+        return "QmCID"
+
+    monkeypatch.setattr(cli_ipfs, "_ipfs_add_file", add)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    rc = cli_ipfs.cmd_ipfs(
+        _Args(ipfs_command="pin", api_url="http://localhost:5001",
+              manifest=str(tmp_path / "agents"))
+    )
+    assert list(scratch.iterdir()) == []
+    return rc, sent
+
+
+def test_pin_publishes_only_sealed_snapshots(tmp_path, monkeypatch, known_agents):
+    from kestrel_sovereign.storage.sync.snapshot_crypto import write_restored_snapshot
+
+    (tmp_path / "agents").mkdir()
+    db = _make_agent_db(tmp_path / "agents", "alice")
+
+    rc, (sent,) = _pin(tmp_path, monkeypatch)
+
+    assert rc == 0
+    assert b"hello" in db.read_bytes() and b"hello" not in sent
+    assert b"SQLite format 3" not in sent
+    opened = tmp_path / "opened.db"
+    write_restored_snapshot("did:test:alice", sent, opened)
+    conn = sqlite3.connect(str(opened))
+    rows = conn.execute("SELECT val FROM t").fetchall()
+    conn.close()
+    assert rows == [("hello",)]
+
+
+def test_pin_publishes_nothing_for_an_agent_it_cannot_identify(
+    tmp_path, monkeypatch, env_with_master_key, capsys
+):
+    (tmp_path / "agents").mkdir()
+    _make_agent_db(tmp_path / "agents", "alice")  # no birth record
+
+    _rc, sent = _pin(tmp_path, monkeypatch)
+
+    assert sent == []
+    assert "FAILED, not pinned" in capsys.readouterr().out
+
+
+def test_pin_publishes_nothing_without_a_key(tmp_path, monkeypatch, known_agents, capsys):
+    from kestrel_sovereign.storage.sync import snapshot_crypto
+
+    def no_key(*args):
+        raise snapshot_crypto.MasterKeyNotConfiguredError("KESTREL_DATA_KEY not set")
+
+    monkeypatch.setattr(snapshot_crypto, "encrypt", no_key)
+    (tmp_path / "agents").mkdir()
+    _make_agent_db(tmp_path / "agents", "alice")
+
+    _rc, sent = _pin(tmp_path, monkeypatch)
+
+    assert sent == []
+    assert "KESTREL_DATA_KEY" in capsys.readouterr().out
+
+
+def test_pin_iterates_agents_and_prints_cid(tmp_path, monkeypatch, capsys, known_agents):
     _make_agent_db(tmp_path, "alice")
     _make_agent_db(tmp_path, "bob")
     # Plus a non-DB agent dir to exercise the SKIP path.
@@ -456,7 +539,7 @@ def test_pin_iterates_agents_and_prints_cid(tmp_path, monkeypatch, capsys):
 
 
 def test_pin_handles_per_agent_failure_without_aborting(
-    tmp_path, monkeypatch, capsys,
+    tmp_path, monkeypatch, capsys, known_agents,
 ):
     _make_agent_db(tmp_path, "alice")
     _make_agent_db(tmp_path, "bob")
