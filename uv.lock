@@ -3116,7 +3116,7 @@ all = [
 
 [[package]]
 name = "kestrel-sovereign"
-version = "0.66.15"
+version = "0.66.16"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },

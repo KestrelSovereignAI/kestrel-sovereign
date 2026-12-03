@@ -44,6 +44,8 @@ def test_minimum_lane_cannot_silently_skip_native_or_omit_regressions():
         "public_stream_rename_retains_privacy",
         "native_fanout_physically_joins_stronger_late_sibling",
         "terminate_child_preserves_active_cancellation_group",
+        "tests/unit/test_registered_recall.py",
+        "every_served_type_declares_scope_source_and_canonical_requirement",
     ):
         assert name in run
     env = step["env"]

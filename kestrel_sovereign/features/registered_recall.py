@@ -256,9 +256,9 @@ class ServedType:
     #: it must be governed with a mapping producer, or it is withheld.
     canonical_required: bool
     #: Exact property filters every read of the type pushes into SQL.
-    filters: Mapping[str, str] = _EMPTY
+    filters: Mapping[str, str] = field(default_factory=lambda: _EMPTY)
     #: Exact property filters a current read (not ``include_retired``) adds.
-    current_filters: Mapping[str, str] = _EMPTY
+    current_filters: Mapping[str, str] = field(default_factory=lambda: _EMPTY)
 
     def __post_init__(self) -> None:
         if not isinstance(self.scope, ScopeCarrier):
