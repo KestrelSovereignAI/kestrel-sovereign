@@ -93,6 +93,7 @@ from kestrel_sovereign.storage.async_graph_store import (
     NodePagePosition,
 )
 from kestrel_sovereign.storage.conversation_ids import coerce_persistent_message_id
+from kestrel_sovereign.storage.graph_edge_order import EDGE_ORDER_PROPERTY
 from kestrel_sovereign.storage.node_scope import scoped_id_suffix
 from kestrel_sovereign.storage.node_type_registry import (
     ACTION_ITEM_NODE_TYPE,
@@ -138,8 +139,10 @@ MESSAGE_NODE_TYPE = "message"
 #: writes it; ``schema_router`` adds a person's interaction properties to it).
 MENTIONS_EDGE = "mentions"
 
-#: The edge property a linked read orders by, newest first.
-LINK_ORDER_PROPERTY = "recorded_at"
+#: The edge property a linked read orders by, newest first: the only order
+#: :meth:`AsyncGraphStore.query_in_edges` serves, from the column the
+#: database derives from it (#4283).
+LINK_ORDER_PROPERTY = EDGE_ORDER_PROPERTY
 
 #: The release that removes the five fixed recall tools (rv-4155-1). Until then
 #: each is an alias of this read (:data:`FIXED_RECALL_ALIASES`).

@@ -27,7 +27,12 @@ from dataclasses import dataclass
 
 from .async_database import AsyncDatabase
 from .async_conversation_store import _rows_affected
-from .session_grouping import bytewise_sql
+from .graph_edge_order import (
+    EDGE_ORDER_COLUMN,
+    EDGE_ORDER_PROPERTY,
+    edge_order_by_sql,
+    edge_order_terms,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -909,20 +914,49 @@ class Edge:
     properties: Optional[Dict[str, Any]] = None
 
 
-#: An edge property a keyset edge read may order by: a plain name, because it
-#: is written into the SQL JSON path.
-_EDGE_ORDER_PROPERTY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+@dataclass
+class InEdge(Edge):
+    """An edge as :meth:`AsyncGraphStore.query_in_edges` read it.
+
+    ``stamp`` is the ``graph_edges.recorded_at`` value the read ordered the
+    edge by: what the database derived from its properties, read back rather
+    than derived again (:mod:`.graph_edge_order`). A page's position is cut
+    from it (:meth:`EdgePagePosition.after`), so the next page starts where
+    the database's order says this one ended.
+    """
+
+    stamp: Optional[str] = None
+
+
+def _require_edge_order_property(order_property: Any) -> None:
+    """Refuse an order other than the one in-edges are stored in (#4283).
+
+    In-edges are ordered by ``graph_edges.recorded_at``, which the database
+    derives from ``properties.recorded_at`` (:mod:`.graph_edge_order`). No
+    other property is ordered by, and none falls back to reading the JSON:
+    that was the second ordering path #4283 removed (rv-4283-2).
+    """
+    if order_property != EDGE_ORDER_PROPERTY:
+        raise ValueError(
+            f"order_property must be {EDGE_ORDER_PROPERTY!r}: in-edges are ordered "
+            f"only by the graph_edges.{EDGE_ORDER_COLUMN} column, got {order_property!r}"
+        )
 
 
 @dataclass(frozen=True)
 class EdgePagePosition:
     """Where a page of :meth:`AsyncGraphStore.query_in_edges` ended.
 
-    That read orders one target's edges of one label by a string property
-    newest first, edges without a string value last, then by ``source_id``.
-    The target and label fix every key column of an edge but its source, so
-    a position is the last edge's ``(stamp, source_id)`` and the next page
-    starts strictly after it: every edge is read exactly once (#4260).
+    That read orders one target's edges of one label by their
+    ``recorded_at`` stamp newest first, edges without one last, then by
+    ``source_id``. The target and label fix every key column of an edge but
+    its source, so a position is the last edge's ``(stamp, source_id)`` and
+    the next page starts strictly after it: while the edges do not change,
+    every edge is read exactly once (#4260). As with any keyset read, an edge
+    whose stamp changes while the edges are paged can be read twice or not at
+    all, whether the change falls between two pages or between the two
+    statements of one page (:meth:`AsyncGraphStore.query_in_edges` says
+    which). One page never returns an edge twice.
     """
 
     stamp: Optional[str]
@@ -936,12 +970,24 @@ class EdgePagePosition:
 
     @classmethod
     def after(cls, edge: Edge, order_property: str) -> "EdgePagePosition":
-        """The position just past ``edge`` in the order by ``order_property``.
+        """The position just past ``edge`` in the in-edge order.
 
-        A value that is not a string orders as absent, as the read's SQL does.
+        ``order_property`` must be :data:`EDGE_ORDER_PROPERTY`, the only order
+        the read serves. ``edge`` must be one :meth:`AsyncGraphStore.query_in_edges`
+        returned: the position is the stamp the database ordered it by
+        (:attr:`InEdge.stamp`), never one derived again from its properties.
+        A second derivation disagrees with the column on the documents one
+        backend's JSON reader refuses, and a page started from a position cut
+        by it starts before edges already read, so the read never ends
+        (#4283).
         """
-        stamp = (edge.properties or {}).get(order_property)
-        return cls(stamp=stamp if isinstance(stamp, str) else None, source_id=edge.source_id)
+        _require_edge_order_property(order_property)
+        if not isinstance(edge, InEdge):
+            raise ValueError(
+                "an edge page position is cut from the stamp query_in_edges read "
+                f"the edge in; got a {type(edge).__name__}, which it did not return"
+            )
+        return cls(stamp=edge.stamp, source_id=edge.source_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1861,23 +1907,6 @@ class AsyncGraphStore:
             return f"({column}::jsonb)->>'{path}'"
         return f"json_extract({column}, '$.{path}')"
 
-    def _json_string(self, column: str, path: str) -> str:
-        """``column``'s JSON value at ``path`` when it is a string, else NULL.
-
-        :meth:`_json_extract` returns a number as a number on SQLite and as its
-        text on PostgreSQL, so the two would order it differently. An order
-        both backends share reads only string values.
-        """
-        if self.db.backend_type == "postgres":
-            return (
-                f"CASE WHEN jsonb_typeof(({column}::jsonb)->'{path}') = 'string' "
-                f"THEN ({column}::jsonb)->>'{path}' END"
-            )
-        return (
-            f"CASE WHEN json_type({column}, '$.{path}') = 'text' "
-            f"THEN json_extract({column}, '$.{path}') END"
-        )
-
     def _created_order(self, *, keyset: bool = False) -> str:
         """The ``ORDER BY`` terms of a created-ordered node read.
 
@@ -2639,29 +2668,67 @@ class AsyncGraphStore:
         order_property: str,
         limit: int,
         after: Optional[EdgePagePosition] = None,
-    ) -> List[Edge]:
+    ) -> List[InEdge]:
         """One keyset page of the ``label`` edges into ``target_id``.
 
-        Ordered by ``properties[order_property]`` newest first when it is a
-        string, edges without a string value last, then by ``source_id``.
-        Both compare by code point on SQLite and PostgreSQL alike
-        (:func:`bytewise_sql`), whatever the database collation. The target
-        and label leave the source as the only key column, so the order is
-        total and a page starts strictly after ``after``.
+        Ordered by the edge's ``recorded_at`` stamp newest first, edges
+        without one last, then by ``source_id``. Both compare by code point on
+        SQLite and PostgreSQL alike (:func:`.session_grouping.bytewise_sql`),
+        whatever the database collation. The target and label leave the
+        source as the only key column, so the order is total and a page
+        starts strictly after ``after``.
 
-        :meth:`get_edges` returns every edge of a node at once; this reads
-        ``limit`` of them (clamped to 1-10000), through the
-        ``idx_graph_edges_target`` index and a fixed handful of bound
-        parameters however many edges the target has (#4260). It is scoped
-        by the edge owner table, as :meth:`get_edges` is.
+        The stamp is the ``graph_edges.recorded_at`` column, which the
+        database derives from ``properties.recorded_at`` on every write
+        (:mod:`.graph_edge_order`), and the
+        :data:`~.graph_edge_order.EDGE_ORDER_INDEX` index holds each
+        target's edges in this order. So a page is an index range read that
+        stops after ``limit`` entries (clamped to 1-10000), with no sort,
+        however many edges the target has (#4283), and it binds a fixed
+        handful of parameters (#4260). Each statement's predicate is a range
+        the index can seek to. The first page reads its range in one
+        statement. A page past a stamped edge reads the rest of the stamped
+        edges, then, once they run out, the unstamped ones from the first, so
+        when it crosses from the one to the other it runs two statements. It
+        is scoped by the edge owner table, as :meth:`get_edges` is.
+
+        **A stamp that changes while edges are paged.** While the edges do
+        not change, every edge is read exactly once. As with any keyset read,
+        an edge whose stamp changes can be read twice or not at all, whether
+        the change falls between two pages or between the two statements of
+        one page, which read at two moments:
+
+        - Between pages: an edge already read whose new place is past the
+          position is read again; an edge not yet read whose new place is
+          before the position is never read. An edge whose place stays on the
+          same side of the position is read once.
+        - Within one page, an edge that loses its stamp after the first
+          statement ran is among the unstamped edges the second reads. If the
+          first statement returned it, it is dropped there, so the page holds
+          it once; if an earlier page returned it, it is read again, on this
+          page or, past this page's limit, on a later one.
+        - Within one page, an edge that gains a stamp after the first statement
+          ran is in neither statement's range, so this page does not return
+          it. A later page returns it only when this page ended on a stamped
+          edge (its second statement returned nothing new) and the new stamp
+          orders after that edge; past an unstamped edge, every later page
+          reads only unstamped edges.
+        - A stamp that changes to another stamp after the first statement ran
+          touches no range the second statement reads; it affects later pages
+          as a change between pages does.
+
+        ``order_property`` must be :data:`EDGE_ORDER_PROPERTY`: it is the
+        order a caller's positions are cut in, and the only one this read
+        serves. Any other is refused, never computed from the JSON.
+
+        Each edge comes back as an :class:`InEdge` carrying the stamp the
+        database ordered it by, which is what :meth:`EdgePagePosition.after`
+        cuts the next page's position from.
         """
         for name, value in (("target_id", target_id), ("label", label)):
             if not isinstance(value, str) or not value:
                 raise ValueError(f"{name} must be a non-empty string")
-        if not isinstance(order_property, str) or not _EDGE_ORDER_PROPERTY.fullmatch(
-            order_property
-        ):
-            raise ValueError("order_property must be a plain property name")
+        _require_edge_order_property(order_property)
         if isinstance(limit, bool) or not isinstance(limit, int):
             raise ValueError("limit must be an integer")
         if after is not None and not isinstance(after, EdgePagePosition):
@@ -2669,38 +2736,63 @@ class AsyncGraphStore:
         limit = max(1, min(limit, 10000))
 
         backend = self.db.backend_type
-        stamp = self._json_string("properties", order_property)
-        ordered_stamp = bytewise_sql(backend, f"({stamp})")
-        ordered_source = bytewise_sql(backend, "source_id")
+        stamp, source = edge_order_terms(backend)
         scope, scope_params = self._edge_scope()
-        clauses = ["target_id = ?", "label = ?", scope]
-        params: List[Any] = [target_id, label, *scope_params]
-        if after is not None:
-            # The position's own edge and every edge before it are excluded:
-            # newer stamps, the same stamp with a smaller source, and (past an
-            # unstamped edge) every stamped one.
-            if after.stamp is None:
-                clauses.append(f"(({stamp}) IS NULL AND {ordered_source} > ?)")
-                params.append(after.source_id)
-            else:
-                clauses.append(
-                    f"({ordered_stamp} < ? OR ({ordered_stamp} = ? AND {ordered_source} > ?) "
-                    f"OR ({stamp}) IS NULL)"
-                )
-                params.extend((after.stamp, after.stamp, after.source_id))
-        params.append(limit)
+        edges = (["target_id = ?", "label = ?", scope], (target_id, label, *scope_params))
+        unstamped = f"{EDGE_ORDER_COLUMN} IS NULL"
+        if after is None:
+            return await self._in_edge_range(edges, [], (), limit)
+        if after.stamp is None:
+            # Past an unstamped edge: the unstamped edges after its source.
+            return await self._in_edge_range(
+                edges, [unstamped, f"{source} > ?"], (after.source_id,), limit
+            )
+        # Past a stamped edge: older stamps, and the same stamp with a later
+        # source. ``<=`` is the range the index seeks to; the other clause
+        # only skips the edges of that one stamp the position is past.
+        page = await self._in_edge_range(
+            edges,
+            [f"{stamp} <= ?", f"({stamp} < ? OR {source} > ?)"],
+            (after.stamp, after.stamp, after.source_id),
+            limit,
+        )
+        if len(page) == limit:
+            return page
+        # The unstamped edges, from the first. The two statements read at two
+        # moments, so an edge this page already returned as stamped can have
+        # lost its stamp in between and be returned again here; it is dropped.
+        # At most len(page) can be, so reading ``limit`` leaves enough.
+        returned = {edge.source_id for edge in page}
+        rest = await self._in_edge_range(edges, [unstamped], (), limit)
+        return page + [edge for edge in rest if edge.source_id not in returned][
+            : limit - len(page)
+        ]
+
+    async def _in_edge_range(
+        self,
+        edges: tuple,
+        clauses: List[str],
+        params: tuple,
+        limit: int,
+    ) -> List[InEdge]:
+        """The first ``limit`` of ``edges`` matching ``clauses``, in the in-edge order.
+
+        Each edge carries the stamp it was ordered by, as the column holds it.
+        """
+        where, where_params = edges
         rows = await self.db.fetchall(
-            "SELECT source_id, target_id, label, properties FROM graph_edges "
-            f"WHERE {' AND '.join(clauses)} "
-            f"ORDER BY {ordered_stamp} DESC NULLS LAST, {ordered_source} LIMIT ?",
-            tuple(params),
+            f"SELECT source_id, target_id, label, properties, {EDGE_ORDER_COLUMN} "
+            f"FROM graph_edges WHERE {' AND '.join([*where, *clauses])} "
+            f"ORDER BY {edge_order_by_sql(self.db.backend_type)} LIMIT ?",
+            (*where_params, *params, limit),
         )
         return [
-            Edge(
+            InEdge(
                 source_id=row[0],
                 target_id=row[1],
                 label=row[2],
                 properties=json.loads(row[3]) if row[3] else None,
+                stamp=row[4],
             )
             for row in rows
         ]
