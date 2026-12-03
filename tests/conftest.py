@@ -52,6 +52,7 @@ from tests.shared.hang_backstop import (
     pytest_handlecrashitem,  # noqa: F401 - exposed as a pytest hook
     pytest_runtest_protocol,  # noqa: F401 - exposed as a pytest hook
 )
+from tests.shared.stall_sampler import register as _register_stall_sampler
 from tests.shared.node_id_length import (
     pytest_xdist_node_collection_finished,  # noqa: F401 - exposed as a pytest hook
     refuse_overlong_node_ids,
@@ -60,6 +61,7 @@ from tests.shared.environment_guard import (
     register as _register_environment_guard,
     unset_environment,
 )
+from tests.shared.session_retention import register as _register_session_retention
 from kestrel_sovereign import paths
 from tests.shared.host_runtime_isolation import (
     ISOLATION_DIRNAME,
@@ -192,10 +194,15 @@ def pytest_configure(config):
     """Configure pytest with all plugins and load .env for skipif conditions."""
     _require_pytest_asyncio(config)
     _hang_backstop_configure(config)
+    # Opt-in, off unless KESTREL_TEST_STALL_DIAGNOSTICS_DIR is set (#4321).
+    _register_stall_sampler(config)
     # A plugin, not a fixture defined here: a plugin's autouse fixture is set
     # up before this conftest's, several of which use monkeypatch, so the
     # guard sees every monkeypatch undone before it compares (#3671).
     _register_environment_guard(config)
+    # What finished tests would otherwise keep alive until the session ends,
+    # making every full garbage collection longer (#4355).
+    _register_session_retention(config)
     REFUSAL_RECORDER.install()
     # The allow-list's third root: an explicit --basetemp may lie outside the
     # system temporary directory, and every tmp_path lives below it.
