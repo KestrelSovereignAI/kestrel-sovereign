@@ -3045,6 +3045,8 @@ class KestrelAgent(
             and self.storage_path
             and not Path(self.storage_path).exists()
         ):
+            from kestrel_sovereign.storage.sync.snapshot_crypto import SnapshotCryptoError
+
             try:
                 from kestrel_sovereign.storage.sync.targets import LighthouseTarget
 
@@ -3063,6 +3065,10 @@ class KestrelAgent(
                     )
                 else:
                     logging.info("Cold-start: no Lighthouse snapshot found, starting fresh")
+            except SnapshotCryptoError:
+                # The agent has a snapshot this host cannot open. Starting
+                # fresh would upload an empty database over it as the latest.
+                raise
             except (ImportError, AttributeError, TypeError, ConnectionError) as e:
                 if is_execution_control_error(e):
                     raise

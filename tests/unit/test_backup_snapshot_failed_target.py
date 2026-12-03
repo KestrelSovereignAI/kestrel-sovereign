@@ -63,6 +63,8 @@ from kestrel_sovereign.storage.sync.targets import (
 )
 from tests.unit.test_signals_scheduler_source import _FakeAgent
 
+pytestmark = pytest.mark.usefixtures("env_with_master_key")
+
 
 def _result(
     name: str, success: bool, kind: str = "", error: str | None = None, *,
@@ -534,7 +536,7 @@ async def test_the_lighthouse_restore_gives_the_download_the_manifests_size(
 
         async def download(self, cid, timeout=None, *, expected_bytes=None):
             seen["cid"], seen["expected_bytes"] = cid, expected_bytes
-            return b"not a real snapshot"
+            return b"SQLite format 3\x00not a real snapshot"
 
         async def close(self):
             pass
@@ -599,7 +601,7 @@ async def test_a_cold_start_restore_gets_the_size_from_the_uploads_api(tmp_path,
 
         async def download(self, cid, timeout=None, *, expected_bytes=None):
             seen["cid"], seen["expected_bytes"] = cid, expected_bytes
-            return b"not a real snapshot"
+            return b"SQLite format 3\x00not a real snapshot"
 
         async def close(self):
             pass
@@ -713,7 +715,7 @@ async def _timing_out_async(*_args, **_kwargs):
 
 
 def _gcs(tmp, monkeypatch):
-    monkeypatch.setattr(sync_targets, "_create_consistent_snapshot", _timing_out)
+    monkeypatch.setattr(sync_targets, "_write_consistent_snapshot", _timing_out)
     return GCSTarget("bucket", agent_id="a", state_dir=tmp)
 
 
@@ -724,7 +726,7 @@ def _s3(tmp, monkeypatch):
 
 
 def _ipfs(tmp, monkeypatch):
-    monkeypatch.setattr(sync_targets, "_create_consistent_snapshot", _timing_out)
+    monkeypatch.setattr(sync_targets, "_write_consistent_snapshot", _timing_out)
     return SovereignIPFSTarget("http://ipfs.invalid", "a", state_dir=tmp)
 
 

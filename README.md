@@ -934,6 +934,7 @@ What is actually encrypted at rest today:
 | RAG document-chunk bodies (`document_chunks.content`) | **No** — plaintext column | Same gap — [#2677](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/2677) |
 | Embeddings (vectors) | No | Numeric vectors, not reversible ciphertext — their presence is not encryption |
 | Remote backups (IPFS/Filecoin export) | Yes, by default | Encrypted from the `KESTREL_DATA_KEY` master key; export fails if the key is unset |
+| Remote database snapshots (scheduled backups to Lighthouse, GCS, S3 or IPFS, and `kestrel ipfs pin`) | Yes, always | Sealed (AES-256-GCM) under the agent's backup key, derived from `KESTREL_DATA_KEY`. Without the key nothing is uploaded; without the same key (and its salt, if one is configured) a snapshot cannot be restored, so keep a copy off the host |
 | Local export (`storage_tier="local"`) | Yes, by default | Same portable per-content key as the remote tiers; `encrypt=False` opts out, and `encrypt=True` with no key is refused rather than downgraded |
 | Identity export packages | N/A — not storage-at-rest encryption | Signed, permissioned continuity packages — see [Identity export custody](docs/architecture/security/IDENTITY_EXPORT_CUSTODY.md) |
 | Whole database file (SQLCipher) | **No** — not wired in this release | `KESTREL_DB_KEY` is not read by the runtime today; the SQLite backend opens plain (`aiosqlite`) databases |

@@ -26,7 +26,10 @@ from kestrel_sovereign.storage.providers import lighthouse_rest
 from kestrel_sovereign.storage.sync import targets
 from kestrel_sovereign.storage.sync.gcs_target import GCSTarget
 from kestrel_sovereign.storage.sync.lighthouse_target import LighthouseTarget
+from kestrel_sovereign.storage.sync.snapshot_crypto import write_restored_snapshot
 from kestrel_sovereign.storage.sync.sovereign_ipfs_target import SovereignIPFSTarget
+
+pytestmark = pytest.mark.usefixtures("env_with_master_key")
 
 _SLOW_BACKUP_SECONDS = 0.5
 _MAX_HEARTBEAT_GAP_SECONDS = 0.2
@@ -35,7 +38,7 @@ _ROWS = [(index, f"memory {index}") for index in range(50)]
 
 
 def _lighthouse(tmp_path, monkeypatch, upload_error=None):
-    uploads: list[bytes] = []  # the raw SQLite bytes each upload received
+    uploads: list[bytes] = []  # the sealed snapshot each upload received
 
     class Client:
         def __init__(self, *args, **kwargs):
@@ -65,7 +68,7 @@ def _lighthouse(tmp_path, monkeypatch, upload_error=None):
 
 
 def _gcs(tmp_path, monkeypatch, upload_error=None):
-    uploads: list[bytes] = []  # the raw SQLite bytes each upload received
+    uploads: list[bytes] = []  # the sealed snapshot each upload received
 
     class Blob:
         def __init__(self, name, chunk_size=None):
@@ -86,7 +89,7 @@ def _gcs(tmp_path, monkeypatch, upload_error=None):
 
 
 def _ipfs(tmp_path, monkeypatch, upload_error=None):
-    uploads: list[bytes] = []  # the raw SQLite bytes each upload received
+    uploads: list[bytes] = []  # the sealed snapshot each upload received
 
     class Client:
         async def post(self, url, *, params=None, files=None, timeout=None):
@@ -133,7 +136,7 @@ def agent_db(tmp_path):
 
 def _rows(content: bytes, tmp_path: Path) -> list[tuple]:
     restored = tmp_path / "restored.db"
-    restored.write_bytes(content)
+    write_restored_snapshot("agent", content, restored)
     with closing(sqlite3.connect(restored)) as conn:
         rows = conn.execute("SELECT id, body FROM memories ORDER BY id").fetchall()
     restored.unlink()
@@ -289,12 +292,13 @@ async def test_a_cancelled_snapshot_keeps_its_file_until_the_worker_finishes(
                 break
             await asyncio.sleep(0.01)
         assert entered.is_set(), "the backup never started"
-        (snapshot,) = snapshot_dir.iterdir()
+        snapshots = set(snapshot_dir.iterdir())  # the sealed file and the unsealed copy
+        assert len(snapshots) == 2
 
         task.cancel()
         await asyncio.sleep(0.05)
         assert not task.done(), "the cancellation did not wait for the worker"
-        assert snapshot.exists()
+        assert set(snapshot_dir.iterdir()) == snapshots
     finally:
         release.set()
     with pytest.raises(asyncio.CancelledError):
