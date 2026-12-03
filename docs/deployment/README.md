@@ -793,7 +793,9 @@ commit itself, so the volume's write latency, or, for a renewal that changed
 no row, its read-back; time in `clock` is the clock read, which before #4300
 was counted in `commit`. An attempt that takes a quarter of the lease or more
 logs one `WARNING` once it finishes, `Distributed Stop owner renewal was
-slow`, with every phase's duration.
+slow`, with every phase's duration and how it ended: `renewed`, `failed
+(<exception type>)`, or, for a renewal that changed no row, `declined: it
+found the lease ended` (or `missing`) `, so it renewed nothing` (#4337).
 
 On SQLite, any transaction that waits for the writer slot, or holds it, for
 0.5 s or more logs one `WARNING`: `Slow SQLite transaction on <file>: task

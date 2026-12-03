@@ -265,8 +265,11 @@ every later one, `SQLiteCloseOverrunError` as before #4000 and never a
 Releases that depend on that retirement are #4328. A retained close that
 failed, carries control evidence, or whose task was asked to cancel is raised
 as well. Each classification is logged once with the overrun's cause chain. A
-storage close run by the dispatcher-fenced continuation is not covered: an
-overrun there still raises after the continuation's single retry (#4322).
+storage close run by the dispatcher-fenced continuation is not covered: its
+join retries the continuation once, and while the worker is still in its
+native close that retry fails too. The join then raises
+`DurableShutdownContinuationError`, a `RuntimeError`, from the retry's own
+failure (#4322).
 
 A file-backed snapshot read (one made while another task holds the write
 transaction) has its rows before its connection closes. If that close
@@ -386,6 +389,240 @@ returns only once the named index really exists on the named table, and raises
 otherwise — `IF NOT EXISTS` is satisfied by the name alone, which is unique per
 database on SQLite and per schema on PostgreSQL, so a same-named index on
 another table would otherwise make the DDL a silent no-op.
+
+### The derived `graph_edges.recorded_at` column
+
+`graph_edges.recorded_at` is a derived copy of the edge's
+`properties.recorded_at`, added so a linked recall can page a concept's
+in-edges through an index rather than sorting all of them on every page
+(#4283). `AsyncGraphStore.query_in_edges` orders by it, newest first and
+unstamped last, then by source, both by code point. The index is
+`(target_id, label, recorded_at DESC NULLS LAST, source_id)`: it holds the
+whole key, `target_id`, `label` and `source_id`, as well as the stamp. The
+rule and the DDL live in `kestrel_sovereign.storage.graph_edge_order`.
+
+**The database fills the column.** Triggers derive it on every insert and on
+every update that names `properties` or `recorded_at`. On PostgreSQL this is a
+`BEFORE` trigger; on SQLite, an `AFTER INSERT` trigger and an
+`AFTER UPDATE OF properties, recorded_at` trigger. No writer sets the column,
+so the identity importer, the continuity verifier and raw SQL are covered as
+the store is. Once the writing statement has finished, the row holds the
+derived value, whatever value the writer supplied. When the statement itself
+sees it differs by backend:
+
+- On PostgreSQL the `BEFORE` trigger sets the value before the row is
+  written, so the statement sees the derived value: `RETURNING recorded_at`
+  reports it.
+- SQLite cannot assign a row in a `BEFORE` trigger, so the `AFTER` trigger
+  corrects the row once it is written, and the writing statement does not see
+  the correction: `RETURNING recorded_at` reports the value the statement
+  wrote, not the derived one: the writer's own value; for an `INSERT` that
+  does not name the column, its default, NULL; for an `UPDATE` that does not
+  name it, the previous value. Read the row again after the statement to see
+  the derived value.
+
+The table now has five columns, so a positional
+`INSERT INTO graph_edges VALUES (?, ?, ?, ?)` fails: name the columns.
+
+**One rule.** The column holds the string value of `properties.recorded_at`
+when the backend accepts the document as JSON and the string is at most 64
+bytes of UTF-8, and NULL otherwise: no key, a value that is not a string, a
+longer string, NULL properties, or a refused document. PostgreSQL
+accepts what `::jsonb` parses. SQLite accepts what one-argument `json_valid`
+accepts; the same guard is used whatever the library. A refused document's
+edge orders as unstamped on that backend, whatever its `recorded_at` says, and
+no write raises on one. Before #4283 the read's ordering raised on a document
+neither backend parses, and SQLite 3.42 and later read JSON5 documents as
+stamped; both now order as unstamped.
+
+**A stamp is at most 64 bytes** (rv-4283-5). A string over 64 bytes of UTF-8
+orders as unstamped, as a value that is not a string does, on both backends;
+exactly 64 bytes is a stamp. The length is counted in bytes, never
+characters: `octet_length` on PostgreSQL, and on SQLite the length of the
+value cast to a BLOB, since `length` of text counts characters and stops at a
+NUL. Both count bytes of the database's text encoding, which is UTF-8 in a
+SQLite database Kestrel creates and in a PostgreSQL database created with the
+UTF8 encoding. The bound is part of the one rule, so the triggers and the
+backfill apply it alike, and an edge an older release wrote with a longer
+stamp is backfilled as unstamped. The store's only writer of stamped edges
+(`schema_router`) writes `datetime.now(timezone.utc).isoformat()`, at most 32
+bytes. Without the bound, on PostgreSQL an edge stamped with a long string the
+server cannot compress would fail its write at the index, outside the
+trigger's guard, and an existing one would stop every boot at `CREATE INDEX`;
+a 6,000-byte stamp of random letters and digits does both.
+
+**The named exception: a long key on PostgreSQL** (rv-4283-5). The stamp
+bound cannot make every row of the index fit, because the index also holds
+`target_id`, `label` and `source_id`. PostgreSQL caps a btree index row at
+2,704 bytes (on its default 8 kB page, after compression), and the primary
+key `(source_id, target_id, label)` holds the same key without the stamp. So
+on PostgreSQL an edge whose key, in text the server cannot compress, is within
+about 64 bytes of that cap fits the primary key and fails this index. Its
+write raises `index row size … exceeds btree version 4 maximum 2704 for index
+"idx_graph_edges_target_recorded_at_…"` (SQLSTATE 54000), where the same write
+succeeded before #4283. With a 33-byte target, an 8-byte label and a 64-byte
+stamp, a 2,584-byte source writes, 2,585 to 2,649 bytes fail this index, and
+2,650 fails the primary key, as it did before; unstamped, only 2,641 to 2,649
+fail this index. `test_a_key_at_the_window_edge_writes_or_fails_by_the_index_name`
+in `tests/integration/test_graph_edge_order_backends.py` pins both edges of
+the window.
+
+**An existing such edge stops the boot.** The backfill finishes, and its
+batches stay committed; then `CREATE INDEX` fails by the index's name, and
+every later boot fails the same way until the edge is removed or its key
+shortened, and every transaction that was open when that happened has ended:
+`CREATE INDEX` still indexes a removed row while a transaction that could see
+it is open. There is no degraded boot that serves without the index.
+`test_an_existing_key_in_the_window_stops_every_boot` pins a boot on each
+side of the window's edge. A byte bound on graph node and edge ids, which
+would keep such keys out, is
+[#4357](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/4357).
+SQLite has no row cap, so neither applies there.
+
+**Before a PostgreSQL deployment takes this release** (rv-4283-6), this returns
+0 in every schema that has a `graph_edges` table:
+
+```sql
+SELECT count(*) FROM graph_edges
+WHERE octet_length(target_id) + octet_length(label) + octet_length(source_id) > 2613;
+```
+
+2,613 is the longest key that fits whatever its shape. A row of this index is
+an 8-byte header, then the target, the label and the source, each behind a
+length of at most 4 bytes, and a stamp of at most 64 bytes behind a 1-byte
+length. The label and the source, when long, are aligned to 4, which adds at
+most 3 bytes each. The target is not, since it follows the header. So a row is
+at most the key plus 8 + 12 + 65 + 6 = 91 bytes, and the cap is 2,704. A key
+of 2,614 bytes does fail in one shape (a 129-byte target, a 400-byte label, a
+64-byte stamp), so the bound is exact;
+`test_the_pre_upgrade_check_is_the_smallest_failing_key` pins both sides. Most
+shapes fit more, and a key the server can compress may fit, so a match needs a
+look rather than a deletion. A match blocks that deployment, not the release:
+[#4361](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/4361)
+tracks which deployments have run it.
+
+**The column holds only text a reader can decode.** SQLite's `json_extract`
+decodes an escaped lone surrogate (`\ud800`) to the surrogate's three-byte
+encoding, which is not UTF-8. A column holding it could not be read as text,
+so `SELECT *` on `graph_edges`, which is what the Database Explorer runs, would
+fail on every page holding that edge, although its `properties` (where the
+escape is plain ASCII) read without error. So on SQLite a stamp whose bytes
+hold an encoded surrogate (the byte `ED` followed by a byte from `A0` to `BF`)
+is NULL. PostgreSQL gives the same: `jsonb` refuses the escape, and the whole
+document with it. A surrogate elsewhere in the document leaves SQLite's stamp
+as it is.
+
+One case remains on SQLite: its JSON functions do not check that a document's
+own bytes are UTF-8, so a writer that binds `properties` as bytes that are not
+UTF-8 (a BLOB) puts the same bytes in the column, and a generic reader of
+`graph_edges.recorded_at` then meets text that is not UTF-8. No in-tree writer
+binds bytes: each binds the text `json.dumps` makes, which escapes every
+character outside ASCII, or `{}`, or NULL.
+
+The read still decodes each edge's properties with Python's `json` module.
+That reads `NaN`, `Infinity`, the escapes in the table below and large
+numbers, so what a writer using `json.dumps` produces is read back without
+error. It raises, as it did before #4283, on a document `json` does not read:
+text that is not JSON, the other JSON5 forms, a raw control character in a
+string, a leading byte-order mark, and nesting past the interpreter's
+recursion limit (measured: an object 1001 levels deep raises on Python
+3.11.14, and reads on 3.12.12, 3.13.11 and 3.14.2).
+
+The documents each backend refuses. Where only one backend refuses a
+document, the edge orders as unstamped on that backend and by its stamp on
+the other. No write raises on either backend. No read raises either, except
+where Python's `json` cannot decode the properties, as above: on Python 3.11
+that includes the nesting-depth class. Each of those four classes (the
+escaped NUL, the lone surrogate elsewhere in the document, `1e999999` and the
+nesting depth) has a test on both backends,
+`test_a_class_one_backend_refuses_orders_as_unstamped_there` in
+`tests/integration/test_graph_edge_order_backends.py`:
+
+| Document | SQLite | PostgreSQL |
+|---|---|---|
+| Not JSON: truncated, empty, a syntax error, a leading byte-order mark | refused | refused |
+| JSON5: `NaN`, `Infinity` and `-Infinity` (what `json.dumps` writes for a float that is not finite), unquoted or single-quoted keys, trailing commas, comments, hex numbers, a leading `+` or `.`, a trailing `.`, leading zeros, `\x` escapes | refused | refused |
+| A raw control character (tab, newline, U+0001 measured) inside a string | refused | refused |
+| An escaped NUL (`\u0000`) anywhere in the document | accepted | refused: the edge is unstamped on PostgreSQL only |
+| An escaped lone surrogate (`\ud800`) in the `recorded_at` string | accepted; the stamp is NULL | refused |
+| An escaped lone surrogate anywhere else in the document | accepted | refused: the edge is unstamped on PostgreSQL only |
+| A number beyond the range of PostgreSQL's `numeric` (`1e999999`) | accepted | refused: the edge is unstamped on PostgreSQL only |
+| More than 1000 levels deep, counting the outer object | refused on 3.45.1 and later: the edge is unstamped on SQLite only; up to 2000 levels accepted on 3.40.0 and earlier (3.41 to 3.44 not measured) | accepted (measured to 5000 on PostgreSQL 16); refused past the server's stack depth limit (100000 levels measured), where both backends refuse |
+| A document over `jsonb`'s size limits | not measured | refused by the error class the trigger catches; not measured |
+| A BLOB holding JSON text | accepted, read as that text | does not apply |
+| A BLOB holding SQLite's binary JSONB | refused (measured on 3.45.1 and 3.50.4) | does not apply |
+| `recorded_at` twice in the outer object | accepted; the stamp is the first (measured on 3.35.5 to 3.53.1) | accepted; the stamp is the last |
+
+The last row is a fifth class, where both backends accept the document and
+stamp the edge differently. The read before #4283 split the same way, and no
+in-tree writer produces it: `json.dumps` of a dict writes each key once.
+
+`resolved_from` is a free-text concept label, so on PostgreSQL a label holding
+a NUL or a lone surrogate makes its edge order as unstamped.
+
+**The rule's text does not depend on the SQLite library.** The trigger DDL,
+the object names and the backfill marker are the same for every library, so a
+file opened by one library and then another runs the same rule throughout and
+is not derived again because the library changed. What the rule gives was
+measured on SQLite 3.35.5, 3.37.2, 3.40.0, 3.45.1, 3.46.1, 3.50.4 and 3.53.1
+over 46 documents covering the classes above, and over every code point of the
+Basic Multilingual Plane but NUL as a stamp, alone and after two other
+characters (196,605 documents, NULL exactly for the surrogates on every
+library). The libraries agree on all of them except two classes, where their
+own JSON functions differ:
+
+- 1001 to 2000 levels deep, which 3.40.0 and earlier accept and 3.45.1 and
+  later refuse;
+- a stamp containing an escaped NUL, which `json_extract` on 3.40.0 and
+  earlier ends at the NUL.
+
+For these two classes an edge keeps the value of the library that last wrote
+its `properties` or `recorded_at`, until one of them is written again. A file
+moved from one side of that line to the other and back keeps the other
+side's values for such edges. The one-argument `json_valid` guard cannot
+close either class, since both are the libraries' own answers. The store's
+only writer of stamped edges (`schema_router`) writes `datetime.isoformat()`
+stamps and flat properties, so it produces neither; the other in-tree writers
+write `{}`, NULL, or copy an existing edge's properties. The project declares
+no minimum SQLite version. Conversation writes use `RETURNING`
+unconditionally, so 3.35.0 is the effective floor.
+
+**Versioned names.** Every trigger and function of the mechanism, and its
+backfill marker, is named `graph_edges_recorded_at_v<N>_<role>`: version 1's
+SQLite triggers are `graph_edges_recorded_at_v1_insert` and
+`graph_edges_recorded_at_v1_update`, its PostgreSQL value function, trigger
+function and trigger `graph_edges_recorded_at_v1_value`,
+`graph_edges_recorded_at_v1_stamp` and `graph_edges_recorded_at_v1_stamp`, and
+its marker `graph_edges_recorded_at_v1_backfill`. `N` is
+`EDGE_ORDER_VERSION`, a constant of the build rather than a fingerprint
+computed at boot. `tests/unit/test_graph_edge_order.py` pins a hash of each
+backend's rendered DDL to it and fails when the DDL changes and the version
+does not, so a change to the rule renames every object and the marker. Boot
+still compares the installed objects with the build's by name.
+
+**Migration.** `AsyncDatabase.ensure_graph_edge_order` adds the column and
+this version's triggers in one `migration_lock` transaction. It then backfills
+existing edges in batches, each batch its own transaction, under this
+version's marker, and builds the index through `ensure_index`. Every trigger,
+function and `schema_backfills` marker carrying the `graph_edges_recorded_at_`
+prefix that is not this version's is retired in the transaction that installs
+this version's objects. So an upgrade from version 1 to version 2 drops
+version 1's triggers, functions and marker in the same transaction that
+creates version 2's, and version 1's triggers never fire beside version 2's. A
+boot that has to change the set of triggers also clears its own version's
+marker in that transaction, so the backfill derives every edge again: rows
+written while the set was wrong may hold a value the rule does not give.
+
+The marker carries the version, so a version 1 walker still running when
+version 2 installs can only mark version 1 done, which version 2 never reads.
+On SQLite its later writes are re-derived by version 2's triggers, which also
+fire on an update of `recorded_at`. On PostgreSQL its next batch that reads
+any edges calls version 1's value function, which version 2's install
+dropped, and raises; a final batch that reads none calls nothing and marks
+version 1 done.
+Version 2's own walk derives every edge. A database is meant to be upgraded by one build
+at a time: booting an older build again retires the newer version's objects
+as foreign and derives every edge under the older rule.
 
 ### Reporting a pending #4257 ownership repair
 

@@ -1714,7 +1714,9 @@
     {
       "existing_code_refs": [
         "kestrel_sovereign/kestrel_agent.py",
-        "kestrel_sovereign/storage/db/sqlite.py"
+        "kestrel_sovereign/storage/db/sqlite.py",
+        "tests/integration/test_graph_edge_order_backends.py",
+        "tests/unit/test_graph_edge_order.py"
       ],
       "findings": [],
       "missing_code_refs": [],
