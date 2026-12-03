@@ -31,6 +31,10 @@ from kestrel_sovereign.storage.sync.retention import (
     RetentionPolicy,
     load_retention_policy,
 )
+from kestrel_sovereign.storage.sync.snapshot_crypto import (
+    SNAPSHOT_ENCRYPTION,
+    SnapshotCryptoError,
+)
 from kestrel_sovereign.storage.sync.targets import SyncTarget, SyncResult, TrustTier
 from kestrel_sovereign.storage.tiered_manager import privacy_allows_remote_tiers
 
@@ -789,8 +793,9 @@ class SyncService:
         its WAL/SHM sidecars. Any write bumps mtime, so this never reports
         "unchanged" for a real change (it may over-report changes after a
         touch, which only costs one redundant snapshot). Returns None on any
-        stat error — callers then never skip."""
-        parts = []
+        stat error — callers then never skip. It also names how snapshots are
+        encrypted, so a change to that counts as one to the database."""
+        parts = [SNAPSHOT_ENCRYPTION]
         try:
             for suffix in ("", "-wal", "-shm"):
                 p = f"{self.db_path}{suffix}"
@@ -799,7 +804,7 @@ class SyncService:
                     parts.append(f"{suffix or 'db'}:{st.st_size}:{st.st_mtime_ns}")
                 except FileNotFoundError:
                     parts.append(f"{suffix or 'db'}:absent")
-            return "|".join(parts) if parts else None
+            return "|".join(parts)
         except Exception:  # noqa: BLE001
             return None
 
@@ -1180,8 +1185,12 @@ class SyncService:
     async def restore_by_trust(self, dest_path: Path) -> Optional[SyncResult]:
         """Restore from the most trusted available target.
 
-        Walks targets in trust order. First successful restore wins.
+        Walks targets in trust order. First successful restore wins. When
+        none succeeds and one held a snapshot this host cannot open, raises
+        that ``SnapshotCryptoError``: the agent has state, so reporting none
+        would start it empty.
         """
+        cannot_open: Optional[SnapshotCryptoError] = None
         for target in self.targets_by_trust:
             if not hasattr(target, "restore_snapshot"):
                 continue
@@ -1198,10 +1207,15 @@ class SyncService:
                         f"{result.bytes_synced} bytes)"
                     )
                     return result
+            except SnapshotCryptoError as e:
+                logger.error(f"Restore from {target.name} failed: {e}")
+                cannot_open = cannot_open or e
             except Exception as e:
                 logger.warning(f"Restore from {target.name} failed: {e}")
                 continue
 
+        if cannot_open is not None:
+            raise cannot_open
         logger.warning("No target could provide a snapshot for restore")
         return None
 

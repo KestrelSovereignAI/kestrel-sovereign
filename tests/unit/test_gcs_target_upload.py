@@ -34,6 +34,9 @@ from kestrel_sovereign.storage.sync.gcs_target import (
     SNAPSHOT_CONTENT_TYPE,
     GCSTarget,
 )
+from kestrel_sovereign.storage.sync.snapshot_crypto import write_restored_snapshot
+
+pytestmark = pytest.mark.usefixtures("env_with_master_key")
 
 _BUCKET = "unit-test-bucket"
 _LATEST = "kestrel/agent/latest.db"
@@ -140,7 +143,7 @@ def _add_row(path):
 
 
 async def test_one_sync_uploads_the_snapshot_once_and_rewrites_latest(
-    bucket, target, agent_db
+    bucket, target, agent_db, tmp_path
 ):
     result = await target.sync_snapshot(agent_db)
 
@@ -152,7 +155,9 @@ async def test_one_sync_uploads_the_snapshot_once_and_rewrites_latest(
     assert upload["content_type"] == SNAPSHOT_CONTENT_TYPE
     assert result.bytes_synced == len(upload["data"])
     manifest = target._load_local_manifest()
-    assert manifest["content_hash"] == hashlib.sha256(upload["data"]).hexdigest()
+    opened = tmp_path / "opened.db"
+    write_restored_snapshot("agent", upload["data"], opened)
+    assert manifest["content_hash"] == hashlib.sha256(opened.read_bytes()).hexdigest()
 
     (rewrite,) = bucket.rewrites
     assert rewrite["blob"].name == _LATEST

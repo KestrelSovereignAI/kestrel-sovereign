@@ -20,16 +20,22 @@ from kestrel_sovereign.storage.sync.retention import (
     classify,
     parse_timestamp,
 )
+from kestrel_sovereign.storage.sync.snapshot_crypto import (
+    SNAPSHOT_ENCRYPTION,
+    SnapshotCryptoError,
+)
 from kestrel_sovereign.storage.sync.targets import (
     SyncTarget,
     SyncResult,
     TrustTier,
     _offloaded_snapshot_bytes,
+    already_uploaded,
+    restore_downloaded_snapshot,
 )
 
 logger = logging.getLogger(__name__)
 
-SNAPSHOT_CONTENT_TYPE = "application/x-sqlite3"
+SNAPSHOT_CONTENT_TYPE = "application/octet-stream"
 
 # A snapshot is 2+ GB, uploaded in resumable chunks. The library defaults
 # (100 MiB chunks, 60 s per request, a 120 s retry deadline) failed a backup
@@ -52,7 +58,8 @@ class GCSTarget(ManifestManagerMixin, SyncTarget):
     """
     Google Cloud Storage sync target.
 
-    Stores consistent SQLite snapshots in GCS with content-hash dedup.
+    Stores consistent, encrypted SQLite snapshots in GCS with content-hash
+    dedup.
     Uses Application Default Credentials (ADC) for auth.
 
     The library is synchronous: every call runs on a thread of its own
@@ -111,15 +118,17 @@ class GCSTarget(ManifestManagerMixin, SyncTarget):
         return self._bucket
 
     async def sync_snapshot(self, db_path: Path) -> SyncResult:
-        """Upload consistent snapshot to GCS with content-hash dedup."""
+        """Upload an encrypted, consistent snapshot with content-hash dedup."""
         timestamp = datetime.now(timezone.utc)
 
         try:
-            content, content_hash = await _offloaded_snapshot_bytes(db_path)
+            content, content_hash = await _offloaded_snapshot_bytes(
+                db_path, self.agent_id
+            )
 
             # Check local manifest for dedup
             manifest = self._load_local_manifest()
-            if manifest and manifest.get("content_hash") == content_hash:
+            if already_uploaded(manifest, content_hash):
                 logger.debug(f"GCS snapshot unchanged (hash={content_hash[:12]}), skipping")
                 return SyncResult(
                     success=True,
@@ -171,6 +180,7 @@ class GCSTarget(ManifestManagerMixin, SyncTarget):
                 "agent_id": self.agent_id,
                 "blob_name": result_name,
                 "content_hash": content_hash,
+                "snapshot_encryption": SNAPSHOT_ENCRYPTION,
                 "size": len(content),
                 "uploaded_at": timestamp.isoformat(),
             }
@@ -269,20 +279,23 @@ class GCSTarget(ManifestManagerMixin, SyncTarget):
                 logger.info("No GCS snapshot found to restore")
                 return None
 
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(dest_path, "wb") as f:
-                f.write(content)
+            written = await restore_downloaded_snapshot(
+                self.agent_id, content, dest_path, self.name
+            )
 
-            logger.info(f"Restored {len(content)} bytes from GCS to {dest_path}")
+            logger.info(f"Restored {written} bytes from GCS to {dest_path}")
             return SyncResult(
                 success=True,
                 target_name=self.name,
-                bytes_synced=len(content),
+                bytes_synced=written,
                 frames_synced=0,
                 timestamp=timestamp,
                 metadata={"action": "restore"},
             )
 
+        except SnapshotCryptoError as e:
+            logger.error("Cannot open the GCS snapshot: %s: %s", type(e).__name__, e)
+            raise
         except Exception as e:
             logger.error(f"Failed to restore from GCS: {e}")
             return SyncResult(

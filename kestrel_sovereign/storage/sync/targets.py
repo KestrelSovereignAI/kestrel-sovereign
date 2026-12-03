@@ -18,16 +18,21 @@ import shutil
 import sqlite3
 import tempfile
 from abc import ABC, abstractmethod
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, Iterator, Optional
+from typing import Any, AsyncIterator, Dict, Optional
 
 from kestrel_sovereign._async_ownership import run_blocking_operation
 from kestrel_sovereign.storage.sync.quota import StorageQuota
 from kestrel_sovereign.storage.sync.retention import RetentionPolicy
+from kestrel_sovereign.storage.sync.snapshot_crypto import (
+    SNAPSHOT_ENCRYPTION,
+    seal,
+    write_restored_snapshot,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -95,77 +100,116 @@ def _write_consistent_snapshot(db_path: Path, snapshot_path: Path) -> None:
         shutil.copyfile(db_path, snapshot_path)
 
 
-@contextmanager
-def _consistent_snapshot_file(db_path: Path) -> Iterator[Path]:
-    """A consistent snapshot of ``db_path`` in a temporary file, removed on exit.
-
-    Blocking: a coroutine uses ``_offloaded_snapshot_file`` instead. A caller
-    that streams the file never holds the snapshot in memory.
-    """
-    snapshot_path = _new_snapshot_temp_path()
-    try:
-        _write_consistent_snapshot(db_path, snapshot_path)
-        yield snapshot_path
-    finally:
-        _remove_snapshot_file(snapshot_path)
-
-
 @dataclass(frozen=True)
 class SnapshotFile:
-    """A consistent snapshot on disk, with its SHA-256 digest and size."""
+    """A consistent snapshot on disk, sealed for upload.
+
+    ``path``, ``sha256`` and ``size`` describe the sealed file, the only form
+    a target may send. ``content_hash`` and ``raw_size`` describe the database
+    inside it: sealing the same database twice gives different bytes, so
+    "unchanged since the last upload" is a claim about ``content_hash``.
+    """
 
     path: Path
     sha256: bytes
     size: int
+    content_hash: str
+    raw_size: int
 
 
-def _write_and_digest_snapshot(db_path: Path, snapshot_path: Path) -> SnapshotFile:
-    """``_write_consistent_snapshot``, then hash the snapshot. Blocking."""
-    _write_consistent_snapshot(db_path, snapshot_path)
-    with open(snapshot_path, "rb") as snapshot:
-        digest = hashlib.file_digest(snapshot, "sha256").digest()
-    return SnapshotFile(snapshot_path, digest, snapshot_path.stat().st_size)
+def _write_sealed_snapshot(
+    db_path: Path, agent_id: str, sealed_path: Path
+) -> SnapshotFile:
+    """A consistent snapshot of ``db_path``, sealed into ``sealed_path``.
+
+    Blocking. The unsealed copy never leaves this function.
+    """
+    raw_path = _new_snapshot_temp_path()
+    try:
+        _write_consistent_snapshot(db_path, raw_path)
+        with open(raw_path, "rb") as raw:
+            content_hash = hashlib.file_digest(raw, "sha256").hexdigest()
+            raw.seek(0)
+            with open(sealed_path, "wb") as sealed:
+                seal(agent_id, raw, sealed)
+        raw_size = raw_path.stat().st_size
+    finally:
+        _remove_snapshot_file(raw_path)
+    with open(sealed_path, "rb") as sealed:
+        digest = hashlib.file_digest(sealed, "sha256").digest()
+    return SnapshotFile(
+        sealed_path, digest, sealed_path.stat().st_size, content_hash, raw_size
+    )
 
 
 @asynccontextmanager
-async def _offloaded_snapshot_file(db_path: Path) -> AsyncIterator[SnapshotFile]:
-    """A consistent snapshot of ``db_path`` in a temporary file, made and
-    hashed off the event loop, and removed on exit.
+async def _offloaded_snapshot_file(
+    db_path: Path, agent_id: str
+) -> AsyncIterator[SnapshotFile]:
+    """A consistent, sealed snapshot of ``db_path`` in a temporary file, made
+    and hashed off the event loop, and removed on exit.
 
-    Backing up and hashing a multi-GB agent DB takes seconds; on the event
-    loop that outlasts the distributed Stop owner's lease, which fences the
-    owner and cancels every in-flight turn on the host (#3916). The worker
+    Backing up, sealing and hashing a multi-GB agent DB takes seconds; on the
+    event loop that outlasts the distributed Stop owner's lease, which fences
+    the owner and cancels every in-flight turn on the host (#3916). The worker
     finishes before a cancellation propagates, so the file is never removed
     while the worker is still writing it.
     """
-    snapshot_path = _new_snapshot_temp_path()
+    sealed_path = _new_snapshot_temp_path()
     try:
         yield await run_blocking_operation(
-            _write_and_digest_snapshot, db_path, snapshot_path
+            _write_sealed_snapshot, db_path, agent_id, sealed_path
         )
     finally:
-        _remove_snapshot_file(snapshot_path)
+        _remove_snapshot_file(sealed_path)
 
 
-def _create_consistent_snapshot(db_path: Path) -> bytes:
-    """Create a consistent snapshot using sqlite3.backup(). Blocking.
+def _sealed_snapshot_bytes(db_path: Path, agent_id: str) -> tuple[bytes, str]:
+    sealed_path = _new_snapshot_temp_path()
+    try:
+        snapshot = _write_sealed_snapshot(db_path, agent_id, sealed_path)
+        return sealed_path.read_bytes(), snapshot.content_hash
+    finally:
+        _remove_snapshot_file(sealed_path)
 
-    Safe to call while the database is in use with an active WAL.
-    Falls back to raw file read if backup fails (e.g. not a SQLite DB).
+
+async def _offloaded_snapshot_bytes(db_path: Path, agent_id: str) -> tuple[bytes, str]:
+    """A sealed snapshot of ``db_path``, and the SHA-256 hex digest of the
+    database inside it, computed off the event loop (#3916). The sealed
+    snapshot is held in memory whole."""
+    return await run_blocking_operation(_sealed_snapshot_bytes, db_path, agent_id)
+
+
+def already_uploaded(manifest: Optional[Dict[str, Any]], content_hash: str) -> bool:
+    """Whether ``manifest`` records this database as uploaded, sealed.
+
+    A manifest from before snapshots were sealed never counts, so the first
+    pass after that replaces the plaintext latest even if nothing changed.
     """
-    with _consistent_snapshot_file(db_path) as snapshot_path:
-        return snapshot_path.read_bytes()
+    return (
+        manifest is not None
+        and manifest.get("content_hash") == content_hash
+        and manifest.get("snapshot_encryption") == SNAPSHOT_ENCRYPTION
+    )
 
 
-def _hashed_snapshot_bytes(db_path: Path) -> tuple[bytes, str]:
-    content = _create_consistent_snapshot(db_path)
-    return content, hashlib.sha256(content).hexdigest()
-
-
-async def _offloaded_snapshot_bytes(db_path: Path) -> tuple[bytes, str]:
-    """``_create_consistent_snapshot`` and its SHA-256 hex digest, computed
-    off the event loop (#3916). The snapshot is held in memory whole."""
-    return await run_blocking_operation(_hashed_snapshot_bytes, db_path)
+async def restore_downloaded_snapshot(
+    agent_id: str, content: bytes, dest_path: Path, source: str
+) -> int:
+    """Open a downloaded snapshot into ``dest_path`` off the event loop;
+    return its size. Raises ``SnapshotCryptoError`` rather than leave a
+    partial, unauthenticated or wrong file there."""
+    written, sealed = await run_blocking_operation(
+        write_restored_snapshot, agent_id, content, dest_path
+    )
+    if not sealed:
+        logger.warning(
+            "Restored an unencrypted snapshot of %s from %s: it was uploaded "
+            "before snapshots were encrypted, and nothing authenticates it",
+            agent_id,
+            source,
+        )
+    return written
 
 
 #: The kinds of sync target this package ships. A target's ``kind`` is the
@@ -310,8 +354,8 @@ __all__ = [
     "SyncResult",
     "SyncTarget",
     "SnapshotFile",
-    "_consistent_snapshot_file",
-    "_create_consistent_snapshot",
+    "already_uploaded",
+    "restore_downloaded_snapshot",
     "_offloaded_snapshot_bytes",
     "_offloaded_snapshot_file",
     "DataClass",

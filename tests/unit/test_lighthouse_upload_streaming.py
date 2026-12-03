@@ -24,7 +24,9 @@ import json
 import logging
 import re
 import sqlite3
+import tempfile
 import tracemalloc
+from contextlib import closing
 from pathlib import Path
 from typing import Optional
 
@@ -46,6 +48,9 @@ from kestrel_sovereign.storage.providers.lighthouse_rest import (
 )
 from kestrel_sovereign.storage.sync import targets
 from kestrel_sovereign.storage.sync.lighthouse_target import LighthouseTarget
+from kestrel_sovereign.storage.sync.snapshot_crypto import open_sealed, write_restored_snapshot
+
+pytestmark = pytest.mark.usefixtures("env_with_master_key")
 
 #: Stands in for the BIO's 1,902,794,056 bytes: the largest single write the
 #: fake connection accepts.
@@ -240,15 +245,19 @@ async def test_a_snapshot_whose_car_outgrows_one_tls_write_is_backed_up(tmp_path
     assert snapshot.body_bytes == snapshot.content_length
     assert snapshot.max_body_write <= UPLOAD_CHUNK_BYTES
     uploaded_car = _multipart_file(bytes(snapshot.body))
-    raw = targets._create_consistent_snapshot(db)
-    assert uploaded_car == target._build_snapshot_car(raw)[0]
-    assert target._extract_snapshot_content(uploaded_car) == raw
+    sealed = target._extract_snapshot_content(uploaded_car)
+    assert uploaded_car == target._build_snapshot_car(sealed)[0]
+    opened = tmp_path / "opened.db"
+    write_restored_snapshot("agent", sealed, opened)
+    raw = opened.read_bytes()
+    with closing(sqlite3.connect(opened)) as restored, closing(sqlite3.connect(db)) as source:
+        assert list(restored.iterdump()) == list(source.iterdump())
 
     manifest = target._load_local_manifest()
     assert manifest["snapshot_cid"] == "QmFake2"
     assert manifest["raw_snapshot_size"] == len(raw)
     assert manifest["content_hash"] == hashlib.sha256(raw).hexdigest()
-    assert manifest["snapshot_payload_cid"] == target._build_snapshot_car(raw)[1]
+    assert manifest["snapshot_payload_cid"] == target._build_snapshot_car(sealed)[1]
     assert manifest_upload.body_bytes == manifest_upload.content_length
 
 
@@ -477,22 +486,30 @@ def test_the_streamed_car_is_byte_for_byte_the_built_one():
     assert cid == built_cid
 
 
-def test_the_snapshot_file_is_removed_on_exit_and_on_error(tmp_path):
+@pytest.mark.asyncio
+async def test_the_snapshot_file_is_removed_on_exit_and_on_error(tmp_path, monkeypatch):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
     db = _sqlite_db(tmp_path / "agent.db", 1000)
-    with targets._consistent_snapshot_file(db) as snapshot:
-        assert snapshot.read_bytes() == targets._create_consistent_snapshot(db)
-        assert snapshot != db
-    assert not snapshot.exists()
+    async with targets._offloaded_snapshot_file(db, "agent") as snapshot:
+        # The unsealed copy is already gone: the sealed file is all there is.
+        assert list(scratch.iterdir()) == [snapshot.path]
+        assert hashlib.sha256(snapshot.path.read_bytes()).digest() == snapshot.sha256
+    assert list(scratch.iterdir()) == []
 
     with pytest.raises(RuntimeError):
-        with targets._consistent_snapshot_file(db) as snapshot:
+        async with targets._offloaded_snapshot_file(db, "agent"):
             raise RuntimeError("upload failed")
-    assert not snapshot.exists()
+    assert list(scratch.iterdir()) == []
 
 
-def test_a_file_that_is_not_sqlite_is_copied_raw(tmp_path):
+@pytest.mark.asyncio
+async def test_a_file_that_is_not_sqlite_is_copied_raw(tmp_path):
     raw = tmp_path / "raw.db"
     raw.write_bytes(b"not a database at all")
-    with targets._consistent_snapshot_file(raw) as snapshot:
-        assert snapshot.read_bytes() == b"not a database at all"
-    assert not snapshot.exists()
+    async with targets._offloaded_snapshot_file(raw, "agent") as snapshot:
+        opened = io.BytesIO()
+        with open(snapshot.path, "rb") as sealed:
+            open_sealed("agent", sealed, opened)
+        assert opened.getvalue() == b"not a database at all"
