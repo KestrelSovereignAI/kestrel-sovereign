@@ -323,3 +323,29 @@ def test_session_setup_is_frozen_and_what_tests_build_is_not(tmp_path, workers):
         "imported state frozen": True,
         "a test's cycle finalized": True,
     }
+
+
+#: Leaves a file unclosed while the conftest is imported, before any plugin
+#: that reports warnings is registered.
+CONFIG_TIME_UNCLOSED_FILE = textwrap.dedent(
+    """
+
+    open(__file__)
+    """
+)
+
+
+@pytest.mark.timeout(SUBPROCESS_TIMEOUT_SECONDS + 15)
+def test_a_warning_raised_while_configuring_keeps_its_source_for_the_report(tmp_path, monkeypatch):
+    """pluggy replays it to each plugin as it registers; the reporter registers after this one."""
+    monkeypatch.setenv("PYTHONTRACEMALLOC", "5")
+    completed = _run(
+        tmp_path,
+        "def test_passes():\n    pass\n",
+        ["-W", "always::ResourceWarning"],
+        conftest=CONFIG_TIME_UNCLOSED_FILE,
+    )
+
+    assert completed.returncode == pytest.ExitCode.OK, completed.stdout
+    assert "ResourceWarning: unclosed file" in completed.stdout, completed.stdout
+    assert "Object allocated at:" in completed.stdout, completed.stdout

@@ -25,6 +25,9 @@ What it releases
   ``source``. The category, message, file and line stay in the history.
   pytest reads ``source`` only while it reports the warning, to say where a
   ``ResourceWarning``'s object was allocated when tracemalloc is tracing.
+  Warnings raised while the session is configured keep their ``source``: they
+  are replayed to each plugin as it registers, the terminal reporter after
+  this one.
 * **FastAPI's callable-classification caches.** ``fastapi.dependencies.models``
   memoizes, per dependency callable, whether it is a generator, an async
   generator or a coroutine function, in three ``lru_cache``\\ s of 4,096
@@ -121,9 +124,15 @@ class SessionRetention:
         self._worker = hasattr(config, "workerinput")
 
     @pytest.hookimpl(trylast=True)
-    def pytest_warning_recorded(self, warning_message: warnings.WarningMessage) -> None:
+    def pytest_warning_recorded(self, warning_message: warnings.WarningMessage, when: str) -> None:
         # trylast, so the reporters have already read the source. The hook is
         # historic, and pluggy refuses a wrapper on a historic hook.
+        if when == "config":
+            # Raised before this plugin was registered: pluggy replays the
+            # call to each plugin as it registers, and the terminal reporter
+            # registers after this one, so trylast cannot order the replay.
+            # A few such warnings per session; none is a finished test's.
+            return
         warning_message.source = None
 
     @pytest.hookimpl(trylast=True)
