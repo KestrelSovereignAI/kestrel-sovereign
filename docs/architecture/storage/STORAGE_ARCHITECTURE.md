@@ -476,6 +476,28 @@ would keep such keys out, is
 [#4357](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/4357).
 SQLite has no row cap, so neither applies there.
 
+**Before a PostgreSQL deployment takes this release** (rv-4283-6), this returns
+0 in every schema that has a `graph_edges` table:
+
+```sql
+SELECT count(*) FROM graph_edges
+WHERE octet_length(target_id) + octet_length(label) + octet_length(source_id) > 2613;
+```
+
+2,613 is the longest key that fits whatever its shape. A row of this index is
+an 8-byte header, then the target, the label and the source, each behind a
+length of at most 4 bytes, and a stamp of at most 64 bytes behind a 1-byte
+length. The label and the source, when long, are aligned to 4, which adds at
+most 3 bytes each. The target is not, since it follows the header. So a row is
+at most the key plus 8 + 12 + 65 + 6 = 91 bytes, and the cap is 2,704. A key
+of 2,614 bytes does fail in one shape (a 129-byte target, a 400-byte label, a
+64-byte stamp), so the bound is exact;
+`test_the_pre_upgrade_check_is_the_smallest_failing_key` pins both sides. Most
+shapes fit more, and a key the server can compress may fit, so a match needs a
+look rather than a deletion. A match blocks that deployment, not the release:
+[#4361](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/4361)
+tracks which deployments have run it.
+
 **The column holds only text a reader can decode.** SQLite's `json_extract`
 decodes an escaped lone surrogate (`\ud800`) to the surrogate's three-byte
 encoding, which is not UTF-8. A column holding it could not be read as text,
@@ -526,6 +548,11 @@ nesting depth) has a test on both backends,
 | A document over `jsonb`'s size limits | not measured | refused by the error class the trigger catches; not measured |
 | A BLOB holding JSON text | accepted, read as that text | does not apply |
 | A BLOB holding SQLite's binary JSONB | refused (measured on 3.45.1 and 3.50.4) | does not apply |
+| `recorded_at` twice in the outer object | accepted; the stamp is the first (measured on 3.35.5 to 3.53.1) | accepted; the stamp is the last |
+
+The last row is a fifth class, where both backends accept the document and
+stamp the edge differently. The read before #4283 split the same way, and no
+in-tree writer produces it: `json.dumps` of a dict writes each key once.
 
 `resolved_from` is a free-text concept label, so on PostgreSQL a label holding
 a NUL or a lone surrogate makes its edge order as unstamped.

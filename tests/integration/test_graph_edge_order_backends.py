@@ -23,6 +23,7 @@ import string
 import sys
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -697,13 +698,13 @@ async def test_an_existing_over_long_stamp_is_backfilled_unstamped_and_the_index
 _BTREE_ROW_CAP = 2704
 
 
-async def _refused_by(db, source_id, properties):
+async def _refused_by(db, source_id, properties, *, target=TARGET, label=LABEL):
     """The index whose row cap refuses this edge's insert, or None when it is written."""
     try:
         await db.execute(
             "INSERT INTO graph_edges (source_id, target_id, label, properties) "
             "VALUES (?, ?, ?, ?)",
-            (source_id, TARGET, LABEL, properties),
+            (source_id, target, label, properties),
         )
     except QueryError as error:
         assert getattr(error.__cause__, "sqlstate", None) == "54000", repr(error)
@@ -760,6 +761,34 @@ async def test_a_key_at_the_window_edge_writes_or_fails_by_the_index_name(postgr
     ]
     assert outcomes == cases
     assert await _stamp(db, _incompressible(2584, 0)) == "s" * EDGE_ORDER_MAX_STAMP_BYTES
+
+
+#: The longest key ``STORAGE_ARCHITECTURE.md``'s pre-upgrade check lets through.
+_PRE_UPGRADE_KEY_BYTES = 2613
+
+
+@pytest.mark.native_postgres
+async def test_the_pre_upgrade_check_is_the_smallest_failing_key(postgres_location):
+    """PostgreSQL: a key of 2,613 bytes fits in its widest shape, and 2,614 does not.
+
+    The shape with the most overhead: a target past 126 bytes (4-byte length),
+    a label that then needs 3 bytes of alignment and leaves the source needing
+    3 more, and a 64-byte stamp. The document's query is the one pinned here.
+    """
+    root = Path(__file__).resolve().parents[2]
+    document = root / "docs/architecture/storage/STORAGE_ARCHITECTURE.md"
+    assert document.read_text(encoding="utf-8").count(
+        "octet_length(target_id) + octet_length(label) + octet_length(source_id) "
+        f"> {_PRE_UPGRADE_KEY_BYTES};"
+    ) == 1
+    db = await postgres_location.open()
+    (index,) = await db._index_family(EDGE_ORDER_INDEX, "graph_edges")
+    target, label = _incompressible(129, 1), _incompressible(400, 2)
+    fits = _PRE_UPGRADE_KEY_BYTES - 129 - 400
+    for n, (source, refused_by) in enumerate([(fits, None), (fits + 1, index)], 3):
+        assert await _refused_by(
+            db, _incompressible(source, n), _LONGEST_STAMP, target=target, label=label
+        ) == refused_by, source
 
 
 async def _pre_4283_edges(location, edges):
