@@ -18,8 +18,8 @@ generated: true
 Auto-generated file-tree + per-file purpose index. Always-loaded context for the kestrel-agent
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
-**Generated:** 2026-12-02
-**Scope:** 3986 tracked files (3058 `.py`, 404 `.md`, 524 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Generated:** 2026-12-03
+**Scope:** 3991 tracked files (3063 `.py`, 404 `.md`, 524 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -1670,7 +1670,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/storage/async_conversation_store.py** — Async Conversation Store for Kestrel Storage.
   - `class ProjectionNotReady`; `class ConversationLexicalSchemaError`; `class ConversationSessionTimestampError`; `class ConversationWriteIdentityError`; `class DroppedConversationEmbedding`; `class EmbeddingColumnMismatch`; `class PreparedConversationFields`; `class SearchProjection`; `…`
 - **kestrel_sovereign/storage/async_database.py** — Async Database for Kestrel Storage.
-  - `class DatabaseRetirementError`; `class DatabaseInitializationCleanupError`; `class OwnershipRepairError`; `class OwnershipRepairState`; `def sqlite_ownership_repair_key(path)`; `def graph_created_at_index_columns(backend_type)`; `def core_schema_sql(backend_type)`; `def validate_sqlite_core_schema_readiness(db_path)`; `…`
+  - `class DatabaseRetirementError`; `class DatabaseInitializationCleanupError`; `def database_error_summary(error)`; `class OwnershipRepairError`; `class OwnershipRepairState`; `def sqlite_ownership_repair_key(path)`; `def graph_created_at_index_columns(backend_type)`; `def core_schema_sql(backend_type)`; `…`
 - **kestrel_sovereign/storage/async_file_store.py** — Async File Store for Kestrel Storage.
   - `class AsyncFileStore`
 - **kestrel_sovereign/storage/async_graph_store.py** — Async Graph Store for Kestrel Storage.
@@ -1882,7 +1882,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/streams/tap.py** — Agent stream tap — shared infrastructure for tapping into active agent streams.
   - `class AgentStreamTap`
 - **kestrel_sovereign/telemetry.py** — OpenTelemetry tracing integration for Kestrel Sovereign.
-  - `def is_tracing_enabled()`; `def untraced_request(scope)`; `def fastapi_telemetry_config()`; `def setup_tracing()`; `def get_tracer()`; `def optional_span(name, attributes)`; `def start_span(name, attributes)`; `def end_span(span, error)`; `…`
+  - `def is_tracing_enabled()`; `class HttpTraceSettings`; `def load_http_trace_settings()`; `def untraced_request(scope)`; `def fastapi_telemetry_config()`; `def setup_tracing()`; `def get_tracer()`; `def optional_span(name, attributes)`; `…`
 - **kestrel_sovereign/templates/default_soul.md** — SOUL.md - Default Personality — **CRITICAL INSTRUCTION:** When answering personal questions, respond in natural paragraphs.
 - **kestrel_sovereign/testing/__init__.py** — Kestrel Sovereign Testing Utilities.
 - **kestrel_sovereign/testing/feature_test_case.py** — FeatureTestCase — async test base class for Kestrel features.
@@ -3967,6 +3967,12 @@ Repo entry points and standard project files.
   - `class PostCeremonyMaterial`; `class PostCeremonyTemplate`; `def build_post_ceremony_template(storage_dir)`
 - **tests/shared/sqlite_retirement.py** — Observe physical retirement of real, module-local SQLite test connections.
   - `def owned_sqlite_observers(request, monkeypatch)`
+- **tests/shared/stall_probes.py** — Deterministic stalls for the stall sampler's tests (#4321).
+  - `def hold_gil(seconds)`; `class SlowCollection`; `def collect_slowly(seconds)`
+- **tests/shared/stall_sampler.py** — Opt-in test-session diagnostic: was this process scheduled, and was it collecting.
+  - `class StallSampler`; `def summary_line(label, summary)`; `class StallDiagnosticPlugin`; `def register(config)`
+- **tests/shared/task_wait.py** — Wait for the event an assertion is about, or for the task under test to end.
+  - `async def unless_task_ends(awaitable, task)`; `async def until_tasks_end(tasks)`; `def task_outcome(task)`
 - **tests/static/invocation_outcome_missing_variant.py** — Negative control: a match that forgets a variant fails ``assert_never``.
   - `def name_without_error(outcome)`
 - **tests/static/owned_native_http_client_contracts.py** — Positive static controls for the public native/generic context boundary.
@@ -4224,7 +4230,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_a2a_native_single_boot.py** — The actual server onboarding hook retains scoped standalone/process policy.
   - `async def test_actual_single_onboarding_publishes_with_the_installed_scoped_policy(single_candidate)`; `async def test_operator_only_server_does_not_require_an_implicit_peer_identity(single_candidate)`; `async def test_single_server_rejects_cohosted_options(single_candidate, option, value)`; `async def test_process_onboarding_keeps_the_attested_signing_did_to_principal_mapping(single_candidate)`; `async def test_single_host_preserves_its_configured_parent_roster_and_native_factory(single_candidate)`; `async def test_process_onboarding_preserves_an_explicitly_owned_native_factory(single_candidate)`
 - **tests/unit/test_a2a_native_standalone.py** — Single runtime authority drives the same official SDK bindings and primary DB.
-  - `def single_identity()`; `async def single_candidate(native_request_admission, single_identity)`; `async def single(single_candidate, request)`; `async def signed_sdk_client(p, http, protocol)`; `def install_passthrough_middleware(app)`; `async def test_one_runtime_serves_signed_card_and_sdk_tasks_without_an_agent_manager(single, protocol, inprocess)`; `async def test_inprocess_signed_sdk_observes_initial_and_progress_before_completion(single, protocol, middleware)`; `async def test_inprocess_publication_is_not_permission_to_skip_original_sender_proof(single)`; `…`
+  - `def single_identity()`; `async def single_candidate(native_request_admission, single_identity)`; `async def single(single_candidate, request)`; `async def signed_sdk_client(p, http, protocol)`; `def install_passthrough_middleware(app)`; `async def settle_inprocess_exchanges(transport)`; `async def test_one_runtime_serves_signed_card_and_sdk_tasks_without_an_agent_manager(single, protocol, inprocess)`; `async def test_inprocess_signed_sdk_observes_initial_and_progress_before_completion(single, protocol, middleware)`; `…`
 - **tests/unit/test_a2a_native_store_ownership.py** — Borrowed host storage stays open until its actual owner retires it.
   - `async def test_each_store_honors_the_configured_resource_owner(native_a2a_backend_factory, store_type, owns_backend)`; `def test_backend_ownership_cannot_be_a_truthy_configuration_string(value)`
 - **tests/unit/test_a2a_native_task_changes.py** — Original SQLite/PostgreSQL transactions journal subscribed task mutations.
@@ -5248,7 +5254,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_graph_property_indexes.py** — Tests for JSON-path property indexes and query_nodes_by_type_and_property.
   - `async def db(tmp_path)`; `async def graph(db)`; `class TestJsonExtract`; `class TestJsonExtractPostgres`; `class TestJsonPathIndexes`; `class TestPostgresIndexParity`; `class TestQueryNodesByTypeAndProperty`; `class TestIndexUsage`; `…`
 - **tests/unit/test_hang_backstop.py** — A hang pytest-timeout cannot end becomes a named failure with a stack dump (#3669).
-  - `def xdist_output(tmp_path_factory)`; `def test_each_hang_is_a_named_failure_with_its_stack_and_the_run_finishes(xdist_output)`; `def test_a_crash_the_backstop_did_not_cause_keeps_its_report(xdist_output)`; `def test_an_ordinary_timeout_keeps_its_report_and_its_worker(xdist_output)`; `def test_without_xdist_each_hang_ends_the_run_with_its_stack(tmp_path, name)`; `def test_under_the_thread_method_a_hang_after_a_failure_is_a_named_failure_with_its_stack(tmp_path)`; `def test_under_the_thread_method_without_xdist_a_hang_after_a_failure_ends_the_run_with_its_stack(tmp_path)`; `def test_without_pytest_timeout_loaded_the_backstop_stays_out_of_the_way(tmp_path)`
+  - `def xdist_output(tmp_path_factory)`; `def test_each_hang_is_a_named_failure_with_its_stack_and_the_run_finishes(xdist_output)`; `def test_a_crash_the_backstop_did_not_cause_keeps_its_report(xdist_output)`; `def test_an_ordinary_timeout_keeps_its_report_and_its_worker(xdist_output)`; `def test_without_xdist_each_hang_ends_the_run_with_its_stack(tmp_path, name)`; `def test_under_the_thread_method_a_hang_after_a_failure_is_a_named_failure_with_its_stack(tmp_path)`; `def test_under_the_thread_method_without_xdist_a_hang_after_a_failure_ends_the_run_with_its_stack(tmp_path)`; `def test_without_pytest_timeout_loaded_the_backstop_stays_out_of_the_way(tmp_path)`; `…`
 - **tests/unit/test_health_check_ollama.py** — Unit tests for kestrel_sovereign.health_check._resolve_expected_ollama_model.
   - `def test_explicit_model_in_route_returns_that_model()`; `def test_auto_model_uses_route_selection_hints_on_resolver_failure()`; `def test_no_route_config_falls_back_to_single_installed()`; `def test_multiple_installed_no_hints_no_resolver_returns_none()`; `def test_legacy_flat_ollama_block_is_ignored()`
 - **tests/unit/test_health_feature.py** — Unit Tests for the Heartbeat Feature (#151).
@@ -5312,7 +5318,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_hosted_ack_run_correlation.py** — Host-selected ACK correlation survives routing without leaking across requests.
   - `async def test_ack_context_is_task_local_and_restored_after_every_exit(outcome)`; `async def test_actual_proxy_route_passes_only_host_session_to_terminal_producer()`; `async def test_internal_route_rejects_session_on_non_ack_disposition()`; `async def test_direct_terminal_producer_rejects_bad_session_or_non_ack_purpose(disposition, session_id)`
 - **tests/unit/test_http_trace_exclusions.py** — Which HTTP requests the host traces (#4278).
-  - `def traced_app(monkeypatch)`; `async def test_console_status_polling_is_untraced(traced_app, method, path)`; `async def test_actions_on_polled_and_agent_paths_stay_traced(traced_app, path)`; `async def test_neighbours_of_excluded_paths_stay_traced(traced_app, path)`; `async def test_the_phoenix_proxy_does_not_trace_itself(traced_app, method, path)`; `async def test_a_credential_in_the_query_is_never_traced(traced_app, params)`; `async def test_an_ordinary_query_is_still_traced(traced_app)`; `def test_an_invalid_operator_pattern_fails_at_app_construction(monkeypatch)`; `…`
+  - `def traced_app(monkeypatch)`; `async def test_console_status_polling_is_untraced(traced_app, method, path)`; `async def test_actions_on_polled_and_agent_paths_stay_traced(traced_app, path)`; `async def test_neighbours_of_excluded_paths_stay_traced(traced_app, path)`; `async def test_the_phoenix_proxy_does_not_trace_itself(traced_app, method, path)`; `async def test_a_credential_in_the_query_is_never_traced(traced_app, params)`; `async def test_an_ordinary_query_is_still_traced(traced_app)`; `async def test_status_polling_is_collected_when_configured(traced_app, path)`; `…`
 - **tests/unit/test_human_turn_classification.py** — #3653: one definition of a human turn, shared by every reader.
   - `def test_what_counts_as_a_human_turn(role, metadata, human, evidenced)`; `def test_the_join_rule_demands_evidence_on_top_of_the_same_definition(role, metadata, human, evidenced)`; `def test_the_person_message_sources_are_the_channel_source()`; `def test_the_preview_row_is_the_first_human_turn()`; `def test_the_agent_facing_list_names_a_channel_message_for_how_it_arrived()`; `def test_the_agent_facing_list_still_labels_an_a2a_session_autonomous()`; `async def store(tmp_path, sqlite_database_factory)`; `async def test_a_session_less_turn_joins_a_conversation_a_channel_message_opened(store)`; `…`
 - **tests/unit/test_hybrid_kem.py** — Hybrid KEM combiner tests — Wave 4 sub-PR 2 (#919).
@@ -6287,6 +6293,8 @@ Repo entry points and standard project files.
   - `def clean_sse_connections()`; `def app_with_mock_agent()`; `class TestSSEConnectionLimits`; `class TestSSEConnectionTrackerModule`
 - **tests/unit/test_ssrf_guard.py** — DID and stdlib HTTPS callers use the shared SDK outbound policy.
   - `class TestPinnedUrllibConnections`; `class TestDidWebSSRF`; `def test_did_fetch_network_failures_have_the_resolver_error_type(monkeypatch, failure)`; `def test_did_fetch_does_not_hide_programming_errors(monkeypatch)`; `def test_pinned_connection_refuses_proxy_tunnels_before_dialing()`; `def test_did_http_errors_close_the_response_before_becoming_resolver_errors(monkeypatch, status)`
+- **tests/unit/test_stall_sampler.py** — The opt-in stall diagnostic records what held a test process (#4321).
+  - `def test_a_held_gil_is_a_stall_with_advancing_cpu(tmp_path)`; `def test_a_stopped_process_is_a_stall_with_frozen_cpu(tmp_path)`; `def test_a_slow_collection_is_a_gc_record(tmp_path)`; `def test_a_stall_during_a_collection_carries_the_collection_time(tmp_path, finalizers)`; `def test_records_past_the_limit_are_counted_and_not_written(tmp_path)`; `def test_a_stall_that_spans_two_tests_names_both(tmp_path)`; `def test_a_stall_while_the_sampler_writes_is_not_lost(tmp_path)`; `def test_stopping_removes_the_callback_and_ends_the_thread(tmp_path)`; `…`
 - **tests/unit/test_standalone_context_shutdown_admission.py** — Original Agent-owned Hold resources close without an extra collector Task.
   - `async def test_agent_shutdown_retains_original_standalone_context(tmp_path, monkeypatch, refusal)`; `async def test_agent_original_context_close_joins_actual_ack_through_withdrawal(tmp_path, monkeypatch)`
 - **tests/unit/test_standalone_original_cleanup.py** — Original standalone resources and caller withdrawal survive failed startup.
@@ -6306,7 +6314,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_stop_owner_lease.py** — The Distributed Stop owner lease in a table of its own (#4280).
   - `async def stop_database(request, tmp_path)`; `async def sqlite_stop_database(tmp_path)`; `async def test_step0_the_host_and_lease_files_are_wal_as_the_heartbeat_opens_them(tmp_path)`; `async def test_s1_a_held_stop_database_lock_does_not_fence_and_a_later_mark_arrives(stop_database, monkeypatch)`; `async def test_s1b_an_autocommit_write_blocked_on_the_host_file_does_not_hold_renewals(sqlite_stop_database)`; `async def test_s2a_the_registry_observes_a_paused_heartbeat_first(stop_database, monkeypatch)`; `async def test_s2a_a_heartbeat_released_first_lapses_while_the_loop_is_held(stop_database, monkeypatch)`; `async def test_s2b_a_committed_declaration_fences_the_owner_at_its_next_renewal(stop_database)`; `…`
 - **tests/unit/test_stop_owner_renewal_phases.py** — A Stop owner renewal names where its time went (#4081).
-  - `async def test_fence_reason_names_slot_wait(tmp_path, caplog)`; `async def test_fence_reason_names_commit(tmp_path, caplog, monkeypatch)`; `async def test_fence_reason_names_write_on_row_lock(db_backend, caplog)`; `async def test_fence_reason_names_open_while_postgres_connects(db_backend, caplog, monkeypatch)`; `async def test_fence_line_reports_observation_gap(tmp_path, caplog, monkeypatch)`; `async def test_a_slow_renewal_logs_every_phase_and_a_quick_one_nothing(caplog)`; `def test_an_unknown_renewal_phase_is_refused()`
+  - `async def test_fence_reason_names_slot_wait(tmp_path, caplog)`; `async def test_fence_reason_names_commit(tmp_path, caplog, monkeypatch)`; `async def test_fence_reason_names_write_on_row_lock(db_backend, caplog)`; `async def test_fence_reason_names_open_while_postgres_connects(db_backend, caplog, monkeypatch)`; `async def test_fence_line_reports_observation_gap(tmp_path, caplog, monkeypatch)`; `async def test_a_slow_renewal_logs_every_phase_and_a_quick_one_nothing(caplog)`; `async def test_4337_a_slow_declined_renewal_is_named_declined_not_renewed(caplog, outcome)`; `def test_an_unknown_renewal_phase_is_refused()`
 - **tests/unit/test_stop_receipts.py** — Durability and fail-closed evidence gates for cooperative Stop (#3152).
   - `async def test_receipt_store_roundtrips_exact_evidence_on_available_backends(db_backend)`; `async def test_operation_binding_is_first_sight_on_available_backends(db_backend)`; `async def test_acknowledged_turn_stop_is_queryable_by_durable_target(tmp_path)`; `async def test_opaque_stop_identities_are_blinded_in_claims_and_receipts(tmp_path)`; `async def test_public_turn_receipt_blinds_remapped_private_request_id(tmp_path)`; `async def test_receipt_survives_sqlite_connection_restart(tmp_path)`; `async def test_cascade_persists_one_ordered_outcome_per_target_across_restart(tmp_path)`; `async def test_exact_replay_preserves_original_durable_outcome(tmp_path)`; `…`
 - **tests/unit/test_stop_retirement_budget.py** — A bounded Stop drain cannot accept an unbounded or invalid clock budget.
@@ -6427,6 +6435,8 @@ Repo entry points and standard project files.
   - `def test_the_longest_registered_prefix_wins(ordered, command, skill)`; `def test_a_longer_prefix_wins_across_providers()`; `def test_the_prefix_table_matches_whole_words_only(command)`; `def test_unregistering_the_longer_prefix_returns_the_line_to_its_parent()`; `def test_a_registered_prefix_is_found_before_any_handler_is_asked()`; `def test_an_unregistered_command_still_asks_each_handler()`
 - **tests/unit/test_task_wait.py** — Tests for the single generic ``wait`` tool (WaitFeature) and its dispatch to feature-registered Waitable providers (e.g.
   - `async def db_agent(tmp_path, sqlite_database_factory)`; `class TestGenericWaitSleep`; `class TestUnifiedWaitTarget`; `class TestWaitModeSignal`; `async def test_task_terminal_states_are_final(status, final)`; `async def test_an_unreadable_task_is_not_final()`
+- **tests/unit/test_task_wait_helper.py** — The shared wait for an assertion's event or the end of the task under test.
+  - `async def test_the_awaited_event_wins_while_the_task_still_runs()`; `async def test_a_task_that_ends_first_cancels_and_joins_the_waiter()`; `async def test_an_already_ended_task_returns_without_waiting()`; `async def test_a_failing_awaitable_is_raised_not_reported_as_the_task_ending()`; `async def test_a_hang_names_the_step_the_pending_state_and_where_the_task_is_parked()`; `async def test_until_tasks_end_waits_for_every_task_and_reports_a_hang()`; `async def test_task_outcome_names_each_way_a_task_can_stand()`
 - **tests/unit/test_telemetry.py** — Tests for kestrel_sovereign.telemetry module.
   - `class TestIsTracingEnabled`; `class TestCurrentTraceIdentity`; `class TestTurnSpanAddress`; `class TestOptionalSpan`; `class TestSetupTracing`; `class TestStartEndSpan`; `class TestGetTracer`; `class TestGracefulDegradation`
 - **tests/unit/test_telemetry_layer_span_attribution.py** — Telemetry-layer spans carry ``kestrel.agent_name`` + OpenInference kind (#2699).
