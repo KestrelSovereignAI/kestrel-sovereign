@@ -42,6 +42,7 @@ from kestrel_sovereign.security.request_auth import (
     RequestAuthenticationService,
     current_request_authentication,
 )
+from kestrel_sovereign.telemetry import fastapi_telemetry_config
 from tests.integration.test_native_assistant_write_receipts import (
     assistant_agent as _assistant_agent,
 )
@@ -57,7 +58,7 @@ async def publication(assistant_agent, monkeypatch, request):
     agent = assistant_agent
     assert agent._runtime_publication_ready.is_set()
     assert agent.llm_service.disabled
-    app = FastAPI()
+    app = FastAPI(telemetry=fastapi_telemetry_config())
     app.state.agent = agent
     app.state.request_authentication = RequestAuthenticationService(api_key=lambda: KEY)
     app.include_router(router)
