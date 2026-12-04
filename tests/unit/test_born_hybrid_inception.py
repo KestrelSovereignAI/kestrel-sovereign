@@ -22,7 +22,9 @@ from kestrel_sovereign.inception_service import (
     DID_WEB_DOMAIN_ENV,
     IDENTITY_METHOD_ENV,
     create_kestrel_identity_async,
+    generate_born_hybrid_identity,
     resolve_identity_method,
+    save_born_hybrid_identity,
     slugify_agent_name,
 )
 from kestrel_sovereign.identity.runtime_identity import (
@@ -72,6 +74,27 @@ def test_default_method_is_did_web(monkeypatch):
     assert resolve_identity_method() == "did:pkh"
     # Param wins over env
     assert resolve_identity_method("did:web") == "did:web"
+
+
+@pytest.mark.parametrize("legacy_custody", [False, True])
+def test_repeated_hybrid_save_preserves_existing_identity(tmp_path, hybrid_env, legacy_custody):
+    from kestrel_sovereign.identity.sealed_export import agent_kem_key_paths
+
+    slug = "existing"
+    document, original, archival = generate_born_hybrid_identity(TEST_DOMAIN, slug)
+    save_born_hybrid_identity(document, original, archival, slug, tmp_path)
+    if legacy_custody:
+        for path in agent_kem_key_paths(tmp_path, slug):
+            path.unlink()
+        document.pop("keyAgreement")
+        (tmp_path / f"{slug}_did.json").write_text(json.dumps(document), encoding="utf-8")
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    new_document, replacement, new_archival = generate_born_hybrid_identity(TEST_DOMAIN, slug)
+
+    with pytest.raises(FileExistsError, match="previous identity key namespace"):
+        save_born_hybrid_identity(new_document, replacement, new_archival, slug, tmp_path)
+
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
 
 
 def test_unknown_method_rejected():
@@ -125,7 +148,7 @@ async def test_invalid_identity_method_leaves_no_db(tmp_path, hybrid_env):
 async def test_genesis_rejection_cleans_born_hybrid_keys_and_db(
     tmp_path, hybrid_env
 ):
-    """Risk level 3 rolls back all five born-hybrid identity artifacts."""
+    """Risk level 3 rolls back the born-hybrid custody and DID artifacts."""
 
     async def reject(_prompt):
         return {"risk_level": 3, "reasoning": "Rejected hybrid fixture."}
@@ -171,6 +194,14 @@ async def test_inception_defaults_to_born_hybrid(tmp_path, hybrid_env):
     vm_types = {vm["type"] for vm in doc["verificationMethod"]}
     assert vm_types == {"Multikey"}
     assert len(doc["verificationMethod"]) == 2  # Ed25519 + ML-DSA-65
+    from kestrel_sovereign.identity.sealed_export import (
+        load_agent_kem_keypair, recipient_keys_from_did_document,
+    )
+
+    recipient = recipient_keys_from_did_document(doc)
+    custody = load_agent_kem_keypair(slug, tmp_path)
+    assert recipient.classical_public_key.public_bytes_raw() == custody.classical.public_key.public_bytes_raw()
+    assert recipient.pq_public_key == custody.pq.public_key
 
     # NO classical material — the whole point
     assert not list(tmp_path.glob("kestrel_0x*"))

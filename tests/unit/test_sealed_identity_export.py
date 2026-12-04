@@ -636,7 +636,7 @@ async def test_kem_publishing_agent_still_signs_verifiable_packages(tmp_path, mo
     from kestrel_sovereign.identity.identity_package import AgentIdentityPackage
     from kestrel_sovereign.identity.signing import sign_package, verify_package_signature
     from kestrel_sovereign.identity.sealed_export import (
-        generate_agent_kem_keypair, agent_kem_public_multibases,
+        load_agent_kem_keypair, agent_kem_public_multibases,
     )
 
     creds = await create_kestrel_identity_async(
@@ -646,7 +646,7 @@ async def test_kem_publishing_agent_still_signs_verifiable_packages(tmp_path, mo
     slug = creds.agent_did.rsplit(":", 1)[-1]
 
     # Publish KEM keyAgreement methods into the on-disk DID document
-    kem = generate_agent_kem_keypair(slug, tmp_path)
+    kem = load_agent_kem_keypair(slug, tmp_path)
     c_mb, pq_mb = agent_kem_public_multibases(kem)
     did_path = next(tmp_path.glob("*_did.json"))
     doc = _json.loads(did_path.read_text())
@@ -852,13 +852,13 @@ async def test_kem_vm_reusing_signing_id_does_not_poison_signing_vms(tmp_path, m
     from kestrel_sovereign.identity.identity_package import AgentIdentityPackage
     from kestrel_sovereign.identity.signing import sign_package, verify_package_signature
     from kestrel_sovereign.identity.sealed_export import (
-        generate_agent_kem_keypair, agent_kem_public_multibases,
+        load_agent_kem_keypair, agent_kem_public_multibases,
     )
 
     creds = await create_kestrel_identity_async(
         str(tmp_path), None, agent_name="Reuser",
     )
-    kem = generate_agent_kem_keypair(creds.agent_did.rsplit(":", 1)[-1], tmp_path)
+    kem = load_agent_kem_keypair(creds.agent_did.rsplit(":", 1)[-1], tmp_path)
     c_mb, _ = agent_kem_public_multibases(kem)
     did_path = next(tmp_path.glob("*_did.json"))
     doc = _json.loads(did_path.read_text())
@@ -892,17 +892,13 @@ async def test_force_reinception_backs_up_kem_keys(tmp_path, monkeypatch):
     monkeypatch.setenv("KESTREL_DID_WEB_DOMAIN", "agents.kestrel-sovereign.test")
     monkeypatch.delenv("KESTREL_IDENTITY_METHOD", raising=False)
     from kestrel_sovereign.inception_service import create_kestrel_identity_async
-    from kestrel_sovereign.identity.sealed_export import (
-        generate_agent_kem_keypair, detect_agent_kem_slug,
-    )
+    from kestrel_sovereign.identity.sealed_export import detect_agent_kem_slug
 
     old = await create_kestrel_identity_async(
         str(tmp_path), None, agent_name="Kembird",
     )
     old_slug = old.agent_did.rsplit(":", 1)[-1]
-    generate_agent_kem_keypair(old_slug, tmp_path)
-
-    await create_kestrel_identity_async(
+    new = await create_kestrel_identity_async(
         str(tmp_path), None,
         agent_name="Kembird", force=True,
     )
@@ -910,4 +906,4 @@ async def test_force_reinception_backs_up_kem_keys(tmp_path, monkeypatch):
     # exactly the new agent's key (not two)
     assert list(tmp_path.glob(f"{old_slug}_x25519.key.enc.backup-*"))
     assert not (tmp_path / f"{old_slug}_x25519.key.enc").exists()
-    assert detect_agent_kem_slug(tmp_path) is None  # new agent hasn't generated KEM yet
+    assert detect_agent_kem_slug(tmp_path) == new.agent_did.rsplit(":", 1)[-1]

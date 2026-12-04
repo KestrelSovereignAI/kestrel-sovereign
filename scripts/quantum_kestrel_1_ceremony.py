@@ -72,6 +72,8 @@ import argparse
 import json
 import os
 import sys
+import tempfile
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -82,6 +84,12 @@ from cryptography.hazmat.primitives.serialization import (
 
 from kestrel_sovereign.identity.did_web import build_verification_methods
 from kestrel_sovereign.identity.rotation_ceremony import run_rotation_ceremony
+from kestrel_sovereign.identity.sealed_export import (
+    SealedExportError,
+    agent_kem_key_paths,
+    detect_agent_kem_slug,
+)
+from kestrel_sovereign.inception_service import save_born_hybrid_identity
 from kestrel_sovereign.security.crypto_suite import (
     Keypair,
     Secp256k1Suite,
@@ -109,6 +117,15 @@ def _info(msg: str) -> None:
 
 def _err(msg: str) -> None:
     print(f"  ERR  {msg}", file=sys.stderr)
+
+
+def _write_new_file(path: Path, payload: bytes, rollback: ExitStack) -> None:
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    rollback.callback(path.unlink, missing_ok=True)
+    with os.fdopen(descriptor, "wb") as output:
+        output.write(payload)
+        output.flush()
+        os.fsync(output.fileno())
 
 
 def _public_key_to_uncompressed_hex(public_key) -> str:
@@ -254,6 +271,34 @@ def main() -> int:
     if not agent_data.is_dir():
         _err(f"agent data dir does not exist: {agent_data}")
         return 2
+    slug = args.did_slug
+    try:
+        kem_paths = agent_kem_key_paths(agent_data, slug)
+        existing_kem_slug = detect_agent_kem_slug(agent_data)
+    except SealedExportError as exc:
+        _err(str(exc))
+        return 2
+    if existing_kem_slug is not None and existing_kem_slug != slug:
+        existing_file = f"{existing_kem_slug}_x25519.key.enc"
+        _err(f"existing key-agreement custody {existing_file!r} uses a different slug")
+        return 2
+    signing_paths = (
+        agent_data / f"{slug}_ed25519.key.enc",
+        agent_data / f"{slug}_mldsa65.bytes.enc",
+        agent_data / f"{slug}_archival_slhdsa.bytes.enc",
+        agent_data / f"{slug}_archival_slhdsa_pub.bytes.enc",
+    )
+    present = [path.name for path in (*signing_paths, *kem_paths) if os.path.lexists(path)]
+    if present:
+        _err(f"refusing to replace existing custody for {slug!r}: {', '.join(present)}")
+        return 2
+    if args.output_dir is None:
+        ts = now.strftime("%Y%m%d-%H%M%SZ")
+        args.output_dir = Path(f"/tmp/kestrel-1-ceremony-{ts}")
+    args.output_dir = args.output_dir.resolve()
+    if args.output_dir.exists():
+        _err(f"output dir {args.output_dir} already exists; refusing to clobber")
+        return 1
     eth_address = args.legacy_eth_address or _derive_eth_address_from_filenames(agent_data)
     _info(f"agent data dir: {agent_data}")
     _info(f"legacy address: {eth_address}")
@@ -337,66 +382,48 @@ def main() -> int:
     _ok(f"new DID: {new_did}")
     _ok("ceremony self-verified before returning")
 
-    # ------------------------------------------------------------------
-    # Step 4: persist the new keys
-    # ------------------------------------------------------------------
-    # Match the persistence shape used by the dry-run + the runbook:
-    # - Ed25519 is a cryptography object → save_private_key (PEM-wrapped,
-    #   .key.enc). The agent's startup code uses load_private_key for
-    #   classical halves, which expects PEM. Storing as raw bytes via
-    #   save_secret_bytes would write to .bytes.enc and the load path
-    #   would not find it. Claude-CLI review P1 catch.
-    # - ML-DSA-65 + SLH-DSA are raw pqcrypto bytes → save_secret_bytes
-    _step("Step 4: persist new keys via SecureKeyStorage")
-    new_kp = result.new_identity.keypair
-    storage.save_private_key(new_kp.classical.private_key, f"{args.did_slug}_ed25519")
-    storage.save_secret_bytes(new_kp.pq.private_key, f"{args.did_slug}_mldsa65")
-    storage.save_secret_bytes(archival_kp.private_key, f"{args.did_slug}_archival_slhdsa")
-    storage.save_secret_bytes(archival_kp.public_key, f"{args.did_slug}_archival_slhdsa_pub")
-    _ok(f"{args.did_slug}_ed25519.key.enc          (classical hybrid half, PEM)")
-    _ok(f"{args.did_slug}_mldsa65.bytes.enc        (post-quantum hybrid half, raw)")
-    _ok(f"{args.did_slug}_archival_slhdsa.bytes.enc(SLH-DSA archival, raw)")
-
-    # ------------------------------------------------------------------
-    # Step 5: write the new DID document + succession statement
-    # ------------------------------------------------------------------
-    _step("Step 5: write artifacts to output directory")
-    if args.output_dir is None:
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%SZ")
-        args.output_dir = Path(f"/tmp/kestrel-1-ceremony-{ts}")
-    args.output_dir = args.output_dir.resolve()
-    if args.output_dir.exists():
-        _err(f"output dir {args.output_dir} already exists; refusing to clobber")
-        return 1
-    # Owner-only output dir. (Umask was already set at the top of main(),
-    # but mkdir(mode=...) is explicit here for defense-in-depth.)
-    args.output_dir.mkdir(parents=True, mode=0o700)
-
     did_doc_path = args.output_dir / "did.json"
-    did_doc_path.write_text(
-        json.dumps(result.new_identity.did_document, indent=2, sort_keys=True),
-    )
-    _ok(f"did.json -> {did_doc_path} ({did_doc_path.stat().st_size} bytes)")
-
     succession_path = args.output_dir / "succession-statement.json"
-    succession_path.write_text(
-        json.dumps(result.succession_statement.to_dict(), indent=2, sort_keys=True),
-    )
-    _ok(f"succession-statement.json -> {succession_path} "
-        f"({succession_path.stat().st_size} bytes)")
-
-    # Also archive the succession statement INSIDE the agent data dir
-    # so the agent itself can find its own chain at startup.
-    # Claude-CLI review P1: mkdir(exist_ok=True) doesn't tighten perms
-    # on a pre-existing dir; explicitly chmod 0o700 after to handle
-    # both fresh and existing cases.
     agent_succession_dir = agent_data / "successions"
-    agent_succession_dir.mkdir(mode=0o700, exist_ok=True)
-    agent_succession_dir.chmod(0o700)
-    agent_succession_path = agent_succession_dir / f"{args.did_slug}.json"
-    agent_succession_path.write_text(
-        json.dumps(result.succession_statement.to_dict(), indent=2, sort_keys=True),
-    )
+    agent_succession_path = agent_succession_dir / f"{slug}.json"
+    succession_payload = json.dumps(result.succession_statement.to_dict(), indent=2, sort_keys=True).encode("utf-8")
+    publishable_document = dict(result.new_identity.did_document)
+
+    _step("Step 4: persist new keys via SecureKeyStorage")
+    with ExitStack() as rollback:
+        # Stage encrypted keys before touching active custody. Every final path
+        # is created exclusively, so an interrupted write can remove its own files.
+        with tempfile.TemporaryDirectory(prefix=".rotation-stage-", dir=agent_data) as stage:
+            staging_dir = Path(stage)
+            staged_paths = save_born_hybrid_identity(
+                publishable_document, result.new_identity, archival_kp, slug, staging_dir,
+            )
+            staged_did = staging_dir / f"{slug}_did.json"
+            for source in staged_paths:
+                if source != staged_did:
+                    _write_new_file(agent_data / source.name, source.read_bytes(), rollback)
+
+        _step("Step 5: write artifacts to output directory")
+        args.output_dir.mkdir(parents=True, mode=0o700)
+        rollback.callback(args.output_dir.rmdir)
+        did_payload = json.dumps(publishable_document, indent=2, sort_keys=True).encode("utf-8")
+        _write_new_file(did_doc_path, did_payload, rollback)
+        _write_new_file(succession_path, succession_payload, rollback)
+
+        # Keep the chain available to the agent at startup and preserve existing archives.
+        try:
+            agent_succession_dir.mkdir(mode=0o700)
+        except FileExistsError:
+            if not agent_succession_dir.is_dir():
+                raise
+        else:
+            rollback.callback(agent_succession_dir.rmdir)
+        agent_succession_dir.chmod(0o700)
+        _write_new_file(agent_succession_path, succession_payload, rollback)
+        rollback.pop_all()
+
+    _ok(f"did.json -> {did_doc_path} ({len(did_payload)} bytes)")
+    _ok(f"succession-statement.json -> {succession_path} ({len(succession_payload)} bytes)")
     _ok(f"agent-side archive -> {agent_succession_path}")
 
     # ------------------------------------------------------------------

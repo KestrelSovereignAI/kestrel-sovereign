@@ -42,17 +42,29 @@ Run these before touching keys:
 
 ## The ceremony
 
+Use the [live ceremony script](../../../scripts/quantum_kestrel_1_ceremony.py) for an operational rotation. The Python recipe below shows how it constructs the succession and publishes the two key-agreement methods.
+
 ```python
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 from kestrel_sovereign.identity.rotation_ceremony import run_rotation_ceremony
 from kestrel_sovereign.identity.did_web import build_verification_methods
+from kestrel_sovereign.identity.sealed_export import detect_agent_kem_slug
+from kestrel_sovereign.inception_service import save_born_hybrid_identity
 from kestrel_sovereign.security.crypto_suite import (
     Secp256k1Suite,
     SLHDSASHA2128sSuite,
 )
 from kestrel_sovereign.security.key_storage import SecureKeyStorage
+from scripts.quantum_kestrel_1_ceremony import _write_new_file
 
 # 1) Load the legacy keypair from secure storage
-storage = SecureKeyStorage(storage_dir=AGENT_DATA_DIR)
+agent_data = Path(AGENT_DATA_DIR)
+if detect_agent_kem_slug(agent_data) is not None:
+    raise RuntimeError("Resolve existing key-agreement custody before rotating this identity.")
+storage = SecureKeyStorage(storage_dir=agent_data)
 legacy_priv = storage.load_private_key(f"kestrel_{ETH_ADDRESS}")
 legacy_pub = legacy_priv.public_key()
 legacy_kp = ...  # wrap as Keypair(suite_id="ecdsa-secp256k1-sha256", ...)
@@ -83,21 +95,31 @@ result = run_rotation_ceremony(
     archival_keypair=archival_kp,
 )
 
-# 5) Persist the new identity's private keys. Ed25519 is a cryptography
-# key object → save_private_key. ML-DSA-65 is raw pqcrypto bytes →
-# save_secret_bytes.
-new_kp = result.new_identity.keypair
-storage.save_private_key(new_kp.classical.private_key, f"{AGENT_SLUG}_ed25519")
-storage.save_secret_bytes(new_kp.pq.private_key, f"{AGENT_SLUG}_mldsa65")
+# 5) Persist encrypted signing and key-agreement keys. The public DID
+# gains X25519 and ML-KEM-768 methods. Keep the local legacy DID as the
+# sole identity document in the agent's active data directory.
+public_did = dict(result.new_identity.did_document)
+with ExitStack() as rollback:
+    with TemporaryDirectory(prefix=".rotation-stage-", dir=agent_data) as stage:
+        staging_dir = Path(stage)
+        artifacts = save_born_hybrid_identity(
+            public_did, result.new_identity, archival_kp, AGENT_SLUG, staging_dir,
+        )
+        for artifact in artifacts:
+            if artifact != staging_dir / f"{AGENT_SLUG}_did.json":
+                _write_new_file(agent_data / artifact.name, artifact.read_bytes(), rollback)
+    rollback.pop_all()
 
 # 6) Publish the new DID document
 import json
 with open(f"public/{AGENT_SLUG}/did.json", "w") as f:
-    json.dump(result.new_identity.did_document, f, indent=2)
+    json.dump(public_did, f, indent=2)
 # (deploy via your usual web-publish path so HTTPS GET resolves it)
 
-# 7) Archive the succession statement
-with open(f"private/successions/{AGENT_SLUG}.json", "w") as f:
+# 7) Archive the succession statement where the runtime loads it
+successions = agent_data / "successions"
+successions.mkdir(mode=0o700, exist_ok=True)
+with (successions / f"{AGENT_SLUG}.json").open("x", encoding="utf-8") as f:
     json.dump(result.succession_statement.to_dict(), f, indent=2)
 ```
 
@@ -189,6 +211,22 @@ For new agents going through this in the future:
 4. After the rollback window, destroy the legacy private with `quantum_destroy_legacy_key.py`.
 
 For the original four-agent staging order (kept for posterity): Kestrel #1 → Meridian → Emma → Frinz tenants, 24h between live stages. We did Kestrel #1, Meridian, Nellie, and Claw all on the same day in May 2026 because the ceremony tooling was new and we wanted them all on hybrid before the runtime restart. The Frinz tenant pool is deferred to the Frinz agent's own catalog cleanup before any rotation runs there.
+
+## Publish key agreement for an existing hybrid agent
+
+New hybrid identities and succession ceremonies include X25519 and ML-KEM-768 public methods in `keyAgreement`. For an older DID, prepare the update on the host that holds the agent's encrypted keys, with its normal `KESTREL_DATA_KEY` already loaded. Start from the current public DID document. For a rotated identity supply the predecessor `--legacy-key-id` used by the runtime loader. Born-hybrid identities omit that argument.
+
+```bash
+python -m scripts.prepare_did_key_agreement \
+  --agent-data-dir /path/to/agent-data \
+  --slug agent-slug \
+  --did-document /path/to/current/did.json \
+  --output /path/to/review/did.json
+```
+
+The command checks the existing DID and signing methods against local custody, reuses a complete KEM pair if present, and proves the public keys can encapsulate a secret the local private keys recover. A partial keypair or a conflicting published key stops the operation. Repeating it produces the same public document. Keep the new encrypted KEM files with the rest of the agent's custody backups.
+
+Review the public JSON, then publish it through the DID host's established workflow. For `agents.kestrelsovereign.com`, open a PR in [agent-identities](https://github.com/KestrelSovereignAI/agent-identities). After publication, fetch the declared HTTPS URL, match the exact reviewed document, resolve both `keyAgreement` keys, and verify a synthetic sealed export opens on the recipient's host. Retain the existing DID, signing methods and succession records.
 
 ## Related modules
 

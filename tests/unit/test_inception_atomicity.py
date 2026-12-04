@@ -25,9 +25,14 @@ if the span is widened to cover step 8's embedding work. Both mutants killed.
 
 import contextlib
 import asyncio
+import json
 
 import pytest
 
+from kestrel_sovereign.identity.sealed_export import (
+    load_agent_kem_keypair,
+    recipient_keys_from_did_document,
+)
 from kestrel_sovereign.inception_service import create_kestrel_identity_async
 from kestrel_sovereign.storage.async_database import AsyncDatabase
 from kestrel_sovereign.storage.async_graph_store import AsyncGraphStore
@@ -313,7 +318,21 @@ async def test_commit_delivery_error_preserves_committed_identity(
                 did_web_domain="agents.kestrel-sovereign.test", did_web_slug="committed-owned",
                 database=None if owned else external_db,
             )
-        assert len(list(tmp_path.glob("committed-owned_*"))) == 5
+        assert {path.name for path in tmp_path.glob("committed-owned_*")} == {
+            "committed-owned_did.json",
+            "committed-owned_ed25519.key.enc",
+            "committed-owned_mldsa65.bytes.enc",
+            "committed-owned_archival_slhdsa.bytes.enc",
+            "committed-owned_archival_slhdsa_pub.bytes.enc",
+            "committed-owned_x25519.key.enc",
+            "committed-owned_mlkem768.bytes.enc",
+            "committed-owned_mlkem768_pub.bytes.enc",
+        }
+        document = json.loads((tmp_path / "committed-owned_did.json").read_text())
+        recipient = recipient_keys_from_did_document(document)
+        pair = load_agent_kem_keypair("committed-owned", tmp_path)
+        assert recipient.classical_public_key.public_bytes_raw() == pair.classical.public_key.public_bytes_raw()
+        assert recipient.pq_public_key == pair.pq.public_key
         if owned:
             assert opened[0]._backend._connection is None
             check = await native_sqlite(str(tmp_path / "kestrel_prime.db"))

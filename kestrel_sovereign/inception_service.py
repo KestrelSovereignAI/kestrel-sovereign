@@ -435,12 +435,15 @@ def generate_born_hybrid_identity(domain: str, slug: str):
 
 
 def _born_hybrid_identity_paths(output_dir: Path, slug: str) -> list[Path]:
-    """The five files a born-hybrid inception writes for ``slug``."""
+    """The signing, key-agreement and DID files a hybrid inception writes."""
+    from kestrel_sovereign.identity.sealed_export import agent_kem_key_paths
+
     return [
         output_dir / f"{slug}_ed25519.key.enc",
         output_dir / f"{slug}_mldsa65.bytes.enc",
         output_dir / f"{slug}_archival_slhdsa.bytes.enc",
         output_dir / f"{slug}_archival_slhdsa_pub.bytes.enc",
+        *agent_kem_key_paths(output_dir, slug),
         output_dir / f"{slug}_did.json",
     ]
 
@@ -721,6 +724,7 @@ def save_born_hybrid_identity(
     - ``<slug>_mldsa65.bytes.enc``          — PQ private (raw bytes)
     - ``<slug>_archival_slhdsa.bytes.enc``  — archival private
     - ``<slug>_archival_slhdsa_pub.bytes.enc`` — archival public sidecar
+    - The X25519 and ML-KEM-768 custody files for sealed exports
     - ``<slug>_did.json``                   — the did:web DID document
 
     Unlike the legacy path there is NO plaintext fallback: refusing to
@@ -729,14 +733,19 @@ def save_born_hybrid_identity(
 
     Returns the list of created paths so a failed inception can clean up.
     """
+    from kestrel_sovereign.identity.sealed_export import save_agent_kem_keypair, with_agent_key_agreement
     from kestrel_sovereign.security.key_storage import (
         MasterKeyNotConfiguredError, SecureKeyStorage,
     )
 
     output_dir = Path(output_dir)
+    _refuse_previous_identity_namespace(output_dir, slug)
     created: list[Path] = []
+    publishable_document = with_agent_key_agreement(did_document, identity.key_agreement_keypair)
     try:
         storage = SecureKeyStorage(storage_dir=output_dir)
+        # Claim the unused slug exclusively before writing signing custody.
+        created.extend(save_agent_kem_keypair(identity.key_agreement_keypair, slug, output_dir))
         storage.save_private_key(identity.keypair.classical.private_key, f"{slug}_ed25519")
         created.append(output_dir / f"{slug}_ed25519.key.enc")
         storage.save_secret_bytes(identity.keypair.pq.private_key, f"{slug}_mldsa65")
@@ -760,13 +769,14 @@ def save_born_hybrid_identity(
     try:
         did_path = output_dir / f"{slug}_did.json"
         with open(did_path, "w", encoding="utf-8") as f:
-            json.dump(did_document, f, indent=2)
+            json.dump(publishable_document, f, indent=2)
         created.append(did_path)
     except Exception:
         # A key set without its DID document is unloadable AND blocks the
         # next inception attempt — don't orphan it on a failed doc write.
         cleanup_artifacts(created)
         raise
+    did_document["keyAgreement"] = publishable_document["keyAgreement"]
     logging.info(f"Saved born-hybrid identity for {did_document['id']} in {output_dir}")
     return created
 

@@ -52,6 +52,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -292,6 +294,18 @@ def _kem_key_ids(slug: str) -> tuple[str, str, str]:
     return f"{slug}_x25519", f"{slug}_mlkem768", f"{slug}_mlkem768_pub"
 
 
+def agent_kem_key_paths(storage_dir: Path, slug: str) -> tuple[Path, Path, Path]:
+    """The three encrypted custody files for an agent's key agreement."""
+    if not slug or not all(char.isalnum() or char in "-_" for char in slug):
+        raise SealedExportError(f"Invalid KEM key slug {slug!r}")
+    classical_id, pq_id, pq_public_id = _kem_key_ids(slug)
+    return (
+        storage_dir / f"{classical_id}.key.enc",
+        storage_dir / f"{pq_id}.bytes.enc",
+        storage_dir / f"{pq_public_id}.bytes.enc",
+    )
+
+
 def detect_agent_kem_slug(storage_dir: Optional[Path] = None) -> Optional[str]:
     """Discover the local KEM keypair's slug by globbing for the
     classical-half file (``<slug>_x25519.key.enc``), the same
@@ -347,21 +361,23 @@ def generate_agent_kem_keypair(
     Requires ``KESTREL_DATA_KEY`` (same at-rest encryption envelope as
     the signing keys).
     """
-    if not slug:
-        raise SealedExportError("slug must be non-empty")
-    # Refuse if ANY component exists — not just a complete set. A
-    # partial set (interrupted write, deleted sidecar) still holds
-    # recoverable private-key material; overwriting it would make
-    # capsules sealed to the old public keys permanently unopenable.
-    storage_probe = SecureKeyStorage(storage_dir)
+    hybrid = generate_hybrid_kem_keypair()
+    save_agent_kem_keypair(hybrid, slug, storage_dir)
+    logger.info("Generated hybrid KEM keypair for slug %r", slug)
+    return hybrid
+
+
+def save_agent_kem_keypair(
+    hybrid: HybridKEMKeypair, slug: str, storage_dir: Optional[Path] = None,
+) -> tuple[Path, Path, Path]:
+    """Stage an existing KEM pair and install it without replacing custody files."""
+    if (hybrid.classical.suite_id, hybrid.pq.suite_id) != (ALG_X25519, ALG_ML_KEM_768):
+        raise SealedExportError("Agent KEM storage requires X25519 and ML-KEM-768")
+
+    directory = SecureKeyStorage(storage_dir).storage_dir
     x_id, pq_id, pq_pub_id = _kem_key_ids(slug)
-    present = [
-        name for name, exists in (
-            (f"{x_id}.key.enc", storage_probe.has_key(x_id)),
-            (f"{pq_id}.bytes.enc", storage_probe.has_secret_bytes(pq_id)),
-            (f"{pq_pub_id}.bytes.enc", storage_probe.has_secret_bytes(pq_pub_id)),
-        ) if exists
-    ]
+    paths = agent_kem_key_paths(directory, slug)
+    present = [path.name for path in paths if os.path.lexists(path)]
     if present:
         raise SealedExportError(
             f"KEM key material for slug {slug!r} already exists "
@@ -371,12 +387,28 @@ def generate_agent_kem_keypair(
             f"unopenable)."
         )
 
-    hybrid = generate_hybrid_kem_keypair()
-    storage_probe.save_private_key(hybrid.classical.private_key, x_id)
-    storage_probe.save_secret_bytes(hybrid.pq.private_key, pq_id)
-    storage_probe.save_secret_bytes(hybrid.pq.public_key, pq_pub_id)
-    logger.info(f"Generated hybrid KEM keypair for slug {slug!r}")
-    return hybrid
+    with tempfile.TemporaryDirectory(prefix=".kem-stage-", dir=directory) as staging_dir:
+        storage = SecureKeyStorage(Path(staging_dir))
+        staged = (
+            storage.save_private_key(hybrid.classical.private_key, x_id),
+            storage.save_secret_bytes(hybrid.pq.private_key, pq_id),
+            storage.save_secret_bytes(hybrid.pq.public_key, pq_pub_id),
+        )
+        installed = []
+        try:
+            for source, destination in zip(staged, paths):
+                ciphertext = source.read_bytes()
+                fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                installed.append(destination)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(ciphertext)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+        except BaseException:
+            for destination in reversed(installed):
+                destination.unlink()
+            raise
+    return paths
 
 
 def load_agent_kem_keypair(
@@ -451,6 +483,33 @@ def agent_kem_public_multibases(hybrid: HybridKEMKeypair) -> tuple[str, str]:
         public_key_to_multibase(classical_suite, hybrid.classical.public_key),
         public_key_to_multibase(pq_suite, hybrid.pq.public_key),
     )
+
+
+def with_agent_key_agreement(did_document: dict, keypair: HybridKEMKeypair | None) -> dict:
+    """Bind the KEM public keys to a DID while preserving its signing methods.
+
+    DID Core supports methods embedded in the relationship. Keeping them here
+    preserves the signing method list already committed to by succession chains.
+    """
+    did = did_document.get("id")
+    if not isinstance(did, str) or not did.startswith("did:web:"):
+        raise SealedExportError("Key agreement publication requires a did:web document")
+    if keypair is None or (keypair.classical.suite_id, keypair.pq.suite_id) != (ALG_X25519, ALG_ML_KEM_768):
+        raise SealedExportError("Agent key agreement requires X25519 and ML-KEM-768")
+
+    methods = [
+        {"id": f"{did}#{name}", "type": "Multikey", "controller": did,
+         "publicKeyMultibase": multibase}
+        for name, multibase in zip(
+            ("kem-x25519", "kem-mlkem768"), agent_kem_public_multibases(keypair),
+        )
+    ]
+    occupied = {method["id"] for method in did_document.get("verificationMethod", [])}
+    if occupied.intersection(method["id"] for method in methods):
+        raise SealedExportError("A KEM method ID is already used by another verification method")
+    if "keyAgreement" in did_document and did_document["keyAgreement"] != methods:
+        raise SealedExportError("Existing keyAgreement methods differ from local KEM custody")
+    return {**did_document, "keyAgreement": methods}
 
 
 # ---------------------------------------------------------------------------
