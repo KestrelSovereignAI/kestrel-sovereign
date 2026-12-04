@@ -15,7 +15,7 @@ from importlib import metadata
 from threading import Thread
 from typing import Callable
 from unittest.mock import patch
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 
 GROUPS = {
@@ -120,6 +120,19 @@ class ProbeError(Exception):
     """An expected probe failure whose public detail is its exception type."""
 
 
+def parse_endpoint(host: str) -> SplitResult:
+    """Accept only host[:port], including bracketed IPv6 literals."""
+    if not host or any(char in "@/\\?#" or char.isspace() or not char.isprintable() for char in host):
+        raise ProbeError("InvalidEndpoint")
+    try:
+        endpoint = urlsplit(f"//{host}")
+        if not endpoint.hostname or endpoint.port == 0:
+            raise ValueError
+    except ValueError:
+        raise ProbeError("InvalidEndpoint") from None
+    return endpoint
+
+
 def measure_https(driver: str, host: str, observed: Negotiation) -> None:
     def capture(_connection, direction, _version, record_type, kind, data):
         if direction == "read" and record_type == 22:
@@ -217,16 +230,8 @@ def forward_tls(listener: socket.socket, host: str, port: int, observed: Negotia
                 output.sendall(chunk)
 
 
-def measure_grpc(host: str, observed: Negotiation) -> None:
+def measure_grpc(peer: SplitResult, observed: Negotiation) -> None:
     import grpc
-
-    try:
-        peer = urlsplit(f"//{host}")
-        port = peer.port or 443
-    except ValueError as exc:
-        raise ProbeError("InvalidEndpoint") from exc
-    if not peer.hostname or peer.username or peer.path or peer.query or peer.fragment:
-        raise ProbeError("InvalidEndpoint")
 
     # The relay observes only the public TLS handshake and leaves the gRPC
     # client's TLS stack, SNI, HTTP/2, and certificate validation in place.
@@ -238,7 +243,7 @@ def measure_grpc(host: str, observed: Negotiation) -> None:
 
         def run_relay() -> None:
             try:
-                forward_tls(listener, peer.hostname, port, observed)
+                forward_tls(listener, peer.hostname, peer.port or 443, observed)
             except OSError as exc:
                 relay.set_exception(exc)
             else:
@@ -278,13 +283,16 @@ def main() -> None:
             "grpcio", "google-auth", "openai", "anthropic", "google-cloud-storage",
         )},
     }}), flush=True)
-    for driver, hosts in vars(args).items():
-        for host in hosts:
+    for driver, targets in vars(args).items():
+        for target in targets:
             observed = Negotiation()
+            host = None
             error = None
             try:
+                peer = parse_endpoint(target)
+                host = peer.netloc
                 if driver == "grpc":
-                    measure_grpc(host, observed)
+                    measure_grpc(peer, observed)
                 else:
                     measure_https(driver, host, observed)
             except ProbeError as exc:

@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler
 
 import pytest
 
+from scripts import verify_outbound_tls
 from scripts.verify_outbound_tls import HELLO_RETRY_RANDOM, HandshakeRecords, Negotiation, main
 from tests.utils.tls import make_tls_contexts, tls_http_server
 
@@ -77,3 +78,21 @@ def test_observed_group_does_not_count_when_the_peer_certificate_is_rejected(tmp
     assert row["status"] == "unverified"
     assert row["verified"] is False
     assert row["error"] == "SSLError"
+
+
+def test_credential_bearing_targets_are_never_probed_or_printed(monkeypatch, capsys):
+    targets = ["--httpx", "--httpx2", "--requests", "--grpc"]
+    supplied = "synthetic-user:synthetic-token@example.test"
+    monkeypatch.setattr(sys, "argv", ["verify_outbound_tls", *(value for flag in targets for value in (flag, supplied))])
+    calls = []
+    monkeypatch.setattr(verify_outbound_tls, "measure_https", lambda *args: calls.append(args))
+    monkeypatch.setattr(verify_outbound_tls, "measure_grpc", lambda *args: calls.append(args))
+
+    main()
+
+    written = capsys.readouterr().out
+    assert calls == []
+    assert "synthetic-user" not in written and "synthetic-token" not in written
+    _, *rows = map(json.loads, written.splitlines())
+    assert len(rows) == len(targets)
+    assert all(row["host"] is None and row["error"] == "InvalidEndpoint" for row in rows)
