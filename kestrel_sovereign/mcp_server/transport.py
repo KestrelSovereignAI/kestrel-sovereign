@@ -1,14 +1,13 @@
 """Official Streamable HTTP transport and standard per-resource OAuth discovery."""
 
 from contextlib import asynccontextmanager
-from typing import get_args
 from urllib.parse import urlsplit
 
 from mcp.server import MCPServer
 from mcp.server.auth.handlers.metadata import MetadataHandler
 from mcp.server.auth.routes import (
-    build_resource_metadata_url,
     cors_middleware,
+    create_protected_resource_routes,
     validate_issuer_url,
 )
 from mcp.server.auth.settings import AuthSettings
@@ -28,7 +27,6 @@ from kestrel_sovereign.native_http import NativeHTTPRegistry
 
 from .grants import MCPAuthorizationGrants
 from .oauth import NativeMCPAuthorizationServer
-from .policy import MemoryScope
 
 
 class NativeMCPServer:
@@ -49,7 +47,6 @@ class NativeMCPServer:
             raise ValueError("Native MCP endpoints must use the configured first-party origin")
         if not parsed_resource.path or not parsed_issuer.path:
             raise ValueError("Native MCP resource and issuer require distinct explicit paths")
-        resource_metadata_path = urlsplit(str(build_resource_metadata_url(settings.resource_server_url))).path
         issuer_metadata_path = "/.well-known/oauth-authorization-server" + parsed_issuer.path
         self.server = MCPServer(name, token_verifier=self.authorization, auth=settings, subscriptions=False)
         self._transport = self.server.streamable_http_app(streamable_http_path=parsed_resource.path,
@@ -57,12 +54,17 @@ class NativeMCPServer:
             transport_security=TransportSecuritySettings(allowed_hosts=[parsed_resource.netloc],
                 allowed_origins=[origin]))
         methods = sorted({client.token_endpoint_auth_method for client in grants.policy.clients})
+        # Clients may request all advertised scopes. Publish a common profile
+        # only when it applies to every registration. Otherwise the client can
+        # omit scope and use its own registered defaults.
+        registered_scopes = {tuple(sorted(client.scopes)) for client in grants.policy.clients}
+        supported_scopes = list(next(iter(registered_scopes))) if len(registered_scopes) == 1 else None
         metadata = OAuthMetadata(issuer=settings.issuer_url,
             authorization_endpoint=AnyHttpUrl(issuer + "/authorize"),
             token_endpoint=AnyHttpUrl(issuer + "/token"),
             revocation_endpoint=AnyHttpUrl(issuer + "/revoke"),
             response_types_supported=["code"], grant_types_supported=["authorization_code", "refresh_token"],
-            scopes_supported=list(get_args(MemoryScope)), code_challenge_methods_supported=["S256"],
+            scopes_supported=supported_scopes, code_challenge_methods_supported=["S256"],
             token_endpoint_auth_methods_supported=methods, revocation_endpoint_auth_methods_supported=methods,
             authorization_response_iss_parameter_supported=True)
         metadata_handler = MetadataHandler(metadata)
@@ -79,10 +81,9 @@ class NativeMCPServer:
             routes.append(Route(parsed_issuer.path + suffix, endpoint, methods=allowed))
         # Keep the official app, its auth middleware and original full request
         # path intact. Exact outer routes do not consume another agent's paths.
-        routes.extend([
-            Route(parsed_resource.path, self._transport, methods=["GET", "POST", "DELETE"]),
-            Route(resource_metadata_path, self._transport, methods=["GET", "OPTIONS"]),
-        ])
+        routes.append(Route(parsed_resource.path, self._transport, methods=["GET", "POST", "DELETE"]))
+        routes.extend(create_protected_resource_routes(settings.resource_server_url, [settings.issuer_url],
+            scopes_supported=supported_scopes))
         paths = [route.path for route in routes]
         if len(paths) != len(set(paths)):
             raise ValueError("Native MCP endpoints must have distinct routes")

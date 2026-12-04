@@ -1,11 +1,13 @@
 """Official MCP client and HTTP transport retain standard discovery and audience."""
 
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import httpx2
 import pytest
 from mcp import Client
+from mcp.client.auth.utils import get_client_metadata_scopes
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.auth import OAuthMetadata, ProtectedResourceMetadata
 from starlette.applications import Starlette
 
 from kestrel_sovereign.mcp_server.transport import (
@@ -16,7 +18,7 @@ from kestrel_sovereign.mcp_server.transport import (
 from tests.integration.test_native_mcp_consent import RESOURCE
 from tests.integration.test_native_mcp_consent import consent_http as _consent_http
 from tests.integration.test_native_mcp_consent import native_pg as _native_pg
-from tests.integration.test_native_mcp_oauth_http import approved_code, code_request
+from tests.integration.test_native_mcp_oauth_http import approved_code, authorization_request, code_request
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
 consent_http = _consent_http
@@ -42,16 +44,56 @@ async def test_native_resource_challenge_and_pathful_issuer_discovery(consent_ht
         metadata = response.json()
         assert metadata["resource"] == RESOURCE
         assert metadata["authorization_servers"] == [RESOURCE + "/oauth"]
+        assert metadata["scopes_supported"] == ["memory:read", "memory:write"]
         issuer = await client.get("/.well-known/oauth-authorization-server/mcp/owned/oauth")
         assert issuer.status_code == 200, issuer.text
         value = issuer.json()
         assert value["issuer"] == RESOURCE + "/oauth"
         assert value["token_endpoint"] == RESOURCE + "/oauth/token"
         assert value["authorization_endpoint"] == RESOURCE + "/oauth/authorize"
+        assert value["scopes_supported"] == metadata["scopes_supported"]
         assert value["code_challenge_methods_supported"] == ["S256"]
         assert value["authorization_response_iss_parameter_supported"] is True
         assert "registration_endpoint" not in value
         assert urlsplit(value["revocation_endpoint"]).path == "/mcp/owned/oauth/revoke"
+
+
+@pytest.mark.parametrize("consent_http", [{
+    "backend": "sqlite",
+    "clients": [{
+        "client_id": "owned-provider", "client_name": "Owned writer",
+        "redirect_uris": ["https://provider.example/callback"],
+        "scopes": ["memory:read", "memory:write"], "client_secret": "owned-secret",
+    }, {
+        "client_id": "owned-reader", "client_name": "Owned reader",
+        "redirect_uris": ["https://provider.example/callback"],
+        "scopes": ["memory:read"], "token_endpoint_auth_method": "none",
+    }],
+}], indirect=True, ids=["distinct-client-scopes"])
+async def test_native_discovery_keeps_each_clients_registered_scope_defaults(consent_http):
+    native = runtime(consent_http)
+    async with (native.app.router.lifespan_context(native.app),
+        httpx2.AsyncClient(transport=httpx2.ASGITransport(app=native.app),
+            base_url="https://kestrel.example") as client):
+        resource = ProtectedResourceMetadata.model_validate(
+            (await client.get("/.well-known/oauth-protected-resource/mcp/owned")).raise_for_status().json())
+        issuer = OAuthMetadata.model_validate(
+            (await client.get("/.well-known/oauth-authorization-server/mcp/owned/oauth")).raise_for_status().json())
+        selected = get_client_metadata_scopes(None, resource, issuer)
+        for client_id, expected in (("owned-provider", ["memory:read", "memory:write"]), ("owned-reader", ["memory:read"])):
+            params = {**authorization_request(), "client_id": client_id}
+            if selected:
+                params["scope"] = selected
+            else:
+                params.pop("scope")
+            response = await client.get(str(issuer.authorization_endpoint), params=params)
+            assert response.status_code == 302
+            query = parse_qs(urlsplit(response.headers["location"]).query)
+            assert "request" in query, query.get("error")
+            pending = await consent_http[1].read(query["request"][0])
+            assert pending.parameters.scopes == expected
+        assert resource.scopes_supported is None
+        assert issuer.scopes_supported is None
 
 
 async def test_actual_official_client_uses_native_authenticated_streamable_http(consent_http):
