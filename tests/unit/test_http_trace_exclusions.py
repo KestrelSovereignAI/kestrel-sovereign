@@ -14,6 +14,8 @@ import tomllib
 import httpx
 import pytest
 from fastapi import FastAPI
+from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -61,6 +63,40 @@ async def _traced_paths(app, exporter, method: str, path: str, **kwargs) -> list
         for span in exporter.get_finished_spans()
         if span.kind.name == "SERVER"
     ]
+
+
+@pytest.mark.asyncio
+async def test_unhandled_http_error_is_traced_without_a_second_exception_logger():
+    spans = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(spans))
+    logs = InMemoryLogRecordExporter()
+    logger_provider = LoggerProvider()
+    logger_provider.add_log_record_processor(SimpleLogRecordProcessor(logs))
+    app = FastAPI(telemetry={
+        **telemetry.fastapi_telemetry_config(),
+        "tracer_provider": tracer_provider,
+        "logger_provider": logger_provider,
+    })
+
+    @app.get("/owned-error")
+    async def fail():
+        raise RuntimeError("owned test failure")
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://synthetic.test",
+        ) as client:
+            response = await client.get("/owned-error")
+        assert response.status_code == 500
+        [span] = [item for item in spans.get_finished_spans() if item.kind.name == "SERVER"]
+        assert span.attributes["http.response.status_code"] == 500
+        assert span.status.status_code.name == "ERROR"
+        assert not logs.get_finished_logs()
+    finally:
+        tracer_provider.shutdown()
+        logger_provider.shutdown()
 
 
 @pytest.mark.asyncio
