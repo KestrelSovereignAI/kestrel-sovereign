@@ -739,10 +739,13 @@ def save_born_hybrid_identity(
     )
 
     output_dir = Path(output_dir)
+    _refuse_previous_identity_namespace(output_dir, slug)
     created: list[Path] = []
     publishable_document = with_agent_key_agreement(did_document, identity.key_agreement_keypair)
     try:
         storage = SecureKeyStorage(storage_dir=output_dir)
+        # Claim the unused slug exclusively before writing signing custody.
+        created.extend(save_agent_kem_keypair(identity.key_agreement_keypair, slug, output_dir))
         storage.save_private_key(identity.keypair.classical.private_key, f"{slug}_ed25519")
         created.append(output_dir / f"{slug}_ed25519.key.enc")
         storage.save_secret_bytes(identity.keypair.pq.private_key, f"{slug}_mldsa65")
@@ -751,7 +754,6 @@ def save_born_hybrid_identity(
         created.append(output_dir / f"{slug}_archival_slhdsa.bytes.enc")
         storage.save_secret_bytes(archival_keypair.public_key, f"{slug}_archival_slhdsa_pub")
         created.append(output_dir / f"{slug}_archival_slhdsa_pub.bytes.enc")
-        created.extend(save_agent_kem_keypair(identity.key_agreement_keypair, slug, output_dir))
     except MasterKeyNotConfiguredError as e:
         cleanup_artifacts(created)
         raise MasterKeyNotConfiguredError(
