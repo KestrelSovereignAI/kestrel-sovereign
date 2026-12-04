@@ -91,11 +91,17 @@ def main() -> None:
         updated = prepare_key_agreement(document, agent_data, args.slug, legacy_key_id=args.legacy_key_id)
         payload = json.dumps(updated, indent=2, ensure_ascii=False) + "\n"
         try:
-            with args.output.open("x", encoding="utf-8") as out:
-                out.write(payload)
+            out = args.output.open("x", encoding="utf-8")
         except FileExistsError:
             if args.output.read_text(encoding="utf-8") != payload:
                 raise ValueError("The existing output differs from the verified DID document. Use a new output file.") from None
+        else:
+            try:
+                with out as review_file:
+                    review_file.write(payload)
+            except BaseException:
+                args.output.unlink(missing_ok=True)
+                raise
     except (DidWebError, RuntimeIdentityError, SealedExportError, KEMSuiteError,
             KeyDecryptionError, MasterKeyNotConfiguredError, OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")

@@ -1,7 +1,10 @@
 import json
 import os
+import sys
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -54,6 +57,47 @@ def test_backfill_preserves_signing_material_and_reuses_kem(existing_agent, tmp_
     assert {method["id"].split("#")[-1] for method in updated["keyAgreement"]} == {
         "kem-x25519", "kem-mlkem768",
     }
+
+
+def test_backfill_retries_a_partial_review_file_with_the_same_keys(existing_agent, tmp_path, monkeypatch):
+    from scripts.prepare_did_key_agreement import main
+
+    _, _, slug = existing_agent
+    input_did = tmp_path / f"{slug}_did.json"
+    output = tmp_path / "review.json"
+    monkeypatch.setattr(sys, "argv", [
+        "prepare_did_key_agreement.py", "--agent-data-dir", str(tmp_path), "--slug", slug,
+        "--did-document", str(input_did), "--output", str(output),
+    ])
+    original_open = Path.open
+
+    def fail_review_write(path, mode="r", *args, **kwargs):
+        handle = original_open(path, mode, *args, **kwargs)
+        if path != output or mode != "x":
+            return handle
+
+        def write_prefix(payload):
+            handle.write(payload[:12])
+            raise OSError("injected review write failure")
+
+        @contextmanager
+        def partial_output():
+            with handle:
+                yield SimpleNamespace(write=write_prefix)
+
+        return partial_output()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", fail_review_write)
+        with pytest.raises(SystemExit) as raised:
+            main()
+    assert raised.value.code == 1
+    assert not output.exists()
+    stored = {path: path.read_bytes() for path in agent_kem_key_paths(tmp_path, slug)}
+
+    main()
+    assert "keyAgreement" in json.loads(output.read_text())
+    assert {path: path.read_bytes() for path in stored} == stored
 
 
 def test_backfill_refuses_mismatched_public_identity_before_minting(existing_agent, tmp_path):

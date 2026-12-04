@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -129,11 +130,8 @@ def test_ceremony_produces_verifiable_succession_statement(legacy_kestrel):
     assert verify.ok, verify.reason
 
 
-@pytest.mark.parametrize(("existing_file", "status"), [
-    ("rotated_mlkem768.bytes.enc", 2), ("rotated_ed25519.key.enc", 2), ("public", 1), (None, 0),
-])
-def test_live_ceremony_preserves_existing_files(tmp_path, monkeypatch, capsys, legacy_kestrel, existing_file, status):
-    from kestrel_sovereign.identity.sealed_export import load_agent_kem_keypair, recipient_keys_from_did_document
+@pytest.fixture
+def live_ceremony(tmp_path, monkeypatch, legacy_kestrel):
     from kestrel_sovereign.security.key_storage import SecureKeyStorage
     from scripts import quantum_kestrel_1_ceremony as ceremony
 
@@ -145,16 +143,26 @@ def test_live_ceremony_preserves_existing_files(tmp_path, monkeypatch, capsys, l
     SecureKeyStorage(tmp_path).save_private_key(legacy_kestrel["kp"].private_key, legacy_id)
     legacy_public = ceremony._public_key_to_uncompressed_hex(legacy_kestrel["kp"].public_key)
     (tmp_path / f"{legacy_id}.json").write_text(json.dumps({"publicKey": [{"publicKeyHex": legacy_public}]}))
-    if existing_file is not None:
-        (tmp_path / existing_file).write_bytes(b"existing artifact")
-    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
     monkeypatch.setattr(sys, "argv", [
         "quantum_kestrel_1_ceremony.py", "--did-domain", "example.com", "--did-slug", "rotated",
         "--effective-from", (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
         "--agent-data-dir", str(tmp_path), "--output-dir", str(tmp_path / "public"),
     ])
+    return ceremony
 
-    assert ceremony.main() == status
+
+@pytest.mark.parametrize(("existing_file", "status"), [
+    ("rotated_mlkem768.bytes.enc", 2), ("rotated_ed25519.key.enc", 2),
+    ("legacy_x25519.key.enc", 2), ("public", 1), (None, 0),
+])
+def test_live_ceremony_preserves_existing_files(tmp_path, capsys, live_ceremony, existing_file, status):
+    from kestrel_sovereign.identity.sealed_export import load_agent_kem_keypair, recipient_keys_from_did_document
+
+    if existing_file is not None:
+        (tmp_path / existing_file).write_bytes(b"existing artifact")
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+
+    assert live_ceremony.main() == status
     if existing_file is not None:
         assert existing_file in capsys.readouterr().err
         assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
@@ -164,6 +172,25 @@ def test_live_ceremony_preserves_existing_files(tmp_path, monkeypatch, capsys, l
         stored = load_agent_kem_keypair("rotated", tmp_path)
         assert recipient.classical_public_key.public_bytes_raw() == stored.classical.public_key.public_bytes_raw()
         assert recipient.pq_public_key == stored.pq.public_key
+
+
+def test_live_ceremony_can_retry_after_archive_write_fails(tmp_path, monkeypatch, live_ceremony):
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    original_mkdir = Path.mkdir
+
+    def fail_archive_mkdir(path, *args, **kwargs):
+        if path == tmp_path / "successions":
+            raise OSError("injected archive write failure")
+        return original_mkdir(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "mkdir", fail_archive_mkdir)
+        with pytest.raises(OSError, match="injected archive write failure"):
+            live_ceremony.main()
+
+    assert {path.name for path in tmp_path.iterdir()} == set(before)
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+    assert live_ceremony.main() == 0
 
 
 def test_ceremony_default_aka_links_predecessor(legacy_kestrel):
