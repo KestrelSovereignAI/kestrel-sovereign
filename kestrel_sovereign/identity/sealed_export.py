@@ -480,7 +480,7 @@ def agent_kem_public_multibases(hybrid: HybridKEMKeypair) -> tuple[str, str]:
     )
 
 
-def with_agent_key_agreement(did_document: dict, keypair: HybridKEMKeypair) -> dict:
+def with_agent_key_agreement(did_document: dict, keypair: HybridKEMKeypair | None) -> dict:
     """Bind the KEM public keys to a DID while preserving its signing methods.
 
     DID Core supports methods embedded in the relationship. Keeping them here
@@ -489,7 +489,7 @@ def with_agent_key_agreement(did_document: dict, keypair: HybridKEMKeypair) -> d
     did = did_document.get("id")
     if not isinstance(did, str) or not did.startswith("did:web:"):
         raise SealedExportError("Key agreement publication requires a did:web document")
-    if (keypair.classical.suite_id, keypair.pq.suite_id) != (ALG_X25519, ALG_ML_KEM_768):
+    if keypair is None or (keypair.classical.suite_id, keypair.pq.suite_id) != (ALG_X25519, ALG_ML_KEM_768):
         raise SealedExportError("Agent key agreement requires X25519 and ML-KEM-768")
 
     methods = [

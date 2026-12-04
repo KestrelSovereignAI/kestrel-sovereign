@@ -1,4 +1,5 @@
 import json
+import os
 from http.server import BaseHTTPRequestHandler
 
 import pytest
@@ -11,10 +12,13 @@ from kestrel_sovereign.identity.sealed_export import (
     load_agent_kem_keypair,
     open_identity_export,
     recipient_keys_from_did_document,
+    save_agent_kem_keypair,
     seal_identity_package,
     with_agent_key_agreement,
 )
 from kestrel_sovereign.inception_service import generate_born_hybrid_identity, save_born_hybrid_identity
+from kestrel_sovereign.identity.runtime_identity import load_agent_identity
+from kestrel_sovereign.identity.succession import verify_succession
 from scripts.prepare_did_key_agreement import prepare_key_agreement
 from tests.utils.outbound_tls import route_outbound_tls_peer
 from tests.utils.tls import make_tls_contexts, tls_http_server
@@ -25,8 +29,9 @@ def existing_agent(tmp_path, monkeypatch):
     monkeypatch.setenv("KESTREL_DATA_KEY", "test-master-key-for-encryption-32chars!")
     slug = "recipient"
     document, identity, archival = generate_born_hybrid_identity("example.com", slug)
+    save_born_hybrid_identity(document, identity, archival, slug, tmp_path)
     old_document = {key: value for key, value in document.items() if key != "keyAgreement"}
-    save_born_hybrid_identity(old_document, identity, archival, slug, tmp_path)
+    (tmp_path / f"{slug}_did.json").write_text(json.dumps(old_document), encoding="utf-8")
     for path in agent_kem_key_paths(tmp_path, slug):
         path.unlink()
     return old_document, identity, slug
@@ -56,6 +61,63 @@ def test_backfill_refuses_mismatched_public_identity_before_minting(existing_age
     with pytest.raises(SealedExportError, match="public signing keys"):
         prepare_key_agreement({**old, "verificationMethod": other["verificationMethod"]}, tmp_path, slug)
     assert not any(path.exists() for path in agent_kem_key_paths(tmp_path, slug))
+
+
+def test_backfill_refuses_conflicting_published_key_agreement(existing_agent, tmp_path):
+    old, identity, slug = existing_agent
+    updated = prepare_key_agreement(old, tmp_path, slug)
+    unrelated = with_agent_key_agreement(old, identity.key_agreement_keypair)
+
+    with pytest.raises(SealedExportError, match="differ from local KEM custody"):
+        prepare_key_agreement(unrelated, tmp_path, slug)
+
+    assert prepare_key_agreement(updated, tmp_path, slug) == updated
+
+
+def test_backfill_refuses_a_reserved_method_collision_before_storing_keys(existing_agent, tmp_path):
+    old, identity, slug = existing_agent
+    method = with_agent_key_agreement(old, identity.key_agreement_keypair)["keyAgreement"][0]
+    conflicting = {**old, "verificationMethod": [*old["verificationMethod"], method]}
+
+    with pytest.raises(SealedExportError, match="already used"):
+        prepare_key_agreement(conflicting, tmp_path, slug)
+
+    assert not any(path.exists() for path in agent_kem_key_paths(tmp_path, slug))
+
+
+def test_backfill_of_rotated_identity_preserves_succession_after_publication(post_ceremony_material):
+    state = post_ceremony_material
+    identity = load_agent_identity(state.legacy_key_id, storage_dir=state.storage_dir)
+    original = {
+        "id": identity.signing_did,
+        "verificationMethod": identity.new_verification_methods,
+        "alsoKnownAs": [state.legacy_did],
+    }
+
+    updated = prepare_key_agreement(original, state.storage_dir, state.slug, legacy_key_id=state.legacy_key_id)
+
+    assert updated["verificationMethod"] == original["verificationMethod"]
+    assert recipient_keys_from_did_document(updated).pq_alg == "ml-kem-768"
+    verdict = verify_succession(identity.succession_statement, did_web_resolver=lambda _did: updated)
+    assert verdict.ok, verdict.reason
+
+
+def test_kem_install_rolls_back_completed_links_on_a_write_failure(existing_agent, tmp_path, monkeypatch):
+    _, identity, slug = existing_agent
+    original_link = os.link
+
+    def fail_second_link(source, destination, **options):
+        if destination.name == f"{slug}_mlkem768.bytes.enc":
+            raise OSError("simulated link failure")
+        return original_link(source, destination, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", fail_second_link)
+        with pytest.raises(OSError, match="simulated link failure"):
+            save_agent_kem_keypair(identity.key_agreement_keypair, slug, tmp_path)
+
+    assert not any(path.exists() for path in agent_kem_key_paths(tmp_path, slug))
+    assert save_agent_kem_keypair(identity.key_agreement_keypair, slug, tmp_path) == agent_kem_key_paths(tmp_path, slug)
 
 
 def test_sender_resolves_keys_over_verified_https_and_recipient_unseals(existing_agent, tmp_path, monkeypatch):

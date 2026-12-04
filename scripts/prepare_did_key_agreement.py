@@ -11,13 +11,15 @@ from kestrel_sovereign.inception_service import validate_did_web_slug
 from kestrel_sovereign.identity.runtime_identity import RuntimeIdentityError, load_agent_identity
 from kestrel_sovereign.identity.sealed_export import (
     SealedExportError,
-    generate_agent_kem_keypair,
     has_agent_kem_keypair,
     load_agent_kem_keypair,
     recipient_keys_from_did_document,
+    save_agent_kem_keypair,
     with_agent_key_agreement,
 )
-from kestrel_sovereign.security.hybrid_kem import decapsulate_hybrid, encapsulate_hybrid
+from kestrel_sovereign.security.hybrid_kem import (
+    decapsulate_hybrid, encapsulate_hybrid, generate_hybrid_kem_keypair,
+)
 from kestrel_sovereign.security.kem_suite import KEMSuiteError
 from kestrel_sovereign.security.key_storage import KeyDecryptionError, MasterKeyNotConfiguredError
 
@@ -46,10 +48,11 @@ def prepare_key_agreement(
     if published_keys != local_keys:
         raise SealedExportError("The public signing keys do not match local custody")
 
-    if has_agent_kem_keypair(slug, agent_data) or "keyAgreement" in document:
+    existing_pair = has_agent_kem_keypair(slug, agent_data) or "keyAgreement" in document
+    if existing_pair:
         keypair = load_agent_kem_keypair(slug, agent_data)
     else:
-        keypair = generate_agent_kem_keypair(slug, agent_data)
+        keypair = generate_hybrid_kem_keypair()
 
     updated = with_agent_key_agreement(document, keypair)
     recipient = recipient_keys_from_did_document(updated)
@@ -57,6 +60,8 @@ def prepare_key_agreement(
     received = decapsulate_hybrid(capsule, keypair.classical, keypair.pq)
     if not hmac.compare_digest(secret, received):
         raise SealedExportError("The public keyAgreement methods do not match both private keys")
+    if not existing_pair:
+        save_agent_kem_keypair(keypair, slug, agent_data)
     return updated
 
 
@@ -85,7 +90,7 @@ def main() -> None:
                 out.write(payload)
         except FileExistsError:
             if args.output.read_text(encoding="utf-8") != payload:
-                raise
+                raise ValueError("The existing output differs from the verified DID document. Use a new output file.") from None
     except (DidWebError, RuntimeIdentityError, SealedExportError, KEMSuiteError,
             KeyDecryptionError, MasterKeyNotConfiguredError, OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")

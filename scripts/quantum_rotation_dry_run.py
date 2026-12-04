@@ -181,9 +181,11 @@ def main() -> int:
     # Step 5: persist the new identity's hybrid private keys
     # ------------------------------------------------------------------
     _step(5, "Persist new hybrid private keys")
-    from kestrel_sovereign.identity.sealed_export import save_agent_kem_keypair
+    from kestrel_sovereign.identity.sealed_export import save_agent_kem_keypair, with_agent_key_agreement
 
-    save_agent_kem_keypair(result.new_identity.key_agreement_keypair, AGENT_NAME, storage.storage_dir)
+    agreement = result.new_identity.key_agreement_keypair
+    publishable_document = with_agent_key_agreement(result.new_identity.did_document, agreement)
+    save_agent_kem_keypair(agreement, AGENT_NAME, storage.storage_dir)
     new_kp = result.new_identity.keypair
     storage.save_private_key(
         new_kp.classical.private_key, f"{AGENT_NAME}_ed25519",
@@ -200,7 +202,7 @@ def main() -> int:
     _step(6, "Write the new DID document to public/<slug>/did.json")
     did_doc_path = public_dir / "did.json"
     did_doc_path.write_text(
-        json.dumps(result.new_identity.did_document, indent=2, sort_keys=True),
+        json.dumps(publishable_document, indent=2, sort_keys=True),
     )
     _ok(f"wrote {did_doc_path.relative_to(STAGING_DIR)} ({len(did_doc_path.read_bytes())} bytes)")
     _info("a real ceremony deploys this to https://<domain>/<slug>/did.json")

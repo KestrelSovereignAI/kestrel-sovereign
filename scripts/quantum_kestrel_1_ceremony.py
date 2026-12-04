@@ -348,9 +348,11 @@ def main() -> int:
     #   would not find it. Claude-CLI review P1 catch.
     # - ML-DSA-65 + SLH-DSA are raw pqcrypto bytes → save_secret_bytes
     _step("Step 4: persist new keys via SecureKeyStorage")
-    from kestrel_sovereign.identity.sealed_export import save_agent_kem_keypair
+    from kestrel_sovereign.identity.sealed_export import save_agent_kem_keypair, with_agent_key_agreement
 
-    save_agent_kem_keypair(result.new_identity.key_agreement_keypair, args.did_slug, agent_data)
+    agreement = result.new_identity.key_agreement_keypair
+    publishable_document = with_agent_key_agreement(result.new_identity.did_document, agreement)
+    save_agent_kem_keypair(agreement, args.did_slug, agent_data)
     new_kp = result.new_identity.keypair
     storage.save_private_key(new_kp.classical.private_key, f"{args.did_slug}_ed25519")
     storage.save_secret_bytes(new_kp.pq.private_key, f"{args.did_slug}_mldsa65")
@@ -377,7 +379,7 @@ def main() -> int:
 
     did_doc_path = args.output_dir / "did.json"
     did_doc_path.write_text(
-        json.dumps(result.new_identity.did_document, indent=2, sort_keys=True),
+        json.dumps(publishable_document, indent=2, sort_keys=True),
     )
     _ok(f"did.json -> {did_doc_path} ({did_doc_path.stat().st_size} bytes)")
 

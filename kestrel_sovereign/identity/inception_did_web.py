@@ -50,7 +50,6 @@ from kestrel_sovereign.identity.hybrid_keypair import (
     HybridKeypair,
     generate_hybrid_keypair,
 )
-from kestrel_sovereign.identity.sealed_export import with_agent_key_agreement
 from kestrel_sovereign.security.hybrid_kem import HybridKEMKeypair, generate_hybrid_kem_keypair
 
 
@@ -59,20 +58,19 @@ class HybridDidWebIdentity:
     """Result of a hybrid did:web inception.
 
     - ``did``: ``did:web:<domain>:<slug>`` URI
-    - ``did_document``: W3C DID document with both Multikey verification
-      methods (Ed25519 + ML-DSA-65 by default). Caller publishes this
-      verbatim at ``did_to_url(did)``.
+    - ``did_document``: W3C DID document with both Multikey signing methods
+      (Ed25519 + ML-DSA-65 by default), for publication at ``did_to_url(did)``.
     - ``keypair``: composite ``HybridKeypair``. Caller is responsible
       for secure storage of both private keys (the existing
       ``SecureKeyStorage`` path or a future KMS-backed alternative).
     - ``key_agreement_keypair``: separate X25519 and ML-KEM-768 keys for
-      recipient-sealed exports. The caller must store these before publication.
+      recipient-sealed exports. Add their public methods after saving custody.
     """
 
     did: str
     did_document: dict
     keypair: HybridKeypair
-    key_agreement_keypair: HybridKEMKeypair = field(repr=False)
+    key_agreement_keypair: HybridKEMKeypair | None = field(default=None, repr=False)
 
 
 def create_did_web_identity(
@@ -120,13 +118,11 @@ def create_did_web_identity(
         also_known_as=also_known_as,
         services=services,
     )
-    key_agreement_keypair = generate_hybrid_kem_keypair()
-
     return HybridDidWebIdentity(
         did=did,
-        did_document=with_agent_key_agreement(did_document, key_agreement_keypair),
+        did_document=did_document,
         keypair=keypair,
-        key_agreement_keypair=key_agreement_keypair,
+        key_agreement_keypair=generate_hybrid_kem_keypair(),
     )
 
 
