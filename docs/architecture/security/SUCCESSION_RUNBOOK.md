@@ -42,9 +42,15 @@ Run these before touching keys:
 
 ## The ceremony
 
+Use the [live ceremony script](#order-of-operations-for-the-four-current-agents) for an operational rotation. The Python recipe below shows the equivalent key generation and publication steps.
+
 ```python
+from pathlib import Path
+
 from kestrel_sovereign.identity.rotation_ceremony import run_rotation_ceremony
 from kestrel_sovereign.identity.did_web import build_verification_methods
+from kestrel_sovereign.identity.sealed_export import detect_agent_kem_slug
+from kestrel_sovereign.inception_service import save_born_hybrid_identity
 from kestrel_sovereign.security.crypto_suite import (
     Secp256k1Suite,
     SLHDSASHA2128sSuite,
@@ -52,7 +58,10 @@ from kestrel_sovereign.security.crypto_suite import (
 from kestrel_sovereign.security.key_storage import SecureKeyStorage
 
 # 1) Load the legacy keypair from secure storage
-storage = SecureKeyStorage(storage_dir=AGENT_DATA_DIR)
+agent_data = Path(AGENT_DATA_DIR)
+if detect_agent_kem_slug(agent_data) is not None:
+    raise RuntimeError("Resolve existing key-agreement custody before rotating this identity.")
+storage = SecureKeyStorage(storage_dir=agent_data)
 legacy_priv = storage.load_private_key(f"kestrel_{ETH_ADDRESS}")
 legacy_pub = legacy_priv.public_key()
 legacy_kp = ...  # wrap as Keypair(suite_id="ecdsa-secp256k1-sha256", ...)
@@ -83,17 +92,15 @@ result = run_rotation_ceremony(
     archival_keypair=archival_kp,
 )
 
-# 5) Persist the new identity's private keys. Ed25519 is a cryptography
-# key object → save_private_key. ML-DSA-65 is raw pqcrypto bytes →
-# save_secret_bytes.
-new_kp = result.new_identity.keypair
-storage.save_private_key(new_kp.classical.private_key, f"{AGENT_SLUG}_ed25519")
-storage.save_secret_bytes(new_kp.pq.private_key, f"{AGENT_SLUG}_mldsa65")
+# 5) Persist encrypted signing and key-agreement keys. The saved copy
+# of the DID gains the public X25519 and ML-KEM-768 methods.
+public_did = dict(result.new_identity.did_document)
+save_born_hybrid_identity(public_did, result.new_identity, archival_kp, AGENT_SLUG, agent_data)
 
 # 6) Publish the new DID document
 import json
 with open(f"public/{AGENT_SLUG}/did.json", "w") as f:
-    json.dump(result.new_identity.did_document, f, indent=2)
+    json.dump(public_did, f, indent=2)
 # (deploy via your usual web-publish path so HTTPS GET resolves it)
 
 # 7) Archive the succession statement
