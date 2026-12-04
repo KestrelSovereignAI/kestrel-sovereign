@@ -11,6 +11,7 @@ from kestrel_sovereign.inception_service import validate_did_web_slug
 from kestrel_sovereign.identity.runtime_identity import RuntimeIdentityError, load_agent_identity
 from kestrel_sovereign.identity.sealed_export import (
     SealedExportError,
+    detect_agent_kem_slug,
     has_agent_kem_keypair,
     load_agent_kem_keypair,
     recipient_keys_from_did_document,
@@ -47,6 +48,10 @@ def prepare_key_agreement(
             published_keys[suite.alg_id] = suite.serialize_public_key(public_key)
     if published_keys != local_keys:
         raise SealedExportError("The public signing keys do not match local custody")
+
+    existing_slug = detect_agent_kem_slug(agent_data)
+    if existing_slug is not None and existing_slug != slug:
+        raise SealedExportError(f"KEM custody already uses the distinct slug {existing_slug!r}")
 
     existing_pair = has_agent_kem_keypair(slug, agent_data) or "keyAgreement" in document
     if existing_pair:

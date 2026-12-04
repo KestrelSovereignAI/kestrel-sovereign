@@ -352,12 +352,12 @@ def main() -> int:
 
     agreement = result.new_identity.key_agreement_keypair
     publishable_document = with_agent_key_agreement(result.new_identity.did_document, agreement)
-    save_agent_kem_keypair(agreement, args.did_slug, agent_data)
     new_kp = result.new_identity.keypair
     storage.save_private_key(new_kp.classical.private_key, f"{args.did_slug}_ed25519")
     storage.save_secret_bytes(new_kp.pq.private_key, f"{args.did_slug}_mldsa65")
     storage.save_secret_bytes(archival_kp.private_key, f"{args.did_slug}_archival_slhdsa")
     storage.save_secret_bytes(archival_kp.public_key, f"{args.did_slug}_archival_slhdsa_pub")
+    save_agent_kem_keypair(agreement, args.did_slug, agent_data)
     _ok(f"{args.did_slug}_ed25519.key.enc          (classical hybrid half, PEM)")
     _ok(f"{args.did_slug}_mldsa65.bytes.enc        (post-quantum hybrid half, raw)")
     _ok(f"{args.did_slug}_archival_slhdsa.bytes.enc(SLH-DSA archival, raw)")

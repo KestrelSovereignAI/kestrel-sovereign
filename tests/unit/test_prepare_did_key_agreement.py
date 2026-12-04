@@ -1,6 +1,7 @@
 import json
 import os
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 
 import pytest
 
@@ -102,18 +103,28 @@ def test_backfill_of_rotated_identity_preserves_succession_after_publication(pos
     assert verdict.ok, verdict.reason
 
 
-def test_kem_install_rolls_back_completed_links_on_a_write_failure(existing_agent, tmp_path, monkeypatch):
-    _, identity, slug = existing_agent
-    original_link = os.link
+def test_backfill_refuses_to_add_a_second_kem_slug(existing_agent, tmp_path):
+    old, identity, slug = existing_agent
+    save_agent_kem_keypair(identity.key_agreement_keypair, "different", tmp_path)
 
-    def fail_second_link(source, destination, **options):
-        if destination.name == f"{slug}_mlkem768.bytes.enc":
-            raise OSError("simulated link failure")
-        return original_link(source, destination, **options)
+    with pytest.raises(SealedExportError, match="distinct slug"):
+        prepare_key_agreement(old, tmp_path, slug)
+
+    assert not any(path.exists() for path in agent_kem_key_paths(tmp_path, slug))
+
+
+def test_kem_install_rolls_back_completed_files_on_a_write_failure(existing_agent, tmp_path, monkeypatch):
+    _, identity, slug = existing_agent
+    original_open = os.open
+
+    def fail_second_open(file, flags, mode=0o777, *, dir_fd=None):
+        if Path(file) == tmp_path / f"{slug}_mlkem768.bytes.enc" and flags & os.O_EXCL:
+            raise OSError("simulated exclusive write failure")
+        return original_open(file, flags, mode, dir_fd=dir_fd)
 
     with monkeypatch.context() as patch:
-        patch.setattr(os, "link", fail_second_link)
-        with pytest.raises(OSError, match="simulated link failure"):
+        patch.setattr(os, "open", fail_second_open)
+        with pytest.raises(OSError, match="simulated exclusive write failure"):
             save_agent_kem_keypair(identity.key_agreement_keypair, slug, tmp_path)
 
     assert not any(path.exists() for path in agent_kem_key_paths(tmp_path, slug))

@@ -397,8 +397,13 @@ def save_agent_kem_keypair(
         installed = []
         try:
             for source, destination in zip(staged, paths):
-                os.link(source, destination, follow_symlinks=False)
+                ciphertext = source.read_bytes()
+                fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 installed.append(destination)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(ciphertext)
+                    handle.flush()
+                    os.fsync(handle.fileno())
         except BaseException:
             for destination in reversed(installed):
                 destination.unlink()

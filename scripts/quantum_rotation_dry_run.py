@@ -185,7 +185,6 @@ def main() -> int:
 
     agreement = result.new_identity.key_agreement_keypair
     publishable_document = with_agent_key_agreement(result.new_identity.did_document, agreement)
-    save_agent_kem_keypair(agreement, AGENT_NAME, storage.storage_dir)
     new_kp = result.new_identity.keypair
     storage.save_private_key(
         new_kp.classical.private_key, f"{AGENT_NAME}_ed25519",
@@ -193,6 +192,7 @@ def main() -> int:
     storage.save_secret_bytes(
         new_kp.pq.private_key, f"{AGENT_NAME}_mldsa65",
     )
+    save_agent_kem_keypair(agreement, AGENT_NAME, storage.storage_dir)
     _ok(f"Ed25519 (classical) private key  -> keys/{AGENT_NAME}_ed25519.key.enc")
     _ok(f"ML-DSA-65 (PQ) private key       -> keys/{AGENT_NAME}_mldsa65.bytes.enc")
 
