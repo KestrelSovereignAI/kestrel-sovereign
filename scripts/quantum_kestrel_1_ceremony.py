@@ -82,6 +82,12 @@ from cryptography.hazmat.primitives.serialization import (
 
 from kestrel_sovereign.identity.did_web import build_verification_methods
 from kestrel_sovereign.identity.rotation_ceremony import run_rotation_ceremony
+from kestrel_sovereign.identity.sealed_export import (
+    SealedExportError,
+    agent_kem_key_paths,
+    save_agent_kem_keypair,
+    with_agent_key_agreement,
+)
 from kestrel_sovereign.security.crypto_suite import (
     Keypair,
     Secp256k1Suite,
@@ -254,6 +260,29 @@ def main() -> int:
     if not agent_data.is_dir():
         _err(f"agent data dir does not exist: {agent_data}")
         return 2
+    slug = args.did_slug
+    try:
+        kem_paths = agent_kem_key_paths(agent_data, slug)
+    except SealedExportError as exc:
+        _err(str(exc))
+        return 2
+    signing_paths = (
+        agent_data / f"{slug}_ed25519.key.enc",
+        agent_data / f"{slug}_mldsa65.bytes.enc",
+        agent_data / f"{slug}_archival_slhdsa.bytes.enc",
+        agent_data / f"{slug}_archival_slhdsa_pub.bytes.enc",
+    )
+    present = [path.name for path in (*signing_paths, *kem_paths) if os.path.lexists(path)]
+    if present:
+        _err(f"refusing to replace existing custody for {slug!r}: {', '.join(present)}")
+        return 2
+    if args.output_dir is None:
+        ts = now.strftime("%Y%m%d-%H%M%SZ")
+        args.output_dir = Path(f"/tmp/kestrel-1-ceremony-{ts}")
+    args.output_dir = args.output_dir.resolve()
+    if args.output_dir.exists():
+        _err(f"output dir {args.output_dir} already exists; refusing to clobber")
+        return 1
     eth_address = args.legacy_eth_address or _derive_eth_address_from_filenames(agent_data)
     _info(f"agent data dir: {agent_data}")
     _info(f"legacy address: {eth_address}")
@@ -348,16 +377,15 @@ def main() -> int:
     #   would not find it. Claude-CLI review P1 catch.
     # - ML-DSA-65 + SLH-DSA are raw pqcrypto bytes → save_secret_bytes
     _step("Step 4: persist new keys via SecureKeyStorage")
-    from kestrel_sovereign.identity.sealed_export import save_agent_kem_keypair, with_agent_key_agreement
-
     agreement = result.new_identity.key_agreement_keypair
     publishable_document = with_agent_key_agreement(result.new_identity.did_document, agreement)
+    # Reserve the slug exclusively before the signing writers can open files.
+    save_agent_kem_keypair(agreement, slug, agent_data)
     new_kp = result.new_identity.keypair
-    storage.save_private_key(new_kp.classical.private_key, f"{args.did_slug}_ed25519")
-    storage.save_secret_bytes(new_kp.pq.private_key, f"{args.did_slug}_mldsa65")
-    storage.save_secret_bytes(archival_kp.private_key, f"{args.did_slug}_archival_slhdsa")
-    storage.save_secret_bytes(archival_kp.public_key, f"{args.did_slug}_archival_slhdsa_pub")
-    save_agent_kem_keypair(agreement, args.did_slug, agent_data)
+    storage.save_private_key(new_kp.classical.private_key, f"{slug}_ed25519")
+    storage.save_secret_bytes(new_kp.pq.private_key, f"{slug}_mldsa65")
+    storage.save_secret_bytes(archival_kp.private_key, f"{slug}_archival_slhdsa")
+    storage.save_secret_bytes(archival_kp.public_key, f"{slug}_archival_slhdsa_pub")
     _ok(f"{args.did_slug}_ed25519.key.enc          (classical hybrid half, PEM)")
     _ok(f"{args.did_slug}_mldsa65.bytes.enc        (post-quantum hybrid half, raw)")
     _ok(f"{args.did_slug}_archival_slhdsa.bytes.enc(SLH-DSA archival, raw)")
@@ -366,13 +394,6 @@ def main() -> int:
     # Step 5: write the new DID document + succession statement
     # ------------------------------------------------------------------
     _step("Step 5: write artifacts to output directory")
-    if args.output_dir is None:
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%SZ")
-        args.output_dir = Path(f"/tmp/kestrel-1-ceremony-{ts}")
-    args.output_dir = args.output_dir.resolve()
-    if args.output_dir.exists():
-        _err(f"output dir {args.output_dir} already exists; refusing to clobber")
-        return 1
     # Owner-only output dir. (Umask was already set at the top of main(),
     # but mkdir(mode=...) is explicit here for defense-in-depth.)
     args.output_dir.mkdir(parents=True, mode=0o700)

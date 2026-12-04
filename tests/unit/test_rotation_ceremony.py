@@ -20,7 +20,9 @@ operational entry point. Tests focus on:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import json
+import sys
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -125,6 +127,43 @@ def test_ceremony_produces_verifiable_succession_statement(legacy_kestrel):
         did_web_resolver=lambda _did: published,
     )
     assert verify.ok, verify.reason
+
+
+@pytest.mark.parametrize(("existing_file", "status"), [
+    ("rotated_mlkem768.bytes.enc", 2), ("rotated_ed25519.key.enc", 2), ("public", 1), (None, 0),
+])
+def test_live_ceremony_preserves_existing_files(tmp_path, monkeypatch, capsys, legacy_kestrel, existing_file, status):
+    from kestrel_sovereign.identity.sealed_export import load_agent_kem_keypair, recipient_keys_from_did_document
+    from kestrel_sovereign.security.key_storage import SecureKeyStorage
+    from scripts import quantum_kestrel_1_ceremony as ceremony
+
+    monkeypatch.setenv("KESTREL_DATA_KEY", "rotation-test-only-key")
+    monkeypatch.setenv(ceremony.GO_AHEAD_ENV, "I-have-backups-and-want-to-rotate")
+    monkeypatch.setattr(ceremony.os, "umask", lambda _mask: None)
+    address = legacy_kestrel["did"].rsplit(":", 1)[-1]
+    legacy_id = f"kestrel_{address}"
+    SecureKeyStorage(tmp_path).save_private_key(legacy_kestrel["kp"].private_key, legacy_id)
+    legacy_public = ceremony._public_key_to_uncompressed_hex(legacy_kestrel["kp"].public_key)
+    (tmp_path / f"{legacy_id}.json").write_text(json.dumps({"publicKey": [{"publicKeyHex": legacy_public}]}))
+    if existing_file is not None:
+        (tmp_path / existing_file).write_bytes(b"existing artifact")
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    monkeypatch.setattr(sys, "argv", [
+        "quantum_kestrel_1_ceremony.py", "--did-domain", "example.com", "--did-slug", "rotated",
+        "--effective-from", (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        "--agent-data-dir", str(tmp_path), "--output-dir", str(tmp_path / "public"),
+    ])
+
+    assert ceremony.main() == status
+    if existing_file is not None:
+        assert existing_file in capsys.readouterr().err
+        assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+    else:
+        document = json.loads((tmp_path / "public" / "did.json").read_text())
+        recipient = recipient_keys_from_did_document(document)
+        stored = load_agent_kem_keypair("rotated", tmp_path)
+        assert recipient.classical_public_key.public_bytes_raw() == stored.classical.public_key.public_bytes_raw()
+        assert recipient.pq_public_key == stored.pq.public_key
 
 
 def test_ceremony_default_aka_links_predecessor(legacy_kestrel):

@@ -296,6 +296,8 @@ def _kem_key_ids(slug: str) -> tuple[str, str, str]:
 
 def agent_kem_key_paths(storage_dir: Path, slug: str) -> tuple[Path, Path, Path]:
     """The three encrypted custody files for an agent's key agreement."""
+    if not slug or not all(char.isalnum() or char in "-_" for char in slug):
+        raise SealedExportError(f"Invalid KEM key slug {slug!r}")
     classical_id, pq_id, pq_public_id = _kem_key_ids(slug)
     return (
         storage_dir / f"{classical_id}.key.enc",
@@ -369,8 +371,6 @@ def save_agent_kem_keypair(
     hybrid: HybridKEMKeypair, slug: str, storage_dir: Optional[Path] = None,
 ) -> tuple[Path, Path, Path]:
     """Stage an existing KEM pair and install it without replacing custody files."""
-    if not slug or not all(char.isalnum() or char in "-_" for char in slug):
-        raise SealedExportError(f"Invalid KEM key slug {slug!r}")
     if (hybrid.classical.suite_id, hybrid.pq.suite_id) != (ALG_X25519, ALG_ML_KEM_768):
         raise SealedExportError("Agent KEM storage requires X25519 and ML-KEM-768")
 
