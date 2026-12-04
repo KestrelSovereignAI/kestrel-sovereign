@@ -1,6 +1,11 @@
+import json
+import sys
+from http.server import BaseHTTPRequestHandler
+
 import pytest
 
-from scripts.verify_outbound_tls import HELLO_RETRY_RANDOM, HandshakeRecords, Negotiation
+from scripts.verify_outbound_tls import HELLO_RETRY_RANDOM, HandshakeRecords, Negotiation, main
+from tests.utils.tls import make_tls_contexts, tls_http_server
 
 
 def server_hello(group, random_bytes=b"\0" * 32):
@@ -29,7 +34,8 @@ def test_fragmented_grpc_tls_records_report_the_selected_group(code, group, stat
 
     parser.receive(record[31:])
     assert observed.result(True) == {
-        "status": status, "tls": "TLS 1.3", "group": group, "certificate_verify": None,
+        "status": status, "tls": "TLS 1.3", "group": group, "server_signature": None,
+        "verified": True,
     }
     assert observed.result(False)["status"] == "unverified"
 
@@ -43,5 +49,31 @@ def test_hello_retry_and_authentication_do_not_replace_the_negotiated_group():
     observed.observe(15, b"\x08\x04\0\0")
     assert observed.result(True) == {
         "status": "classical", "tls": "TLS 1.3", "group": "X25519",
-        "certificate_verify": "rsa_pss_rsae_sha256",
+        "server_signature": "rsa_pss_rsae_sha256", "verified": True,
     }
+
+
+def test_grpc_parser_stops_before_encrypted_tls12_handshake_messages():
+    observed = Negotiation()
+    parser = HandshakeRecords(observed)
+    tls12_hello = b"\x03\x03" + b"\0" * 32 + b"\0\0\x9c\0"
+    parser.receive(handshake_record(tls12_hello))
+    parser.receive(b"\x14\x03\x03\0\x01\x01")
+    parser.receive(handshake_record(server_hello(0x11EC)))
+    assert observed.result(True)["tls"] == "TLS 1.2"
+    assert observed.result(True)["group"] is None
+
+
+def test_observed_group_does_not_count_when_the_peer_certificate_is_rejected(tmp_path, monkeypatch, capsys):
+    tls, _, _ = make_tls_contexts(tmp_path)
+    # The server uses an untrusted certificate and never receives an HTTP request.
+    with tls_http_server(tls, BaseHTTPRequestHandler) as server:
+        monkeypatch.setattr(sys, "argv", ["verify_outbound_tls", "--requests", f"localhost:{server.server_port}"])
+        main()
+
+    _, row = map(json.loads, capsys.readouterr().out.splitlines())
+    assert row["tls"] == "TLS 1.3"
+    assert row["group"]
+    assert row["status"] == "unverified"
+    assert row["verified"] is False
+    assert row["error"] == "SSLError"

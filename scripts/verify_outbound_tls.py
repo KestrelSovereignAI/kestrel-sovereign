@@ -9,10 +9,13 @@ import select
 import socket
 import ssl
 import sys
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import Future
 from importlib import metadata
+from threading import Thread
 from typing import Callable
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 
 GROUPS = {
@@ -102,9 +105,10 @@ class Negotiation:
             status = "classical"
         return {
             "status": status,
+            "verified": verified,
             "tls": VERSIONS.get(self.version),
             "group": code_name(self.group, GROUPS),
-            "certificate_verify": code_name(self.signature, SIGNATURES),
+            "server_signature": code_name(self.signature, SIGNATURES),
         }
 
 
@@ -129,8 +133,8 @@ def measure_https(driver: str, host: str, observed: Negotiation) -> None:
         return wrap_and_capture
 
     url = f"https://{host}/"
-    # Probe the libraries' normal TLS defaults. An isolated session bypasses local
-    # proxy and netrc settings, and HEAD never sends customer data.
+    # Use the libraries' public trust defaults, bypassing local CA overrides,
+    # proxies, and netrc. HEAD never sends customer data.
     with (
         patch.object(ssl.SSLContext, "wrap_socket", instrument(ssl.SSLContext.wrap_socket)),
         patch.object(ssl.SSLContext, "wrap_bio", instrument(ssl.SSLContext.wrap_bio)),
@@ -144,7 +148,7 @@ def measure_https(driver: str, host: str, observed: Negotiation) -> None:
 
             try:
                 asyncio.run(head())
-            except library.HTTPError as exc:
+            except (library.HTTPError, library.InvalidURL) as exc:
                 raise ProbeError(type(exc).__name__) from exc
         else:
             import requests
@@ -164,15 +168,21 @@ class HandshakeRecords:
         self.observed = observed
         self.records = bytearray()
         self.messages = bytearray()
+        self.finished = False
 
     def receive(self, chunk: bytes) -> None:
-        if self.observed.group is not None:
+        if self.finished or self.observed.group is not None:
             return
         self.records.extend(chunk)
         while len(self.records) >= 5:
             kind = self.records[0]
             end = 5 + uint(self.records[3:5])
             if len(self.records) < end:
+                return
+            if kind == 20 and self.observed.version == 0x0303:
+                self.finished = True
+                self.records.clear()
+                self.messages.clear()
                 return
             if kind == 22:
                 self.messages.extend(self.records[5:end])
@@ -188,40 +198,62 @@ class HandshakeRecords:
             del self.messages[:end]
 
 
-def forward_tls(listener: socket.socket, host: str, observed: Negotiation) -> None:
+def forward_tls(listener: socket.socket, host: str, port: int, observed: Negotiation) -> None:
+    deadline = time.monotonic() + TIMEOUT
     incoming, _ = listener.accept()
-    with incoming, socket.create_connection((host, 443), timeout=TIMEOUT) as upstream:
-        incoming.settimeout(TIMEOUT)
+    with incoming, socket.create_connection((host, port), timeout=TIMEOUT) as upstream:
         parser = HandshakeRecords(observed)
-        while ready := select.select([incoming, upstream], [], [], TIMEOUT)[0]:
+        while (remaining := deadline - time.monotonic()) > 0:
+            ready = select.select([incoming, upstream], [], [], remaining)[0]
             for connection in ready:
+                connection.settimeout(max(0.001, deadline - time.monotonic()))
                 chunk = connection.recv(65536)
                 if not chunk:
                     return
                 if connection is upstream:
                     parser.receive(chunk)
-                    incoming.sendall(chunk)
-                else:
-                    upstream.sendall(chunk)
+                output = incoming if connection is upstream else upstream
+                output.settimeout(max(0.001, deadline - time.monotonic()))
+                output.sendall(chunk)
 
 
 def measure_grpc(host: str, observed: Negotiation) -> None:
     import grpc
+
+    try:
+        peer = urlsplit(f"//{host}")
+        port = peer.port or 443
+    except ValueError as exc:
+        raise ProbeError("InvalidEndpoint") from exc
+    if not peer.hostname or peer.username or peer.path or peer.query or peer.fragment:
+        raise ProbeError("InvalidEndpoint")
 
     # The relay observes only the public TLS handshake and leaves the gRPC
     # client's TLS stack, SNI, HTTP/2, and certificate validation in place.
     with socket.create_server(("127.0.0.1", 0)) as listener:
         listener.settimeout(TIMEOUT)
         endpoint = f"127.0.0.1:{listener.getsockname()[1]}"
-        options = (("grpc.ssl_target_name_override", host), ("grpc.enable_http_proxy", 0))
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            relay = pool.submit(forward_tls, listener, host, observed)
-            with grpc.secure_channel(endpoint, grpc.ssl_channel_credentials(), options=options) as channel:
-                try:
-                    grpc.channel_ready_future(channel).result(timeout=TIMEOUT + 1)
-                except grpc.FutureTimeoutError as exc:
-                    raise ProbeError(type(exc).__name__) from exc
-            relay.result(timeout=TIMEOUT + 1)
+        options = (("grpc.ssl_target_name_override", peer.hostname), ("grpc.enable_http_proxy", 0))
+        relay: Future[None] = Future()
+
+        def run_relay() -> None:
+            try:
+                forward_tls(listener, peer.hostname, port, observed)
+            except OSError as exc:
+                relay.set_exception(exc)
+            else:
+                relay.set_result(None)
+
+        # A platform DNS lookup can outlast the probe deadline. The caller
+        # waits only for gRPC readiness and never blocks on relay teardown.
+        Thread(target=run_relay, daemon=True).start()
+        with grpc.secure_channel(endpoint, grpc.ssl_channel_credentials(), options=options) as channel:
+            try:
+                grpc.channel_ready_future(channel).result(timeout=TIMEOUT + 1)
+            except grpc.FutureTimeoutError as exc:
+                if relay.done() and relay.exception() is not None:
+                    relay.result()
+                raise ProbeError(type(exc).__name__) from exc
 
 
 def package_version(package: str) -> str | None:
