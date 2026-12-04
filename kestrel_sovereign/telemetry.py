@@ -264,9 +264,13 @@ def fastapi_telemetry_config() -> Dict[str, Any]:
     an app built without this hook traces every request unfiltered. Raises
     ``ValueError`` here, at app construction, on an invalid operator pattern,
     rather than failing every request later.
+
+    Server exceptions already go through the configured Python logger.
+    FastAPI's separate OpenTelemetry exception logger uses a call signature
+    that OpenTelemetry 1.46 no longer accepts.
     """
     _operator_excluded_urls()
-    return {"exclude": untraced_request}
+    return {"exclude": untraced_request, "logs": False}
 
 
 def setup_tracing() -> bool:
