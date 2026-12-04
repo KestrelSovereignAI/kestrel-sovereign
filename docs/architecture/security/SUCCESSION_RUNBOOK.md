@@ -42,10 +42,12 @@ Run these before touching keys:
 
 ## The ceremony
 
-Use the [live ceremony script](#order-of-operations-for-the-four-current-agents) for an operational rotation. The Python recipe below shows the equivalent key generation and publication steps.
+Use the [live ceremony script](../../../scripts/quantum_kestrel_1_ceremony.py) for an operational rotation. The Python recipe below shows how it constructs the succession and publishes the two key-agreement methods.
 
 ```python
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from kestrel_sovereign.identity.rotation_ceremony import run_rotation_ceremony
 from kestrel_sovereign.identity.did_web import build_verification_methods
@@ -56,6 +58,7 @@ from kestrel_sovereign.security.crypto_suite import (
     SLHDSASHA2128sSuite,
 )
 from kestrel_sovereign.security.key_storage import SecureKeyStorage
+from scripts.quantum_kestrel_1_ceremony import _write_new_file
 
 # 1) Load the legacy keypair from secure storage
 agent_data = Path(AGENT_DATA_DIR)
@@ -92,10 +95,20 @@ result = run_rotation_ceremony(
     archival_keypair=archival_kp,
 )
 
-# 5) Persist encrypted signing and key-agreement keys. The saved copy
-# of the DID gains the public X25519 and ML-KEM-768 methods.
+# 5) Persist encrypted signing and key-agreement keys. The public DID
+# gains X25519 and ML-KEM-768 methods. Keep the local legacy DID as the
+# sole identity document in the agent's active data directory.
 public_did = dict(result.new_identity.did_document)
-save_born_hybrid_identity(public_did, result.new_identity, archival_kp, AGENT_SLUG, agent_data)
+with ExitStack() as rollback:
+    with TemporaryDirectory(prefix=".rotation-stage-", dir=agent_data) as stage:
+        staging_dir = Path(stage)
+        artifacts = save_born_hybrid_identity(
+            public_did, result.new_identity, archival_kp, AGENT_SLUG, staging_dir,
+        )
+        for artifact in artifacts:
+            if artifact != staging_dir / f"{AGENT_SLUG}_did.json":
+                _write_new_file(agent_data / artifact.name, artifact.read_bytes(), rollback)
+    rollback.pop_all()
 
 # 6) Publish the new DID document
 import json
@@ -103,8 +116,10 @@ with open(f"public/{AGENT_SLUG}/did.json", "w") as f:
     json.dump(public_did, f, indent=2)
 # (deploy via your usual web-publish path so HTTPS GET resolves it)
 
-# 7) Archive the succession statement
-with open(f"private/successions/{AGENT_SLUG}.json", "w") as f:
+# 7) Archive the succession statement where the runtime loads it
+successions = agent_data / "successions"
+successions.mkdir(mode=0o700, exist_ok=True)
+with (successions / f"{AGENT_SLUG}.json").open("x", encoding="utf-8") as f:
     json.dump(result.succession_statement.to_dict(), f, indent=2)
 ```
 
