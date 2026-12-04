@@ -37,7 +37,7 @@ This module is intentionally **separate** from
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
 from kestrel_sovereign.identity.did_web import (
@@ -72,7 +72,7 @@ class HybridDidWebIdentity:
     did: str
     did_document: dict
     keypair: HybridKeypair
-    key_agreement_keypair: HybridKEMKeypair
+    key_agreement_keypair: HybridKEMKeypair = field(repr=False)
 
 
 def create_did_web_identity(

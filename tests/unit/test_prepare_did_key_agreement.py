@@ -33,7 +33,8 @@ def existing_agent(tmp_path, monkeypatch):
 
 
 def test_backfill_preserves_signing_material_and_reuses_kem(existing_agent, tmp_path):
-    old, _, slug = existing_agent
+    old, identity, slug = existing_agent
+    assert "key_agreement_keypair" not in repr(identity)
     signing_paths = sorted(tmp_path.glob("*.enc"))
     signing_material = {path: path.read_bytes() for path in signing_paths}
 
