@@ -25,6 +25,7 @@ from starlette.routing import Host
 
 import kestrel_sovereign
 from kestrel_sovereign import server as core_server
+from kestrel_sovereign.telemetry import fastapi_telemetry_config
 from tests.integration.test_native_mcp_memory_tools import observe_native_call
 from tests.integration.test_native_mcp_publication import KEY
 from tests.integration.test_native_mcp_publication import (
@@ -56,7 +57,7 @@ async def native_consent_https(publication, tmp_path, monkeypatch):
     owner.app.mount('/js', StaticFiles(directory=static / 'js'))
     owner.app.mount('/shared', StaticFiles(directory=static / 'shared'))
     callbacks = []
-    client_app = FastAPI()
+    client_app = FastAPI(telemetry=fastapi_telemetry_config())
 
     @client_app.get('/callback')
     async def callback(request: Request):

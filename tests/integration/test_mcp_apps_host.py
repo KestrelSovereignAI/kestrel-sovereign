@@ -37,6 +37,7 @@ from kestrel_sovereign.testing.fixtures import native_tool_effect_agent as nativ
 from kestrel_sovereign.security.private_delivery import PrivateDeliveryMiddleware
 from kestrel_sovereign.security.capability_authority import HostCapabilityAccessDenied
 from kestrel_sovereign.security import private_delivery
+from kestrel_sovereign.telemetry import fastapi_telemetry_config
 
 
 @asynccontextmanager
@@ -244,7 +245,7 @@ async def apps_boundary(tmp_path, monkeypatch, native_tool_effect_agent, request
         tools = list(publications._batches["mcp:owned-apps"].tools)
         initial = next(item for item in tools if item.tool.native_tool.name == "open_marker")
         await permissions.set_permission("mcp:owned-apps", initial.binding.name, PermissionLevel.ALLOW)
-        app = FastAPI()
+        app = FastAPI(telemetry=fastapi_telemetry_config())
         app.state.agent = agent
         app.state.request_authentication = RequestAuthenticationService(
             api_key=lambda: server.get_api_key(generate_if_missing=False))
