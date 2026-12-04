@@ -109,15 +109,16 @@ def test_ceremony_produces_verifiable_succession_statement(legacy_kestrel):
 
     # New identity has the expected DID
     assert result.new_identity.did == "did:web:example.com:kestrel-v2"
+    from kestrel_sovereign.identity.sealed_export import recipient_keys_from_did_document
 
-    # Statement crypto-verifies. Self-attesting resolver because the
-    # successor did:web URL hasn't been "published" in this test —
-    # but the embedded VMs are exactly what the ceremony just minted,
-    # which is what a real production resolver against the deployed
-    # URL would also return.
+    recipient = recipient_keys_from_did_document(result.new_identity.did_document)
+    assert recipient.pq_public_key == result.new_identity.key_agreement_keypair.pq.public_key
+    assert recipient.classical_public_key.public_bytes_raw() == (
+        result.new_identity.key_agreement_keypair.classical.public_key.public_bytes_raw()
+    )
     verify = verify_succession(
         result.succession_statement,
-        did_web_resolver=_self_attesting_resolver(result.succession_statement),
+        did_web_resolver=lambda _did: result.new_identity.did_document,
     )
     assert verify.ok, verify.reason
 

@@ -171,6 +171,14 @@ async def test_inception_defaults_to_born_hybrid(tmp_path, hybrid_env):
     vm_types = {vm["type"] for vm in doc["verificationMethod"]}
     assert vm_types == {"Multikey"}
     assert len(doc["verificationMethod"]) == 2  # Ed25519 + ML-DSA-65
+    from kestrel_sovereign.identity.sealed_export import (
+        load_agent_kem_keypair, recipient_keys_from_did_document,
+    )
+
+    recipient = recipient_keys_from_did_document(doc)
+    custody = load_agent_kem_keypair(slug, tmp_path)
+    assert recipient.classical_public_key.public_bytes_raw() == custody.classical.public_key.public_bytes_raw()
+    assert recipient.pq_public_key == custody.pq.public_key
 
     # NO classical material — the whole point
     assert not list(tmp_path.glob("kestrel_0x*"))

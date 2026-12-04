@@ -181,6 +181,9 @@ def main() -> int:
     # Step 5: persist the new identity's hybrid private keys
     # ------------------------------------------------------------------
     _step(5, "Persist new hybrid private keys")
+    from kestrel_sovereign.identity.sealed_export import save_agent_kem_keypair
+
+    save_agent_kem_keypair(result.new_identity.key_agreement_keypair, AGENT_NAME, storage.storage_dir)
     new_kp = result.new_identity.keypair
     storage.save_private_key(
         new_kp.classical.private_key, f"{AGENT_NAME}_ed25519",

@@ -190,6 +190,22 @@ For new agents going through this in the future:
 
 For the original four-agent staging order (kept for posterity): Kestrel #1 → Meridian → Emma → Frinz tenants, 24h between live stages. We did Kestrel #1, Meridian, Nellie, and Claw all on the same day in May 2026 because the ceremony tooling was new and we wanted them all on hybrid before the runtime restart. The Frinz tenant pool is deferred to the Frinz agent's own catalog cleanup before any rotation runs there.
 
+## Publish key agreement for an existing hybrid agent
+
+New hybrid identities and succession ceremonies include X25519 and ML-KEM-768 public methods in `keyAgreement`. For an older DID, prepare the update on the host that holds the agent's encrypted keys, with its normal `KESTREL_DATA_KEY` already loaded. Start from the current public DID document. For a rotated identity supply the predecessor `--legacy-key-id` used by the runtime loader. Born-hybrid identities omit that argument.
+
+```bash
+python -m scripts.prepare_did_key_agreement \
+  --agent-data-dir /path/to/agent-data \
+  --slug agent-slug \
+  --did-document /path/to/current/did.json \
+  --output /path/to/review/did.json
+```
+
+The command checks the existing DID and signing methods against local custody, reuses a complete KEM pair if present, and proves the public keys can encapsulate a secret the local private keys recover. A partial keypair or a conflicting published key stops the operation. Repeating it produces the same public document. Keep the new encrypted KEM files with the rest of the agent's custody backups.
+
+Review the public JSON, then publish it through the DID host's established workflow. For `agents.kestrelsovereign.com`, open a PR in [agent-identities](https://github.com/KestrelSovereignAI/agent-identities). After publication, fetch the declared HTTPS URL, match the exact reviewed document, resolve both `keyAgreement` keys, and verify a synthetic sealed export opens on the recipient's host. Retain the existing DID, signing methods and succession records.
+
 ## Related modules
 
 - [`kestrel_sovereign/identity/rotation_ceremony.py`](../../../kestrel_sovereign/identity/rotation_ceremony.py) — the ceremony orchestrator
