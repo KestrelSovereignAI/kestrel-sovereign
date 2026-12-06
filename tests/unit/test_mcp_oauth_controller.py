@@ -165,7 +165,7 @@ async def test_registered_client_redirect_is_scoped_to_its_resource(controller, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", [None, "no_receipt", "client_id", "issuer", "redirect_uri",
-                                    "scope", "state", "endpoint", "secret", "static_registration"])
+                                    "scope", "state", "endpoint", "query", "secret", "static_registration"])
 async def test_dynamic_client_redirect_requires_the_original_public_client_binding(controller, change):
     b = controller
     client_id = "owned-dynamic-client"
@@ -193,6 +193,7 @@ async def test_dynamic_client_redirect_requires_the_original_public_client_bindi
             endpoint = {
                 "issuer": "https://other.example/register",
                 "endpoint": "https://issuer.example/authorize",
+                "query": "https://issuer.example/register?selector=other",
             }.get(change, "https://issuer.example/register")
             value["dynamic_registration"] = {"client_id": client_id, "endpoint": endpoint}
             if change == "secret":

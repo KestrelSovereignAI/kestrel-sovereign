@@ -251,13 +251,23 @@ async def test_host_withdrawal_releases_every_original_credential_checker(oauth_
 
 
 @pytest.mark.asyncio
-async def test_fresh_restore_request_reads_one_immutable_host_identity_and_budget(oauth_boundary):
+@pytest.mark.parametrize("loopback", [False, True], ids=["https", "registered-loopback"])
+async def test_fresh_restore_request_reads_one_immutable_host_identity_and_budget(oauth_boundary, loopback):
     b = oauth_boundary
+    if loopback:
+        b.app.state.mcp_oauth_policy = MCPOAuthHostPolicy(
+            console_origin="http://localhost:8897", loopback_registered_only=True,
+            registered_clients=[{
+                "client_id": "owned-registration", "issuer": "https://issuer.example",
+                "authorization_endpoint": "https://issuer.example/authorize",
+                "server_urls": ["https://resource.example/mcp"],
+            }])
+        b.client.base_url = "http://localhost:8897"
     result = await b.client.get('/api/owned-identity', headers={'X-API-Key': API_KEY})
     assert result.status_code == 200, result.text
     assert result.json() == b.app.state.mcp_oauth_policy.model_dump(mode='json') | {
         'client_document': b.app.state.mcp_oauth_policy.client_document(),
-        'supports_dynamic_registration': True,
+        'supports_dynamic_registration': not loopback,
     }
     assert b.host._pending == {} and b.host._leases == set()
 
@@ -312,7 +322,6 @@ async def test_standalone_startup_publishes_original_oauth_policy(tmp_path, monk
         "KESTREL_DB_BACKEND": "sqlite",
         "KESTREL_HOLD_BACKEND": "sqlite",
         "KESTREL_MULTI_AGENT_CONFIG": str(tmp_path / "absent.toml"),
-        "KESTREL_A2A_PEER_POLICY": "isolated",
         "KESTREL_API_KEY": API_KEY,
         "KESTREL_PHOENIX_ENABLED": "0",
         "AWS_EC2_METADATA_DISABLED": "true",
@@ -321,6 +330,9 @@ async def test_standalone_startup_publishes_original_oauth_policy(tmp_path, monk
     }.items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("KESTREL_MULTI_AGENT", raising=False)
+    monkeypatch.delenv("KESTREL_BASE_URL", raising=False)
+    monkeypatch.delenv("KESTREL_A2A_DISCOVERY_AGENT", raising=False)
+    monkeypatch.delenv("KESTREL_A2A_PEER_POLICY", raising=False)
     monkeypatch.setattr(service_module, "load_section", lambda _name: {})
     payer_policy = PayerPolicy.host_env_default().model_copy(
         update={"llm": PayerSpec(vendor="local", kind=PayerKind.NONE)}
