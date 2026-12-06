@@ -164,6 +164,57 @@ async def test_registered_client_redirect_is_scoped_to_its_resource(controller, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", [None, "no_receipt", "client_id", "issuer", "redirect_uri",
+                                    "scope", "state", "endpoint", "query", "secret", "static_registration"])
+async def test_dynamic_client_redirect_requires_the_original_public_client_binding(controller, change):
+    b = controller
+    client_id = "owned-dynamic-client"
+    if change == "static_registration":
+        b.app.state.mcp_oauth_policy = MCPOAuthHostPolicy(console_origin="https://console.example",
+            registered_clients=[{
+                "client_id": client_id, "issuer": "https://issuer.example",
+                "authorization_endpoint": "https://issuer.example/authorize",
+                "server_urls": ["https://resource.example/mcp"],
+            }])
+
+    def with_receipt(value):
+        url = urlsplit(value["authorization_url"])
+        fields = parse_qs(url.query)
+        fields["client_id"] = [
+            client_id if change != "client_id" else "unrelated-client"]
+        if change == "redirect_uri":
+            fields["redirect_uri"] = ["https://other.example/callback"]
+        if change == "scope":
+            fields["scope"] = ["read write"]
+        if change == "state":
+            fields["state"] = ["unrelated-state"]
+        value["authorization_url"] = url._replace(query=urlencode(fields, doseq=True)).geturl()
+        if change != "no_receipt":
+            endpoint = {
+                "issuer": "https://other.example/register",
+                "endpoint": "https://issuer.example/authorize",
+                "query": "https://issuer.example/register?selector=other",
+            }.get(change, "https://issuer.example/register")
+            value["dynamic_registration"] = {"client_id": client_id, "endpoint": endpoint}
+            if change == "secret":
+                value["dynamic_registration"]["client_secret"] = "private-owned-marker"
+        return value
+
+    b.runtime.modify_binding = with_receipt
+    result = await begin(b)
+    assert result.status_code == (200 if change is None else 500), result.text
+    if change is None:
+        assert "dynamic_registration" not in result.json()
+        assert parse_qs(urlsplit(result.json()["authorization_url"]).query)["client_id"] == [client_id]
+        response = await b.client.post(f'/api/mcp/oauth/authorizations/{result.json()["operation_id"]}/callback',
+            headers={"X-API-Key": API_KEY}, json=callback_body(b))
+        assert response.status_code == 200, response.text
+    else:
+        assert "private-owned-marker" not in result.text
+        assert not b.host._pending and b.runtime.retired == list(b.runtime.states)
+
+
+@pytest.mark.asyncio
 async def test_loopback_authorize_accepts_only_the_registered_resource_on_the_exact_loopback_origin(controller):
     b = controller
     b.app.state.mcp_oauth_policy = MCPOAuthHostPolicy(

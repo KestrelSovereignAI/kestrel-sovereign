@@ -94,9 +94,16 @@ async def close_authorizations(): ...
 def withdraw_authorizations(): ...  # synchronous, returns None
 ```
 
-`identity` contains the host policy fields and `client_document`. `begin` returns
-`{handle, authorization_url, state, issuer, resource, scopes}` for prepared
-consent. If a well-formed request exceeds the approved scopes, it returns
+`identity` contains the host policy fields, `client_document` and
+`supports_dynamic_registration`. The capability is false for registered-only
+loopback hosts. `begin` returns `{handle, authorization_url, state, issuer,
+resource, scopes}` for prepared consent. When the feature has obtained a public
+client ID from the issuer for this attempt, it includes a
+`dynamic_registration` receipt with `{client_id, endpoint}`. Core checks the
+receipt against the issuer origin and consent URL. The exact host callback,
+approved scopes, state and S256 requirements also apply to that URL.
+
+If a well-formed request exceeds the approved scopes, `begin` returns
 `{handle, disposition: "additional_scope_approval_required"}` before returning
 a consent URL or starting token exchange. Both results echo the original handle.
 Core retires the refused attempt and returns HTTP 409 with

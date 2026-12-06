@@ -333,6 +333,13 @@ class MCPOAuthConnectionStatus(_StrictMessage):
         return self
 
 
+class _DynamicClientRegistration(_StrictMessage):
+    """Public client identity issued in this trusted runtime's original operation."""
+
+    client_id: str = Field(min_length=1, max_length=512, pattern=r"^[!-~]+$")
+    endpoint: str = Field(min_length=1, max_length=4096)
+
+
 class _AuthorizationStarted(_StrictMessage):
     handle: object = Field(exclude=True, repr=False)
     authorization_url: str = Field(min_length=1, max_length=16384, repr=False)
@@ -340,6 +347,7 @@ class _AuthorizationStarted(_StrictMessage):
     issuer: str = Field(min_length=1, max_length=4096)
     resource: str = Field(min_length=1, max_length=4096)
     scopes: list[str] = Field(min_length=1, max_length=32)
+    dynamic_registration: _DynamicClientRegistration | None = None
 
 
 class _AuthorizationNeedsScopeApproval(_StrictMessage):
@@ -922,7 +930,10 @@ class MCPOAuthHost:
                 or issuer[1] is not context):
             raise HostCapabilityAccessDenied("MCP OAuth identity requires its original host operation")
         issuer[3]()
-        return self._policy.model_dump(mode="json") | {"client_document": self._policy.client_document()}
+        return self._policy.model_dump(mode="json") | {
+            "client_document": self._policy.client_document(),
+            "supports_dynamic_registration": not self._policy.loopback_registered_only,
+        }
 
     def withdraw(self) -> None:
         """Fence existing leases before a host privacy or lifecycle transition."""
@@ -1058,6 +1069,15 @@ class MCPOAuthHost:
             raise ValueError("MCP OAuth authorization URL cannot contain a client secret")
         registration = self._policy.registered_client(request.server_url)
         client_id = self._policy.client_id
+        dynamic = value.dynamic_registration
+        if dynamic is not None:
+            endpoint = _https_endpoint(dynamic.endpoint)
+            if (registration is not None or self._policy.loopback_registered_only
+                    or "?" in endpoint
+                    or _oauth_url_origin(endpoint) != _oauth_url_origin(value.issuer)
+                    or endpoint == parsed._replace(query="").geturl()):
+                raise ValueError("MCP OAuth authorization changed its dynamic registration binding")
+            client_id = dynamic.client_id
         if registration is not None:
             if (value.resource != request.server_url or value.issuer != registration.issuer
                     or parsed._replace(query="").geturl() != registration.authorization_endpoint):
