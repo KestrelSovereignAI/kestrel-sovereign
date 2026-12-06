@@ -256,7 +256,9 @@ async def test_fresh_restore_request_reads_one_immutable_host_identity_and_budge
     result = await b.client.get('/api/owned-identity', headers={'X-API-Key': API_KEY})
     assert result.status_code == 200, result.text
     assert result.json() == b.app.state.mcp_oauth_policy.model_dump(mode='json') | {
-        'client_document': b.app.state.mcp_oauth_policy.client_document()}
+        'client_document': b.app.state.mcp_oauth_policy.client_document(),
+        'supports_dynamic_registration': True,
+    }
     assert b.host._pending == {} and b.host._leases == set()
 
 
@@ -310,6 +312,7 @@ async def test_standalone_startup_publishes_original_oauth_policy(tmp_path, monk
         "KESTREL_DB_BACKEND": "sqlite",
         "KESTREL_HOLD_BACKEND": "sqlite",
         "KESTREL_MULTI_AGENT_CONFIG": str(tmp_path / "absent.toml"),
+        "KESTREL_A2A_PEER_POLICY": "isolated",
         "KESTREL_API_KEY": API_KEY,
         "KESTREL_PHOENIX_ENABLED": "0",
         "AWS_EC2_METADATA_DISABLED": "true",
