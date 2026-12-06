@@ -237,6 +237,8 @@ dependencies = [
     "iniconfig==2.3.0",
     # Google auth for cloud deployments
     "google-auth>=2.40.3",
+    # Keep Google gRPC clients on the hybrid TLS-capable build verified in #4371.
+    "grpcio>=1.85.4",
     # Google Vertex AI (unified SDK for Gemini API and Vertex AI)
     "google-genai>=2.34.0,<3",
     "google-cloud-logging>=3.5.0",
