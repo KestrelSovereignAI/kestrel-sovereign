@@ -110,7 +110,8 @@ class BlockedTerminalWrite:
     async def join(self):
         await asyncio.gather(*self.release_tasks)
 
-    def terminal_bound(self, owner):
+    @staticmethod
+    def terminal_bound(owner):
         """The bound the current turn's terminal journal write captured at admission."""
         return current_tool_effect_turn(owner).attempt._terminal._registration.timeout
 
@@ -270,10 +271,17 @@ async def test_fenced_wake_with_only_not_executed_claims_reaches_cognition_again
 
 @pytest.mark.parametrize("before_fence", ["returned_ok", "returned_error", "closed"])
 async def test_fenced_wake_after_effects_or_closure_is_refused(native_feature_case_factory, before_fence):
-    """T3/C1: an executed effect, or a CLOSED operation, keeps reconcile-first."""
+    """T3/C1: an executed effect, or a CLOSED operation, keeps reconcile-first.
+
+    ``closed`` never blocks its terminal write, so it has no
+    ``BlockedTerminalWrite``: its turn closes the operation under the store's
+    ordinary bound, not one meant to expire (#4343).
+    """
     case = await recipient(native_feature_case_factory)
-    blocked = BlockedTerminalWrite(case.agent.tool_effect_store)
-    entered, effects = [], []
+    store = case.agent.tool_effect_store
+    ordinary_bound = store.terminal_timeout_seconds
+    blocked = None if before_fence == "closed" else BlockedTerminalWrite(store)
+    entered, effects, bounds = [], [], []
 
     async def effect():
         effects.append("ran")
@@ -282,7 +290,8 @@ async def test_fenced_wake_after_effects_or_closure_is_refused(native_feature_ca
     @governed
     async def cognition(owner, user_input, *, invocation_id=None, invocation_provenance=None, **kwargs):
         entered.append(invocation_provenance.operation_key)
-        if before_fence != "closed":
+        bounds.append(BlockedTerminalWrite.terminal_bound(owner))
+        if blocked is not None:
             await execute_tool_effect(owner, registration="owned-effect", arguments={}, execute=effect)
             await blocked.hold()
         await fence_current_turn(owner, invocation_id)
@@ -290,6 +299,8 @@ async def test_fenced_wake_after_effects_or_closure_is_refused(native_feature_ca
     case.agent.process_input = MethodType(cognition, case.agent)
     try:
         _handle, delivery = await deliver(case)
+        # The fenced turn's write is under the short bound only where hold() blocks it.
+        assert bounds[:1] == [ordinary_bound if blocked is None else blocked.BOUND_SECONDS]
         assert delivery.status == "failed" and RECONCILE in delivery.last_error, delivery.last_error
         assert delivery.attempts == 2
         assert entered == [case.key], "a refused retry reached cognition"
@@ -300,7 +311,7 @@ async def test_fenced_wake_after_effects_or_closure_is_refused(native_feature_ca
             assert operations == [("OPEN", 0)] and effects == ["ran"]
             assert claims == [("RETURNED_ERROR" if before_fence == "returned_error" else "RETURNED_OK",)]
     finally:
-        await close(case, blocked)
+        await close(case, *([] if blocked is None else [blocked]))
 
 
 async def test_channel_consumer_keeps_single_use_for_a_fenced_key(native_feature_case_factory):
