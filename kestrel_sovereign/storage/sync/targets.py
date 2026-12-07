@@ -22,6 +22,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, Optional
 
@@ -29,6 +30,7 @@ from kestrel_sovereign._async_ownership import run_blocking_operation
 from kestrel_sovereign.storage.sync.quota import StorageQuota
 from kestrel_sovereign.storage.sync.retention import RetentionPolicy
 from kestrel_sovereign.storage.sync.snapshot_crypto import (
+    PLAINTEXT_RESTORE_ENV,
     SNAPSHOT_ENCRYPTION,
     seal,
     write_restored_snapshot,
@@ -193,21 +195,40 @@ def already_uploaded(manifest: Optional[Dict[str, Any]], content_hash: str) -> b
     )
 
 
+def manifest_records_sealed(manifest: Optional[Dict[str, Any]]) -> bool:
+    """Whether ``manifest`` records its snapshot as sealed. A manifest from
+    before snapshots were sealed has no ``snapshot_encryption``."""
+    return (
+        isinstance(manifest, dict)
+        and manifest.get("snapshot_encryption") == SNAPSHOT_ENCRYPTION
+    )
+
+
 async def restore_downloaded_snapshot(
-    agent_id: str, content: bytes, dest_path: Path, source: str
+    agent_id: str, content: bytes, dest_path: Path, source: str, *, recorded_sealed: bool
 ) -> int:
     """Open a downloaded snapshot into ``dest_path`` off the event loop;
     return its size. Raises ``SnapshotCryptoError`` rather than leave a
-    partial, unauthenticated or wrong file there."""
+    partial, unauthenticated or wrong file there.
+
+    ``recorded_sealed`` is the target's answer to "does anything on this host
+    say this snapshot was sealed" (see ``manifest_records_sealed``). When it
+    does, a plaintext download is refused with
+    ``SnapshotUnauthenticatedError``; when nothing does, a plaintext download
+    is an upload from before snapshots were sealed and is restored only when
+    ``KESTREL_RESTORE_PLAINTEXT_SNAPSHOT`` names its SHA-256. The full table is in
+    ``snapshot_crypto``.
+    """
     written, sealed = await run_blocking_operation(
-        write_restored_snapshot, agent_id, content, dest_path
+        partial(write_restored_snapshot, agent_id, content, dest_path, recorded_sealed=recorded_sealed)
     )
     if not sealed:
         logger.warning(
-            "Restored an unencrypted snapshot of %s from %s: it was uploaded "
-            "before snapshots were encrypted, and nothing authenticates it",
+            "Restored an unencrypted snapshot of %s from %s under %s: it was "
+            "uploaded before snapshots were encrypted, and nothing authenticates it",
             agent_id,
             source,
+            PLAINTEXT_RESTORE_ENV,
         )
     return written
 
@@ -355,6 +376,7 @@ __all__ = [
     "SyncTarget",
     "SnapshotFile",
     "already_uploaded",
+    "manifest_records_sealed",
     "restore_downloaded_snapshot",
     "_offloaded_snapshot_bytes",
     "_offloaded_snapshot_file",

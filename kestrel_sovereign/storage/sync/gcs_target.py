@@ -30,6 +30,7 @@ from kestrel_sovereign.storage.sync.targets import (
     TrustTier,
     _offloaded_snapshot_bytes,
     already_uploaded,
+    manifest_records_sealed,
     restore_downloaded_snapshot,
 )
 
@@ -279,8 +280,13 @@ class GCSTarget(ManifestManagerMixin, SyncTarget):
                 logger.info("No GCS snapshot found to restore")
                 return None
 
+            # The local manifest describes ``latest.db``, the blob read here.
             written = await restore_downloaded_snapshot(
-                self.agent_id, content, dest_path, self.name
+                self.agent_id,
+                content,
+                dest_path,
+                self.name,
+                recorded_sealed=manifest_records_sealed(self._load_local_manifest()),
             )
 
             logger.info(f"Restored {written} bytes from GCS to {dest_path}")

@@ -16,8 +16,31 @@ nonce is its index and whether it is the last one, so frames cannot be
 reordered, dropped, repeated or cut short without failing authentication. The
 header and the agent id are authenticated with every frame. The data key is
 used for one snapshot only, so no nonce repeats.
+
+Restoring: which downloads are written as the database
+------------------------------------------------------
+
+Only a sealed snapshot authenticates. A download that is a plain SQLite file
+carries nothing that says who wrote it, so whoever can write the bucket, the
+pinning account or the gateway's answer could put one there. It is restored
+in exactly one case (``write_restored_snapshot``):
+
+* **Sealed download**: opened and authenticated, always.
+* **Plaintext download, and a record on this host says the snapshot was
+  sealed** (a manifest with ``snapshot_encryption``, or this process's own
+  upload): refused with ``SnapshotUnauthenticatedError``. Nothing overrides
+  this: a sealed snapshot does not turn into a plaintext one.
+* **Plaintext download, and nothing says it was sealed** (an upload from
+  before snapshots were sealed, or a host with no record at all): refused
+  with ``SnapshotUnauthenticatedError`` unless the operator has set
+  ``KESTREL_RESTORE_PLAINTEXT_SNAPSHOT`` to that file's SHA-256, which the
+  refusal prints. That accepts that one file, unauthenticated, and logs that
+  it did; any other plaintext file is still refused.
+* **Anything else**: ``SnapshotCorruptError``.
 """
 
+import hashlib
+import hmac
 import io
 import os
 import struct
@@ -48,6 +71,12 @@ _TOKEN_LENGTH = struct.Struct(">H")
 _NONCE = struct.Struct(">Q3x?")  # frame index, zeros, whether it is the last
 _SQLITE_HEADER = b"SQLite format 3\x00"
 
+#: Set to the SHA-256 (hex) of one plaintext snapshot from before snapshots
+#: were sealed, after checking it, to restore that file. Read at each
+#: restore. It names a file, not a mode: a value left set accepts nothing
+#: else, and it never applies to a snapshot this host recorded as sealed.
+PLAINTEXT_RESTORE_ENV = "KESTREL_RESTORE_PLAINTEXT_SNAPSHOT"
+
 
 class SnapshotCryptoError(Exception):
     """A snapshot cannot be sealed, or what was downloaded cannot be opened."""
@@ -65,6 +94,18 @@ KEY_ERRORS = (MasterKeyNotConfiguredError, EncryptionError, DecryptionError, Val
 
 class SnapshotCorruptError(SnapshotCryptoError):
     """The bytes are not a whole, unmodified snapshot of this agent."""
+
+
+class SnapshotUnauthenticatedError(SnapshotCryptoError):
+    """The download is a plaintext SQLite file, which nothing authenticates,
+    and it is not restored: either this host recorded the snapshot as sealed,
+    or the operator has not opted in to restoring an unsealed one."""
+
+
+def plaintext_restore_allowed(content: bytes) -> bool:
+    """Whether the operator named exactly this plaintext file as one to restore."""
+    wanted = os.environ.get(PLAINTEXT_RESTORE_ENV, "").strip().lower()
+    return len(wanted) == 64 and hmac.compare_digest(wanted, hashlib.sha256(content).hexdigest())
 
 
 def is_sealed(prefix: bytes) -> bool:
@@ -141,16 +182,46 @@ def seal_bytes(agent_id: str, content: bytes) -> bytes:
     return dest.getvalue()
 
 
-def write_restored_snapshot(agent_id: str, content: bytes, dest_path: Path) -> tuple[int, bool]:
+def write_restored_snapshot(
+    agent_id: str, content: bytes, dest_path: Path, *, recorded_sealed: bool
+) -> tuple[int, bool]:
     """Write a downloaded snapshot to ``dest_path`` as a SQLite file. Blocking.
+
+    ``recorded_sealed`` is whether anything on this host records this
+    snapshot as sealed; it has no default, so every restore path answers it.
 
     ``dest_path`` appears only once the whole snapshot has authenticated; on
     any failure it is left as it was. Returns the size, and whether the
-    snapshot was sealed: ``False`` is an upload from before snapshots were.
+    snapshot was sealed: ``False`` is an upload from before snapshots were,
+    restored unauthenticated because the operator named its SHA-256.
+
+    Raises:
+        SnapshotUnauthenticatedError: A plaintext SQLite file where a sealed
+            snapshot was recorded, or one ``PLAINTEXT_RESTORE_ENV`` does not
+            name by its SHA-256.
+        SnapshotCorruptError: Neither sealed nor a SQLite file, or sealed and
+            truncated or modified.
+        SnapshotKeyError: Sealed under another ``KESTREL_DATA_KEY``.
     """
     sealed = is_sealed(content)
-    if not sealed and not is_plaintext_sqlite(content):
-        raise SnapshotCorruptError("downloaded snapshot is neither sealed nor a SQLite file")
+    if not sealed:
+        if not is_plaintext_sqlite(content):
+            raise SnapshotCorruptError("downloaded snapshot is neither sealed nor a SQLite file")
+        if recorded_sealed:
+            raise SnapshotUnauthenticatedError(
+                f"the snapshot of {agent_id} is recorded on this host as sealed "
+                f"({SNAPSHOT_ENCRYPTION}), but the download is a plaintext SQLite file "
+                f"that nothing authenticates: it is not restored, and "
+                f"{PLAINTEXT_RESTORE_ENV} does not apply to a sealed snapshot"
+            )
+        if not plaintext_restore_allowed(content):
+            raise SnapshotUnauthenticatedError(
+                f"the downloaded snapshot of {agent_id} is a plaintext SQLite file that "
+                f"nothing authenticates, so it is not restored. If it is an upload from "
+                f"before snapshots were sealed and you have checked it, set "
+                f"{PLAINTEXT_RESTORE_ENV}={hashlib.sha256(content).hexdigest()} to "
+                f"restore this file and no other"
+            )
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     # Closed before it is renamed or removed: Windows refuses both while the
     # file is open.
@@ -200,13 +271,16 @@ def _read_exactly(source: BinaryIO, size: int) -> bytes:
 
 
 __all__ = [
+    "PLAINTEXT_RESTORE_ENV",
     "SNAPSHOT_ENCRYPTION",
     "SnapshotCorruptError",
     "SnapshotCryptoError",
     "SnapshotKeyError",
+    "SnapshotUnauthenticatedError",
     "is_plaintext_sqlite",
     "is_sealed",
     "open_sealed",
+    "plaintext_restore_allowed",
     "seal",
     "seal_bytes",
     "write_restored_snapshot",

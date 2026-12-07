@@ -7,6 +7,7 @@ Every transport here is a local fake: no test reaches a network.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import inspect
 import io
@@ -183,11 +184,11 @@ def test_the_restored_file_is_closed_before_it_is_moved_or_removed(
     sealed = crypto.seal_bytes(AGENT, b"database")
     dest = tmp_path / "restored.db"
     if content == "sealed":
-        crypto.write_restored_snapshot(AGENT, sealed, dest)
+        crypto.write_restored_snapshot(AGENT, sealed, dest, recorded_sealed=True)
         assert dest.read_bytes() == b"database"
     else:
         with pytest.raises(crypto.SnapshotCorruptError):
-            crypto.write_restored_snapshot(AGENT, sealed[:-1], dest)
+            crypto.write_restored_snapshot(AGENT, sealed[:-1], dest, recorded_sealed=True)
     assert opened
 
 
@@ -460,23 +461,162 @@ async def test_a_snapshot_that_cannot_be_opened_raises_and_writes_nothing(
     assert list(target_dir.iterdir()) == [existing]
 
 
+def _forget_it_was_sealed(target) -> None:
+    """Leave this host as one that last uploaded before snapshots were
+    sealed: a manifest with no ``snapshot_encryption``, and no upload made by
+    this process."""
+    manifest = json.loads(target._manifest_path.read_text())
+    del manifest["snapshot_encryption"]
+    manifest.pop("snapshot_format", None)
+    target._manifest_path.write_text(json.dumps(manifest))
+    if hasattr(target, "_latest_cid"):
+        target._latest_cid = None
+
+
+async def _refused(target, dest: Path) -> None:
+    dest.parent.mkdir(exist_ok=True)
+    dest.write_bytes(b"what was here before")
+    with pytest.raises(crypto.SnapshotUnauthenticatedError) as refusal:
+        await target.restore_snapshot(dest)
+    assert isinstance(refusal.value, crypto.SnapshotCryptoError)
+    assert dest.read_bytes() == b"what was here before"
+    assert list(dest.parent.iterdir()) == [dest]
+
+
+def test_every_target_that_restores_is_held_to_the_plaintext_rule():
+    """A restore added to a target (S3 has none) must be added to
+    RESTORING_TARGETS, so it cannot ship accepting plaintext."""
+    restoring = {cls for cls in BUILDERS if hasattr(cls, "restore_snapshot")}
+    assert restoring == {LighthouseTarget, GCSTarget, SovereignIPFSTarget}
+    assert not hasattr(S3Target, "restore_snapshot")
+
+
 @pytest.mark.asyncio
 @RESTORING_TARGETS
-async def test_a_snapshot_from_before_encryption_still_restores_and_says_so(
+@pytest.mark.parametrize("opted_in", [False, True])
+async def test_a_plaintext_download_of_a_snapshot_recorded_as_sealed_is_refused(
+    build, opted_in, agent_db, tmp_path, monkeypatch
+):
+    """Whoever can write the bucket or the pinning account, or shape what the
+    gateway returns, can put a plaintext database there. The manifest on this
+    host says the snapshot was sealed, so it is not restored, opt-in or not."""
+    if opted_in:
+        _name_for_restore(monkeypatch, agent_db.read_bytes())
+    sent: list[bytes] = []
+    target = build(tmp_path, monkeypatch, sent)
+    await target.sync_snapshot(agent_db)
+    assert targets.manifest_records_sealed(target._load_local_manifest())
+    sent[0] = agent_db.read_bytes()
+    # A second process on this host: only the manifest file remembers.
+    target = build(tmp_path, monkeypatch, sent)
+
+    await _refused(target, tmp_path / "restore" / "kestrel_prime.db")
+
+
+@pytest.mark.asyncio
+async def test_lighthouse_refuses_plaintext_for_a_snapshot_it_uploaded_or_a_remote_manifest_names(
+    agent_db, tmp_path, monkeypatch
+):
+    sent: list[bytes] = []
+    target = _lighthouse(tmp_path, monkeypatch, sent)
+    await target.sync_snapshot(agent_db)
+    sealed_manifest = json.loads(target._manifest_path.read_text())
+    sent[0] = agent_db.read_bytes()
+    target._manifest_path.unlink()
+    # Opted in throughout, so only the record can be what refuses.
+    _name_for_restore(monkeypatch, agent_db.read_bytes())
+
+    # This process uploaded it, and every upload is sealed.
+    await _refused(target, tmp_path / "restore" / "kestrel_prime.db")
+
+    # No local record at all: the remote manifest that named the CID says so.
+    target._latest_cid = None
+    target._last_remote_manifest = sealed_manifest
+
+    async def from_uploads_api():
+        return sealed_manifest["snapshot_cid"]
+
+    monkeypatch.setattr(target, "_query_uploads_api", from_uploads_api)
+    await _refused(target, tmp_path / "restore" / "kestrel_prime.db")
+
+
+@pytest.mark.asyncio
+@RESTORING_TARGETS
+async def test_a_plaintext_snapshot_nothing_records_as_sealed_needs_the_opt_in(
     build, agent_db, tmp_path, monkeypatch, caplog
 ):
     sent: list[bytes] = []
     target = build(tmp_path, monkeypatch, sent)
     await target.sync_snapshot(agent_db)
+    _forget_it_was_sealed(target)
     sent[0] = agent_db.read_bytes()
-    restored = tmp_path / "restored.db"
+    monkeypatch.delenv(crypto.PLAINTEXT_RESTORE_ENV, raising=False)
 
+    await _refused(target, tmp_path / "restore" / "kestrel_prime.db")
+
+    _name_for_restore(monkeypatch, agent_db.read_bytes())
+    restored = tmp_path / "restored.db"
     with caplog.at_level(logging.WARNING):
         result = await target.restore_snapshot(restored)
 
     assert result.success is True
     assert restored.read_bytes() == agent_db.read_bytes()
     assert "unencrypted snapshot" in caplog.text
+    assert crypto.PLAINTEXT_RESTORE_ENV in caplog.text
+
+
+def _name_for_restore(monkeypatch, content):
+    monkeypatch.setenv(crypto.PLAINTEXT_RESTORE_ENV, hashlib.sha256(content).hexdigest())
+
+
+@pytest.mark.parametrize("value", ["", "0", "1", "true", "yes", "sha256 of another file"])
+def test_the_opt_in_names_one_file(value, agent_db, tmp_path, monkeypatch):
+    """A value left set in a deploy must not accept whatever is uploaded next."""
+    if value == "sha256 of another file":
+        value = hashlib.sha256(b"SQLite format 3\x00another").hexdigest()
+    monkeypatch.setenv(crypto.PLAINTEXT_RESTORE_ENV, value)
+    content = agent_db.read_bytes()
+    with pytest.raises(crypto.SnapshotUnauthenticatedError) as refusal:
+        crypto.write_restored_snapshot(AGENT, content, tmp_path / "out.db", recorded_sealed=False)
+    assert not (tmp_path / "out.db").exists()
+    # The refusal names the value that would restore this file.
+    assert f"{crypto.PLAINTEXT_RESTORE_ENV}={hashlib.sha256(content).hexdigest()}" in str(refusal.value)
+
+
+def test_the_named_file_restores_in_either_case(agent_db, tmp_path, monkeypatch):
+    content = agent_db.read_bytes()
+    monkeypatch.setenv(crypto.PLAINTEXT_RESTORE_ENV, hashlib.sha256(content).hexdigest().upper())
+    crypto.write_restored_snapshot(AGENT, content, tmp_path / "out.db", recorded_sealed=False)
+    assert (tmp_path / "out.db").read_bytes() == content
+
+
+@pytest.mark.asyncio
+async def test_a_cold_start_does_not_boot_on_a_plaintext_file_swapped_for_a_sealed_snapshot(
+    agent_db, tmp_path, monkeypatch
+):
+    """The real restore path, from boot: sealed manifest in the state dir,
+    plaintext from the gateway. The agent neither boots on it nor starts
+    empty."""
+    from kestrel_sovereign.kestrel_agent import KestrelAgent
+
+    sent: list[bytes] = []
+    await _lighthouse(tmp_path, monkeypatch, sent).sync_snapshot(agent_db)
+    sent[0] = agent_db.read_bytes()
+    monkeypatch.setenv("LIGHTHOUSE_API_KEY", "unit-test-key")
+    _name_for_restore(monkeypatch, sent[0])
+    storage_path = tmp_path / "kestrel_prime.db"
+    agent = SimpleNamespace(
+        _record_serving=lambda: None,
+        llm_service=None,
+        _db_backend="sqlite",
+        storage_path=str(storage_path),
+        did=AGENT,
+    )
+
+    with pytest.raises(crypto.SnapshotUnauthenticatedError):
+        await KestrelAgent._boot_phase_storage_privacy(agent, SimpleNamespace())
+
+    assert not storage_path.exists()
 
 
 def _tier(trust, outcome):
@@ -520,3 +660,61 @@ async def test_a_cold_start_that_cannot_open_its_snapshot_does_not_start_empty(
     )
     with pytest.raises(crypto.SnapshotKeyError):
         await KestrelAgent._boot_phase_storage_privacy(agent, SimpleNamespace())
+
+
+class _UploadsApi:
+    """Lighthouse as a cold start sees it: an uploads listing and the gateway."""
+
+    def __init__(self, uploads, by_cid):
+        self.uploads, self.by_cid = uploads, by_cid
+
+    def __call__(self, *args, **kwargs):
+        return self
+
+    async def get_uploads(self):
+        return {"fileList": self.uploads}
+
+    async def download(self, cid, timeout=None, *, expected_bytes=None):
+        return self.by_cid[cid]
+
+    async def close(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_a_remote_manifest_read_at_cold_start_is_a_record(agent_db, tmp_path, monkeypatch):
+    """No local record, no snapshot in the listing: the manifest the uploads
+    API names is downloaded, and its word that the snapshot was sealed holds."""
+    manifest = {"agent_id": AGENT, "snapshot_cid": "QmSnap", "snapshot_encryption": crypto.SNAPSHOT_ENCRYPTION}
+    api = _UploadsApi(
+        [{"cid": "QmManifest", "fileName": f"kestrel_manifest__{AGENT}__20261207_120000.json",
+          "createdAt": "2026-12-07T12:00:00Z"}],
+        {"QmManifest": json.dumps(manifest).encode(), "QmSnap": agent_db.read_bytes()},
+    )
+    monkeypatch.setattr(lighthouse_rest, "LighthouseRestClient", api)
+    monkeypatch.delenv("LIGHTHOUSE_STATE_CID", raising=False)
+    _name_for_restore(monkeypatch, agent_db.read_bytes())
+    target = LighthouseTarget(api_key="unit-test-key", agent_id=AGENT, state_dir=tmp_path / "state")
+
+    await _refused(target, tmp_path / "restore" / "kestrel_prime.db")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["lighthouse", "sovereign_ipfs"])
+async def test_a_record_speaks_only_for_the_snapshot_it_names(where, agent_db, tmp_path, monkeypatch):
+    """An operator pointing restore at an older, unsealed snapshot by CID can
+    still restore it by naming it: the sealed record is about another CID."""
+    sent: list[bytes] = []
+    target = (_lighthouse if where == "lighthouse" else _ipfs)(tmp_path, monkeypatch, sent)
+    await target.sync_snapshot(agent_db)
+    assert targets.manifest_records_sealed(target._load_local_manifest())
+    legacy = agent_db.read_bytes()
+    sent[0] = target._build_snapshot_car(legacy)[0] if where == "lighthouse" else legacy
+    monkeypatch.setenv("LIGHTHOUSE_STATE_CID" if where == "lighthouse" else "SOVEREIGN_IPFS_CID", "QmOlder")
+    _name_for_restore(monkeypatch, legacy)
+    target = (_lighthouse if where == "lighthouse" else _ipfs)(tmp_path, monkeypatch, sent)
+
+    result = await target.restore_snapshot(tmp_path / "restored.db")
+
+    assert result.success is True
+    assert (tmp_path / "restored.db").read_bytes() == legacy
