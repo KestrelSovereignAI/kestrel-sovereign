@@ -18,12 +18,15 @@ session and ends that whole process group on every exit path.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -59,12 +62,91 @@ GROUP_REAP_SECONDS = 10.0
 _POLL_SECONDS = 0.02
 
 
+#: Signals whose default action ends this process without unwinding it, and
+#: which reach it as a member of a process group the child is no longer in:
+#: coreutils ``timeout`` sends SIGTERM to its whole group, and a closed
+#: terminal sends SIGHUP.
+PARENT_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+
+
 class ChildGroupSurvived(AssertionError):
-    """A process of the child's group was still alive after SIGKILL."""
+    """A process of the child's group was still alive after SIGKILL.
+
+    ``output`` is what the child wrote before its group was ended.
+    """
+
+    output = ""
 
 
-def _wait_without_reaping(child: subprocess.Popen, timeout: float) -> bool:
-    """Whether ``child`` exited within ``timeout``; it stays a zombie if so.
+class ParentSignalled(InterruptedError):
+    """This process received SIGTERM or SIGHUP while the child ran.
+
+    The child's group has been ended, and the handler this process had for
+    the signal ran after that and returned. ``signal`` is the signal's number.
+    """
+
+    def __init__(self, number: int) -> None:
+        super().__init__(
+            f"{signal.Signals(number).name} arrived while the child ran: its group "
+            "was ended, and this process's own handler for it then returned"
+        )
+        self.signal = number
+
+
+@contextmanager
+def _parent_signals_deferred() -> Iterator[list[int]]:
+    """Hold back SIGTERM and SIGHUP until the block has ended the child's group.
+
+    While the block runs, a signal in ``PARENT_SIGNALS`` is recorded, in the
+    yielded list, instead of acting on arrival. When the block exits, however
+    it exits, the previous handlers are restored and the first recorded
+    signal is raised again, so it does whatever it would have done (by
+    default, end this process), only after the cleanup rather than instead of
+    it. If its handler returns instead, ``ParentSignalled`` is raised: the
+    child was ended early, and no result of it is reported as its own.
+
+    A previous Python handler is deferred too, not left to run: one can end
+    this process without unwinding it, as ``resource_registry``'s does by
+    sending the signal again under the default handler.
+
+    The handler here records and does not raise: an exception raised from it
+    could land anywhere in the block, the cleanup included, and abort the
+    cleanup before its ``killpg``. The wait polls the list instead.
+
+    Not covered: a signal that is ignored (it ends nothing, so the child is
+    ended as usual), one whose handler was installed outside Python
+    (``signal.getsignal`` returns ``None`` and it cannot be put back), and
+    any call off the main thread, where handlers cannot be set. In the last
+    two, either signal can end this process and leave the child's group
+    running.
+    """
+    recorded: list[int] = []
+    if threading.current_thread() is not threading.main_thread():
+        yield recorded
+        return
+    previous = {}
+    for number in PARENT_SIGNALS:
+        handler = signal.getsignal(number)
+        if handler is not None and handler is not signal.SIG_IGN:
+            previous[number] = handler
+
+    def record(number: int, _frame: object) -> None:
+        recorded.append(number)
+
+    try:
+        for number in previous:
+            signal.signal(number, record)
+        yield recorded
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+        if recorded:
+            signal.raise_signal(recorded[0])  # runs a Python handler before returning
+            raise ParentSignalled(recorded[0])
+
+
+def _has_exited(child: subprocess.Popen) -> bool:
+    """Whether ``child`` has exited; it stays a zombie if so.
 
     The unreaped leader keeps its pid, which is the group's id, so the id
     cannot be handed to an unrelated process before the group is signalled.
@@ -77,17 +159,24 @@ def _wait_without_reaping(child: subprocess.Popen, timeout: float) -> bool:
     """
     if not hasattr(os, "waitid"):  # macOS before Python 3.13
         # Reaps the leader: the group id is not protected from reuse here.
-        try:
-            child.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            return False
-        return True
-    deadline = time.monotonic() + timeout
+        return child.poll() is not None
     flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+    return os.waitid(os.P_PID, child.pid, flags) is not None
+
+
+def _wait_without_reaping(
+    child: subprocess.Popen, timeout: float, signalled: list[int],
+) -> bool:
+    """Whether ``child`` exited within ``timeout`` and before a deferred signal.
+
+    It returns ``False`` as soon as ``signalled`` is not empty, so a signal
+    held back by ``_parent_signals_deferred`` ends the wait early.
+    """
+    deadline = time.monotonic() + timeout
     while True:
-        if os.waitid(os.P_PID, child.pid, flags) is not None:
+        if _has_exited(child):
             return True
-        if time.monotonic() >= deadline:
+        if signalled or time.monotonic() >= deadline:
             return False
         time.sleep(_POLL_SECONDS)
 
@@ -138,6 +227,11 @@ def _end_group(child: subprocess.Popen) -> None:
         time.sleep(_POLL_SECONDS)
 
 
+def _read_output(stream) -> str:
+    stream.seek(0)
+    return stream.read().decode("utf-8", errors="replace")
+
+
 def run_in_own_group(
     command: list[str],
     *,
@@ -153,15 +247,23 @@ def run_in_own_group(
     after ``timeout``, or any other exception. A descendant that starts its
     own session leaves the group and is not covered.
 
-    The cleanup runs in this process, as it unwinds. Because the child is in
-    its own session, nothing else ends it with its parent: a parent killed
-    without unwinding (SIGKILL, or pytest-timeout's ``thread`` method, which
-    calls ``os._exit``) leaves the child and its group running.
+    The cleanup runs in this process. Because the child is in its own
+    session, nothing else ends it with its parent, and a signal sent to the
+    parent's process group no longer reaches it. SIGINT raises
+    ``KeyboardInterrupt``, which unwinds through the cleanup. SIGTERM and
+    SIGHUP can end this process without unwinding, so while the child runs
+    they are held back until its group is gone and then raised again; if this
+    process outlives one, the call raises ``ParentSignalled``
+    (``_parent_signals_deferred``). That needs the main thread: called from
+    any other, either signal ends this process and leaves the child's group
+    running. So does any exit without unwinding: SIGKILL, or pytest-timeout's
+    ``thread`` method, which calls ``os._exit``.
 
     stdout and stderr are one stream, in ``stdout`` (``stderr`` is ``""``).
     They go to a file, not a pipe: a pipe is held open by every descendant,
     so reading it to its end waits for exactly the processes this must not
-    wait for. ``TimeoutExpired.output`` carries what was written.
+    wait for. ``TimeoutExpired.output`` and ``ChildGroupSurvived.output``
+    carry what was written.
     """
     if os.name != "posix":  # no sessions or process groups to signal
         completed = subprocess.run(
@@ -170,17 +272,21 @@ def run_in_own_group(
         )
         completed.stderr = ""
         return completed
-    with tempfile.TemporaryFile() as stream:
+    with _parent_signals_deferred() as signalled, tempfile.TemporaryFile() as stream:
         child = subprocess.Popen(
             command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
             stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
         )
         try:
-            exited = _wait_without_reaping(child, timeout)
+            exited = _wait_without_reaping(child, timeout, signalled)
         finally:
-            _end_group(child)
-        stream.seek(0)
-        output = stream.read().decode("utf-8", errors="replace")
+            try:
+                _end_group(child)
+            except ChildGroupSurvived as survived:
+                survived.output = _read_output(stream)
+                survived.add_note(f"output of the child:\n{survived.output}")
+                raise
+        output = _read_output(stream)
     if not exited:
         raise subprocess.TimeoutExpired(command, timeout, output=output)
     return subprocess.CompletedProcess(command, child.returncode, output, "")
