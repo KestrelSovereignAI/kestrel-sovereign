@@ -29,6 +29,11 @@ async def test_native_public_identity_and_callback_shell(configured, monkeypatch
         metadata = await client.get("/oauth/mcp/client-metadata.json")
         callback = await client.get("/oauth/mcp/callback?code=private-code&state=private-state&iss=private-issuer")
         assert metadata.status_code == callback.status_code == (200 if configured else 404)
+        scoped = await client.get("/oauth/mcp/callback/" + "a" * 64 + "?code=private-code")
+        assert scoped.status_code == callback.status_code
+        assert "private-code" not in scoped.text
+        if configured:
+            assert scoped.headers["cache-control"] == "no-store"
         if configured:
             assert metadata.json() == app.state.mcp_oauth_policy.client_document()
             assert metadata.json()["application_type"] == "web"
@@ -69,6 +74,7 @@ async def test_loopback_callback_requires_the_exact_local_peer_and_serves_no_cim
     transport = httpx2.ASGITransport(app=app, client=(peer, 12345) if peer is not None else None)
     async with httpx2.AsyncClient(transport=transport, base_url=origin, headers=headers) as client:
         assert (await client.get("/oauth/mcp/callback")).status_code == response
+        assert (await client.get("/oauth/mcp/callback/" + "a" * 64)).status_code == 404
         assert (await client.get("/oauth/mcp/client-metadata.json")).status_code == 404
 
 

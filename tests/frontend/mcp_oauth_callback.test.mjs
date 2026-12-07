@@ -4,14 +4,15 @@ import { completeCallback } from '../../kestrel_sovereign/static/js/mcp-oauth-ca
 
 const state = 'owned-state-with-at-least-sixteen-characters';
 const operationId = 'a'.repeat(43);
-function boundary({ query = `?state=${state}&code=private-code&iss=https://issuer.example`, hint = {
+function boundary({ query = `?state=${state}&code=private-code&iss=https://issuer.example`,
+    path = '/oauth/mcp/callback', hint = {
     agentPrefix: '/api/agent-routes/ZGlkOnRlc3Q6b3duZWQ', operationId, returnTo: '/',
 } } = {}) {
     const events = [];
     const nodes = { 'oauth-status': {}, 'oauth-return': { hidden: true } };
     const storage = new Map(hint ? [[`kestrel.mcp-oauth.${state}`, JSON.stringify(hint)]] : []);
     const browser = {
-        location: { search: query, pathname: '/oauth/mcp/callback' },
+        location: { search: query, pathname: path },
         history: { replaceState(_state, _title, url) { events.push(['strip', url]); } },
         sessionStorage: {
             getItem(key) { events.push(['read-hint']); return storage.get(key) ?? null; },
@@ -25,6 +26,16 @@ function boundary({ query = `?state=${state}&code=private-code&iss=https://issue
     };
     return { browser, events, nodes, storage, load };
 }
+
+test('an issuer-bound browser callback reports its actual path when the response omits iss', async () => {
+    const path = '/oauth/mcp/callback/' + 'a'.repeat(64);
+    const b = boundary({ path, query: `?state=${state}&code=private-code&issuer_callback_path=ignored` });
+    await completeCallback(b.browser, b.load);
+    assert.deepEqual(b.events[0], ['strip', path]);
+    assert.deepEqual(JSON.parse(b.events.at(-1)[2].body), {
+        state, code: 'private-code', issuer_callback_path: path,
+    });
+});
 
 test('strip query, consume routing hint, then import/authenticate and POST only once', async () => {
     const b = boundary();
@@ -49,6 +60,8 @@ for (const [name, options] of [
     ['duplicate state', { query: `?state=${state}&state=other&code=private-code&iss=https://issuer.example` }],
     ['ambiguous result', { query: `?state=${state}&code=private-code&error=private-error&iss=https://issuer.example` }],
     ['duplicate extension parameter', { query: `?state=${state}&code=private-code&iss=https://issuer.example&extension=a&extension=b` }],
+    ['missing issuer on shared callback', { query: `?state=${state}&code=private-code` }],
+    ['invalid issuer callback path', { path: '/oauth/mcp/callback/not-an-issuer-digest' }],
 ]) {
     test(`${name}: remove query and make no authenticated request`, async () => {
         const b = boundary(options);

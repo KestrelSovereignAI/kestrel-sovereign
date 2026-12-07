@@ -28,7 +28,12 @@ export function takeCallback(browser) {
     if ([...query.keys()].some(key => query.getAll(key).length !== 1)) {
         throw new Error('Invalid callback');
     }
-    const payload = { state, iss: one('iss') };
+    const path = browser.location.pathname;
+    const issuerCallback = /^\/oauth\/mcp\/callback\/[a-f0-9]{64}$/.test(path);
+    if (!issuerCallback && path !== '/oauth/mcp/callback') throw new Error('Invalid callback');
+    const payload = { state };
+    if (issuerCallback) payload.issuer_callback_path = path;
+    if (!issuerCallback || query.has('iss')) payload.iss = one('iss');
     payload[query.has('code') ? 'code' : 'error'] = one(query.has('code') ? 'code' : 'error');
     return { hint, payload };
 }

@@ -268,6 +268,7 @@ async def test_fresh_restore_request_reads_one_immutable_host_identity_and_budge
     assert result.json() == b.app.state.mcp_oauth_policy.model_dump(mode='json') | {
         'client_document': b.app.state.mcp_oauth_policy.client_document(),
         'supports_dynamic_registration': not loopback,
+        'supports_issuer_redirect': not loopback,
     }
     assert b.host._pending == {} and b.host._leases == set()
 
