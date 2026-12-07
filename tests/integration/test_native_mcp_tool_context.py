@@ -459,7 +459,7 @@ async def test_native_private_delivery_expires_without_abandoning_its_original_o
                 "Original bounded native result never reached physical body delivery; call "
                 + task_outcome(original))
             assert len(requests) == 1 and requests[0]._delivery_deadline == pytest.approx(
-                started + owner.policy.operation_seconds), (
+                started + owner.policy.operation_seconds, abs=1e-6), (
                 "Native private delivery is not bounded by the configured operation deadline")
             # Its body send stays blocked: only the configured operation deadline
             # can end the call (native private HTTP delivery must not ignore it).
