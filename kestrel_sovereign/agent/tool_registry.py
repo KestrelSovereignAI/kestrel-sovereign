@@ -340,9 +340,9 @@ class ToolRegistryMixin:
     # visual tools, need enough
     # headroom for the common model_agent + memory_feature exploration
     # path without immediately evicting the first explored
-    # feature. ``test_startup_promotion_stays_under_budget`` derives the
-    # promoted set from discovery and fails when this is outgrown.
-    MAX_DIRECT_TOOLS = 100
+    # feature. Leave room for the five Google Workspace MCP catalogs (63
+    # tools) alongside the standard startup set (60 tools).
+    MAX_DIRECT_TOOLS = 128
 
     # OpenAI (and most providers) cap function names at 64 chars matching
     # ``^[a-zA-Z0-9_-]+$``. A single over-length name rejects the entire tool
@@ -739,7 +739,12 @@ class ToolRegistryMixin:
             if registration.task_holds and registration.owner not in pinned}
         if binding.owner not in pinned:
             held_owners.add(binding.owner)
-        if sum(owner in held_owners for owner in self._tool_to_feature.values()) > max_held_tools:
+        tool_owners = self._tool_to_feature.values()
+        retained_tools = sum(owner in held_owners for owner in tool_owners)
+        pinned_tools = sum(owner in pinned for owner in tool_owners)
+        # The Task budget excludes pinned tools, but both consume registry slots.
+        if (retained_tools > max_held_tools or (binding.owner not in pinned
+                and retained_tools + pinned_tools >= self.MAX_DIRECT_TOOLS)):
             raise ResourceConflict('Task owner tools would exhaust registry headroom')
         hold = _TaskOwnerHold(self, binding.registration)
         binding.registration.task_holds.add(hold)

@@ -232,20 +232,43 @@ async def test_default_task_policy_retains_workspace_catalogs_and_preserves_head
     async def handler(value):
         return {'success': True}
 
+    owner.register_dynamic_tools('startup', [ProbeTool(f'startup{i}', handler) for i in range(60)], pin=True)
     workspace = {'gmail': 30, 'drive': 18, 'docs': 2, 'slides': 4, 'sheets': 9}
     bindings = [mount(owner, name, handler, count=size)[0] for name, size in workspace.items()]
     extra = mount(owner, 'another_catalog', handler, count=2)[0]
-    holds = [owner._acquire_task_owner_hold(binding, max_holds=policy.max_active,
-        max_held_tools=policy.max_held_tools) for binding in bindings]
+    assert all(binding.is_current for binding in bindings)
+    holds = []
     try:
+        for binding in bindings:
+            holds.append(owner._acquire_task_owner_hold(binding, max_holds=policy.max_active,
+                max_held_tools=policy.max_held_tools))
         with pytest.raises(ResourceConflict, match='registry headroom'):
             owner._acquire_task_owner_hold(extra, max_holds=policy.max_active,
                 max_held_tools=policy.max_held_tools)
         assert all(binding.is_current for binding in bindings)
         assert not extra.registration.task_holds
+        mount(owner, 'recent_catalog', handler, count=4)
+        assert all(binding.is_current for binding in bindings)
+        assert not extra.is_current
     finally:
         for hold in holds:
             owner._release_task_owner_hold(hold)
+
+
+async def test_task_owner_hold_counts_pinned_tools_against_registry_capacity(dispatch):
+    owner = dispatch
+    owner.MAX_DIRECT_TOOLS = 5
+
+    async def handler(value):
+        return {'success': True}
+
+    owner.register_dynamic_tools('startup', [ProbeTool(f'startup{i}', handler) for i in range(3)], pin=True)
+    first = mount(owner, 'first_catalog', handler, count=2)[0]
+    with pytest.raises(ResourceConflict, match='registry headroom'):
+        owner._acquire_task_owner_hold(first, max_holds=2, max_held_tools=4)
+    assert not first.registration.task_holds
+    replacement = mount(owner, 'replacement_catalog', handler, count=2)[0]
+    assert replacement.is_current and not first.is_current
 
 
 async def test_explicit_unmount_leaves_old_holds_inert_and_uncounted(dispatch):
