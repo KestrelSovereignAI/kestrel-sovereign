@@ -36,6 +36,7 @@ from tests.integration.test_native_mcp_publication import (
     publication as _publication,
 )
 from tests.shared.task_wait import task_outcome, unless_task_ends, until_tasks_end
+from tests.utils.virtual_clock import pinned_loop_clock
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
 assistant_agent = _assistant_agent
@@ -443,24 +444,34 @@ async def test_native_private_delivery_expires_without_abandoning_its_original_o
                 f"callers active: {[request.active for request in requests]}, "
                 f"registered callers: {len(owner._tool_callers)}, gate locked: {gate.locked()}")
 
-    original = asyncio.create_task(call(), name="bounded-native-delivery-call")
-    try:
-        # Actual body delivery itself, or the call ending without reaching it.
-        await unless_task_ends(entered.wait(), original, state=delivery_state,
-                               step="physical body delivery of the original bounded native result")
-        assert entered.is_set(), (
-            "Original bounded native result never reached physical body delivery; call "
-            + task_outcome(original))
-        # Its body send stays blocked: only the configured operation deadline
-        # can end the call (native private HTTP delivery must not ignore it).
-        await until_tasks_end((original,), state=delivery_state,
-                              step="the call ending at its configured operation deadline")
-        retired = len(requests) == 1 and not requests[0].active and not owner._tool_callers
-        unlocked = not gate.locked()
-        escaped = bool(delivered)
-    finally:
-        release.set()
-        results = await asyncio.gather(original, return_exceptions=True)
+    # The deadline is armed when disclosure is entered, before the durability
+    # gate, the grant lifetime and the grant check that precede the body send.
+    # The loop clock it reads stays pinned until the body is at the physical
+    # send, so host load cannot spend the deadline on the way there (#4344).
+    with pinned_loop_clock() as clock:
+        started = clock.time()
+        original = asyncio.create_task(call(), name="bounded-native-delivery-call")
+        try:
+            # Actual body delivery itself, or the call ending without reaching it.
+            await unless_task_ends(entered.wait(), original, state=delivery_state,
+                                   step="physical body delivery of the original bounded native result")
+            assert entered.is_set(), (
+                "Original bounded native result never reached physical body delivery; call "
+                + task_outcome(original))
+            assert len(requests) == 1 and requests[0]._delivery_deadline == pytest.approx(
+                started + owner.policy.operation_seconds), (
+                "Native private delivery is not bounded by the configured operation deadline")
+            # Its body send stays blocked: only the configured operation deadline
+            # can end the call (native private HTTP delivery must not ignore it).
+            clock.advance(owner.policy.operation_seconds)
+            await until_tasks_end((original,), state=delivery_state,
+                                  step="the call ending at its configured operation deadline")
+            retired = not requests[0].active and not owner._tool_callers
+            unlocked = not gate.locked()
+            escaped = bool(delivered)
+        finally:
+            release.set()
+            results = await asyncio.gather(original, return_exceptions=True)
     assert retired and unlocked, "Expired native delivery retained its original caller or privacy lease"
     assert not escaped, "Expired native memory bytes escaped the blocked physical send"
     assert isinstance(results[0], BaseException), "Expired native memory delivery reported successful completion"
