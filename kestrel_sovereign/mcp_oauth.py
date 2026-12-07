@@ -56,6 +56,20 @@ from kestrel_sovereign.security.private_delivery import AuthorizedCapabilityResp
 
 MCP_OAUTH_CALLBACK_PATH = "/oauth/mcp/callback"
 MCP_OAUTH_CLIENT_METADATA_PATH = "/oauth/mcp/client-metadata.json"
+_ISSUER_CALLBACK_PATH_PATTERN = MCP_OAUTH_CALLBACK_PATH + r"/[a-f0-9]{64}"
+
+
+def mcp_oauth_issuer_redirect_uri(redirect_uri: str, issuer: str) -> str:
+    """Derive a distinct RFC 9700 redirect from the exact verified issuer."""
+    redirect = urlsplit(_https_endpoint(redirect_uri))
+    if redirect.path != MCP_OAUTH_CALLBACK_PATH or redirect.query:
+        raise ValueError("MCP OAuth issuer redirects require the public callback URL")
+    digest = hashlib.sha256(_https_endpoint(issuer).encode("utf-8")).hexdigest()
+    return f"{redirect_uri}/{digest}"
+
+
+def is_mcp_oauth_issuer_callback(path: str) -> bool:
+    return re.fullmatch(_ISSUER_CALLBACK_PATH_PATTERN, path) is not None
 
 
 class MCPOAuthRegisteredClient(BaseModel):
@@ -255,6 +269,7 @@ class _PendingAuthorization:
     handle: object = field(default_factory=object)
     state_hash: bytes | None = None
     issuer: str | None = None
+    issuer_callback_path: str | None = None
     consumed: bool = False
     finished: bool = False
     withdrawn: bool = False
@@ -292,13 +307,17 @@ class MCPOAuthCallback(_StrictMessage):
     state: str = Field(min_length=16, max_length=1024, repr=False)
     code: str | None = Field(default=None, min_length=1, max_length=8192, repr=False)
     error: str | None = Field(default=None, min_length=1, max_length=128)
-    iss: str = Field(min_length=1, max_length=4096)
+    iss: str | None = Field(default=None, min_length=1, max_length=4096)
+    issuer_callback_path: str | None = Field(
+        default=None, pattern=f"^{_ISSUER_CALLBACK_PATH_PATTERN}$",
+    )
 
     @model_validator(mode="after")
     def one_callback_outcome(self):
         if (self.code is None) == (self.error is None):
             raise ValueError("MCP OAuth callback requires one code or denial")
-        _https_endpoint(self.iss)
+        if self.iss is not None:
+            _https_endpoint(self.iss)
         return self
 
 
@@ -338,6 +357,7 @@ class _DynamicClientRegistration(_StrictMessage):
 
     client_id: str = Field(min_length=1, max_length=512, pattern=r"^[!-~]+$")
     endpoint: str = Field(min_length=1, max_length=4096)
+    issuer_redirect: bool = False
 
 
 class _AuthorizationStarted(_StrictMessage):
@@ -933,6 +953,7 @@ class MCPOAuthHost:
         return self._policy.model_dump(mode="json") | {
             "client_document": self._policy.client_document(),
             "supports_dynamic_registration": not self._policy.loopback_registered_only,
+            "supports_issuer_redirect": not self._policy.loopback_registered_only,
         }
 
     def withdraw(self) -> None:
@@ -1057,7 +1078,9 @@ class MCPOAuthHost:
             raise MCPOAuthRequestError(409, "mcp_oauth_operation_not_ready")
         return pending
 
-    def _validate_started(self, value: _AuthorizationStarted, request: MCPOAuthAuthorizationRequest) -> None:
+    def _validate_started(
+        self, value: _AuthorizationStarted, request: MCPOAuthAuthorizationRequest,
+    ) -> str | None:
         _https_endpoint(value.issuer)
         _https_endpoint(value.resource)
         _https_endpoint(value.authorization_url)
@@ -1069,6 +1092,8 @@ class MCPOAuthHost:
             raise ValueError("MCP OAuth authorization URL cannot contain a client secret")
         registration = self._policy.registered_client(request.server_url)
         client_id = self._policy.client_id
+        redirect_uri = self._policy.redirect_uri
+        issuer_callback_path = None
         dynamic = value.dynamic_registration
         if dynamic is not None:
             endpoint = _https_endpoint(dynamic.endpoint)
@@ -1078,12 +1103,15 @@ class MCPOAuthHost:
                     or endpoint == parsed._replace(query="").geturl()):
                 raise ValueError("MCP OAuth authorization changed its dynamic registration binding")
             client_id = dynamic.client_id
+            if dynamic.issuer_redirect:
+                redirect_uri = mcp_oauth_issuer_redirect_uri(redirect_uri, value.issuer)
+                issuer_callback_path = urlsplit(redirect_uri).path
         if registration is not None:
             if (value.resource != request.server_url or value.issuer != registration.issuer
                     or parsed._replace(query="").geturl() != registration.authorization_endpoint):
                 raise ValueError("MCP OAuth authorization changed its registered server binding")
             client_id = registration.client_id
-        expected = {"client_id": client_id, "redirect_uri": self._policy.redirect_uri,
+        expected = {"client_id": client_id, "redirect_uri": redirect_uri,
             "response_type": "code", "code_challenge_method": "S256", "state": value.state,
             "resource": value.resource}
         if registration is not None and not registration.resource_parameter:
@@ -1098,6 +1126,7 @@ class MCPOAuthHost:
                 or len(query.get("code_challenge", [])) != 1
                 or re.fullmatch(r"[A-Za-z0-9_-]{43}", query["code_challenge"][0]) is None):
             raise ValueError("MCP OAuth authorization changed its scope or PKCE binding")
+        return issuer_callback_path
 
     async def _begin(self, context, check, value: MCPOAuthAuthorizationRequest):
         if self._policy.loopback_registered_only and self._policy.registered_client(value.server_url) is None:
@@ -1138,7 +1167,7 @@ class MCPOAuthHost:
             if isinstance(started, _AuthorizationNeedsScopeApproval):
                 raise MCPOAuthRequestError(409, "mcp_oauth_additional_scope_approval_required")
             try:
-                self._validate_started(started, value)
+                pending.issuer_callback_path = self._validate_started(started, value)
             except ValueError:
                 raise MCPOAuthRuntimeError("invalid MCP OAuth feature authorization binding") from None
             pending.state_hash = hashlib.sha256(started.state.encode("utf-8")).digest()
@@ -1158,7 +1187,11 @@ class MCPOAuthHost:
         if not hmac.compare_digest(pending.state_hash, hashlib.sha256(value.state.encode("utf-8")).digest()):
             await self._retire_pending(identifier, pending)
             raise MCPOAuthRequestError(400, "mcp_oauth_state_mismatch")
-        if value.iss != pending.issuer:
+        if value.issuer_callback_path != pending.issuer_callback_path:
+            await self._retire_pending(identifier, pending)
+            raise MCPOAuthRequestError(400, "mcp_oauth_callback_redirect_mismatch")
+        if ((value.iss is not None or pending.issuer_callback_path is None)
+                and value.iss != pending.issuer):
             await self._retire_pending(identifier, pending)
             raise MCPOAuthRequestError(400, "mcp_oauth_callback_issuer_mismatch")
         pending.consumed = True
@@ -1166,7 +1199,9 @@ class MCPOAuthHost:
         try:
             check()
             self._reader.get().feature_acted = True
-            raw = await self._runtime.complete(pending.handle, context, check, value.model_dump(mode="json"))
+            raw = await self._runtime.complete(
+                pending.handle, context, check, value.model_dump(mode="json", exclude_none=True),
+            )
             status = _runtime_message(MCPOAuthConnectionStatus, raw)
             check()
             pending.finished = True

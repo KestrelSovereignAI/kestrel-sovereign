@@ -7,6 +7,7 @@ from kestrel_sovereign.mcp_oauth import (
     MCP_OAUTH_CALLBACK_PATH,
     MCP_OAUTH_CLIENT_METADATA_PATH,
     MCPOAuthHostPolicy,
+    is_mcp_oauth_issuer_callback,
 )
 from kestrel_sovereign.security.browser_shell import OAUTH_BROWSER_HEADERS
 
@@ -37,4 +38,12 @@ async def client_metadata(request: Request):
 @router.get(MCP_OAUTH_CALLBACK_PATH, response_class=HTMLResponse)
 async def callback_page(request: Request):
     _policy(request)
+    return HTMLResponse(_CALLBACK_HTML, headers=OAUTH_BROWSER_HEADERS)
+
+
+@router.get(MCP_OAUTH_CALLBACK_PATH + "/{issuer_digest}", response_class=HTMLResponse)
+async def issuer_callback_page(request: Request):
+    policy = _policy(request)
+    if policy.loopback_registered_only or not is_mcp_oauth_issuer_callback(request.url.path):
+        raise HTTPException(status_code=404, detail="mcp_oauth_unconfigured")
     return HTMLResponse(_CALLBACK_HTML, headers=OAUTH_BROWSER_HEADERS)

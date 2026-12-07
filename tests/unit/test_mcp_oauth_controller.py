@@ -16,7 +16,7 @@ import pytest
 import pytest_asyncio
 
 from kestrel_sovereign.endpoints.auth_oauth import _create_jwt
-from kestrel_sovereign.mcp_oauth import MCPOAuthHostPolicy
+from kestrel_sovereign.mcp_oauth import MCPOAuthHostPolicy, mcp_oauth_issuer_redirect_uri
 from kestrel_sovereign.security.capability_authority import HostCapabilityAccessDenied
 from tests.unit.test_mcp_oauth_host import ALICE, API_KEY, oauth_boundary as oauth_boundary
 
@@ -310,6 +310,62 @@ async def test_foreign_issuer_retires_original_operation_before_feature_io(contr
     assert response.json()["error"]["code"] == "mcp_oauth_callback_issuer_mismatch"
     assert [call[0] for call in b.runtime.calls] == ["begin"]
     assert identifier not in b.host._pending and len(b.runtime.retired) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("change", "status", "error"), [
+    ("valid", 200, None),
+    ("valid_with_iss", 200, None),
+    ("missing_path", 400, "mcp_oauth_callback_redirect_mismatch"),
+    ("foreign_path", 400, "mcp_oauth_callback_redirect_mismatch"),
+    ("foreign_iss", 400, "mcp_oauth_callback_issuer_mismatch"),
+    ("shared_missing_iss", 400, "mcp_oauth_callback_issuer_mismatch"),
+    ("wrong_redirect_at_begin", 500, "mcp_oauth_service_error"),
+])
+async def test_issuer_redirect_controls_callback_without_iss(controller, change, status, error):
+    b = controller
+    issuer = "https://issuer.example"
+    scoped_uri = mcp_oauth_issuer_redirect_uri(b.app.state.mcp_oauth_policy.redirect_uri, issuer)
+    path = urlsplit(scoped_uri).path
+
+    def registered(value):
+        url = urlsplit(value["authorization_url"])
+        fields = parse_qs(url.query)
+        fields["client_id"] = ["owned-dynamic-client"]
+        if change != "wrong_redirect_at_begin":
+            fields["redirect_uri"] = [scoped_uri]
+        return value | {
+            "authorization_url": url._replace(query=urlencode(fields, doseq=True)).geturl(),
+            "dynamic_registration": {
+                "client_id": "owned-dynamic-client", "endpoint": issuer + "/register", "issuer_redirect": True,
+            },
+        }
+
+    if change != "shared_missing_iss":
+        b.runtime.modify_binding = registered
+    started = await begin(b)
+    if change == "wrong_redirect_at_begin":
+        assert started.status_code == status
+        assert started.json()["error"]["code"] == error
+    else:
+        assert started.status_code == 200
+        payload = callback_body(b)
+        del payload["iss"]
+        if change not in {"missing_path", "shared_missing_iss"}:
+            payload["issuer_callback_path"] = (
+                path if change != "foreign_path" else "/oauth/mcp/callback/" + "f" * 64
+            )
+        if change in {"valid_with_iss", "foreign_iss"}:
+            payload["iss"] = issuer if change == "valid_with_iss" else issuer + "/"
+        identifier = started.json()["operation_id"]
+        result = await b.client.post(f"/api/mcp/oauth/authorizations/{identifier}/callback",
+            headers={"X-API-Key": API_KEY}, json=payload)
+        assert result.status_code == status, result.text
+        if error:
+            assert result.json()["error"]["code"] == error
+    assert [call[0] for call in b.runtime.calls] == (["begin"] if error else ["begin", "complete"])
+    if error:
+        assert not b.host._pending and len(b.runtime.retired) == 1
 
 
 @pytest.mark.asyncio

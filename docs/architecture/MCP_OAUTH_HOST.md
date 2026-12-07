@@ -63,6 +63,15 @@ agent's authenticated API. The API client supplies the actual credential lane
 and cookie CSRF protection. No hint means no API request. Failures never display
 callback parameters or upstream exceptions and never replay completion.
 
+The shared callback requires an authorization response issuer. A dynamically
+registered client can instead use a distinct `/oauth/mcp/callback/{sha256}`
+path when the issuer does not advertise response issuer support. The path is
+derived from the exact issuer string and registered with the authorization
+server. The callback module reports the path it actually loaded. Core checks
+that path against the pending operation before permitting any token exchange.
+Any supplied response issuer must still match. See
+[RFC 9700](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.4.2.2).
+
 The feature panel must store `sessionStorage["kestrel.mcp-oauth." + state]` with
 `{agentPrefix, operationId, returnTo: "/"}` before same-tab navigation. Prefer
 the canonical `/api/agent-routes/{base64url}` prefix for arbitrary agent names.
@@ -94,12 +103,13 @@ async def close_authorizations(): ...
 def withdraw_authorizations(): ...  # synchronous, returns None
 ```
 
-`identity` contains the host policy fields, `client_document` and
-`supports_dynamic_registration`. The capability is false for registered-only
+`identity` contains the host policy fields, `client_document`,
+`supports_dynamic_registration` and `supports_issuer_redirect`. Both flags are false for registered-only
 loopback hosts. `begin` returns `{handle, authorization_url, state, issuer,
 resource, scopes}` for prepared consent. When the feature has obtained a public
 client ID from the issuer for this attempt, it includes a
-`dynamic_registration` receipt with `{client_id, endpoint}`. Core checks the
+`dynamic_registration` receipt with `{client_id, endpoint}` and an optional
+`issuer_redirect` boolean. Core checks the
 receipt against the issuer origin and consent URL. The exact host callback,
 approved scopes, state and S256 requirements also apply to that URL.
 

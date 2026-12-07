@@ -4522,7 +4522,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan, telemetry=fastapi_telemetry_config())
 from kestrel_sovereign.security.request_auth import RequestAuthenticationService
 
-from kestrel_sovereign.mcp_oauth import MCPOAuthHostPolicy
+from kestrel_sovereign.mcp_oauth import MCPOAuthHostPolicy, is_mcp_oauth_issuer_callback
 
 app.state.mcp_oauth_policy = MCPOAuthHostPolicy.from_environment(os.environ)
 app.state.request_authentication = RequestAuthenticationService(
@@ -4923,7 +4923,7 @@ async def auth_middleware(request: Request, call_next):
             return api_error_response(status_code=404, code="not_found", message="Not found")
         request.state.caller = CallerContext.mcp_transport()
         return await call_next(request)
-    if request.url.path in public_paths:
+    if request.url.path in public_paths or is_mcp_oauth_issuer_callback(request.url.path):
         return await call_next(request)
     if request.url.path in auth_paths:
         if transport_only_process:
