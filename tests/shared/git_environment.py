@@ -15,8 +15,16 @@ fixture of any scope or a module import finds its repository from its working
 directory. A test that needs one of these variables sets it itself, with
 ``monkeypatch.setenv`` or in the ``env`` it passes to the child.
 
-Not covered: a variable a test sets, and a git child given an explicit ``env``
-built from somewhere other than ``os.environ``.
+Config injected through the environment (``GIT_CONFIG_COUNT`` and its
+``GIT_CONFIG_KEY_<n>`` / ``GIT_CONFIG_VALUE_<n>`` pairs, ``GIT_CONFIG_PARAMETERS``)
+goes too, because it can set ``core.worktree``. ``GIT_CONFIG_GLOBAL``,
+``GIT_CONFIG_SYSTEM`` and ``GIT_CONFIG_NOSYSTEM`` stay: see
+``CONFIG_FILE_SELECTORS``.
+
+Not covered: a variable a test sets, a git child given an explicit ``env``
+built from somewhere other than ``os.environ``, and a session that relies on
+injected config such as ``safe.directory`` through ``GIT_CONFIG_COUNT``, which
+the scrub removes.
 """
 
 from __future__ import annotations
@@ -45,16 +53,29 @@ REPOSITORY_VARIABLES = frozenset({
     "GIT_WORK_TREE",
 })
 
-#: Every ``GIT_CONFIG*`` variable: the ``GIT_CONFIG_KEY_<n>`` /
-#: ``GIT_CONFIG_VALUE_<n>`` pairs can set ``core.worktree`` as a config file
-#: would, and ``GIT_CONFIG_GLOBAL`` / ``GIT_CONFIG_SYSTEM`` name the files a
-#: ``git config --global`` or ``--system`` in a test would write.
-CONFIG_PREFIX = "GIT_CONFIG"
+#: The ``GIT_CONFIG_KEY_<n>`` / ``GIT_CONFIG_VALUE_<n>`` pairs that
+#: ``GIT_CONFIG_COUNT`` (above) counts. They can set ``core.worktree`` as a
+#: config file would, and git's list above names only the count.
+INJECTED_CONFIG_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+
+#: Deliberately NOT scrubbed, and not in git's list either. These choose which
+#: global and system config files git reads and writes; they do not name a
+#: repository. A session that sets ``GIT_CONFIG_GLOBAL=/dev/null`` is isolating
+#: its git from the operator's ``~/.gitconfig``, and ``HOME`` is not redirected
+#: for tests, so removing the variable would point a test's git, and any
+#: ``git config --global`` it runs, at the operator's real file.
+CONFIG_FILE_SELECTORS = frozenset({
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_SYSTEM",
+})
 
 
 def is_scrubbed(name: str) -> bool:
     """Whether ``name`` is a variable the test process must not inherit."""
-    return name in REPOSITORY_VARIABLES or name.startswith(CONFIG_PREFIX)
+    return name in REPOSITORY_VARIABLES or name.startswith(
+        INJECTED_CONFIG_PREFIXES
+    )
 
 
 def scrub_git_environment(

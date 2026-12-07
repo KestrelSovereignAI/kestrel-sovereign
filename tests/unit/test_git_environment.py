@@ -7,6 +7,7 @@ import sys
 
 from tests.shared.child_pytest import PROJECT_ROOT, child_pytest_env
 from tests.shared.git_environment import (
+    CONFIG_FILE_SELECTORS,
     REPOSITORY_VARIABLES,
     is_scrubbed,
     scrub_git_environment,
@@ -80,13 +81,15 @@ def test_this_process_has_no_git_location_variable():
 def test_the_scrub_removes_location_and_config_variables_only():
     environment = {name: "x" for name in REPOSITORY_VARIABLES}
     environment.update({
-        "GIT_CONFIG_GLOBAL": "/operator/gitconfig",
-        "GIT_CONFIG_SYSTEM": "/dev/null",
-        "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_KEY_0": "core.worktree",
         "GIT_CONFIG_VALUE_0": "/elsewhere",
+        "GIT_CONFIG_KEY_12": "safe.directory",
+        "GIT_CONFIG_VALUE_12": "*",
     })
     kept = {
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_ASKPASS": "/bin/true",
         "GIT_AUTHOR_NAME": "A Tester",
@@ -100,6 +103,25 @@ def test_the_scrub_removes_location_and_config_variables_only():
     assert scrub_git_environment(environment) == expected
     assert environment == kept
     assert scrub_git_environment(environment) == []
+
+
+def test_the_scrub_keeps_the_sessions_config_file_isolation():
+    """``GIT_CONFIG_GLOBAL=/dev/null`` keeps git off the operator's config.
+
+    ``HOME`` is not redirected for tests, so without the variable a test's git
+    reads ``~/.gitconfig`` and a ``git config --global`` writes it.
+    """
+    environment = {
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    isolation = dict(environment)
+
+    assert CONFIG_FILE_SELECTORS == set(isolation)
+    assert [name for name in isolation if is_scrubbed(name)] == []
+    assert scrub_git_environment(environment) == []
+    assert environment == isolation
 
 
 def test_the_scrubbed_names_cover_gits_own_repository_variables():
