@@ -569,9 +569,79 @@ async def test_a_tick_that_loses_the_race_to_retirement_neither_fails_it_nor_wri
         await close_input_dispatcher(agent, dispatcher)
 
 
+class OwnerWritesHeld:
+    """Hold this owner's heartbeat writes so a backend closes under none (#4363).
+
+    ``SQLiteBackend.close`` joins a renewal on renewal's own connection, but
+    it interrupts a transaction on the shared connection rather than waiting
+    for it. A heartbeat's maintenance writes there, so a close that lands
+    between one of its writes and its COMMIT leaves that commit's outcome
+    unknown, and the dispatcher rightly raises it at shutdown. That is a
+    different case from a renewal that meets a closed connection.
+
+    While held, a renewal waits before its write and a heartbeat waits
+    between its renewal and its maintenance; entering waits for the renewal
+    writes and the maintenance already past those points to end. Renewals
+    held here run on release, against whatever the backend then is.
+    """
+
+    def __init__(self, dispatcher, monkeypatch):
+        self._released = asyncio.Event()
+        self._released.set()
+        self._heartbeats = set()
+        self._writing = set()
+        store = dispatcher._durable_store
+        renew_row = store.retain_unretired_runtime_owner
+        renew = dispatcher._renew_runtime_owner
+        heartbeat = dispatcher._heartbeat_runtime_owner
+
+        async def gated_renewal_write(**kwargs):
+            await self._released.wait()
+            token = object()
+            self._writing.add(token)
+            try:
+                return await renew_row(**kwargs)
+            finally:
+                self._writing.discard(token)
+
+        async def renewal_then_gate(*args, **kwargs):
+            await renew(*args, **kwargs)
+            task = asyncio.current_task()
+            if task in self._heartbeats:
+                await self._released.wait()
+                # Nothing awaits between the gate and this mark.
+                self._writing.add(task)
+
+        async def tracked_heartbeat(*args, **kwargs):
+            task = asyncio.current_task()
+            self._heartbeats.add(task)
+            try:
+                return await heartbeat(*args, **kwargs)
+            finally:
+                self._heartbeats.discard(task)
+                self._writing.discard(task)
+
+        monkeypatch.setattr(store, "retain_unretired_runtime_owner", gated_renewal_write)
+        monkeypatch.setattr(dispatcher, "_renew_runtime_owner", renewal_then_gate)
+        monkeypatch.setattr(dispatcher, "_heartbeat_runtime_owner", tracked_heartbeat)
+
+    async def __aenter__(self):
+        self._released.clear()
+        try:
+            async with asyncio.timeout(10):
+                while self._writing:
+                    await asyncio.sleep(0.005)
+        except BaseException:
+            self._released.set()
+            raise
+
+    async def __aexit__(self, *exc_info):
+        self._released.set()
+
+
 @pytest.mark.parametrize("native_a2a_backend_factory", ["sqlite"], indirect=True)
 async def test_an_owner_whose_renewal_keeps_failing_is_reported_loudly_once(
-    manager, native_a2a_backend_factory, caplog  # noqa: F811 - the imported fixture
+    manager, native_a2a_backend_factory, caplog, monkeypatch  # noqa: F811 - the imported fixture
 ):
     """Operator P3 on PR #4050: an unretired owner whose backend has closed
     fails to renew on every tick, and each failure was logged at ERROR, twice
@@ -583,6 +653,16 @@ async def test_an_owner_whose_renewal_keeps_failing_is_reported_loudly_once(
     agent, dispatcher, _ = await input_dispatcher(manager)
     backend = dispatcher._durable_store.backend
     loop = asyncio.get_running_loop()
+    writes_held = OwnerWritesHeld(dispatcher, monkeypatch)
+
+    async def close_under_no_owner_write():
+        """Close the backend between this owner's writes (#4363): the renewal
+        that follows meets a closed connection, and no commit meets one."""
+        async with writes_held:
+            assert not backend._in_transaction, (
+                "something other than this owner's heartbeat is writing"
+            )
+            await backend.close()
 
     async def failures_reach(count):
         deadline = loop.time() + 15
@@ -599,7 +679,7 @@ async def test_an_owner_whose_renewal_keeps_failing_is_reported_loudly_once(
     try:
         with caplog.at_level(logging.DEBUG, logger="kestrel_sovereign.signals.dispatcher"):
             assert dispatcher.runtime_owner_renewal_failure_count == 0
-            await backend.close()
+            await close_under_no_owner_write()
             await failures_reach(3)
             assert reports("runtime-owner renewal failed").count(logging.ERROR) == 1
             assert len(reports("runtime-owner renewal failed")) >= 3
@@ -612,7 +692,7 @@ async def test_an_owner_whose_renewal_keeps_failing_is_reported_loudly_once(
                 await asyncio.sleep(0.02)
             recovered = dispatcher.runtime_owner_renewal_failure_count
             caplog.clear()
-            await backend.close()
+            await close_under_no_owner_write()
             await failures_reach(recovered + 2)
             assert reports("runtime-owner renewal failed").count(logging.ERROR) == 1
     finally:
