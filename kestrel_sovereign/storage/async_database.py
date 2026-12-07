@@ -5038,6 +5038,19 @@ class AsyncDatabase:
         )
         return backend_pending is True or factory_pending
 
+    def add_connection_retirement_callback(
+        self, callback: Callable[[], None]
+    ) -> bool:
+        """Call ``callback()`` as the backend's retiring connections retire.
+
+        Delegates to the backend's own hook (only SQLite has one, #4328) and
+        returns False, never calling it, when the backend has none or nothing
+        is retiring there. SQLAlchemy engine retirement has no hook; a caller
+        that needs the whole fact re-reads ``connection_retirement_pending``.
+        """
+        add = getattr(self._backend, "add_connection_retirement_callback", None)
+        return callable(add) and add(callback) is True
+
     @property
     def cancellation_cleanup_pending(self) -> bool:
         """Whether work a cancelled caller abandoned may still be running.

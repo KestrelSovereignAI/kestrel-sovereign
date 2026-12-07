@@ -733,7 +733,9 @@ async def _run_shell(
             failures.append(reporting_failure)
             raise
         finally:
-            await complete_bound_agent_shutdown(agent, hold_context, prior_errors=failures)
+            await complete_bound_agent_shutdown(
+                agent, hold_context, prior_errors=failures, report=print,
+            )
 
     return 0
 

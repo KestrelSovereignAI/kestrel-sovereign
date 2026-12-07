@@ -3154,6 +3154,23 @@ async def _shutdown_server_agents(
             if callable(arm_remote_work_deadline):
                 arm_remote_work_deadline(remote_work_deadline)
             await owned_manager.shutdown_all()
+            retiring = getattr(owned_manager, "storage_retirement_pending", None)
+            if callable(retiring) and retiring() is True:
+                # An agent's storage is still retiring, so its releases are
+                # held: keep this manager, which owns them. A new lifespan is
+                # refused until its sweep finds them done (#4328).
+                kept = list(
+                    getattr(app.state, "agent_managers_retiring_storage", None) or ()
+                )
+                if all(known is not owned_manager for known in kept):
+                    kept.append(owned_manager)
+                app.state.agent_managers_retiring_storage = kept
+                logger.warning(
+                    "Agents shut down, but agent storage is still retiring; "
+                    "the agent manager is kept until it has: %s",
+                    owned_manager.storage_retirement_holds(),
+                )
+                continue
             if getattr(app.state, "agent_manager", None) is owned_manager:
                 app.state.agent_manager = None
             if (
@@ -3179,10 +3196,32 @@ async def _shutdown_server_agents(
                 failures.append(error)
             else:
                 if completed and getattr(app.state, attribute, None) is agent:
+                    _keep_retiring_agent_storage(app, agent)
                     setattr(app.state, attribute, None)
     terminal = execution_observation_error(*failures)
     if terminal is not None:
         raise terminal
+
+
+def _keep_retiring_agent_storage(app: FastAPI, agent) -> None:
+    """Keep a stopped standalone agent's storage handle, never the agent.
+
+    Its shutdown completes DEGRADED while the worker its storage close left
+    may still be in the native close. A new lifespan would open the same
+    databases, so it is refused until the handle reads retired (#4328).
+    """
+    from kestrel_sovereign.storage.retirement import agent_storage_retirement_handle
+
+    handle = agent_storage_retirement_handle(agent)
+    if handle is None or not handle.pending:
+        return
+    kept = list(getattr(app.state, "agent_storage_retiring", None) or ())
+    kept.append(handle)
+    app.state.agent_storage_retiring = kept
+    logger.warning(
+        "Agent shut down, but its storage is still retiring; a new lifespan "
+        "is refused until it has"
+    )
 
 
 def _split_lifecycle_cancellation(
@@ -3198,6 +3237,19 @@ def _split_lifecycle_cancellation(
         cancellation, remaining = failure.split(asyncio.CancelledError)
         return cancellation is not None, remaining
     return False, failure
+
+
+def _startup_rollback_retired(manager) -> bool:
+    """Whether a rolled-back startup's manager may be dropped.
+
+    Not while it still publishes an agent, nor while it holds releases for an
+    agent whose storage is still retiring: the outer teardown keeps it, as it
+    would any other unretired resource (#4328).
+    """
+    retiring = getattr(manager, "storage_retirement_pending", None)
+    return not manager.list_agents() and not (
+        callable(retiring) and retiring() is True
+    )
 
 
 async def _rollback_startup_agent_manager(
@@ -3354,13 +3406,67 @@ def _lifespan_shutdown_phase_resources(app: FastAPI, name: str | None = None) ->
     return tuple(original)
 
 
+async def _release_retired_agent_storage(app: FastAPI) -> None:
+    """Let go of what a teardown kept for retiring agent storage (#4328).
+
+    Each kept agent manager finishes the releases it held and joins them;
+    its terminal drain raises any it retains that failed. One whose storage
+    has all retired, with nothing held and nothing failed, is let go. Any
+    other stays, as does a standalone agent's storage handle that still reads
+    retiring, and :func:`_require_retired_server_resources` refuses the new
+    lifespan. A failure is raised as that refusal's cause. This never waits
+    for a retirement.
+    """
+    kept = list(getattr(app.state, "agent_managers_retiring_storage", None) or ())
+    still_retiring = []
+    failure = None
+    try:
+        while kept:
+            manager = kept[0]
+            try:
+                pending = await manager.finish_storage_retirement_holds()
+            except Exception as error:
+                pending, failure = True, failure or error
+            kept.pop(0)
+            if pending:
+                still_retiring.append(manager)
+                continue
+            for attribute in ("agent_manager", "startup_cleanup_agent_manager"):
+                if getattr(app.state, attribute, None) is manager:
+                    setattr(app.state, attribute, None)
+    finally:
+        app.state.agent_managers_retiring_storage = [*still_retiring, *kept]
+    app.state.agent_storage_retiring = [
+        handle
+        for handle in getattr(app.state, "agent_storage_retiring", None) or ()
+        if handle.pending
+    ]
+    if failure is not None:
+        raise RuntimeError(
+            "previous server lifecycle resources must retire before restart: "
+            "a release held until agent storage retired failed"
+        ) from failure
+
+
 def _require_retired_server_resources(app: FastAPI) -> None:
     """Reject a new lifespan BEFORE any old ownership field can be reset."""
     previous = execution_finite_error(
         getattr(app.state, "_lifespan_teardown_error", None),
         getattr(app.state, "phoenix_proxy_close_error", None), retain_originals=True,
     )
-    if _lifespan_shutdown_phase_resources(app) or previous is not None:
+    # A stopped agent whose storage is still retiring, or a manager holding
+    # releases for one: a new lifespan would reopen those databases (#4328).
+    retiring_storage = bool(
+        getattr(app.state, "agent_managers_retiring_storage", None)
+    ) or any(
+        handle.pending
+        for handle in getattr(app.state, "agent_storage_retiring", None) or ()
+    )
+    if (
+        _lifespan_shutdown_phase_resources(app)
+        or previous is not None
+        or retiring_storage
+    ):
         raise RuntimeError(
             "previous server lifecycle resources must retire before restart"
         ) from previous
@@ -4100,7 +4206,7 @@ async def _lifespan_startup(app: FastAPI):
                     rollback_cancelled = await _rollback_startup_agent_manager(manager, original_failure=e)
                 except BaseException as error:
                     rollback_failure = error
-                rollback_complete = not manager.list_agents()
+                rollback_complete = _startup_rollback_retired(manager)
             terminal = execution_finite_error(
                 e, rollback_failure, retain_originals=True,
                 isolate_control_originals=True,
@@ -4511,6 +4617,7 @@ async def lifespan(app: FastAPI):
     """Manage startup and cancellation-safe teardown for the server."""
     # Rejected entry must not install another teardown owner over resources
     # still owned by a previous lifecycle. Recovery drains them explicitly.
+    await _release_retired_agent_storage(app)
     _require_retired_server_resources(app)
     # Outermost, so a stall during startup or teardown is named too (#3806).
     with event_loop_stall_watchdog():

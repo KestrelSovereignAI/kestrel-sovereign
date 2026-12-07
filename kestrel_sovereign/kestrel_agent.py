@@ -9,7 +9,6 @@ import os
 import re
 import sys
 import time
-import weakref
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
 from functools import partial
@@ -2090,12 +2089,6 @@ class KestrelAgent(
         # Whether any shutdown so far, or a tail step one retained, left the
         # durable cleanup degraded. Every later shutdown reports it (#4000).
         self._durable_cleanup_degraded = False
-        # How each retained tail step that ended in a close overrun was
-        # classified, once: True when recorded as degraded cleanup, False when
-        # it is raised. Every observer of that step gets the same result.
-        self._retained_tail_close_overruns: "weakref.WeakKeyDictionary[asyncio.Task, bool]" = (
-            weakref.WeakKeyDictionary()
-        )
 
         # Cancellation tracking for stop button functionality
         self._current_request_id: Optional[str] = None
@@ -9997,42 +9990,33 @@ Expected Duration: {expected_duration}
             else lifecycle if lifecycle is not None else background
         )
 
-    def _primary_storage_retirement_pending(self) -> bool:
-        """Whether primary storage still owns an unretired connection (#4000).
+    def storage_retirement_handle(self):
+        """This agent's primary database, to ask whether it has retired (#4328).
 
-        Read live from the primary database: an overrunning close leaves its
-        worker, or a SQLAlchemy engine's, running until it exits. Only an
-        explicit ``False`` from that database counts as retired. Primary
-        storage, its database or the property being missing cannot confirm
-        a retirement, so it reads as pending and the overrun is raised as
-        on main (#4000, fail closed).
+        A lifecycle owner keeps the returned handle, not the agent, and asks it
+        at each irreversible release. None when no storage was opened.
         """
-        storage = vars(self).get("_raw_storage")
-        database = getattr(storage, "db", None)
-        return getattr(database, "connection_retirement_pending", None) is not False
+        from kestrel_sovereign.storage.retirement import (
+            agent_storage_retirement_handle,
+        )
+
+        return agent_storage_retirement_handle(self)
 
     def _record_retained_tail_close_overrun(self, owner, outcome) -> bool:
         """Classify a retained tail step that ended in a close overrun (#4000).
 
         ``owner`` is a durable tail step its observer stopped watching (the
         guard or the caller's deadline left it no time), retained and joined
-        later. The step is classified once, by its first observer, and every
-        observer gets that classification, concurrent ones included.
-
-        It is recorded as degraded cleanup, and True is returned so the
-        overrun is not raised, only when it ended in a close overrun alone, as
-        ``is_close_overrun_report`` defines one, its own Task was never asked
-        to cancel, and primary storage has retired its connections. While a
-        worker the close left running has not retired, the overrun is raised
-        as it was before #4000. An overrun that carries any other failure is
-        raised too. Either way it is logged once, with its cause chain.
+        later. True, recorded as degraded cleanup, when it ended in a close
+        overrun alone, as ``is_close_overrun_report`` defines one, and its own
+        Task was never asked to cancel. That holds whether or not the worker
+        the close left running has retired: completion only reports degraded,
+        and every irreversible release asks the storage's retirement itself,
+        live, when it would run (#4328). The result depends only on the
+        step's outcome, so every observer gets the same one. An overrun that
+        carries any other failure is raised. Either way it is logged, with its
+        cause chain.
         """
-        overruns = vars(self).setdefault(
-            "_retained_tail_close_overruns", weakref.WeakKeyDictionary()
-        )
-        classified = overruns.get(owner)
-        if classified is not None:
-            return classified
         from kestrel_sovereign.storage.db.sqlite import (
             SQLiteCloseOverrunError,
             is_close_overrun_report,
@@ -10049,27 +10033,15 @@ Expected Duration: {expected_duration}
                 error,
                 exc_info=exc_info,
             )
-            classified = False
-        elif self._primary_storage_retirement_pending():
-            logging.warning(
-                "A durable shutdown step retained past its observer ended in a "
-                "close overrun, and primary storage has not retired the "
-                "connection it left running; it is reported: %s",
-                error,
-                exc_info=exc_info,
-            )
-            classified = False
-        else:
-            self._durable_cleanup_degraded = True
-            logging.warning(
-                "A durable shutdown step retained past its observer ended in a "
-                "close overrun; durable cleanup is recorded DEGRADED: %s",
-                error,
-                exc_info=exc_info,
-            )
-            classified = True
-        overruns[owner] = classified
-        return classified
+            return False
+        self._durable_cleanup_degraded = True
+        logging.warning(
+            "A durable shutdown step retained past its observer ended in a "
+            "close overrun; durable cleanup is recorded DEGRADED: %s",
+            error,
+            exc_info=exc_info,
+        )
+        return True
 
     def _raise_shutdown_control(self, *, control_only: bool = False) -> None:
         terminal = execution_terminal_error(
@@ -10092,9 +10064,10 @@ Expected Duration: {expected_duration}
         are likewise joined before their terminal control is reported.
         A bounded shutdown uses a borrowed observation: caller cancellation
         leaves promptly while these original owners remain for the reaper.
-        A retained tail step that ended only in a close overrun, once primary
-        storage has retired its connections, is recorded as degraded cleanup
-        and not raised (#4000); its other outcomes are reported as before.
+        A retained tail step that ended only in a close overrun is recorded
+        as degraded cleanup and not raised, whether or not its worker has
+        retired: releases that depend on that ask the storage themselves
+        (#4000, #4328). Its other outcomes are reported as before.
         This waiter raises ``CancelledError`` only when it was cancelled
         itself. A continuation that fails, or that a third party cancels, is
         retried once: if the retry closes storage the join succeeds, and if

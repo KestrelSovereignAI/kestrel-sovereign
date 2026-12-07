@@ -251,21 +251,75 @@ the close it withdrew from.
 
 The tail may instead stop watching the close before it ends: its step guard
 runs out, or the caller's deadline, by default the durable tail's own, leaves
-it no time. The close is
-then retained, and the first later shutdown or completion join that sees it
-end classifies it, once; every observer of it, concurrent ones included, gets
-that result. It is recorded as degraded, as above, only when it ended in an
-overrun report, its task was never asked to cancel, and the primary database
-explicitly reports no connection retirement pending. A retirement it cannot
-read, because primary storage, its database or the property is missing,
-counts as pending (fail closed). While the worker the close left running has
-not been confirmed retired, the overrun is raised to that observer and to
-every later one, `SQLiteCloseOverrunError` as before #4000 and never a
-`CancelledError`, so a later shutdown and the lifespan teardown fail with it.
-Releases that depend on that retirement are #4328. A retained close that
-failed, carries control evidence, or whose task was asked to cancel is raised
-as well. Each classification is logged once with the overrun's cause chain. A
-storage close run by the dispatcher-fenced continuation is not covered: its
+it no time. The close is then retained, and the later shutdown or completion
+join that sees it end records it degraded, as above, when it ended in an
+overrun report and its task was never asked to cancel. That holds whether or
+not the worker the close left running has retired by then: nothing is
+classified against a snapshot of the retirement, so every observer, in any
+order, gets the same result (#4328). A retained close that failed, carries
+control evidence, or whose task was asked to cancel is raised. Each is logged
+with the overrun's cause chain.
+
+A shutdown that completes DEGRADED can therefore still have a worker in its
+native close. The releases that cannot be undone ask the storage itself,
+live, when they would run (#4328). `StorageRetirementHandle`
+(`kestrel_sovereign.storage.retirement`) holds the agent's primary
+database, never the agent, and reads it as retiring while
+`connection_retirement_pending` is anything but an explicit `False`. A SQLite
+connection still open counts too, but only while the quarantined shutdown
+that closes it is running: once that has ended, successfully or not, nothing
+will close it, and its own outcome reports a failure. The agent manager keeps
+a handle for each agent it drops after shutting it down, in `remove_agent`
+and in the cleanup of an agent never published (a spawn rollback, a failed
+load), until a read finds it retired. It asks it at:
+
+- the delegated budget refund (`_release_child_budget`). A refused refund
+  keeps its hold. A parent's refund is held too while a descendant's refund
+  into its wallet is held or still running, so they still run leaf-first
+  (#2113); a held descendant no longer keeps the parent from being stopped,
+  by a fleet teardown or by `terminate_child`, whose cascade passes over a
+  child an earlier removal already stopped;
+- the release of quarantined cleanup (`_observe_quarantined_cleanup_completion`).
+  A cleanup that succeeded is held, keeping the agent's name reserved, and
+  `quarantined_shutdowns()` lists it with `held_until_storage_retires`. One
+  that failed is never held: it becomes unsafe evidence at once, which
+  reserves the name until an operator acknowledges it and which every
+  terminal drain reports;
+- admitting the agent's name again (`_admit_agent_operation`), which would
+  reopen its databases. A removal of the name retried meanwhile is refused
+  with the existing `ValueError`, which a DELETE returns as a 409.
+
+A refused release is held, never waited for. While the manager is live, the
+retiring worker's exit wakes its retirement sweep, which finishes it; so do
+the end of a quarantined shutdown, a held refund that completes, and a
+terminal drain as it unseals. From the start of a fleet teardown no wake runs
+a sweep on its own: the teardown finishes what its terminal drain lets go,
+joining each refund it starts, and returns with the rest held, logging that it
+is incomplete. The host then keeps its agent manager, and a new lifespan is
+refused until its start has run `finish_storage_retirement_holds`. That
+finishes what is held for storage that has retired, joins each refund, and runs
+the terminal drain, which raises every failure it retains (a failed refund, a
+failed quarantined cleanup, native control evidence). A failure keeps the
+manager and is the cause of the new lifespan's refusal. A refund made then
+goes into the wallet of a parent the teardown already stopped: an in-memory
+delegated wallet takes it, and a wallet that refuses it is reported that way.
+
+The standalone server's teardown keeps the stopped agent's handle, not the
+agent, and refuses a new lifespan while it reads retiring. A multi-agent
+startup that fails and rolls back keeps its manager for the outer teardown
+while it holds anything. A standalone `kestrel shell` or
+`python -m kestrel_sovereign.main` reports that the agent's storage is not yet
+released when the database itself says a connection is still retiring, and
+exits without an error.
+
+Runtime offboarding (deleting the agent's isolated feature runtime tree) is
+not gated. It has no single place to ask: three paths delete through
+`remove_runtime_namespace`, off the event loop, and each interprets the
+result differently, and a destructive DELETE reads the agent's database cold
+before its removal starts. It awaits a ruling (#4328). The tree does not hold
+the primary database the retiring worker closes.
+
+A storage close run by the dispatcher-fenced continuation is not covered: its
 join retries the continuation once, and while the worker is still in its
 native close that retry fails too. The join then raises
 `DurableShutdownContinuationError`, a `RuntimeError`, from the retry's own

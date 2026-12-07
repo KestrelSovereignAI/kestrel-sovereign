@@ -1792,6 +1792,26 @@ class SQLiteBackend(DatabaseBackend):
                    or record.acquisition is not None and not record.acquisition.retirement_confirmed
                    for connection, record in self._retired_connection_closes.items())
 
+    def add_connection_retirement_callback(
+        self, callback: Callable[[], None]
+    ) -> bool:
+        """Call ``callback()`` when a retiring connection's worker exits (#4328).
+
+        Once per connection still retiring now, each when its retirement
+        releases it: at once for one whose worker has already exited. Returns
+        False, and never calls it, when no connection is retiring. A worker's
+        exit is not the whole of ``connection_retirement_pending``, so the
+        callback re-reads that rather than trusting the call. It runs on the
+        event loop, inside this backend's own bookkeeping: it must not block,
+        and must not call back into this backend before returning; schedule
+        anything more with ``loop.call_soon``.
+        """
+        if not self.connection_retirement_pending:
+            return False
+        for connection in tuple(self._retired_connection_closes):
+            self._run_on_worker_exit(connection, callback)
+        return True
+
     def _raise_if_connection_retirement_pending(self) -> None:
         """Fail closed while any original backend-owned retirement is unresolved."""
         pending = self.connection_retirement_pending

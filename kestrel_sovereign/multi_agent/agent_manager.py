@@ -86,6 +86,7 @@ from kestrel_sovereign.spawn.mandate import (
     verify_mandate,
 )
 from kestrel_sovereign.stop.types import AuthoritativeStopDescendant
+from kestrel_sovereign.storage.retirement import StorageRetirementHandle
 
 from .config import (
     RETIRED_SPAWN_MARKER,
@@ -613,6 +614,19 @@ def _runtime_offboarding_outcome_error(
     return TypeError("secure runtime offboarding returned an invalid outcome")
 
 
+def _log_storage_retirement_sweep_failure(task: "asyncio.Task[None]") -> None:
+    """Report a retirement sweep that failed; nothing else awaits it (#4328)."""
+    if task.cancelled():
+        return
+    failure = task.exception()
+    if failure is not None:
+        logger.error(
+            "Storage retirement sweep failed; held releases stay held until "
+            "the next sweep",
+            exc_info=(type(failure), failure, failure.__traceback__),
+        )
+
+
 def _bounded_shutdown_metadata(value: object) -> str:
     """Keep operator-visible quarantine metadata safe and bounded."""
 
@@ -664,6 +678,10 @@ class QuarantinedShutdownReaper:
     #: calls it once the host shutdown budget is spent (#4028).
     cancel_remote_work: Optional[Callable[[str], List[str]]] = None
     remote_work_cancelled: bool = False
+    #: The agent's own shutdown, which closes its storage, rather than a
+    #: refund retained beside it. While it runs, storage still open is
+    #: about to close; once it has ended, it is not (#4328).
+    closes_storage: bool = False
 
 
 @dataclass(frozen=True)
@@ -1499,6 +1517,21 @@ class AgentManager:
         # child_name -> (DelegatedWallet, parent_wallet) for budgeted children, so
         # termination can release the unspent hold back to the parent (#2113).
         self._child_budgets: dict[str, tuple] = {}
+        # Each unpublished agent's primary database, never the agent, kept
+        # until its storage is seen retired: every irreversible release asks
+        # it, live, when it would run (#4328). Keyed by the bounded canonical
+        # name, as quarantine records are.
+        self._storage_retirements: dict[str, StorageRetirementHandle] = {}
+        # Releases refused while that storage was retiring; the retirement
+        # sweep finishes them. Child names whose delegated refund is held, and
+        # quarantine records whose completion has not been released.
+        self._retirement_held_budgets: set[str] = set()
+        self._retirement_held_quarantine: dict[str, QuarantinedShutdownReaper] = {}
+        self._storage_retirement_sweep: Optional["asyncio.Task[None]"] = None
+        self._storage_retirement_sweep_again = False
+        # Set from a fleet teardown's start until a finish leaves nothing
+        # held: no wake runs a sweep on its own meanwhile.
+        self._storage_retirement_sweeps_deferred = False
         self._base_data_dir = (base_data_dir or Path.cwd()).expanduser().resolve()
         self._startup_runtime_env = dict(
             os.environ if startup_runtime_env is None else startup_runtime_env
@@ -3673,7 +3706,21 @@ class AgentManager:
                     self._withdraw_initialized_agent(name, agent)
         else:
             self._withdraw_initialized_agent(name, agent)
-        await self._shutdown_unregistered_agent(name, agent)
+        await self._shutdown_withdrawn_agent(name, agent)
+
+    async def _shutdown_withdrawn_agent(
+        self, name: str, agent: KestrelAgent
+    ) -> None:
+        """Shut down an agent never published, then keep its storage handle.
+
+        The caller drops the agent once this returns. Its storage may still be
+        retiring, so the releases that follow (a spawn rollback's refund,
+        admitting the name again) ask the handle, as after a removal (#4328).
+        """
+        try:
+            await self._shutdown_unregistered_agent(name, agent)
+        finally:
+            self._retain_storage_retirement(name, agent)
 
     async def _discard_unpublished_initialized_agents(
         self,
@@ -3692,7 +3739,7 @@ class AgentManager:
         """
 
         cleanup = (
-            self._shutdown_unregistered_agent
+            self._shutdown_withdrawn_agent
             if already_withdrawn
             else self._discard_unpublished_initialized_agent
         )
@@ -6403,7 +6450,10 @@ class AgentManager:
             self._active_quarantined_cleanup_name_is_reserved(canonical_name)
             or any(
                 record.canonical_agent_name == retained_name_key
-                for record in self._unsafe_quarantined_shutdown_failures.values()
+                for record in (
+                    *self._unsafe_quarantined_shutdown_failures.values(),
+                    *self._retirement_held_quarantine.values(),
+                )
             )
             or self._unsafe_quarantined_shutdown_failure_overflow_reserved
         )
@@ -6524,6 +6574,12 @@ class AgentManager:
                 if self._quarantined_cleanup_name_is_reserved(canonical_name):
                     raise RuntimeError(
                         f"Agent '{name}' has unresolved quarantined cleanup"
+                    )
+                # Admitting the name again reopens the agent's databases: not
+                # while the storage of its last generation is retiring (#4328).
+                if self._storage_retirement_pending(canonical_name):
+                    raise RuntimeError(
+                        f"Agent '{name}' storage is still retiring"
                     )
                 # Successful quarantine retires its task record before the
                 # terminal drain reconciles the deliberately retained parent
@@ -8455,6 +8511,14 @@ class AgentManager:
             if join_cancelled:
                 raise withdrawals[-1] if withdrawals else asyncio.CancelledError()
             async with self._lock:
+                # An earlier removal of this name stopped it, but its storage
+                # has not retired: there is nothing to remove yet, and the
+                # releases it held finish when it does (#4328).
+                if self._storage_retirement_pending(name):
+                    raise ValueError(
+                        f"Agent {name!r} was stopped, but its storage is still "
+                        "retiring; its releases are held until it has."
+                    )
                 if self._active_quarantined_cleanup_name_is_reserved(
                     self._canonical_agent_name(name)
                 ):
@@ -9113,6 +9177,7 @@ class AgentManager:
             cancel_remote_work=(
                 cancel_remote_work if callable(cancel_remote_work) else None
             ),
+            closes_storage=True,
         )
         logger.warning(
             "Handed agent %r to quarantined shutdown cleanup; routing is "
@@ -9470,6 +9535,7 @@ class AgentManager:
         task: "asyncio.Future[object]",
         runtime_outcome_required: bool = False,
         cancel_remote_work: Optional[Callable[[str], List[str]]] = None,
+        closes_storage: bool = False,
     ) -> str:
         """Keep one live cleanup task, then collapse it to bounded metadata."""
 
@@ -9500,6 +9566,7 @@ class AgentManager:
             started_monotonic=time.monotonic(),
             runtime_outcome_required=runtime_outcome_required,
             cancel_remote_work=cancel_remote_work,
+            closes_storage=closes_storage,
         )
         self._quarantined_shutdown_reapers[reaper_id] = record
 
@@ -9550,6 +9617,30 @@ class AgentManager:
         # on failure, the full traceback. Operators still receive a
         # bounded history entry with the safety outcome.
         self._quarantined_shutdown_reapers.pop(record.reaper_id, None)
+        # Releasing quarantine frees the agent's name. While the storage this
+        # cleanup closed is still retiring, a record that succeeded is held
+        # instead, with its Task dropped, until the retirement sweep releases
+        # it (#4328). A failed one is released at once: it becomes unsafe
+        # evidence, which reserves the name until an operator acknowledges it
+        # and which every terminal drain reports.
+        if self._storage_retirement_pending(record.canonical_agent_name):
+            self._notify_when_storage_retires(record.canonical_agent_name)
+            if record.failure is None:
+                self._retirement_held_quarantine[record.reaper_id] = replace(
+                    record, task=None, cancel_remote_work=None,
+                )
+                self._hold_until_storage_retired(
+                    record.agent_name, "the release of its quarantined cleanup"
+                )
+                return
+        self._release_quarantined_cleanup_record(record)
+        # Its shutdown having ended can let a held refund go (#4328).
+        self._wake_storage_retirement_sweep()
+
+    def _release_quarantined_cleanup_record(
+        self, record: QuarantinedShutdownReaper
+    ) -> None:
+        """Collapse one completed, harvested quarantine record to history."""
         history = QuarantinedShutdownHistory(
             reaper_id=record.reaper_id,
             agent_name=record.agent_name,
@@ -9593,6 +9684,279 @@ class AgentManager:
                 record.failure,
             )
 
+    def _storage_retirement_key(self, name: str) -> str:
+        return _bounded_shutdown_metadata(self._canonical_agent_name(name))
+
+    def _retain_storage_retirement(self, name: str, agent: object) -> None:
+        """Keep ``agent``'s storage retirement handle as it is unpublished.
+
+        Every path that drops an agent after shutting it down calls this. The
+        handle holds the agent's primary database only, never the agent, so an
+        unpublished agent is not kept alive to admit its own releases.
+        Storage that has already retired leaves nothing to keep.
+        """
+        handle_for = getattr(type(agent), "storage_retirement_handle", None)
+        handle = handle_for(agent) if callable(handle_for) else None
+        if not isinstance(handle, StorageRetirementHandle):
+            return
+        key = self._storage_retirement_key(name)
+        if self._handle_pending(key, handle):
+            self._storage_retirements[key] = handle
+
+    def _handle_pending(self, key: str, handle: StorageRetirementHandle) -> bool:
+        """Whether ``handle``'s storage is retiring, or still about to close.
+
+        A connection still open counts only while the quarantined shutdown
+        that closes it is running. Once that has ended, successfully or not,
+        nothing will close it: waiting for it would wait forever, and the
+        outcome of that shutdown reports any failure (#4328).
+        """
+        return handle.pending or (handle.open and self._storage_closer_running(key))
+
+    def _storage_closer_running(self, key: str) -> bool:
+        return any(
+            record.closes_storage and record.canonical_agent_name == key
+            for record in self._quarantined_shutdown_reapers.values()
+        )
+
+    def _storage_retirement_pending(self, name: str) -> bool:
+        """Whether ``name``'s storage is still retiring: the one read every
+        irreversible release makes, live, at the moment it would run (#4328).
+
+        Once it reads retired, the handle is dropped: storage that has retired
+        does not start retiring again, so every later release is admitted.
+        """
+        key = self._storage_retirement_key(name)
+        handle = self._storage_retirements.get(key)
+        if handle is None:
+            return False
+        if self._handle_pending(key, handle):
+            return True
+        self._storage_retirements.pop(key, None)
+        return False
+
+    def storage_retirement_pending(self) -> bool:
+        """Whether any agent this manager unpublished is still retiring its
+        storage, or any release is still held for one (#4328).
+
+        A host keeps this manager, and refuses a new lifespan, while it is.
+        """
+        return bool(
+            self._retirement_held_budgets
+            or self._retirement_held_quarantine
+            or any(
+                self._storage_retirement_pending(key)
+                for key in tuple(self._storage_retirements)
+            )
+        )
+
+    def storage_retirement_holds(self) -> dict[str, list[str]]:
+        """Releases held until an agent's storage retires, by release (#4328)."""
+        return {
+            "delegated_budget_refunds": sorted(self._retirement_held_budgets),
+            "quarantined_cleanup_releases": sorted(
+                record.agent_name
+                for record in self._retirement_held_quarantine.values()
+            ),
+            "retiring_storage": sorted(
+                key for key in tuple(self._storage_retirements)
+                if self._storage_retirement_pending(key)
+            ),
+        }
+
+    def _hold_until_storage_retired(self, name: str, release: str) -> None:
+        """Record that ``release`` waits for ``name``'s storage to retire.
+
+        Nothing waits on it. The retirement completing wakes the sweep that
+        finishes it, as does the end of the quarantined cleanup that closes
+        it; so do later lifecycle operations, and the next lifespan.
+        """
+        logger.warning(
+            "Holding %s for agent %r until its storage retires (#4328)",
+            release, name,
+        )
+        self._notify_when_storage_retires(name)
+
+    def _notify_when_storage_retires(self, name: str) -> None:
+        handle = self._storage_retirements.get(self._storage_retirement_key(name))
+        if handle is not None:
+            handle.notify_when_retired(self._on_storage_retired)
+
+    def _on_storage_retired(self) -> None:
+        # Runs inside the backend's retirement bookkeeping: schedule only.
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.call_soon(self._wake_storage_retirement_sweep)
+
+    def _wake_storage_retirement_sweep(self) -> None:
+        """Start the retirement sweep, or ask the running one to go again.
+
+        Not once a fleet teardown has begun: what it holds is then finished
+        only by :meth:`finish_storage_retirement_holds`, which joins every
+        release it starts and reports their outcomes. The host calls it at
+        its next lifespan's start. A release run on its own after the fleet
+        teardown would race the rest of the host's teardown, and its outcome
+        would reach no one (#4328).
+        """
+        if self._storage_retirement_sweeps_deferred:
+            return
+        if not (self._retirement_held_budgets or self._retirement_held_quarantine):
+            return
+        sweep = self._storage_retirement_sweep
+        if sweep is not None and not sweep.done():
+            self._storage_retirement_sweep_again = True
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._storage_retirement_sweep_again = False
+        sweep = loop.create_task(
+            self._run_storage_retirement_sweep(),
+            name="agent_manager:storage_retirement_sweep",
+        )
+        sweep.add_done_callback(_log_storage_retirement_sweep_failure)
+        self._storage_retirement_sweep = sweep
+
+    async def _run_storage_retirement_sweep(self) -> None:
+        while True:
+            self._storage_retirement_sweep_again = False
+            await self.sweep_storage_retirement_holds()
+            if not self._storage_retirement_sweep_again:
+                return
+
+    async def _join_storage_retirement_sweep(self) -> Optional[BaseException]:
+        """Join a sweep a wake started; return how it failed, if it did.
+
+        The sweep only takes the manager lock and admits releases, each an
+        owned release a terminal drain joins. It is never cancelled here.
+        """
+        sweep = self._storage_retirement_sweep
+        if sweep is None:
+            return None
+        if not sweep.done():
+            await asyncio.wait({sweep})
+        if self._storage_retirement_sweep is sweep:
+            self._storage_retirement_sweep = None
+        if sweep.cancelled():
+            return asyncio.CancelledError("storage retirement sweep was cancelled")
+        return sweep.exception()
+
+    async def sweep_storage_retirement_holds(self) -> None:
+        """Finish every release held for storage that has since retired.
+
+        It never waits for a retirement: a release whose storage is still
+        retiring stays held for a later sweep. While the manager is live, a
+        retiring worker's exit, the end of a quarantined cleanup, a held
+        refund that finishes and a terminal drain as it unseals each wake
+        one. A fleet teardown runs one before its terminal drain, and
+        :meth:`finish_storage_retirement_holds` the rest (#4328).
+        """
+        async with self._lock:
+            self._sweep_storage_retirement_holds_locked()
+
+    async def finish_storage_retirement_holds(self) -> bool:
+        """Finish what is held for storage that has retired, report how it
+        went, and say whether anything is still retiring or held (#4328).
+
+        The host calls it at its next lifespan's start for a manager its
+        teardown kept. A parent's refund becomes eligible only once its
+        child's has finished, so this sweeps again after each round of
+        refunds and joins each. The terminal drain then joins whatever is
+        left and raises every failure it retains: a failed refund, a failed
+        quarantined cleanup, native control evidence. It never waits for a
+        retirement: storage still retiring stays held, and this returns True.
+        """
+        failure = await self._join_storage_retirement_sweep()
+        if failure is not None:
+            raise failure
+        joined: set[asyncio.Future] = set()
+        while True:
+            await self.sweep_storage_retirement_holds()
+            started = {
+                record.task
+                for record in tuple(self._inflight_removal_budget_releases.values())
+            } - joined
+            if not started:
+                break
+            joined |= started
+            await asyncio.wait(started)
+        await self.drain_quarantined_shutdowns()
+        failure = await self._join_storage_retirement_sweep()
+        if failure is not None:
+            raise failure
+        pending = self.storage_retirement_pending()
+        if not pending:
+            # Nothing is held: wakes may run sweeps again for later removals.
+            self._storage_retirement_sweeps_deferred = False
+        return pending
+
+    def _sweep_storage_retirement_holds_locked(self) -> None:
+        for reaper_id, record in tuple(self._retirement_held_quarantine.items()):
+            if not self._storage_retirement_pending(record.canonical_agent_name):
+                del self._retirement_held_quarantine[reaper_id]
+                self._release_quarantined_cleanup_record(record)
+        if self._quarantined_shutdown_handoffs_sealed:
+            # A terminal drain admits nothing new; it unseals when it ends.
+            return
+        for child_name in tuple(self._retirement_held_budgets):
+            if child_name not in self._child_budgets:
+                self._retirement_held_budgets.discard(child_name)
+            elif not self._budget_release_refused(child_name):
+                # The release asks again when it runs, and holds again if
+                # the storage has started retiring since. One that could not
+                # be started stays held.
+                self._retirement_held_budgets.discard(child_name)
+                try:
+                    self._start_child_budget_release(child_name)
+                except BaseException:
+                    self._retirement_held_budgets.add(child_name)
+                    raise
+
+    def _storage_retirement_holds_releasable(self) -> bool:
+        """Whether a sweep would release anything held now (#4328)."""
+        return any(
+            not self._storage_retirement_pending(record.canonical_agent_name)
+            for record in tuple(self._retirement_held_quarantine.values())
+        ) or (
+            not self._quarantined_shutdown_handoffs_sealed
+            and any(
+                child_name not in self._child_budgets
+                or not self._budget_release_refused(child_name)
+                for child_name in tuple(self._retirement_held_budgets)
+            )
+        )
+
+    def _stopped_with_storage_retiring(self, name: str) -> bool:
+        """Whether an earlier removal stopped ``name``, leaving its storage
+        retiring or its refund held until it has (#4328): nothing is left to
+        stop, and its releases are not this caller's to make."""
+        return name not in self._agents and (
+            name in self._retirement_held_budgets
+            or self._storage_retirement_pending(name)
+        )
+
+    def _budget_release_refused(self, child_name: str) -> bool:
+        """Whether ``child_name``'s delegated refund must be held for now.
+
+        While its own storage is retiring; and, leaf-first (#2113), while a
+        descendant's refund into its wallet is itself held or still running.
+        """
+        def unsettled(descendant: str) -> bool:
+            return (
+                descendant in self._retirement_held_budgets
+                or descendant in self._inflight_removal_budget_releases_by_child
+                or self._active_quarantined_cleanup_name_is_reserved(
+                    self._canonical_agent_name(descendant)
+                )
+            )
+
+        return self._storage_retirement_pending(child_name) or (
+            self._has_budgeted_descendants(child_name, counted=unsettled)
+        )
+
     def quarantined_shutdowns(self) -> dict[str, dict[str, object]]:
         """Return operational status for cleanup retained after removal.
 
@@ -9634,7 +9998,21 @@ class AgentManager:
             }
             for record in self._unsafe_quarantined_shutdown_failures.values()
         }
-        return {**history, **unsafe_failures, **active}
+        # Completed cleanup whose release, and the agent's name, is held until
+        # its storage retires (#4328).
+        held = {
+            record.reaper_id: {
+                "agent_name": record.agent_name,
+                "agent_id": record.agent_id,
+                "pending": False,
+                "started_monotonic": record.started_monotonic,
+                "completed_monotonic": record.completed_monotonic,
+                "failure": record.failure,
+                "held_until_storage_retires": True,
+            }
+            for record in self._retirement_held_quarantine.values()
+        }
+        return {**history, **unsafe_failures, **held, **active}
 
     @property
     def unsafe_quarantined_shutdown_failure_eviction_count(self) -> int:
@@ -9798,6 +10176,9 @@ class AgentManager:
                 self._quarantined_shutdown_handoffs_open.set()
         finally:
             self._lock.release()
+        if not sealed:
+            # A sweep woken while sealed admitted nothing (#4328).
+            self._wake_storage_retirement_sweep()
         return cancelled
 
     async def _acquire_quarantined_shutdown_drain(
@@ -10289,7 +10670,12 @@ class AgentManager:
         # release. Such teardown must go through terminate_child, which cascades
         # and releases nested budgets leaf-first. terminate_child/shutdown_all
         # remove descendants BEFORE the parent, so they never trip this.
-        if self._has_budgeted_descendants(name):
+        # A descendant whose refund is held until its storage retires is
+        # already stopped: it does not keep this agent running. This agent's
+        # own refund then waits for that one (#4328).
+        if self._has_budgeted_descendants(
+            name, counted=lambda child: child not in self._retirement_held_budgets,
+        ):
             raise ValueError(
                 f"Cannot remove '{name}' directly: it has budgeted child agents. "
                 f"Use terminate_child, which cascades and releases nested budgets "
@@ -10625,6 +11011,9 @@ class AgentManager:
                 # republishing a process whose shutdown already completed.
                 self._agents.pop(name, None)
                 self._agent_names.pop(agent.agent_id, None)
+                # From here the manager keeps only the agent's storage
+                # retirement handle; its releases ask it (#4328).
+                self._retain_storage_retirement(name, agent)
                 self._clear_withdrawn_agent_route_fence(name, agent)
                 self._non_governing_spawn_lineage.difference_update(
                     _loaded_agent_bound_dids(agent)
@@ -11241,12 +11630,14 @@ class AgentManager:
         name: str,
         *,
         known_agent_id: Optional[str] = None,
+        counted: Optional[Callable[[str], bool]] = None,
     ) -> bool:
         """True if any descendant of ``name`` still holds a budget (#2113).
 
         Keys on ``_child_budgets`` membership (not just the parent-child graph),
         so an already-released descendant — remove_agent pops its budget but not
-        its ``_parent_children`` entry — no longer counts.
+        its ``_parent_children`` entry — no longer counts. ``counted``, when
+        given, narrows which held descendants count (#4328).
         """
         seen: set = set()
 
@@ -11258,7 +11649,9 @@ class AgentManager:
                 if child in seen:
                     continue
                 seen.add(child)
-                if child in self._child_budgets:
+                if child in self._child_budgets and (
+                    counted is None or counted(child)
+                ):
                     return True
                 if visit(child):
                     return True
@@ -11424,6 +11817,14 @@ class AgentManager:
         """
         entry = self._child_budgets.get(child_name)
         if entry is None:
+            return
+        # The refund cannot be undone: it is held, and the entry kept, while
+        # the child's storage is still retiring (#4328).
+        if self._budget_release_refused(child_name):
+            self._retirement_held_budgets.add(child_name)
+            self._hold_until_storage_retired(
+                child_name, "its delegated budget refund"
+            )
             return
         delegated, parent_wallet = entry
         await self._release_child_budget_entry(
@@ -11664,6 +12065,8 @@ class AgentManager:
         failure = owned_task_error(task)
         if failure is not None:
             self._record_unsafe_removal_budget_release_failure(record, failure)
+        # A refund that finished can let a held parent's go next (#4328).
+        self._wake_storage_retirement_sweep()
 
     async def _await_child_budget_release_cancellation_safe(
         self, budget_release: "asyncio.Future[object]", *,
@@ -14840,6 +15243,25 @@ class AgentManager:
                     terminal_outcomes,
                 )
                 return True
+            if (
+                child_agent is None
+                and not offboard_runtime
+                and self._stopped_with_storage_retiring(child_name)
+            ):
+                # An earlier removal stopped this child; its storage is still
+                # retiring, and its releases are held until it has. There is
+                # nothing left to stop, so it does not keep its parent from
+                # being stopped; the parent's own refund waits for it (#4328).
+                logger.warning(
+                    "Child %r is already stopped; its storage is still "
+                    "retiring and its releases are held until it has",
+                    child_name,
+                )
+                _raise_lifecycle_outcomes(
+                    f"Child {child_name!r} descendant termination failed",
+                    terminal_outcomes,
+                )
+                return True
 
             registration_rollback: Optional[Callable[[], Awaitable[None]]] = None
             offboarding_admission: Optional[RuntimeOffboardingAdmission] = None
@@ -15357,6 +15779,9 @@ class AgentManager:
             # Armed for this one fleet shutdown; a later drain is unbudgeted
             # unless the server arms it again (#4028).
             self._shutdown_remote_work_deadline = None
+            if not self.storage_retirement_pending():
+                # Nothing is held for a finish to report (#4328).
+                self._storage_retirement_sweeps_deferred = False
             if acquired:
                 self._reopen_agent_registration_after_shutdown_all()
                 self._quarantined_shutdown_drain_lock.release()
@@ -15382,6 +15807,14 @@ class AgentManager:
         )
         cancelled = spawn_join_cancelled or cancelled
         failures: list[BaseException] = list(spawn_failures)
+        # From here no wake runs a retirement sweep on its own: this teardown
+        # sweeps before its terminal drain, and whatever is still held after
+        # it is finished, and reported, by finish_storage_retirement_holds.
+        # A sweep a wake already started is joined (#4328).
+        self._storage_retirement_sweeps_deferred = True
+        sweep_failure = await self._join_storage_retirement_sweep()
+        if sweep_failure is not None:
+            failures.append(sweep_failure)
         try:
             await drain_unpublished_llm_owners(self._unpublished_llm_owners)
         except BaseException as error:
@@ -15564,7 +15997,17 @@ class AgentManager:
                             withdrawals.extend(value for value in _explicit_control_chain(error)
                                                if isinstance(value, asyncio.CancelledError)
                                                and all(value is not prior for prior in withdrawals))
-            elif not failure_recorded:
+            elif failure_recorded:
+                pass
+            elif self._stopped_with_storage_retiring(name):
+                # Stopped, with its refund held until its storage retires: the
+                # shutdown is incomplete, not failed (#4328).
+                logger.warning(
+                    "Agent %r is stopped; its delegated budget refund is held "
+                    "until its storage retires",
+                    name,
+                )
+            else:
                 record_failure(
                     name,
                     RuntimeError("remove_agent returned False; agent remains published"),
@@ -15667,6 +16110,14 @@ class AgentManager:
                 if len(set((*self._agents, *self._child_budgets))) >= count_before:
                     break
 
+        # Releases held for storage that has retired since start now, before
+        # the drain seals admission, so the drain joins them. It does not wait
+        # for storage still retiring: those stay held (#4328).
+        try:
+            await self.sweep_storage_retirement_holds()
+        except Exception as exc:
+            failures.append(exc)
+
         # ``remove_agent`` is intentionally allowed to return once it has
         # quarantined cancellation-resistant cleanup.  Fleet/server shutdown
         # is the terminal lifecycle owner, however: do not let a following
@@ -15711,6 +16162,43 @@ class AgentManager:
                 exc_info=True,
             )
 
+        # The drain can let held releases go: a quarantined shutdown it joined
+        # has ended, closing its storage, and a refund it joined lets its
+        # parent's go. Finish those now, joining each refund this starts, so
+        # none outlives this teardown unobserved. It never waits for storage
+        # still retiring: those stay held for finish_storage_retirement_holds
+        # (#4328).
+        while self._storage_retirement_holds_releasable():
+            held_before = (
+                set(self._retirement_held_budgets),
+                set(self._retirement_held_quarantine),
+            )
+            try:
+                await self.sweep_storage_retirement_holds()
+            except Exception as exc:
+                failures.append(exc)
+                break
+            for release in tuple(self._inflight_removal_budget_releases.values()):
+                join_cancelled, release_failure = (
+                    await _collect_lifecycle_task_completion(
+                        release.task, withdrawals=withdrawals,
+                    )
+                )
+                self._observe_budget_release_completion(release, release.task)
+                cancelled = cancelled or join_cancelled
+                if (
+                    release_failure is not None
+                    and release.release_id not in reported_budget_release_failures
+                ):
+                    reported_budget_release_failures.add(release.release_id)
+                    record_failure(release.child_name, release_failure)
+            if held_before == (
+                set(self._retirement_held_budgets),
+                set(self._retirement_held_quarantine),
+            ):
+                break
+        removed_names.update(name for name in attempted_names if fully_removed(name))
+
         # A bounded DELETE may initially look fully removed after handing a
         # fenced refund to quarantine.  The terminal drain above can then
         # observe that refund fail and restore its exact hold.  Re-evaluate the
@@ -15736,12 +16224,15 @@ class AgentManager:
 
         remaining_agents = list(self._agents)
         remaining_holds = list(self._child_budgets)
-        if remaining_agents or remaining_holds:
+        held_for_retirement = self.storage_retirement_holds()
+        if remaining_agents or remaining_holds or any(held_for_retirement.values()):
             logger.warning(
                 "Fleet shutdown incomplete; agents still published=%s, "
-                "delegated holds still active=%s",
+                "delegated holds still active=%s, held until storage "
+                "retires=%s",
                 remaining_agents,
                 remaining_holds,
+                held_for_retirement,
             )
         else:
             logger.info("All agents shut down")
