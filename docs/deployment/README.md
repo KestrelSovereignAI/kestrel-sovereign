@@ -969,12 +969,16 @@ first.
 `job_tmpdir` does not cover two things: a command that writes to a literal
 `/tmp` path, and Docker's disk image.
 
-**Alarm.** A fence that cancelled work reopens #4346. That is any `FENCED`
-line whose first total is above 0 (`W that cancelled work`), or
-`details.fences_cancelled_work` above 0 in the
-`distributed_invocation_owner` check of `/health/detailed`. Fences that
-cancelled nothing are not the alarm. Both totals start again from 0 when the
-process restarts, so the log line is the lasting record.
+**Alarm.** A fence that cancelled work reopens #4346. That is a `FENCED`
+line reporting `N in-flight generation(s) self-fenced` with N above 0, or a
+line whose first total (`W that cancelled work`) is higher than on the
+previous `FENCED` line. The total alone is not the rule: it counts every fence
+since the registry was built, so after one fence that cancelled work every
+later idle fence still prints it above 0. `details.fences_cancelled_work`
+above 0 in the `distributed_invocation_owner` check of `/health/detailed`
+says the same since the process started. Fences that cancelled nothing are
+not the alarm. Both totals start again from 0 when the registry is rebuilt,
+so the log line is the lasting record.
 
 Kestrel has no durable alarm for this. Nothing in the host watches the
 `FENCED` line or the health total and notifies anyone. Until one exists, an
