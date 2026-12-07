@@ -386,7 +386,7 @@ class ToolRegistryMixin:
             name = f"{base}_{suffix}"
         return name
 
-    def _build_feature_tools(self) -> List[Dict[str, Any]]:
+    def _build_feature_tools(self, *, explored_dispatchers: set[str] | None = None) -> List[Dict[str, Any]]:
         """
         Build the list of feature tools for the orchestrator LLM.
 
@@ -406,7 +406,8 @@ class ToolRegistryMixin:
                     continue
                 # Skip subagent dispatcher for pre-explored features
                 # (their individual tools are already in the direct tool list)
-                if feature.tool_name in self._explored_features:
+                if (feature.tool_name in self._explored_features
+                        and feature.tool_name not in (explored_dispatchers or ())):
                     continue
                 tool_def = feature.to_orchestrator_tool()
                 tools.append(tool_def)
@@ -446,10 +447,7 @@ class ToolRegistryMixin:
         model request budget, without evicting registered tools.
         """
         tools = self._build_feature_tools()[:self.MAX_MODEL_TOOLS]
-        remaining = self.MAX_MODEL_TOOLS - len(tools)
-        if max_direct_tools is not None and max_direct_tools >= 0:
-            remaining = min(remaining, max_direct_tools)
-        if not include_direct_tools or not remaining:
+        if not include_direct_tools or max_direct_tools == 0:
             return tools
 
         hidden_tools = self._hidden_context_tools()
@@ -463,14 +461,32 @@ class ToolRegistryMixin:
                 hidden_features=hidden_features,
             )
         ]
-        if len(direct_tools) > remaining:
-            in_use = names_held_by_live_turn(self)
-            priority = sorted(range(len(direct_tools)),
-                key=lambda index: (direct_tools[index]['function']['name'] in in_use, index))
-            selected = set(priority[-remaining:])
-            direct_tools = [tool for index, tool in enumerate(direct_tools) if index in selected]
-        tools.extend(direct_tools)
-        return tools
+        direct_limit = len(direct_tools)
+        if max_direct_tools is not None and max_direct_tools >= 0:
+            direct_limit = min(direct_limit, max_direct_tools)
+        if len(tools) + direct_limit <= self.MAX_MODEL_TOOLS:
+            return tools + direct_tools[-direct_limit:] if direct_limit else tools
+
+        names = [tool['function']['name'] for tool in direct_tools]
+        owners = {name: self._tool_to_feature.get(name, '') for name in names}
+        explored = set(owners.values()) & self._explored_features.keys()
+        if explored:
+            # Reserve dispatchers for features whose direct tools might be
+            # omitted. Registry ownership and context hiding are unchanged.
+            tools = self._build_feature_tools(explored_dispatchers=explored)[:self.MAX_MODEL_TOOLS]
+        remaining = min(direct_limit, self.MAX_MODEL_TOOLS - len(tools))
+        if not remaining:
+            return tools
+
+        in_use = names_held_by_live_turn(self)
+        pinned = self._pinned_features
+        priority = sorted(range(len(names)), key=lambda index: (
+            names[index] in in_use, owners[names[index]] in pinned, index,
+        ))
+        selected = set(priority[-remaining:])
+        omitted_owners = {owners[name] for index, name in enumerate(names) if index not in selected}
+        tools = [tool for tool in tools if tool['function']['name'] not in explored - omitted_owners]
+        return tools + [tool for index, tool in enumerate(direct_tools) if index in selected]
 
     def _visible_features_by_tool_name(self) -> Dict[str, Any]:
         """Return feature dispatch targets currently visible to the LLM."""

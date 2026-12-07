@@ -284,20 +284,40 @@ async def test_model_tool_budget_includes_dispatchers_without_evicting_task_cata
     async def handler(value):
         return {'success': True}
 
+    startup, = mount(owner, 'startup', handler, pin=True)
     bindings = mount(owner, 'workspace', handler, count=4)
     hold = owner._acquire_task_owner_hold(bindings[0], max_holds=1, max_held_tools=4)
     try:
         assert [schema['function']['name'] for schema in owner._build_all_tools()] == [
-            feature.tool_name, bindings[2].name, bindings[3].name]
+            feature.tool_name, startup.name, bindings[3].name]
         assert [schema['function']['name'] for schema in owner.build_progressive_tool_schemas(
             max_direct_tools=0)] == [feature.tool_name]
         async with owner._active_turn_scope('workspace-turn', 'workspace-turn', time.monotonic()):
             await invoke(owner, bindings[0], 'model')
             assert [schema['function']['name'] for schema in owner._build_all_tools()] == [
-                feature.tool_name, bindings[0].name, bindings[3].name]
+                feature.tool_name, startup.name, bindings[0].name]
         assert all(binding.is_current for binding in bindings)
     finally:
         owner._release_task_owner_hold(hold)
+
+
+async def test_model_budget_restores_dispatcher_when_explored_tools_are_omitted(dispatch):
+    owner = dispatch
+    owner.MAX_MODEL_TOOLS = 2
+    feature = WaitFeature(owner)
+    owner.features[feature.name] = feature
+
+    async def handler(value):
+        return {'success': True}
+
+    startup, = mount(owner, 'startup', handler, pin=True)
+    bindings = mount(owner, feature.tool_name, handler, count=2)
+    assert [schema['function']['name'] for schema in owner._build_all_tools()] == [
+        feature.tool_name, startup.name]
+    assert all(binding.is_current for binding in bindings)
+
+    owner._tool_context_hidden_tools = {binding.name for binding in bindings}
+    assert [schema['function']['name'] for schema in owner._build_all_tools()] == [startup.name]
 
 
 async def test_explicit_unmount_leaves_old_holds_inert_and_uncounted(dispatch):
