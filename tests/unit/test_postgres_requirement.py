@@ -19,6 +19,7 @@ import pytest
 import yaml
 
 from tests.shared import postgres_requirement as guard
+from tests.shared.child_pytest import run_in_own_group
 from tests.utils.ci_budget import CI_WORKFLOW
 from tests.utils.postgres_schema import with_search_path
 
@@ -146,12 +147,12 @@ def test_actual_native_consumers_are_marked_before_deselection(tmp_path, selecti
     env.update(PYTHONPATH=os.pathsep.join((str(root), str(tmp_path))), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
                PYTHON_DOTENV_DISABLED="1", KESTREL_SKIP_DOTENV="1",
                KESTREL_PHOENIX_ENABLED="0", KESTREL_TRACING_ENABLED="0")
-    result = subprocess.run(
+    result = run_in_own_group(
         [sys.executable, "-m", "pytest", "-p", "pytest_asyncio.plugin",
          "-p", "native_collection_observer", "-o", "addopts=",
          "tests/integration/test_cognition_terminal_original_admission.py",
          "--collect-only", "-q", "-m", selection],
-        cwd=root, env=env, capture_output=True, text=True, timeout=30,
+        cwd=root, env=env, timeout=30,
     )
     assert result.returncode == status, result.stdout + result.stderr
     # Human warnings can begin with tests/integration/path.py:line too. Read
