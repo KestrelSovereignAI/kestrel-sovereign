@@ -45,7 +45,9 @@ async def test_refund_transfer_never_drops_original_hold_or_accepted_owner(nativ
         actual = _actual_operation(coroutine)
         code = getattr(actual, "cr_code", None)
         selected = code is not None and (
-            (mode == "quarantine-admission" and code.co_qualname.endswith("_handoff_child_budget_release_to_quarantined_reaper.<locals>.release"))
+            # The handoff admits the same refund operation as an ordinary
+            # release (#4328): its outer cancellation-safe Task.
+            (mode == "quarantine-admission" and code.co_qualname == "AgentManager._release_child_budget_cancellation_safe")
             or (mode == "inner-admission" and code.co_qualname == "AgentManager._release_child_budget")
         )
         if selected:

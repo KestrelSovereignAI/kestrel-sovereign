@@ -2273,7 +2273,9 @@ async def test_explicit_offboarding_intent_survives_quarantined_reaper_handoff(
         if not removal.done():
             await asyncio.wait_for(removal, timeout=30.0)
 
-    manager._offboard_agent_runtime_namespace.assert_awaited_once_with(agent, withdrawals=[])
+    manager._offboard_agent_runtime_namespace.assert_awaited_once_with(
+        agent, name="hostile", retire_persistent_registration=False, withdrawals=[],
+    )
 
 
 @pytest.mark.asyncio
@@ -2323,7 +2325,9 @@ async def test_handed_off_offboarding_failure_is_owned_once_and_remains_visible(
             with pytest.raises(RuntimeOffboardingRetainedError):
                 await asyncio.wait_for(removal, timeout=30.0)
 
-    manager._offboard_agent_runtime_namespace.assert_awaited_once_with(agent, withdrawals=[])
+    manager._offboard_agent_runtime_namespace.assert_awaited_once_with(
+        agent, name="hostile", retire_persistent_registration=False, withdrawals=[],
+    )
     assert manager.get_agent("hostile") is None
 
 
@@ -2489,7 +2493,9 @@ async def test_delete_endpoint_maps_real_shutdown_handoff_to_pending_custody(
     finally:
         agent.allow_shutdown_finish.set()
 
-    manager._offboard_agent_runtime_namespace.assert_awaited_once_with(agent, withdrawals=[])
+    manager._offboard_agent_runtime_namespace.assert_awaited_once_with(
+        agent, name="hostile", retire_persistent_registration=True, withdrawals=[],
+    )
 
 
 @pytest.mark.asyncio

@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from kestrel_sovereign.host_features.storage import HostDatabaseLaunchContext
@@ -276,29 +276,25 @@ async def close_bound_host_context(context: Any) -> None:
     await close_host_context(context)
 
 
-#: What a standalone session reports when it ends with the agent's storage
-#: still retiring (#4328).
 STORAGE_NOT_YET_RELEASED = (
-    "Agent storage is not yet released: its database worker is still "
-    "finishing its close. This process exits once it has."
+    "Agent storage not yet released: its database worker is still finishing "
+    "its close."
 )
 
 
 async def complete_bound_agent_shutdown(
     agent: Any, context: Any, *, prior_errors=(), withdrawals=None,
-    report: Optional[Callable[[str], None]] = None,
-) -> None:
+) -> bool:
     """Retire both standalone owners before reporting their finite outcome.
 
     A settled Agent failure is not ownership of its caller's Hold context.
     A genuinely pending original Agent Task, however, still depends on it.
     Neither case authorizes a replacement Agent or native closer.
 
-    A shutdown whose storage close overran completes DEGRADED while the
-    worker it left may still be running (#4328). ``report``, when given, is
-    then told :data:`STORAGE_NOT_YET_RELEASED`; that is not an error. It is
-    told only when the database itself reports a connection still retiring:
-    storage a failed shutdown left open is reported by that failure.
+    Returns False when the agent's storage has not yet let go: a worker an
+    overrunning close left running is still in its native close (#4328). The
+    agent has stopped; the caller reports that and exits, and the process
+    waits on that worker before it ends. Otherwise True.
     """
     from kestrel_sovereign.execution_custody import execution_finite_error, is_execution_control_error
     from kestrel_sovereign.kestrel_agent import (
@@ -336,16 +332,22 @@ async def complete_bound_agent_shutdown(
         originals = [*(error for error in prior if not isinstance(error, Exception)), *errors, *observed]
     terminal = execution_finite_error(*originals, retain_originals=True,
                                        prefer_cancellation=True, isolate_control_originals=True)
-    if report is not None:
-        from kestrel_sovereign.storage.retirement import (
-            agent_storage_retirement_handle,
-        )
-
-        handle = agent_storage_retirement_handle(agent)
-        if handle is not None and handle.reported_retiring:
-            report(STORAGE_NOT_YET_RELEASED)
     if terminal is not None:
         raise terminal
+    from kestrel_sovereign.multi_agent.agent_release import (
+        AgentReleaseDeferred,
+        AgentResourceReleases,
+    )
+    from kestrel_sovereign.storage.retirement import agent_storage_retirement_handle
+
+    # Ending the process is this session's release of the agent's storage:
+    # it goes through the one gate, and is reported while it is deferred.
+    releases = AgentResourceReleases()
+    releases.retain("standalone", agent_storage_retirement_handle(agent))
+    if isinstance(releases.release_agent_resources("standalone"), AgentReleaseDeferred):
+        logger.warning(STORAGE_NOT_YET_RELEASED)
+        return False
+    return True
 
 
 async def _close_context_after_startup_failure(

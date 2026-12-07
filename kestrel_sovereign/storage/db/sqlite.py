@@ -1124,6 +1124,48 @@ def _prune_retained_aiosqlite_closes(
             )
 
 
+def _retained_close_pending(
+    connection: aiosqlite.Connection, record: _RetainedAiosqliteClose
+) -> bool:
+    """Whether this retained close still owns its worker or native connection."""
+    return (
+        _aiosqlite_worker_is_alive(connection)
+        or (record.close_task is not None and not record.close_task.done())
+        or record.acquisition is not None
+        and not record.acquisition.retirement_confirmed
+    )
+
+
+async def _await_retained_close_progress(
+    retained_closes: _RetainedAiosqliteCloses,
+) -> None:
+    """Wait until something a pending retained close waits on may have ended.
+
+    Each retained close is waited on through the tasks that end it: its own
+    close task and the retirement task that joins its worker. A worker whose
+    retirement task was never admitted has nothing to await, so its thread is
+    polled at the interval that retirement task itself uses. A close whose
+    native retirement failed after its worker exited can never complete:
+    this then waits until it is cancelled, and the caller's release never
+    runs (#4328).
+    """
+    tasks: set[asyncio.Future] = set()
+    worker_alive = False
+    for connection, record in tuple(retained_closes.items()):
+        if not _retained_close_pending(connection, record):
+            continue
+        for task in (record.close_task, record.retirement_task):
+            if task is not None and not task.done():
+                tasks.add(task)
+        worker_alive = worker_alive or _aiosqlite_worker_is_alive(connection)
+    if tasks:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    elif worker_alive:
+        await asyncio.sleep(_AIOSQLITE_WORKER_SHUTDOWN_POLL_S)
+    else:
+        await asyncio.get_running_loop().create_future()
+
+
 def _native_connection(
     connection: aiosqlite.Connection, acquisition: Optional[_SQLiteAcquisition]
 ) -> object:
@@ -1788,29 +1830,20 @@ class SQLiteBackend(DatabaseBackend):
         _prune_retained_aiosqlite_closes(
             self._retired_connection_closes, preserve_control_outcomes=True
         )
-        return any(_aiosqlite_worker_is_alive(connection) or (record.close_task is not None and not record.close_task.done())
-                   or record.acquisition is not None and not record.acquisition.retirement_confirmed
+        return any(_retained_close_pending(connection, record)
                    for connection, record in self._retired_connection_closes.items())
 
-    def add_connection_retirement_callback(
-        self, callback: Callable[[], None]
-    ) -> bool:
-        """Call ``callback()`` when a retiring connection's worker exits (#4328).
+    async def wait_for_connection_retirement(self) -> None:
+        """Return once ``connection_retirement_pending`` reads False (#4328).
 
-        Once per connection still retiring now, each when its retirement
-        releases it: at once for one whose worker has already exited. Returns
-        False, and never calls it, when no connection is retiring. A worker's
-        exit is not the whole of ``connection_retirement_pending``, so the
-        callback re-reads that rather than trusting the call. It runs on the
-        event loop, inside this backend's own bookkeeping: it must not block,
-        and must not call back into this backend before returning; schedule
-        anything more with ``loop.call_soon``.
+        It waits on the close and retirement tasks of every connection still
+        retiring, including one whose worker has already exited while its
+        close has not finished. It never raises a close's outcome: that stays
+        with the close's own owner. It does not return while a native
+        retirement can no longer complete.
         """
-        if not self.connection_retirement_pending:
-            return False
-        for connection in tuple(self._retired_connection_closes):
-            self._run_on_worker_exit(connection, callback)
-        return True
+        while self.connection_retirement_pending:
+            await _await_retained_close_progress(self._retired_connection_closes)
 
     def _raise_if_connection_retirement_pending(self) -> None:
         """Fail closed while any original backend-owned retirement is unresolved."""

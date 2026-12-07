@@ -5038,18 +5038,32 @@ class AsyncDatabase:
         )
         return backend_pending is True or factory_pending
 
-    def add_connection_retirement_callback(
-        self, callback: Callable[[], None]
-    ) -> bool:
-        """Call ``callback()`` as the backend's retiring connections retire.
+    async def wait_for_connection_retirement(self) -> None:
+        """Return once ``connection_retirement_pending`` reads False (#4328).
 
-        Delegates to the backend's own hook (only SQLite has one, #4328) and
-        returns False, never calling it, when the backend has none or nothing
-        is retiring there. SQLAlchemy engine retirement has no hook; a caller
-        that needs the whole fact re-reads ``connection_retirement_pending``.
+        It waits on whichever owner still reports a retiring connection: the
+        backend's closes (a worker still in its native close, or a close
+        still running after its worker exited) and the cached SQLAlchemy
+        engine, including when the engine is the only thing retiring. It
+        never raises a close's outcome; those stay with their own owners.
         """
-        add = getattr(self._backend, "add_connection_retirement_callback", None)
-        return callable(add) and add(callback) is True
+        while self.connection_retirement_pending:
+            if getattr(self._backend, "connection_retirement_pending", False) is True:
+                await self._backend.wait_for_connection_retirement()
+                continue
+            factory = next((
+                factory
+                for factory in (
+                    getattr(self, "_sovereign_sqla_factory", None),
+                    getattr(self, "_sovereign_sqla_retirement_owner", None),
+                )
+                if getattr(factory, "retirement_pending", False) is True
+            ), None)
+            if factory is None:
+                # Pending, with no owner that can be waited on: it cannot
+                # be confirmed retired.
+                await asyncio.get_running_loop().create_future()
+            await factory.wait_for_retirement()
 
     @property
     def cancellation_cleanup_pending(self) -> bool:

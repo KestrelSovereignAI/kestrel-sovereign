@@ -50,6 +50,7 @@ from kestrel_sovereign.storage.db.interface import ConnectionError
 from kestrel_sovereign.storage.db.sqlite import (
     SQLiteBackend,
     _aiosqlite_worker_is_alive,
+    _await_retained_close_progress,
     _capture_close_diagnostics,
     _close_aiosqlite_connection,
     _minimum_close_timeout_s,
@@ -208,6 +209,29 @@ class SovereignSqlaSessionFactory:
             or any(not task.done() for task in self._driver_close_tasks)
             or self.sqlite_connection_retirement_pending
         )
+
+    async def wait_for_retirement(self) -> None:
+        """Return once ``retirement_pending`` reads False (#4328).
+
+        It waits on the engine disposal, session close and driver close
+        tasks, then on the retirement of every driver connection still
+        retiring. It never raises their outcomes: ``finalize_retirement``
+        reports those.
+        """
+        while self.retirement_pending:
+            tasks = {
+                task
+                for task in (
+                    self._engine_dispose_task,
+                    *self._session_close_tasks,
+                    *self._driver_close_tasks,
+                )
+                if task is not None and not task.done()
+            }
+            if tasks:
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            else:
+                await _await_retained_close_progress(self._retired_sqlite_closes)
 
     def _capture_driver_close_result(self, task: asyncio.Task[None]) -> None:
         """Retain native receipts independently of a worker's liveness record."""

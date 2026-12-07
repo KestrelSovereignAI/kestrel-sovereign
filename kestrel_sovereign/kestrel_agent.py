@@ -9990,32 +9990,23 @@ Expected Duration: {expected_duration}
             else lifecycle if lifecycle is not None else background
         )
 
-    def storage_retirement_handle(self):
-        """This agent's primary database, to ask whether it has retired (#4328).
-
-        A lifecycle owner keeps the returned handle, not the agent, and asks it
-        at each irreversible release. None when no storage was opened.
-        """
-        from kestrel_sovereign.storage.retirement import (
-            agent_storage_retirement_handle,
-        )
-
-        return agent_storage_retirement_handle(self)
-
     def _record_retained_tail_close_overrun(self, owner, outcome) -> bool:
         """Classify a retained tail step that ended in a close overrun (#4000).
 
         ``owner`` is a durable tail step its observer stopped watching (the
         guard or the caller's deadline left it no time), retained and joined
-        later. True, recorded as degraded cleanup, when it ended in a close
-        overrun alone, as ``is_close_overrun_report`` defines one, and its own
-        Task was never asked to cancel. That holds whether or not the worker
-        the close left running has retired: completion only reports degraded,
-        and every irreversible release asks the storage's retirement itself,
-        live, when it would run (#4328). The result depends only on the
-        step's outcome, so every observer gets the same one. An overrun that
-        carries any other failure is raised. Either way it is logged, with its
-        cause chain.
+        later. Every observer classifies it the same way, whichever comes
+        first and whether or not the worker the close left running has
+        retired yet: the step has ended, so its outcome and its Task's
+        cancellation request no longer change.
+
+        It is recorded as degraded cleanup, and True is returned so the
+        overrun is not raised, when it ended in a close overrun alone, as
+        ``is_close_overrun_report`` defines one, and its own Task was never
+        asked to cancel. A worker still in its native close does not change
+        that: the releases that must wait for it are gated on the agent's
+        storage handle instead (#4328). An overrun that carries any other
+        failure is raised. Either way it is logged with its cause chain.
         """
         from kestrel_sovereign.storage.db.sqlite import (
             SQLiteCloseOverrunError,
@@ -10065,9 +10056,9 @@ Expected Duration: {expected_duration}
         A bounded shutdown uses a borrowed observation: caller cancellation
         leaves promptly while these original owners remain for the reaper.
         A retained tail step that ended only in a close overrun is recorded
-        as degraded cleanup and not raised, whether or not its worker has
-        retired: releases that depend on that ask the storage themselves
-        (#4000, #4328). Its other outcomes are reported as before.
+        as degraded cleanup and not raised (#4000), whether or not the
+        worker it left running has retired; its other outcomes are reported
+        as before.
         This waiter raises ``CancelledError`` only when it was cancelled
         itself. A continuation that fails, or that a third party cancels, is
         retried once: if the retry closes storage the join succeeds, and if
