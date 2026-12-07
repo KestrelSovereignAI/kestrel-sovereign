@@ -18,8 +18,8 @@ generated: true
 Auto-generated file-tree + per-file purpose index. Always-loaded context for the kestrel-agent
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
-**Generated:** 2026-12-06
-**Scope:** 4006 tracked files (3074 `.py`, 408 `.md`, 524 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Generated:** 2026-12-07
+**Scope:** 4008 tracked files (3074 `.py`, 410 `.md`, 524 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -487,7 +487,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/endpoints/host_stop.py** — Sovereign host door for cooperative, receipt-gated Stop fan-out.
   - `class HostStopBody`; `class PeerStopCircuitResetBody`; `async def host_stop_status(request, response)`; `async def peer_stop_circuit_state(request, response)`; `async def reset_peer_stop_circuit(request, response, body)`; `async def peer_stop_circuit_events(request, response, target, limit)`; `async def stop_host(request, response, body)`; `async def host_stop_receipts(request, response, since, until, …)`
 - **kestrel_sovereign/endpoints/mcp_oauth.py** — Public web OAuth client identity and callback shell; neither grants authority.
-  - `async def client_metadata(request)`; `async def callback_page(request)`
+  - `async def client_metadata(request)`; `async def callback_page(request)`; `async def issuer_callback_page(request)`
 - **kestrel_sovereign/endpoints/mcp_server.py** — Private first-party consent routes; the optional MCP SDK is loaded on opt-in.
   - `def create_consent_router(resolve_controller)`
 - **kestrel_sovereign/endpoints/memories.py** — Memory and knowledge graph endpoints.
@@ -1245,7 +1245,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/mcp_input_store.py** — Encrypted MCP continuation custody, separate from permission to execute.
   - `class MCPInputConflict`; `class MCPInputIntegrityError`; `def mcp_input_envelope_aad(scope)`; `class MCPInputBinding`; `class MCPInputRecord`; `class MCPInputClaim`; `class MCPInputStore`
 - **kestrel_sovereign/mcp_oauth.py** — Host-owned MCP OAuth identity and authenticated connection boundaries.
-  - `class MCPOAuthRegisteredClient`; `class MCPOAuthHostPolicy`; `class MCPOAuthAction`; `class MCPOAuthAuthorizationRequest`; `class MCPOAuthCallback`; `class MCPOAuthConnectRequest`; `class MCPOAuthConnectionStatus`; `class MCPOAuthRequestError`; `…`
+  - `def mcp_oauth_issuer_redirect_uri(redirect_uri, issuer)`; `def is_mcp_oauth_issuer_callback(path)`; `class MCPOAuthRegisteredClient`; `class MCPOAuthHostPolicy`; `class MCPOAuthAction`; `class MCPOAuthAuthorizationRequest`; `class MCPOAuthCallback`; `class MCPOAuthConnectRequest`; `…`
 - **kestrel_sovereign/mcp_server/__init__.py** — Native remote MCP server direction and its host-owned authorization.
 - **kestrel_sovereign/mcp_server/consent.py** — Request-owned approval of one pending request, never a durable OAuth grant.
   - `class MCPConsentApproval`; `class MCPConsentAuthority`
@@ -2607,6 +2607,8 @@ Repo entry points and standard project files.
 - **docs/releases/v0.66.15.md** — 0.66.15 — MCP OAuth scope approval — The MCP OAuth host can return HTTP 409 with `mcp_oauth_additional_scope_approval_required` when a connector asks for scopes outside the operator's approved set.
 - **docs/releases/v0.66.16.md** — 0.66.16 — Python 3.11 feature discovery — Feature discovery runs on Python 3.11 again.
 - **docs/releases/v0.66.17.md** — 0.66.17 — Native MCP OAuth scope discovery — The native MCP server publishes the scopes clients can select during setup when every registered client has the same scope profile.
+- **docs/releases/v0.66.18.md** — 0.66.18 — MCP OAuth dynamic client registration — Core accepts a public client ID issued by an MCP authorization server for the original connector setup.
+- **docs/releases/v0.66.19.md** — 0.66.19 — Issuer-specific MCP OAuth callbacks — Dynamically registered MCP clients can receive a callback on a URL specific to their authorization server.
 - **docs/releases/v0.66.3.md** — 0.66.3 — incremental co-hosted native HTTP — Candidate release notes; publication/deployment and downstream acceptance remain separate gates for [#4016](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/4016).
 - **docs/releases/v0.66.4.md** — 0.66.4: feature installs survive `kestrel update` — - **The host manifest records feature installs and removals** ([#4127](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/4127), [#4148](https://github.com/KestrelSovereignAI/kestrel-sove…
 - **docs/releases/v0.66.5.md** — 0.66.5 — explicitly isolated standalone native bootstrap — Candidate release notes; publication, deployment health and downstream acceptance remain separate gates.
@@ -5534,7 +5536,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_mcp_input_browser_runner.py** — Actual wheel custody failures must stop native browser acceptance.
   - `def runner()`; `def source_tree(tmp_path)`; `def test_input_browser_support_matches_the_public_host_feature_minimum()`; `def test_input_browser_runtime_install_resolves_candidate_dependencies()`; `def test_native_browser_refuses_unknown_suite_before_building()`; `def test_native_consent_ci_runs_and_retires_the_same_owned_namespace()`; `def test_input_browser_rejects_wheel_without_exact_unique_source_bytes(tmp_path, source_tree, fault)`; `def test_input_browser_binds_the_installed_runtime_to_real_wheel_bytes(tmp_path, source_tree)`; `…`
 - **tests/unit/test_mcp_oauth_controller.py** — Host contract checks over real HTTP/authentication; no vendor protocol claim.
-  - `class HostContractConsumer`; `async def controller(oauth_boundary)`; `async def begin(b)`; `def callback_body(b)`; `async def test_registered_client_redirect_is_scoped_to_its_resource(controller, change, status)`; `async def test_loopback_authorize_accepts_only_the_registered_resource_on_the_exact_loopback_origin(controller)`; `async def test_native_http_complete_connect_read_and_local_disconnect_contract(controller)`; `async def test_foreign_principal_cannot_consume_or_cancel_an_original_operation(controller, route)`; `…`
+  - `class HostContractConsumer`; `async def controller(oauth_boundary)`; `async def begin(b)`; `def callback_body(b)`; `async def test_registered_client_redirect_is_scoped_to_its_resource(controller, change, status)`; `async def test_dynamic_client_redirect_requires_the_original_public_client_binding(controller, change)`; `async def test_loopback_authorize_accepts_only_the_registered_resource_on_the_exact_loopback_origin(controller)`; `async def test_native_http_complete_connect_read_and_local_disconnect_contract(controller)`; `…`
 - **tests/unit/test_mcp_oauth_host.py** — Actual Core feature activation and HTTP credentials govern original OAuth leases.
   - `class OwnedOAuthFeature`; `async def oauth_boundary(tmp_path, monkeypatch)`; `async def issue(boundary)`; `async def test_connection_lease_survives_request_end_with_separate_current_credential_proof(oauth_boundary)`; `async def test_current_principal_renews_the_original_connection_lease(oauth_boundary)`; `async def test_other_native_principal_cannot_renew_or_use_the_lease(oauth_boundary)`; `async def test_background_credential_use_is_fenced_immediately_by_native_key_rotation(oauth_boundary, monkeypatch)`; `async def test_original_owner_lifecycle_and_expiry_fence_background_credentials(oauth_boundary, withdrawal)`; `…`
 - **tests/unit/test_mcp_oauth_policy.py** — Host configuration cannot select vendor credentials or change client identity implicitly.
