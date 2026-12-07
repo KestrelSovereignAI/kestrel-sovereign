@@ -3066,8 +3066,12 @@ class KestrelAgent(
                 else:
                     logging.info("Cold-start: no Lighthouse snapshot found, starting fresh")
             except SnapshotCryptoError:
-                # The agent has a snapshot this host cannot open. Starting
-                # fresh would upload an empty database over it as the latest.
+                # The agent has a snapshot this host cannot open, or one that
+                # came back as an unauthenticated plaintext file
+                # (SnapshotUnauthenticatedError). Starting fresh would upload
+                # an empty database over it as the latest, and booting on the
+                # plaintext would run the agent on state anyone who can write
+                # the storage account could have chosen.
                 raise
             except (ImportError, AttributeError, TypeError, ConnectionError) as e:
                 if is_execution_control_error(e):

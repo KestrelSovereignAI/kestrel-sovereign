@@ -20,6 +20,7 @@ import ollama
 import pytest
 
 from tests.integration import live_routes
+from tests.shared.child_pytest import run_in_own_group
 from tests.integration.live_routes import (
     LiveCallBudget,
     bounded_live_call,
@@ -303,15 +304,13 @@ def test_the_shared_budget_beats_pytest_timeout_counting_setup(tmp_path):
     env["PYTHONPATH"] = str(_REPO_ROOT)
     env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
 
-    run = subprocess.run(
+    run = run_in_own_group(
         [
             sys.executable, "-m", "pytest", "-p", "pytest_timeout", "-p", "pytest_asyncio.plugin",
             "-p", "no:cacheprovider", "-q", "--no-header", "test_race.py",
         ],
         cwd=tmp_path,
         env=env,
-        capture_output=True,
-        text=True,
         timeout=60,
     )
 

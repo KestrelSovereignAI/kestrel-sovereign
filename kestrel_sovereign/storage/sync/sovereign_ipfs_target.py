@@ -24,6 +24,7 @@ from kestrel_sovereign.storage.sync.targets import (
     TrustTier,
     _offloaded_snapshot_bytes,
     already_uploaded,
+    manifest_records_sealed,
     restore_downloaded_snapshot,
 )
 
@@ -170,11 +171,10 @@ class SovereignIPFSTarget(ManifestManagerMixin, SyncTarget):
         timestamp = datetime.now(timezone.utc)
 
         # Resolve CID: env var -> local manifest
+        manifest = self._load_local_manifest()
         cid = os.environ.get("SOVEREIGN_IPFS_CID")
-        if not cid:
-            manifest = self._load_local_manifest()
-            if manifest:
-                cid = manifest.get("cid")
+        if not cid and manifest:
+            cid = manifest.get("cid")
 
         if not cid:
             logger.debug("No sovereign IPFS CID available for restore")
@@ -190,8 +190,16 @@ class SovereignIPFSTarget(ManifestManagerMixin, SyncTarget):
             response.raise_for_status()
             content = response.content
 
+            # The local manifest speaks for the CID it names, which is not
+            # the one restored when SOVEREIGN_IPFS_CID points elsewhere.
             written = await restore_downloaded_snapshot(
-                self.agent_id, content, dest_path, self.name
+                self.agent_id,
+                content,
+                dest_path,
+                self.name,
+                recorded_sealed=bool(manifest)
+                and manifest.get("cid") == cid
+                and manifest_records_sealed(manifest),
             )
 
             logger.info(

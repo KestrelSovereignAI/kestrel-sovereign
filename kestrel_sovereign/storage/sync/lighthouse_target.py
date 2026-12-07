@@ -48,6 +48,7 @@ from kestrel_sovereign.storage.sync.targets import (
     TrustTier,
     _offloaded_snapshot_file,
     already_uploaded,
+    manifest_records_sealed,
     restore_downloaded_snapshot,
 )
 
@@ -480,7 +481,11 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
             content = self._extract_snapshot_content(content)
 
             written = await restore_downloaded_snapshot(
-                self.agent_id, content, dest_path, self.name
+                self.agent_id,
+                content,
+                dest_path,
+                self.name,
+                recorded_sealed=self._snapshot_recorded_sealed(snapshot_cid),
             )
 
             logger.info(f"Restored {written} bytes from Lighthouse to {dest_path}")
@@ -611,6 +616,22 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
         uploads API record, a remote manifest), that size."""
         cid = await self._resolve_latest_cid()
         return cid, (self._known_snapshot_size(cid) if cid else None)
+
+    def _snapshot_recorded_sealed(self, cid: str) -> bool:
+        """Whether anything this host holds says the snapshot at ``cid`` was
+        sealed: the local manifest, this process's own upload (every upload
+        is sealed), or the remote manifest that named it. A record speaks
+        only for the CID it names. A plaintext download of such a snapshot
+        is refused, including the non-CAR bytes ``_extract_snapshot_content``
+        passes through."""
+        if getattr(self, "_latest_cid", None) == cid:
+            return True
+        return any(
+            isinstance(record, dict)
+            and record.get("snapshot_cid") == cid
+            and manifest_records_sealed(record)
+            for record in (self._load_local_manifest(), getattr(self, "_last_remote_manifest", None))
+        )
 
     def _known_snapshot_size(self, cid: str) -> Optional[int]:
         manifest = self._load_local_manifest()

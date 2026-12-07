@@ -27,9 +27,9 @@ import time
 import pytest
 import yaml
 
-from tests.shared import stall_sampler
+from tests.shared import stall_probes, stall_sampler
 from tests.shared.child_pytest import PROJECT_ROOT, child_pytest_env, run_child_pytest
-from tests.shared.stall_probes import collect_slowly, hold_gil
+from tests.shared.stall_probes import GilHold, collect_slowly, hold_gil
 from tests.shared.stall_sampler import (
     ENV_VAR,
     PLUGIN_NAME,
@@ -123,31 +123,82 @@ def _sampler_callbacks() -> list:
     ]
 
 
+def _stall_of_the_hold(hold: GilHold, stalls: list[dict]) -> dict:
+    """The stall that is the hold :func:`hold_gil` returned.
+
+    A stall covers the hold when it is at least as long, less the handoff.
+    ``hold_gil`` repeats a hold that came out short, and a stall includes up
+    to one sampling interval besides its hold, so an earlier, shorter hold's
+    stall can be long enough to cover the returned one too: holds of 0.9 s and
+    0.985 s were stalls of 0.955 s and 1.086 s (#4364). There is at most one
+    covering stall per hold made, and the returned hold, made last, is the
+    last of them.
+    """
+    covering = [stall for stall in stalls if stall["wall_s"] >= hold.wall - HANDOFF_SECONDS]
+    assert 1 <= len(covering) <= hold.holds, f"hold {hold}, stalls {stalls}"
+    return covering[-1]
+
+
+def _quarter_calibration(patch: pytest.MonkeyPatch) -> None:
+    """Make :func:`hold_gil`'s first hold a quarter of what was asked, so it retries."""
+    calibrated = stall_probes._items_for
+    patch.setattr(stall_probes, "_items_for", lambda seconds: calibrated(seconds) // 4)
+
+
 @requires_gil
-def test_a_held_gil_is_a_stall_with_advancing_cpu(tmp_path):
+@pytest.mark.parametrize("retried", [False, True], ids=["first-hold", "retried-hold"])
+def test_a_held_gil_is_a_stall_with_advancing_cpu(tmp_path, monkeypatch, retried):
     """The whole hold lands in one stall, and so does its CPU time.
 
     The sampler cannot sample while the hold keeps the GIL, so its sample
     before the stall precedes the hold's C call and its sample after follows it.
+    That holds for the hold ``hold_gil`` returns whether it was its first or a
+    retry of one that came out short; ``retried-hold`` makes the first short.
     """
+    if retried:
+        _quarter_calibration(monkeypatch)
     holds = []
     records = _sampled(
         tmp_path / "stalls.jsonl", lambda: holds.append(hold_gil(STALL_SECONDS)),
     )
 
-    ((hold_wall, hold_cpu),) = holds
-    assert hold_wall >= STALL_SECONDS, holds
-    assert hold_cpu >= 0.25, f"the hold barely ran ({holds}); the runner starved it"
+    (hold,) = holds
+    assert hold.wall >= STALL_SECONDS, holds
+    assert hold.cpu >= 0.25, f"the hold barely ran ({holds}); the runner starved it"
+    if retried:
+        assert hold.holds >= 2, f"the first hold was not short: {holds}"
     assert records[0]["kind"] == "header" and records[-1]["kind"] == "summary", records
     stalls = _of_kind(records, "stall")
-    covering = [stall for stall in stalls if stall["wall_s"] >= hold_wall - HANDOFF_SECONDS]
-    assert len(covering) == 1, f"holds {holds}, stalls {stalls}"
-    (stall,) = covering
-    assert stall["cpu_s"] >= hold_cpu - HANDOFF_SECONDS, (holds, stall)
+    stall = _stall_of_the_hold(hold, stalls)
+    assert stall["cpu_s"] >= hold.cpu - HANDOFF_SECONDS, (holds, stall)
     assert stall["late_s"] == pytest.approx(stall["wall_s"] - 0.1, abs=0.002), stall
     assert stall["worker"] == "probe" and stall["pid"] == os.getpid(), stall
     assert (stall["test"], stall["phase"]) == ("probe::test", "call"), stall
-    assert records[-1]["longest_stall"] == stall, records[-1]
+    # The longest may be an earlier hold's: the sampler keeps the first of equals.
+    assert records[-1]["longest_stall"] == max(stalls, key=lambda s: s["wall_s"]), records[-1]
+
+
+def test_the_returned_hold_is_matched_to_its_own_stall():
+    """#4364's own values: a short first hold whose stall covers the second.
+
+    The first hold came out under 0.9 s and was a stall of 0.955 s; the
+    second, the one returned, was 0.985 s and a stall of 1.086 s. Both stalls
+    are at least 0.985 s less the handoff.
+    """
+    first, second = {"wall_s": 0.955, "cpu_s": 0.902}, {"wall_s": 1.086, "cpu_s": 1.02}
+
+    assert _stall_of_the_hold(GilHold(0.985, 0.98, 2), [first, second]) is second
+    assert _stall_of_the_hold(GilHold(0.985, 0.98, 1), [second]) is second
+    # A short stall before it, as a short first hold usually is, covers nothing.
+    assert _stall_of_the_hold(GilHold(0.985, 0.98, 2), [{"wall_s": 0.7}, second]) is second
+    with pytest.raises(AssertionError):
+        # One hold cannot be two stalls: the sampler split it, or made one up.
+        _stall_of_the_hold(GilHold(0.985, 0.98, 1), [first, second])
+    with pytest.raises(AssertionError):
+        _stall_of_the_hold(GilHold(0.985, 0.98, 3), [first, second, second, second])
+    with pytest.raises(AssertionError):
+        # No stall holds the whole hold.
+        _stall_of_the_hold(GilHold(0.985, 0.98, 2), [first | {"wall_s": 0.9}])
 
 
 @pytest.mark.skipif(
@@ -562,7 +613,7 @@ CHILD_CONFTEST = textwrap.dedent(
     import os
     import threading
 
-    from tests.shared import stall_sampler
+    from tests.shared import stall_probes, stall_sampler
 
 
     def pytest_configure(config):
@@ -594,7 +645,7 @@ SAMPLED_PROBES = textwrap.dedent(
 
     import pytest
 
-    from tests.shared import stall_sampler
+    from tests.shared import stall_probes, stall_sampler
     from tests.shared.stall_probes import collect_slowly, hold_gil
 
 
@@ -629,7 +680,7 @@ UNSAMPLED_PROBES = textwrap.dedent(
     import gc
     import threading
 
-    from tests.shared import stall_sampler
+    from tests.shared import stall_probes, stall_sampler
 
 
     def test_nothing_is_installed(pytestconfig):

@@ -248,7 +248,7 @@ async def test_a_snapshot_whose_car_outgrows_one_tls_write_is_backed_up(tmp_path
     sealed = target._extract_snapshot_content(uploaded_car)
     assert uploaded_car == target._build_snapshot_car(sealed)[0]
     opened = tmp_path / "opened.db"
-    write_restored_snapshot("agent", sealed, opened)
+    write_restored_snapshot("agent", sealed, opened, recorded_sealed=True)
     raw = opened.read_bytes()
     with closing(sqlite3.connect(opened)) as restored, closing(sqlite3.connect(db)) as source:
         assert list(restored.iterdump()) == list(source.iterdump())
