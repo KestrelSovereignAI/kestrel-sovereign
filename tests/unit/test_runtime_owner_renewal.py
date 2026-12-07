@@ -574,10 +574,14 @@ class OwnerWritesHeld:
 
     ``SQLiteBackend.close`` joins a renewal on renewal's own connection, but
     it interrupts a transaction on the shared connection rather than waiting
-    for it. A heartbeat's maintenance writes there, so a close that lands
-    between one of its writes and its COMMIT leaves that commit's outcome
-    unknown, and the dispatcher rightly raises it at shutdown. That is a
-    different case from a renewal that meets a closed connection.
+    for it. That interruption is a defect, #4393, not behaviour this test
+    accepts: ``tests/unit/storage/test_sqlite_close_during_commit.py`` pins
+    what close should do as a strict xfail, and this gate only keeps the
+    defect out of a test about something else. A heartbeat's maintenance
+    writes on the shared connection, so a close that lands between one of
+    its writes and its COMMIT leaves that commit's outcome unknown, and the
+    dispatcher raises it at shutdown. This test is about a different case:
+    a renewal that meets a closed connection.
 
     While held, a renewal waits before its write and a heartbeat waits
     between its renewal and its maintenance; entering waits for the renewal
