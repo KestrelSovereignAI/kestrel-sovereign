@@ -29,7 +29,13 @@ and open gates are recorded in [the spike report](NATIVE_PROTOCOL_SPIKES.md).
 Use the published [MCP 2026-07-28 specification](https://modelcontextprotocol.io/specification/2026-07-28)
 and [A2A 1.0.1 specification](https://a2a-protocol.org/v1.0.1/specification/),
 the latest released A2A revision checked on 2026-10-19.
-Use official Python SDK implementations at every network boundary. MCP was tested at 2.3.0.
+Use native Python SDK implementations at every network boundary. The MCP
+baseline used upstream Python SDK 2.3.0. Durable Tasks use the published
+[Kestrel build of the MCP Python SDK](https://github.com/KestrelSovereignAI/kestrel-mcp-python-sdk/releases/tag/kestrel-mcp-2.3.1.dev19-ttl1),
+which preserves Task retention in the native response parser. The immutable
+release ties the matching `mcp` and `mcp-types` wheels to the reviewed source.
+Checkout-managed hosts must resolve that pair in the host lock before enabling
+Tasks, because `uv sync` selects the SDK recorded in that lock.
 Kestrel ships a reviewed, modified copy of the official A2A Python SDK in
 `kestrel_sdk.native_a2a`, owned by the shared SDK 0.42 `a2a` extra. Its signing, HTTP authorization, borrowed-client
 ownership and response-decoding fixes preserve the A2A 1.0.1 wire protocol.
@@ -571,14 +577,15 @@ The Phase 0 candidate `mcp==2.3.0` does **not** ship concrete classes for the
 and must not be used for this extension. Implement the published task contract
 through the official SDK's public `ClientExtension` and `ResultClaim` interfaces,
 with typed requests/results checked against the official 2026-07-28 schema and
-recorded schema provenance. Keep MCP on its published official Python SDK.
+recorded schema provenance. The matching Kestrel release wheels supply the
+native response parser for that contract.
 This uses the SDK's extension mechanism; it does not introduce a private wire
 protocol or a generic-result adapter, and it does not require an upstream PR or
 a separate Python Tasks distribution before implementation can proceed.
 
-[#3684](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/3684)
-still requires the durable task/wait provider, authorized task operations,
-tool-call result handling and interoperability tests. The method-specific
+Tasks require the durable task/wait provider, authorized task operations,
+tool-call result handling and interoperability tests. Acceptance is tracked
+in [#3684](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/3684). The method-specific
 result claims must follow the extension's published method set. Raise dependency
 bounds when required; the Phase 0 version is not a ceiling. Until the actual
 provider handles these requirements, do not advertise Tasks. Surface a server's
@@ -821,9 +828,9 @@ Task cannot take this exit. Private retained inventory includes uncertain and
 input-held work for owner reconstruction; remote inventory keeps its existing
 ATTACHED/SETTLED meaning.
 
-This coordinator is private storage; the following host composes its actual
-Input routing. Observer/wait-provider integration, Apps delivery and full
-native/browser acceptance remain required before Tasks is advertised.
+The governed host composes this storage coordinator with Input routing.
+The MCP Feature adds observation, wait-provider integration, and Apps delivery
+to the same Task lifecycle.
 
 ### Governed initial Task and Input host
 
@@ -858,13 +865,12 @@ A continuation proven never sent retires Task and Input claims together as
 NOT_SENT and NON_RESUMABLE in one transaction. This local disposition is never
 a remote completion; errors after a continuation starts remain uncertain.
 
-The Feature's private runtime composes from the same confirmed registration
-batch and the published SDK extension surface. Its owned local maintenance
-closes expired linked waits and reconciles custody without a principal or
-remote Task I/O. Public configuration and `supports_mcp_task_host` remain off.
-The official SDK TTL normalization issue #3866, observation/provider/actions,
-pending Apps/final delivery and complete native/browser acceptance still gate
-activation. MCP remains on the published official SDK without a runtime patch.
+The Feature's Task runtime composes from the same confirmed registration batch
+and the SDK extension surface. Its owned local maintenance closes expired
+linked waits and reconciles custody. Task observation uses the original saved
+OAuth grant and the durable host's observation budget. The Feature's Tasks
+setting requires the Inputs and OAuth hosts and an SDK build with the native
+retention fix. Release acceptance is tracked in [#3684](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/3684).
 
 ### Registered native Task actions
 
@@ -905,11 +911,9 @@ The nullable action column migrates existing SQLite and PostgreSQL rows and
 obeys the same privacy gate as other dispatch evidence. An unconfirmed handler
 or audit outcome never authorizes replay.
 
-This dispatch foundation does not instantiate the Task host, enable polling,
-advertise the extension or establish provider and Apps acceptance. Those remain
-the separate #3684 host gates, together with the published official MCP SDK's
-Task TTL validation defect. Genuine MRTR input and native Task input continue
-to have separate wire semantics and custody.
+The MCP Feature owns Task host startup, polling, capability advertisement, and
+provider and Apps acceptance. Genuine MRTR input and native Task input retain
+separate wire semantics and custody.
 
 ## A2A 1.0 cutover
 
@@ -2006,9 +2010,9 @@ registered query parameter. The common boundary is the optional OAuth server
 implementation, so Kestrel implements all three standard OAuth endpoints with
 Authlib authentication and native grant storage. It preserves the original
 registered callback string, including its query, and returns the original state
-and issuer. Request values are never rewritten to satisfy SDK handlers. The MCP
-SDK is neither patched nor vendored. Authlib's dependency floor covers the tested request-payload
-contract; the published official MCP SDK remains unchanged.
+and issuer. Request values are never rewritten to satisfy SDK handlers. Authlib's
+dependency floor covers the tested request-payload contract for these OAuth
+endpoints.
 Malformed Basic authentication is normalized only around Authlib's header
 decoder, before host-owned client lookup. Decoding errors cannot consume a code
 or revoke a grant, and unrelated host/SQL controls remain outside that catch.
