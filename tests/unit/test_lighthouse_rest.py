@@ -551,16 +551,21 @@ async def test_a_snapshot_download_gets_the_time_its_size_buys(size_from):
 
 
 @pytest.mark.asyncio
-async def test_a_snapshot_download_past_its_size_budget_is_abandoned():
-    """The budget follows the size: the same twelve minutes is far past what
-    a 10 MB snapshot buys (the 60 s default), so that download is abandoned
-    and says why."""
+@pytest.mark.parametrize("size_from", ["manifest", "content-length"])
+async def test_a_snapshot_download_past_its_size_budget_is_abandoned(size_from):
+    """The budget follows the size, wherever the size came from: the same
+    twelve minutes is far past what a 10 MB snapshot buys (the 60 s
+    default), so that download is abandoned and says why."""
     with virtual_loop_time() as advance:
-        client = _slow_gateway(advance, waits=TWELVE_MINUTE_RESTORE)
+        client = _slow_gateway(
+            advance,
+            waits=TWELVE_MINUTE_RESTORE,
+            declare_length=10_000_000 if size_from == "content-length" else None,
+        )
         with pytest.raises(LighthouseDownloadTimeoutError, match="did not finish within 60s"):
             await client.download(
                 "QmSnapshot",
-                expected_bytes=10_000_000,
+                expected_bytes=10_000_000 if size_from == "manifest" else None,
                 stall_seconds=SNAPSHOT_DOWNLOAD_STALL_SECONDS,
             )
 

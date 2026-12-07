@@ -236,6 +236,27 @@ async def test_a_gcs_restore_past_its_size_budget_fails_by_name(tmp_path, monkey
 
 
 @pytest.mark.asyncio
+async def test_a_gcs_snapshot_that_downloads_empty_is_a_failure_not_none(tmp_path, monkeypatch):
+    """``latest.db`` exists: an empty body is a failed fetch. ``None`` would
+    tell the cold start the agent has no snapshot, and it would boot empty."""
+
+    class Blob:
+        size = 2_420_000_000
+
+        def download_as_bytes(self, **kwargs):
+            return b""
+
+    target = GCSTarget("bucket", agent_id=AGENT, state_dir=tmp_path)
+    bucket = SimpleNamespace(get_blob=lambda name, **kwargs: Blob())
+    monkeypatch.setattr(target, "_get_bucket", lambda: bucket)
+
+    result = await target.restore_snapshot(tmp_path / "kestrel_prime.db")
+
+    assert result is not None and not result.success
+    assert "GCS returned no bytes" in result.error
+
+
+@pytest.mark.asyncio
 async def test_a_hosted_agent_without_a_database_never_reaches_the_cold_start(
     tmp_path, monkeypatch
 ):
