@@ -25,6 +25,7 @@ class HostContractConsumer:
     def __init__(self, host):
         self.host = host
         self.calls, self.retired, self.leases = [], [], []
+        self.callbacks = []
         self.states = {}
         self.started = asyncio.Event()
         self.release = None
@@ -67,6 +68,7 @@ class HostContractConsumer:
     async def complete(self, handle, context, check, value):
         check()
         assert value["state"] == self.states[handle]
+        self.callbacks.append(value)
         self.calls.append(("complete", context.principal_id, handle))
         if self.fail_completion:
             raise TimeoutError("private-upstream-code-or-token")
@@ -363,6 +365,8 @@ async def test_issuer_redirect_controls_callback_without_iss(controller, change,
         assert result.status_code == status, result.text
         if error:
             assert result.json()["error"]["code"] == error
+        else:
+            assert b.runtime.callbacks == [payload]
     assert [call[0] for call in b.runtime.calls] == (["begin"] if error else ["begin", "complete"])
     if error:
         assert not b.host._pending and len(b.runtime.retired) == 1
