@@ -13,6 +13,7 @@ from kestrel_sdk.tools.base import ToolCategory, ToolParameter, ToolSchema
 
 from kestrel_sovereign.a2a.stores.unified.observability_store import ObservabilityStore
 from kestrel_sovereign.llm.adapter import ToolCall
+from kestrel_sovereign.mcp_tasks import MCPTaskHostPolicy
 from kestrel_sovereign.tools.effect_journal import (
     ToolEffectJournalUnavailable, bind_tool_effect_turn, current_tool_effect_execution,
     execute_tool_effect,
@@ -222,6 +223,29 @@ async def test_hold_and_tool_headroom_limits_refuse_without_changing_the_registr
     assert first.is_current and second.is_current
     assert first.registration.task_holds == {hold} and not second.registration.task_holds
     owner._release_task_owner_hold(hold)
+
+
+async def test_default_task_policy_retains_workspace_catalogs_and_preserves_headroom(dispatch):
+    owner = dispatch
+    policy = MCPTaskHostPolicy()
+
+    async def handler(value):
+        return {'success': True}
+
+    workspace = {'gmail': 30, 'drive': 18, 'docs': 2, 'slides': 4, 'sheets': 9}
+    bindings = [mount(owner, name, handler, count=size)[0] for name, size in workspace.items()]
+    extra = mount(owner, 'another_catalog', handler, count=2)[0]
+    holds = [owner._acquire_task_owner_hold(binding, max_holds=policy.max_active,
+        max_held_tools=policy.max_held_tools) for binding in bindings]
+    try:
+        with pytest.raises(ResourceConflict, match='registry headroom'):
+            owner._acquire_task_owner_hold(extra, max_holds=policy.max_active,
+                max_held_tools=policy.max_held_tools)
+        assert all(binding.is_current for binding in bindings)
+        assert not extra.registration.task_holds
+    finally:
+        for hold in holds:
+            owner._release_task_owner_hold(hold)
 
 
 async def test_explicit_unmount_leaves_old_holds_inert_and_uncounted(dispatch):
