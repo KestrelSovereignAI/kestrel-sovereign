@@ -156,7 +156,7 @@ async def test_one_sync_uploads_the_snapshot_once_and_rewrites_latest(
     assert result.bytes_synced == len(upload["data"])
     manifest = target._load_local_manifest()
     opened = tmp_path / "opened.db"
-    write_restored_snapshot("agent", upload["data"], opened)
+    write_restored_snapshot("agent", upload["data"], opened, recorded_sealed=True)
     assert manifest["content_hash"] == hashlib.sha256(opened.read_bytes()).hexdigest()
 
     (rewrite,) = bucket.rewrites

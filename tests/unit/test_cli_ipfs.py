@@ -467,7 +467,7 @@ def test_pin_publishes_only_sealed_snapshots(tmp_path, monkeypatch, known_agents
     assert b"hello" in db.read_bytes() and b"hello" not in sent
     assert b"SQLite format 3" not in sent
     opened = tmp_path / "opened.db"
-    write_restored_snapshot("did:test:alice", sent, opened)
+    write_restored_snapshot("did:test:alice", sent, opened, recorded_sealed=True)
     conn = sqlite3.connect(str(opened))
     rows = conn.execute("SELECT val FROM t").fetchall()
     conn.close()

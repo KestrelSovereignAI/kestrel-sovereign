@@ -32,6 +32,12 @@ class S3Target(SyncTarget):
     Amazon S3 / S3-compatible storage target.
 
     Stores encrypted database snapshots and WAL segments in S3.
+
+    Upload only: there is no ``restore_snapshot`` here, so nothing downloaded
+    from S3 is ever written as the database. A restore added to this target
+    must go through ``restore_downloaded_snapshot`` like the others, which
+    refuses an unauthenticated plaintext download
+    (``tests/unit/test_snapshot_encryption.py`` holds every target to that).
     """
 
     def __init__(

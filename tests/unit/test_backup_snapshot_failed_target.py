@@ -21,6 +21,7 @@ carrying the bucket and prefix, which may not cross into ``signal_log.error``.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import pkgutil
@@ -549,6 +550,12 @@ async def test_the_lighthouse_restore_gives_the_download_the_manifests_size(
     })
     monkeypatch.setattr(target, "_resolve_latest_cid", AsyncMock(return_value="QmSnap"))
 
+    # The stub download is a plaintext file from before snapshots were sealed,
+    # and nothing here records it as sealed: restored only under the opt-in.
+    monkeypatch.setenv(
+        "KESTREL_RESTORE_PLAINTEXT_SNAPSHOT",
+        hashlib.sha256(b"SQLite format 3\x00not a real snapshot").hexdigest(),
+    )
     await target.restore_snapshot(tmp_path / "restored.db")
 
     assert seen["cid"] == "QmSnap"
@@ -611,6 +618,12 @@ async def test_a_cold_start_restore_gets_the_size_from_the_uploads_api(tmp_path,
     target = LighthouseTarget(api_key="k", agent_id="agent", state_dir=tmp_path)
     monkeypatch.setattr(target, "_is_structured_snapshot_upload", lambda u: u.get("cid") == "QmCold")
 
+    # The stub download is a plaintext file from before snapshots were sealed,
+    # and nothing here records it as sealed: restored only under the opt-in.
+    monkeypatch.setenv(
+        "KESTREL_RESTORE_PLAINTEXT_SNAPSHOT",
+        hashlib.sha256(b"SQLite format 3\x00not a real snapshot").hexdigest(),
+    )
     await target.restore_snapshot(tmp_path / "restored.db")
 
     assert seen["cid"] == "QmCold"

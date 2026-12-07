@@ -136,7 +136,7 @@ def agent_db(tmp_path):
 
 def _rows(content: bytes, tmp_path: Path) -> list[tuple]:
     restored = tmp_path / "restored.db"
-    write_restored_snapshot("agent", content, restored)
+    write_restored_snapshot("agent", content, restored, recorded_sealed=True)
     with closing(sqlite3.connect(restored)) as conn:
         rows = conn.execute("SELECT id, body FROM memories ORDER BY id").fetchall()
     restored.unlink()
