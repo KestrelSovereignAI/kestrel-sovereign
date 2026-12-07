@@ -57,6 +57,10 @@ from kestrel_sovereign.storage.sync.lighthouse_target import LighthouseTarget
 from kestrel_sovereign.storage.sync.s3_target import S3Target
 from kestrel_sovereign.storage.sync.service import SyncService
 from kestrel_sovereign.storage.sync.sovereign_ipfs_target import SovereignIPFSTarget
+from kestrel_sovereign.storage.transfer_budget import (
+    MAX_SNAPSHOT_BYTES,
+    SNAPSHOT_DOWNLOAD_STALL_SECONDS,
+)
 from kestrel_sovereign.storage.sync.targets import (
     SYNC_TARGET_KINDS,
     SyncResult,
@@ -535,7 +539,9 @@ async def test_the_lighthouse_restore_gives_the_download_the_manifests_size(
         def __init__(self, *args, **kwargs):
             pass
 
-        async def download(self, cid, timeout=None, *, expected_bytes=None):
+        async def download(
+            self, cid, timeout=None, *, expected_bytes=None, max_bytes=None, stall_seconds=None
+        ):
             seen["cid"], seen["expected_bytes"] = cid, expected_bytes
             return b"SQLite format 3\x00not a real snapshot"
 
@@ -570,7 +576,9 @@ async def test_the_lighthouse_restore_records_the_exception_type_too(tmp_path, m
         def __init__(self, *args, **kwargs):
             pass
 
-        async def download(self, cid, timeout=None, *, expected_bytes=None):
+        async def download(
+            self, cid, timeout=None, *, expected_bytes=None, max_bytes=None, stall_seconds=None
+        ):
             raise httpx.ReadTimeout("")
 
         async def close(self):
@@ -600,14 +608,17 @@ async def test_a_cold_start_restore_gets_the_size_from_the_uploads_api(tmp_path,
         def __init__(self, *args, **kwargs):
             pass
 
-        async def get_uploads(self):
+        async def get_uploads(self, last_key=None):
             return {"fileList": [{
                 "cid": "QmCold", "fileName": "kestrel_state__agent__20260831_120132.car",
                 "fileSizeInBytes": "1209462784", "createdAt": "2026-08-31T12:01:32Z",
-            }]}
+            }], "totalFiles": 1}
 
-        async def download(self, cid, timeout=None, *, expected_bytes=None):
+        async def download(
+            self, cid, timeout=None, *, expected_bytes=None, max_bytes=None, stall_seconds=None
+        ):
             seen["cid"], seen["expected_bytes"] = cid, expected_bytes
+            seen["stall_seconds"], seen["max_bytes"] = stall_seconds, max_bytes
             return b"SQLite format 3\x00not a real snapshot"
 
         async def close(self):
@@ -628,6 +639,11 @@ async def test_a_cold_start_restore_gets_the_size_from_the_uploads_api(tmp_path,
 
     assert seen["cid"] == "QmCold"
     assert seen["expected_bytes"] == 1_209_462_784
+    # Guarded: held to that size's budget, and abandoned once it stalls (#4368).
+    assert seen["stall_seconds"] == SNAPSHOT_DOWNLOAD_STALL_SECONDS
+    # The restore holds the download in memory: it reads no more than the
+    # largest snapshot a restore takes (#4368).
+    assert seen["max_bytes"] == MAX_SNAPSHOT_BYTES
 
 
 @pytest.mark.asyncio

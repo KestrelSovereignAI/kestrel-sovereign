@@ -445,7 +445,9 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
             dest_path: Where to write the restored database file
 
         Returns:
-            SyncResult if restore succeeded, None if no snapshot found
+            SyncResult if restore succeeded, None if no snapshot exists, and
+            a failed SyncResult when one exists, or may exist (the uploads
+            listing failed), but could not be fetched
 
         Raises:
             SnapshotCryptoError: A snapshot was found and downloaded but this
@@ -465,18 +467,34 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
             from kestrel_sovereign.storage.providers.lighthouse_rest import (
                 LighthouseRestClient,
             )
+            from kestrel_sovereign.storage.transfer_budget import (
+                MAX_SNAPSHOT_BYTES,
+                SNAPSHOT_DOWNLOAD_STALL_SECONDS,
+            )
 
             client = LighthouseRestClient(api_key=self.api_key)
             # Whichever path named the snapshot also named its size when it
             # could (the local manifest, the uploads API record, a remote
             # manifest); a known size buys the gateway the patience a 1.2 GB
-            # CAR needs before its first byte (#3189).
-            content = await client.download(snapshot_cid, expected_bytes=expected_bytes)
-            await client.close()
+            # CAR needs before its first byte, and the download the time its
+            # size needs (#3189). One that stops sending bytes is abandoned
+            # rather than waited on for that whole budget, and the download
+            # is held in memory, so it stops at the largest snapshot a restore
+            # takes; with no size named anywhere, that size sets its budget
+            # (#4368).
+            try:
+                content = await client.download(
+                    snapshot_cid,
+                    expected_bytes=expected_bytes,
+                    max_bytes=MAX_SNAPSHOT_BYTES,
+                    stall_seconds=SNAPSHOT_DOWNLOAD_STALL_SECONDS,
+                )
+            finally:
+                await client.close()
 
             if not content:
-                logger.warning("Empty snapshot downloaded from Lighthouse")
-                return None
+                # The snapshot exists; "no snapshot" would start the agent empty.
+                raise ValueError(f"Lighthouse returned no bytes for snapshot {snapshot_cid}")
 
             content = self._extract_snapshot_content(content)
 
@@ -679,17 +697,14 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
         try:
             from kestrel_sovereign.storage.providers.lighthouse_rest import (
                 LighthouseRestClient,
+                list_all_uploads,
             )
 
             client = LighthouseRestClient(api_key=self.api_key)
             try:
-                result = await client.get_uploads()
+                uploads = await list_all_uploads(client)
             finally:
                 await client.close()
-
-            uploads = result.get("fileList", [])
-            if not isinstance(uploads, list):
-                return None
 
             agent_snapshots = [
                 u for u in uploads if self._is_structured_snapshot_upload(u)
@@ -721,8 +736,10 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
             return None
 
         except Exception as e:
+            # Not ``None``: that means the account lists no snapshot for this
+            # agent, and a cold start boots empty on it (#4368).
             logger.warning("Failed to query Lighthouse uploads API: %s: %s", type(e).__name__, e)
-            return None
+            raise
 
     @staticmethod
     def _upload_size(upload: Dict[str, Any]) -> Optional[int]:
@@ -757,8 +774,9 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
                 return None
             return manifest.get("snapshot_cid")
         except Exception as e:
+            # A manifest that cannot be read names a snapshot all the same.
             logger.warning(f"Failed to read manifest {manifest_cid}: {e}")
-            return None
+            raise
 
     async def sync_wal(self, wal_path: Path, position: int) -> SyncResult:
         """No-op for Lighthouse. WAL sync is not appropriate for content-addressed storage.

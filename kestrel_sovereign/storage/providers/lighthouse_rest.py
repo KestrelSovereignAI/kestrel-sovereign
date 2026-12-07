@@ -16,6 +16,7 @@ no API key: ``LighthouseGateway`` reads it alone, and ``LighthouseRestClient``
 adds the account API, which does.
 """
 
+import asyncio
 import io
 import logging
 import os
@@ -25,6 +26,11 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Sequence, Union
 
 import httpx
+
+from kestrel_sovereign.storage.transfer_budget import (
+    MAX_SNAPSHOT_BYTES,
+    transfer_budget_seconds,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +76,12 @@ class LighthouseDownloadLimitError(ValueError):
     """A bounded gateway download exceeded its byte ceiling."""
 
 
+class LighthouseDownloadTimeoutError(TimeoutError):
+    """A guarded gateway download stopped sending bytes, or outlived the
+    budget its size buys (#4368). The message names which, so a restore's
+    failure reason is never the empty string a bare timeout carries."""
+
+
 def deal_records(status: Any) -> List[Mapping]:
     """The Filecoin deals a ``get_deal_status`` response names.
 
@@ -95,29 +107,52 @@ def deal_records(status: Any) -> List[Mapping]:
 
 
 async def list_all_uploads(client: Any) -> List[Dict[str, Any]]:
-    """Every upload record in the account ``client`` authenticates as.
+    """Every upload record in the account ``client`` authenticates as, or an
+    exception.
 
     ``files_uploaded`` has no nextLastKey/lastKey: the cursor is the last
-    record's id (page size 1000), and listing continues until a page is
-    empty. A repeated or missing cursor ends it rather than looping. An
-    entry that is not a record is dropped, so every reader gets mappings.
+    record's id (page size 1000). The listing ends at an empty page or once
+    it holds the first page's ``totalFiles``, whichever comes first: the
+    count can move while retention deletes, so an empty page short of it is
+    an end, not a failure. An entry that is not a record is dropped, so
+    every reader gets mappings.
+
+    A listing cut short is never returned as the whole account: a reader
+    would take an upload on a page not read for one that does not exist, so
+    a cold start would boot its agent empty and storage health would report
+    no uploads (#4368). A page that is not a listing, and a page after which
+    the listing cannot go on (its last record has no id, or the id repeats
+    an earlier cursor), raise instead.
     """
     uploads: List[Dict[str, Any]] = []
+    total: Optional[int] = None
     last_key: Optional[str] = None
     seen_cursors: set[str] = set()
     while True:
         page = await client.get_uploads(last_key=last_key)
-        file_list = page.get("fileList", [])
-        if not isinstance(file_list, list) or not file_list:
-            break
+        file_list = page.get("fileList") if isinstance(page, Mapping) else None
+        if not isinstance(file_list, list):
+            raise ValueError(
+                f"Lighthouse uploads page after cursor {last_key!r} has no "
+                f"fileList list: {type(file_list).__name__}"
+            )
+        if not file_list:
+            return uploads
+        if total is None and page.get("totalFiles") is not None:
+            total = int(page["totalFiles"])
         # A record is a JSON object; anything else names no upload.
         records = [item for item in file_list if isinstance(item, dict)]
         uploads.extend(records)
-        last_key = str(records[-1].get("id")) if records and records[-1].get("id") else None
-        if not last_key or last_key in seen_cursors:
-            break
-        seen_cursors.add(last_key)
-    return uploads
+        if total is not None and len(uploads) >= total:
+            return uploads
+        cursor = str(records[-1]["id"]) if records and records[-1].get("id") else None
+        if cursor is None or cursor in seen_cursors:
+            raise ValueError(
+                f"Lighthouse uploads listing cannot page past {len(uploads)} "
+                f"records ({'repeated' if cursor else 'no'} cursor)"
+            )
+        seen_cursors.add(cursor)
+        last_key = cursor
 
 
 class UploadBody(io.RawIOBase):
@@ -315,13 +350,6 @@ class LighthouseGateway:
     restoring a sovereignty export, #3601) reads through this alone.
     """
 
-    #: Payload per second of patience a transfer is granted, per socket
-    #: operation, in either direction. The budget for a payload is
-    #: ``max(timeout, size / this)``, so a 60 s default still applies to
-    #: small requests and a 1.2 GB snapshot gets ~2300 s for the server's
-    #: processing before it answers.
-    TRANSFER_FLOOR_BYTES_PER_SECOND = 512 * 1024
-
     def __init__(
         self,
         gateway_url: str = "https://gateway.lighthouse.storage/ipfs",
@@ -350,6 +378,11 @@ class LighthouseGateway:
             await self._client.aclose()
             self._client = None
 
+    def transfer_budget(self, payload_bytes: int) -> float:
+        """Seconds of patience for moving ``payload_bytes`` either way:
+        ``transfer_budget_seconds`` with this client's default as its floor."""
+        return transfer_budget_seconds(payload_bytes, self.timeout)
+
     def transfer_timeout(self, payload_bytes: int) -> "httpx.Timeout":
         """The request budget for transferring ``payload_bytes`` either way.
 
@@ -358,15 +391,11 @@ class LighthouseGateway:
         gets the full budget again. What fired for eighteen days was the
         read after the body was sent: Lighthouse hashes and stores a 1.2 GB
         CAR before it answers, and that wait grows with the payload, so the
-        budget is sized by the payload (``payload_bytes /
-        TRANSFER_FLOOR_BYTES_PER_SECOND``, never below the default) and given
-        to both operations. The floor is a rate of payload per second of
-        patience, not a link speed. Connect and pool stay at the default:
-        they are not proportional to the payload (#3189).
+        budget is sized by the payload (:meth:`transfer_budget`, never below
+        the default) and given to both operations. Connect and pool stay at
+        the default: they are not proportional to the payload (#3189).
         """
-        budget = max(
-            float(self.timeout), payload_bytes / self.TRANSFER_FLOOR_BYTES_PER_SECOND
-        )
+        budget = self.transfer_budget(payload_bytes)
         return httpx.Timeout(
             connect=self.timeout, read=budget, write=budget, pool=self.timeout
         )
@@ -378,6 +407,7 @@ class LighthouseGateway:
         *,
         expected_bytes: Optional[int] = None,
         max_bytes: Optional[int] = None,
+        stall_seconds: Optional[float] = None,
     ) -> bytes:
         """
         Download content from IPFS gateway.
@@ -392,6 +422,18 @@ class LighthouseGateway:
                 the read stops, raising ``LighthouseDownloadLimitError``, as
                 soon as it would pass the ceiling, so a caller restoring
                 whatever a CID returns never holds more than it allows.
+            stall_seconds: Guard the download (#4368). The body is streamed;
+                once its first byte has arrived, a wait longer than this for
+                the next one abandons it, and the whole download is held to
+                :meth:`transfer_budget` of its size: ``expected_bytes``,
+                counted from the request; else the response's
+                ``Content-Length``, counted from when the response named it;
+                else the largest the body may be (``max_bytes``, else
+                ``MAX_SNAPSHOT_BYTES``), counted from the request, so no
+                guarded download is unbounded. Either end raises
+                ``LighthouseDownloadTimeoutError``. The wait for the first
+                byte is held only to that budget and the request timeout:
+                the gateway assembles the object before it sends any.
 
         Returns:
             Content bytes
@@ -408,41 +450,109 @@ class LighthouseGateway:
             if expected_bytes
             else 120.0
         )
-        if max_bytes is None:
+        if max_bytes is None and stall_seconds is None:
             response = await client.get(url, timeout=request_timeout)
             response.raise_for_status()
             return response.content
 
-        # Identity encoding only, read raw, so the ceiling counts the bytes
-        # the gateway sends; a compressed body would be expanded, chunk by
-        # chunk, before anything could count it.
-        async with client.stream(
-            "GET",
-            url,
-            headers={"Accept-Encoding": "identity"},
-            timeout=request_timeout,
-        ) as response:
-            response.raise_for_status()
-            encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
-            if encoding not in ("", "identity"):
-                raise ValueError(
-                    f"gateway sent {cid} with Content-Encoding {encoding!r}; a "
-                    "bounded download reads identity bodies only"
-                )
-            declared = response.headers.get("Content-Length")
-            if declared is not None and declared.isdigit() and int(declared) > max_bytes:
-                raise LighthouseDownloadLimitError(
-                    f"gateway response for {cid} exceeds {max_bytes} bytes"
-                )
-            chunks: List[bytes] = []
-            total = 0
-            async for chunk in response.aiter_raw(_DOWNLOAD_CHUNK_BYTES):
-                total += len(chunk)
-                if total > max_bytes:
-                    raise LighthouseDownloadLimitError(
-                        f"gateway response for {cid} exceeds {max_bytes} bytes"
+        loop = asyncio.get_running_loop()
+        size = expected_bytes if stall_seconds is not None and expected_bytes else None
+        # With no size named yet, a guarded download is held to the budget of
+        # the largest it may be: the stall guard resets on every byte, so a
+        # trickle never trips it (#4368).
+        ceiling = (
+            (max_bytes if max_bytes is not None else MAX_SNAPSHOT_BYTES)
+            if stall_seconds is not None and size is None
+            else None
+        )
+        budget = (
+            self.transfer_budget(size if size is not None else ceiling)
+            if stall_seconds is not None
+            else None
+        )
+        chunks: List[bytes] = []
+        total = 0
+        # ``None`` for an unguarded download: no budget of its own.
+        deadline = asyncio.timeout(budget)
+        try:
+            async with deadline:
+                async with client.stream(
+                    "GET",
+                    url,
+                    # A bounded download asks for identity encoding and reads
+                    # raw, so the ceiling counts the bytes the gateway sends; a
+                    # compressed body would be expanded, chunk by chunk, before
+                    # anything could count it.
+                    headers={"Accept-Encoding": "identity"} if max_bytes is not None else None,
+                    timeout=request_timeout,
+                ) as response:
+                    response.raise_for_status()
+                    declared = response.headers.get("Content-Length")
+                    length = int(declared) if declared is not None and declared.isdigit() else None
+                    if max_bytes is not None:
+                        encoding = (
+                            response.headers.get("Content-Encoding", "identity").strip().lower()
+                        )
+                        if encoding not in ("", "identity"):
+                            raise ValueError(
+                                f"gateway sent {cid} with Content-Encoding {encoding!r}; a "
+                                "bounded download reads identity bodies only"
+                            )
+                        if length is not None and length > max_bytes:
+                            raise LighthouseDownloadLimitError(
+                                f"gateway response for {cid} exceeds {max_bytes} bytes"
+                            )
+                    if stall_seconds is not None and size is None and length:
+                        # Counted from now, not from the request: the wait for
+                        # these headers was the request timeout's, and may
+                        # already be past the budget a small size buys (#4368).
+                        size, ceiling = length, None
+                        budget = self.transfer_budget(length)
+                        deadline.reschedule(loop.time() + budget)
+                    # A guarded read takes bytes as the transport delivers
+                    # them (httpcore reads at most 64 KiB at a time): rebuffered
+                    # into 64 KiB chunks, a slow link that is still sending
+                    # could go a whole stall interval without completing one.
+                    chunk_size = None if stall_seconds is not None else _DOWNLOAD_CHUNK_BYTES
+                    body = (
+                        response.aiter_raw(chunk_size)
+                        if max_bytes is not None
+                        else response.aiter_bytes(chunk_size)
                     )
-                chunks.append(chunk)
+                    while True:
+                        try:
+                            if stall_seconds is not None and total:
+                                async with asyncio.timeout(stall_seconds):
+                                    chunk = await anext(body)
+                            else:
+                                chunk = await anext(body)
+                        except StopAsyncIteration:
+                            break
+                        except TimeoutError:
+                            # Only the stall guard raises TimeoutError here;
+                            # the outer budget arrives as a cancellation.
+                            raise LighthouseDownloadTimeoutError(
+                                f"download of {cid} stalled: no bytes for "
+                                f"{stall_seconds:.0f}s after {total} bytes"
+                            ) from None
+                        total += len(chunk)
+                        if max_bytes is not None and total > max_bytes:
+                            raise LighthouseDownloadLimitError(
+                                f"gateway response for {cid} exceeds {max_bytes} bytes"
+                            )
+                        chunks.append(chunk)
+        except TimeoutError as exc:
+            if isinstance(exc, LighthouseDownloadTimeoutError) or not deadline.expired():
+                raise
+            described = (
+                f"{size} bytes"
+                if size is not None
+                else f"a body of unknown size, at most {ceiling} bytes"
+            )
+            raise LighthouseDownloadTimeoutError(
+                f"download of {cid} did not finish within {budget:.0f}s, the "
+                f"budget for {described} ({total} read)"
+            ) from None
         return b"".join(chunks)
 
 
@@ -591,6 +701,11 @@ class LighthouseRestClient(LighthouseGateway):
 
         Returns:
             Dict with 'fileList' (list of upload records) and 'totalFiles'
+
+        Raises:
+            ValueError: The body is not a listing. Not an empty one: a
+                caller would read that as "this account holds nothing", and
+                a cold start would boot its agent empty (#4368).
         """
         client = await self._get_client()
         response = await client.get(
@@ -602,12 +717,14 @@ class LighthouseRestClient(LighthouseGateway):
 
         data = response.json()
         # Normalize: SDK wraps as {data: {fileList: [...], totalFiles: N}}
-        if isinstance(data, dict):
-            if "fileList" in data:
-                return data
-            if "data" in data and isinstance(data["data"], dict):
-                return data["data"]
-        return {"fileList": [], "totalFiles": 0}
+        for listing in (data, data.get("data") if isinstance(data, dict) else None):
+            if isinstance(listing, dict) and isinstance(listing.get("fileList"), list):
+                return listing
+        keys = sorted(data)[:10] if isinstance(data, dict) else None
+        raise ValueError(
+            f"Lighthouse files_uploaded returned no fileList: {type(data).__name__}"
+            + (f" with keys {keys}" if keys is not None else "")
+        )
 
     async def delete_file(self, file_id: str) -> Dict[str, Any]:
         """

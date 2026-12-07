@@ -136,6 +136,22 @@ def _isolate_unit_host_runtime_paths(_isolate_host_runtime_paths, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_ambient_restore_tier(monkeypatch):
+    """No unit test cold-restores from a snapshot tier it did not configure.
+
+    A local run loads the operator's ``.env`` (``tests/conftest.py``), and an
+    agent booted without a database file restores in boot phase 1 from every
+    configured tier: Lighthouse on ``LIGHTHOUSE_API_KEY``, GCS on
+    ``GCS_BACKUP_BUCKET`` (#4368). Left set, the live account and bucket that
+    file names decide whether a test's boot succeeds. A test that wants a
+    tier sets it itself. The integration tier does the same
+    (``_isolate_from_lighthouse_snapshots``).
+    """
+    monkeypatch.delenv("LIGHTHOUSE_API_KEY", raising=False)
+    monkeypatch.delenv("GCS_BACKUP_BUCKET", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _seed_isolated_project_config():
     """Override the suite-wide seed: the unit tier starts from an empty project.
 

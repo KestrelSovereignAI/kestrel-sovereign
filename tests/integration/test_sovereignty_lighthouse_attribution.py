@@ -280,7 +280,9 @@ class _LighthouseClient:
     async def get_deal_status(self, cid):
         return list(self.account.deals.get(cid, []))
 
-    async def download(self, cid, timeout=None, *, expected_bytes=None, max_bytes=None):
+    async def download(
+        self, cid, timeout=None, *, expected_bytes=None, max_bytes=None, stall_seconds=None
+    ):
         content = self.account.service.blob(cid)
         self.account.downloads.append(cid)
         self.account.download_ceilings.append(max_bytes)

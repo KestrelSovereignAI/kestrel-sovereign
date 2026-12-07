@@ -207,6 +207,48 @@ keep falling back on any storage failure.
   set, whichever key the agent's exports use, so a key the agent holds but
   cannot read stops its exports, not its snapshots. The prune leaves exports
   alone.
+- Cold-start restore fails closed (#4368). It runs when any restore tier
+  is configured: Lighthouse on the host's `LIGHTHOUSE_API_KEY`, GCS on
+  `GCS_BACKUP_BUCKET`, tried in that order; the first to deliver a snapshot
+  restores it. An agent starts empty only when every configured tier
+  answers that it holds no snapshot, each on an attempt with no failed one
+  before it. One tier's "no snapshot" never speaks for another: when
+  PayerPolicy denies the agent Lighthouse storage, snapshots go to GCS
+  alone, and Lighthouse's empty answer must not start the agent empty over
+  GCS's `latest.db`. A failed download, a failed or unrecognised uploads
+  listing, a listing that cannot be paged to its end, an unreadable
+  manifest or a download that times out fails the boot by name
+  (`ColdStartRestoreError`) instead, naming every tier's answer. So a
+  brand-new or spawned agent cannot boot while any configured snapshot tier
+  is unreachable; this is deliberate, since an unreachable tier cannot say
+  the agent has no snapshot, and starting it empty would upload that empty
+  database as the latest snapshot. Each tier gets three attempts. The cold
+  start sets no clock of its own: each download is held to the budget its
+  snapshot's size buys (`transfer_budget_seconds` in
+  `kestrel_sovereign/storage/transfer_budget.py`, the #3189 rule: the size
+  at 512 KiB/s, never below the request floor), and abandoned once its body
+  has started and then goes `SNAPSHOT_DOWNLOAD_STALL_SECONDS` (120 s)
+  without a byte. A size the gateway's `Content-Length` names is counted
+  from when the headers arrive, not from the request, so a slow first byte
+  does not spend a small snapshot's budget before its body starts. With no
+  size named anywhere, the download is held to the budget of
+  `MAX_SNAPSHOT_BYTES` (8 GiB, about 4.5 hours), the largest snapshot a
+  restore reads: it holds the download in memory and stops past that many
+  bytes. Restores measured on 2026-12-03 took up to 735 s for 2 GB,
+  so a fixed bound of a minute or two would fail every real cold start. The
+  restore runs in boot phase 1, ahead of a host's batch stage barrier, but
+  a hosted agent never reaches it without a database: `AgentManager`
+  refuses to build an agent whose data directory lacks `kestrel_prime.db`,
+  so no batch waits on a download.
+- The uploads listing (`list_all_uploads`) pages by the last record's `id`
+  and ends at an empty page or once it holds the first page's `totalFiles`,
+  whichever comes first: the count can move while retention deletes, so an
+  empty page short of it is an end (#1888). A page that is not a listing,
+  or one after which the listing cannot go on (no id, or a repeated one),
+  raises: a listing cut short is never returned as the whole account. The
+  cold start fails on it, storage health reports it as an error rather than
+  "no upload found", and a prune that hits it is skipped and logged without
+  failing the backup.
 - Before each snapshot upload the target reads the host account's
   `user_data_usage` (#3894). When the upload would take `dataUsed` past
   `[backup.quota] threshold` (default 0.9) of `dataLimit`, it logs a WARNING

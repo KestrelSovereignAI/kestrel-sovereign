@@ -1602,6 +1602,7 @@
     {
       "existing_code_refs": [
         "kestrel_sovereign/storage/providers/lighthouse_provider.py",
+        "kestrel_sovereign/storage/transfer_budget.py",
         "scripts/backup_cleanup.py"
       ],
       "findings": [],
