@@ -41,26 +41,37 @@ def _items_for(seconds: float) -> int:
     return max(1, int(seconds / max(fastest, 1e-9) * _CALIBRATION_ITEMS))
 
 
-def hold_gil(seconds: float) -> tuple[float, float]:
+class GilHold(NamedTuple):
+    """What :func:`hold_gil` measured."""
+
+    #: ``time.monotonic()`` seconds around the last hold.
+    wall: float
+    #: ``time.process_time()`` seconds around the last hold.
+    cpu: float
+    #: How many holds were made: the last, and every shorter one before it.
+    holds: int
+
+
+def hold_gil(seconds: float) -> GilHold:
     """Spin in one C call that keeps the GIL for at least ``seconds``.
 
     The call's length is calibrated from short runs first. A hold that comes
     out shorter than asked is repeated, longer, as a second hold: between the
-    two, other threads run.
+    two, other threads run. An earlier hold can be nearly as long as the last
+    one, so a sampler running meanwhile may record a stall for each (#4364).
 
     Returns:
-        ``(wall, cpu)``: ``time.monotonic()`` and ``time.process_time()``
-        seconds measured around the last hold.
+        The last hold's wall and CPU time, and how many holds there were.
     """
     items = _items_for(seconds)
-    for _ in range(_HOLD_ATTEMPTS):
+    for holds in range(1, _HOLD_ATTEMPTS + 1):
         wall, cpu = time.monotonic(), time.process_time()
         _consume(itertools.repeat(None, items))
         wall, cpu = time.monotonic() - wall, time.process_time() - cpu
         if wall >= seconds:
             break
         items = int(items * seconds / max(wall, 1e-9) * 1.2) + 1
-    return wall, cpu
+    return GilHold(wall, cpu, holds)
 
 
 class SlowCollection(NamedTuple):
