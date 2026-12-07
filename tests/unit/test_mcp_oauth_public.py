@@ -34,6 +34,10 @@ async def test_native_public_identity_and_callback_shell(configured, monkeypatch
         assert "private-code" not in scoped.text
         if configured:
             assert scoped.headers["cache-control"] == "no-store"
+            malformed = await client.get("/oauth/mcp/callback/not-hex", headers={
+                "X-API-Key": "owned-public-oauth-key",
+            })
+            assert malformed.status_code == 404
         if configured:
             assert metadata.json() == app.state.mcp_oauth_policy.client_document()
             assert metadata.json()["application_type"] == "web"

@@ -37,6 +37,15 @@ test('an issuer-bound browser callback reports its actual path when the response
     });
 });
 
+test('an issuer-bound browser callback forwards a supplied issuer', async () => {
+    const path = '/oauth/mcp/callback/' + 'a'.repeat(64);
+    const b = boundary({ path });
+    await completeCallback(b.browser, b.load);
+    assert.deepEqual(JSON.parse(b.events.at(-1)[2].body), {
+        state, code: 'private-code', issuer_callback_path: path, iss: 'https://issuer.example',
+    });
+});
+
 test('strip query, consume routing hint, then import/authenticate and POST only once', async () => {
     const b = boundary();
     await completeCallback(b.browser, b.load);
@@ -61,6 +70,9 @@ for (const [name, options] of [
     ['ambiguous result', { query: `?state=${state}&code=private-code&error=private-error&iss=https://issuer.example` }],
     ['duplicate extension parameter', { query: `?state=${state}&code=private-code&iss=https://issuer.example&extension=a&extension=b` }],
     ['missing issuer on shared callback', { query: `?state=${state}&code=private-code` }],
+    ['empty issuer on issuer callback', {
+        path: '/oauth/mcp/callback/' + 'a'.repeat(64), query: `?state=${state}&code=private-code&iss=`,
+    }],
     ['invalid issuer callback path', { path: '/oauth/mcp/callback/not-an-issuer-digest' }],
 ]) {
     test(`${name}: remove query and make no authenticated request`, async () => {
