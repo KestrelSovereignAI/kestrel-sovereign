@@ -17,6 +17,7 @@ from kestrel_sovereign.storage.sync.snapshot_crypto import (
     SnapshotCorruptError,
     SnapshotCryptoError,
     SnapshotKeyError,
+    SnapshotUnauthenticatedError,
 )
 from kestrel_sovereign.storage.sync.targets import GCSTarget, LighthouseTarget, SyncResult
 
@@ -172,13 +173,21 @@ async def test_boot_does_not_start_empty_after_a_failed_restore(agent, tiers, mo
     assert not hasattr(agent, "_raw_storage")
 
 
+#: Every way a fetched snapshot cannot be opened, the #4392 refusal included.
+UNOPENABLE = [
+    SnapshotCorruptError("authentication tag mismatch"),
+    SnapshotKeyError("KESTREL_DATA_KEY did not seal this snapshot"),
+    SnapshotUnauthenticatedError("a plaintext file where a sealed one was recorded"),
+]
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", UNOPENABLE, ids=lambda e: type(e).__name__)
 async def test_lighthouse_snapshot_that_cannot_be_opened_stops_the_boot_at_once(
-    agent, tiers, monkeypatch
+    agent, tiers, monkeypatch, error
 ):
     """Retrying cannot open it, and another tier's copy must not replace it."""
     monkeypatch.setenv("GCS_BACKUP_BUCKET", "bucket")
-    error = SnapshotCorruptError("authentication tag mismatch")
     tiers.lighthouse.side_effect = error
     tiers.gcs.return_value = RESTORED
 
@@ -192,12 +201,12 @@ async def test_lighthouse_snapshot_that_cannot_be_opened_stops_the_boot_at_once(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", UNOPENABLE, ids=lambda e: type(e).__name__)
 async def test_gcs_snapshot_that_cannot_be_opened_stops_the_boot_at_once(
-    agent, tiers, monkeypatch
+    agent, tiers, monkeypatch, error
 ):
     """The second tier is held to the same rule as the first."""
     monkeypatch.setenv("GCS_BACKUP_BUCKET", "bucket")
-    error = SnapshotKeyError("KESTREL_DATA_KEY did not seal this snapshot")
     tiers.lighthouse.return_value = FAILED
     tiers.gcs.side_effect = error
 
