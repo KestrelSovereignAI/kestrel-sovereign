@@ -899,6 +899,93 @@ discontinuity` tag. When its read-back or that clock read failed, its reason
 says it `took no clock reading`, and the gaps are the last two observed
 renewals' as above.
 
+#### A busy lease volume (#4346)
+The owner lease is 2.0 s (`STOP_OWNER_LEASE_SECONDS`). The server does not
+read it from `kestrel.toml`. On SQLite every renewal commits to the lease
+file, which is in the host database's directory. A commit waits for the
+device. So a device that stalls a commit for longer than the lease fences the
+owner, whatever the host is doing.
+
+Everything that writes to that device shares it with the lease: agent
+databases kept there, the system temporary directory, test runs, throwaway
+database containers, backups. On 2026-12-02 commit stalls of 2.3 to 9.4 s
+fenced one host seven times. The owner was idle each time, so no turn was
+cancelled. A heavy test run on the same host the next night caused 33 fences.
+
+**Diagnose it.** All three signs should agree:
+
+1. The `FENCED` line names the phase `commit`. The reason reads `its renewal
+   has been in flight for N s, P s of it in commit`, `its last renewal took
+   T s, P s of it in commit`, or `its last accepted renewal took T s, P s of
+   it in commit, so the lease ran out inside it`. Time in `slot_wait` is a
+   different fault: another connection held the lease file's writer slot.
+2. Other SQLite databases on the same device log `Slow SQLite transaction on
+   <file>` in the same second. The stall shows as time held, since the hold
+   runs until the COMMIT returns. They share the device with the lease file
+   and nothing else.
+3. A bare `sqlite3` commit stalls too. Run this in an empty scratch directory
+   on the lease volume while the load runs. Never point it at the lease file.
+
+   ```bash
+   sqlite3 probe.db "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS t (x);"
+   while true; do
+     date -u +%H:%M:%S
+     /usr/bin/time -p sqlite3 probe.db "INSERT INTO t VALUES (1);" 2>&1 | grep real
+     sleep 1
+   done
+   ```
+
+   A `real` near the lease or longer is a stall that would have fenced the
+   owner. Delete the scratch directory afterwards.
+
+If the `FENCED` line carries `: clock discontinuity`, read [Host sleep and
+other clock discontinuities](#host-sleep-and-other-clock-discontinuities)
+first.
+
+**Move the load off the lease volume.** The fence rule itself stays as it is.
+
+- **Test temporary directories.** A Talon job inherits `TMPDIR` from the host
+  process. Set `[talon.policy] job_tmpdir` to a directory on another volume
+  (kestrel-feature-talon 0.6.0,
+  [kestrel-feature-talon#83](https://github.com/KestrelSovereignAI/kestrel-feature-talon/issues/83)).
+  Each dispatch then gets its own directory beneath it, mode `0700`, and
+  `TMPDIR`, `TMP` and `TEMP` point at it in the spawned engine only. Each
+  `talon_verify` command gets one the same way. The directory is removed when
+  the job ends, and the job records the outcome as `job_tmpdir_cleanup`. A
+  directory that cannot be used refuses the dispatch: nothing falls back to
+  the host's temporary directory. It needs kestrel-talon 0.5.3 or later,
+  which keeps its same-repository lock in the git common directory and not
+  under `TMPDIR`; an older engine is refused.
+- **Keep that path short.** A Unix socket path is at most 104 bytes on macOS
+  and 108 on Linux. A socket made under `TMPDIR` counts the whole path against
+  that.
+- **Your own test runs.** Set `TMPDIR` to another volume before a heavy test
+  run on the host.
+- **Throwaway database storage.** A database container writes to Docker's
+  disk image. Where that image lives is a Docker setting on the host. Move it
+  to another volume.
+- **Backups.** Run them in a quiet hour, when no heavy test run is going.
+
+`job_tmpdir` does not cover two things: a command that writes to a literal
+`/tmp` path, and Docker's disk image.
+
+**Alarm.** A fence that cancelled work reopens #4346. That is any `FENCED`
+line whose first total is above 0 (`W that cancelled work`), or
+`details.fences_cancelled_work` above 0 in the
+`distributed_invocation_owner` check of `/health/detailed`. Fences that
+cancelled nothing are not the alarm. Both totals start again from 0 when the
+process restarts, so the log line is the lasting record.
+
+Kestrel has no durable alarm for this. Nothing in the host watches the
+`FENCED` line or the health total and notifies anyone. Until one exists, an
+operator has to watch the log or poll `/health/detailed`, and a watcher run
+from an operator's session ends with that session.
+
+As of 2026-12-03 this is not proven closed. With `job_tmpdir` on another
+volume, two full Talon jobs ran with no fence in about four hours, one of them
+a 98-file test run with six workers. One day is not proof, so #4346 stays
+open.
+
 #### Host sleep and other clock discontinuities
 `renewed_at` is written and judged by the lease store's wall clock, while the
 owner judges its own lease by `time.monotonic()`. A host that sleeps stops the
