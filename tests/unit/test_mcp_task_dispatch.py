@@ -3,6 +3,7 @@
 import asyncio
 import contextvars
 import json
+import time
 
 import pytest
 import pytest_asyncio
@@ -12,7 +13,9 @@ from kestrel_sdk.tools.result import ToolResult
 from kestrel_sdk.tools.base import ToolCategory, ToolParameter, ToolSchema
 
 from kestrel_sovereign.a2a.stores.unified.observability_store import ObservabilityStore
+from kestrel_sovereign.features.wait.feature import WaitFeature
 from kestrel_sovereign.llm.adapter import ToolCall
+from kestrel_sovereign.mcp_tasks import MCPTaskHostPolicy
 from kestrel_sovereign.tools.effect_journal import (
     ToolEffectJournalUnavailable, bind_tool_effect_turn, current_tool_effect_execution,
     execute_tool_effect,
@@ -34,10 +37,10 @@ class ProbeTool:
         return await self.handler(value)
 
 
-def mount(owner, name, handler, *, count=1):
+def mount(owner, name, handler, *, count=1, pin=False):
     mounted = []
     owner.register_dynamic_tools(name, [ProbeTool(name + str(i), handler) for i in range(count)],
-        on_registered=lambda tool, binding: mounted.append(binding))
+        pin=pin, on_registered=lambda tool, binding: mounted.append(binding))
     return mounted
 
 
@@ -222,6 +225,120 @@ async def test_hold_and_tool_headroom_limits_refuse_without_changing_the_registr
     assert first.is_current and second.is_current
     assert first.registration.task_holds == {hold} and not second.registration.task_holds
     owner._release_task_owner_hold(hold)
+
+
+async def test_default_task_policy_retains_workspace_catalogs_and_preserves_headroom(dispatch):
+    owner = dispatch
+    policy = MCPTaskHostPolicy()
+
+    async def handler(value):
+        return {'success': True}
+
+    mount(owner, 'startup', handler, count=60, pin=True)
+    workspace = {'gmail': 30, 'drive': 18, 'docs': 2, 'slides': 4, 'sheets': 9}
+    bindings = [mount(owner, name, handler, count=size)[0] for name, size in workspace.items()]
+    extra = mount(owner, 'another_catalog', handler, count=2)[0]
+    assert all(binding.is_current for binding in bindings)
+    holds = []
+    try:
+        for binding in bindings:
+            holds.append(owner._acquire_task_owner_hold(binding, max_holds=policy.max_active,
+                max_held_tools=policy.max_held_tools))
+        with pytest.raises(ResourceConflict, match='registry headroom'):
+            owner._acquire_task_owner_hold(extra, max_holds=policy.max_active,
+                max_held_tools=policy.max_held_tools)
+        assert all(binding.is_current for binding in bindings)
+        assert not extra.registration.task_holds
+        mount(owner, 'recent_catalog', handler, count=4)
+        assert all(binding.is_current for binding in bindings)
+        assert not extra.is_current
+    finally:
+        for hold in holds:
+            owner._release_task_owner_hold(hold)
+
+
+async def test_task_owner_hold_counts_pinned_tools_against_registry_capacity(dispatch):
+    owner = dispatch
+    owner.MAX_DIRECT_TOOLS = 5
+
+    async def handler(value):
+        return {'success': True}
+
+    pinned, *_ = mount(owner, 'startup', handler, count=3, pin=True)
+    first = mount(owner, 'first_catalog', handler, count=2)[0]
+    with pytest.raises(ResourceConflict, match='registry headroom'):
+        owner._acquire_task_owner_hold(first, max_holds=2, max_held_tools=4)
+    assert not first.registration.task_holds
+    pinned_hold = owner._acquire_task_owner_hold(pinned, max_holds=2, max_held_tools=4)
+    owner._release_task_owner_hold(pinned_hold)
+    replacement = mount(owner, 'replacement_catalog', handler, count=2)[0]
+    assert replacement.is_current and not first.is_current
+
+
+async def test_model_tool_budget_includes_dispatchers_without_evicting_task_catalog(dispatch):
+    owner = dispatch
+    owner.MAX_MODEL_TOOLS = 3
+    feature = WaitFeature(owner)
+    owner.features[feature.name] = feature
+
+    async def handler(value):
+        return {'success': True}
+
+    startup, = mount(owner, 'startup', handler, pin=True)
+    bindings = mount(owner, 'workspace', handler, count=4)
+    hold = owner._acquire_task_owner_hold(bindings[0], max_holds=1, max_held_tools=4)
+    try:
+        assert [schema['function']['name'] for schema in owner._build_all_tools()] == [
+            feature.tool_name, startup.name, bindings[3].name]
+        assert [schema['function']['name'] for schema in owner.build_progressive_tool_schemas(
+            max_direct_tools=0)] == [feature.tool_name]
+        async with owner._active_turn_scope('workspace-turn', 'workspace-turn', time.monotonic()):
+            await invoke(owner, bindings[0], 'model')
+            assert [schema['function']['name'] for schema in owner._build_all_tools()] == [
+                feature.tool_name, startup.name, bindings[0].name]
+        assert all(binding.is_current for binding in bindings)
+    finally:
+        owner._release_task_owner_hold(hold)
+
+
+async def test_model_budget_restores_dispatcher_when_explored_tools_are_omitted(dispatch):
+    owner = dispatch
+    owner.MAX_MODEL_TOOLS = 2
+    feature = WaitFeature(owner)
+    owner.features[feature.name] = feature
+
+    async def handler(value):
+        return {'success': True}
+
+    startup, = mount(owner, 'startup', handler, pin=True)
+    bindings = mount(owner, feature.tool_name, handler, count=2)
+    assert [schema['function']['name'] for schema in owner._build_all_tools()] == [
+        feature.tool_name, startup.name]
+    assert all(binding.is_current for binding in bindings)
+    assert [schema['function']['name'] for schema in owner.build_progressive_tool_schemas(
+        max_direct_tools=1)] == [feature.tool_name, startup.name]
+    assert [schema['function']['name'] for schema in owner.build_progressive_tool_schemas(
+        max_direct_tools=0)] == [feature.tool_name]
+    assert [schema['function']['name'] for schema in owner.build_progressive_tool_schemas(
+        include_direct_tools=False)] == [feature.tool_name]
+
+    owner._tool_context_hidden_tools = {binding.name for binding in bindings}
+    assert [schema['function']['name'] for schema in owner._build_all_tools()] == [startup.name]
+
+
+async def test_model_tool_budget_reuses_slot_for_a_fully_projected_feature(dispatch):
+    owner = dispatch
+    owner.MAX_MODEL_TOOLS = 3
+    feature = WaitFeature(owner)
+    owner.features[feature.name] = feature
+
+    async def handler(value):
+        return {'success': True}
+
+    promoted, = mount(owner, feature.tool_name, handler, pin=True)
+    remote = mount(owner, 'workspace', handler, count=3)
+    assert [schema['function']['name'] for schema in owner._build_all_tools()] == [
+        promoted.name, remote[1].name, remote[2].name]
 
 
 async def test_explicit_unmount_leaves_old_holds_inert_and_uncounted(dispatch):

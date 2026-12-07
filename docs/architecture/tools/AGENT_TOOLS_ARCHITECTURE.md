@@ -133,10 +133,17 @@ its own internal tool selection and return a result.
 
 When a feature has been explored, its individual `@tool` methods can be promoted
 as direct tools. Direct-tool promotion is bounded by
-`ToolRegistryMixin.MAX_DIRECT_TOOLS`; least-recently explored features are
-evicted when the direct surface grows too large. Pinned owners are never
+`ToolRegistryMixin.MAX_DIRECT_TOOLS`. The registry evicts the least recently
+explored features when it reaches that limit. Pinned owners are never
 evicted, and an owner holding a dynamically-mounted tool the live turn has
 already called is kept until that turn ends (#2935).
+
+The model receives at most `ToolRegistryMixin.MAX_MODEL_TOOLS` schemas across
+direct tools and feature dispatchers. When the schemas exceed that budget,
+tools already used in the live turn have priority, followed by pinned tools
+and more recently registered tools. An explored feature can retain its
+dispatcher when some of its direct tools fall outside the model view. This
+selection leaves the registry and its Task holds intact.
 
 Some meta-features opt into direct startup promotion with
 `promote_tools_on_startup`. That opt-in lives on the feature, so startup remains

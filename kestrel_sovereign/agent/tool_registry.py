@@ -11,6 +11,7 @@ import hashlib
 import logging
 import re
 import time
+from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Callable, Collection, Dict, List
@@ -340,9 +341,10 @@ class ToolRegistryMixin:
     # visual tools, need enough
     # headroom for the common model_agent + memory_feature exploration
     # path without immediately evicting the first explored
-    # feature. ``test_startup_promotion_stays_under_budget`` derives the
-    # promoted set from discovery and fails when this is outgrown.
-    MAX_DIRECT_TOOLS = 100
+    # feature. Leave room for the five Google Workspace MCP catalogs (63
+    # tools) alongside the standard startup set (60 tools).
+    MAX_DIRECT_TOOLS = 128
+    MAX_MODEL_TOOLS = 128
 
     # OpenAI (and most providers) cap function names at 64 chars matching
     # ``^[a-zA-Z0-9_-]+$``. A single over-length name rejects the entire tool
@@ -385,7 +387,7 @@ class ToolRegistryMixin:
             name = f"{base}_{suffix}"
         return name
 
-    def _build_feature_tools(self) -> List[Dict[str, Any]]:
+    def _build_feature_tools(self, *, explored_dispatchers: set[str] | None = None) -> List[Dict[str, Any]]:
         """
         Build the list of feature tools for the orchestrator LLM.
 
@@ -405,7 +407,8 @@ class ToolRegistryMixin:
                     continue
                 # Skip subagent dispatcher for pre-explored features
                 # (their individual tools are already in the direct tool list)
-                if feature.tool_name in self._explored_features:
+                if (feature.tool_name in self._explored_features
+                        and feature.tool_name not in (explored_dispatchers or ())):
                     continue
                 tool_def = feature.to_orchestrator_tool()
                 tools.append(tool_def)
@@ -426,19 +429,7 @@ class ToolRegistryMixin:
 
     def _build_all_tools(self) -> list:
         """Build combined tool list: feature dispatchers + explored individual tools."""
-        tools = self._build_feature_tools()
-        hidden_tools = self._hidden_context_tools()
-        hidden_features = self._hidden_context_features()
-        tools.extend(
-            tool_def
-            for tool_def in self._direct_tool_defs
-            if not self._direct_tool_hidden_from_context(
-                tool_def,
-                hidden_tools=hidden_tools,
-                hidden_features=hidden_features,
-            )
-        )
-        return tools
+        return self.build_progressive_tool_schemas()
 
     def build_progressive_tool_schemas(
         self,
@@ -453,12 +444,10 @@ class ToolRegistryMixin:
         first, and direct ``@tool`` schemas appear only after the feature has
         been explored through subagent dispatch.  ``max_direct_tools`` caps the
         direct-tool portion of this view for sessions that need a smaller
-        transport-level tool budget without mutating the chat registry.
+        transport-level tool budget. The combined view also has a separate
+        model request budget, without evicting registered tools.
         """
-        tools = self._build_feature_tools()
-        if not include_direct_tools:
-            return tools
-
+        tools = self._build_feature_tools()[:self.MAX_MODEL_TOOLS]
         hidden_tools = self._hidden_context_tools()
         hidden_features = self._hidden_context_features()
         direct_tools = [
@@ -470,10 +459,47 @@ class ToolRegistryMixin:
                 hidden_features=hidden_features,
             )
         ]
+        direct_limit = len(direct_tools) if include_direct_tools else 0
         if max_direct_tools is not None and max_direct_tools >= 0:
-            direct_tools = direct_tools[-max_direct_tools:]
-        tools.extend(direct_tools)
-        return tools
+            direct_limit = min(direct_limit, max_direct_tools)
+        if direct_limit == len(direct_tools) and len(tools) + direct_limit <= self.MAX_MODEL_TOOLS:
+            return tools + direct_tools
+
+        names = [tool['function']['name'] for tool in direct_tools]
+        owners = {name: self._tool_to_feature.get(name, '') for name in names}
+        explored = set(owners.values()) & self._explored_features.keys()
+        if explored:
+            # Reserve dispatchers for features whose direct tools might be
+            # omitted. Registry ownership and context hiding are unchanged.
+            tools = self._build_feature_tools(explored_dispatchers=explored)[:self.MAX_MODEL_TOOLS]
+        if not direct_limit:
+            return tools
+
+        in_use = names_held_by_live_turn(self)
+        pinned = self._pinned_features
+        priority = sorted(range(len(names)), key=lambda index: (
+            names[index] in in_use, owners[names[index]] in pinned, index,
+        ), reverse=True)
+        dispatchers = {tool['function']['name'] for tool in tools}
+        uncovered = Counter(owners.values())
+        remaining = self.MAX_MODEL_TOOLS - len(tools)
+        selected = set()
+        for index in priority:
+            if len(selected) == direct_limit:
+                break
+            owner = owners[names[index]]
+            replaces_dispatcher = owner in explored and owner in dispatchers and uncovered[owner] == 1
+            if not remaining and not replaces_dispatcher:
+                continue
+            uncovered[owner] -= 1
+            selected.add(index)
+            if replaces_dispatcher:
+                dispatchers.remove(owner)
+            else:
+                remaining -= 1
+
+        tools = [tool for tool in tools if tool['function']['name'] in dispatchers]
+        return tools + [tool for index, tool in enumerate(direct_tools) if index in selected]
 
     def _visible_features_by_tool_name(self) -> Dict[str, Any]:
         """Return feature dispatch targets currently visible to the LLM."""
@@ -739,7 +765,12 @@ class ToolRegistryMixin:
             if registration.task_holds and registration.owner not in pinned}
         if binding.owner not in pinned:
             held_owners.add(binding.owner)
-        if sum(owner in held_owners for owner in self._tool_to_feature.values()) > max_held_tools:
+        tool_owners = self._tool_to_feature.values()
+        retained_tools = sum(owner in held_owners for owner in tool_owners)
+        pinned_tools = sum(owner in pinned for owner in tool_owners)
+        # The Task budget excludes pinned tools, but both consume registry slots.
+        if (retained_tools > max_held_tools or (binding.owner not in pinned
+                and retained_tools + pinned_tools >= self.MAX_DIRECT_TOOLS)):
             raise ResourceConflict('Task owner tools would exhaust registry headroom')
         hold = _TaskOwnerHold(self, binding.registration)
         binding.registration.task_holds.add(hold)
