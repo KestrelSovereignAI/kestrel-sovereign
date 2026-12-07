@@ -315,9 +315,30 @@ async def test_model_budget_restores_dispatcher_when_explored_tools_are_omitted(
     assert [schema['function']['name'] for schema in owner._build_all_tools()] == [
         feature.tool_name, startup.name]
     assert all(binding.is_current for binding in bindings)
+    assert [schema['function']['name'] for schema in owner.build_progressive_tool_schemas(
+        max_direct_tools=1)] == [feature.tool_name, startup.name]
+    assert [schema['function']['name'] for schema in owner.build_progressive_tool_schemas(
+        max_direct_tools=0)] == [feature.tool_name]
+    assert [schema['function']['name'] for schema in owner.build_progressive_tool_schemas(
+        include_direct_tools=False)] == [feature.tool_name]
 
     owner._tool_context_hidden_tools = {binding.name for binding in bindings}
     assert [schema['function']['name'] for schema in owner._build_all_tools()] == [startup.name]
+
+
+async def test_model_tool_budget_reuses_slot_for_a_fully_projected_feature(dispatch):
+    owner = dispatch
+    owner.MAX_MODEL_TOOLS = 3
+    feature = WaitFeature(owner)
+    owner.features[feature.name] = feature
+
+    async def handler(value):
+        return {'success': True}
+
+    promoted, = mount(owner, feature.tool_name, handler, pin=True)
+    remote = mount(owner, 'workspace', handler, count=3)
+    assert [schema['function']['name'] for schema in owner._build_all_tools()] == [
+        promoted.name, remote[1].name, remote[2].name]
 
 
 async def test_explicit_unmount_leaves_old_holds_inert_and_uncounted(dispatch):

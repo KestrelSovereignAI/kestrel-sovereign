@@ -361,8 +361,8 @@ class TestBuildAllTools:
         tools = agent.build_progressive_tool_schemas(max_direct_tools=60)
 
         names = [t["function"]["name"] for t in tools]
-        assert len(names) == 60
-        assert names[0] == "tool_5"
+        assert len(names) == 61
+        assert names[:2] == ["wide_feature", "tool_5"]
         assert names[-1] == "tool_64"
         assert len(agent._direct_tools) == 65
 

@@ -11,6 +11,7 @@ import hashlib
 import logging
 import re
 import time
+from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Callable, Collection, Dict, List
@@ -447,9 +448,6 @@ class ToolRegistryMixin:
         model request budget, without evicting registered tools.
         """
         tools = self._build_feature_tools()[:self.MAX_MODEL_TOOLS]
-        if not include_direct_tools or max_direct_tools == 0:
-            return tools
-
         hidden_tools = self._hidden_context_tools()
         hidden_features = self._hidden_context_features()
         direct_tools = [
@@ -461,11 +459,11 @@ class ToolRegistryMixin:
                 hidden_features=hidden_features,
             )
         ]
-        direct_limit = len(direct_tools)
+        direct_limit = len(direct_tools) if include_direct_tools else 0
         if max_direct_tools is not None and max_direct_tools >= 0:
             direct_limit = min(direct_limit, max_direct_tools)
-        if len(tools) + direct_limit <= self.MAX_MODEL_TOOLS:
-            return tools + direct_tools[-direct_limit:] if direct_limit else tools
+        if direct_limit == len(direct_tools) and len(tools) + direct_limit <= self.MAX_MODEL_TOOLS:
+            return tools + direct_tools
 
         names = [tool['function']['name'] for tool in direct_tools]
         owners = {name: self._tool_to_feature.get(name, '') for name in names}
@@ -474,18 +472,33 @@ class ToolRegistryMixin:
             # Reserve dispatchers for features whose direct tools might be
             # omitted. Registry ownership and context hiding are unchanged.
             tools = self._build_feature_tools(explored_dispatchers=explored)[:self.MAX_MODEL_TOOLS]
-        remaining = min(direct_limit, self.MAX_MODEL_TOOLS - len(tools))
-        if not remaining:
+        if not direct_limit:
             return tools
 
         in_use = names_held_by_live_turn(self)
         pinned = self._pinned_features
         priority = sorted(range(len(names)), key=lambda index: (
             names[index] in in_use, owners[names[index]] in pinned, index,
-        ))
-        selected = set(priority[-remaining:])
-        omitted_owners = {owners[name] for index, name in enumerate(names) if index not in selected}
-        tools = [tool for tool in tools if tool['function']['name'] not in explored - omitted_owners]
+        ), reverse=True)
+        dispatchers = {tool['function']['name'] for tool in tools}
+        uncovered = Counter(owners.values())
+        remaining = self.MAX_MODEL_TOOLS - len(tools)
+        selected = set()
+        for index in priority:
+            if len(selected) == direct_limit:
+                break
+            owner = owners[names[index]]
+            replaces_dispatcher = owner in explored and owner in dispatchers and uncovered[owner] == 1
+            if not remaining and not replaces_dispatcher:
+                continue
+            uncovered[owner] -= 1
+            selected.add(index)
+            if replaces_dispatcher:
+                dispatchers.remove(owner)
+            else:
+                remaining -= 1
+
+        tools = [tool for tool in tools if tool['function']['name'] in dispatchers]
         return tools + [tool for index, tool in enumerate(direct_tools) if index in selected]
 
     def _visible_features_by_tool_name(self) -> Dict[str, Any]:
