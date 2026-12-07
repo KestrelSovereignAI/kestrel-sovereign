@@ -124,7 +124,8 @@ _JSDELIVR_NPM_SCRIPT = re.compile(
 # Core must never lower its declared/locked line to accommodate an older
 # consumer. Host feature acceptance remains a release prerequisite in README.md.
 # Version 0.55.0 adds the captured native-action and hook identity contracts.
-SDK_RELEASE_CASCADE_SPECIFIERS = frozenset({(">=", "0.55.0"), ("<", "1")})
+# Version 0.56.0 adds the shared ``!command`` prefix resolver (#4308).
+SDK_RELEASE_CASCADE_SPECIFIERS = frozenset({(">=", "0.56.0"), ("<", "1")})
 SDK_RELEASE_CASCADE_CONTRACTS = {
     "base": frozenset({"a2a", "httpx", "tracing"}),
     "observability": frozenset({"metrics"}),
@@ -503,7 +504,8 @@ def test_sdk_native_release_cascade_contract_is_declared():
         assert Version("0.52.2") not in specifier
         assert Version("0.53.0") not in specifier
         assert Version("0.54.0") not in specifier
-        assert Version("0.55.0") in specifier
+        assert Version("0.55.0") not in specifier
+        assert Version("0.56.0") in specifier
         assert Version("1.0.0") not in specifier
 
 

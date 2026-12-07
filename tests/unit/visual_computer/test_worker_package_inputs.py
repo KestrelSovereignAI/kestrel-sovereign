@@ -52,3 +52,23 @@ def _locked_versions(packages, *, python_full_version):
         versions[name] = version
     return versions
 
+
+
+@pytest.mark.parametrize("dockerfile", ["Dockerfile.two-domain-browser", "Dockerfile.two-domain-broker"])
+def test_worker_image_asserts_the_pinned_sdk(dockerfile):
+    """Each worker image checks the SDK it installed against the version the requirements pin.
+
+    CI builds neither image, so a floor raise that updates the requirements and
+    not these asserts only fails at image build time (#4308).
+    """
+    root = Path(__file__).parents[3]
+    pinned = re.search(
+        r"^kestrel-sovereign-sdk==(\S+)",
+        (root / "docker/visual-browser/requirements-two-domain.txt").read_text(),
+        re.MULTILINE,
+    ).group(1)
+    asserted = re.findall(
+        r"version\('kestrel-sovereign-sdk'\) == '([^']+)'",
+        (root / "docker/visual-browser" / dockerfile).read_text(),
+    )
+    assert asserted == [pinned], (dockerfile, asserted, pinned)

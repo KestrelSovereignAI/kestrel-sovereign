@@ -1743,21 +1743,6 @@ class Feature(_SdkFeature):
                 return tool
         return None
 
-    def get_skill_for_command(self, command: str) -> Optional[str]:
-        """
-        Find the skill that handles a given command prefix.
-
-        Args:
-            command: Command string like "!list-models"
-
-        Returns:
-            Skill name if found, None otherwise
-        """
-        for tool in self.get_tools():
-            if tool.schema.command_prefix and command.startswith(tool.schema.command_prefix):
-                return tool.name
-        return None
-
     def to_orchestrator_tool(self) -> Dict[str, Any]:
         """
         Convert this feature to an orchestrator-level tool definition.
