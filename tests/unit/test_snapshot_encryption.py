@@ -671,8 +671,8 @@ class _UploadsApi:
     def __call__(self, *args, **kwargs):
         return self
 
-    async def get_uploads(self):
-        return {"fileList": self.uploads}
+    async def get_uploads(self, last_key=None):
+        return {"fileList": self.uploads, "totalFiles": len(self.uploads)}
 
     async def download(self, cid, timeout=None, *, expected_bytes=None):
         return self.by_cid[cid]

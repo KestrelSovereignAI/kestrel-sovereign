@@ -600,11 +600,11 @@ async def test_a_cold_start_restore_gets_the_size_from_the_uploads_api(tmp_path,
         def __init__(self, *args, **kwargs):
             pass
 
-        async def get_uploads(self):
+        async def get_uploads(self, last_key=None):
             return {"fileList": [{
                 "cid": "QmCold", "fileName": "kestrel_state__agent__20260831_120132.car",
                 "fileSizeInBytes": "1209462784", "createdAt": "2026-08-31T12:01:32Z",
-            }]}
+            }], "totalFiles": 1}
 
         async def download(self, cid, timeout=None, *, expected_bytes=None):
             seen["cid"], seen["expected_bytes"] = cid, expected_bytes

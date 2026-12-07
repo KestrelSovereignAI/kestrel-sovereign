@@ -207,6 +207,22 @@ keep falling back on any storage failure.
   set, whichever key the agent's exports use, so a key the agent holds but
   cannot read stops its exports, not its snapshots. The prune leaves exports
   alone.
+- Cold-start restore fails closed (#4368). An agent starts empty only when
+  Lighthouse (or, after it, the `GCS_BACKUP_BUCKET` tier) answers that it
+  holds no snapshot, and only while no attempt on any tier has failed to
+  fetch. A failed download, a failed or unrecognised uploads listing, a
+  listing that ends short of its `totalFiles`, an unreadable manifest or an
+  attempt that times out fails the boot by name (`ColdStartRestoreError`)
+  instead. So a brand-new or spawned agent cannot boot while its configured
+  snapshot tier is unreachable; this is deliberate, since an unreachable
+  tier cannot say the agent has no snapshot, and starting it empty would
+  upload that empty database as the latest snapshot. The whole cold start,
+  every tier, attempt and retry sleep included, is bounded by
+  `COLD_START_RESTORE_BUDGET_SECONDS` (90 s, below the launcher's 120 s
+  startup health timeout), each attempt by
+  `COLD_START_ATTEMPT_TIMEOUT_SECONDS` (40 s), and each tier gets an equal
+  share of what is left when it starts. A snapshot too large to download
+  inside its attempt fails the cold start the same way.
 - Before each snapshot upload the target reads the host account's
   `user_data_usage` (#3894). When the upload would take `dataUsed` past
   `[backup.quota] threshold` (default 0.9) of `dataLimit`, it logs a WARNING

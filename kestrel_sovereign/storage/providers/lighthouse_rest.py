@@ -591,6 +591,11 @@ class LighthouseRestClient(LighthouseGateway):
 
         Returns:
             Dict with 'fileList' (list of upload records) and 'totalFiles'
+
+        Raises:
+            ValueError: The body is not a listing. Not an empty one: a
+                caller would read that as "this account holds nothing", and
+                a cold start would boot its agent empty (#4368).
         """
         client = await self._get_client()
         response = await client.get(
@@ -602,12 +607,14 @@ class LighthouseRestClient(LighthouseGateway):
 
         data = response.json()
         # Normalize: SDK wraps as {data: {fileList: [...], totalFiles: N}}
-        if isinstance(data, dict):
-            if "fileList" in data:
-                return data
-            if "data" in data and isinstance(data["data"], dict):
-                return data["data"]
-        return {"fileList": [], "totalFiles": 0}
+        for listing in (data, data.get("data") if isinstance(data, dict) else None):
+            if isinstance(listing, dict) and isinstance(listing.get("fileList"), list):
+                return listing
+        keys = sorted(data)[:10] if isinstance(data, dict) else None
+        raise ValueError(
+            f"Lighthouse files_uploaded returned no fileList: {type(data).__name__}"
+            + (f" with keys {keys}" if keys is not None else "")
+        )
 
     async def delete_file(self, file_id: str) -> Dict[str, Any]:
         """

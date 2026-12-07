@@ -89,19 +89,48 @@ class ColdStartRestoreError(RuntimeError):
 
 
 #: Seconds to wait before each retry of one tier's cold-start restore; a tier
-#: gets ``len() + 1`` attempts. Each attempt carries its own transfer timeouts.
+#: gets up to ``len() + 1`` attempts, fewer when its share of
+#: ``COLD_START_RESTORE_BUDGET_SECONDS`` runs out first.
 COLD_START_RETRY_DELAYS_SECONDS: tuple[float, ...] = (5.0, 30.0)
 
+#: The longest one restore attempt (uploads listing, manifest read and
+#: download together) may run before it is abandoned as a failed fetch. It is
+#: also capped by what is left of its tier's share of the budget below.
+COLD_START_ATTEMPT_TIMEOUT_SECONDS: float = 40.0
 
-async def _cold_start_restore(agent: Any, sleep=asyncio.sleep) -> None:
+#: Wall-clock bound on the whole cold start: every tier, every attempt and
+#: every retry sleep. It stays below the launcher's
+#: ``DEFAULT_STARTUP_HEALTH_TIMEOUT_SECONDS`` (120 s), and because the cold
+#: start runs before the batch stage barrier, below the time one agent may
+#: hold up its siblings' boot. Each tier gets an equal share of what is
+#: left when it starts, so a hanging first tier cannot starve the second.
+#: A snapshot too large to download inside its attempt fails the cold start
+#: by name rather than starting the agent empty.
+COLD_START_RESTORE_BUDGET_SECONDS: float = 90.0
+
+
+async def _cold_start_restore(
+    agent: Any,
+    sleep=asyncio.sleep,
+    clock=time.monotonic,
+    wait_for=asyncio.wait_for,
+) -> None:
     """Restore a missing database from its remote snapshot (ephemeral
     environments) before storage opens.
 
-    Lighthouse answering "no snapshot" (``None``) starts the agent fresh.
-    A failed result or an exception is not that answer: the tier is
-    retried, then the next configured tier is tried, and when none
-    delivers, the boot fails with every tier's reason (#4368). A snapshot
-    this host cannot open still stops the boot at once (#4365).
+    A tier answering "no snapshot" (``None``) starts the agent fresh, but
+    only while no attempt on any tier has failed to fetch. A failed result,
+    an exception or an attempt that outlives its timeout is not that answer:
+    the tier is retried, then the next configured tier is tried, and once
+    any attempt has failed, a later "no snapshot" from any tier no longer
+    makes the agent new. When no tier delivers, the boot fails with every
+    tier's reason (#4368). The whole run is bounded by
+    ``COLD_START_RESTORE_BUDGET_SECONDS``. A snapshot this host cannot open
+    still stops the boot at once (#4365).
+
+    Fail-closed, deliberately: a brand-new or spawned agent cannot boot while
+    its configured snapshot tier is unreachable, since an unreachable tier
+    cannot say the agent has no snapshot. It boots once the tier answers.
     """
     if not (
         os.environ.get("LIGHTHOUSE_API_KEY")
@@ -113,6 +142,7 @@ async def _cold_start_restore(agent: Any, sleep=asyncio.sleep) -> None:
     from kestrel_sovereign.storage.sync.snapshot_crypto import SnapshotCryptoError
     from kestrel_sovereign.storage.sync.targets import GCSTarget, LighthouseTarget
 
+    deadline = clock() + COLD_START_RESTORE_BUDGET_SECONDS
     dest = Path(agent.storage_path)
     agent_id = agent.did or "default"
     tiers = [
@@ -142,13 +172,21 @@ async def _cold_start_restore(agent: Any, sleep=asyncio.sleep) -> None:
         )
 
     failures: list[str] = []
-    for tier, make_target in tiers:
+    fetch_failed = False
+    for index, (tier, make_target) in enumerate(tiers):
+        tier_deadline = clock() + (deadline - clock()) / (len(tiers) - index)
+        tier_reason: Optional[str] = None
         for delay in (None, *COLD_START_RETRY_DELAYS_SECONDS):
             if delay is not None:
+                if clock() + delay >= tier_deadline:
+                    break  # No time left in this tier's share for another attempt.
                 await sleep(delay)
+            timeout = min(COLD_START_ATTEMPT_TIMEOUT_SECONDS, tier_deadline - clock())
             try:
-                result = await make_target().restore_snapshot(dest)
+                result = await wait_for(make_target().restore_snapshot(dest), timeout)
                 reason = None if result is None or result.success else str(result.error)
+            except TimeoutError:
+                result, reason = None, f"no answer within {timeout:.0f}s"
             except Exception as e:
                 # A snapshot this host cannot open, or one that came back as
                 # an unauthenticated plaintext file (SnapshotUnauthenticatedError,
@@ -162,20 +200,25 @@ async def _cold_start_restore(agent: Any, sleep=asyncio.sleep) -> None:
                 result, reason = None, f"{type(e).__name__}: {e}"
             if reason is not None:
                 logging.warning("Cold-start restore from %s failed: %s", tier, reason)
+                fetch_failed, tier_reason = True, reason
                 continue
             if result is not None:
                 logging.info(
                     "Cold-start: restored %s bytes from %s", result.bytes_synced, tier
                 )
                 return
-            if not failures:
+            if not fetch_failed:
                 logging.info("Cold-start: no %s snapshot found, starting fresh", tier)
                 return
-            # An earlier tier failed, so its snapshot may exist: this
-            # tier holding none does not make the agent new.
-            reason = "holds no snapshot"
+            # An earlier attempt failed, on this tier or another, so a snapshot
+            # may exist: a later "none" does not make the agent new.
+            tier_reason = (
+                f"{tier_reason}, then answered no snapshot"
+                if tier_reason
+                else "holds no snapshot"
+            )
             break
-        failures.append(f"{tier}: {reason}")
+        failures.append(f"{tier}: {tier_reason}")
     raise ColdStartRestoreError(
         f"Cold-start restore failed for agent {agent_id}: no configured tier "
         f"delivered its snapshot ({'; '.join(failures)}). Not starting it empty."

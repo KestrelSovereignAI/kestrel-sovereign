@@ -576,6 +576,150 @@ class TestQueryUploadsAPI:
                 await target._query_uploads_api()
 
 
+class TestAFailedListingIsNotNoSnapshot:
+    """Every way the uploads listing or a manifest read can fail to answer
+    raises; none of them reads as "this agent has no snapshot" (#4368)."""
+
+    @pytest.fixture
+    def target(self):
+        return LighthouseTarget(api_key="test-key", agent_id="agent-1")
+
+    @staticmethod
+    def _paged_client(pages):
+        """A client whose listing answers ``pages[last_key]``, recording cursors."""
+        client = _mock_rest_client()
+        cursors = []
+
+        async def get_uploads(last_key=None):
+            cursors.append(last_key)
+            return pages[last_key]
+
+        client.get_uploads = get_uploads
+        return client, cursors
+
+    @pytest.mark.asyncio
+    async def test_a_snapshot_on_the_second_page_is_found(self, target):
+        client, cursors = self._paged_client({
+            None: {"fileList": [{"id": "f1", "cid": "QmOther",
+                                 "fileName": "kestrel_state__agent-2__20260101_000000.car"}],
+                   "totalFiles": 2},
+            "f1": {"fileList": [{"id": "f2", "cid": "QmMine",
+                                 "fileName": "kestrel_state__agent-1__20260101_000000.car"}],
+                   "totalFiles": 2},
+        })
+
+        with patch(LIGHTHOUSE_REST_CLIENT, return_value=client):
+            cid = await target._query_uploads_api()
+
+        assert cid == "QmMine"
+        assert cursors == [None, "f1"]
+
+    @pytest.mark.asyncio
+    async def test_a_listing_that_ends_short_of_total_files_raises(self, target):
+        client, _ = self._paged_client({
+            None: {"fileList": [{"id": "f1", "cid": "QmOther",
+                                 "fileName": "kestrel_state__agent-2__20260101_000000.car"}],
+                   "totalFiles": 3},
+            "f1": {"fileList": [], "totalFiles": 3},
+        })
+
+        with patch(LIGHTHOUSE_REST_CLIENT, return_value=client):
+            with pytest.raises(ValueError, match="ended at 1 of 3 records"):
+                await target._query_uploads_api()
+
+    @pytest.mark.asyncio
+    async def test_a_page_with_no_cursor_raises_instead_of_stopping(self, target):
+        client, _ = self._paged_client({
+            None: {"fileList": [{"cid": "QmOther",
+                                 "fileName": "kestrel_state__agent-2__20260101_000000.car"}],
+                   "totalFiles": 2},
+        })
+
+        with patch(LIGHTHOUSE_REST_CLIENT, return_value=client):
+            with pytest.raises(ValueError, match="cannot page past 1 records"):
+                await target._query_uploads_api()
+
+    @pytest.mark.parametrize(
+        "body",
+        [{"status": "maintenance"}, {"data": {"message": "ok"}}, {"fileList": None}, []],
+        ids=["no-file-list", "wrapped-no-file-list", "null-file-list", "not-an-object"],
+    )
+    @pytest.mark.asyncio
+    async def test_get_uploads_raises_on_a_body_that_is_not_a_listing(self, body):
+        import httpx
+
+        from kestrel_sovereign.storage.providers.lighthouse_rest import LighthouseRestClient
+
+        client = LighthouseRestClient(api_key="test-key")
+        client._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=body))
+        )
+        try:
+            with pytest.raises(ValueError, match="returned no fileList"):
+                await client.get_uploads()
+        finally:
+            await client.close()
+
+    @pytest.mark.asyncio
+    async def test_get_uploads_unwraps_a_listing_inside_data(self):
+        import httpx
+
+        from kestrel_sovereign.storage.providers.lighthouse_rest import LighthouseRestClient
+
+        body = {"data": {"fileList": [{"id": "f1"}], "totalFiles": 1}}
+        client = LighthouseRestClient(api_key="test-key")
+        client._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=body))
+        )
+        try:
+            assert await client.get_uploads() == body["data"]
+        finally:
+            await client.close()
+
+    @pytest.mark.parametrize(
+        "download",
+        [AsyncMock(side_effect=ConnectionError("gateway down")), AsyncMock(return_value=b"<html>")],
+        ids=["download-fails", "not-json"],
+    )
+    @pytest.mark.asyncio
+    async def test_a_manifest_that_cannot_be_read_raises(self, target, download):
+        """The manifest names a snapshot whether or not it can be read now."""
+        client = _mock_rest_client()
+        client.download = download
+
+        with patch(LIGHTHOUSE_REST_CLIENT, return_value=client):
+            with pytest.raises(Exception) as raised:
+                await target._read_manifest_cid("QmManifest")
+        assert isinstance(raised.value, (ConnectionError, json.JSONDecodeError))
+
+    @pytest.mark.asyncio
+    async def test_a_restore_whose_manifest_cannot_be_read_fails(self, target, tmp_path):
+        listing = _mock_rest_client(uploads_list=[{
+            "fileName": "kestrel_manifest__agent-1__20260101_000000.json",
+            "cid": "QmManifest", "createdAt": "2026-01-01T00:00:00Z",
+        }])
+        manifest = _mock_rest_client()
+        manifest.download = AsyncMock(side_effect=ConnectionError("gateway down"))
+
+        with patch(LIGHTHOUSE_REST_CLIENT, side_effect=[listing, manifest]):
+            result = await target.restore_snapshot(tmp_path / "restored.db")
+
+        assert result is not None and result.success is False
+        assert "ConnectionError: gateway down" in result.error
+
+    @pytest.mark.asyncio
+    async def test_a_failed_snapshot_download_still_closes_its_client(self, target, tmp_path):
+        client = _mock_rest_client()
+        client.download = AsyncMock(side_effect=ConnectionError("reset"))
+
+        with patch.dict("os.environ", {"LIGHTHOUSE_STATE_CID": "QmSnap"}):
+            with patch(LIGHTHOUSE_REST_CLIENT, return_value=client):
+                result = await target.restore_snapshot(tmp_path / "restored.db")
+
+        assert result is not None and result.success is False
+        client.close.assert_awaited_once()
+
+
 class TestSyncWAL:
     """Test WAL sync (no-op for Lighthouse)."""
 
