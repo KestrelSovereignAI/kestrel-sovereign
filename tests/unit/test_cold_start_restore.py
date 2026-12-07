@@ -13,6 +13,11 @@ from kestrel_sovereign.kestrel_agent import (
     KestrelAgent,
     _cold_start_restore,
 )
+from kestrel_sovereign.storage.sync.snapshot_crypto import (
+    SnapshotCorruptError,
+    SnapshotCryptoError,
+    SnapshotKeyError,
+)
 from kestrel_sovereign.storage.sync.targets import GCSTarget, LighthouseTarget, SyncResult
 
 AGENT = "did:test:cold-start"
@@ -165,3 +170,42 @@ async def test_boot_does_not_start_empty_after_a_failed_restore(agent, tiers, mo
     with pytest.raises(ColdStartRestoreError):
         await KestrelAgent._boot_phase_storage_privacy(agent, SimpleNamespace())
     assert not hasattr(agent, "_raw_storage")
+
+
+@pytest.mark.asyncio
+async def test_lighthouse_snapshot_that_cannot_be_opened_stops_the_boot_at_once(
+    agent, tiers, monkeypatch
+):
+    """Retrying cannot open it, and another tier's copy must not replace it."""
+    monkeypatch.setenv("GCS_BACKUP_BUCKET", "bucket")
+    error = SnapshotCorruptError("authentication tag mismatch")
+    tiers.lighthouse.side_effect = error
+    tiers.gcs.return_value = RESTORED
+
+    with pytest.raises(SnapshotCryptoError) as raised:
+        await _cold_start_restore(agent, sleep=tiers.sleep)
+
+    assert raised.value is error
+    assert tiers.lighthouse.await_count == 1
+    assert tiers.gcs.await_count == 0
+    assert tiers.slept == []
+
+
+@pytest.mark.asyncio
+async def test_gcs_snapshot_that_cannot_be_opened_stops_the_boot_at_once(
+    agent, tiers, monkeypatch
+):
+    """The second tier is held to the same rule as the first."""
+    monkeypatch.setenv("GCS_BACKUP_BUCKET", "bucket")
+    error = SnapshotKeyError("KESTREL_DATA_KEY did not seal this snapshot")
+    tiers.lighthouse.return_value = FAILED
+    tiers.gcs.side_effect = error
+
+    with pytest.raises(SnapshotCryptoError) as raised:
+        await _cold_start_restore(agent, sleep=tiers.sleep)
+
+    assert raised.value is error
+    assert tiers.lighthouse.await_count == ATTEMPTS
+    assert tiers.gcs.await_count == 1
+    # Only Lighthouse's retries slept; GCS was not retried.
+    assert tiers.slept == list(COLD_START_RETRY_DELAYS_SECONDS)
