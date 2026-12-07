@@ -270,6 +270,14 @@ async def test_fresh_restore_request_reads_one_immutable_host_identity_and_budge
         'supports_dynamic_registration': not loopback,
         'supports_issuer_redirect': not loopback,
     }
+    policy = b.app.state.mcp_oauth_policy
+    issuer = "https://issuer.example"
+    if loopback:
+        with pytest.raises(ValueError, match="public Console"):
+            b.host.issuer_redirect_uri(issuer)
+    else:
+        assert b.host.issuer_redirect_uri(issuer) == policy.issuer_redirect_uri(issuer)
+        assert policy.issuer_redirect_uri(issuer) != policy.issuer_redirect_uri(issuer + "/other")
     assert b.host._pending == {} and b.host._leases == set()
 
 

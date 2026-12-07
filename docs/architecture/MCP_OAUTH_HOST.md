@@ -113,6 +113,10 @@ client ID from the issuer for this attempt, it includes a
 receipt against the issuer origin and consent URL. The exact host callback,
 approved scopes, state and S256 requirements also apply to that URL.
 
+The host and the policy bound to a durable Task lease both provide
+`issuer_redirect_uri(issuer)`. The Feature uses the same host derivation
+for registration and for checking stored grants after restart.
+
 If a well-formed request exceeds the approved scopes, `begin` returns
 `{handle, disposition: "additional_scope_approval_required"}` before returning
 a consent URL or starting token exchange. Both results echo the original handle.

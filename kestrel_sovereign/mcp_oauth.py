@@ -201,6 +201,15 @@ class MCPOAuthHostPolicy(BaseModel):
         return self.console_origin + MCP_OAUTH_CALLBACK_PATH
 
     @property
+    def supports_issuer_redirect(self) -> bool:
+        return not self.loopback_registered_only
+
+    def issuer_redirect_uri(self, issuer: str) -> str:
+        if not self.supports_issuer_redirect:
+            raise ValueError("An issuer-specific MCP OAuth callback requires the public Console")
+        return mcp_oauth_issuer_redirect_uri(self.redirect_uri, issuer)
+
+    @property
     def client_id(self) -> str:
         return self.console_origin + MCP_OAUTH_CLIENT_METADATA_PATH
 
@@ -953,8 +962,14 @@ class MCPOAuthHost:
         return self._policy.model_dump(mode="json") | {
             "client_document": self._policy.client_document(),
             "supports_dynamic_registration": not self._policy.loopback_registered_only,
-            "supports_issuer_redirect": not self._policy.loopback_registered_only,
+            "supports_issuer_redirect": self._policy.supports_issuer_redirect,
         }
+
+    def issuer_redirect_uri(self, issuer: str) -> str:
+        """Resolve a public redirect from this runtime's bound host policy."""
+        if self._policy is None:
+            raise HostCapabilityAccessDenied("MCP OAuth host identity is not configured")
+        return self._policy.issuer_redirect_uri(issuer)
 
     def withdraw(self) -> None:
         """Fence existing leases before a host privacy or lifecycle transition."""
@@ -1104,7 +1119,7 @@ class MCPOAuthHost:
                 raise ValueError("MCP OAuth authorization changed its dynamic registration binding")
             client_id = dynamic.client_id
             if dynamic.issuer_redirect:
-                redirect_uri = mcp_oauth_issuer_redirect_uri(redirect_uri, value.issuer)
+                redirect_uri = self._policy.issuer_redirect_uri(value.issuer)
                 issuer_callback_path = urlsplit(redirect_uri).path
         if registration is not None:
             if (value.resource != request.server_url or value.issuer != registration.issuer
