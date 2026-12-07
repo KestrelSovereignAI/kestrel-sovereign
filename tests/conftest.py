@@ -29,6 +29,13 @@ from tests.shared import host_runtime_isolation as _host_runtime_isolation
 
 _SESSION_ISOLATION_ROOT = _host_runtime_isolation.install_session_guard()
 
+# Also before collection: a git child of any test, fixture or module import
+# must find its repository from its working directory, never from a GIT_DIR
+# the session was started with (#4376).
+from tests.shared.git_environment import scrub_git_environment as _scrub_git_environment
+
+_scrub_git_environment()
+
 # Native CI disables third-party pytest autoload. Bind the public factory at
 # the repository root so every test tier receives the same real Agent fixture.
 from kestrel_sovereign.testing.fixtures import (
