@@ -68,8 +68,15 @@ def _wait_without_reaping(child: subprocess.Popen, timeout: float) -> bool:
 
     The unreaped leader keeps its pid, which is the group's id, so the id
     cannot be handed to an unrelated process before the group is signalled.
+
+    That guarantee holds only where ``os.waitid`` exists. The fallback below
+    reaps the leader, which frees its pid before ``_end_group`` calls
+    ``killpg``. If no other member is left to hold the group id, the pid can
+    in theory be reused in that window (pid wraparound), and the kill would
+    then reach an unrelated process group with the same id.
     """
     if not hasattr(os, "waitid"):  # macOS before Python 3.13
+        # Reaps the leader: the group id is not protected from reuse here.
         try:
             child.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -145,6 +152,11 @@ def run_in_own_group(
     gone however this returns: a normal exit, ``subprocess.TimeoutExpired``
     after ``timeout``, or any other exception. A descendant that starts its
     own session leaves the group and is not covered.
+
+    The cleanup runs in this process, as it unwinds. Because the child is in
+    its own session, nothing else ends it with its parent: a parent killed
+    without unwinding (SIGKILL, or pytest-timeout's ``thread`` method, which
+    calls ``os._exit``) leaves the child and its group running.
 
     stdout and stderr are one stream, in ``stdout`` (``stderr`` is ``""``).
     They go to a file, not a pipe: a pipe is held open by every descendant,
