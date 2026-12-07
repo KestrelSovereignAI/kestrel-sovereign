@@ -1,13 +1,23 @@
-"""``Feature.get_skill_for_command`` resolves whole words, longest first (#4308)."""
+"""``Feature.get_skill_for_command`` resolves whole words, longest first (#4308).
+
+The resolver lives in the SDK (``kestrel_sdk.tools.resolve_command_prefix``,
+0.56.0). Core keeps no copy of it, and core's ``Feature`` inherits the SDK's
+``get_skill_for_command`` rather than overriding it, so a feature routes the
+same way whichever base it subclasses.
+"""
 
 from __future__ import annotations
 
+import importlib.util
 from types import SimpleNamespace
 
+import kestrel_sdk.tools
 import pytest
+from kestrel_sdk.features.base import Feature as SdkFeature
+from kestrel_sdk.tools import resolve_command_prefix
 
-from kestrel_sovereign.command_prefix import resolve_command_prefix
-from kestrel_sovereign.features.base import Feature
+import kestrel_sovereign.a2a.task_manager as task_manager_module
+from kestrel_sovereign.features.base import Feature as CoreFeature
 
 
 CONTEXT = {
@@ -32,8 +42,19 @@ class _Tools:
 
 
 ORDERS = [list(CONTEXT.items()), list(reversed(CONTEXT.items()))]
+FEATURE_BASES = pytest.mark.parametrize(
+    "Feature", [CoreFeature, SdkFeature], ids=["core_feature", "sdk_feature"]
+)
 
 
+def test_core_keeps_one_resolver_and_it_is_the_sdks():
+    """No second copy: every core caller reaches the SDK's function."""
+    assert CoreFeature.get_skill_for_command is SdkFeature.get_skill_for_command
+    assert task_manager_module.resolve_command_prefix is kestrel_sdk.tools.resolve_command_prefix
+    assert importlib.util.find_spec("kestrel_sovereign.command_prefix") is None
+
+
+@FEATURE_BASES
 @pytest.mark.parametrize("ordered", ORDERS)
 @pytest.mark.parametrize(
     ("command", "skill"),
@@ -55,11 +76,12 @@ ORDERS = [list(CONTEXT.items()), list(reversed(CONTEXT.items()))]
         ("", None),
     ],
 )
-def test_get_skill_for_command(ordered, command, skill):
+def test_get_skill_for_command(Feature, ordered, command, skill):
     assert Feature.get_skill_for_command(_Tools(ordered), command) == skill
 
 
-def test_tools_without_a_prefix_are_skipped_and_the_first_duplicate_wins():
+@FEATURE_BASES
+def test_tools_without_a_prefix_are_skipped_and_the_first_duplicate_wins(Feature):
     feature = _Tools([(None, "silent"), ("", "blank"), ("!go", "first"), ("!go", "second")])
 
     assert Feature.get_skill_for_command(feature, "!go now") == "first"

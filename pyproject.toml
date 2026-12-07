@@ -114,7 +114,9 @@ dependencies = [
     # terminal protocol/HTTP refusal values consumed by native admission.
     # 0.55.0 supplies immutable native action declarations/context and the
     # governed action binding ABI used by Task controls and approval hooks.
-    "kestrel-sovereign-sdk[a2a,httpx,tracing]>=0.55.0,<1",
+    # 0.56.0 owns ``kestrel_sdk.tools.resolve_command_prefix``, the one
+    # whole-word, longest-first ``!command`` prefix resolver (#4308).
+    "kestrel-sovereign-sdk[a2a,httpx,tracing]>=0.56.0,<1",
     # Captured native action schemas use the fixed 2020-12 validator and an
     # explicit no-network reference registry before and after policy hooks.
     "jsonschema>=4.26.0",

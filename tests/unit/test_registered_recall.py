@@ -572,9 +572,9 @@ def test_an_unregistered_word_reaches_the_feature_fallback(tmp_path, monkeypatch
     """The table leaves a word that only starts with ``!recall`` to the feature.
 
     The route is whatever ``SaveFeature.get_skill_for_command`` answers. That
-    fallback is ``Feature.get_skill_for_command``, a raw ``startswith``, so
-    it still sends these lines to ``recall``: whole-word matching holds for
-    the prefix table only.
+    fallback is the SDK's ``Feature.get_skill_for_command``, which resolves
+    with the same whole-word function as the prefix table (#4308), so it
+    claims none of these lines and nothing routes them.
     """
     manager, save = _routed_save(tmp_path)
     fallback = save.get_skill_for_command
@@ -589,8 +589,8 @@ def test_an_unregistered_word_reaches_the_feature_fallback(tmp_path, monkeypatch
     routed = manager.get_agent_for_command(command)
 
     assert asked == [command]
-    answer = fallback(command)
-    assert routed == ((save.name, answer) if answer else None)
+    assert fallback(command) is None
+    assert routed is None
 
 
 @pytest.mark.parametrize(

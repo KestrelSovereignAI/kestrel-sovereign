@@ -48,8 +48,8 @@ from kestrel_sdk.native_a2a.utils.proto_utils import validate_proto_required_fie
 from kestrel_sdk.native_a2a.utils.source_ownership import SourceWithdrawal
 from kestrel_sdk.native_a2a.utils.stream_refusal import StreamRefusal
 from kestrel_sdk.resources import ResourceOutcomeUnknown
+from kestrel_sdk.tools import resolve_command_prefix
 
-from kestrel_sovereign.command_prefix import resolve_command_prefix
 from kestrel_sovereign.hooks.decision_gate import host_approval_scope
 from kestrel_sovereign._async_ownership import (
     await_owned_task,
@@ -615,9 +615,12 @@ class TaskManager:
         (#4253). The table compares whole words, the way
         ``parse_command_args`` strips a prefix, so its ``!recall`` never
         claims ``!recalls``. A line no registered prefix opens falls through
-        to each provider's own ``get_skill_for_command``;
-        ``Feature.get_skill_for_command`` resolves with the same function
-        (#4308).
+        to each provider's own ``get_skill_for_command``. Every feature is its
+        provider's handler, and every feature inherits that method from the
+        SDK's ``Feature`` (core's ``Feature`` subclasses it and does not
+        override it), which resolves with this same function. So a feature
+        built on either base routes the line by the same whole-word,
+        longest-first rule (#4308).
 
         Args:
             command: Command string like "!list-models"
