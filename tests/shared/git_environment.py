@@ -17,7 +17,10 @@ directory. A test that needs one of these variables sets it itself, with
 
 Config injected through the environment (``GIT_CONFIG_COUNT`` and its
 ``GIT_CONFIG_KEY_<n>`` / ``GIT_CONFIG_VALUE_<n>`` pairs, ``GIT_CONFIG_PARAMETERS``)
-goes too, because it can set ``core.worktree``. ``GIT_CONFIG_GLOBAL``,
+goes too: it changes every git setting for every child the session starts
+(``init.defaultBranch``, ``user.*``, hooks and the like), which a test must
+not inherit. It does not relocate the repository (git 2.50 ignores an
+injected ``core.worktree``); the location variables do that. ``GIT_CONFIG_GLOBAL``,
 ``GIT_CONFIG_SYSTEM`` and ``GIT_CONFIG_NOSYSTEM`` stay: see
 ``CONFIG_FILE_SELECTORS``.
 
@@ -54,8 +57,8 @@ REPOSITORY_VARIABLES = frozenset({
 })
 
 #: The ``GIT_CONFIG_KEY_<n>`` / ``GIT_CONFIG_VALUE_<n>`` pairs that
-#: ``GIT_CONFIG_COUNT`` (above) counts. They can set ``core.worktree`` as a
-#: config file would, and git's list above names only the count.
+#: ``GIT_CONFIG_COUNT`` (above) counts. They change git settings as a config
+#: file would, and git's list above names only the count.
 INJECTED_CONFIG_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
 
 #: Deliberately NOT scrubbed, and not in git's list either. These choose which
