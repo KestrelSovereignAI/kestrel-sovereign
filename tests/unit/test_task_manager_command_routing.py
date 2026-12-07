@@ -102,23 +102,39 @@ def test_a_longer_prefix_wins_across_providers():
 
 
 @pytest.mark.parametrize("command", ["!recalls", "!recall-types", "!recalltypes x"])
-def test_the_prefix_table_matches_whole_words_only(command):
-    """The table never lets ``!recall`` claim another word that starts with it.
+def test_no_route_lets_a_prefix_claim_another_word_that_starts_with_it(command):
+    """``!recall`` claims ``!recalls`` neither in the table nor in the fallback.
 
-    Such a line reaches the provider's fallback unclaimed, and the route is
-    whatever that fallback answers. Whole words are the table's property
-    only: ``Feature.get_skill_for_command`` matches a raw ``startswith``,
-    so today it sends each of these lines to ``recall``.
+    The line reaches the provider's fallback unclaimed, and
+    ``Feature.get_skill_for_command`` resolves it with the same whole-word
+    function the table uses (#4308), so nothing routes it.
     """
     manager = _manager()
     handler = _FeatureFallback(RECALL)
     _register(manager, "save", dict(RECALL), handler)
 
-    routed = manager.get_agent_for_command(command)
-
+    assert manager.get_agent_for_command(command) is None
     assert handler.asked == [command]
-    answer = Feature.get_skill_for_command(handler, command)
-    assert routed == (("save", answer) if answer else None)
+
+
+def test_the_table_and_the_feature_fallback_share_one_resolver(monkeypatch):
+    """Both routes call ``resolve_command_prefix``; neither keeps its own loop."""
+    import kestrel_sovereign.a2a.task_manager as task_manager_module
+    import kestrel_sovereign.features.base as feature_module
+
+    calls: list[str] = []
+
+    def spy(command, prefixes):
+        calls.append(command)
+        return None
+
+    monkeypatch.setattr(task_manager_module, "resolve_command_prefix", spy)
+    monkeypatch.setattr(feature_module, "resolve_command_prefix", spy)
+    manager = _manager()
+    _register(manager, "save", dict(RECALL), _FeatureFallback(RECALL))
+
+    assert manager.get_agent_for_command("!recall types") is None
+    assert calls == ["!recall types", "!recall types"]
 
 
 def test_unregistering_the_longer_prefix_returns_the_line_to_its_parent():

@@ -63,6 +63,7 @@ from kestrel_sdk.tools.result import ToolResult, ToolResultStatus
 from kestrel_sdk.tools.deferred import DeferredToolResult
 from kestrel_sdk.resources import ResourceConflict, ResourceError, ResourceOutcomeUnknown, observed_outcome_unknown
 
+from kestrel_sovereign.command_prefix import resolve_command_prefix
 from kestrel_sovereign.hooks.decision_gate import host_approval_scope
 from kestrel_sovereign.execution_custody import (
     ExecutionAuthorityError,
@@ -1745,7 +1746,11 @@ class Feature(_SdkFeature):
 
     def get_skill_for_command(self, command: str) -> Optional[str]:
         """
-        Find the skill that handles a given command prefix.
+        Find the skill whose command prefix opens ``command``.
+
+        Whole words, longest prefix first, whatever order ``get_tools()``
+        declares them in -- the same resolver ``TaskManager`` routes its
+        registered prefixes with (#4308).
 
         Args:
             command: Command string like "!list-models"
@@ -1753,10 +1758,10 @@ class Feature(_SdkFeature):
         Returns:
             Skill name if found, None otherwise
         """
-        for tool in self.get_tools():
-            if tool.schema.command_prefix and command.startswith(tool.schema.command_prefix):
-                return tool.name
-        return None
+        return resolve_command_prefix(
+            command,
+            ((tool.schema.command_prefix, tool.name) for tool in self.get_tools()),
+        )
 
     def to_orchestrator_tool(self) -> Dict[str, Any]:
         """
