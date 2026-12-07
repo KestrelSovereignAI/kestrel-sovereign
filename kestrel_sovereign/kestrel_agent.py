@@ -81,6 +81,107 @@ class HostFeatureConfigError(RuntimeError):
     """The host could not read the feature configuration it was asked to apply."""
 
 
+class ColdStartRestoreError(RuntimeError):
+    """An agent with no local database has a remote snapshot, or may have
+    one, that no configured tier could deliver. Booting would start the agent
+    empty, and its next backup would upload that empty database as the latest
+    snapshot (#4368)."""
+
+
+#: Seconds to wait before each retry of one tier's cold-start restore; a tier
+#: gets ``len() + 1`` attempts. Each attempt carries its own transfer timeouts.
+COLD_START_RETRY_DELAYS_SECONDS: tuple[float, ...] = (5.0, 30.0)
+
+
+async def _cold_start_restore(agent: Any, sleep=asyncio.sleep) -> None:
+    """Restore a missing database from its remote snapshot (ephemeral
+    environments) before storage opens.
+
+    Lighthouse answering "no snapshot" (``None``) starts the agent fresh.
+    A failed result or an exception is not that answer: the tier is
+    retried, then the next configured tier is tried, and when none
+    delivers, the boot fails with every tier's reason (#4368). A snapshot
+    this host cannot open still stops the boot at once (#4365).
+    """
+    if not (
+        os.environ.get("LIGHTHOUSE_API_KEY")
+        and agent._db_backend.lower() != "postgres"
+        and agent.storage_path
+        and not Path(agent.storage_path).exists()
+    ):
+        return
+    from kestrel_sovereign.storage.sync.snapshot_crypto import SnapshotCryptoError
+    from kestrel_sovereign.storage.sync.targets import GCSTarget, LighthouseTarget
+
+    dest = Path(agent.storage_path)
+    agent_id = agent.did or "default"
+    tiers = [
+        (
+            "Lighthouse",
+            lambda: LighthouseTarget(
+                api_key=os.environ["LIGHTHOUSE_API_KEY"],
+                agent_id=agent_id,
+                state_dir=dest.parent,
+            ),
+        )
+    ]
+    gcs_bucket = os.environ.get("GCS_BACKUP_BUCKET")
+    if gcs_bucket:
+        # The same target the sync service uploads to, below.
+        tiers.append(
+            (
+                "GCS",
+                lambda: GCSTarget(
+                    bucket=gcs_bucket,
+                    agent_id=agent_id,
+                    state_dir=dest.parent,
+                    project=os.environ.get("GCP_PROJECT"),
+                    credentials_path=os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"),
+                ),
+            )
+        )
+
+    failures: list[str] = []
+    for tier, make_target in tiers:
+        for delay in (None, *COLD_START_RETRY_DELAYS_SECONDS):
+            if delay is not None:
+                await sleep(delay)
+            try:
+                result = await make_target().restore_snapshot(dest)
+                reason = None if result is None or result.success else str(result.error)
+            except Exception as e:
+                # A snapshot this host cannot open, or one that came back as
+                # an unauthenticated plaintext file (SnapshotUnauthenticatedError,
+                # #4392), stops the boot at once: not retried, not a failed
+                # download, never a reason to try the next tier. Starting
+                # fresh would upload an empty database over it as the latest,
+                # and booting on the plaintext would run the agent on state
+                # anyone who can write the storage account could have chosen.
+                if is_execution_control_error(e) or isinstance(e, SnapshotCryptoError):
+                    raise
+                result, reason = None, f"{type(e).__name__}: {e}"
+            if reason is not None:
+                logging.warning("Cold-start restore from %s failed: %s", tier, reason)
+                continue
+            if result is not None:
+                logging.info(
+                    "Cold-start: restored %s bytes from %s", result.bytes_synced, tier
+                )
+                return
+            if not failures:
+                logging.info("Cold-start: no %s snapshot found, starting fresh", tier)
+                return
+            # An earlier tier failed, so its snapshot may exist: this
+            # tier holding none does not make the agent new.
+            reason = "holds no snapshot"
+            break
+        failures.append(f"{tier}: {reason}")
+    raise ColdStartRestoreError(
+        f"Cold-start restore failed for agent {agent_id}: no configured tier "
+        f"delivered its snapshot ({'; '.join(failures)}). Not starting it empty."
+    )
+
+
 class DurableShutdownContinuationError(RuntimeError):
     """The durable shutdown continuation failed again after its one retry.
 
@@ -3038,49 +3139,7 @@ class KestrelAgent(
         # provider clients with it from here on (#3522).
         if self.llm_service is not None and hasattr(self.llm_service, "close"):
             ctx.on_rollback("llm_service", self._boot_teardown_llm)
-        # Cold-start restore from Lighthouse if DB doesn't exist (ephemeral environments)
-        if (
-            os.environ.get("LIGHTHOUSE_API_KEY")
-            and self._db_backend.lower() != "postgres"
-            and self.storage_path
-            and not Path(self.storage_path).exists()
-        ):
-            from kestrel_sovereign.storage.sync.snapshot_crypto import SnapshotCryptoError
-
-            try:
-                from kestrel_sovereign.storage.sync.targets import LighthouseTarget
-
-                agent_id = self.did or "default"
-                state_dir = Path(self.storage_path).parent
-                target = LighthouseTarget(
-                    api_key=os.environ["LIGHTHOUSE_API_KEY"],
-                    agent_id=agent_id,
-                    state_dir=state_dir,
-                )
-                result = await target.restore_snapshot(Path(self.storage_path))
-                if result and result.success:
-                    logging.info(
-                        f"Cold-start: restored {result.bytes_synced} bytes "
-                        f"from Lighthouse (CID: {result.metadata.get('cid', 'unknown')})"
-                    )
-                else:
-                    logging.info("Cold-start: no Lighthouse snapshot found, starting fresh")
-            except SnapshotCryptoError:
-                # The agent has a snapshot this host cannot open, or one that
-                # came back as an unauthenticated plaintext file
-                # (SnapshotUnauthenticatedError). Starting fresh would upload
-                # an empty database over it as the latest, and booting on the
-                # plaintext would run the agent on state anyone who can write
-                # the storage account could have chosen.
-                raise
-            except (ImportError, AttributeError, TypeError, ConnectionError) as e:
-                if is_execution_control_error(e):
-                    raise
-                logging.warning(f"Cold-start restore from Lighthouse failed: {e}")
-            except Exception as e:
-                if is_execution_control_error(e):
-                    raise
-                logging.warning(f"Cold-start restore from Lighthouse failed: {e}", exc_info=True)
+        await _cold_start_restore(self)
 
         # Assertion authority is minted only after this agent boot path has
         # resolved its DID.  Passing an agent_id to AsyncStorage is ordinary

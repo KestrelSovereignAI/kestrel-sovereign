@@ -1,0 +1,167 @@
+"""Cold start: a snapshot that could not be fetched is not "no snapshot" (#4368)."""
+
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from kestrel_sovereign import kestrel_agent
+from kestrel_sovereign.kestrel_agent import (
+    COLD_START_RETRY_DELAYS_SECONDS,
+    ColdStartRestoreError,
+    KestrelAgent,
+    _cold_start_restore,
+)
+from kestrel_sovereign.storage.sync.targets import GCSTarget, LighthouseTarget, SyncResult
+
+AGENT = "did:test:cold-start"
+ATTEMPTS = len(COLD_START_RETRY_DELAYS_SECONDS) + 1
+
+
+def _result(success, error=None):
+    return SyncResult(
+        success=success,
+        target_name="fake",
+        bytes_synced=7 if success else 0,
+        frames_synced=0,
+        timestamp=datetime.now(timezone.utc),
+        error=error,
+    )
+
+
+FAILED = _result(False, "HTTPStatusError: 502 Bad Gateway")
+RESTORED = _result(True)
+
+
+@pytest.fixture
+def agent(tmp_path, monkeypatch):
+    monkeypatch.setenv("LIGHTHOUSE_API_KEY", "unit-test-key")
+    monkeypatch.delenv("GCS_BACKUP_BUCKET", raising=False)
+    monkeypatch.delenv("LIGHTHOUSE_STATE_CID", raising=False)
+    return SimpleNamespace(
+        _record_serving=lambda: None,
+        llm_service=None,
+        _db_backend="sqlite",
+        storage_path=str(tmp_path / "absent" / "kestrel_prime.db"),
+        did=AGENT,
+    )
+
+
+@pytest.fixture
+def tiers(monkeypatch):
+    """Each tier's ``restore_snapshot``, and the delays slept between attempts."""
+    lighthouse, gcs, slept = AsyncMock(), AsyncMock(), []
+    monkeypatch.setattr(LighthouseTarget, "restore_snapshot", lighthouse)
+    monkeypatch.setattr(GCSTarget, "restore_snapshot", gcs)
+
+    async def sleep(seconds):
+        slept.append(seconds)
+
+    return SimpleNamespace(lighthouse=lighthouse, gcs=gcs, slept=slept, sleep=sleep)
+
+
+@pytest.mark.asyncio
+async def test_no_snapshot_starts_fresh_without_retrying(agent, tiers, monkeypatch):
+    monkeypatch.setenv("GCS_BACKUP_BUCKET", "bucket")
+    tiers.lighthouse.return_value = None
+
+    await _cold_start_restore(agent, sleep=tiers.sleep)
+
+    assert tiers.lighthouse.await_count == 1
+    assert tiers.gcs.await_count == 0
+    assert tiers.slept == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_download_is_retried_until_it_succeeds(agent, tiers):
+    tiers.lighthouse.side_effect = [FAILED, RESTORED]
+
+    await _cold_start_restore(agent, sleep=tiers.sleep)
+
+    assert tiers.lighthouse.await_count == 2
+    assert tiers.slept == [COLD_START_RETRY_DELAYS_SECONDS[0]]
+
+
+@pytest.mark.asyncio
+async def test_a_failure_on_every_tier_fails_the_boot_by_name(agent, tiers, monkeypatch):
+    monkeypatch.setenv("GCS_BACKUP_BUCKET", "bucket")
+    tiers.lighthouse.return_value = FAILED
+    tiers.gcs.return_value = _result(False, "bucket unreachable")
+
+    with pytest.raises(ColdStartRestoreError) as raised:
+        await _cold_start_restore(agent, sleep=tiers.sleep)
+
+    message = str(raised.value)
+    assert AGENT in message
+    assert "Lighthouse: HTTPStatusError: 502 Bad Gateway" in message
+    assert "GCS: bucket unreachable" in message
+    # The budget is bounded: a fixed number of attempts per tier.
+    assert tiers.lighthouse.await_count == ATTEMPTS
+    assert tiers.gcs.await_count == ATTEMPTS
+    assert tiers.slept == list(COLD_START_RETRY_DELAYS_SECONDS) * 2
+
+
+@pytest.mark.asyncio
+async def test_lighthouse_failing_restores_from_gcs(agent, tiers, monkeypatch):
+    monkeypatch.setenv("GCS_BACKUP_BUCKET", "bucket")
+    tiers.lighthouse.return_value = FAILED
+    tiers.gcs.return_value = RESTORED
+
+    await _cold_start_restore(agent, sleep=tiers.sleep)
+
+    assert tiers.lighthouse.await_count == ATTEMPTS
+    assert tiers.gcs.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_an_empty_second_tier_does_not_make_a_failed_restore_a_new_agent(
+    agent, tiers, monkeypatch
+):
+    monkeypatch.setenv("GCS_BACKUP_BUCKET", "bucket")
+    tiers.lighthouse.return_value = FAILED
+    tiers.gcs.return_value = None
+
+    with pytest.raises(ColdStartRestoreError, match="GCS: holds no snapshot"):
+        await _cold_start_restore(agent, sleep=tiers.sleep)
+    assert tiers.gcs.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_an_exception_is_a_failure_not_a_missing_snapshot(agent, tiers):
+    tiers.lighthouse.side_effect = TypeError("unexpected")
+
+    with pytest.raises(ColdStartRestoreError, match="Lighthouse: TypeError: unexpected"):
+        await _cold_start_restore(agent, sleep=tiers.sleep)
+    assert tiers.lighthouse.await_count == ATTEMPTS
+
+
+@pytest.mark.asyncio
+async def test_a_failed_uploads_listing_fails_the_boot(agent, monkeypatch):
+    """No manifest, no pointer: the uploads listing is the only answer, and
+    not getting one is not "no snapshot"."""
+    client = AsyncMock()
+    client.get_uploads = AsyncMock(side_effect=ConnectionError("listing timed out"))
+    slept = []
+
+    async def sleep(seconds):
+        slept.append(seconds)
+
+    with patch(
+        "kestrel_sovereign.storage.providers.lighthouse_rest.LighthouseRestClient",
+        return_value=client,
+    ):
+        with pytest.raises(ColdStartRestoreError, match="listing timed out"):
+            await _cold_start_restore(agent, sleep=sleep)
+    assert client.get_uploads.await_count == ATTEMPTS
+
+
+@pytest.mark.asyncio
+async def test_boot_does_not_start_empty_after_a_failed_restore(agent, tiers, monkeypatch):
+    """The boot phase itself: it stops before any storage is opened."""
+    monkeypatch.setattr(kestrel_agent, "COLD_START_RETRY_DELAYS_SECONDS", ())
+    tiers.lighthouse.return_value = FAILED
+
+    with pytest.raises(ColdStartRestoreError):
+        await KestrelAgent._boot_phase_storage_privacy(agent, SimpleNamespace())
+    assert not hasattr(agent, "_raw_storage")

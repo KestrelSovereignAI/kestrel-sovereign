@@ -445,7 +445,9 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
             dest_path: Where to write the restored database file
 
         Returns:
-            SyncResult if restore succeeded, None if no snapshot found
+            SyncResult if restore succeeded, None if no snapshot exists, and
+            a failed SyncResult when one exists, or may exist (the uploads
+            listing failed), but could not be fetched
 
         Raises:
             SnapshotCryptoError: A snapshot was found and downloaded but this
@@ -475,8 +477,8 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
             await client.close()
 
             if not content:
-                logger.warning("Empty snapshot downloaded from Lighthouse")
-                return None
+                # The snapshot exists; "no snapshot" would start the agent empty.
+                raise ValueError(f"Lighthouse returned no bytes for snapshot {snapshot_cid}")
 
             content = self._extract_snapshot_content(content)
 
@@ -721,8 +723,10 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
             return None
 
         except Exception as e:
+            # Not ``None``: that means the account lists no snapshot for this
+            # agent, and a cold start boots empty on it (#4368).
             logger.warning("Failed to query Lighthouse uploads API: %s: %s", type(e).__name__, e)
-            return None
+            raise
 
     @staticmethod
     def _upload_size(upload: Dict[str, Any]) -> Optional[int]:
@@ -757,8 +761,9 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
                 return None
             return manifest.get("snapshot_cid")
         except Exception as e:
+            # A manifest that cannot be read names a snapshot all the same.
             logger.warning(f"Failed to read manifest {manifest_cid}: {e}")
-            return None
+            raise
 
     async def sync_wal(self, wal_path: Path, position: int) -> SyncResult:
         """No-op for Lighthouse. WAL sync is not appropriate for content-addressed storage.

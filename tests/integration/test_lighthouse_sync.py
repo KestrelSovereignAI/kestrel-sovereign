@@ -368,7 +368,7 @@ class TestRestoreSnapshot:
 
     @pytest.mark.asyncio
     async def test_restore_empty_content(self, target, tmp_path):
-        """Should return None for empty downloads."""
+        """An empty download of a snapshot that exists is a failure, not "no snapshot"."""
         dest = tmp_path / "restored.db"
         target._save_local_manifest({"snapshot_cid": "QmEmpty"})
 
@@ -380,7 +380,20 @@ class TestRestoreSnapshot:
         ):
             result = await target.restore_snapshot(dest)
 
-        assert result is None
+        assert result is not None and result.success is False
+        assert "QmEmpty" in result.error
+
+    @pytest.mark.asyncio
+    async def test_restore_uploads_listing_failure(self, target, tmp_path):
+        """A listing that cannot be read is a failure, not "no snapshot" (#4368)."""
+        mock_client = AsyncMock()
+        mock_client.get_uploads = AsyncMock(side_effect=ConnectionError("timeout"))
+
+        with patch(LIGHTHOUSE_REST_CLIENT, return_value=mock_client):
+            result = await target.restore_snapshot(tmp_path / "restored.db")
+
+        assert result is not None and result.success is False
+        assert "ConnectionError: timeout" in result.error
 
 
 class TestResolveCID:
@@ -550,7 +563,7 @@ class TestQueryUploadsAPI:
 
     @pytest.mark.asyncio
     async def test_handles_api_error(self, target):
-        """Should return None on API error."""
+        """An API error is raised: None would read as "no snapshot" (#4368)."""
         mock_client = AsyncMock()
         mock_client.get_uploads = AsyncMock(side_effect=ConnectionError("timeout"))
         mock_client.close = AsyncMock()
@@ -559,9 +572,8 @@ class TestQueryUploadsAPI:
             LIGHTHOUSE_REST_CLIENT,
             return_value=mock_client,
         ):
-            cid = await target._query_uploads_api()
-
-        assert cid is None
+            with pytest.raises(ConnectionError):
+                await target._query_uploads_api()
 
 
 class TestSyncWAL:
