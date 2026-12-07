@@ -713,8 +713,13 @@ def _boot_holding_every_resource(
     sync_service.stop = AsyncMock()
     sync_service.force_snapshot = AsyncMock()
     sync_service.record_remote_snapshot_owed = AsyncMock(return_value=True)
+    # A GCS bucket is a cold-start restore tier too (#4368), and this agent has
+    # no database file: the restore is stubbed, so the bucket configures only
+    # the sync target. tests/unit/test_cold_start_restore.py covers the restore.
     with _boot_mocks(real_task_manager, primary_backend=primary_backend) as mocks, patch.dict(
         os.environ, {"GCS_BACKUP_BUCKET": "unit-test-bucket"}
+    ), patch(
+        "kestrel_sovereign.kestrel_agent._cold_start_restore", AsyncMock()
     ), patch(
         "kestrel_sovereign.storage.sync.service.SyncService",
         return_value=sync_service,
@@ -2668,8 +2673,12 @@ async def test_boot_cancelled_mid_phase_unwinds_all_resources(tmp_path):
             # Exercise sync rollback without constructing a real GCS client or
             # allowing cleanup to upload a snapshot. _boot_mocks deliberately
             # blanks every ambient remote target for all other boot tests.
+            # The bucket is a cold-start restore tier too (#4368): stubbed
+            # here, so it configures only the sync target.
             with patch.dict(
                 os.environ, {"GCS_BACKUP_BUCKET": "unit-test-bucket"}
+            ), patch(
+                "kestrel_sovereign.kestrel_agent._cold_start_restore", AsyncMock()
             ), patch(
                 "kestrel_sovereign.storage.sync.service.SyncService",
                 return_value=sync_service,

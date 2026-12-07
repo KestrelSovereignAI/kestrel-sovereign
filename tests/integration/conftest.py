@@ -68,8 +68,12 @@ def _isolate_from_lighthouse_snapshots(monkeypatch):
     Strip the env var globally for the integration suite.  Tests
     that specifically want to exercise the Lighthouse restore path
     can re-set it inside their own fixture.
+
+    ``GCS_BACKUP_BUCKET`` goes too: a bucket alone is a restore tier,
+    and the cold start runs on it even with no Lighthouse key (#4368).
     """
     monkeypatch.delenv("LIGHTHOUSE_API_KEY", raising=False)
+    monkeypatch.delenv("GCS_BACKUP_BUCKET", raising=False)
 
 
 # NOTE: There is intentionally no autouse blanket-grant fixture here.
