@@ -3,6 +3,7 @@
 import asyncio
 import contextvars
 import json
+import time
 
 import pytest
 import pytest_asyncio
@@ -12,6 +13,7 @@ from kestrel_sdk.tools.result import ToolResult
 from kestrel_sdk.tools.base import ToolCategory, ToolParameter, ToolSchema
 
 from kestrel_sovereign.a2a.stores.unified.observability_store import ObservabilityStore
+from kestrel_sovereign.features.wait.feature import WaitFeature
 from kestrel_sovereign.llm.adapter import ToolCall
 from kestrel_sovereign.mcp_tasks import MCPTaskHostPolicy
 from kestrel_sovereign.tools.effect_journal import (
@@ -35,10 +37,10 @@ class ProbeTool:
         return await self.handler(value)
 
 
-def mount(owner, name, handler, *, count=1):
+def mount(owner, name, handler, *, count=1, pin=False):
     mounted = []
     owner.register_dynamic_tools(name, [ProbeTool(name + str(i), handler) for i in range(count)],
-        on_registered=lambda tool, binding: mounted.append(binding))
+        pin=pin, on_registered=lambda tool, binding: mounted.append(binding))
     return mounted
 
 
@@ -232,7 +234,7 @@ async def test_default_task_policy_retains_workspace_catalogs_and_preserves_head
     async def handler(value):
         return {'success': True}
 
-    owner.register_dynamic_tools('startup', [ProbeTool(f'startup{i}', handler) for i in range(60)], pin=True)
+    mount(owner, 'startup', handler, count=60, pin=True)
     workspace = {'gmail': 30, 'drive': 18, 'docs': 2, 'slides': 4, 'sheets': 9}
     bindings = [mount(owner, name, handler, count=size)[0] for name, size in workspace.items()]
     extra = mount(owner, 'another_catalog', handler, count=2)[0]
@@ -262,13 +264,40 @@ async def test_task_owner_hold_counts_pinned_tools_against_registry_capacity(dis
     async def handler(value):
         return {'success': True}
 
-    owner.register_dynamic_tools('startup', [ProbeTool(f'startup{i}', handler) for i in range(3)], pin=True)
+    pinned, *_ = mount(owner, 'startup', handler, count=3, pin=True)
     first = mount(owner, 'first_catalog', handler, count=2)[0]
     with pytest.raises(ResourceConflict, match='registry headroom'):
         owner._acquire_task_owner_hold(first, max_holds=2, max_held_tools=4)
     assert not first.registration.task_holds
+    pinned_hold = owner._acquire_task_owner_hold(pinned, max_holds=2, max_held_tools=4)
+    owner._release_task_owner_hold(pinned_hold)
     replacement = mount(owner, 'replacement_catalog', handler, count=2)[0]
     assert replacement.is_current and not first.is_current
+
+
+async def test_model_tool_budget_includes_dispatchers_without_evicting_task_catalog(dispatch):
+    owner = dispatch
+    owner.MAX_MODEL_TOOLS = 3
+    feature = WaitFeature(owner)
+    owner.features[feature.name] = feature
+
+    async def handler(value):
+        return {'success': True}
+
+    bindings = mount(owner, 'workspace', handler, count=4)
+    hold = owner._acquire_task_owner_hold(bindings[0], max_holds=1, max_held_tools=4)
+    try:
+        assert [schema['function']['name'] for schema in owner._build_all_tools()] == [
+            feature.tool_name, bindings[2].name, bindings[3].name]
+        assert [schema['function']['name'] for schema in owner.build_progressive_tool_schemas(
+            max_direct_tools=0)] == [feature.tool_name]
+        async with owner._active_turn_scope('workspace-turn', 'workspace-turn', time.monotonic()):
+            await invoke(owner, bindings[0], 'model')
+            assert [schema['function']['name'] for schema in owner._build_all_tools()] == [
+                feature.tool_name, bindings[0].name, bindings[3].name]
+        assert all(binding.is_current for binding in bindings)
+    finally:
+        owner._release_task_owner_hold(hold)
 
 
 async def test_explicit_unmount_leaves_old_holds_inert_and_uncounted(dispatch):

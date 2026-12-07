@@ -343,6 +343,7 @@ class ToolRegistryMixin:
     # feature. Leave room for the five Google Workspace MCP catalogs (63
     # tools) alongside the standard startup set (60 tools).
     MAX_DIRECT_TOOLS = 128
+    MAX_MODEL_TOOLS = 128
 
     # OpenAI (and most providers) cap function names at 64 chars matching
     # ``^[a-zA-Z0-9_-]+$``. A single over-length name rejects the entire tool
@@ -426,19 +427,7 @@ class ToolRegistryMixin:
 
     def _build_all_tools(self) -> list:
         """Build combined tool list: feature dispatchers + explored individual tools."""
-        tools = self._build_feature_tools()
-        hidden_tools = self._hidden_context_tools()
-        hidden_features = self._hidden_context_features()
-        tools.extend(
-            tool_def
-            for tool_def in self._direct_tool_defs
-            if not self._direct_tool_hidden_from_context(
-                tool_def,
-                hidden_tools=hidden_tools,
-                hidden_features=hidden_features,
-            )
-        )
-        return tools
+        return self.build_progressive_tool_schemas()
 
     def build_progressive_tool_schemas(
         self,
@@ -453,10 +442,14 @@ class ToolRegistryMixin:
         first, and direct ``@tool`` schemas appear only after the feature has
         been explored through subagent dispatch.  ``max_direct_tools`` caps the
         direct-tool portion of this view for sessions that need a smaller
-        transport-level tool budget without mutating the chat registry.
+        transport-level tool budget. The combined view also has a separate
+        model request budget, without evicting registered tools.
         """
-        tools = self._build_feature_tools()
-        if not include_direct_tools:
+        tools = self._build_feature_tools()[:self.MAX_MODEL_TOOLS]
+        remaining = self.MAX_MODEL_TOOLS - len(tools)
+        if max_direct_tools is not None and max_direct_tools >= 0:
+            remaining = min(remaining, max_direct_tools)
+        if not include_direct_tools or not remaining:
             return tools
 
         hidden_tools = self._hidden_context_tools()
@@ -470,8 +463,12 @@ class ToolRegistryMixin:
                 hidden_features=hidden_features,
             )
         ]
-        if max_direct_tools is not None and max_direct_tools >= 0:
-            direct_tools = direct_tools[-max_direct_tools:]
+        if len(direct_tools) > remaining:
+            in_use = names_held_by_live_turn(self)
+            priority = sorted(range(len(direct_tools)),
+                key=lambda index: (direct_tools[index]['function']['name'] in in_use, index))
+            selected = set(priority[-remaining:])
+            direct_tools = [tool for index, tool in enumerate(direct_tools) if index in selected]
         tools.extend(direct_tools)
         return tools
 
