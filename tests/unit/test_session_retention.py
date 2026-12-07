@@ -252,12 +252,12 @@ MAX_LIVE_AST_NODES = 50_000
 @pytest.mark.timeout(SUBPROCESS_TIMEOUT_SECONDS + 15)
 def test_the_import_time_census_does_not_keep_the_package_parse(tmp_path):
     """The census parses the whole package; that parse must end with its module's tests."""
-    from tests.shared.child_pytest import PROJECT_ROOT, child_pytest_env
+    from tests.shared.child_pytest import PROJECT_ROOT, child_pytest_env, run_in_own_group
 
     probe = tmp_path / "test_ast_probe.py"
     probe.write_text(AST_PROBE, encoding="utf-8")
     module = PROJECT_ROOT / "tests/unit/test_import_time_home_paths.py"
-    completed = subprocess.run(
+    completed = run_in_own_group(
         [
             sys.executable, "-m", "pytest",
             "-c", str(PROJECT_ROOT / "pyproject.toml"), "--rootdir", str(PROJECT_ROOT),
@@ -268,9 +268,6 @@ def test_the_import_time_census_does_not_keep_the_package_parse(tmp_path):
         ],
         cwd=tmp_path,
         env=child_pytest_env(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
         timeout=SUBPROCESS_TIMEOUT_SECONDS,
     )
 
