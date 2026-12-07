@@ -41,6 +41,7 @@ from tests.unit.test_a2a_native_input_fencing import (
 )
 from tests.unit.test_a2a_native_task_manager import manager as manager  # noqa: F401
 from tests.unit.test_a2a_native_task_manager import request
+from tests.utils.virtual_clock import await_within_hang_guard
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(60)]
 
@@ -569,8 +570,8 @@ async def test_a_tick_that_loses_the_race_to_retirement_neither_fails_it_nor_wri
         await close_input_dispatcher(agent, dispatcher)
 
 
-class OwnerWritesHeld:
-    """Hold this owner's heartbeat writes so a backend closes under none (#4363).
+class OwnerTicksHeld:
+    """Hold this owner's heartbeat ticks whole, so a backend closes under none (#4363).
 
     ``SQLiteBackend.close`` joins a renewal on renewal's own connection, but
     it interrupts a transaction on the shared connection rather than waiting
@@ -580,67 +581,164 @@ class OwnerWritesHeld:
     defect out of a test about something else. A heartbeat's maintenance
     writes on the shared connection, so a close that lands between one of
     its writes and its COMMIT leaves that commit's outcome unknown, and the
-    dispatcher raises it at shutdown. This test is about a different case:
-    a renewal that meets a closed connection.
+    dispatcher raises it at shutdown; one that lands after its renewal and
+    before its maintenance fails that maintenance, logged at ERROR as
+    something other than the renewal's failure. This test is about a
+    different case: a renewal that meets a closed connection.
 
-    While held, a renewal waits before its write and a heartbeat waits
-    between its renewal and its maintenance; entering waits for the renewal
-    writes and the maintenance already past those points to end. Renewals
-    held here run on release, against whatever the backend then is.
+    The gate holds whole ticks. While held, a tick that comes due starts no
+    renewal and no maintenance; it reschedules itself one interval on.
+    Entering waits for the heartbeat and renewal tasks in the dispatcher's
+    own slots to end, so work started before this gate was installed is
+    waited for too, and re-arms a tick timer armed before it to the gated
+    tick. Nothing it waits for waits on the gate.
     """
 
     def __init__(self, dispatcher, monkeypatch):
-        self._released = asyncio.Event()
-        self._released.set()
-        self._heartbeats = set()
-        self._writing = set()
-        store = dispatcher._durable_store
-        renew_row = store.retain_unretired_runtime_owner
-        renew = dispatcher._renew_runtime_owner
-        heartbeat = dispatcher._heartbeat_runtime_owner
+        self._dispatcher = dispatcher
+        self._held = False
+        #: Set when entering found tick work running and waited for it.
+        self.waiting = asyncio.Event()
+        #: Set when a tick came due while held and was rescheduled.
+        self.tick_deferred = asyncio.Event()
+        tick = dispatcher._start_runtime_owner_heartbeat
 
-        async def gated_renewal_write(**kwargs):
-            await self._released.wait()
-            token = object()
-            self._writing.add(token)
-            try:
-                return await renew_row(**kwargs)
-            finally:
-                self._writing.discard(token)
+        def held_or_tick():
+            if not self._held:
+                return tick()
+            self.tick_deferred.set()
+            # The timer that fired this is spent; clear it as a tick would, or
+            # the reschedule below keeps it as the next tick.
+            dispatcher._runtime_owner_heartbeat_timer = None
+            dispatcher._schedule_runtime_owner_heartbeat()
 
-        async def renewal_then_gate(*args, **kwargs):
-            await renew(*args, **kwargs)
-            task = asyncio.current_task()
-            if task in self._heartbeats:
-                await self._released.wait()
-                # Nothing awaits between the gate and this mark.
-                self._writing.add(task)
+        monkeypatch.setattr(dispatcher, "_start_runtime_owner_heartbeat", held_or_tick)
+        # Every later timer looks the tick up on the dispatcher, and so gets
+        # the gated one; a timer armed before now holds the original.
+        timer = dispatcher._runtime_owner_heartbeat_timer
+        if timer is not None and not timer.cancelled():
+            timer.cancel()
+            dispatcher._runtime_owner_heartbeat_timer = asyncio.get_running_loop().call_at(
+                timer.when(), held_or_tick, context=dispatcher._resident_timer_context(),
+            )
 
-        async def tracked_heartbeat(*args, **kwargs):
-            task = asyncio.current_task()
-            self._heartbeats.add(task)
-            try:
-                return await heartbeat(*args, **kwargs)
-            finally:
-                self._heartbeats.discard(task)
-                self._writing.discard(task)
-
-        monkeypatch.setattr(store, "retain_unretired_runtime_owner", gated_renewal_write)
-        monkeypatch.setattr(dispatcher, "_renew_runtime_owner", renewal_then_gate)
-        monkeypatch.setattr(dispatcher, "_heartbeat_runtime_owner", tracked_heartbeat)
+    def _running_tick_work(self):
+        dispatcher = self._dispatcher
+        return {
+            task for task in (
+                dispatcher._runtime_owner_heartbeat_task,
+                dispatcher._runtime_owner_renewal_task,
+            )
+            if task is not None and not task.done()
+        }
 
     async def __aenter__(self):
-        self._released.clear()
+        self._held = True
         try:
             async with asyncio.timeout(10):
-                while self._writing:
-                    await asyncio.sleep(0.005)
+                # A heartbeat can start a renewal of its own, so look again
+                # once what was running has ended.
+                while running := self._running_tick_work():
+                    self.waiting.set()
+                    await asyncio.wait(running)
         except BaseException:
-            self._released.set()
+            self._held = False
             raise
+        return self
 
     async def __aexit__(self, *exc_info):
-        self._released.set()
+        self._held = False
+
+
+async def close_between_owner_ticks(ticks_held, backend):
+    """Close ``backend`` while no heartbeat tick runs (#4363): the renewal
+    that follows meets a closed connection, and no commit or maintenance
+    meets one."""
+    async with ticks_held:
+        assert not backend._in_transaction, (
+            "something other than this owner's heartbeat is writing"
+        )
+        await backend.close()
+
+
+@pytest.mark.parametrize("native_a2a_backend_factory", ["sqlite"], indirect=True)
+async def test_a_close_between_owner_ticks_waits_for_a_heartbeat_already_running(
+    manager, native_a2a_backend_factory, monkeypatch  # noqa: F811 - the imported fixture
+):
+    """The gate above takes effect (#4363). A heartbeat held mid-maintenance,
+    started before the gate was installed, holds the close back until it
+    ends; a tick that comes due meanwhile starts no renewal; and the held
+    heartbeat's maintenance completes on an open backend. Each step is
+    ordered by events, so a bare ``backend.close()`` fails this every time."""
+    from kestrel_sovereign._async_ownership import owned_task_error
+
+    agent, dispatcher, _ = await input_dispatcher(manager)
+    backend = dispatcher._durable_store.backend
+    in_maintenance = asyncio.Event()
+    finish_maintenance = asyncio.Event()
+    recover = dispatcher._recover_abandoned_initial_reservations
+
+    async def held_maintenance():
+        in_maintenance.set()
+        await finish_maintenance.wait()
+        return await recover()
+
+    monkeypatch.setattr(
+        dispatcher, "_recover_abandoned_initial_reservations", held_maintenance
+    )
+    close_task = None
+    try:
+        await await_within_hang_guard(
+            in_maintenance.wait(), step="a heartbeat reaching its maintenance"
+        )
+        heartbeat = dispatcher._runtime_owner_heartbeat_task
+        assert heartbeat is not None and not heartbeat.done()
+        # Installed only now, so the held heartbeat started before it.
+        ticks_held = OwnerTicksHeld(dispatcher, monkeypatch)
+        renewals_started = []
+        start_renewal = dispatcher._start_runtime_owner_renewal
+
+        def counted_renewal_start():
+            renewals_started.append(asyncio.current_task())
+            return start_renewal()
+
+        monkeypatch.setattr(dispatcher, "_start_runtime_owner_renewal", counted_renewal_start)
+        close_task = asyncio.create_task(close_between_owner_ticks(ticks_held, backend))
+        waiting = asyncio.create_task(ticks_held.waiting.wait())
+        try:
+            await await_within_hang_guard(
+                asyncio.wait({close_task, waiting}, return_when=asyncio.FIRST_COMPLETED),
+                step="the close waiting for the heartbeat, or ending",
+            )
+        finally:
+            waiting.cancel()
+        assert not close_task.done(), "the backend closed under a heartbeat mid-maintenance"
+
+        await await_within_hang_guard(
+            ticks_held.tick_deferred.wait(), step="a tick coming due while held"
+        )
+        assert renewals_started == [], "a tick that came due while held started a renewal"
+        assert not close_task.done(), "the backend closed under a heartbeat mid-maintenance"
+        assert backend.is_connected
+
+        finish_maintenance.set()
+        await await_within_hang_guard(close_task, step="the close, once the heartbeat ended")
+        assert heartbeat.done()
+        assert owned_task_error(heartbeat) is None, (
+            f"the held heartbeat's maintenance failed: {owned_task_error(heartbeat)!r}"
+        )
+        assert not backend.is_connected
+    finally:
+        finish_maintenance.set()
+        if close_task is not None:
+            if not close_task.done():
+                close_task.cancel()
+                await asyncio.wait({close_task}, timeout=10)
+            if close_task.done() and not close_task.cancelled():
+                close_task.exception()
+        if not backend.is_connected:
+            await backend.connect()
+        await close_input_dispatcher(agent, dispatcher)
 
 
 @pytest.mark.parametrize("native_a2a_backend_factory", ["sqlite"], indirect=True)
@@ -657,16 +755,7 @@ async def test_an_owner_whose_renewal_keeps_failing_is_reported_loudly_once(
     agent, dispatcher, _ = await input_dispatcher(manager)
     backend = dispatcher._durable_store.backend
     loop = asyncio.get_running_loop()
-    writes_held = OwnerWritesHeld(dispatcher, monkeypatch)
-
-    async def close_under_no_owner_write():
-        """Close the backend between this owner's writes (#4363): the renewal
-        that follows meets a closed connection, and no commit meets one."""
-        async with writes_held:
-            assert not backend._in_transaction, (
-                "something other than this owner's heartbeat is writing"
-            )
-            await backend.close()
+    ticks_held = OwnerTicksHeld(dispatcher, monkeypatch)
 
     async def failures_reach(count):
         deadline = loop.time() + 15
@@ -683,7 +772,7 @@ async def test_an_owner_whose_renewal_keeps_failing_is_reported_loudly_once(
     try:
         with caplog.at_level(logging.DEBUG, logger="kestrel_sovereign.signals.dispatcher"):
             assert dispatcher.runtime_owner_renewal_failure_count == 0
-            await close_under_no_owner_write()
+            await close_between_owner_ticks(ticks_held, backend)
             await failures_reach(3)
             assert reports("runtime-owner renewal failed").count(logging.ERROR) == 1
             assert len(reports("runtime-owner renewal failed")) >= 3
@@ -696,7 +785,7 @@ async def test_an_owner_whose_renewal_keeps_failing_is_reported_loudly_once(
                 await asyncio.sleep(0.02)
             recovered = dispatcher.runtime_owner_renewal_failure_count
             caplog.clear()
-            await close_under_no_owner_write()
+            await close_between_owner_ticks(ticks_held, backend)
             await failures_reach(recovered + 2)
             assert reports("runtime-owner renewal failed").count(logging.ERROR) == 1
     finally:
