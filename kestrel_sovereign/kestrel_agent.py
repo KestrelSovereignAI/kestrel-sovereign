@@ -97,13 +97,22 @@ async def _cold_start_restore(agent: Any, sleep=asyncio.sleep) -> None:
     """Restore a missing database from its remote snapshot (ephemeral
     environments) before storage opens.
 
-    A tier answering "no snapshot" (``None``) starts the agent fresh, but
-    only while no attempt on any tier has failed to fetch. A failed result
-    or an exception is not that answer: the tier is retried, then the next
-    configured tier is tried, and once any attempt has failed, a later "no
-    snapshot" from any tier no longer makes the agent new. When no tier
-    delivers, the boot fails with every tier's reason (#4368). A snapshot
-    this host cannot open still stops the boot at once (#4365).
+    It runs when any restore tier is configured: Lighthouse on the host's
+    ``LIGHTHOUSE_API_KEY``, GCS on ``GCS_BACKUP_BUCKET``. The tiers are tried
+    in that order, and the first to deliver a snapshot restores it. A tier
+    answering "no snapshot" (``None``) speaks only for itself: the agent
+    starts fresh only when every configured tier answers it. Lighthouse
+    holds no snapshot when PayerPolicy denies it storage, since snapshots
+    then go to GCS alone, and the sync service would upload an empty
+    database over GCS's ``latest.db`` (#4368).
+
+    A failed result or an exception is not that answer: the tier is retried,
+    then the next configured tier is tried. A tier that fails every attempt,
+    or answers "no snapshot" after a failed attempt (an earlier attempt may
+    have found the snapshot it could not fetch), has not said the agent is
+    new. When no tier delivers and any tier has not said so, the boot fails
+    with every tier's answer. A snapshot this host cannot open still stops
+    the boot at once (#4365).
 
     The cold start sets no clock of its own. Each download is held to the
     budget its snapshot's size buys (``transfer_budget_seconds``, #3189) and
@@ -112,7 +121,7 @@ async def _cold_start_restore(agent: Any, sleep=asyncio.sleep) -> None:
     minutes restores, and a dead transfer fails its attempt (#4368).
 
     Fail-closed, deliberately: a brand-new or spawned agent cannot boot while
-    its configured snapshot tier is unreachable, since an unreachable tier
+    any configured snapshot tier is unreachable, since an unreachable tier
     cannot say the agent has no snapshot. It boots once the tier answers.
 
     It runs in boot phase 1, ahead of a host's batch stage barrier, but no
@@ -122,8 +131,7 @@ async def _cold_start_restore(agent: Any, sleep=asyncio.sleep) -> None:
     restore. A process that boots one agent on its own is where it runs.
     """
     if not (
-        os.environ.get("LIGHTHOUSE_API_KEY")
-        and agent._db_backend.lower() != "postgres"
+        agent._db_backend.lower() != "postgres"
         and agent.storage_path
         and not Path(agent.storage_path).exists()
     ):
@@ -133,16 +141,20 @@ async def _cold_start_restore(agent: Any, sleep=asyncio.sleep) -> None:
 
     dest = Path(agent.storage_path)
     agent_id = agent.did or "default"
-    tiers = [
-        (
-            "Lighthouse",
-            lambda: LighthouseTarget(
-                api_key=os.environ["LIGHTHOUSE_API_KEY"],
-                agent_id=agent_id,
-                state_dir=dest.parent,
-            ),
+    tiers = []
+    lighthouse_key = os.environ.get("LIGHTHOUSE_API_KEY")
+    if lighthouse_key:
+        # The host account the Lighthouse snapshot target uploads to.
+        tiers.append(
+            (
+                "Lighthouse",
+                lambda: LighthouseTarget(
+                    api_key=lighthouse_key,
+                    agent_id=agent_id,
+                    state_dir=dest.parent,
+                ),
+            )
         )
-    ]
     gcs_bucket = os.environ.get("GCS_BACKUP_BUCKET")
     if gcs_bucket:
         # The same target the sync service uploads to, below.
@@ -158,9 +170,11 @@ async def _cold_start_restore(agent: Any, sleep=asyncio.sleep) -> None:
                 ),
             )
         )
+    if not tiers:
+        return
 
-    failures: list[str] = []
-    fetch_failed = False
+    answers: list[str] = []
+    every_tier_empty = True
     for tier, make_target in tiers:
         tier_reason: Optional[str] = None
         for delay in (None, *COLD_START_RETRY_DELAYS_SECONDS):
@@ -182,28 +196,34 @@ async def _cold_start_restore(agent: Any, sleep=asyncio.sleep) -> None:
                 result, reason = None, f"{type(e).__name__}: {e}"
             if reason is not None:
                 logging.warning("Cold-start restore from %s failed: %s", tier, reason)
-                fetch_failed, tier_reason = True, reason
+                tier_reason = reason
                 continue
             if result is not None:
                 logging.info(
                     "Cold-start: restored %s bytes from %s", result.bytes_synced, tier
                 )
                 return
-            if not fetch_failed:
-                logging.info("Cold-start: no %s snapshot found, starting fresh", tier)
-                return
-            # An earlier attempt failed, on this tier or another, so a snapshot
-            # may exist: a later "none" does not make the agent new.
-            tier_reason = (
-                f"{tier_reason}, then answered no snapshot"
-                if tier_reason
-                else "holds no snapshot"
-            )
+            if tier_reason is None:
+                logging.info("Cold-start: no %s snapshot found", tier)
+                answers.append(f"{tier}: holds no snapshot")
+            else:
+                # An earlier attempt failed, so a snapshot may exist: a later
+                # "none" does not make the agent new.
+                every_tier_empty = False
+                answers.append(f"{tier}: {tier_reason}, then answered no snapshot")
             break
-        failures.append(f"{tier}: {tier_reason}")
+        else:
+            every_tier_empty = False
+            answers.append(f"{tier}: {tier_reason}")
+    if every_tier_empty:
+        logging.info(
+            "Cold-start: no snapshot on any configured tier (%s), starting fresh",
+            ", ".join(tier for tier, _ in tiers),
+        )
+        return
     raise ColdStartRestoreError(
         f"Cold-start restore failed for agent {agent_id}: no configured tier "
-        f"delivered its snapshot ({'; '.join(failures)}). Not starting it empty."
+        f"delivered its snapshot ({'; '.join(answers)}). Not starting it empty."
     )
 
 
@@ -3699,10 +3719,11 @@ class KestrelAgent(
         #   SELF_WALLET → mint/store a Lighthouse key by signing the
         #                 auth challenge with the agent's secp256k1 key
         #
-        # Cold-start restore above (line ~488) is intentionally policy-
-        # unaware: it runs before the agent's DB exists and so cannot
-        # consult the policy. Operators who want NONE storage should not
-        # set LIGHTHOUSE_API_KEY.
+        # Cold-start restore (_cold_start_restore) is policy-unaware: it
+        # runs before the agent's DB exists and so cannot consult the
+        # policy. It does not need to: a Lighthouse account this policy kept
+        # snapshots off answers "no snapshot", and that answer starts the
+        # agent fresh only when GCS, if configured, answers it too (#4368).
         lighthouse_storage_permitted = False
         if not remote_policy_decision.allowed:
             logging.warning(

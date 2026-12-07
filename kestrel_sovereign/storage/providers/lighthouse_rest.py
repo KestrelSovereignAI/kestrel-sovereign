@@ -27,7 +27,10 @@ from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Sequ
 
 import httpx
 
-from kestrel_sovereign.storage.transfer_budget import transfer_budget_seconds
+from kestrel_sovereign.storage.transfer_budget import (
+    MAX_SNAPSHOT_BYTES,
+    transfer_budget_seconds,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -422,8 +425,12 @@ class LighthouseGateway:
             stall_seconds: Guard the download (#4368). The body is streamed;
                 once its first byte has arrived, a wait longer than this for
                 the next one abandons it, and the whole download is held to
-                :meth:`transfer_budget` of its size (``expected_bytes``, else
-                the response's ``Content-Length``). Either end raises
+                :meth:`transfer_budget` of its size: ``expected_bytes``,
+                counted from the request; else the response's
+                ``Content-Length``, counted from when the response named it;
+                else the largest the body may be (``max_bytes``, else
+                ``MAX_SNAPSHOT_BYTES``), counted from the request, so no
+                guarded download is unbounded. Either end raises
                 ``LighthouseDownloadTimeoutError``. The wait for the first
                 byte is held only to that budget and the request timeout:
                 the gateway assembles the object before it sends any.
@@ -449,12 +456,23 @@ class LighthouseGateway:
             return response.content
 
         loop = asyncio.get_running_loop()
-        started = loop.time()
         size = expected_bytes if stall_seconds is not None and expected_bytes else None
-        budget = self.transfer_budget(size) if size else None
+        # With no size named yet, a guarded download is held to the budget of
+        # the largest it may be: the stall guard resets on every byte, so a
+        # trickle never trips it (#4368).
+        ceiling = (
+            (max_bytes if max_bytes is not None else MAX_SNAPSHOT_BYTES)
+            if stall_seconds is not None and size is None
+            else None
+        )
+        budget = (
+            self.transfer_budget(size if size is not None else ceiling)
+            if stall_seconds is not None
+            else None
+        )
         chunks: List[bytes] = []
         total = 0
-        # ``None`` until a size is known: nothing to size the budget by.
+        # ``None`` for an unguarded download: no budget of its own.
         deadline = asyncio.timeout(budget)
         try:
             async with deadline:
@@ -484,9 +502,13 @@ class LighthouseGateway:
                             raise LighthouseDownloadLimitError(
                                 f"gateway response for {cid} exceeds {max_bytes} bytes"
                             )
-                    if stall_seconds is not None and budget is None and length:
-                        size, budget = length, self.transfer_budget(length)
-                        deadline.reschedule(started + budget)
+                    if stall_seconds is not None and size is None and length:
+                        # Counted from now, not from the request: the wait for
+                        # these headers was the request timeout's, and may
+                        # already be past the budget a small size buys (#4368).
+                        size, ceiling = length, None
+                        budget = self.transfer_budget(length)
+                        deadline.reschedule(loop.time() + budget)
                     # A guarded read takes bytes as the transport delivers
                     # them (httpcore reads at most 64 KiB at a time): rebuffered
                     # into 64 KiB chunks, a slow link that is still sending
@@ -522,9 +544,14 @@ class LighthouseGateway:
         except TimeoutError as exc:
             if isinstance(exc, LighthouseDownloadTimeoutError) or not deadline.expired():
                 raise
+            described = (
+                f"{size} bytes"
+                if size is not None
+                else f"a body of unknown size, at most {ceiling} bytes"
+            )
             raise LighthouseDownloadTimeoutError(
                 f"download of {cid} did not finish within {budget:.0f}s, the "
-                f"budget for {size} bytes ({total} read)"
+                f"budget for {described} ({total} read)"
             ) from None
         return b"".join(chunks)
 

@@ -230,7 +230,9 @@ def _lighthouse(tmp_path, monkeypatch, sent):
             sent.append(content)
             return {"Hash": "QmManifest"}
 
-        async def download(self, cid, timeout=None, *, expected_bytes=None, stall_seconds=None):
+        async def download(
+            self, cid, timeout=None, *, expected_bytes=None, max_bytes=None, stall_seconds=None
+        ):
             return sent[0]
 
         async def close(self):
@@ -680,7 +682,9 @@ class _UploadsApi:
     async def get_uploads(self, last_key=None):
         return {"fileList": self.uploads, "totalFiles": len(self.uploads)}
 
-    async def download(self, cid, timeout=None, *, expected_bytes=None, stall_seconds=None):
+    async def download(
+        self, cid, timeout=None, *, expected_bytes=None, max_bytes=None, stall_seconds=None
+    ):
         return self.by_cid[cid]
 
     async def close(self):

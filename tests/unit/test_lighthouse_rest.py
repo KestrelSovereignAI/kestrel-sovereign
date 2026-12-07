@@ -7,10 +7,12 @@ import httpx
 import pytest
 
 from kestrel_sovereign.storage.providers.lighthouse_rest import (
+    LighthouseDownloadLimitError,
     LighthouseDownloadTimeoutError,
     LighthouseRestClient,
 )
 from kestrel_sovereign.storage.transfer_budget import (
+    MAX_SNAPSHOT_BYTES,
     SNAPSHOT_DOWNLOAD_STALL_SECONDS,
     TRANSFER_FLOOR_BYTES_PER_SECOND,
 )
@@ -500,20 +502,28 @@ async def test_listing_every_upload_keeps_only_records():
 SNAPSHOT_BYTES = 2_420_000_000
 
 
-def _slow_gateway(advance, *, waits, declare_length=None):
-    """A gateway that sends one 10-byte chunk after each of ``waits``
-    (virtual seconds, ``advance``d on the loop's clock before the chunk). The
-    first wait is the gateway assembling the object before its first byte.
-    ``declare_length`` is the Content-Length it sends, if any."""
+async def _let_deadlines_fire():
+    for _ in range(3):
+        await asyncio.sleep(0)  # A deadline the clock jump passed fires here.
 
-    def handler(request: httpx.Request) -> httpx.Response:
+
+def _slow_gateway(advance, *, waits, declare_length=None, header_wait=0.0, chunk=b"x" * 10):
+    """A gateway that sends one ``chunk`` after each of ``waits`` (virtual
+    seconds, ``advance``d on the loop's clock before the chunk). The first
+    wait is the gateway assembling the object before its first byte;
+    ``header_wait`` is one before even the response headers. ``declare_length``
+    is the Content-Length it sends, if any."""
+
+    async def handler(request: httpx.Request) -> httpx.Response:
         async def chunks():
             for wait in waits:
                 advance(wait)
-                for _ in range(3):
-                    await asyncio.sleep(0)  # A deadline the wait passed fires here.
-                yield b"x" * 10
+                await _let_deadlines_fire()
+                yield chunk
 
+        if header_wait:
+            advance(header_wait)
+            await _let_deadlines_fire()
         headers = {"Content-Length": str(declare_length)} if declare_length else {}
         return httpx.Response(200, content=chunks(), headers=headers)
 
@@ -602,3 +612,85 @@ async def test_the_wait_for_the_first_byte_is_not_a_stall():
         )
 
     assert content == b"x" * 20
+
+
+def client_budget(size):
+    return LighthouseRestClient(api_key="k").transfer_budget(size)
+
+
+@pytest.mark.asyncio
+async def test_a_size_learned_after_a_slow_first_byte_is_counted_from_then():
+    """Nothing named the size before the request (``LIGHTHOUSE_STATE_CID``),
+    so the gateway's headers name it, after 100 s spent assembling the object
+    (the 120 s request timeout allows that). A 10 MB snapshot buys 60 s,
+    counted from the headers: counted from the request it would already be
+    past, and a download httpx allowed would be abandoned on every attempt."""
+    size = 10_000_000
+    assert client_budget(size) == 60.0
+    with virtual_loop_time() as advance:
+        client = _slow_gateway(
+            advance, header_wait=100.0, waits=[5.0, 5.0], declare_length=size
+        )
+        content = await client.download(
+            "QmSnapshot", stall_seconds=SNAPSHOT_DOWNLOAD_STALL_SECONDS
+        )
+
+    assert content == b"x" * 20
+
+
+@pytest.mark.asyncio
+async def test_a_size_learned_after_a_slow_first_byte_still_bounds_the_body():
+    """Counted from the headers, the 60 s a 10 MB snapshot buys still ends a
+    body that takes longer than that."""
+    with virtual_loop_time() as advance:
+        client = _slow_gateway(
+            advance, header_wait=100.0, waits=[35.0] * 4, declare_length=10_000_000
+        )
+        with pytest.raises(LighthouseDownloadTimeoutError, match="did not finish within 60s"):
+            await client.download("QmSnapshot", stall_seconds=SNAPSHOT_DOWNLOAD_STALL_SECONDS)
+
+
+#: One byte every 100 s: slower than any real transfer, and never quiet for
+#: the 120 s stall interval, so only an overall bound ends it.
+TRICKLE_SECONDS = 100.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_bytes", [None, MAX_SNAPSHOT_BYTES], ids=["no-ceiling", "restore"])
+async def test_a_trickle_of_unknown_size_is_abandoned_by_name(max_bytes):
+    """No size anywhere (no manifest, no upload record, chunked with no
+    Content-Length): the download is held to the budget of the largest
+    snapshot a restore takes, at the slowest rate a transfer is allowed. The
+    gateway here would trickle a little past that budget, then finish; a
+    download with no overall bound returns it instead of raising."""
+    budget = client_budget(MAX_SNAPSHOT_BYTES)
+    assert budget == MAX_SNAPSHOT_BYTES / TRANSFER_FLOOR_BYTES_PER_SECOND
+    with virtual_loop_time() as advance:
+        client = _slow_gateway(
+            advance,
+            waits=[TRICKLE_SECONDS] * (int(budget / TRICKLE_SECONDS) + 5),
+            chunk=b"x",
+        )
+        with pytest.raises(LighthouseDownloadTimeoutError) as raised:
+            await client.download(
+                "QmSnapshot",
+                max_bytes=max_bytes,
+                stall_seconds=SNAPSHOT_DOWNLOAD_STALL_SECONDS,
+            )
+
+    assert (
+        f"did not finish within {budget:.0f}s, the budget for a body of unknown "
+        f"size, at most {MAX_SNAPSHOT_BYTES} bytes"
+    ) in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_a_guarded_download_of_unknown_size_stops_at_its_byte_ceiling():
+    """The memory a restore holds is bounded even when nothing named the
+    size: the read stops once the body passes ``max_bytes``."""
+    with virtual_loop_time() as advance:
+        client = _slow_gateway(advance, waits=[1.0] * 5)
+        with pytest.raises(LighthouseDownloadLimitError, match="exceeds 25 bytes"):
+            await client.download(
+                "QmSnapshot", max_bytes=25, stall_seconds=SNAPSHOT_DOWNLOAD_STALL_SECONDS
+            )

@@ -207,22 +207,34 @@ keep falling back on any storage failure.
   set, whichever key the agent's exports use, so a key the agent holds but
   cannot read stops its exports, not its snapshots. The prune leaves exports
   alone.
-- Cold-start restore fails closed (#4368). An agent starts empty only when
-  Lighthouse (or, after it, the `GCS_BACKUP_BUCKET` tier) answers that it
-  holds no snapshot, and only while no attempt on any tier has failed to
-  fetch. A failed download, a failed or unrecognised uploads listing, a
-  listing that cannot be paged to its end, an unreadable manifest or a
-  download that times out fails the boot by name (`ColdStartRestoreError`)
-  instead. So a brand-new or spawned agent cannot boot while its configured
-  snapshot tier is unreachable; this is deliberate, since an unreachable
-  tier cannot say the agent has no snapshot, and starting it empty would
-  upload that empty database as the latest snapshot. Each tier gets three
-  attempts. The cold start sets no clock of its own: each download is held
-  to the budget its snapshot's size buys (`transfer_budget_seconds` in
+- Cold-start restore fails closed (#4368). It runs when any restore tier
+  is configured: Lighthouse on the host's `LIGHTHOUSE_API_KEY`, GCS on
+  `GCS_BACKUP_BUCKET`, tried in that order; the first to deliver a snapshot
+  restores it. An agent starts empty only when every configured tier
+  answers that it holds no snapshot, each on an attempt with no failed one
+  before it. One tier's "no snapshot" never speaks for another: when
+  PayerPolicy denies the agent Lighthouse storage, snapshots go to GCS
+  alone, and Lighthouse's empty answer must not start the agent empty over
+  GCS's `latest.db`. A failed download, a failed or unrecognised uploads
+  listing, a listing that cannot be paged to its end, an unreadable
+  manifest or a download that times out fails the boot by name
+  (`ColdStartRestoreError`) instead, naming every tier's answer. So a
+  brand-new or spawned agent cannot boot while any configured snapshot tier
+  is unreachable; this is deliberate, since an unreachable tier cannot say
+  the agent has no snapshot, and starting it empty would upload that empty
+  database as the latest snapshot. Each tier gets three attempts. The cold
+  start sets no clock of its own: each download is held to the budget its
+  snapshot's size buys (`transfer_budget_seconds` in
   `kestrel_sovereign/storage/transfer_budget.py`, the #3189 rule: the size
   at 512 KiB/s, never below the request floor), and abandoned once its body
   has started and then goes `SNAPSHOT_DOWNLOAD_STALL_SECONDS` (120 s)
-  without a byte. Restores measured on 2026-12-03 took up to 735 s for 2 GB,
+  without a byte. A size the gateway's `Content-Length` names is counted
+  from when the headers arrive, not from the request, so a slow first byte
+  does not spend a small snapshot's budget before its body starts. With no
+  size named anywhere, the download is held to the budget of
+  `MAX_SNAPSHOT_BYTES` (8 GiB, about 4.5 hours), the largest snapshot a
+  restore reads: it holds the download in memory and stops past that many
+  bytes. Restores measured on 2026-12-03 took up to 735 s for 2 GB,
   so a fixed bound of a minute or two would fail every real cold start. The
   restore runs in boot phase 1, ahead of a host's batch stage barrier, but
   a hosted agent never reaches it without a database: `AgentManager`

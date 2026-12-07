@@ -4,7 +4,7 @@ import asyncio
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
@@ -14,6 +14,7 @@ from kestrel_sovereign.kestrel_agent import (
     COLD_START_RETRY_DELAYS_SECONDS,
     ColdStartRestoreError,
     KestrelAgent,
+    _add_lighthouse_snapshot_target,
     _cold_start_restore,
 )
 from kestrel_sovereign.multi_agent.agent_manager import AgentManager
@@ -26,7 +27,11 @@ from kestrel_sovereign.storage.sync.snapshot_crypto import (
 )
 from kestrel_sovereign.storage.sync import gcs_target
 from kestrel_sovereign.storage.sync.targets import GCSTarget, LighthouseTarget, SyncResult
-from kestrel_sovereign.storage.transfer_budget import SNAPSHOT_DOWNLOAD_STALL_SECONDS
+from kestrel_sovereign.storage.transfer_budget import (
+    MAX_SNAPSHOT_BYTES,
+    SNAPSHOT_DOWNLOAD_STALL_SECONDS,
+    TRANSFER_FLOOR_BYTES_PER_SECOND,
+)
 from tests.shared.virtual_loop_clock import virtual_loop_time
 
 AGENT = "did:test:cold-start"
@@ -76,15 +81,115 @@ def tiers(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_no_snapshot_starts_fresh_without_retrying(agent, tiers, monkeypatch):
+async def test_no_snapshot_on_every_tier_starts_fresh_without_retrying(
+    agent, tiers, monkeypatch
+):
     monkeypatch.setenv("GCS_BACKUP_BUCKET", "bucket")
     tiers.lighthouse.return_value = None
+    tiers.gcs.return_value = None
 
     await _cold_start_restore(agent, sleep=tiers.sleep)
 
     assert tiers.lighthouse.await_count == 1
-    assert tiers.gcs.await_count == 0
+    assert tiers.gcs.await_count == 1
     assert tiers.slept == []
+
+
+@pytest.mark.asyncio
+async def test_no_lighthouse_snapshot_still_asks_gcs(agent, tiers, monkeypatch):
+    """Lighthouse's "no snapshot" speaks for Lighthouse alone: GCS may hold
+    the agent's snapshot, and starting fresh would upload an empty database
+    over it as ``latest.db``."""
+    monkeypatch.setenv("GCS_BACKUP_BUCKET", "bucket")
+    tiers.lighthouse.return_value = None
+    tiers.gcs.return_value = RESTORED
+
+    await _cold_start_restore(agent, sleep=tiers.sleep)
+
+    assert tiers.lighthouse.await_count == 1
+    assert tiers.gcs.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_no_lighthouse_snapshot_and_gcs_unreachable_fails_the_boot(
+    agent, tiers, monkeypatch
+):
+    """A tier that has not answered keeps the agent from starting empty,
+    whatever the other tier said."""
+    monkeypatch.setenv("GCS_BACKUP_BUCKET", "bucket")
+    tiers.lighthouse.return_value = None
+    tiers.gcs.return_value = _result(False, "bucket unreachable")
+
+    with pytest.raises(ColdStartRestoreError) as raised:
+        await _cold_start_restore(agent, sleep=tiers.sleep)
+
+    message = str(raised.value)
+    assert "Lighthouse: holds no snapshot" in message
+    assert "GCS: bucket unreachable" in message
+    assert tiers.lighthouse.await_count == 1
+    assert tiers.gcs.await_count == ATTEMPTS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gcs_answer", ["restored", "unreachable"])
+async def test_a_lighthouse_account_payer_policy_keeps_snapshots_off_is_not_the_answer(
+    agent, tiers, monkeypatch, gcs_answer
+):
+    """PayerPolicy denies the agent Lighthouse storage, with the host's key
+    still set. Snapshots then go to GCS alone (there is no Lighthouse
+    target), so Lighthouse's "no snapshot" says nothing about the agent:
+    GCS's snapshot is restored, and GCS unreachable fails the boot."""
+    monkeypatch.setenv("GCS_BACKUP_BUCKET", "bucket")
+    sync_service = Mock()
+    assert not _add_lighthouse_snapshot_target(
+        sync_service, storage_permitted=False, agent_id=AGENT, state_dir=None
+    )
+    sync_service.add_remote_target.assert_not_called()
+    tiers.lighthouse.return_value = None
+    tiers.gcs.return_value = RESTORED if gcs_answer == "restored" else FAILED
+
+    if gcs_answer == "restored":
+        await _cold_start_restore(agent, sleep=tiers.sleep)
+        assert tiers.gcs.await_count == 1
+    else:
+        with pytest.raises(ColdStartRestoreError, match="Lighthouse: holds no snapshot"):
+            await _cold_start_restore(agent, sleep=tiers.sleep)
+        assert tiers.gcs.await_count == ATTEMPTS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "gcs_answer, outcome",
+    [("restored", "restored"), ("none", "fresh"), ("unreachable", "fails")],
+)
+async def test_gcs_alone_is_a_restore_tier(agent, tiers, monkeypatch, gcs_answer, outcome):
+    """No Lighthouse key, a GCS bucket: the cold start still runs, on GCS.
+    Skipping it would boot the agent empty and upload that database to GCS
+    as ``latest.db``, over the real one."""
+    monkeypatch.delenv("LIGHTHOUSE_API_KEY")
+    monkeypatch.setenv("GCS_BACKUP_BUCKET", "bucket")
+    tiers.gcs.return_value = {"restored": RESTORED, "none": None, "unreachable": FAILED}[
+        gcs_answer
+    ]
+
+    if outcome == "fails":
+        with pytest.raises(ColdStartRestoreError, match="GCS: HTTPStatusError"):
+            await _cold_start_restore(agent, sleep=tiers.sleep)
+        assert tiers.gcs.await_count == ATTEMPTS
+    else:
+        await _cold_start_restore(agent, sleep=tiers.sleep)
+        assert tiers.gcs.await_count == 1
+    tiers.lighthouse.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_no_configured_tier_has_nothing_to_restore(agent, tiers, monkeypatch):
+    monkeypatch.delenv("LIGHTHOUSE_API_KEY")
+
+    await _cold_start_restore(agent, sleep=tiers.sleep)
+
+    tiers.lighthouse.assert_not_awaited()
+    tiers.gcs.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -391,3 +496,50 @@ async def test_gcs_snapshot_that_cannot_be_opened_stops_the_boot_at_once(
     assert tiers.gcs.await_count == 1
     # Only Lighthouse's retries slept; GCS was not retried.
     assert tiers.slept == list(COLD_START_RETRY_DELAYS_SECONDS)
+
+
+@pytest.mark.asyncio
+async def test_a_trickling_snapshot_of_unknown_size_fails_the_boot_by_name(
+    agent, monkeypatch
+):
+    """``LIGHTHOUSE_STATE_CID`` names the snapshot and nothing names its size;
+    the gateway sends it chunked, one byte every 100 s, never quiet for the
+    stall interval. Each attempt is held to the budget of the largest
+    snapshot a restore takes, so the boot fails, naming that bound, instead
+    of waiting in phase 1 for as long as the gateway trickles."""
+    from kestrel_sovereign.storage.providers.lighthouse_rest import LighthouseRestClient
+
+    budget = MAX_SNAPSHOT_BYTES / TRANSFER_FLOOR_BYTES_PER_SECOND
+    monkeypatch.setenv("LIGHTHOUSE_STATE_CID", "QmTrickle")
+    with virtual_loop_time() as advance:
+
+        async def trickle(request):
+            async def body():
+                # A little past the budget, then the end: an unbounded
+                # download restores this instead of failing.
+                for _ in range(int(budget / 100.0) + 5):
+                    advance(100.0)
+                    for _ in range(3):
+                        await asyncio.sleep(0)  # A passed deadline fires here.
+                    yield b"x"
+
+            return httpx.Response(200, content=body())
+
+        async def get_client(self):
+            if self._client is None:
+                self._client = httpx.AsyncClient(transport=httpx.MockTransport(trickle))
+            return self._client
+
+        async def sleep(seconds):
+            pass
+
+        monkeypatch.setattr(LighthouseRestClient, "_get_client", get_client)
+        with pytest.raises(ColdStartRestoreError) as raised:
+            await _cold_start_restore(agent, sleep=sleep)
+
+    message = str(raised.value)
+    assert "Lighthouse: LighthouseDownloadTimeoutError: download of QmTrickle" in message
+    assert (
+        f"the budget for a body of unknown size, at most {MAX_SNAPSHOT_BYTES} bytes"
+        in message
+    )

@@ -20,6 +20,16 @@ TRANSFER_FLOOR_BYTES_PER_SECOND = 512 * 1024
 #: whole object before it sends any, and that wait grows with the payload.
 SNAPSHOT_DOWNLOAD_STALL_SECONDS = 120.0
 
+#: The largest snapshot a restore downloads (#4368): about three times the
+#: largest measured, 2.42 GB on 2026-12-03. A restore holds the whole
+#: download in memory, so it stops reading, and fails, past this many bytes.
+#: When nothing names the size of a download (no manifest, no upload record,
+#: no ``Content-Length``), the download is held to the budget this size buys
+#: at ``TRANSFER_FLOOR_BYTES_PER_SECOND``, the slowest rate a transfer is
+#: allowed: about 4.5 hours, so a gateway trickling bytes too slowly for the
+#: stall interval to fire still ends.
+MAX_SNAPSHOT_BYTES = 8 * 1024**3
+
 
 def transfer_budget_seconds(payload_bytes: int, floor_seconds: float) -> float:
     """Seconds of patience for moving ``payload_bytes``: the payload at
@@ -28,6 +38,7 @@ def transfer_budget_seconds(payload_bytes: int, floor_seconds: float) -> float:
 
 
 __all__ = [
+    "MAX_SNAPSHOT_BYTES",
     "SNAPSHOT_DOWNLOAD_STALL_SECONDS",
     "TRANSFER_FLOOR_BYTES_PER_SECOND",
     "transfer_budget_seconds",

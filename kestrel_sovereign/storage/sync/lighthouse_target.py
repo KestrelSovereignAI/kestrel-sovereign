@@ -468,6 +468,7 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
                 LighthouseRestClient,
             )
             from kestrel_sovereign.storage.transfer_budget import (
+                MAX_SNAPSHOT_BYTES,
                 SNAPSHOT_DOWNLOAD_STALL_SECONDS,
             )
 
@@ -477,11 +478,15 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
             # manifest); a known size buys the gateway the patience a 1.2 GB
             # CAR needs before its first byte, and the download the time its
             # size needs (#3189). One that stops sending bytes is abandoned
-            # rather than waited on for that whole budget (#4368).
+            # rather than waited on for that whole budget, and the download
+            # is held in memory, so it stops at the largest snapshot a restore
+            # takes; with no size named anywhere, that size sets its budget
+            # (#4368).
             try:
                 content = await client.download(
                     snapshot_cid,
                     expected_bytes=expected_bytes,
+                    max_bytes=MAX_SNAPSHOT_BYTES,
                     stall_seconds=SNAPSHOT_DOWNLOAD_STALL_SECONDS,
                 )
             finally:
