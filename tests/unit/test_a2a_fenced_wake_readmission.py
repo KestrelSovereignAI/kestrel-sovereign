@@ -299,8 +299,11 @@ async def test_fenced_wake_after_effects_or_closure_is_refused(native_feature_ca
     case.agent.process_input = MethodType(cognition, case.agent)
     try:
         _handle, delivery = await deliver(case)
-        # The fenced turn's write is under the short bound only where hold() blocks it.
-        assert bounds[:1] == [ordinary_bound if blocked is None else blocked.BOUND_SECONDS]
+        # The fenced turn's write is under the short bound only where hold() blocks
+        # it. Keyed on the case, not on the helper, so building the helper for
+        # ``closed`` again (the #4343 flake) fails here every time.
+        expected = ordinary_bound if before_fence == "closed" else BlockedTerminalWrite.BOUND_SECONDS
+        assert bounds[:1] == [expected]
         assert delivery.status == "failed" and RECONCILE in delivery.last_error, delivery.last_error
         assert delivery.attempts == 2
         assert entered == [case.key], "a refused retry reached cognition"
