@@ -1,5 +1,7 @@
 """Cold start: a snapshot that could not be fetched is not "no snapshot" (#4368)."""
 
+import asyncio
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -9,23 +11,23 @@ import pytest
 
 from kestrel_sovereign import kestrel_agent
 from kestrel_sovereign.kestrel_agent import (
-    COLD_START_ATTEMPT_TIMEOUT_SECONDS,
-    COLD_START_RESTORE_BUDGET_SECONDS,
     COLD_START_RETRY_DELAYS_SECONDS,
     ColdStartRestoreError,
     KestrelAgent,
     _cold_start_restore,
 )
-from kestrel_sovereign.multi_agent.process_manager import (
-    DEFAULT_STARTUP_HEALTH_TIMEOUT_SECONDS,
-)
+from kestrel_sovereign.multi_agent.agent_manager import AgentManager
+from kestrel_sovereign.multi_agent.config import LocalAgentConfig
 from kestrel_sovereign.storage.sync.snapshot_crypto import (
     SnapshotCorruptError,
     SnapshotCryptoError,
     SnapshotKeyError,
     SnapshotUnauthenticatedError,
 )
+from kestrel_sovereign.storage.sync import gcs_target
 from kestrel_sovereign.storage.sync.targets import GCSTarget, LighthouseTarget, SyncResult
+from kestrel_sovereign.storage.transfer_budget import SNAPSHOT_DOWNLOAD_STALL_SECONDS
+from tests.shared.virtual_loop_clock import virtual_loop_time
 
 AGENT = "did:test:cold-start"
 ATTEMPTS = len(COLD_START_RETRY_DELAYS_SECONDS) + 1
@@ -155,48 +157,110 @@ async def test_no_snapshot_after_a_failed_download_fails_the_boot(agent, tiers):
     assert tiers.lighthouse.await_count == 2
 
 
-class _Clock:
-    def __init__(self):
-        self.now = 1000.0
-
-    def __call__(self):
-        return self.now
+#: Emma's 2.42 GB snapshot, which took 281 s from GCS, and the 1.98 GB one
+#: that took 735 s from Lighthouse, on 2026-12-03 (#4368).
+TWELVE_MINUTES = 735.0
 
 
 @pytest.mark.asyncio
-async def test_hanging_tiers_fail_the_boot_inside_the_startup_budget(agent, tiers, monkeypatch):
-    """Both tiers hang, so every attempt runs to its timeout. The whole cold
-    start, retry sleeps included, ends inside its budget, which is below the
-    launcher's health timeout, and the second tier still gets its turn."""
-    monkeypatch.setenv("GCS_BACKUP_BUCKET", "bucket")
-    clock, timeouts, gcs_started = _Clock(), [], []
+async def test_a_restore_that_takes_twelve_minutes_is_not_cut_short(agent, tiers):
+    """The cold start sets no clock of its own: each download is held to the
+    budget its snapshot's size buys (tests/unit/test_lighthouse_rest.py), so
+    the measured restore of a 2 GB snapshot completes. A fixed bound on the
+    attempt or the whole cold start would fail every such boot."""
+    with virtual_loop_time() as advance:
 
-    async def sleep(seconds):
-        clock.now += seconds
+        async def slow_restore(dest):
+            advance(TWELVE_MINUTES)
+            for _ in range(3):
+                await asyncio.sleep(0)  # A passed deadline fires here.
+            return RESTORED
 
-    async def hang_until_timeout(attempt, timeout):
-        attempt.close()
-        if tiers.gcs.call_count and not gcs_started:
-            gcs_started.append(clock.now)
-        timeouts.append(timeout)
-        clock.now += timeout
-        raise TimeoutError
+        tiers.lighthouse.side_effect = slow_restore
+        await _cold_start_restore(agent, sleep=tiers.sleep)
 
-    start = clock.now
-    with pytest.raises(ColdStartRestoreError) as raised:
-        await _cold_start_restore(
-            agent, sleep=sleep, clock=clock, wait_for=hang_until_timeout
+    assert tiers.lighthouse.await_count == 1
+    assert tiers.slept == []
+
+
+def _slow_gcs(tmp_path, monkeypatch, advance, *, size, transfer_seconds):
+    """A GCS target whose ``latest.db`` is ``size`` bytes and whose download
+    takes ``transfer_seconds`` on the loop's clock. ``timeouts`` records the
+    ``timeout`` each download was given."""
+    loop = asyncio.get_running_loop()
+    timeouts = []
+
+    class Blob:
+        def download_as_bytes(self, **kwargs):
+            timeouts.append(kwargs.get("timeout"))
+            advance(transfer_seconds)
+            loop.call_soon_threadsafe(lambda: None)  # Wake the loop: a passed deadline fires.
+            time.sleep(0.05)
+            return b"sealed snapshot"
+
+    Blob.size = size
+    bucket = SimpleNamespace(get_blob=lambda name, **kwargs: Blob())
+    target = GCSTarget("bucket", agent_id=AGENT, state_dir=tmp_path)
+    monkeypatch.setattr(target, "_get_bucket", lambda: bucket)
+    monkeypatch.setattr(gcs_target, "restore_downloaded_snapshot", AsyncMock(return_value=15))
+    return target, timeouts
+
+
+@pytest.mark.asyncio
+async def test_a_gcs_restore_gets_the_time_its_size_buys(tmp_path, monkeypatch):
+    """Twelve minutes for a 2.42 GB blob is inside what its size buys, and the
+    download is abandoned once it stops sending for the stall interval
+    (requests applies ``timeout`` to every wait for bytes)."""
+    with virtual_loop_time() as advance:
+        target, timeouts = _slow_gcs(
+            tmp_path, monkeypatch, advance, size=2_420_000_000, transfer_seconds=TWELVE_MINUTES
         )
+        result = await target.restore_snapshot(tmp_path / "kestrel_prime.db")
 
-    elapsed = clock.now - start
-    assert COLD_START_RESTORE_BUDGET_SECONDS < DEFAULT_STARTUP_HEALTH_TIMEOUT_SECONDS
-    assert elapsed <= COLD_START_RESTORE_BUDGET_SECONDS
-    assert timeouts and all(0 < t <= COLD_START_ATTEMPT_TIMEOUT_SECONDS for t in timeouts)
-    # A hanging first tier holds the second back no more than its equal share.
-    assert gcs_started and gcs_started[0] - start <= COLD_START_RESTORE_BUDGET_SECONDS / 2
-    message = str(raised.value)
-    assert "Lighthouse: no answer within" in message
-    assert "GCS: no answer within" in message
+    assert result.success, result.error
+    assert timeouts == [SNAPSHOT_DOWNLOAD_STALL_SECONDS]
+
+
+@pytest.mark.asyncio
+async def test_a_gcs_restore_past_its_size_budget_fails_by_name(tmp_path, monkeypatch):
+    """The same twelve minutes is far past what a 10 MB blob buys (the 300 s
+    request floor): a failed result that says why, not "no snapshot"."""
+    with virtual_loop_time() as advance:
+        target, _ = _slow_gcs(
+            tmp_path, monkeypatch, advance, size=10_000_000, transfer_seconds=TWELVE_MINUTES
+        )
+        result = await target.restore_snapshot(tmp_path / "kestrel_prime.db")
+
+    assert result is not None and not result.success
+    assert "did not finish within 300s, the budget for 10000000 bytes" in result.error
+
+
+@pytest.mark.asyncio
+async def test_a_hosted_agent_without_a_database_never_reaches_the_cold_start(
+    tmp_path, monkeypatch
+):
+    """Why the restore can stay ahead of the batch stage barrier.
+
+    The barrier (``_stage_candidate``, joined from the host authority
+    preflight in boot phase 2) waits on every candidate's phase 1, where the
+    restore runs. AgentManager refuses to build an agent whose data
+    directory has no database, so no batch candidate restores and no sibling
+    waits on a download. If hosted agents may ever cold start, this fails,
+    and the restore has to move behind the barrier (rv-4368-1)."""
+    monkeypatch.setenv("LIGHTHOUSE_API_KEY", "unit-test-key")
+    restore = AsyncMock()
+    monkeypatch.setattr(kestrel_agent, "_cold_start_restore", restore)
+    (tmp_path / "cold").mkdir()
+    manager = AgentManager(base_data_dir=tmp_path)
+
+    with patch("kestrel_sovereign.multi_agent.agent_manager.KestrelAgent") as built:
+        with pytest.raises(ValueError, match="missing kestrel_prime.db"):
+            await manager._initialize_agent(
+                "cold", LocalAgentConfig(data_dir=tmp_path / "cold", port=8801)
+            )
+
+    built.assert_not_called()
+    restore.assert_not_awaited()
 
 
 @pytest.mark.asyncio

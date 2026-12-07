@@ -211,18 +211,32 @@ keep falling back on any storage failure.
   Lighthouse (or, after it, the `GCS_BACKUP_BUCKET` tier) answers that it
   holds no snapshot, and only while no attempt on any tier has failed to
   fetch. A failed download, a failed or unrecognised uploads listing, a
-  listing that ends short of its `totalFiles`, an unreadable manifest or an
-  attempt that times out fails the boot by name (`ColdStartRestoreError`)
+  listing that cannot be paged to its end, an unreadable manifest or a
+  download that times out fails the boot by name (`ColdStartRestoreError`)
   instead. So a brand-new or spawned agent cannot boot while its configured
   snapshot tier is unreachable; this is deliberate, since an unreachable
   tier cannot say the agent has no snapshot, and starting it empty would
-  upload that empty database as the latest snapshot. The whole cold start,
-  every tier, attempt and retry sleep included, is bounded by
-  `COLD_START_RESTORE_BUDGET_SECONDS` (90 s, below the launcher's 120 s
-  startup health timeout), each attempt by
-  `COLD_START_ATTEMPT_TIMEOUT_SECONDS` (40 s), and each tier gets an equal
-  share of what is left when it starts. A snapshot too large to download
-  inside its attempt fails the cold start the same way.
+  upload that empty database as the latest snapshot. Each tier gets three
+  attempts. The cold start sets no clock of its own: each download is held
+  to the budget its snapshot's size buys (`transfer_budget_seconds` in
+  `kestrel_sovereign/storage/transfer_budget.py`, the #3189 rule: the size
+  at 512 KiB/s, never below the request floor), and abandoned once its body
+  has started and then goes `SNAPSHOT_DOWNLOAD_STALL_SECONDS` (120 s)
+  without a byte. Restores measured on 2026-12-03 took up to 735 s for 2 GB,
+  so a fixed bound of a minute or two would fail every real cold start. The
+  restore runs in boot phase 1, ahead of a host's batch stage barrier, but
+  a hosted agent never reaches it without a database: `AgentManager`
+  refuses to build an agent whose data directory lacks `kestrel_prime.db`,
+  so no batch waits on a download.
+- The uploads listing (`list_all_uploads`) pages by the last record's `id`
+  and ends at an empty page or once it holds the first page's `totalFiles`,
+  whichever comes first: the count can move while retention deletes, so an
+  empty page short of it is an end (#1888). A page that is not a listing,
+  or one after which the listing cannot go on (no id, or a repeated one),
+  raises: a listing cut short is never returned as the whole account. The
+  cold start fails on it, storage health reports it as an error rather than
+  "no upload found", and a prune that hits it is skipped and logged without
+  failing the backup.
 - Before each snapshot upload the target reads the host account's
   `user_data_usage` (#3894). When the upload would take `dataUsed` past
   `[backup.quota] threshold` (default 0.9) of `dataLimit`, it logs a WARNING

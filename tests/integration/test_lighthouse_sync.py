@@ -615,16 +615,46 @@ class TestAFailedListingIsNotNoSnapshot:
         assert cursors == [None, "f1"]
 
     @pytest.mark.asyncio
-    async def test_a_listing_that_ends_short_of_total_files_raises(self, target):
-        client, _ = self._paged_client({
-            None: {"fileList": [{"id": "f1", "cid": "QmOther",
-                                 "fileName": "kestrel_state__agent-2__20260101_000000.car"}],
+    async def test_an_empty_page_ends_the_listing_short_of_total_files(self, target):
+        """``totalFiles`` is read from the first page, and retention can delete
+        records while the listing pages: an empty page is the end, not a
+        failure (#1888)."""
+        client, cursors = self._paged_client({
+            None: {"fileList": [{"id": "f1", "cid": "QmMine",
+                                 "fileName": "kestrel_state__agent-1__20260101_000000.car"}],
                    "totalFiles": 3},
-            "f1": {"fileList": [], "totalFiles": 3},
+            "f1": {"fileList": [], "totalFiles": 1},
         })
 
         with patch(LIGHTHOUSE_REST_CLIENT, return_value=client):
-            with pytest.raises(ValueError, match="ended at 1 of 3 records"):
+            cid = await target._query_uploads_api()
+
+        assert cid == "QmMine"
+        assert cursors == [None, "f1"]
+
+    @pytest.mark.asyncio
+    async def test_the_listing_stops_once_it_holds_total_files(self, target):
+        client, cursors = self._paged_client({
+            None: {"fileList": [{"id": "f1", "cid": "QmMine",
+                                 "fileName": "kestrel_state__agent-1__20260101_000000.car"}],
+                   "totalFiles": 1},
+        })
+
+        with patch(LIGHTHOUSE_REST_CLIENT, return_value=client):
+            cid = await target._query_uploads_api()
+
+        assert cid == "QmMine"
+        assert cursors == [None]
+
+    @pytest.mark.asyncio
+    async def test_a_repeated_cursor_raises_instead_of_stopping(self, target):
+        page = {"fileList": [{"id": "f1", "cid": "QmOther",
+                              "fileName": "kestrel_state__agent-2__20260101_000000.car"}],
+                "totalFiles": 3}
+        client, _ = self._paged_client({None: page, "f1": page})
+
+        with patch(LIGHTHOUSE_REST_CLIENT, return_value=client):
+            with pytest.raises(ValueError, match="cannot page past 2 records \\(repeated cursor\\)"):
                 await target._query_uploads_api()
 
     @pytest.mark.asyncio
@@ -964,6 +994,7 @@ async def test_prune_paginates_with_id_cursor_across_pages():
                 "keep_all_days": 0, "weekly_forever": False, "monthly_forever": False,
                 "weekly_until_weeks": 0, "monthly_until_months": 0}}}}))
 
-    # All three pages consumed via id cursor; older snapshots pruned, newest kept.
-    assert calls == [None, "b", "c"]
+    # Paged by id cursor until the listing holds totalFiles; older snapshots
+    # pruned, newest kept.
+    assert calls == [None, "b"]
     assert result["scanned"] == 3

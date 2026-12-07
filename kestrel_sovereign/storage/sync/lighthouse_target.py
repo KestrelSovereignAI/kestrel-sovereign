@@ -13,7 +13,7 @@ import os
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from kestrel_sovereign.execution_custody import (
     close_native_execution_stream,
@@ -467,14 +467,23 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
             from kestrel_sovereign.storage.providers.lighthouse_rest import (
                 LighthouseRestClient,
             )
+            from kestrel_sovereign.storage.transfer_budget import (
+                SNAPSHOT_DOWNLOAD_STALL_SECONDS,
+            )
 
             client = LighthouseRestClient(api_key=self.api_key)
             # Whichever path named the snapshot also named its size when it
             # could (the local manifest, the uploads API record, a remote
             # manifest); a known size buys the gateway the patience a 1.2 GB
-            # CAR needs before its first byte (#3189).
+            # CAR needs before its first byte, and the download the time its
+            # size needs (#3189). One that stops sending bytes is abandoned
+            # rather than waited on for that whole budget (#4368).
             try:
-                content = await client.download(snapshot_cid, expected_bytes=expected_bytes)
+                content = await client.download(
+                    snapshot_cid,
+                    expected_bytes=expected_bytes,
+                    stall_seconds=SNAPSHOT_DOWNLOAD_STALL_SECONDS,
+                )
             finally:
                 await client.close()
 
@@ -683,11 +692,12 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
         try:
             from kestrel_sovereign.storage.providers.lighthouse_rest import (
                 LighthouseRestClient,
+                list_all_uploads,
             )
 
             client = LighthouseRestClient(api_key=self.api_key)
             try:
-                uploads = await self._list_every_upload(client)
+                uploads = await list_all_uploads(client)
             finally:
                 await client.close()
 
@@ -725,52 +735,6 @@ class LighthouseTarget(ManifestManagerMixin, SyncTarget):
             # agent, and a cold start boots empty on it (#4368).
             logger.warning("Failed to query Lighthouse uploads API: %s: %s", type(e).__name__, e)
             raise
-
-    @staticmethod
-    async def _list_every_upload(client: Any) -> List[Dict[str, Any]]:
-        """Every upload record on the account, or an exception.
-
-        A listing cut short reads as "no snapshot" when the agent's snapshot
-        is on a page not read, so the cold start would boot it empty (#4368).
-        ``files_uploaded`` pages by the last record's id until a page is
-        empty; the first page's ``totalFiles`` is the count to reach. Reading
-        fewer records than that, a page that is not a list, or a cursor that
-        is missing or repeats raises instead of returning what was read.
-        """
-        uploads: List[Dict[str, Any]] = []
-        total: Optional[int] = None
-        last_key: Optional[str] = None
-        seen_cursors: set[str] = set()
-        while True:
-            page = await client.get_uploads(last_key=last_key)
-            file_list = page.get("fileList") if isinstance(page, dict) else None
-            if not isinstance(file_list, list):
-                raise ValueError(
-                    f"Lighthouse uploads page after cursor {last_key!r} has no "
-                    f"fileList list: {type(file_list).__name__}"
-                )
-            if total is None and page.get("totalFiles") is not None:
-                total = int(page["totalFiles"])
-            if not file_list:
-                break
-            uploads.extend(item for item in file_list if isinstance(item, dict))
-            if total is not None and len(uploads) >= total:
-                break
-            last = file_list[-1]
-            cursor = str(last["id"]) if isinstance(last, dict) and last.get("id") else None
-            if cursor is None or cursor in seen_cursors:
-                raise ValueError(
-                    f"Lighthouse uploads listing cannot page past {len(uploads)} "
-                    f"records ({'repeated' if cursor else 'no'} cursor)"
-                )
-            seen_cursors.add(cursor)
-            last_key = cursor
-        if total is not None and len(uploads) < total:
-            raise ValueError(
-                f"Lighthouse uploads listing ended at {len(uploads)} of "
-                f"{total} records"
-            )
-        return uploads
 
     @staticmethod
     def _upload_size(upload: Dict[str, Any]) -> Optional[int]:

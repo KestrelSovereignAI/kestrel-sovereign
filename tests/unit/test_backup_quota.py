@@ -289,12 +289,12 @@ async def test_the_precheck_prunes_before_an_upload_that_would_cross_the_thresho
         )
 
     assert result.success is True, result.error
-    # Usage, then the prune (listing pages until an empty one, as
-    # list_all_uploads does, then deleting), then usage again, and only then
-    # the upload.
-    assert api.calls[:3] == ["usage", "list", "list"]
-    assert set(api.calls[3:5]) == {"delete:old-a", "delete:old-b"}
-    assert api.calls[5:] == [
+    # Usage, then the prune (listing until it holds totalFiles or reaches an
+    # empty page, as list_all_uploads does, then deleting), then usage
+    # again, and only then the upload.
+    assert api.calls[:2] == ["usage", "list"]
+    assert set(api.calls[2:4]) == {"delete:old-a", "delete:old-b"}
+    assert api.calls[4:] == [
         "usage",
         f"upload:{SNAPSHOT_TAG}",
         f"upload:{MANIFEST_TAG}",

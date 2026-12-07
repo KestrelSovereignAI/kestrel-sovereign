@@ -89,48 +89,37 @@ class ColdStartRestoreError(RuntimeError):
 
 
 #: Seconds to wait before each retry of one tier's cold-start restore; a tier
-#: gets up to ``len() + 1`` attempts, fewer when its share of
-#: ``COLD_START_RESTORE_BUDGET_SECONDS`` runs out first.
+#: gets ``len() + 1`` attempts.
 COLD_START_RETRY_DELAYS_SECONDS: tuple[float, ...] = (5.0, 30.0)
 
-#: The longest one restore attempt (uploads listing, manifest read and
-#: download together) may run before it is abandoned as a failed fetch. It is
-#: also capped by what is left of its tier's share of the budget below.
-COLD_START_ATTEMPT_TIMEOUT_SECONDS: float = 40.0
 
-#: Wall-clock bound on the whole cold start: every tier, every attempt and
-#: every retry sleep. It stays below the launcher's
-#: ``DEFAULT_STARTUP_HEALTH_TIMEOUT_SECONDS`` (120 s), and because the cold
-#: start runs before the batch stage barrier, below the time one agent may
-#: hold up its siblings' boot. Each tier gets an equal share of what is
-#: left when it starts, so a hanging first tier cannot starve the second.
-#: A snapshot too large to download inside its attempt fails the cold start
-#: by name rather than starting the agent empty.
-COLD_START_RESTORE_BUDGET_SECONDS: float = 90.0
-
-
-async def _cold_start_restore(
-    agent: Any,
-    sleep=asyncio.sleep,
-    clock=time.monotonic,
-    wait_for=asyncio.wait_for,
-) -> None:
+async def _cold_start_restore(agent: Any, sleep=asyncio.sleep) -> None:
     """Restore a missing database from its remote snapshot (ephemeral
     environments) before storage opens.
 
     A tier answering "no snapshot" (``None``) starts the agent fresh, but
-    only while no attempt on any tier has failed to fetch. A failed result,
-    an exception or an attempt that outlives its timeout is not that answer:
-    the tier is retried, then the next configured tier is tried, and once
-    any attempt has failed, a later "no snapshot" from any tier no longer
-    makes the agent new. When no tier delivers, the boot fails with every
-    tier's reason (#4368). The whole run is bounded by
-    ``COLD_START_RESTORE_BUDGET_SECONDS``. A snapshot this host cannot open
-    still stops the boot at once (#4365).
+    only while no attempt on any tier has failed to fetch. A failed result
+    or an exception is not that answer: the tier is retried, then the next
+    configured tier is tried, and once any attempt has failed, a later "no
+    snapshot" from any tier no longer makes the agent new. When no tier
+    delivers, the boot fails with every tier's reason (#4368). A snapshot
+    this host cannot open still stops the boot at once (#4365).
+
+    The cold start sets no clock of its own. Each download is held to the
+    budget its snapshot's size buys (``transfer_budget_seconds``, #3189) and
+    abandoned once it stops sending bytes for
+    ``SNAPSHOT_DOWNLOAD_STALL_SECONDS``, so a 2 GB snapshot that takes twelve
+    minutes restores, and a dead transfer fails its attempt (#4368).
 
     Fail-closed, deliberately: a brand-new or spawned agent cannot boot while
     its configured snapshot tier is unreachable, since an unreachable tier
     cannot say the agent has no snapshot. It boots once the tier answers.
+
+    It runs in boot phase 1, ahead of a host's batch stage barrier, but no
+    hosted agent reaches it without a database: ``AgentManager`` refuses to
+    build an agent whose data directory lacks ``kestrel_prime.db``
+    (``LocalAgentConfig.validate_runtime``), so a batch never waits on a
+    restore. A process that boots one agent on its own is where it runs.
     """
     if not (
         os.environ.get("LIGHTHOUSE_API_KEY")
@@ -142,7 +131,6 @@ async def _cold_start_restore(
     from kestrel_sovereign.storage.sync.snapshot_crypto import SnapshotCryptoError
     from kestrel_sovereign.storage.sync.targets import GCSTarget, LighthouseTarget
 
-    deadline = clock() + COLD_START_RESTORE_BUDGET_SECONDS
     dest = Path(agent.storage_path)
     agent_id = agent.did or "default"
     tiers = [
@@ -173,20 +161,14 @@ async def _cold_start_restore(
 
     failures: list[str] = []
     fetch_failed = False
-    for index, (tier, make_target) in enumerate(tiers):
-        tier_deadline = clock() + (deadline - clock()) / (len(tiers) - index)
+    for tier, make_target in tiers:
         tier_reason: Optional[str] = None
         for delay in (None, *COLD_START_RETRY_DELAYS_SECONDS):
             if delay is not None:
-                if clock() + delay >= tier_deadline:
-                    break  # No time left in this tier's share for another attempt.
                 await sleep(delay)
-            timeout = min(COLD_START_ATTEMPT_TIMEOUT_SECONDS, tier_deadline - clock())
             try:
-                result = await wait_for(make_target().restore_snapshot(dest), timeout)
+                result = await make_target().restore_snapshot(dest)
                 reason = None if result is None or result.success else str(result.error)
-            except TimeoutError:
-                result, reason = None, f"no answer within {timeout:.0f}s"
             except Exception as e:
                 # A snapshot this host cannot open, or one that came back as
                 # an unauthenticated plaintext file (SnapshotUnauthenticatedError,

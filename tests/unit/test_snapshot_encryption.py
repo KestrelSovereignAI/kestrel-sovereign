@@ -230,7 +230,7 @@ def _lighthouse(tmp_path, monkeypatch, sent):
             sent.append(content)
             return {"Hash": "QmManifest"}
 
-        async def download(self, cid, timeout=None, *, expected_bytes=None):
+        async def download(self, cid, timeout=None, *, expected_bytes=None, stall_seconds=None):
             return sent[0]
 
         async def close(self):
@@ -251,14 +251,20 @@ def _gcs(tmp_path, monkeypatch, sent):
         def rewrite(self, source, **kwargs):
             return None, 0, 0
 
-        def exists(self):
-            return bool(sent)
+        @property
+        def size(self):
+            return len(sent[0])
 
-        def download_as_bytes(self):
+        def download_as_bytes(self, **kwargs):
             return sent[0]
 
+    def get_blob(name, **kwargs):
+        return Blob(name) if sent else None
+
     target = GCSTarget("unit-test-bucket", agent_id=AGENT, state_dir=tmp_path)
-    monkeypatch.setattr(target, "_get_bucket", lambda: SimpleNamespace(blob=Blob))
+    monkeypatch.setattr(
+        target, "_get_bucket", lambda: SimpleNamespace(blob=Blob, get_blob=get_blob)
+    )
     return target
 
 
@@ -674,7 +680,7 @@ class _UploadsApi:
     async def get_uploads(self, last_key=None):
         return {"fileList": self.uploads, "totalFiles": len(self.uploads)}
 
-    async def download(self, cid, timeout=None, *, expected_bytes=None):
+    async def download(self, cid, timeout=None, *, expected_bytes=None, stall_seconds=None):
         return self.by_cid[cid]
 
     async def close(self):

@@ -4,6 +4,7 @@ GCS Sync Target
 Google Cloud Storage sync target with content-hash deduplication.
 """
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,6 +33,10 @@ from kestrel_sovereign.storage.sync.targets import (
     already_uploaded,
     manifest_records_sealed,
     restore_downloaded_snapshot,
+)
+from kestrel_sovereign.storage.transfer_budget import (
+    SNAPSHOT_DOWNLOAD_STALL_SECONDS,
+    transfer_budget_seconds,
 )
 
 logger = logging.getLogger(__name__)
@@ -264,21 +269,51 @@ class GCSTarget(ManifestManagerMixin, SyncTarget):
         return await run_gcs_transfer(_list_and_delete, label=self.name)
 
     async def restore_snapshot(self, dest_path: Path) -> Optional[SyncResult]:
-        """Download the latest snapshot from GCS."""
+        """Download the latest snapshot from GCS.
+
+        Returns ``None`` only when the bucket holds no ``latest.db`` for this
+        agent. The download is held to the budget its size buys
+        (``transfer_budget_seconds``, #3189) and abandoned once it goes
+        ``SNAPSHOT_DOWNLOAD_STALL_SECONDS`` without a byte (#4368); either,
+        like any other failure, is a failed result, not "no snapshot".
+        """
         timestamp = datetime.now(timezone.utc)
+        blob_name = f"{self.prefix}{self.agent_id}/latest.db"
 
         try:
-            def _download():
-                bucket = self._get_bucket()
-                blob = bucket.blob(f"{self.prefix}{self.agent_id}/latest.db")
-                if not blob.exists():
-                    return None
-                return blob.download_as_bytes()
+            def _stat():
+                # The blob with its size, or None when there is none.
+                return self._get_bucket().get_blob(
+                    blob_name, timeout=SNAPSHOT_DOWNLOAD_STALL_SECONDS
+                )
 
-            content = await run_gcs_transfer(_download, label=self.name)
-            if not content:
+            blob = await run_gcs_transfer(_stat, label=self.name)
+            if blob is None:
                 logger.info("No GCS snapshot found to restore")
                 return None
+            size = int(blob.size or 0)
+            budget = transfer_budget_seconds(size, GCS_REQUEST_TIMEOUT_SECONDS)
+
+            def _download():
+                # requests applies the read timeout to every wait for bytes,
+                # so it is the stall interval, not a bound on the whole body.
+                return blob.download_as_bytes(timeout=SNAPSHOT_DOWNLOAD_STALL_SECONDS)
+
+            deadline = asyncio.timeout(budget)
+            try:
+                # Cancelling the transfer aborts its sockets (#4028).
+                async with deadline:
+                    content = await run_gcs_transfer(_download, label=self.name)
+            except TimeoutError:
+                if not deadline.expired():
+                    raise
+                raise TimeoutError(
+                    f"GCS download of {blob_name} did not finish within "
+                    f"{budget:.0f}s, the budget for {size} bytes"
+                ) from None
+            if not content:
+                # The blob exists; "no snapshot" would start the agent empty.
+                raise ValueError(f"GCS returned no bytes for {blob_name}")
 
             # The local manifest describes ``latest.db``, the blob read here.
             written = await restore_downloaded_snapshot(

@@ -25,7 +25,12 @@ class FakeLighthouseClient:
         self.closed = False
 
     async def get_uploads(self, last_key=None):
-        return {"fileList": self.uploads if last_key is None else []}
+        # One page holding every record, as the API answers an account
+        # under 1000 uploads.
+        return {
+            "fileList": self.uploads if last_key is None else [],
+            "totalFiles": len(self.uploads),
+        }
 
     async def get_deal_status(self, cid):
         return self.deals
@@ -507,9 +512,10 @@ def _accounts(uploads_by_key, deals_by_cid, listed, *, downloads=None, failing=N
         async def get_uploads(self, last_key=None):
             listed.append(self.api_key)
             self._answer("listing")
+            records = uploads_by_key.get(self.api_key, [])
             if last_key is not None:
-                return {"fileList": []}
-            return {"fileList": uploads_by_key.get(self.api_key, [])}
+                return {"fileList": [], "totalFiles": len(records)}
+            return {"fileList": records, "totalFiles": len(records)}
 
         async def download(self, cid):
             self._answer("manifest")
@@ -878,3 +884,40 @@ def test_aggregate_status_counts_active_sovereign_as_healthy():
     # Any error/warning dominates.
     assert _aggregate_overall_status({"active", "warning"}) == "warning"
     assert _aggregate_overall_status({"ok", "error"}) == "warning"
+
+
+#: A listing that cannot be finished: one page whose records go past where a
+#: cursor can follow, and a 200 whose body is not a listing at all.
+UNFINISHED_LISTINGS = {
+    "no-cursor": lambda: {
+        "fileList": [
+            {"cid": "QmOther", "fileName": "kestrel_state__agent-2__20260101_000000.car"}
+        ],
+        "totalFiles": 2,
+    },
+    "not-a-listing": lambda: {"status": "maintenance"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listing", UNFINISHED_LISTINGS.values(), ids=UNFINISHED_LISTINGS)
+async def test_a_listing_that_cannot_be_finished_is_an_error_not_no_uploads(listing):
+    """The agent's snapshot may sit on a page not read, so "no snapshot or
+    export upload found" would be a claim the check cannot make (#4368)."""
+
+    class Client(FakeLighthouseClient):
+        async def get_uploads(self, last_key=None):
+            return listing()
+
+    result = await check_lighthouse_health(
+        snapshot_api_key="key",
+        export_api_key=None,
+        agent_id="agent-1",
+        now=NOW,
+        client_factory=Client,
+    )
+
+    assert result.status == "error"
+    assert "No Lighthouse snapshot" not in result.message
+    assert result.message.startswith("Lighthouse snapshot check failed: ")
+    assert result.details["snapshot_error"] == result.message
