@@ -1,0 +1,57 @@
+[eye]
+name = "Connect Google Workspace to Kestrel"
+screenshot_dir = "demo-output/cut/frames"
+
+[eye.model]
+provider = "claude_sdk"
+model = "claude-haiku-4-5-20251001"
+max_concurrency = 3
+
+[[eye.screenshots]]
+name = "01.png"
+act = "Goal"
+severity = "critical"
+expected = ["Readable Connect Google Workspace to Kestrel title", "The opening tells the viewer they will find a Drive file"]
+layout = "Dark opening card with a large title and two short lines"
+
+[[eye.screenshots]]
+name = "02.png"
+act = "Google setup"
+severity = "critical"
+expected = ["Personal mode", "Web application and AI-powered agent guidance", "A readable example callback URL under oauth/mcp/callback"]
+layout = "Three numbered setup instructions with one example URL"
+
+[[eye.screenshots]]
+name = "03.png"
+act = "Kestrel setup"
+severity = "critical"
+expected = ["Readable host configuration directions", "KESTREL_MCP_OAUTH_POLICY and KESTREL_MCP_GOOGLE_CLIENT_SECRET_FILE are shown as setting names", "Restart applies after changing host settings", "No actual client secrets are displayed"]
+layout = "Instruction card, with settings readable inside the video frame"
+
+[[eye.screenshots]]
+name = "04.png"
+act = "Choose Drive"
+severity = "critical"
+expected = ["MCP connectors and Quick setup", "The Google Drive preset and Use connector button are clearly identifiable"]
+layout = "Real Kestrel Console, with the Google Drive card highlighted"
+
+[[eye.screenshots]]
+name = "05.png"
+act = "Authorize"
+severity = "critical"
+expected = ["The scope field shows the Drive read-only scope", "The Authorize connector button is visible"]
+layout = "Real Kestrel Console at the Authorization form"
+
+[[eye.screenshots]]
+name = "06.png"
+act = "Confirm"
+severity = "critical"
+expected = ["Drive connector listed", "Drive status says Connected"]
+layout = "Real Kestrel Console showing a group of saved Google connections"
+
+[[eye.screenshots]]
+name = "07.png"
+act = "Try a read"
+severity = "critical"
+expected = ["Readable example prompt asks Chat to find a named Drive file", "The note explains how to add other Google services"]
+layout = "Instruction card with the chat prompt visually emphasized"
