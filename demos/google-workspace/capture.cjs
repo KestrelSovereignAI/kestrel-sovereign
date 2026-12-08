@@ -147,9 +147,20 @@ async function captureDemo({ origin, apiKey, output }) {
       });
       const status = installed.getByText('Connected', { exact: true });
       await status.waitFor({ timeout: 15000 });
-      await installed.scrollIntoViewIfNeeded();
+      await consolePage.setViewportSize({ width: 1440, height: 810 });
+      await panel.evaluate(element => { element.style.paddingBottom = '400px'; });
+      await installed.evaluate(element => element.scrollIntoView({ block: 'center' }));
+      await installed.evaluate(element => element.setAttribute('data-tutorial-focus', 'connected'));
+      await highlightElement(consolePage, '[data-tutorial-focus="connected"]',
+        'Google Drive connected', { color: '#18794e', fontSize: '22px' });
+      await consolePage.locator('.demo-highlight-badge').evaluate(element => {
+        element.style.left = 'auto';
+        element.style.right = '12px';
+        element.style.top = '8px';
+      });
       await capture(consolePage, 'connected',
         'Back in Kestrel, choose Connect if prompted. Once Drive shows Connected, your agent can use it within the permissions you approved.');
+      await clearHighlights(consolePage);
 
       await card(slides, '3. Find a file from Chat',
         '<p>Open <strong>Chat</strong> with the same agent and try:</p><blockquote>Use Google Drive to find my file named “Project Brief.”</blockquote><p>Repeat Quick setup for Gmail, Docs, Slides or Sheets when you need them.</p>');

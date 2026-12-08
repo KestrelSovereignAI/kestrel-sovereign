@@ -134,6 +134,8 @@ ElevenLabs' [speech-with-timing API](https://elevenlabs.io/docs/api-reference/te
 with `ELEVENLABS_API_KEY` loaded from your secret store. Pass the chosen voice
 ID and generate the timed audio into fresh files. Flight can also render
 existing audio with matching character timing.
+The voiceover generator checks the encoded MP3 duration with FFprobe and bounds
+provider timestamp rounding before writing the alignment file.
 
 ```bash
 capture=demos/feature-store/demo-output

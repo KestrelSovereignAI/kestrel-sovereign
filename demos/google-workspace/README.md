@@ -56,6 +56,8 @@ node demos/google-workspace/capture.cjs
 The capture verifies the demo agent roster, checks the Drive read-only scope and
 the Drive connection's **Connected** status, then emits `spec.json`, seven
 screenshots and a narration transcript in `demos/google-workspace/demo-output/`.
+The final Console capture focuses the saved Drive card so its Connected status
+stays readable after video rendering.
 The browser reads only the verified local Console. It leaves the existing OAuth
 grant available for another recording. Pass a fresh output directory as the
 script's first argument when recording again.
