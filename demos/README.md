@@ -88,6 +88,48 @@ kestrel-eye review --config demos/<name>/eye.toml
 kestrel-eye run    --config demos/<name>/eye.toml --loop
 ```
 
+## Review and upload a rendered video
+
+Use Flight's [rendered-cut export](https://github.com/KestrelSovereignAI/kestrel-flight#render-a-narrated-cut)
+with the captures and timed narration for the walkthrough. Create an Eye TOML
+file with one expectation per exported frame (`01.png`, `02.png`, and so on).
+Run the rendered cut through Eye and keep its receipt with the MP4:
+
+```bash
+uv run --script demos/demo_video.py review demo-output/cut --config rendered.eye.toml
+```
+
+The command reviews decoded frames from the MP4 and binds the verdict to the
+Flight manifest. It requires a passing review of every frame. The SRT sidecar
+remains available for editing and release captions.
+
+The separate upload command uses the existing **Kestrel Demo** channel. Set up
+a Google OAuth **Desktop app** client in a project with YouTube Data API v3
+enabled, then download its client JSON. Store the client and resulting token
+files outside the repository. Authorize once in the browser with the account
+that owns Kestrel Demo:
+
+```bash
+uv run --script demos/demo_video.py authorize \
+    --client-secrets /path/to/desktop-client.json \
+    --credentials /path/to/kestrel-demo-youtube.json
+```
+
+Use those saved credentials for subsequent private uploads:
+
+```bash
+uv run --script demos/demo_video.py upload-private demo-output/cut \
+    --credentials /path/to/kestrel-demo-youtube.json \
+    --title "Connect Google Workspace to Kestrel" --general-audience
+```
+
+The command checks the exact channel before upload and prints a Studio link
+after YouTube confirms Private visibility. A repeat of the same command
+rechecks the existing upload once a video ID is recorded. If YouTube never
+returns a video ID, check Studio for the first attempt before starting another.
+Release to the main Kestrel channel requires separate approval and is handled
+through that channel's release workflow.
+
 ## Writing a new vignette
 
 ```bash
