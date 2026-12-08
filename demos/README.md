@@ -1,6 +1,6 @@
 # Kestrel Sovereign — Demos
 
-Every demo lives in its own subdirectory. One shared helpers module; no cross-tree imports.
+Each demo lives in its own subdirectory and uses the shared demo helpers.
 
 ## Stories vs. vignettes
 
@@ -42,7 +42,7 @@ Each demo directory contains:
 
 ## Running a demo
 
-**Always use `kestrel demo run`.** It spins up an isolated demo agent on its own port so the demo never touches your live `localhost:8888` data.
+Use `kestrel demo run` for the standard Playwright demos. It spins up an isolated demo agent on its own port.
 
 ```bash
 kestrel demo run technical
@@ -59,14 +59,15 @@ The runner:
 3. Runs the Playwright demo against the isolated server
 4. Stops the isolated server on exit (even on failure)
 
-**Always use `kestrel demo run` — it is the only sanctioned entry point.** Demos mutate databases and permissions, so the most destructive operation is now *enforced*, not merely discouraged:
+The standard runner isolates database and permission changes:
 
 - `resetDemoAgentDatabases` (the DB wipe, called by the technical demo) refuses any path outside the isolated `KESTREL_DB_PATH` sandbox and refuses to run at all unless `KESTREL_DEMO_SERVER=1`. **No demo can wipe live agent data**, regardless of how it is launched (issue #1973).
 - **Every** demo calls `assertIsolatedDemoTarget` in its `beforeAll`, before any mutation — it refuses port 8888, requires `KESTREL_DEMO_SERVER=1`, and (fail-closed) verifies every loaded agent reports `is_demo=true` (issue #1974). A `tests/unit/test_demo_isolation_guard.py` check fails CI if a demo (or the `TEMPLATE`) is missing the guard, so new demos inherit it.
 
 A raw `npx playwright test` against a live instance is therefore rejected outright — every demo aborts in `beforeAll` rather than mutating real data.
 
-Outputs land in `demos/<name>/demo-output/` — screenshots, `narration.md`, and (via Playwright) per-test video under `demo-output/playwright/`.
+Outputs land in `demos/<name>/demo-output/` as screenshots, `narration.md`, and per-test video under `demo-output/playwright/`.
+The [Google Workspace tutorial](google-workspace/README.md) is a read-only capture of a persistent demo Console with a previously authorized Google Drive connection.
 
 ## Documentation evidence
 
@@ -88,6 +89,65 @@ kestrel-eye review --config demos/<name>/eye.toml
 kestrel-eye run    --config demos/<name>/eye.toml --loop
 ```
 
+## Turn a Flight script into a video
+
+Use the existing [Core demo index](../docs/generated/DEMO_EVIDENCE.md) or
+[Frinz demo scripts](https://github.com/KestrelSovereignAI/frinz/tree/main/demos)
+to pick the workflow to record. Run the script through the project's isolated
+runner, such as `kestrel demo run feature-store` or `frinz demo run adopt`.
+Capture the actions a viewer should repeat. Put test assertions and internal
+diagnostics in the test output so each narration line can guide the viewer
+through the screen it accompanies.
+
+Core and Frinz install Flight from the sibling `kestrel-flight` checkout. Use
+the current Flight source with `toCutScenes` and `flight-render-cut`. Build
+Flight before installing the consumer. Install Chromium for capture, FFmpeg
+with libx264 and ffprobe for rendering, and kestrel-eye for review.
+
+```bash
+npm --prefix ../kestrel-flight ci
+npm --prefix ../kestrel-flight run build
+npm ci
+npx playwright install chromium
+```
+
+Keep the existing Playwright actions and `demoScreenshot` calls. Add
+`narrator.narrate()` before each capture intended for the cut. In the script's
+successful final step, save this spec beside the numbered captures:
+
+```js
+const spec = {
+  scenes: narrator.toCutScenes('.'),
+  audio: 'narration.mp3',
+  alignment: 'narration.alignment.json',
+};
+fs.writeFileSync(path.join(OUTPUT_DIR, 'spec.json'), JSON.stringify(spec, null, 2));
+```
+
+Flight expects a capture for each narrated scene, in the script's recorded
+order. Adjust scripts with extra screenshots or step notes so the capture and
+narration pair up. The paths in the spec are relative to the spec itself. The
+[Google capture script](google-workspace/capture.cjs) is a working example.
+
+Use the same spec to generate narration and render. The example below uses
+ElevenLabs' [speech-with-timing API](https://elevenlabs.io/docs/api-reference/text-to-speech/convert-with-timestamps)
+with `ELEVENLABS_API_KEY` loaded from your secret store. Pass the chosen voice
+ID and generate the timed audio into fresh files. Flight can also render
+existing audio with matching character timing.
+
+```bash
+capture=demos/feature-store/demo-output
+uv run --script demos/elevenlabs_voiceover.py "$capture/spec.json" \
+  --voice-id "$ELEVENLABS_VOICE_ID"
+npx --no-install flight-render-cut "$capture/spec.json" "$capture/cut"
+```
+
+Use a separate output folder for each render. A rendered cut contains the video,
+caption sidecar, numbered review frames, and a manifest. Give Eye expectations
+for the rendered frame names and the viewer-visible states, such as the
+[Google tutorial expectations](google-workspace/rendered.eye.toml).
+Fix the Flight script and regenerate the affected cut when a frame fails review.
+
 ## Review and upload a rendered video
 
 Use Flight's [rendered-cut export](https://github.com/KestrelSovereignAI/kestrel-flight#render-a-narrated-cut)
@@ -106,8 +166,9 @@ remains available for editing and release captions.
 The separate upload command uses the existing **Kestrel Demo** channel. Set up
 a Google OAuth **Desktop app** client in a project with YouTube Data API v3
 enabled, then download its client JSON. Store the client and resulting token
-files outside the repository. Authorize once in the browser with the account
-that owns Kestrel Demo:
+files outside the repository. Reuse the existing Kestrel Demo authorization if
+it is available in your private workspace. For first-time client setup,
+authorize in the browser with the account that owns Kestrel Demo:
 
 ```bash
 uv run --script demos/demo_video.py authorize \
@@ -127,8 +188,10 @@ The command checks the exact channel before upload and prints a Studio link
 after YouTube confirms Private visibility. A repeat of the same command
 rechecks the existing upload once a video ID is recorded. If YouTube never
 returns a video ID, check Studio for the first attempt before starting another.
-Release to the main Kestrel channel requires separate approval and is handled
-through that channel's release workflow.
+The review copy starts Private. When link sharing is approved, use YouTube
+Studio to change that specific Kestrel Demo video to Unlisted and share its
+watch link. The main Kestrel channel is reserved for separately approved
+releases. Use the SRT sidecar to add captions in Studio when needed.
 
 ## Writing a new vignette
 
