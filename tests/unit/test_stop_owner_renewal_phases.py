@@ -21,7 +21,6 @@ import pytest
 from kestrel_sovereign.stop import (
     DistributedInvocationRegistry,
 )
-from kestrel_sovereign.stop import invocation as invocation_module
 from kestrel_sovereign.stop.invocation import open_distributed_invocation_store
 from kestrel_sovereign.host_features.storage import stop_owner_lease_database_path
 from kestrel_sovereign.agent.invocation import InvocationSelfFencedError
@@ -39,6 +38,8 @@ from kestrel_sovereign.storage.async_database import AsyncDatabase
 from kestrel_sovereign.storage.db.sqlite import SQLiteBackend
 from tests.unit.test_distributed_stop_invocations import (
     _HEALTHY_LEASE_SECONDS,
+    _ManualClock,
+    _RenewalGate,
     _ReplicaAgent,
     _first_owner_fence,
     _open_sqlite_stop_store,
@@ -51,12 +52,15 @@ _POLL_SECONDS = 0.02
 _IN_PHASE = r"in flight for [0-9.]+ s, ([0-9.]+) s of it in {phase}\b"
 
 
-async def _registry(path):
+async def _registry(path, *, clock=None):
     # The registry's close closes the store's lease file; a failure before
     # the registry exists closes it here.
     db, store = await _open_sqlite_stop_store(path)
     registry = DistributedInvocationRegistry(
-        store, poll_seconds=_POLL_SECONDS, owner_lease_seconds=_HEALTHY_LEASE_SECONDS
+        store,
+        poll_seconds=_POLL_SECONDS,
+        owner_lease_seconds=_HEALTHY_LEASE_SECONDS,
+        clock=clock,
     )
     return db, registry
 
@@ -286,33 +290,28 @@ async def test_fence_reason_names_open_while_postgres_connects(
         await registry.close()
 
 
-class _Clock:
-    """An injected ``time`` for the registry's module: ``monotonic()`` only."""
-
-    def __init__(self, now: float):
-        self.now = now
-
-    def monotonic(self) -> float:
-        return self.now
-
-
 @pytest.mark.asyncio
 async def test_fence_line_reports_observation_gap(tmp_path, caplog, monkeypatch):
-    """A lapse the registry noticed late says how long it had not looked."""
+    """A lapse the registry noticed late says how long it had not looked.
+
+    The lease clock is the registry's ``clock`` (#4340), which its heartbeat
+    reads too. A renewal is parked at the renewal gate, so the heartbeat
+    starts no attempt while the clock moves three leases at once.
+    """
 
     caplog.set_level(logging.ERROR, logger="kestrel_sovereign.stop.invocation")
-    db, registry = await _registry(tmp_path / "observation-gap.db")
+    clock = _ManualClock()
+    db, registry = await _registry(tmp_path / "observation-gap.db", clock=clock)
+    gate = _RenewalGate(monkeypatch)
     agent = _ReplicaAgent("did:test:observation-gap")
     try:
         registry.start()
         assert await registry.register(agent, "observed-turn", 1)
-        clock = _Clock(time.monotonic())
-        with monkeypatch.context() as patched:
-            patched.setattr(invocation_module, "time", clock)
-            registry._observe_owner_heartbeat()
-            assert not registry._lease_lost
-            clock.now += 3 * _HEALTHY_LEASE_SECONDS + 0.05
-            registry._observe_owner_heartbeat()
+        await gate.close()
+        registry._observe_owner_heartbeat()
+        assert not registry._lease_lost
+        clock.advance(3 * _HEALTHY_LEASE_SECONDS + 0.05)
+        registry._observe_owner_heartbeat()
         assert registry._lease_lost
 
         message = await _first_owner_fence(caplog)
@@ -324,6 +323,7 @@ async def test_fence_line_reports_observation_gap(tmp_path, caplog, monkeypatch)
         assert gap is not None, message
         assert float(gap.group(1)) >= 3 * _HEALTHY_LEASE_SECONDS, message
     finally:
+        gate.release()
         await registry.close()
         await db.close()
 

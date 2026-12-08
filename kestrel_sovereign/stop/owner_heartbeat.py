@@ -142,8 +142,25 @@ LEASE_OVER_OUTCOMES = frozenset({LEASE_ENDED, LEASE_MISSING, LEASE_LAPSED})
 DatabaseOpener = Callable[[], AsyncContextManager[Any]]
 Renewal = Callable[[Any, str], Awaitable[Any]]
 PhaseReporter = Callable[[str], None]
-# One phase an attempt entered and when (``time.monotonic()``).
+# The clock the owner lease is judged by, in seconds (#4340).
+MonotonicClock = Callable[[], float]
+# One phase an attempt entered and when, by the heartbeat's clock.
 _PhaseMark = tuple[str, float]
+
+
+def monotonic_now(clock: MonotonicClock | None) -> float:
+    """``clock()``, or ``time.monotonic()`` read now when ``clock`` is ``None``.
+
+    The one place the Stop owner lease reads the time (#4340). The registry
+    holds one optional clock and passes it to the heartbeat it builds and to
+    every renewal's clock reading, so a lease age never compares instants
+    taken from two clocks. Production passes none, and ``time.monotonic()``
+    is looked up at each call, never bound when this module is imported. A
+    test may inject a clock it advances itself, so the time a real database
+    round trip takes adds no lease age.
+    """
+
+    return time.monotonic() if clock is None else clock()
 
 
 async def _no_schema(_database: Any) -> None:
@@ -281,8 +298,10 @@ class OwnerLeaseOver:
 class OwnerRenewal:
     """One finished renewal attempt for one owner identity.
 
-    ``started`` is ``time.monotonic()`` before the renewal issued its lease
-    statement, so it is no later than the ``renewed_at`` that statement wrote.
+    ``started`` is the heartbeat's clock (:func:`monotonic_now`) before the
+    renewal issued its lease statement, so it is no later than the
+    ``renewed_at`` that statement wrote; ``finished`` is the same clock once
+    the attempt ended.
     ``poll`` is the owner's inventory, or ``None`` when the attempt failed
     with ``failure`` (the exception's type name). ``control`` is the original
     exception when it carried execution control; the heartbeat attempts no
@@ -321,6 +340,10 @@ class OwnerHeartbeat:
     (#4280, M2), and an attempt that takes a quarter of it or more logs a
     warning naming every phase's duration. Without it, neither happens: the
     registry always passes it.
+
+    ``clock`` is the registry's clock, read through :func:`monotonic_now` for
+    every instant the heartbeat records (#4340). ``None``, as production
+    passes, reads ``time.monotonic()``.
     """
 
     def __init__(
@@ -330,6 +353,7 @@ class OwnerHeartbeat:
         *,
         interval_seconds: float,
         lease_seconds: float | None = None,
+        clock: MonotonicClock | None = None,
     ) -> None:
         if interval_seconds <= 0:
             raise ValueError("owner heartbeat interval must be positive")
@@ -339,6 +363,7 @@ class OwnerHeartbeat:
         self._renew = renew
         self._interval = float(interval_seconds)
         self._lease_seconds = None if lease_seconds is None else float(lease_seconds)
+        self._clock = clock
         self._stopping = threading.Event()
         self._thread: threading.Thread | None = None
         self._host: threading.Thread | None = None
@@ -396,7 +421,7 @@ class OwnerHeartbeat:
             self._exit_cause = None
             self._start_failure = None
             self._launches += 1
-            self._launched_at = time.monotonic()
+            self._launched_at = monotonic_now(self._clock)
         try:
             thread.start()
         except BaseException as error:
@@ -414,7 +439,7 @@ class OwnerHeartbeat:
 
     @property
     def launched_at(self) -> float | None:
-        """``time.monotonic()`` just before the newest thread was started."""
+        """The heartbeat's clock just before the newest thread was started."""
 
         with self._lock:
             return self._launched_at
@@ -499,7 +524,7 @@ class OwnerHeartbeat:
                 return
             if self._phases and self._phases[-1][0] == phase:
                 return
-            self._phases.append((phase, time.monotonic()))
+            self._phases.append((phase, monotonic_now(self._clock)))
 
     def latest(self) -> OwnerRenewal | None:
         """The most recent finished renewal attempt, of whichever owner.
@@ -717,7 +742,7 @@ class OwnerHeartbeat:
                     halted = latest is not None and latest.control is not None
                     owner_id = self._owner_id
                     # Read before any statement is issued (#4280, M1).
-                    started = time.monotonic()
+                    started = monotonic_now(self._clock)
                     # An identity whose lease is over gets nothing further;
                     # the thread waits for the next identity (#4280).
                     over = owner_id in self._over
@@ -806,7 +831,7 @@ class OwnerHeartbeat:
                                 "owner lease again"
                             )
                         failing = False
-                    finished = time.monotonic()
+                    finished = monotonic_now(self._clock)
                     with self._lock:
                         renewal = OwnerRenewal(
                             owner_id,
@@ -855,7 +880,7 @@ class OwnerHeartbeat:
 
         with self._lock:
             renewal = OwnerRenewal(
-                owner_id, started, time.monotonic(), None, None, over=over
+                owner_id, started, monotonic_now(self._clock), None, None, over=over
             )
             self._latest = renewal
             self._over[owner_id] = renewal
@@ -975,10 +1000,12 @@ __all__ = [
     "PHASE_WRITE",
     "RENEWAL_PHASES",
     "HeartbeatDatabases",
+    "MonotonicClock",
     "OwnerHeartbeat",
     "OwnerLeaseOver",
     "OwnerRenewal",
     "PhaseReporter",
     "heartbeat_database_opener",
     "independent_database_opener",
+    "monotonic_now",
 ]

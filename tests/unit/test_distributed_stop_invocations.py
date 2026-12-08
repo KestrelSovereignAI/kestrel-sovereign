@@ -62,6 +62,71 @@ _HEALTHY_LEASE_SECONDS = 0.5
 _PAST_HEALTHY_LEASE_SECONDS = _HEALTHY_LEASE_SECONDS + 0.1
 
 
+class _ManualClock:
+    """A Stop owner lease clock that moves only when the test advances it (#4340).
+
+    Pass it as ``clock=`` to a ``DistributedInvocationRegistry``. The registry
+    reads every lease age by it and passes it to its heartbeat and to every
+    renewal's clock reading, so a real database round trip, however slow,
+    adds no lease age: a renewal whose commit takes a lease still began and
+    finished at the instant the test last set. The heartbeat reads it on its
+    own thread, so every read and advance holds one lock.
+
+    It starts far from ``time.monotonic()``, so an instant read from the
+    real clock compared with one read from this one gives an age of about a
+    billion seconds, never a plausible lease age. The event loop's own time
+    stays real, and so does every sleep and ``wait_for``.
+
+    Two registry waits end by this clock, not the loop's, so a clock that
+    stands still never ends them. A test that reaches either must advance
+    the clock, or it waits until pytest's timeout:
+
+    - an admission waiting for a heartbeat thread that has not renewed the
+      owner (``_require_renewing_heartbeat``), refused one lease after the
+      thread's start (``_newest_restart_failure``);
+    - the re-establishment of ownership after a fence
+      (``_reacquire_owner_lease``), given up one lease after it began.
+
+    A clock that stands still also makes instants equal, and equal instants
+    lose the "began after" order two checks rely on. A generation counts as
+    lost only when a renewal that did not find it began strictly after its
+    admission (``admitted_at < renewal.started``), so while the clock stands
+    still a lost generation is not detected. A renewal counts as the newest
+    thread's when it began at or after that thread's launch
+    (``renewed_since_launch``), so a renewal by an earlier thread at the same
+    instant counts as the newest thread's. A test that relies on either order
+    advances the clock between the two instants.
+    """
+
+    START = 1_000_000_000.0
+
+    def __init__(self, start: float = START):
+        self._lock = threading.Lock()
+        self._now = float(start)
+
+    def __call__(self) -> float:
+        with self._lock:
+            return self._now
+
+    def advance(self, seconds: float) -> float:
+        """Move the clock ``seconds`` forward; return the new instant."""
+
+        if seconds < 0:
+            raise ValueError("a monotonic clock never moves back")
+        with self._lock:
+            self._now += seconds
+            return self._now
+
+    def move_to(self, instant: float) -> float:
+        """Move the clock to exactly ``instant``, never back; return it."""
+
+        with self._lock:
+            if instant < self._now:
+                raise ValueError("a monotonic clock never moves back")
+            self._now = float(instant)
+            return self._now
+
+
 def _patch_heartbeat_renewal(monkeypatch, replacement):
     """Route every owner heartbeat's renewal through ``replacement``.
 
@@ -925,6 +990,20 @@ async def test_owner_that_cannot_renew_self_fences_and_refuses_new_work(
         await replica_b.close()
         await first_db.close()
         await second_db.close()
+
+
+def _spin_until(predicate, *, cause, timeout: float = 10.0) -> None:
+    """Wait for ``predicate()`` while keeping the event loop blocked.
+
+    For a test that stalls the loop on purpose: it never yields, so nothing
+    on the loop runs meanwhile. On timeout it fails with ``cause()``.
+    """
+
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError(cause())
+        time.sleep(0.002)
 
 
 async def _wait_for(predicate, *, timeout: float = 10.0, cause=None) -> None:
