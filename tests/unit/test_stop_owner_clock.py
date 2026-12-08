@@ -557,7 +557,13 @@ async def test_a_renewal_that_changed_no_row_reads_the_one_injected_clock(
     assert over.clock.monotonic == moved == clock(), over.clock
     reason = registry.fences[0][1]
     assert reason.startswith("owner lease was declared ended"), reason
-    gaps = re.search(_DECLINED_GAPS + "$", reason)
+    # Only the monotonic side is injected; the wall gap is the database's real
+    # clock. A real stall of a second or more between the two renewals (a slow
+    # commit, a GC pause on a CI runner) therefore moves the wall gap past the
+    # frozen monotonic gap by the discontinuity threshold, and the reason gains
+    # ": clock discontinuity". That suffix is about the wall clock, not about
+    # which clock the monotonic reading came from, so it is allowed here.
+    gaps = re.search(_DECLINED_GAPS + r"(?:: clock discontinuity)?$", reason)
     assert gaps is not None, reason
     assert float(gaps.group(2)) == 0.0, reason
 
