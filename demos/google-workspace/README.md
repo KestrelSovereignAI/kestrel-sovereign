@@ -2,7 +2,7 @@
 
 This example records the steps a viewer follows to connect Google Drive to
 Kestrel. The Flight script captures the Console and records the narration in the
-same order. [Watch the Kestrel Demo tutorial](https://youtu.be/ITFHNsnkEVY).
+same order.
 
 ## Prepare the demo Console
 
