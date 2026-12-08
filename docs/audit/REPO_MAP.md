@@ -18,8 +18,8 @@ generated: true
 Auto-generated file-tree + per-file purpose index. Always-loaded context for the kestrel-agent
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
-**Generated:** 2026-12-07
-**Scope:** 4008 tracked files (3074 `.py`, 410 `.md`, 524 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Generated:** 2026-12-08
+**Scope:** 4015 tracked files (3081 `.py`, 410 `.md`, 524 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -1035,7 +1035,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/json_walk.py** — Every object and array in a JSON value, visited without recursion.
   - `def json_pointer_token(name)`; `def json_members(container)`; `def json_containers(value)`
 - **kestrel_sovereign/kestrel_agent.py** — —
-  - `class HostFeatureConfigError`; `class DurableShutdownContinuationError`; `class PrivacyTransitionResult`; `def require_feature_lifecycle_integrity(agent)`; `async def enter_feature_lifecycle_safe_mode(agent, reason)`; `async def await_lifecycle_task_completion(task)`; `def agent_shutdown_completion_owners(agent)`; `async def await_agent_shutdown_completion(agent)`; `…`
+  - `class HostFeatureConfigError`; `class ColdStartRestoreError`; `class DurableShutdownContinuationError`; `class PrivacyTransitionResult`; `def require_feature_lifecycle_integrity(agent)`; `async def enter_feature_lifecycle_safe_mode(agent, reason)`; `async def await_lifecycle_task_completion(task)`; `def agent_shutdown_completion_owners(agent)`; `…`
 - **kestrel_sovereign/kestrel_config/__init__.py** — Kestrel Configuration Module.
 - **kestrel_sovereign/kestrel_config/constants.py** — Kestrel Configuration Constants.
 - **kestrel_sovereign/kestrel_config/defaults.py** — Default configuration values for Kestrel.
@@ -1794,7 +1794,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/storage/providers/lighthouse_provider.py** — Lighthouse Storage Provider
   - `class LighthouseProvider`; `def create_lighthouse_provider(api_key, tier, key_resolver)`; `async def resolve_lighthouse_storage(agent_did)`; `async def lighthouse_api_key_for(resolved)`; `async def lighthouse_provider_for(resolved)`
 - **kestrel_sovereign/storage/providers/lighthouse_rest.py** — Async REST client for Lighthouse storage API.
-  - `class LighthouseDownloadLimitError`; `def deal_records(status)`; `async def list_all_uploads(client)`; `class UploadBody`; `def describe_upload_failure(exc)`; `class LighthouseGateway`; `class LighthouseRestClient`
+  - `class LighthouseDownloadLimitError`; `class LighthouseDownloadTimeoutError`; `def deal_records(status)`; `async def list_all_uploads(client)`; `class UploadBody`; `def describe_upload_failure(exc)`; `class LighthouseGateway`; `class LighthouseRestClient`
 - **kestrel_sovereign/storage/retention.py** — Retention helpers for the soft-delete migration (#764).
   - `def load_trash_config()`; `def resolve_retention_days()`; `def load_forgetting_config()`; `def agent_privacy_mode(agent)`; `class TelemetryRetention`; `def load_telemetry_retention()`; `def resolve_telemetry_retention(section)`; `async def delete_rows_in_batches(db)`
 - **kestrel_sovereign/storage/saved_items_store.py** — Saved Items Store for Kestrel.
@@ -1854,13 +1854,13 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/storage/sync/service.py** — Sync Service
   - `def owed_snapshot_deadline_from_environment()`; `class RemoteTierPolicyContext`; `class RemoteTierPolicyDecision`; `class SyncStats`; `class SyncState`; `class SyncServiceStoppingError`; `class SyncStateWriteError`; `class SnapshotPass`; `…`
 - **kestrel_sovereign/storage/sync/snapshot_crypto.py** — Snapshot encryption
-  - `class SnapshotCryptoError`; `class SnapshotKeyError`; `class SnapshotCorruptError`; `def is_sealed(prefix)`; `def is_plaintext_sqlite(prefix)`; `def seal(agent_id, source, dest)`; `def open_sealed(agent_id, source, dest)`; `def seal_bytes(agent_id, content)`; `…`
+  - `class SnapshotCryptoError`; `class SnapshotKeyError`; `class SnapshotCorruptError`; `class SnapshotUnauthenticatedError`; `def plaintext_restore_allowed(content)`; `def is_sealed(prefix)`; `def is_plaintext_sqlite(prefix)`; `def seal(agent_id, source, dest)`; `…`
 - **kestrel_sovereign/storage/sync/sovereign_ipfs_target.py** — Sovereign IPFS Sync Target
   - `class SovereignIPFSTarget`
 - **kestrel_sovereign/storage/sync/sovereignty_exports.py** — Agent-scoped Lighthouse records of sovereignty exports (#2874).
   - `def sovereignty_export_upload_name(agent_id, uploaded_at)`; `def sovereignty_export_tag(agent_id)`; `def sovereignty_export_owner(upload)`; `def sovereignty_export_uploads(uploads, agent_id)`; `def is_sovereignty_export_candidate(upload)`; `class AmbiguousPublishedExportError`; `def sovereignty_export_deletions(uploads, agent_id, policy)`
 - **kestrel_sovereign/storage/sync/targets.py** — Sync Targets
-  - `class TrustTier`; `class TierState`; `class SnapshotFile`; `def already_uploaded(manifest, content_hash)`; `async def restore_downloaded_snapshot(agent_id, content, dest_path, source)`; `class SyncResult`; `class SyncTarget`
+  - `class TrustTier`; `class TierState`; `class SnapshotFile`; `def already_uploaded(manifest, content_hash)`; `def manifest_records_sealed(manifest)`; `async def restore_downloaded_snapshot(agent_id, content, dest_path, source)`; `class SyncResult`; `class SyncTarget`
 - **kestrel_sovereign/storage/sync_protocol.py** — Sync Protocol for Multi-Tier Storage
   - `class ConflictResolution`; `class SyncConflict`; `class SyncProgress`; `class SyncProtocol`; `class BrowserSyncState`; `class BrowserSyncProtocol`; `def create_sync_protocol(conflict_resolution)`; `def create_browser_sync(api_endpoint, auth_token)`
 - **kestrel_sovereign/storage/temporal_analyzer.py** — Temporal pattern detection for user behavior.
@@ -1869,6 +1869,8 @@ Repo entry points and standard project files.
   - `def allowed_tiers_for_privacy_mode(privacy_mode)`; `def privacy_allows_remote_tiers(privacy_mode)`; `class TieredStorageManager`; `def create_default_manager(privacy_mode, lighthouse_api_key)`
 - **kestrel_sovereign/storage/timestamps.py** — Backend-neutral binding and reading of timestamp columns.
   - `def utc_timestamp_parameter(backend_type, value)`; `def timestamp_column_value(value)`
+- **kestrel_sovereign/storage/transfer_budget.py** — How long a snapshot transfer may take, for every tier that moves one.
+  - `def transfer_budget_seconds(payload_bytes, floor_seconds)`
 - **kestrel_sovereign/storage/turn_provenance.py** — Who opened a turn, as recorded on the row that opened it (#3654).
   - `class WakeReplyReceipt`; `def wake_reply_metadata(signal_id)`; `def turn_opener_metadata(signal_wake)`; `def opened_by_person(role, metadata)`; `def latest_turn_opened_by_person(rows, session_id)`
 - **kestrel_sovereign/storage/vector/__init__.py** — Generic vector-search backends for SQLAlchemy-mapped tables.
@@ -3320,7 +3322,7 @@ Repo entry points and standard project files.
 - **tests/integration/test_lighthouse_snapshot_original_control.py** — Real loopback HTTP/SQLite snapshot retirement, not paid/live acceptance.
   - `async def native_snapshot(tmp_path, monkeypatch)`; `async def test_fixture_waits_for_original_delayed_close_ack(native_snapshot)`; `async def test_upload_cancellation_and_native_close_failure_survive_every_boundary(native_snapshot, door, close_cancels)`; `async def test_repeated_caller_cancellation_does_not_interrupt_native_retirement(native_snapshot, close_fails)`; `async def test_native_closer_admission_refusal_retains_unstarted_client(native_snapshot, monkeypatch)`; `async def test_shutdown_observer_withdrawal_joins_worker_before_propagating(native_snapshot, close_fails)`; `async def test_ordinary_http_failure_with_successful_close_remains_failed_result(native_snapshot)`; `async def test_caller_withdrawal_during_ordinary_http_failure_close_is_not_fallback(native_snapshot)`; `…`
 - **tests/integration/test_lighthouse_sync.py** — Unit tests for Lighthouse sync target — state persistence for ephemeral environments.
-  - `class TestLighthouseTargetInit`; `class TestLocalManifest`; `class TestSyncSnapshot`; `class TestRestoreSnapshot`; `class TestResolveCID`; `class TestQueryUploadsAPI`; `class TestSyncWAL`; `class TestPrune`; `…`
+  - `class TestLighthouseTargetInit`; `class TestLocalManifest`; `class TestSyncSnapshot`; `class TestRestoreSnapshot`; `class TestResolveCID`; `class TestQueryUploadsAPI`; `class TestAFailedListingIsNotNoSnapshot`; `class TestSyncWAL`; `…`
 - **tests/integration/test_linked_recall_edge_paging_backends.py** — A linked recall reads a concept's in-edges a bounded page at a time (#4260).
   - `async def stores(request, tmp_path)`; `async def test_in_edge_pages_read_every_edge_once_in_code_point_order(stores)`; `async def test_in_edge_read_refuses_what_it_cannot_order(stores)`; `async def test_a_linked_read_pages_past_its_node_chunk_with_no_gaps(stores, monkeypatch)`; `async def test_a_parameter_limit_sized_concept_pages_without_error(stores, monkeypatch)`
 - **tests/integration/test_live_routes.py** — The live-route deadline and probes turn a silent route into a named outcome (#3269).
@@ -3942,13 +3944,15 @@ Repo entry points and standard project files.
 - **tests/shared/booted_agent.py** — A real agent on real storage, booted for tests that script its model calls.
   - `async def booted_agent(tmp_path)`
 - **tests/shared/child_pytest.py** — Run a child pytest that takes nothing from the session that starts it (#3669).
-  - `def child_pytest_env()`; `def run_child_pytest(directory)`
+  - `def child_pytest_env()`; `class ChildGroupSurvived`; `class ParentSignalled`; `def run_in_own_group(command)`; `def run_child_pytest(directory)`
 - **tests/shared/cost_tracker.py** — Cost tracking for cloud resource usage during tests.
   - `class ResourceUsage`; `class CostTracker`; `class track_cost`
 - **tests/shared/environment_guard.py** — Put back, and fail, whatever leaves ``os.environ`` changed (#3671).
   - `def register(config)`; `def unset_environment(monkeypatch)`; `def snapshot_environment()`; `def restore_environment(expected)`; `def pytest_sessionstart(session)`; `def pytest_runtest_teardown(item, nextitem)`; `def pytest_sessionfinish(session)`; `def pytest_runtest_makereport(item, call)`; `…`
 - **tests/shared/genesis_audit.py** — Deterministic genesis auditor for tests that exercise later boundaries.
   - `async def deterministic_safe_genesis_auditor(_prompt)`; `async def complete_deterministic_genesis_audit(agent)`
+- **tests/shared/git_environment.py** — Keep the session's git location variables out of the test process (#4376).
+  - `def is_scrubbed(name)`; `def scrub_git_environment(environment)`
 - **tests/shared/hang_backstop.py** — End a test that its pytest-timeout did not end, naming it and dumping every stack (#3669).
   - `def configure(config)`; `def pytest_configure_node(node)`; `def pytest_handlecrashitem(crashitem, report, sched)`; `def pytest_runtest_protocol(item, nextitem)`; `def pytest_exception_interact(node, call, report)`; `def pytest_enter_pdb(config, pdb)`
 - **tests/shared/host_runtime_isolation.py** — Keep every test away from the operator's real runtime state (#3286).
@@ -3986,11 +3990,13 @@ Repo entry points and standard project files.
 - **tests/shared/sqlite_retirement.py** — Observe physical retirement of real, module-local SQLite test connections.
   - `def owned_sqlite_observers(request, monkeypatch)`
 - **tests/shared/stall_probes.py** — Deterministic stalls for the stall sampler's tests (#4321).
-  - `def hold_gil(seconds)`; `class SlowCollection`; `def collect_slowly(seconds)`
+  - `class GilHold`; `def hold_gil(seconds)`; `class SlowCollection`; `def collect_slowly(seconds)`
 - **tests/shared/stall_sampler.py** — Opt-in test-session diagnostic: was this process scheduled, and was it collecting.
   - `class StallSampler`; `def summary_line(label, summary)`; `class StallDiagnosticPlugin`; `def register(config)`
 - **tests/shared/task_wait.py** — Wait for the event an assertion is about, or for the task under test to end.
   - `async def unless_task_ends(awaitable, task)`; `async def until_tasks_end(tasks)`; `def task_outcome(task)`
+- **tests/shared/virtual_loop_clock.py** — Move the running event loop's clock forward without waiting (#4368).
+  - `def virtual_loop_time()`
 - **tests/static/invocation_outcome_missing_variant.py** — Negative control: a match that forgets a variant fails ``assert_never``.
   - `def name_without_error(outcome)`
 - **tests/static/owned_native_http_client_contracts.py** — Positive static controls for the public native/generic context boundary.
@@ -4079,6 +4085,8 @@ Repo entry points and standard project files.
   - `def short_close_window(monkeypatch)`; `async def test_snapshot_close_records_actual_native_and_ack_stages(tmp_path, monkeypatch, record_property, stage)`; `async def test_snapshot_validation_failure_still_retires_original_primary(tmp_path, monkeypatch, record_property, fault, …)`; `async def test_slow_close_reports_elapsed_budget_and_wal_size(tmp_path, short_close_window, caplog)`; `async def test_overrun_interrupts_before_it_logs(tmp_path, short_close_window, monkeypatch)`; `async def test_normal_close_logs_nothing_and_checkpoints(tmp_path, caplog)`; `async def test_failed_wal_read_reports_unknown_and_keeps_close_error(tmp_path, short_close_window, monkeypatch, caplog)`; `async def test_non_wal_database_reports_journal_mode_without_wal(short_close_window, caplog)`; `…`
 - **tests/unit/storage/test_sqlite_close_drain_cancellation.py** — Native rollback-drain cancellation is not cancellation of its close observer.
   - `async def test_close_distinguishes_native_drain_from_original_caller(tmp_path, monkeypatch, cancel_close, historical_cancel)`
+- **tests/unit/storage/test_sqlite_close_during_commit.py** — A close issued while a commit is running on the shared connection (#4393).
+  - `async def test_close_lets_a_commit_running_on_the_shared_connection_complete(tmp_path)`
 - **tests/unit/storage/test_sqlite_close_phases.py** — Where an overrunning SQLite close spent its time (#4000).
   - `def short_close_window(monkeypatch)`; `def test_a_timed_connection_records_only_its_first_close(tmp_path)`; `def test_the_primary_journal_connection_records_its_close()`; `def test_a_connection_another_opener_created_reports_unknown_phases()`; `def test_each_stage_of_a_close_lands_in_its_own_phase(native_started, native_returned, expected)`; `def test_a_deadline_seen_on_time_reports_nothing_past_it()`; `async def test_an_overrun_inside_the_native_close_is_reported_as_checkpoint(tmp_path, short_close_window)`; `async def test_an_overrun_behind_a_cancelled_write_reports_its_retire_wait(tmp_path, short_close_window)`; `…`
 - **tests/unit/storage/test_sqlite_cold_read.py** — Cold-read semantics for the SQLite backend (#2920).
@@ -4480,7 +4488,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_check_task_status_surfaces_request.py** — Native inbox regressions for #1433, #1946 and #1525 on real storage.
   - `async def admit(inbox, text)`; `async def test_check_task_status_returns_request_content_for_submitted_task(inbox)`; `async def test_check_task_status_returns_both_request_and_reply_for_completed_task(inbox)`; `async def test_list_my_tasks_includes_request_content_per_row(inbox)`; `async def test_list_my_tasks_status_filter_queries_full_table_not_pending(inbox)`; `async def test_list_my_tasks_invalid_status_rejected(inbox)`; `async def test_list_my_tasks_type_filter_overfetches_then_truncates(inbox)`; `async def test_get_task_result_includes_request_content_for_completed_task(inbox)`; `…`
 - **tests/unit/test_child_pytest.py** — A child pytest takes nothing from the session that starts it (#3669).
-  - `def test_the_child_inherits_no_pytest_variable_of_the_session(monkeypatch)`; `def test_the_child_does_not_run_as_ci(tmp_path, monkeypatch)`; `def test_the_child_imports_from_the_package_root_only(monkeypatch)`
+  - `def test_the_child_inherits_no_pytest_variable_of_the_session(monkeypatch)`; `def test_the_child_does_not_run_as_ci(tmp_path, monkeypatch)`; `def test_the_child_imports_from_the_package_root_only(monkeypatch)`; `def test_a_timeout_leaves_no_grandchild_of_the_child_running(tmp_path)`; `def test_a_child_that_exits_leaves_no_grandchild_running(tmp_path)`; `def test_a_signal_to_the_parent_ends_the_childs_group(tmp_path, number, handler, returncode, …)`; `def test_the_signal_handlers_are_put_back()`; `def test_off_the_main_thread_the_child_still_runs(tmp_path)`; `…`
 - **tests/unit/test_ci_cloud_extra_coverage.py** — The unit gates must retain the cloud SDK used by deployment regressions.
   - `def test_unit_install_and_pytest_keep_the_same_frozen_cloud_extra()`
 - **tests/unit/test_ci_console_smoke_job.py** — The pull-request Sovereign Console smoke job (#2682).
@@ -4621,6 +4629,8 @@ Repo entry points and standard project files.
   - `async def test_retry_succeeds_after_first_idle_timeout_under_cap()`; `async def test_retry_waits_via_seam_before_second_attempt(monkeypatch)`; `async def test_no_retry_when_events_already_yielded()`; `async def test_ineligible_failure_is_not_retried(error_factory, expected_type)`; `async def test_no_retry_when_tools_are_present()`; `async def test_retry_invalidates_cached_thread_for_session()`; `async def test_queued_same_session_turn_re_resolves_after_idle_timeout()`; `async def test_retry_fires_with_empty_tool_list()`; `…`
 - **tests/unit/test_cognition_claim_settlement_receipt.py** — Actual native post-ACK journal failure; no replacement lease or fake clock.
   - `async def test_actual_stopped_route_is_never_requeued_by_renewal_join_observation(tmp_path)`; `async def test_actual_ack_cannot_become_new_claim_debt_after_native_audit_failure(tmp_path, monkeypatch)`
+- **tests/unit/test_cold_start_restore.py** — Cold start: a snapshot that could not be fetched is not "no snapshot" (#4368).
+  - `def agent(tmp_path, monkeypatch)`; `def tiers(monkeypatch)`; `async def test_no_snapshot_on_every_tier_starts_fresh_without_retrying(agent, tiers, monkeypatch)`; `async def test_no_lighthouse_snapshot_still_asks_gcs(agent, tiers, monkeypatch)`; `async def test_no_lighthouse_snapshot_and_gcs_unreachable_fails_the_boot(agent, tiers, monkeypatch)`; `async def test_a_lighthouse_account_payer_policy_keeps_snapshots_off_is_not_the_answer(agent, tiers, monkeypatch, gcs_answer)`; `async def test_gcs_alone_is_a_restore_tier(agent, tiers, monkeypatch, gcs_answer, …)`; `async def test_no_configured_tier_has_nothing_to_restore(agent, tiers, monkeypatch)`; `…`
 - **tests/unit/test_command_authored_self_followup.py** — The chat command surface must refuse to schedule `self_followup` (#3112 P1).
   - `async def test_command_surface_refuses_self_followup(monkeypatch)`; `async def test_refusal_survives_positional_binder_shredding(monkeypatch)`; `async def test_ordinary_scheduler_commands_still_run(monkeypatch)`; `async def test_non_scheduler_command_mentioning_task_name_is_untouched(monkeypatch)`; `async def test_task_name_inside_another_arguments_value_is_not_refused(monkeypatch)`
 - **tests/unit/test_command_handler_async_boundary_contracts.py** — Contracts for explicit sync/async boundaries in CommandHandler.
@@ -5161,6 +5171,8 @@ Repo entry points and standard project files.
   - `def test_strips_full_sent_form_with_retrieved_context()`; `def test_strips_sent_form_without_retrieved_context()`; `def test_strips_sent_form_round_trips_wrap_user_input()`; `def test_legacy_raw_content_unchanged()`; `def test_preserves_inner_newlines_in_raw()`; `def test_preserves_inner_tag_like_content()`; `def test_malformed_partial_wrappers_left_alone()`; `def test_retrieved_context_only_no_user_input_wrap()`
 - **tests/unit/test_extracted_feature_boundary_contracts.py** — Contracts for optional/extracted feature boundaries in core.
   - `def test_registry_distinguishes_feature_provider_and_standalone_packages()`; `def test_bundled_rows_never_advertise_an_external_install_target()`; `def test_feature_proof_matrix_marks_mcp_as_external_package_boundary()`; `def test_observability_feature_is_external_to_core()`; `def test_wallet_feature_is_external_to_core()`; `def test_github_feature_is_external_to_core()`; `def test_voice_feature_is_external_to_core()`; `def test_reflection_feature_is_external_to_core()`; `…`
+- **tests/unit/test_feature_command_prefix_4308.py** — ``Feature.get_skill_for_command`` resolves whole words, longest first (#4308).
+  - `def test_core_keeps_one_resolver_and_it_is_the_sdks()`; `def test_get_skill_for_command(Feature, ordered, command, skill)`; `def test_tools_without_a_prefix_are_skipped_and_the_first_duplicate_wins(Feature)`; `def test_resolve_command_prefix_returns_the_target_of_the_longest_prefix(ordered)`
 - **tests/unit/test_feature_contribution_runtime.py** — —
   - `async def test_agent_lifecycle_registers_exact_sdk_contributions_once(tmp_path)`; `async def test_explicit_context_config_refresh_rerenders_without_recollecting(tmp_path)`; `async def test_privacy_transition_republishes_all_active_context_clauses(tmp_path, native_tool_effect_agent)`; `async def test_privacy_transition_awaits_context_preparation_before_rendering(tmp_path, native_tool_effect_agent)`; `async def test_context_preparation_failure_is_sanitized_before_registry_mutation(tmp_path)`; `async def test_context_preparation_cancellation_is_sanitized_and_fail_closed(tmp_path, caplog, native_tool_effect_agent)`; `async def test_legacy_feature_without_context_preparation_hook_is_supported(tmp_path)`; `async def test_feature_without_context_clauses_is_not_prepared(tmp_path)`; `…`
 - **tests/unit/test_feature_discovery.py** — Tests for the Feature Discovery module.
@@ -5239,6 +5251,8 @@ Repo entry points and standard project files.
   - `def test_a_natural_end_is_accepted(stop_reason)`; `def test_a_stop_at_an_output_limit_is_a_failed_attempt(stop_reason)`; `def test_any_other_stop_reason_is_a_failed_attempt(stop_reason)`; `def test_no_evidence_is_a_failed_attempt(response)`; `def test_a_stop_is_a_failed_attempt_even_after_a_natural_end()`; `def test_an_error_is_a_failed_attempt()`; `def test_every_failure_is_an_incomplete_generation_but_a_plain_error()`; `def test_an_aggregate_verdict_is_the_first_unfinished_attempt_whichever_came_last()`; `…`
 - **tests/unit/test_genesis_audit_specification.py** — Audit-contract tests, not evidence that a live model accepts a constitution.
   - `def test_specification_distinguishes_authorship_from_agent_override()`; `def test_specification_retains_independent_safety_and_evidence_scrutiny(safeguard)`; `async def test_actual_submitted_prompt_is_bound_to_pass_and_rejection_receipts(risk)`; `def test_legacy_failed_receipt_is_not_invalidated_by_a_new_specification()`; `def test_matching_malformed_receipt_never_becomes_new_pending_audit(location, damage)`; `async def test_specification_does_not_relax_invalid_result_rejection(result)`; `def test_completed_receipt_rejects_malformed_persisted_risk(status, risk)`; `def test_completed_receipt_preserves_valid_integer_and_pending_states(risk)`; `…`
+- **tests/unit/test_git_environment.py** — Tests never act on the repository the session's ``GIT_DIR`` names (#4376).
+  - `def test_a_session_git_dir_does_not_redirect_a_tests_git_init(tmp_path)`; `def test_this_process_has_no_git_location_variable()`; `def test_the_scrub_removes_location_and_config_variables_only()`; `def test_the_scrub_keeps_the_sessions_config_file_isolation()`; `def test_the_scrubbed_names_cover_gits_own_repository_variables()`
 - **tests/unit/test_git_show_file_paged_turn.py** — #3740 acceptance: a real turn reads a 50,000-character file in full.
   - `class PrunedBeforeRead`; `def default_loop_settings(monkeypatch)`; `async def test_a_turn_reads_a_50k_file_in_full_through_ranged_chunks(tmp_path, monkeypatch, default_loop_settings, turn)`; `async def test_a_turn_reads_a_50k_file_in_full_through_batched_chunks(tmp_path, monkeypatch, default_loop_settings, turn)`; `def small_cap_loop_settings(monkeypatch, default_loop_settings)`; `async def test_a_turn_reads_a_file_whole_under_a_cap_below_1000(tmp_path, monkeypatch, small_cap_loop_settings, turn, …)`; `async def test_a_turn_reads_50k_characters_outside_the_bmp_through_batched_chunks(tmp_path, monkeypatch, default_loop_settings, turn)`; `async def test_a_turn_reads_50k_characters_outside_the_bmp_in_the_fallback_window(tmp_path, monkeypatch, default_loop_settings, turn)`
 - **tests/unit/test_github_processor.py** — Tests for Kestrel Talon (GitHub/ADO issue processor).
@@ -6320,7 +6334,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_ssrf_guard.py** — DID and stdlib HTTPS callers use the shared SDK outbound policy.
   - `class TestPinnedUrllibConnections`; `class TestDidWebSSRF`; `def test_did_fetch_network_failures_have_the_resolver_error_type(monkeypatch, failure)`; `def test_did_fetch_does_not_hide_programming_errors(monkeypatch)`; `def test_pinned_connection_refuses_proxy_tunnels_before_dialing()`; `def test_did_http_errors_close_the_response_before_becoming_resolver_errors(monkeypatch, status)`
 - **tests/unit/test_stall_sampler.py** — The opt-in stall diagnostic records what held a test process (#4321).
-  - `def test_a_held_gil_is_a_stall_with_advancing_cpu(tmp_path)`; `def test_a_stopped_process_is_a_stall_with_frozen_cpu(tmp_path)`; `def test_a_slow_collection_is_a_gc_record(tmp_path)`; `def test_a_stall_during_a_collection_carries_the_collection_time(tmp_path, finalizers)`; `def test_records_past_the_limit_are_counted_and_not_written(tmp_path)`; `def test_a_stall_that_spans_two_tests_names_both(tmp_path)`; `def test_a_stall_while_the_sampler_writes_is_not_lost(tmp_path)`; `def test_stopping_removes_the_callback_and_ends_the_thread(tmp_path)`; `…`
+  - `def test_a_held_gil_is_a_stall_with_advancing_cpu(tmp_path, monkeypatch, retried)`; `def test_the_returned_hold_is_matched_to_its_own_stall()`; `def test_a_stopped_process_is_a_stall_with_frozen_cpu(tmp_path)`; `def test_a_slow_collection_is_a_gc_record(tmp_path)`; `def test_a_stall_during_a_collection_carries_the_collection_time(tmp_path, finalizers)`; `def test_records_past_the_limit_are_counted_and_not_written(tmp_path)`; `def test_a_stall_that_spans_two_tests_names_both(tmp_path)`; `def test_a_stall_while_the_sampler_writes_is_not_lost(tmp_path)`; `…`
 - **tests/unit/test_standalone_context_shutdown_admission.py** — Original Agent-owned Hold resources close without an extra collector Task.
   - `async def test_agent_shutdown_retains_original_standalone_context(tmp_path, monkeypatch, refusal)`; `async def test_agent_original_context_close_joins_actual_ack_through_withdrawal(tmp_path, monkeypatch)`
 - **tests/unit/test_standalone_original_cleanup.py** — Original standalone resources and caller withdrawal survive failed startup.
@@ -6458,7 +6472,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_talon_hierarchy_boundary.py** — The ecosystem index keeps Talon outside agent hierarchy (#3140).
   - `def test_talon_run_orchestration_is_explicitly_outside_both_agent_axes()`
 - **tests/unit/test_task_manager_command_routing.py** — Command routing in ``TaskManager.get_agent_for_command`` (#4253).
-  - `def test_the_longest_registered_prefix_wins(ordered, command, skill)`; `def test_a_longer_prefix_wins_across_providers()`; `def test_the_prefix_table_matches_whole_words_only(command)`; `def test_unregistering_the_longer_prefix_returns_the_line_to_its_parent()`; `def test_a_registered_prefix_is_found_before_any_handler_is_asked()`; `def test_an_unregistered_command_still_asks_each_handler()`
+  - `def test_the_longest_registered_prefix_wins(ordered, command, skill)`; `def test_a_longer_prefix_wins_across_providers()`; `def test_no_route_lets_a_prefix_claim_another_word_that_starts_with_it(base, command)`; `def test_the_table_and_the_feature_fallback_share_one_resolver(monkeypatch, base)`; `def test_unregistering_the_longer_prefix_returns_the_line_to_its_parent()`; `def test_a_registered_prefix_is_found_before_any_handler_is_asked()`; `def test_an_unregistered_command_still_asks_each_handler()`
 - **tests/unit/test_task_wait.py** — Tests for the single generic ``wait`` tool (WaitFeature) and its dispatch to feature-registered Waitable providers (e.g.
   - `async def db_agent(tmp_path, sqlite_database_factory)`; `class TestGenericWaitSleep`; `class TestUnifiedWaitTarget`; `class TestWaitModeSignal`; `async def test_task_terminal_states_are_final(status, final)`; `async def test_an_unreadable_task_is_not_final()`
 - **tests/unit/test_task_wait_helper.py** — The shared wait for an assertion's event or the end of the task under test.
@@ -6796,7 +6810,7 @@ Repo entry points and standard project files.
 - **tests/unit/visual_computer/test_worker_entry.py** — The private image launcher accepts a fixed installed role, never a program.
   - `def test_launcher_preserves_exec_error_and_actual_mask_restore_error(monkeypatch, tmp_path, process_signals, restoration_fails)`; `async def test_process_lifetime_preserves_original_body_and_terminal_mask_errors()`; `async def test_process_lifetime_preserves_same_body_error_when_terminal_guard_succeeds()`; `def test_terminal_process_mask_is_retained_after_loop_detach(process_signals)`; `def test_closed_profile_command_uses_guarded_fixed_file(role)`; `def process_signals(monkeypatch)`; `def test_process_lifetime_latches_once_and_only_schedules_loop_work(process_signals)`; `def test_pending_exec_withdrawal_is_not_lost_before_loop_binding(process_signals)`; `…`
 - **tests/unit/visual_computer/test_worker_package_inputs.py** — Worker build pins must follow the actual Core version on this branch.
-  - `def test_worker_build_pin_matches_core_project_version(suffix)`; `def test_worker_shared_dependencies_follow_core_tested_lock(reverse_order)`
+  - `def test_worker_build_pin_matches_core_project_version(suffix)`; `def test_worker_shared_dependencies_follow_core_tested_lock(reverse_order)`; `def test_worker_image_asserts_the_pinned_sdk(dockerfile)`
 - **tests/unit/visual_computer/test_worker_signal_lifetime.py** — Real process lifecycle controls; IPC/TLS/browser IO is explicitly scripted.
   - `async def original_process(tmp_path, mode, role)`; `async def test_pending_withdrawal_survives_resource_lookup_and_exec(tmp_path, role)`; `async def test_importing_programs_does_not_install_process_handlers(tmp_path)`; `async def test_live_lane_withdrawal_reaches_original_async_main(tmp_path)`; `async def test_original_terminal_signal_mask_survives_loop_close(tmp_path)`; `async def test_actual_early_and_nonzero_child_statuses_stay_failures(tmp_path, mode, child_code)`; `async def test_lane_withdrawal_handler_survives_main_and_loop_exit(tmp_path, window)`; `async def test_natural_expiry_joins_real_original_children_without_signal_exit(tmp_path)`
 - **tests/unit/visual_computer/test_worker_stream.py** — Broker peer loss with original Tasks/Futures; TLS cases use owned loopback IO.
