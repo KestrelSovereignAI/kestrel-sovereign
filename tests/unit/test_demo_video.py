@@ -12,6 +12,7 @@ import httplib2
 import pytest
 from googleapiclient.discovery import build_from_document
 from googleapiclient.discovery_cache import get_static_doc
+from googleapiclient.errors import ResumableUploadError
 
 from demos.demo_video import DEMO_CHANNEL_ID, DemoVideoError, load_cut, upload_private
 
@@ -20,7 +21,11 @@ VIDEO_ID = "testVIDEO01"
 
 @contextmanager
 def youtube_endpoint(
-    *, channel=DEMO_CHANNEL_ID, visibility="private", status="uploaded"
+    *,
+    channel=DEMO_CHANNEL_ID,
+    visibility="private",
+    status="uploaded",
+    post_status=200,
 ):
     requests = []
 
@@ -66,7 +71,12 @@ def youtube_endpoint(
             uri = urlsplit(self.path)
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append((self.command, uri.path, parse_qs(uri.query), body))
-            self._reply(200, {}, Location=origin + "upload-session")
+            if post_status == 200:
+                self._reply(200, {}, Location=origin + "upload-session")
+            else:
+                self._reply(
+                    post_status, {"error": {"message": "Upload start rejected"}}
+                )
 
         def do_PUT(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
@@ -187,24 +197,65 @@ def test_changed_bundle_never_sends_data(cut, filename):
 
 
 @pytest.mark.parametrize(
-    "change",
+    ("field", "value"),
     [
-        {"exit_code": 1},
-        {"cut_sha256": "different cut"},
-        {"report": {"partial": True}},
-        {"report": {"reviews": []}},
+        ("exit_code", 1),
+        ("cut_sha256", "different cut"),
+        ("report.stopped", True),
+        ("report.partial", True),
+        ("report.failed", 1),
+        ("report.warnings", 1),
+        ("report.passed", 0),
+        ("report.total_screenshots", 2),
+        ("report.reviews", []),
+        ("report.reviews", [{"screenshot_name": "01.png", "overall_status": "fail"}]),
+        ("report.reviews", [{"screenshot_name": "02.png", "overall_status": "pass"}]),
     ],
 )
-def test_requires_a_complete_passing_review_for_this_bundle(cut, change):
+def test_requires_a_complete_passing_review_for_this_bundle(cut, field, value):
     receipt = cut / "eye-review.json"
     data = json.loads(receipt.read_bytes())
-    data.update(change)
+    if field.startswith("report."):
+        data["report"][field.removeprefix("report.")] = value
+    else:
+        data[field] = value
     receipt.write_text(json.dumps(data))
     with (
         youtube_endpoint() as (youtube, requests),
         pytest.raises(DemoVideoError, match="Eye"),
     ):
         upload(cut, youtube)
+    assert requests == []
+
+
+def test_rejected_upload_initiation_can_be_retried(cut):
+    with (
+        youtube_endpoint(post_status=400) as (youtube, requests),
+        pytest.raises(ResumableUploadError),
+    ):
+        upload(cut, youtube)
+    assert [request[0] for request in requests] == ["GET", "POST"]
+    assert not (cut / "youtube-upload.json").exists()
+    with youtube_endpoint() as (youtube, _):
+        assert upload(cut, youtube).endswith(f"/{VIDEO_ID}/edit")
+
+
+def test_video_id_without_attempt_refuses_to_send_another_video(cut):
+    (cut / "youtube-video-id").write_text(VIDEO_ID)
+    with (
+        youtube_endpoint() as (youtube, requests),
+        pytest.raises(DemoVideoError, match="video ID without its upload receipt"),
+    ):
+        upload(cut, youtube)
+    assert requests == []
+
+
+def test_rejects_invalid_youtube_metadata_before_calling_api(cut):
+    with (
+        youtube_endpoint() as (youtube, requests),
+        pytest.raises(DemoVideoError, match="angle brackets"),
+    ):
+        upload_private(cut, youtube, "Kestrel <demo>", "", made_for_kids=False)
     assert requests == []
 
 

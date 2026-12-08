@@ -183,6 +183,7 @@ def upload_private(
     *,
     made_for_kids: bool,
 ) -> str:
+    from googleapiclient.errors import ResumableUploadError
     from googleapiclient.http import MediaIoBaseUpload
 
     cut, cut_hash = load_cut(directory)
@@ -196,8 +197,16 @@ def upload_private(
         raise DemoVideoError(
             "Use a title of 1–100 characters and a description up to 5,000 bytes."
         )
+    if any(char in title or char in description for char in "<>"):
+        raise DemoVideoError(
+            "YouTube titles and descriptions cannot contain angle brackets."
+        )
     state = directory / "youtube-upload.json"
     submitted = directory / "youtube-video-id"
+    if submitted.exists() and not state.exists():
+        raise DemoVideoError(
+            "The cut has a YouTube video ID without its upload receipt. Check Studio before retrying."
+        )
     verify_channel(youtube)
     if state.exists():
         if not submitted.exists():
@@ -242,15 +251,26 @@ def upload_private(
                 notifySubscribers=False,
             )
             response = None
-            while response is None:
-                _, response = request.next_chunk(num_retries=3)
+            try:
+                while response is None:
+                    _, response = request.next_chunk(num_retries=3)
+            except ResumableUploadError:
+                if request.resumable_uri is None:
+                    # YouTube rejected the session before this request could send media.
+                    state.unlink()
+                raise
     video_id = response.get("id", "")
     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
         raise DemoVideoError(
             "YouTube returned no valid video ID. Check channel content before retrying."
         )
-    with submitted.open("x", encoding="utf-8") as receipt:
-        receipt.write(video_id + "\n")
+    try:
+        with submitted.open("x", encoding="utf-8") as receipt:
+            receipt.write(video_id + "\n")
+    except OSError as error:
+        raise DemoVideoError(
+            f"The video upload completed but its ID could not be saved. Check https://studio.youtube.com/video/{video_id}/edit."
+        ) from error
     return _verified_video(youtube, video_id)
 
 
