@@ -5,7 +5,12 @@ import json
 
 import pytest
 
-from demos.elevenlabs_voiceover import decode_response, read_spec, save_voiceover
+from demos.elevenlabs_voiceover import (
+    decode_response,
+    fit_alignment_to_audio,
+    read_spec,
+    save_voiceover,
+)
 
 
 def test_flight_spec_resolves_outputs_and_joins_scene_narration(tmp_path):
@@ -59,3 +64,32 @@ def test_conflicting_alignment_preserves_the_existing_file_and_clears_new_audio(
         save_voiceover(audio, timing, b"new audio", {})
     assert not audio.exists()
     assert timing.read_bytes() == b"earlier alignment"
+
+
+def test_submillisecond_mp3_rounding_is_trimmed_without_changing_earlier_timing():
+    timing = {
+        "character_start_times_seconds": [0.0, 0.2],
+        "character_end_times_seconds": [0.2, 0.400227],
+    }
+    fitted = fit_alignment_to_audio(timing, 0.4)
+    assert fitted["character_end_times_seconds"] == [0.2, 0.4]
+    assert timing["character_end_times_seconds"][-1] == 0.400227
+
+
+@pytest.mark.parametrize("end", [0.401001, 0.5])
+def test_voice_timing_rejects_more_than_mp3_rounding(end):
+    timing = {
+        "character_start_times_seconds": [0.0],
+        "character_end_times_seconds": [end],
+    }
+    with pytest.raises(ValueError, match="does not fit"):
+        fit_alignment_to_audio(timing, 0.4)
+
+
+def test_voice_timing_rejects_reversed_character_order():
+    timing = {
+        "character_start_times_seconds": [0.2, 0.1],
+        "character_end_times_seconds": [0.3, 0.4],
+    }
+    with pytest.raises(ValueError, match="does not fit"):
+        fit_alignment_to_audio(timing, 0.4)

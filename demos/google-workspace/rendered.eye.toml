@@ -46,8 +46,8 @@ layout = "Real Kestrel Console at the Authorization form"
 name = "06.png"
 act = "Confirm"
 severity = "critical"
-expected = ["Drive connector listed", "Drive status says Connected"]
-layout = "Real Kestrel Console showing a group of saved Google connections"
+expected = ["The Google Drive connection is clearly identified", "Its status says Connected"]
+layout = "Real Kestrel Console focused on the saved Google Drive card"
 
 [[eye.screenshots]]
 name = "07.png"

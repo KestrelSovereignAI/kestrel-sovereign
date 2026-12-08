@@ -8,9 +8,12 @@ import argparse
 import base64
 import binascii
 import json
+import math
 import os
 import re
+import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import httpx
 
@@ -60,6 +63,46 @@ def decode_response(result: dict, text: str) -> tuple[bytes, dict]:
     if not audio:
         raise ValueError("ElevenLabs returned empty audio.")
     return audio, alignment
+
+
+def audio_duration(audio: bytes) -> float:
+    """Measure the encoded MP3, which can end just before provider timing."""
+    with TemporaryDirectory(prefix="kestrel-voiceover-") as temporary:
+        path = Path(temporary) / "narration.mp3"
+        path.write_bytes(audio)
+        try:
+            result = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                 "-of", "json", str(path)],
+                capture_output=True,
+                check=True,
+            )
+            duration = float(json.loads(result.stdout)["format"]["duration"])
+        except (OSError, subprocess.CalledProcessError, KeyError, TypeError, ValueError) as error:
+            raise ValueError("Could not measure narration MP3 duration with ffprobe.") from error
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("The narration MP3 has no valid duration.")
+    return duration
+
+
+def fit_alignment_to_audio(alignment: dict, duration: float) -> dict:
+    """Accept provider millisecond rounding while rejecting a mismatched MP3."""
+    starts = alignment["character_start_times_seconds"]
+    ends = alignment["character_end_times_seconds"]
+    previous_start = previous_end = 0.0
+    for start, end in zip(starts, ends, strict=True):
+        if (
+            type(start) not in (int, float) or type(end) not in (int, float)
+            or not math.isfinite(start) or not math.isfinite(end)
+            or start < previous_start or end < previous_end or end < start
+            or start > duration or end > duration + 0.001
+        ):
+            raise ValueError("Voice timing does not fit the narration MP3.")
+        previous_start, previous_end = start, end
+    return {
+        **alignment,
+        "character_end_times_seconds": [min(end, duration) for end in ends],
+    }
 
 
 def save_voiceover(
@@ -112,6 +155,7 @@ def main() -> None:
         if not response.is_success:
             raise ValueError(f"ElevenLabs returned HTTP {response.status_code}.")
         audio, timing = decode_response(response.json(), text)
+        timing = fit_alignment_to_audio(timing, audio_duration(audio))
         save_voiceover(audio_path, alignment_path, audio, timing)
         print(audio_path)
         print(alignment_path)
