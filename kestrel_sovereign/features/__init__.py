@@ -810,6 +810,12 @@ def resolve_feature_canonical_name(name: str) -> Optional[str]:
     return None
 
 
+def agent_profile_includes_feature(agent, feature_name: str) -> bool:
+    """Check the configured profile, before runtime enablement or mandate filtering."""
+    profile = getattr(agent, "_allowed_features", None)
+    return profile is not None and feature_name in profile
+
+
 def discover_features(agent, allowed_features: Optional[Set[str]] = None) -> List[Feature]:
     """
     Discover and instantiate Feature classes from local directory and entry_points.
@@ -822,8 +828,9 @@ def discover_features(agent, allowed_features: Optional[Set[str]] = None) -> Lis
         agent: The KestrelAgent instance to pass to feature constructors
         allowed_features: If provided, only load features whose class name
             is in this set. Mandatory features (from MANDATORY_FEATURES) are
-            always loaded regardless. If None, all features are loaded
-            (backward-compatible default).
+            always loaded regardless. If None, load all features except those
+            that declare ``requires_explicit_agent_profile`` and are not in
+            the agent's configured profile.
 
     Returns:
         List of instantiated Feature objects
@@ -871,6 +878,12 @@ def discover_features(agent, allowed_features: Optional[Set[str]] = None) -> Lis
         class_name = feature_class.__name__
 
         if not _feature_allowed(class_name):
+            return
+
+        if (
+            getattr(feature_class, "requires_explicit_agent_profile", False)
+            and not agent_profile_includes_feature(agent, class_name)
+        ):
             return
 
         # External (SDK-base) features lack the runtime-coupled subagent-dispatch

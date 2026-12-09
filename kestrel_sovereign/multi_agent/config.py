@@ -193,7 +193,7 @@ class LocalAgentConfig(BaseModel):
         default=None,
         description=(
             "Allowed feature class names for this agent. "
-            "If None, all discovered features are loaded (backward compatible). "
+            "If None, discovered features that do not require explicit selection are loaded. "
             "Mandatory features (Identity, Security, Peers, Constitution, Wait) "
             "are always loaded regardless of this list."
         ),

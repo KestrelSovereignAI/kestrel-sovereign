@@ -36,6 +36,12 @@ Before diving in, understand the hierarchy:
 
 A feature is the fundamental unit of extensibility in Kestrel. It groups related capabilities into a single class that the agent discovers and loads automatically.
 
+Features that should run only on designated agents can set
+`requires_explicit_agent_profile = True` on their class. Core then skips them
+at discovery unless the configured agent feature list names the class. Check
+`kestrel_sovereign.features.agent_profile_includes_feature` in `initialize()`
+as well so runtime activation honors the same selection.
+
 Do not infer ownership from a capability name. A lifecycle class can be bundled
 in `kestrel-sovereign` or supplied by an extracted Feature package; a provider
 implements a backend contract rather than the Feature lifecycle; and a
