@@ -80,7 +80,7 @@ WORK | multi_agent/agent_manager.py | AgentManager._await_before_spawn_admission
 WORK | multi_agent/agent_manager.py | AgentManager.load_from_config | create_owned_task
 WORK | multi_agent/agent_manager.py | AgentManager._register_runtime_offboarding | create_owned_task
 WORK | multi_agent/agent_manager.py | AgentManager._acquire_manager_lifecycle_lock | create_owned_task
-WORK | multi_agent/agent_manager.py | AgentManager._start_child_budget_release | create_owned_task
+WORK | multi_agent/agent_manager.py | AgentManager._create_child_budget_release_task | create_owned_task
 WORK | multi_agent/agent_manager.py | AgentManager._release_child_budget_cancellation_safe | create_owned_task
 WORK | multi_agent/agent_manager.py | AgentManager._run_spawn_operation | create_owned_task
 DELEGATE | multi_agent/agent_manager.py | AgentManager._join_spawn_rollback_phase | create_owned_task

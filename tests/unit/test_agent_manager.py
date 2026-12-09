@@ -856,9 +856,10 @@ async def test_spawn_installs_budget_custody_before_ready_hook(tmp_path):
     from tests.utils.settlement_wallet import SettlementWallet
 
     # A budgeted spawn needs a creditor wallet that declares the settlement
-    # capability, on SQLite storage (#4328).
+    # capability, on SQLite storage (#4328). The gate reads the parent's raw
+    # storage, never its privacy wrapper, so only ``_raw_storage`` names it.
     parent.wallet = SettlementWallet(initial_balance=0)
-    parent.storage = SimpleNamespace(backend_type="sqlite")
+    parent._raw_storage = SimpleNamespace(backend_type="sqlite")
     child = _make_mock_agent("did:test:budget-ready-child")
     child._raw_storage = SimpleNamespace(
         graph=SimpleNamespace(add_trusted_cross_agent_edge=AsyncMock())

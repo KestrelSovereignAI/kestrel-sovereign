@@ -323,8 +323,11 @@ so a crash leaves the debt visible. The release is registered, with its
 runner armed, before that record is written, so a write that fails is raised
 without leaving the release with nothing to run it. A record a crash leaves
 while its refund is deferred has no amount and is never settled by core: an
-operator resolves it by hand. Settling and resolving are described under
-"Budget Delegation" in `docs/architecture/core/AGENT_ECOSYSTEM.md`.
+operator resolves it by hand. Once no live release owns it, `/health/detailed`
+lists it under `stranded_deferred_obligations` and the check fails, so it
+never reads as a deferral that resolves itself. Settling and resolving are
+described under "Budget Delegation" in
+`docs/architecture/core/AGENT_ECOSYSTEM.md`.
 
 The server keeps a fleet's agent manager, or the standalone handle, until
 then, and refuses a new lifespan meanwhile. A failure a deferred release left

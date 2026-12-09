@@ -5724,9 +5724,10 @@ def _agent_release_health_check(manager) -> dict | None:
     """What a fleet has not yet released, as one health check (#4328, C3).
 
     Warns while a stopped agent's release is deferred to its retiring
-    storage, while any storage close has failed (held for an operator), and
-    while any delegated refund obligation is unsettled, with the count of
-    each reason (``requires_child_fencing_release`` among them).
+    storage, and while any delegated refund obligation is unsettled, with the
+    count of each reason (``requires_child_fencing_release`` among them).
+    Fails while something is held for an operator: a failed storage close,
+    an unreadable obligation store, or a deferred refund a crash stranded.
     """
     report = getattr(manager, "agent_release_health", None)
     if not callable(report):
@@ -5739,8 +5740,10 @@ def _agent_release_health_check(manager) -> dict | None:
     open_count = obligations.get("open_obligations", 0) if isinstance(obligations, dict) else 0
     failed = details.get("failed_storage_retirements") or []
     deferred = details.get("deferred_releases") or []
+    # A deferred refund a crash stranded: only an operator resolves it.
+    stranded = details.get("stranded_deferred_obligations") or []
     unreadable = isinstance(obligations, dict) and "error" in obligations
-    if failed or unreadable:
+    if failed or unreadable or stranded:
         status, message = "fail", "Resources held for an operator"
     elif open_count or deferred:
         status, message = "warn", "Resources not yet released"

@@ -30,6 +30,18 @@ SETTLEMENT_CAPABILITY = DelegatedSettlementCapability(
 )
 
 
+def _require_positive_release(amount) -> None:
+    """Refuse a release that is not a positive amount, as the real wallet does.
+
+    kestrel-feature-wallet main (3b86ebc) normalizes every delegated release
+    through ``_debit_intent_amount``, which raises ``ValueError`` for a
+    non-finite amount or one at or below zero, before reading the allocation.
+    """
+    normalized = Decimal(amount)
+    if not normalized.is_finite() or normalized <= 0:
+        raise ValueError("durable debit intent amount must be positive")
+
+
 class PlainWallet:
     """A wallet with balances, durable debit intents and plain deposits."""
 
@@ -153,6 +165,7 @@ class SettlementWallet(PlainWallet):
 
     async def release_delegated_allocation(self, *, allocation_id, amount, currency):
         self.release_calls.append((allocation_id, Decimal(amount)))
+        _require_positive_release(amount)
         record = self.allocations[allocation_id]
         if self.release_error is not None and not self.pay_then_raise:
             raise self.release_error
@@ -214,6 +227,7 @@ class DepositLedgerSettlement:
         return vars(self).setdefault("_settled_allocations", {})
 
     async def release_delegated_allocation(self, *, allocation_id, amount, currency):
+        _require_positive_release(amount)
         if await self.settlement_released(allocation_id) is not None:
             return True
         credited = await self.deposit(

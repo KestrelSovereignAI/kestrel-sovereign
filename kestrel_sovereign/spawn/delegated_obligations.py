@@ -117,11 +117,13 @@ class DelegatedRefundObligation:
             raise DelegatedObligationStoreError("delegated obligation record is not an object")
         try:
             record = cls(**payload)
-        except TypeError as error:
+            # An unknown state or an empty key is as malformed as a missing
+            # field: every reader of the file sees one store error.
+            record.to_payload()
+        except (TypeError, ValueError) as error:
             raise DelegatedObligationStoreError(
                 f"delegated obligation record is malformed: {error}"
             ) from error
-        record.to_payload()
         return record
 
 
@@ -264,6 +266,8 @@ class DelegatedObligationStore:
                     "currency": record.currency,
                     "state": record.state,
                     "reason": record.reason,
+                    # What the wallet said, for the operator deciding a hold.
+                    "detail": record.detail,
                 }
                 for record in records
             ],

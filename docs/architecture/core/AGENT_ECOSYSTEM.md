@@ -190,7 +190,8 @@ is logged with the actor:
   retries: a hold, and the `deferred` record a crash leaves while a refund
   waits for the debtor's storage. That record has no amount, so nothing can
   settle it, and it keeps the creditor from being removed until it is
-  resolved. Resolve it only once the creditor wallet's own record of the
+  resolved. Health lists it under `stranded_deferred_obligations` and
+  fails. Resolve it only once the creditor wallet's own record of the
   allocation has been reconciled by hand: resolving pays nothing.
 
 ### Lifecycle

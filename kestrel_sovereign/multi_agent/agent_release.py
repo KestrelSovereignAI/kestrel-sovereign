@@ -435,6 +435,13 @@ class AgentResourceReleases:
         if entry is None or entry.storage_state() is not StorageRetirementState.FAILED:
             return False
         entry.operator_released = True
+        if entry.failure is not None:
+            # Exactly the failure this entry recorded, by identity: the
+            # operator may name the agent in any case.
+            self.deferred_release_failures[:] = [
+                failure for failure in self.deferred_release_failures
+                if failure is not entry.failure
+            ]
         logger.warning(
             "Operator released agent %r after its storage close failed; its "
             "registered release now runs", entry.name,

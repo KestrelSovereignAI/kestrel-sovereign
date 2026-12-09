@@ -10,6 +10,7 @@ routes, against a real ``AgentManager`` and its real durable obligation store.
 from __future__ import annotations
 
 import asyncio
+import json
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -150,11 +151,17 @@ async def test_an_operator_resolves_the_record_a_crash_left_while_a_refund_was_d
     no amount: nothing can settle it, and it keeps the creditor from being
     removed (C2). Once the operator has reconciled the creditor wallet,
     resolving it through the route drops it, and the creditor may go."""
+    from kestrel_sovereign.server import _agent_release_health_check
+
     manager, wallet, delegated = await _held(tmp_path)
     manager._delegated_obligations().record(manager._delegated_obligation_pointer(
         "Debtor", delegated, wallet, state=STATE_DEFERRED,
         reason=REASON_STORAGE_RETIRING, detail="the debtor's storage has not let go",
     ))
+    # While this process still owns the debtor's hold, the record is a live
+    # deferral: reported, but not held for an operator.
+    assert manager.agent_release_health()["stranded_deferred_obligations"] == []
+    assert _agent_release_health_check(manager)["status"] == "warn"
 
     # A restarted host: the in-memory hold is gone, the record is not.
     restarted = AgentManager(base_data_dir=tmp_path)
@@ -165,11 +172,17 @@ async def test_an_operator_resolves_the_record_a_crash_left_while_a_refund_was_d
     assert await restarted.settle_open_delegated_obligations("Creditor") == []
     with pytest.raises(ValueError, match="unsettled delegated refund"):
         restarted._refuse_creditor_with_open_obligations("Creditor", _CREDITOR)
-
+    # Nothing in core will settle it now, so health names it as held for an
+    # operator rather than as a deferral that resolves itself.
     key = {
         "allocation_id": record.allocation_id,
         "creditor_agent_id": record.creditor_agent_id,
     }
+    assert restarted.agent_release_health()["stranded_deferred_obligations"] == [
+        {**key, "debtor_name": "Debtor"},
+    ]
+    assert _agent_release_health_check(restarted)["status"] == "fail"
+
     async with _client(_host_app(restarted)) as client:
         resolved = await client.post(
             "/api/host/delegated-obligations/resolve",
@@ -184,8 +197,109 @@ async def test_an_operator_resolves_the_record_a_crash_left_while_a_refund_was_d
     assert again.status_code == 404, again.text
     assert again.json()["error"]["code"] == "delegated_obligation_not_found"
     assert restarted._delegated_obligations().obligations() == []
+    assert restarted.agent_release_health()["stranded_deferred_obligations"] == []
+    assert _agent_release_health_check(restarted)["status"] == "pass"
     restarted._refuse_creditor_with_open_obligations("Creditor", _CREDITOR)
     assert wallet.release_calls == [], "resolving never pays"
+
+
+@pytest.mark.asyncio
+async def test_releasing_a_failed_close_under_another_case_drops_its_failure(tmp_path):
+    """Names are matched case-insensitively, so an operator may name the
+    agent in any case. The release then drops exactly the failure that close
+    recorded: a stale one would keep the server from letting the manager go
+    and refuse every later lifespan, with no route left to clear it."""
+    manager = AgentManager(base_data_dir=tmp_path)
+    releases = manager._releases()
+    releases.retain("Failed", StorageRetirementHandle(_CloseFailed()))
+    releases.retain("Other", StorageRetirementHandle(_CloseFailed()))
+    for name in ("Failed", "Other"):
+        held = releases.release_agent_resources(name, AgentRelease(refund=True))
+        assert isinstance(held, AgentReleaseDeferred) and held.held
+    [failed, other] = manager.deferred_agent_release_failures()
+    assert (failed.agent_name, other.agent_name) == ("Failed", "Other")
+
+    async with _client(_host_app(manager)) as client:
+        released = await client.post(
+            "/api/host/releases/failed-storage/failed",
+            json={"reason": "checked by hand"},
+        )
+        assert released.status_code == 200, released.text
+        await await_within_hang_guard(
+            _until(lambda: not releases.reserves("Failed")),
+            step="the operator-released agent's release",
+        )
+        assert manager.deferred_agent_release_failures() == [other]
+        assert manager.agent_release_health()["failed_storage_retirements"] == ["Other"]
+        again = await client.post(
+            "/api/host/releases/failed-storage/FAILED", json={"reason": "again"},
+        )
+    assert again.status_code == 404, again.text
+    assert manager.deferred_agent_release_failures() == [other]
+
+
+def _write_obligations(base, records) -> None:
+    path = base / "agent_data" / ".kestrel-delegated-obligations.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"version": 1, "obligations": records}))
+
+
+_MALFORMED_RECORDS = {
+    "unknown-state": {"state": "settled"},
+    "empty-allocation": {"allocation_id": ""},
+    "unknown-field": {"surprise": True},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("malformation", sorted(_MALFORMED_RECORDS))
+async def test_a_malformed_obligation_record_reads_as_an_unreadable_store(
+    tmp_path, malformation,
+):
+    """A record that parses as JSON but is not a valid obligation (an unknown
+    state, an empty key, an unknown field) is as unreadable as a corrupt file
+    for every reader: health reports it as held for an operator, and both
+    routes that read the store answer 503, never a 500 or "creditor not
+    live"."""
+    from kestrel_sovereign.server import _agent_release_health_check
+
+    record = {
+        "allocation_id": "a1",
+        "creditor_agent_id": _CREDITOR,
+        "creditor_did": _CREDITOR,
+        "creditor_name": "Creditor",
+        "debtor_name": "Debtor",
+        "debtor_did": "did:test:debtor",
+        "allocation_amount": "20",
+        "currency": "FIL",
+        "state": STATE_OPEN,
+        "amount": "20",
+        **_MALFORMED_RECORDS[malformation],
+    }
+    _write_obligations(tmp_path, [record])
+    manager = AgentManager(base_data_dir=tmp_path)
+    manager._agents["Creditor"] = SimpleNamespace(agent_id=_CREDITOR, wallet=object())
+    manager._agent_names[_CREDITOR] = "Creditor"
+
+    check = _agent_release_health_check(manager)
+    assert check["status"] == "fail", check
+    assert "malformed" in check["details"]["delegated_refund_obligations"]["error"]
+
+    async with _client(_host_app(manager)) as client:
+        settle = await client.post(
+            "/api/host/delegated-obligations/settle",
+            json={"creditor": "Creditor", "reason": "after a crash"},
+        )
+        resolve = await client.post(
+            "/api/host/delegated-obligations/resolve",
+            json={
+                "allocation_id": "a1", "creditor_agent_id": _CREDITOR,
+                "reason": "reconciled",
+            },
+        )
+    for answer in (settle, resolve):
+        assert answer.status_code == 503, answer.text
+        assert answer.json()["error"]["code"] == "delegated_obligations_unavailable"
 
 
 class _Crash(BaseException):

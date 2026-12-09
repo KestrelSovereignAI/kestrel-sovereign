@@ -16,6 +16,7 @@ KestrelSovereignAI/kestrel-feature-wallet#16.
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ import pytest
 from kestrel_sovereign import server
 from kestrel_sovereign.multi_agent import agent_manager as agent_manager_module
 from kestrel_sovereign.multi_agent.agent_manager import AgentManager
+from kestrel_sovereign.spawn import delegated_wallet as delegated_wallet_module
 from kestrel_sovereign.spawn.delegated_obligations import (
     HOLD_CREDITOR_UNAVAILABLE,
     STATE_DEFERRED,
@@ -341,13 +343,31 @@ async def test_a_status_that_is_unknown_or_not_released_is_held_for_the_operator
 
 
 @pytest.mark.asyncio
-async def test_a_value_error_is_held_and_never_retried(tmp_path):
+async def test_a_value_error_is_held_and_never_retried(tmp_path, caplog):
     manager, wallet, delegated = await _held(tmp_path)
     wallet.release_error = ValueError("allocation amount does not match")
-    with pytest.raises(DelegatedRefundHeld) as held:
-        await manager._release_child_budget("Debtor")
+    with caplog.at_level(logging.WARNING, logger=delegated_wallet_module.__name__):
+        with pytest.raises(DelegatedRefundHeld) as held:
+            await manager._release_child_budget("Debtor")
     assert held.value.reason == HOLD_RELEASE_REJECTED
     assert len(wallet.release_calls) == 1
+
+    # What the wallet said reaches the operator deciding the hold: logged
+    # with its traceback, recorded on the obligation, and reported in
+    # health. It is recorded, never parsed: the type alone routed it.
+    [logged] = [
+        record for record in caplog.records
+        if record.getMessage().startswith("Delegated allocation")
+        and "release raised" in record.getMessage()
+    ]
+    assert logged.exc_info is not None and logged.exc_info[1] is wallet.release_error
+    said = "ValueError: allocation amount does not match"
+    assert said in _only_obligation(manager).detail
+    assert said in str(held.value)
+    [reported] = manager.agent_release_health()["delegated_refund_obligations"][
+        "obligations"
+    ]
+    assert said in reported["detail"]
 
     # Nothing in core retries it: not the hold (dropped), not a later
     # settlement attempt of the same allocation, not the operator retry.

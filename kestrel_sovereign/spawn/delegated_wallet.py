@@ -558,6 +558,7 @@ async def settle_delegated_allocation(
     from kestrel_sovereign.execution_custody import is_execution_control_error
 
     failure_reason: Optional[str] = None
+    wallet_said = ""
     try:
         await wallet.release_delegated_allocation(  # type: ignore[attr-defined]
             allocation_id=allocation_id, amount=Decimal(amount), currency=currency,
@@ -568,13 +569,15 @@ async def settle_delegated_allocation(
             # a hold: it propagates with its original control chain, and the
             # obligation stays open for a status-first retry.
             raise
+        # Routed by the exception's type alone; its text is only recorded,
+        # for the operator who decides the hold.
         if isinstance(error, ValueError):
             failure_reason = HOLD_RELEASE_REJECTED
         elif isinstance(error, RuntimeError):
             failure_reason = HOLD_RELEASE_CONFLICT
         else:
             failure_reason = HOLD_RELEASE_UNCONFIRMED
-    if failure_reason is not None:
+        wallet_said = f"{type(error).__name__}: {error}"
         logger.warning(
             "Delegated allocation %s release raised for creditor %s",
             allocation_id, agent_id, exc_info=True,
@@ -587,7 +590,10 @@ async def settle_delegated_allocation(
     ):
         return DelegatedSettlement(
             DelegatedSettlementOutcome.HELD, failure_reason, after,
-            detail="the wallet's release raised and its status does not confirm a release",
+            detail=(
+                "the wallet's release raised and its status does not confirm "
+                f"a release; the wallet said {wallet_said}"
+            ),
         )
     return _confirmed(
         after, amount, currency, not_released=HOLD_RELEASE_REJECTED,

@@ -11673,16 +11673,10 @@ class AgentManager:
 
         Nothing of an agent whose close failed is released automatically
         (rv-4328-2). This runs its registered release once and lets the name
-        go. Returns False when ``name`` has no failed retirement.
+        go, and drops the failure that close recorded. Returns False when
+        ``name`` has no failed retirement.
         """
-        released = self._releases().release_after_failed_retirement(name)
-        if released:
-            failures = self._releases().deferred_release_failures
-            failures[:] = [
-                failure for failure in failures
-                if getattr(failure, "agent_name", None) != name
-            ]
-        return released
+        return self._releases().release_after_failed_retirement(name)
 
     def agent_release_health(self) -> dict[str, object]:
         """What is not yet released, for health (#4328, C3).
@@ -11693,14 +11687,33 @@ class AgentManager:
         ``requires_child_fencing_release``.
         """
         releases = self._releases()
+        deferred = releases.deferred_names()
+        stranded: list[dict[str, object]] = []
         try:
-            obligations: dict[str, object] = self._delegated_obligations().health()
+            store = self._delegated_obligations()
+            obligations: dict[str, object] = store.health()
+            # A refund deferred for its debtor's storage whose release this
+            # process no longer owns: a crash ended it. It has no amount, so
+            # nothing in core will settle it; only an operator resolves it.
+            owned = {name.casefold() for name in (*deferred, *self._child_budgets)}
+            stranded = [
+                {
+                    "allocation_id": record.allocation_id,
+                    "creditor_agent_id": record.creditor_agent_id,
+                    "debtor_name": record.debtor_name,
+                }
+                for record in store.obligations()
+                if record.state == STATE_DEFERRED
+                and record.reason == REASON_STORAGE_RETIRING
+                and record.debtor_name.casefold() not in owned
+            ]
         except DelegatedObligationStoreError as error:
             obligations = {"error": str(error)}
         return {
-            "deferred_releases": releases.deferred_names(),
+            "deferred_releases": deferred,
             "failed_storage_retirements": releases.failed_retirements(),
             "delegated_refund_obligations": obligations,
+            "stranded_deferred_obligations": stranded,
         }
 
     def resolve_delegated_obligation(
