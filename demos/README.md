@@ -136,6 +136,12 @@ ID and generate the timed audio into fresh files. Flight can also render
 existing audio with matching character timing.
 The voiceover generator checks the encoded MP3 duration with FFprobe and bounds
 provider timestamp rounding before writing the alignment file.
+It also rejects ambiguous terms such as `OAuth` and `OAuth2` in spoken
+narration: speech synthesis can pronounce them as separate, unintelligible
+fragments even when the text alignment and an automatic transcript look
+correct. Rewrite the line in words the viewer can follow, such as "Google
+sign-in client", while keeping the technical spelling in on-screen guidance
+when useful.
 
 ```bash
 capture=demos/feature-store/demo-output
@@ -164,6 +170,15 @@ uv run --script demos/demo_video.py review demo-output/cut --config rendered.eye
 The command reviews decoded frames from the MP4 and binds the verdict to the
 Flight manifest. It requires a passing review of every frame. The SRT sidecar
 remains available for editing and release captions.
+Eye checks the pictures, not speech. Before upload, play the entire rendered
+MP4 with sound at normal speed and listen for unclear names and technical
+terms. After upload, play the exact private YouTube copy with captions enabled:
+YouTube may generate its own captions rather than use the MP4's embedded track.
+If the voice is unclear, rewrite the narration, generate fresh audio, render a
+new cut, and repeat Eye review. A video file cannot be replaced at the same
+YouTube URL; mark the old review copy Private and superseded, and upload the
+new passing cut. If only YouTube's caption text is wrong, add the reviewed SRT
+in Studio before sharing that video.
 
 The separate upload command uses the existing **Kestrel Demo** channel. Set up
 a Google OAuth **Desktop app** client in a project with YouTube Data API v3
