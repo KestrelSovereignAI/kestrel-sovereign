@@ -325,9 +325,13 @@ def _validate_declared_capability(
             "the parent wallet's declared settlement capability is not a "
             "DelegatedSettlementCapability.",
         )
+    # Compared as declared, never converted: ``tuple(None)`` would raise a
+    # ``TypeError`` instead of this named refusal.
     if (
-        tuple(declared.status_key) != DELEGATED_ALLOCATION_STATUS_KEY
-        or tuple(declared.status_fields) != DELEGATED_ALLOCATION_STATUS_FIELDS
+        type(declared.status_key) is not tuple
+        or type(declared.status_fields) is not tuple
+        or declared.status_key != DELEGATED_ALLOCATION_STATUS_KEY
+        or declared.status_fields != DELEGATED_ALLOCATION_STATUS_FIELDS
         or declared.status_method != DELEGATED_ALLOCATION_STATUS_METHOD
         or not _has_direct_callable_contract(wallet, declared.status_method)
     ):

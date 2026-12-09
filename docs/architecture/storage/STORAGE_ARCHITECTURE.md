@@ -313,9 +313,15 @@ stays reserved, and one `StorageRetirementFailed` is recorded for the agent.
 operator releases it with the sovereign-only
 `POST /api/host/releases/failed-storage/{name}` (body: a `reason`), which
 calls `AgentManager.release_after_failed_storage_retirement` and runs the
-registered release once. The route answers only while the fleet's lifespan is
-serving: a manager kept after its lifespan ended (below) is released by an
-embedding host calling that method itself, or by ending the process.
+registered release once. Health and the host release routes ask one function,
+`host_release_manager`, which manager they mean: a fleet's, or on a
+standalone server the manager the root's Spawn feature owns for its spawn
+tree (kept by the feature while the root serves, and retained once a
+soft-disable or the root's shutdown stopped the tree). A standalone
+`/health/detailed` adds that manager's `agent_resource_releases` check to the
+root's own result. The route answers only while a lifespan is serving: a
+manager kept after its lifespan ended (below) is released by an embedding
+host calling that method itself, or by ending the process.
 
 A deferred refund is also a durable obligation in the host's
 `agent_data/.kestrel-delegated-obligations.json`, written when it is deferred,
@@ -331,10 +337,30 @@ check fails, so it never reads as a deferral that resolves itself. Settling and 
 described under "Budget Delegation" in
 `docs/architecture/core/AGENT_ECOSYSTEM.md`.
 
-The server keeps a fleet's agent manager, or the standalone handle, until
-then, and refuses a new lifespan meanwhile. A failure a deferred release left
-behind is surfaced in that refusal: `Exception`s are grouped into it, and any
-other `BaseException` (a `CancelledError`) propagates as itself.
+The server keeps a fleet's agent manager, a standalone root's spawn manager,
+or the standalone handle, until then, and refuses a new lifespan meanwhile. A
+failure a deferred release left behind is surfaced in that refusal:
+`Exception`s are grouped into it, and any other `BaseException` (a
+`CancelledError`) propagates as itself. Such a failure is not a record of its
+own. It is kept only while the one record that owns it is outstanding, and
+`/health/detailed` lists it under `deferred_release_failures` with that
+record, failing the check:
+
+- a refund failure, by its unsafe ordinary-release record
+  (`unsafe_removal_budget_release:<id>`, cleared by
+  `AgentManager.acknowledge_unsafe_removal_budget_release_failure`);
+- a runtime removal failure, by its unsafe quarantined cleanup record
+  (`unsafe_quarantined_shutdown:<id>`, cleared by
+  `AgentManager.acknowledge_unsafe_quarantined_shutdown_failure`);
+- a failed storage close (`failed_storage_close:<name>`), by the operator's
+  release above.
+
+Acknowledging that record lets go of the failure, so a manager kept for it is
+let go at the next lifespan start rather than kept for good. A record evicted
+to keep its bound stays outstanding until the matching aggregate eviction
+acknowledgement. A refund held for an operator (`DelegatedRefundHeld`) is not
+kept this way: its durable obligation in `operator_conflict_hold` owns it,
+outlives the manager, and is resolved through the obligation route.
 `kestrel shell` and `python -m kestrel_sovereign.main` print that the agent's
 storage is not yet
 released and exit; the process waits on the worker before it ends. A

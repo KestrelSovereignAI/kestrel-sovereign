@@ -36,7 +36,7 @@ import asyncio
 import logging
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Optional, Protocol
+from typing import Any, Callable, Optional, Protocol
 
 from kestrel_sovereign.storage.retirement import (
     StorageRetirementHandle,
@@ -66,6 +66,25 @@ class StorageRetirementFailed(RuntimeError):
             "an operator releases them"
         )
         self.agent_name = agent_name
+
+
+@dataclass(frozen=True)
+class DeferredReleaseFailure:
+    """A deferred release's failure, kept only while the record that owns it is.
+
+    A deferred release has no caller to raise to, so its failure is kept for
+    whoever lets the owner go, and is reported in health. It is not a record
+    of its own: ``record`` names the one record an operator clears it by (an
+    unsafe refund or cleanup record they acknowledge, a failed storage close
+    they release), and ``outstanding`` reads that record live. Clearing the
+    record clears this failure, so an owner kept for it is never kept for
+    good (#4328).
+    """
+
+    error: BaseException
+    agent_name: str
+    record: str
+    outstanding: Callable[[], bool]
 
 
 @dataclass(frozen=True)
@@ -189,8 +208,11 @@ class AgentReleaseOwner(Protocol):
     ) -> None:
         """Record durably what was registered (a deferred refund's obligation)."""
 
-    async def _settle_agent_release(self, name: str, admission: Any) -> list[BaseException]:
-        """Join admitted work; return its failures, already recorded."""
+    async def _settle_agent_release(
+        self, name: str, admission: Any,
+    ) -> list[DeferredReleaseFailure]:
+        """Join admitted work; return its failures, each linked to the
+        record that already owns it."""
 
     async def _agent_release_ready(self) -> None:
         """Return once the owner can admit a release again."""
@@ -260,8 +282,25 @@ class AgentResourceReleases:
         self._owner = owner
         self._entries: dict[str, _RetainedAgentStorage] = {}
         #: Failures of releases that ran after being deferred, and every
-        #: failed storage close, kept for whoever lets this owner go.
-        self.deferred_release_failures: list[BaseException] = []
+        #: failed storage close, kept for whoever lets this owner go while
+        #: the record that owns each is outstanding.
+        self._failures: list[DeferredReleaseFailure] = []
+
+    def outstanding_failures(self) -> list[DeferredReleaseFailure]:
+        """Every kept failure whose owning record is still outstanding.
+
+        A failure whose record was cleared (acknowledged, resolved or
+        released by an operator) is let go here.
+        """
+        self._failures[:] = [
+            failure for failure in self._failures if failure.outstanding()
+        ]
+        return list(self._failures)
+
+    @property
+    def deferred_release_failures(self) -> list[BaseException]:
+        """The errors of :meth:`outstanding_failures`."""
+        return [failure.error for failure in self.outstanding_failures()]
 
     @staticmethod
     def _key(name: str) -> str:
@@ -434,14 +473,10 @@ class AgentResourceReleases:
         entry = self._entries.get(self._key(name))
         if entry is None or entry.storage_state() is not StorageRetirementState.FAILED:
             return False
+        # The failure this entry's close recorded is owned by this entry: it
+        # is no longer outstanding once the operator has released it, under
+        # whatever case they named the agent.
         entry.operator_released = True
-        if entry.failure is not None:
-            # Exactly the failure this entry recorded, by identity: the
-            # operator may name the agent in any case.
-            self.deferred_release_failures[:] = [
-                failure for failure in self.deferred_release_failures
-                if failure is not entry.failure
-            ]
         logger.warning(
             "Operator released agent %r after its storage close failed; its "
             "registered release now runs", entry.name,
@@ -457,7 +492,12 @@ class AgentResourceReleases:
         if entry.failure is not None:
             return
         entry.failure = StorageRetirementFailed(entry.name)
-        self.deferred_release_failures.append(entry.failure)
+        self._failures.append(DeferredReleaseFailure(
+            error=entry.failure,
+            agent_name=entry.name,
+            record=f"failed_storage_close:{entry.name}",
+            outstanding=lambda: not entry.operator_released,
+        ))
         logger.error(
             "Agent %r storage close failed; none of its resources are "
             "released until an operator releases them", entry.name,
@@ -470,7 +510,9 @@ class AgentResourceReleases:
         for, nor is one held because its close failed. Returns the failures
         of the releases joined, which their owner has already recorded.
         """
-        observed = len(self.deferred_release_failures)
+        # By identity: a failure pruned meanwhile cannot make a new one look
+        # already observed.
+        observed = list(self._failures)
         while True:
             admissible = self._owner is None or self._owner._agent_release_admissible()
             ready = [
@@ -481,7 +523,10 @@ class AgentResourceReleases:
                 and entry.storage_state() is StorageRetirementState.NOT_RETIRING
             ]
             if not ready:
-                return list(self.deferred_release_failures[observed:])
+                return [
+                    failure.error for failure in self._failures
+                    if all(failure is not known for known in observed)
+                ]
             await asyncio.wait(ready)
 
     def _arm(self, entry: _RetainedAgentStorage) -> None:
@@ -551,7 +596,7 @@ class AgentResourceReleases:
                 failures = await self._owner._settle_agent_release(
                     entry.name, outcome.admission,
                 )
-                self.deferred_release_failures.extend(failures)
+                self._failures.extend(failures)
             entry.taken = None
             if entry.release is None and entry.storage_state() is (
                 StorageRetirementState.NOT_RETIRING
@@ -564,3 +609,35 @@ class AgentResourceReleases:
         )
         if self._owner is not None:
             await self._owner._agent_released(entry.name)
+
+
+def standalone_spawn_manager(agent: Any) -> Any:
+    """The agent manager a standalone root's Spawn feature owns, or None.
+
+    A standalone server has no host agent manager. Its root's descendants
+    live in a manager of the root's own Spawn feature
+    (``SpawnFeature.standalone_spawn_manager``), and their deferred releases,
+    failed storage closes and delegated refund obligations are that
+    manager's (#4328).
+    """
+    from kestrel_sovereign.multi_agent.agent_manager import AgentManager
+
+    get_feature = getattr(agent, "get_feature", None)
+    spawn = get_feature("SpawnFeature") if callable(get_feature) else None
+    manager_of = getattr(spawn, "standalone_spawn_manager", None)
+    manager = manager_of() if callable(manager_of) else None
+    return manager if isinstance(manager, AgentManager) else None
+
+
+def host_release_manager(state: Any) -> Any:
+    """The manager whose stopped agents' releases this host reports and acts on.
+
+    A fleet's is ``state.agent_manager``. A standalone server has none; its
+    is the root's spawn manager (:func:`standalone_spawn_manager`).
+    ``/health/detailed`` and the host release routes both ask this one
+    function, so they never disagree about which manager they mean (#4328).
+    """
+    manager = getattr(state, "agent_manager", None)
+    if manager is not None:
+        return manager
+    return standalone_spawn_manager(getattr(state, "agent", None))

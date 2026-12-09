@@ -6,7 +6,9 @@ refund, runtime removal and name stay held), and a delegated refund
 obligation an operator must decide (a hold, or a record a crash left behind).
 ``/health/detailed`` names both under its ``agent_resource_releases`` check.
 These routes are where an operator acts on them; each calls the one
-``AgentManager`` method that owns that decision.
+``AgentManager`` method that owns that decision. The manager is the one
+health reports (``host_release_manager``): a fleet's, or on a standalone
+server the manager its root's Spawn feature owns for the root's spawn tree.
 
 Sovereign-only. Each route names the sovereign first, so a refusal is never a
 probe of what is held, and logs the actor and the reason it was given.
@@ -22,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from kestrel_sovereign.api_errors import ApiHTTPException
 from kestrel_sovereign.endpoints.agent_helpers import sovereign_actor_id
+from kestrel_sovereign.multi_agent.agent_release import host_release_manager
 from kestrel_sovereign.spawn.delegated_obligations import (
     DelegatedObligationStoreError,
 )
@@ -81,12 +84,15 @@ class SettleObligationsBody(OperatorReleaseBody):
 
 
 def _agent_manager(request: Request):
-    manager = getattr(request.app.state, "agent_manager", None)
+    manager = host_release_manager(request.app.state)
     if manager is None:
         raise ApiHTTPException(
             status_code=503,
             code="agent_manager_unavailable",
-            message="No fleet agent manager is serving on this host.",
+            message=(
+                "No agent manager holds releases on this host: no fleet "
+                "manager, and no standalone spawn tree."
+            ),
         )
     return manager
 

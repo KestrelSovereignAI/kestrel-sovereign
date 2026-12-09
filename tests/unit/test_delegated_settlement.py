@@ -171,6 +171,26 @@ def test_a_wallet_that_cannot_settle_is_refused_by_name(wallet, storage, depth, 
     assert _refusal(wallet, storage=storage, depth=depth) == reason
 
 
+#: Declarations whose key or fields are not tuples at all (r7 F3): compared
+#: as declared, they are refused by name, never by a ``TypeError``.
+_NOT_A_TUPLE_SHAPES = [
+    DelegatedSettlementCapability(
+        status_key=None, status_fields=DELEGATED_ALLOCATION_STATUS_FIELDS,
+    ),
+    DelegatedSettlementCapability(
+        status_key=DELEGATED_ALLOCATION_STATUS_KEY, status_fields=None,
+    ),
+    DelegatedSettlementCapability(
+        status_key=7, status_fields=DELEGATED_ALLOCATION_STATUS_FIELDS,
+    ),
+    DelegatedSettlementCapability(
+        status_key=list(DELEGATED_ALLOCATION_STATUS_KEY),
+        status_fields=DELEGATED_ALLOCATION_STATUS_FIELDS,
+    ),
+]
+_NOT_A_TUPLE_IDS = ["key-none", "fields-none", "key-an-int", "key-a-list"]
+
+
 @pytest.mark.parametrize(
     "capability",
     [
@@ -187,14 +207,40 @@ def test_a_wallet_that_cannot_settle_is_refused_by_name(wallet, storage, depth, 
             status_fields=DELEGATED_ALLOCATION_STATUS_FIELDS,
             status_method="allocation_status",
         ),
+        *_NOT_A_TUPLE_SHAPES,
     ],
-    ids=["other-key", "missing-durable-child", "other-method"],
+    ids=["other-key", "missing-durable-child", "other-method", *_NOT_A_TUPLE_IDS],
 )
 def test_a_declared_status_read_without_the_exact_shape_is_refused_by_name(capability):
     class OtherShape(SettlementWallet):
         kestrel_delegated_settlement_capability = capability
 
     assert _refusal(OtherShape(agent_id=_CREDITOR, initial_balance=100)) == REFUSAL_STATUS_SHAPE_MISMATCH
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capability", _NOT_A_TUPLE_SHAPES, ids=_NOT_A_TUPLE_IDS)
+async def test_a_status_shape_that_is_not_a_tuple_is_held_at_settlement(capability):
+    """A declaration whose key or fields cannot even be compared is refused
+    by name at settlement as well: a ``status_read_error`` hold with no
+    wallet call, never a ``TypeError`` escaping the pass."""
+
+    class NotATuple(SettlementWallet):
+        kestrel_delegated_settlement_capability = capability
+
+    wallet = NotATuple(agent_id=_CREDITOR, initial_balance=100)
+    wallet.seed_allocation("a1", Decimal("5"))
+    settlement = await settle_delegated_allocation(
+        wallet, allocation_id="a1", agent_id=_CREDITOR, remaining=Decimal("5"),
+        held_amount=Decimal("5"), currency="FIL",
+    )
+    assert (settlement.outcome, settlement.reason, settlement.source) == (
+        DelegatedSettlementOutcome.DEFERRED, DEFER_OPERATOR_CONFLICT_HOLD,
+        SOURCE_STATUS_READ_ERROR,
+    )
+    assert REFUSAL_STATUS_SHAPE_MISMATCH in settlement.detail
+    assert wallet.release_calls == []
+    assert wallet.status_calls == []
 
 
 def test_a_declaration_that_is_not_a_capability_is_refused_by_name():
@@ -491,12 +537,20 @@ async def test_cancellation_propagates_and_leaves_the_pointer_open(tmp_path, whe
 
 
 @pytest.mark.asyncio
-async def test_a_refund_is_never_paid_into_a_creditor_that_is_not_live(tmp_path):
+@pytest.mark.parametrize("creditor", ["unpublished", "being-removed"])
+async def test_a_refund_is_never_paid_into_a_creditor_that_is_not_live(tmp_path, creditor):
     """No live creditor, no pass: the obligation stays ``open`` with its
     amount (``creditor_unavailable`` is not a reason in ct-4328-3's closed
-    set), for a later pass once its creditor is live again."""
+    set), for a later pass once its creditor is live again. A creditor whose
+    route is fenced is being removed (``remove_agent`` fences it before it
+    stops it): its wallet is closing, so it is not live either."""
     manager, wallet, _delegated = await _held(tmp_path)
-    manager._agents.pop("Creditor")
+    if creditor == "unpublished":
+        manager._agents.pop("Creditor")
+    else:
+        manager._fence_agent_route("Creditor", manager._agents["Creditor"])
+        with pytest.raises(ValueError, match="not live"):
+            await manager.settle_open_delegated_obligations("Creditor")
     await manager._release_child_budget("Debtor")
     assert wallet.release_calls == [] and wallet.status_calls == []
     record = _only_obligation(manager)

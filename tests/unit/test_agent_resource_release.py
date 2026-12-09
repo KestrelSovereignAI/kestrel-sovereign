@@ -26,6 +26,7 @@ import types
 from contextlib import asynccontextmanager
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import aiosqlite
 import pytest
@@ -47,6 +48,9 @@ from kestrel_sovereign.multi_agent.agent_release import (
     AgentResourceReleases,
     AgentResourcesReleased,
 )
+from kestrel_sovereign.features.spawn.feature import SpawnFeature
+from kestrel_sovereign.spawn.delegated_obligations import STATE_OPEN
+from kestrel_sovereign.spawn.delegated_wallet import create_delegated_wallet
 from kestrel_sovereign.storage.async_database import AsyncDatabase
 from kestrel_sovereign.storage.retirement import (
     StorageRetirementHandle,
@@ -62,6 +66,7 @@ from tests.unit.test_host_shutdown_budget import (
     host_budget,  # noqa: F401 - the fixture, requested by name below
 )
 from tests.utils.aiosqlite_workers import aiosqlite_worker
+from tests.utils.settlement_wallet import SettlementWallet
 from tests.utils.virtual_clock import (
     await_within_hang_guard,
     pinned_loop_clock,
@@ -1023,6 +1028,238 @@ async def test_case_6_a_standalone_lifespan_is_refused_until_storage_retires(
 
 
 # ---------------------------------------------------------------------------
+# A standalone root's spawn tree
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_standalone_root_is_not_paid_a_refund_deferred_past_its_shutdown(
+    tmp_path, monkeypatch
+):
+    """A standalone root's spawn manager publishes the root itself, and the
+    root's shutdown never goes through ``remove_agent``. Its descendant whose
+    close overran has its refund deferred until that storage lets go, which
+    is after the root's own shutdown has closed its wallet. That refund is
+    not paid into the root's wallet: the root stopped being a live creditor
+    once its descendants were stopped, so the refund stays owed (an open
+    obligation with its amount). Restored (a re-enable), the root is a live
+    creditor again and one operator pass pays it once (rv-4328-3, r7 F1).
+
+    The real refund path and settlement router run, against a fake wallet."""
+    root_did = "did:test:standalone-root"
+    async with booted_agent(
+        tmp_path / "child", name="DeferredChild", provenance=_PROVENANCE,
+        features=set(),
+    ) as agent:
+        manager = AgentManager(base_data_dir=tmp_path, startup_roster_enabled=False)
+        wallet = SettlementWallet(agent_id=root_did, initial_balance=100)
+        root = SimpleNamespace(did=root_did, agent_id=root_did, wallet=wallet)
+        manager._agents["Root"] = root
+        manager._agent_names[root_did] = "Root"
+        delegated = await create_delegated_wallet(
+            wallet, root_did, agent.did, Decimal("30"),
+        )
+        await delegated.transfer(Decimal("10"), "work")
+        manager._agents["DeferredChild"] = agent
+        manager._agent_names[agent.did] = "DeferredChild"
+        manager._child_budgets["DeferredChild"] = (delegated, wallet)
+        held = _HeldClose(agent, monkeypatch)
+        stopped = []
+
+        async def stop_descendants(parent_did, *, offboard_runtime):
+            assert (parent_did, offboard_runtime) == (root_did, False)
+            await _remove_leaving_storage_retiring(manager, "DeferredChild", held)
+            stopped.append(parent_did)
+            return 1
+
+        monkeypatch.setattr(manager, "terminate_children", stop_descendants)
+        try:
+            await await_within_hang_guard(
+                manager.shutdown_spawn_authority_tree(root),
+                step="stopping the root's spawn tree",
+            )
+            assert stopped == [root_did]
+            assert held.worker.is_alive()
+            assert manager._releases().deferred_refund("DeferredChild")
+            # The root is still published in its own spawn manager, with the
+            # wallet its shutdown now closes.
+            assert manager._agents["Root"] is root
+            with pytest.raises(ValueError, match="not live"):
+                await manager.settle_open_delegated_obligations("Root")
+        finally:
+            held.release.set()
+        await _join_the_released_worker(held.worker)
+        await await_within_hang_guard(
+            _until(lambda: not manager.agent_releases_pending()),
+            step="the deferred refund running",
+        )
+        assert manager.deferred_agent_release_failures() == []
+        assert wallet.status_calls == [] and wallet.release_calls == []
+        assert wallet.credits == []
+        [owed] = manager._delegated_obligations().obligations()
+        assert owed.key == (delegated.allocation.allocation_id, root_did)
+        assert (owed.state, owed.amount) == (STATE_OPEN, "20")
+        assert "DeferredChild" not in manager._child_budgets
+
+        # Re-enabled, the root is restored and is a live creditor again.
+        monkeypatch.setattr(manager, "load_from_config", AsyncMock(return_value=0))
+        await manager.restore_spawn_authority_tree(root)
+        await manager.settle_open_delegated_obligations("Root")
+        assert wallet.credits == [Decimal("20")]
+        assert manager._delegated_obligations().obligations() == []
+
+
+@pytest.mark.asyncio
+async def test_a_standalone_teardown_keeps_the_roots_spawn_manager_while_storage_retires(
+    monkeypatch,
+):
+    """The standalone teardown asks the root's Spawn feature for its own
+    spawn manager and keeps it, as a fleet's manager is kept, while a
+    stopped descendant's storage is still retiring: a new lifespan, which
+    would restore those descendants and reopen their databases, is refused
+    until that storage lets go and its deferred release has run (r7 F1)."""
+    from fastapi import FastAPI
+
+    manager = AgentManager(startup_roster_enabled=False)
+    database = _RetiringDatabase()
+    owner = _RecordingOwner()
+    releases = AgentResourceReleases(owner)
+    releases.retain("StoppedChild", StorageRetirementHandle(database))
+    assert isinstance(
+        releases.release_agent_resources("StoppedChild", AgentRelease(refund=True)),
+        AgentReleaseDeferred,
+    )
+    manager._agent_resource_releases = releases
+    assert manager.agent_releases_pending()
+    feature = SpawnFeature.__new__(SpawnFeature)
+    feature._retained_standalone_manager = manager
+    assert feature.standalone_spawn_manager() is manager
+    root = SimpleNamespace(
+        get_feature=lambda name: feature if name == "SpawnFeature" else None,
+    )
+    shutdowns = []
+
+    async def stopped(agent, **_kwargs):
+        shutdowns.append(agent)
+        return True
+
+    monkeypatch.setattr(server, "_shutdown_single_agent", stopped)
+    app = FastAPI()
+    app.state.agent = root
+    await server._shutdown_server_agents(app)
+    assert shutdowns == [root]
+    assert app.state.agent is None
+    assert app.state.agent_managers_releasing == [manager]
+    with pytest.raises(RuntimeError, match="must retire before restart"):
+        server._require_retired_server_resources(app)
+
+    database.retire()
+    await await_within_hang_guard(
+        _until(lambda: not manager.agent_releases_pending()),
+        step="the descendant's deferred release",
+    )
+    assert [name for name, _release in owner.admitted] == ["StoppedChild"]
+    server._require_retired_server_resources(app)
+    assert app.state.agent_managers_releasing == []
+
+
+class _CloseFailed:
+    """A primary database whose retirement nothing can complete."""
+
+    connection_retirement_pending = True
+    connection_retirement_failed = True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spawn_feature", ["serving", "soft-disabled"])
+async def test_a_standalone_roots_spawn_tree_is_in_health_and_reached_by_the_host_routes(
+    tmp_path, monkeypatch, spawn_feature,
+):
+    """A standalone server has no ``app.state.agent_manager``: its root's
+    descendants live in the manager its Spawn feature owns, kept by the
+    feature while the root serves, and retained once a soft-disable stopped
+    the tree. ``/health/detailed`` reports that manager's
+    ``agent_resource_releases`` check, and the host release routes act on
+    it: a descendant whose storage close failed, and the open obligation its
+    deferred refund recorded, are never silent, and an operator can release
+    them (C3, rv-4328-2). Before this, health returned only the root's own
+    result and every route answered 503.
+
+    The real refund path and settlement router then pay the creditor once,
+    against a fake wallet."""
+    import httpx
+    from unittest.mock import MagicMock
+
+    from tests.unit.test_delegated_settlement import _held
+
+    manager, wallet, _delegated_budget = await _held(tmp_path)
+    releases = manager._releases()
+    releases.retain("Debtor", StorageRetirementHandle(_CloseFailed()))
+    held = releases.release_agent_resources("Debtor", AgentRelease(refund=True))
+    assert isinstance(held, AgentReleaseDeferred) and held.held
+    [owed] = manager._delegated_obligations().obligations()
+    assert (owed.state, owed.amount) == (STATE_OPEN, None)
+
+    feature = SpawnFeature.__new__(SpawnFeature)
+    if spawn_feature == "serving":
+        feature._agent_manager = manager
+        feature._standalone_manager_owned = True
+    else:
+        feature._retained_standalone_manager = manager
+    health_feature = MagicMock()
+    health_feature.get_latest = AsyncMock(
+        return_value={"status": "healthy", "checks": []},
+    )
+    health_feature.__class__.__name__ = "HealthFeature"
+    root = MagicMock()
+    root.features = {"HealthFeature": health_feature}
+    root.get_feature = lambda name: feature if name == "SpawnFeature" else None
+
+    app = server.app
+    for attribute, value in (
+        ("agent", root), ("agent_manager", None), ("startup_error", None),
+        ("mandatory_feature_failures", []),
+    ):
+        monkeypatch.setattr(app.state, attribute, value, raising=False)
+    monkeypatch.setenv("KESTREL_API_KEY", "standalone-test-key")
+    headers = {"X-API-Key": "standalone-test-key"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://host.test",
+    ) as client:
+        detailed = await client.get("/health/detailed", headers=headers)
+        assert detailed.status_code == 200, detailed.text
+        body = detailed.json()
+        [check] = [
+            check for check in body["checks"]
+            if check["name"] == "agent_resource_releases"
+        ]
+        assert check["status"] == "fail", check
+        assert check["details"]["failed_storage_retirements"] == ["Debtor"]
+        obligations = check["details"]["delegated_refund_obligations"]
+        assert obligations["open_obligations"] == 1, obligations
+        assert body["status"] == "degraded"
+
+        released = await client.post(
+            "/api/host/releases/failed-storage/Debtor",
+            json={"reason": "the database file was checked by hand"},
+            headers=headers,
+        )
+        assert released.status_code == 200, released.text
+        await await_within_hang_guard(
+            _until(lambda: not releases.reserves("Debtor")),
+            step="the operator-released descendant's release",
+        )
+        assert wallet.credits == [Decimal("20")]
+        assert manager._delegated_obligations().obligations() == []
+        settled = await client.get("/health/detailed", headers=headers)
+    [check] = [
+        check for check in settled.json()["checks"]
+        if check["name"] == "agent_resource_releases"
+    ]
+    assert check["status"] == "pass", check
+
+
+# ---------------------------------------------------------------------------
 # Reopening the databases, and agents never published
 # ---------------------------------------------------------------------------
 
@@ -1329,3 +1566,134 @@ async def test_the_manager_names_and_counts_a_failed_close_for_health(tmp_path):
     assert manager.deferred_agent_release_failures()
     assert manager.release_after_failed_storage_retirement("Failed") is True
     assert manager.deferred_agent_release_failures() == []
+
+
+# ---------------------------------------------------------------------------
+# A deferred release's failure is kept only while the record that owns it is
+# ---------------------------------------------------------------------------
+
+
+def _operator_hold(name: str):
+    from kestrel_sovereign.spawn.delegated_obligations import (
+        DEFER_OPERATOR_CONFLICT_HOLD,
+        SOURCE_RELEASE_REJECTED,
+        STATE_DEFERRED,
+        DelegatedRefundHeld,
+        DelegatedRefundObligation,
+    )
+
+    return DelegatedRefundHeld(DelegatedRefundObligation(
+        allocation_id=f"allocation:{name}", creditor_agent_id="did:test:creditor",
+        creditor_did="did:test:creditor", creditor_name="Creditor",
+        debtor_name=name, debtor_did=f"did:test:{name}", allocation_amount="5",
+        currency="FIL", state=STATE_DEFERRED, reason=DEFER_OPERATOR_CONFLICT_HOLD,
+        source=SOURCE_RELEASE_REJECTED,
+    ))
+
+
+def _acknowledge_owning_record(manager: AgentManager, record: str) -> None:
+    kind, _sep, record_id = record.partition(":")
+    if kind == "unsafe_removal_budget_release":
+        assert manager.acknowledge_unsafe_removal_budget_release_failure(record_id)
+    else:
+        assert kind == "unsafe_quarantined_shutdown", record
+        assert manager.acknowledge_unsafe_quarantined_shutdown_failure(record_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["refund", "removal"])
+async def test_a_deferred_release_failure_is_let_go_once_its_owning_record_is_acknowledged(
+    tmp_path, refunds, kind,
+):
+    """A deferred release has no caller, so its failure keeps a server from
+    letting the manager go and refuses the next lifespan (rv-4328-2). It is
+    not a record of its own: it is named in health with the one record that
+    owns it (an unsafe refund or cleanup record), and acknowledging that
+    record lets go of the failure and of the manager. Before this, nothing
+    ever cleared it and every later lifespan was refused for good."""
+    from fastapi import FastAPI
+
+    from kestrel_sovereign.multi_agent.agent_release import RuntimeNamespaceRelease
+
+    name = "FailingRelease"
+    manager = AgentManager(base_data_dir=tmp_path)
+    if kind == "refund":
+        manager._child_budgets[name] = (
+            _delegated("did:test:failing-release"), SimpleNamespace(),
+        )
+        refunds.failures[name] = RuntimeError("the creditor wallet refused the refund")
+        release = AgentRelease(refund=True)
+    else:
+        release = AgentRelease(runtime=RuntimeNamespaceRelease(
+            agent_name=name, agent_id="did:test:failing-release",
+            target_error=RuntimeError("the runtime namespace cannot be resolved"),
+        ))
+    database = _RetiringDatabase()
+    releases = manager._releases()
+    releases.retain(name, StorageRetirementHandle(database))
+    assert isinstance(releases.release_agent_resources(name, release), AgentReleaseDeferred)
+    app = FastAPI()
+    app.state.agent_managers_releasing = [manager]
+
+    database.retire()
+    await await_within_hang_guard(
+        _until(lambda: manager.deferred_agent_release_failures()),
+        step="the deferred release failing",
+    )
+    [failure] = manager.deferred_agent_release_failures()
+    [reported] = manager.agent_release_health()["deferred_release_failures"]
+    assert reported["agent_name"] == name
+    assert reported["record"].startswith(
+        "unsafe_removal_budget_release:" if kind == "refund"
+        else "unsafe_quarantined_shutdown:"
+    ), reported
+    assert server._agent_release_health_check(manager)["status"] == "fail"
+    for _start in range(2):
+        with pytest.raises(RuntimeError, match="must retire before restart") as refused:
+            server._require_retired_server_resources(app)
+        assert any(error is failure for error in _errors_in(refused.value))
+        assert app.state.agent_managers_releasing == [manager]
+
+    _acknowledge_owning_record(manager, reported["record"])
+    assert manager.deferred_agent_release_failures() == []
+    assert manager.agent_release_health()["deferred_release_failures"] == []
+    server._require_retired_server_resources(app)
+    assert app.state.agent_managers_releasing == []
+
+
+@pytest.mark.asyncio
+async def test_a_held_deferred_refund_is_owned_by_its_obligation_not_kept_by_the_manager(
+    tmp_path, refunds,
+):
+    """A deferred refund held for an operator is owned by its durable
+    obligation in operator_conflict_hold, which outlives the manager, is
+    reported in health and is resolved by an operator. It is not kept as a
+    failure of the manager: that would refuse every later lifespan, and the
+    lifespan is where an operator resolves it."""
+    from fastapi import FastAPI
+
+    name = "HeldRefund"
+    manager = AgentManager(base_data_dir=tmp_path)
+    manager._child_budgets[name] = (_delegated("did:test:held-refund"), SimpleNamespace())
+    refunds.failures[name] = _operator_hold(name)
+    database = _RetiringDatabase()
+    releases = manager._releases()
+    releases.retain(name, StorageRetirementHandle(database))
+    assert isinstance(
+        releases.release_agent_resources(name, AgentRelease(refund=True)),
+        AgentReleaseDeferred,
+    )
+    app = FastAPI()
+    app.state.agent_managers_releasing = [manager]
+
+    database.retire()
+    await await_within_hang_guard(
+        _until(lambda: not manager.agent_releases_pending()),
+        step="the deferred refund being held",
+    )
+    assert refunds.names == [name]
+    assert name not in manager._child_budgets, "the obligation, not the hold, owns it"
+    assert manager.deferred_agent_release_failures() == []
+    assert manager.agent_release_health()["deferred_release_failures"] == []
+    server._require_retired_server_resources(app)
+    assert app.state.agent_managers_releasing == []

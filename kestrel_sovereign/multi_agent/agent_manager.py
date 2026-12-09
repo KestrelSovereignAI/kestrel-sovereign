@@ -11,6 +11,7 @@ available for local dev (separate OS processes per agent).
 
 import asyncio
 import copy
+import functools
 import inspect
 import logging
 import math
@@ -124,6 +125,7 @@ from .agent_release import (
     AgentReleaseDeferred,
     AgentResourceReleases,
     AgentResourcesReleased,
+    DeferredReleaseFailure,
     RuntimeNamespaceRelease,
 )
 from .config import (
@@ -1628,6 +1630,12 @@ class AgentManager:
         # Original instances remain privately owned in the topology maps and
         # are reachable through _get_agent_for_lifecycle until cleanup settles.
         self._fenced_agent_routes: dict[str, KestrelAgent] = {}
+        # A standalone root whose spawn tree ``shutdown_spawn_authority_tree``
+        # stopped, until ``restore_spawn_authority_tree`` restores it. The
+        # root's own shutdown is under way, so it is not a live creditor: a
+        # delegated refund deferred past that point stays owed, never paid
+        # into its closing wallet (#4328).
+        self._stopped_spawn_roots: list[KestrelAgent] = []
         # A deadline may have to abandon the *wait*, never the work owner. Keep
         # cancellation-resistant admission tasks strongly owned until they
         # actually settle, then consume their terminal outcome.
@@ -7434,6 +7442,11 @@ class AgentManager:
         roots = _loaded_agent_bound_dids(root_agent)
         if not roots:
             raise RuntimeError("Standalone spawn restoration requires a stable root DID")
+        # Restored, the root is a live creditor again (``_live_creditor``).
+        self._stopped_spawn_roots = [
+            stopped for stopped in self._stopped_spawn_roots
+            if stopped is not root_agent
+        ]
         return await self.load_from_config(
             MultiAgentConfig(agents={}),
             authority_roots=roots,
@@ -7447,6 +7460,11 @@ class AgentManager:
         descendants still need an owned deadline while this process remains
         alive, even though there is no runtime for ``terminate_children`` to
         visit.
+
+        Once its descendants are stopped the root is no longer a live
+        creditor (``_live_creditor``) until ``restore_spawn_authority_tree``
+        restores it: a delegated refund deferred until a descendant's storage
+        lets go is then never paid into the root's closing wallet (#4328).
         """
 
         roots = _loaded_agent_bound_dids(root_agent)
@@ -7485,6 +7503,13 @@ class AgentManager:
             except BaseException as exc:
                 outcomes.append(exc)
             outcomes.extend(drain_withdrawals)
+            # Its descendants are stopped and the root's own shutdown goes on
+            # to close its wallet: from here it is not a live creditor. A
+            # refund a descendant's retiring storage deferred past this point
+            # stays owed (``creditor_not_live``) rather than being paid into
+            # that wallet, until the root is restored (#4328, rv-4328-3).
+            if all(stopped is not root_agent for stopped in self._stopped_spawn_roots):
+                self._stopped_spawn_roots.append(root_agent)
             _raise_lifecycle_outcomes(
                 "Standalone spawn descendant shutdown had terminal failures",
                 outcomes,
@@ -11680,7 +11705,8 @@ class AgentManager:
 
     def deferred_agent_release_failures(self) -> list[BaseException]:
         """Failures of releases that ran once their storage let go, and every
-        storage close that failed."""
+        storage close that failed, while the record that owns each is
+        outstanding (``_settle_agent_release``)."""
         return list(self._releases().deferred_release_failures)
 
     def release_after_failed_storage_retirement(self, name: str) -> bool:
@@ -11697,7 +11723,9 @@ class AgentManager:
         """What is not yet released, for health (#4328, C3).
 
         Deferred releases (storage still retiring), failed storage closes
-        (held for an operator), and the delegated refund obligations exactly
+        (held for an operator), the failures deferred releases left, each
+        with the record that owns it (``deferred_agent_release_failures``),
+        and the delegated refund obligations exactly
         as the store's one programmatic read reports them
         (``DelegatedObligationStore.report``: every deferral reason with its
         count and oldest age, every hold source, the (f) occurrences per
@@ -11707,6 +11735,18 @@ class AgentManager:
         """
         releases = self._releases()
         deferred = releases.deferred_names()
+        # What keeps a server from letting this manager go: each with the
+        # one record that owns it, by which an operator clears it.
+        deferred_failures = [
+            {
+                "agent_name": failure.agent_name,
+                "record": failure.record,
+                "failure": _bounded_shutdown_metadata(
+                    f"{public_exception_type_name(failure.error)}: {failure.error}"
+                ),
+            }
+            for failure in releases.outstanding_failures()
+        ]
         stranded: list[dict[str, object]] = []
         try:
             obligations: dict[str, object] = self.delegated_obligation_report()
@@ -11729,6 +11769,7 @@ class AgentManager:
         return {
             "deferred_releases": deferred,
             "failed_storage_retirements": releases.failed_retirements(),
+            "deferred_release_failures": deferred_failures,
             "delegated_refund_obligations": obligations,
             "stranded_deferred_obligations": stranded,
         }
@@ -11781,7 +11822,11 @@ class AgentManager:
         creditor = self.get_agent(creditor_name)
         creditor_did = _loaded_agent_did(creditor) if creditor is not None else None
         wallet = getattr(creditor, "wallet", None)
-        if not creditor_did or wallet is None:
+        if (
+            not creditor_did
+            or wallet is None
+            or self._live_creditor(creditor_did) is not creditor
+        ):
             raise ValueError(
                 f"Creditor '{creditor_name}' is not live with a wallet; its "
                 "delegated refunds are never paid elsewhere."
@@ -11831,9 +11876,8 @@ class AgentManager:
         return lock
 
     def _live_creditor_wallet(self, creditor_did: str):
-        """The wallet of the creditor published under ``creditor_did``, or None."""
-        name = self._agent_names.get(creditor_did)
-        creditor = self._agents.get(name) if isinstance(name, str) else None
+        """The wallet of the live creditor under ``creditor_did`` (``_live_creditor``), or None."""
+        creditor = self._live_creditor(creditor_did)
         return getattr(creditor, "wallet", None) if creditor is not None else None
 
     async def _run_delegated_settlement_pass(
@@ -12038,32 +12082,50 @@ class AgentManager:
 
     async def _settle_agent_release(
         self, name: str, admission: "_AdmittedAgentRelease",
-    ) -> list[BaseException]:
+    ) -> list[DeferredReleaseFailure]:
         """Join a release that ran once its storage let go; keep its failures.
 
-        A refund failure is already retained as unsafe ordinary-release
-        evidence by its completion observer. A removal failure is retained
-        as unsafe quarantined cleanup, which keeps the name reserved until an
-        operator acknowledges it.
+        Each failure is kept only while the one record that owns it is
+        outstanding (``DeferredReleaseFailure``), so acknowledging that
+        record lets go of the failure too, and a manager kept for it is not
+        kept for good:
+
+        * a refund failure is owned by its unsafe ordinary-release record
+          (``acknowledge_unsafe_removal_budget_release_failure``), which its
+          completion observer keeps (recorded here if it did not);
+        * a held refund (``DelegatedRefundHeld``) is owned by its durable
+          obligation in operator_conflict_hold, which health reports and an
+          operator resolves; it outlives the manager, so it is not kept here;
+        * a removal failure is owned by its unsafe quarantined cleanup
+          record, which keeps the name reserved until an operator
+          acknowledges it (``acknowledge_unsafe_quarantined_shutdown_failure``).
         """
-        failures: list[BaseException] = []
+        failures: list[DeferredReleaseFailure] = []
         if admission.budget_release is not None:
+            record = admission.budget_release
+            evictions_before = self._unsafe_removal_budget_release_failure_evictions
             current = asyncio.current_task()
             withdrawals_before = current.cancelling() if current is not None else 0
+            refund_failure: Optional[BaseException] = None
             try:
-                await self._await_child_budget_release_cancellation_safe(
-                    admission.budget_release.task,
-                )
+                await self._await_child_budget_release_cancellation_safe(record.task)
             except asyncio.CancelledError:
                 if current is not None and current.cancelling() > withdrawals_before:
                     raise  # This release itself was cancelled.
-                failures.append(asyncio.CancelledError("deferred refund was cancelled"))
+                refund_failure = asyncio.CancelledError("deferred refund was cancelled")
+            except DelegatedRefundHeld as held:
+                logger.warning(
+                    "Deferred refund of agent %r is held for an operator by its "
+                    "obligation: %s", name, held,
+                )
             except BaseException as error:  # noqa: BLE001 - nobody else can report it
-                # A deferred release has no caller to raise to. Its refund's
-                # completion observer has already kept the unsafe evidence
-                # (and any native control); keep the failure for the owner
-                # that later lets this manager go.
-                failures.append(error)
+                # A deferred release has no caller to raise to. Keep the
+                # failure for the owner that later lets this manager go.
+                refund_failure = error
+            if refund_failure is not None:
+                failures.append(self._deferred_refund_failure(
+                    name, record, refund_failure, evictions_before=evictions_before,
+                ))
         removal = admission.runtime_removal
         if removal is not None:
             cancelled, _finite_failure = await removal.join(name)
@@ -12082,13 +12144,16 @@ class AgentManager:
                     )
                     failure = None
             if failure is not None:
-                failures.append(failure)
                 self._next_shutdown_reaper_id += 1
                 now = time.monotonic()
+                reaper_id = _bounded_shutdown_metadata(
+                    f"{self._next_shutdown_reaper_id}:{name}"
+                )
+                cleanup_evictions_before = (
+                    self._unsafe_quarantined_shutdown_failure_evictions
+                )
                 self._retain_unsafe_quarantined_history(QuarantinedShutdownHistory(
-                    reaper_id=_bounded_shutdown_metadata(
-                        f"{self._next_shutdown_reaper_id}:{name}"
-                    ),
+                    reaper_id=reaper_id,
                     agent_name=_bounded_shutdown_metadata(name),
                     canonical_agent_name=_bounded_shutdown_metadata(
                         self._canonical_agent_name(name)
@@ -12100,11 +12165,76 @@ class AgentManager:
                         f"{public_exception_type_name(failure)}: {failure}"
                     ),
                 ))
+                failures.append(DeferredReleaseFailure(
+                    error=failure,
+                    agent_name=name,
+                    record=f"unsafe_quarantined_shutdown:{reaper_id}",
+                    outstanding=functools.partial(
+                        self._unsafe_cleanup_record_outstanding,
+                        reaper_id, cleanup_evictions_before,
+                    ),
+                ))
                 logger.error(
                     "Deferred runtime offboarding of agent %r failed: %s",
                     name, failure,
                 )
         return failures
+
+    def _deferred_refund_failure(
+        self, name: str, record: InflightRemovalBudgetRelease,
+        failure: BaseException, *, evictions_before: int,
+    ) -> DeferredReleaseFailure:
+        """``failure``, kept while its unsafe ordinary-release record is.
+
+        The refund's completion observer records that evidence for a
+        registered release. If it did not (and the record was not evicted
+        meanwhile), it is recorded here, so the failure always has a record
+        an operator acknowledges.
+        """
+        if (
+            record.release_id not in self._unsafe_removal_budget_release_failures
+            and self._unsafe_removal_budget_release_failure_evictions == evictions_before
+        ):
+            self._record_unsafe_removal_budget_release_failure(record, failure)
+        return DeferredReleaseFailure(
+            error=failure,
+            agent_name=name,
+            record=f"unsafe_removal_budget_release:{record.release_id}",
+            outstanding=functools.partial(
+                self._unsafe_refund_record_outstanding,
+                record.release_id, evictions_before,
+            ),
+        )
+
+    def _unsafe_refund_record_outstanding(
+        self, release_id: str, evictions_before: int,
+    ) -> bool:
+        """Whether unsafe ordinary-release record ``release_id`` is unacknowledged.
+
+        Evicted to keep its bound, it stays outstanding until the aggregate
+        eviction acknowledgement covers it.
+        """
+        if release_id in self._unsafe_removal_budget_release_failures:
+            return True
+        return (
+            self._unsafe_removal_budget_release_failure_evictions > evictions_before
+            and self.unsafe_removal_budget_release_failure_eviction_count > 0
+        )
+
+    def _unsafe_cleanup_record_outstanding(
+        self, reaper_id: str, evictions_before: int,
+    ) -> bool:
+        """Whether unsafe quarantined cleanup record ``reaper_id`` is unacknowledged.
+
+        Evicted to keep its bound, it stays outstanding until the aggregate
+        eviction acknowledgement covers it.
+        """
+        if reaper_id in self._unsafe_quarantined_shutdown_failures:
+            return True
+        return (
+            self._unsafe_quarantined_shutdown_failure_evictions > evictions_before
+            and self.unsafe_quarantined_shutdown_failure_eviction_count > 0
+        )
 
     async def _agent_release_ready(self) -> None:
         """Wait until a terminal drain no longer seals release admission."""
@@ -12198,14 +12328,35 @@ class AgentManager:
             detail=detail,
         )
 
-    def _creditor_wallet_is_live(self, creditor_did: str, parent_wallet) -> bool:
-        """Whether the original creditor is published with the original wallet.
+    def _live_creditor(self, creditor_did: str):
+        """The creditor published under ``creditor_did`` while it is not
+        shutting down, or None.
 
-        A refund is paid only into the wallet that reserved the hold, while
-        its agent is live: never re-targeted, never into a closed wallet.
+        A delegated refund is paid only into its original creditor's wallet
+        while that creditor is live (rv-4328-3): never re-targeted, and never
+        into a wallet that is closing or closed. A creditor is shutting down
+        once its public route is fenced (``remove_agent`` fences it before
+        its shutdown starts) or, as a standalone root, once
+        ``shutdown_spawn_authority_tree`` stopped its descendants and until
+        ``restore_spawn_authority_tree`` restores it. Every refund path asks
+        this one predicate.
         """
         name = self._agent_names.get(creditor_did)
         creditor = self._agents.get(name) if isinstance(name, str) else None
+        if creditor is None or self._agent_route_is_fenced(name, creditor):
+            return None
+        if any(creditor is stopped for stopped in self._stopped_spawn_roots):
+            return None
+        return creditor
+
+    def _creditor_wallet_is_live(self, creditor_did: str, parent_wallet) -> bool:
+        """Whether the original creditor is live with the original wallet.
+
+        A refund is paid only into the wallet that reserved the hold, while
+        its agent is live (``_live_creditor``): never re-targeted, never into
+        a closing or closed wallet.
+        """
+        creditor = self._live_creditor(creditor_did)
         return creditor is not None and getattr(creditor, "wallet", None) is parent_wallet
 
     async def _release_child_budget_entry(

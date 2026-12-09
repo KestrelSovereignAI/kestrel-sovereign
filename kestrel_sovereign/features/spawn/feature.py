@@ -816,6 +816,27 @@ class SpawnFeature(Feature):
 
         await self._get_ready_agent_manager()
 
+    def standalone_spawn_manager(self):
+        """The private manager this feature owns for a standalone root, or None.
+
+        A fleet's agents share the host's manager. A standalone root's spawn
+        tree lives in a manager of this feature's own, kept here once the
+        tree is stopped so a later shutdown or re-enable reaches the same
+        one. The server's standalone teardown asks it whether a stopped
+        descendant's storage is still retiring (#4328).
+        """
+        from kestrel_sovereign.multi_agent.agent_manager import AgentManager
+
+        retained = vars(self).get("_retained_standalone_manager")
+        if isinstance(retained, AgentManager):
+            return retained
+        manager = vars(self).get("_agent_manager")
+        if getattr(self, "_standalone_manager_owned", False) and isinstance(
+            manager, AgentManager
+        ):
+            return manager
+        return None
+
     def _set_agent_manager(self, manager):
         """Explicitly set the AgentManager (used in testing)."""
         self._retained_standalone_manager = None
