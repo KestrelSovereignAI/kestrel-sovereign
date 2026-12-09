@@ -128,7 +128,56 @@ Uses a hold/release pattern, not a transfer:
 2. Parent's wallet is debited by 10.0 (hold)
 3. Child gets a `DelegatedWallet` with a ceiling of 10.0
 4. Every child transaction checks: `spent + cost <= ceiling`
-5. On termination: unspent remainder is credited back to parent
+5. On termination: the unspent remainder is settled back to the parent's
+   wallet as a durable obligation (below)
+
+#### Settlement (#4328)
+
+Exactly-once settlement is the creditor wallet's own guarantee: it credits the
+refund and marks the allocation `released` in one transaction keyed by the
+allocation. Core does not infer that guarantee from method names. A wallet
+declares it with a `DelegatedSettlementCapability` under
+`kestrel_delegated_settlement_capability` on the wallet itself, naming the
+exact status read it settles on: `delegated_allocation_status`, keyed
+`(allocation_id, agent_id)`, returning `released`, `amount`, `currency` and
+`durable_child` (`kestrel_sovereign/spawn/delegated_wallet.py`).
+
+A budgeted spawn is refused by name, before any allocation, unless the parent
+wallet passes that check. Absent, plain-deposit, PostgreSQL (until
+KestrelSovereignAI/kestrel-feature-wallet#17) and undeclared wallets are
+refused, as is a declaration with another status shape. Until #4328 PR-B, a
+wallet that would provision a durable child
+(`reserve_and_provision_delegated_child_wallet`) and a budgeted parent's own
+delegated wallet are refused too. A child that would hold spawn rights
+(`max_child_depth > 0`) is refused unless the declaration also covers
+`release_and_fence_delegated_child_wallet`.
+
+A refund is a durable host obligation in
+`agent_data/.kestrel-delegated-obligations.json`, keyed
+`(allocation_id, creditor agent_id)` with the creditor's DID, the amount and
+the currency (`kestrel_sovereign/spawn/delegated_obligations.py`). It is
+committed before the in-memory hold is dropped and before the creditor wallet
+is called. Only the wallet's status read settles it:
+
+- released with the same amount and currency: settled, and the record removed;
+- released with another amount or currency: held as `release_conflict`;
+- not released, `durable_child`: no plain release is made; it is deferred as
+  `requires_child_fencing_release` for #4328 PR-B to drain;
+- not released otherwise: `release_delegated_allocation` once, then the status
+  read again. A wallet that still reports it not released (or raised
+  `ValueError`) is held as `release_rejected`; a `RuntimeError` is held as
+  `release_conflict`; any other failure as `release_unconfirmed`; an
+  unreadable status as `status_unknown`.
+
+A refund is paid only into the original creditor's wallet, while that agent is
+live (`creditor_unavailable` otherwise): never re-targeted, never into a closed
+wallet. A creditor with an unsettled obligation cannot be removed, and a child
+that still owes one counts as a budgeted descendant. Holds are never retried
+automatically. `/health/detailed` reports every unsettled obligation, counted
+by state and reason, under the `agent_resource_releases` check. An `open`
+obligation (a crash between the pointer and the confirmed settlement) is
+retried by `AgentManager.settle_open_delegated_obligations`, which asks the
+status first, so a refund already paid is never paid again.
 
 ### Lifecycle
 

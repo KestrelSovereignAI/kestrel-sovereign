@@ -1828,7 +1828,10 @@ class TestSpawnFeatureWithManager:
         finally:
             child.allow_shutdown_finish.set()
 
-        manager._offboard_agent_runtime_namespace.assert_awaited_once_with(child, withdrawals=[])
+        manager._offboard_agent_runtime_namespace.assert_awaited_once_with(
+            child, name="helper", retire_persistent_registration=False,
+            withdrawals=[],
+        )
 
     @pytest.mark.asyncio
     async def test_terminate_child_flattens_grouped_retained_agents(self):

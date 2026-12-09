@@ -7,6 +7,7 @@ momentary cooperative Stop authority in :mod:`kestrel_sovereign.stop`.
 from .enforcement import (
     HeldWorkDisposition,
     HoldEnforcementUnavailableError,
+    STORAGE_NOT_YET_RELEASED,
     HoldTurnRefusal,
     build_bound_host_context,
     close_bound_host_context,
@@ -56,6 +57,7 @@ from .state import (
 
 __all__ = [
     "complete_bound_agent_shutdown",
+    "STORAGE_NOT_YET_RELEASED",
     "HOST_HOLD_TARGET",
     "SELF_HOLD_HISTORY_LIMIT",
     "SELF_HOLD_REDACTION_POLICY",

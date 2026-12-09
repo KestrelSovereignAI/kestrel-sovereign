@@ -217,6 +217,7 @@ async def main():
     llm_service = LLMService()
     agent = KestrelAgent(did=agent_did, storage_path=storage_path, llm_service=llm_service)
     from kestrel_sovereign.hold import (
+        STORAGE_NOT_YET_RELEASED,
         complete_bound_agent_shutdown,
         initialize_with_bound_hold_context,
     )
@@ -312,7 +313,10 @@ async def main():
             failures.append(reporting_failure)
             raise
         finally:
-            await complete_bound_agent_shutdown(agent, hold_context, prior_errors=failures)
+            if not await complete_bound_agent_shutdown(
+                agent, hold_context, prior_errors=failures,
+            ):
+                print(STORAGE_NOT_YET_RELEASED)
 
 
 if __name__ == "__main__":

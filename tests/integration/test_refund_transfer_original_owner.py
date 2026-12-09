@@ -14,6 +14,7 @@ from kestrel_sovereign.spawn.delegated_wallet import BudgetAllocation, Delegated
 from tests.integration.test_execution_authority_postgres import GenerationFence, native_pg as native_pg
 from tests.integration.test_execution_custody_review30_pg import lose_ack
 from tests.unit.test_host_context_native_cleanup import _actual_operation
+from tests.utils.settlement_wallet import DepositLedgerSettlement, treat_creditor_as_live
 
 
 @pytest.mark.asyncio
@@ -22,8 +23,15 @@ async def test_refund_transfer_never_drops_original_hold_or_accepted_owner(nativ
     backend, observer, schema = native_pg
     credit_entered, credit_release = asyncio.Event(), asyncio.Event()
 
-    class LocalLedger:
+    class LocalLedger(DepositLedgerSettlement):
         _balances = {"FIL": {"main": Decimal("0")}}
+
+        async def settlement_released(self, allocation_id):
+            # The wallet's own record: the native credit row, read back.
+            credited = await observer.fetchval(
+                f'SELECT count(*) FROM "{schema}".effects WHERE id=220'
+            )
+            return (Decimal("10"), "FIL") if credited else None
 
         async def deposit(self, amount, currency=None, to_audit=False, memo=""):
             assert amount == Decimal("10") and currency == "FIL" and not to_audit
@@ -32,7 +40,11 @@ async def test_refund_transfer_never_drops_original_hold_or_accepted_owner(nativ
             return True
 
     parent = LocalLedger()
-    delegated = DelegatedWallet(parent, BudgetAllocation(child_did="did:test:refund-transfer", amount=Decimal("10")))
+    delegated = DelegatedWallet(parent, BudgetAllocation(
+        child_did="did:test:refund-transfer", parent_did="did:test:creditor",
+        amount=Decimal("10"),
+    ))
+    treat_creditor_as_live(monkeypatch)
     entry = (delegated, parent)
     manager = AgentManager(base_data_dir=tmp_path)
     manager._child_budgets["child"] = entry
@@ -45,7 +57,9 @@ async def test_refund_transfer_never_drops_original_hold_or_accepted_owner(nativ
         actual = _actual_operation(coroutine)
         code = getattr(actual, "cr_code", None)
         selected = code is not None and (
-            (mode == "quarantine-admission" and code.co_qualname.endswith("_handoff_child_budget_release_to_quarantined_reaper.<locals>.release"))
+            # The handoff admits the same refund operation as an ordinary
+            # release (#4328): its outer cancellation-safe Task.
+            (mode == "quarantine-admission" and code.co_qualname == "AgentManager._release_child_budget_cancellation_safe")
             or (mode == "inner-admission" and code.co_qualname == "AgentManager._release_child_budget")
         )
         if selected:

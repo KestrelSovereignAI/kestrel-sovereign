@@ -71,11 +71,25 @@ from kestrel_sovereign.spawn.authority_registry import (
     SpawnAuthorityWitness,
     _identity_anchor_birth_status,
 )
+from kestrel_sovereign.spawn.delegated_obligations import (
+    HOLD_CREDITOR_UNAVAILABLE,
+    REASON_STORAGE_RETIRING,
+    STATE_DEFERRED,
+    STATE_HELD,
+    STATE_OPEN,
+    DelegatedObligationStore,
+    DelegatedObligationStoreError,
+    DelegatedRefundHeld,
+    DelegatedRefundObligation,
+)
 from kestrel_sovereign.spawn.delegated_wallet import (
+    DelegatedSettlementOutcome,
+    _currency_value,
     _default_currency_for,
     create_delegated_wallet,
-    has_durable_delegated_child_wallet_provisioning_contract,
-    release_delegated_wallet,
+    refuse_unsettled_delegated_spawn,
+    require_delegated_settlement_capability,
+    settle_delegated_allocation,
 )
 from kestrel_sovereign.spawn.mandate import (
     PersistedSpawnMandateExpiredError,
@@ -87,6 +101,15 @@ from kestrel_sovereign.spawn.mandate import (
 )
 from kestrel_sovereign.stop.types import AuthoritativeStopDescendant
 
+from kestrel_sovereign.storage.retirement import agent_storage_retirement_handle
+
+from .agent_release import (
+    AgentRelease,
+    AgentReleaseDeferred,
+    AgentResourceReleases,
+    AgentResourcesReleased,
+    RuntimeNamespaceRelease,
+)
 from .config import (
     RETIRED_SPAWN_MARKER,
     LocalAgentConfig,
@@ -601,6 +624,9 @@ def _runtime_offboarding_outcome_error(
 
     if result is RuntimeNamespaceCleanupOutcome.REMOVED:
         return None
+    if isinstance(result, AgentReleaseDeferred):
+        # Registered on the agent's storage handle; not a failure (#4328).
+        return None
     if (
         result is RuntimeNamespaceCleanupOutcome.ALREADY_ABSENT
         or result is RuntimeNamespaceCleanupOutcome.NOT_HOSTED
@@ -664,6 +690,8 @@ class QuarantinedShutdownReaper:
     #: calls it once the host shutdown budget is spent (#4028).
     cancel_remote_work: Optional[Callable[[str], List[str]]] = None
     remote_work_cancelled: bool = False
+    #: The routing name whose retained release this cleanup's end may let go.
+    release_name: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -687,6 +715,15 @@ class InflightRemovalBudgetRelease:
     child_name: str
     task: "asyncio.Future[object]"
     started_monotonic: float
+
+
+@dataclass(frozen=True)
+class _AdmittedAgentRelease:
+    """The work ``release_agent_resources`` admitted for one agent (#4328)."""
+
+    budget_release: Optional[InflightRemovalBudgetRelease] = None
+    runtime_removal: object = None
+    runtime_agent_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -3673,7 +3710,23 @@ class AgentManager:
                     self._withdraw_initialized_agent(name, agent)
         else:
             self._withdraw_initialized_agent(name, agent)
-        await self._shutdown_unregistered_agent(name, agent)
+        await self._shutdown_retained_unregistered_agent(name, agent)
+
+    async def _shutdown_retained_unregistered_agent(
+        self, name: str, agent: KestrelAgent
+    ) -> None:
+        """Shut down a never-published agent, retaining its storage handle.
+
+        The handle is retained before the shutdown starts, so nothing a
+        caller releases afterwards (a rolled-back spawn's refund or runtime
+        removal, or the same name admitted again) runs while the worker its
+        storage close left running may still hold the databases (#4328).
+        """
+        self._retain_agent_storage(name, agent)
+        try:
+            await self._shutdown_unregistered_agent(name, agent)
+        finally:
+            self._releases().release_agent_resources(name)
 
     async def _discard_unpublished_initialized_agents(
         self,
@@ -3692,7 +3745,7 @@ class AgentManager:
         """
 
         cleanup = (
-            self._shutdown_unregistered_agent
+            self._shutdown_retained_unregistered_agent
             if already_withdrawn
             else self._discard_unpublished_initialized_agent
         )
@@ -6525,6 +6578,13 @@ class AgentManager:
                     raise RuntimeError(
                         f"Agent '{name}' has unresolved quarantined cleanup"
                     )
+                # Its databases must not reopen while a worker an overrunning
+                # close left running may still hold them (#4328).
+                if self._releases().reserves(canonical_name):
+                    raise RuntimeError(
+                        f"Agent '{name}' is stopped, but its resources are not "
+                        "yet released: its storage is still retiring"
+                    )
                 # Successful quarantine retires its task record before the
                 # terminal drain reconciles the deliberately retained parent
                 # edge and mandate.  Keep that tracking authoritative during
@@ -8864,6 +8924,7 @@ class AgentManager:
                                 "Registered agent DID belongs to a different routing "
                                 "name; offboarding was refused."
                             )
+                        self._refuse_creditor_with_open_obligations(name, agent_id)
                         if self._has_budgeted_descendants(
                             name,
                             known_agent_id=agent_id,
@@ -9049,6 +9110,8 @@ class AgentManager:
             raise TypeError(
                 "agent shutdown reaper handoff must return an asyncio future"
             )
+        # Storage lets go only once the reaper's shutdown has closed it.
+        self._retain_agent_storage(name, agent, shutdown=shutdown_reaper)
 
         async def finish_shutdown_and_optional_offboarding() -> object:
             withdrawals: list[BaseException] = []
@@ -9067,7 +9130,10 @@ class AgentManager:
                     cleanup_cancelled,
                     cleanup_failure,
                 ) = await self._offboard_agent_runtime_namespace(
-                    agent, withdrawals=withdrawals,
+                    agent,
+                    name=name,
+                    retire_persistent_registration=retire_persistent_registration,
+                    withdrawals=withdrawals,
                 )
                 if cleanup_failure is not None:
                     raise execution_finite_error(
@@ -9076,14 +9142,11 @@ class AgentManager:
                     )
                 if withdrawals:
                     raise execution_finite_error(*withdrawals, retain_originals=True)
-                if retire_persistent_registration:
-                    agent_id = _loaded_agent_did(agent)
-                    if isinstance(agent_id, str) and agent_id:
-                        async with self._lock:
-                            self._retire_persistent_spawn_registration(
-                                name,
-                                agent_id,
-                            )
+                if self._releases().deferred(name):
+                    # Not a failure: the removal runs once storage lets go.
+                    return AgentReleaseDeferred(
+                        agent_name=name, reason="its storage is still retiring",
+                    )
                 from kestrel_sovereign.features.isolated_runtime import (
                     RuntimeNamespaceCleanupOutcome,
                 )
@@ -9124,34 +9187,48 @@ class AgentManager:
     async def _offboard_agent_runtime_namespace(
         self,
         agent: KestrelAgent,
-        *, withdrawals: list[BaseException] | None = None,
+        *,
+        name: Optional[str] = None,
+        retire_persistent_registration: bool = False,
+        withdrawals: list[BaseException] | None = None,
     ) -> tuple[bool, Optional[BaseException]]:
         """Join deletion owned by an already-retained shutdown reaper.
 
         This path is intentionally unbounded only inside the manager-owned
         quarantine task; it never runs under manager, A2A, or scheduler
         lifecycle locks. Direct administrative deletion uses the bounded
-        inflight path below.
+        inflight path below. The removal is admitted through
+        ``release_agent_resources``: while the agent's storage is still
+        retiring it is deferred to the agent's handle, which is not a
+        failure, and ``(False, None)`` is returned (#4328).
         """
 
-        from kestrel_sovereign.features.isolated_runtime import (
-            remove_agent_runtime_namespace,
+        agent_id = _loaded_agent_did(agent) or "<unknown>"
+        agent_name = self._agent_names.get(agent_id)
+        if type(agent_name) is not str or not agent_name:
+            agent_name = agent_id
+        release_name = name or agent_name
+        outcome = self._releases().release_agent_resources(
+            release_name,
+            AgentRelease(runtime=RuntimeNamespaceRelease(
+                agent_name=release_name,
+                agent_id=agent_id,
+                runtime_path=_agent_runtime_path(agent),
+                retire_persistent_registration=retire_persistent_registration,
+                registered=False,
+                agent=agent,
+            )),
+            agent_id=_loaded_agent_did(agent),
         )
-
-        cleanup = _OwnedLifecycleOperation(
-            lambda: asyncio.to_thread(remove_agent_runtime_namespace, agent),
-            phase="isolated_runtime_namespace_quarantined_offboard", resource=agent,
-        )
+        if isinstance(outcome, AgentReleaseDeferred):
+            return False, None
+        cleanup = outcome.admission.runtime_removal
         cancelled, _finite_failure = await cleanup.join(
             _loaded_agent_did(agent) or "unknown", withdrawals=withdrawals,
         )
         if cleanup.failure is not None:
             return cancelled, cleanup.failure
         result = cleanup.admission.task.result()
-        agent_id = _loaded_agent_did(agent) or "<unknown>"
-        agent_name = self._agent_names.get(agent_id)
-        if type(agent_name) is not str or not agent_name:
-            agent_name = agent_id
         return cancelled, _runtime_offboarding_outcome_error(
             agent_name=agent_name,
             agent_id=agent_id,
@@ -9198,27 +9275,36 @@ class AgentManager:
     ) -> InflightRuntimeOffboarding:
         """Admit secure deletion while removal still owns the manager lock."""
 
-        from kestrel_sovereign.features.isolated_runtime import (
-            remove_agent_runtime_namespace,
-        )
-
-        agent_id = _loaded_agent_did(agent) or "<unknown>"
-
-        async def cleanup_and_retire() -> object:
-            result = await asyncio.to_thread(remove_agent_runtime_namespace, agent)
-            if retire_persistent_registration:
-                from kestrel_sovereign.features.isolated_runtime import (
-                    RuntimeNamespaceCleanupOutcome,
-                )
-
-                if result is RuntimeNamespaceCleanupOutcome.REMOVED:
-                    async with self._lock:
-                        self._retire_persistent_spawn_registration(name, agent_id)
-            return result
-
-        return self._register_runtime_offboarding(
-            cleanup_and_retire, name=name, agent_id=agent_id,
+        return self._admit_runtime_offboarding_record(RuntimeNamespaceRelease(
+            agent_name=name,
+            agent_id=_loaded_agent_did(agent) or "<unknown>",
             runtime_path=_agent_runtime_path(agent),
+            retire_persistent_registration=retire_persistent_registration,
+            agent=agent,
+        ))
+
+    def _admit_runtime_offboarding_record(
+        self, runtime: RuntimeNamespaceRelease,
+    ) -> InflightRuntimeOffboarding:
+        """Admit one administrative removal through ``release_agent_resources``.
+
+        A removal deferred until the agent's storage lets go is returned as
+        an already-settled record whose result is the deferral; the bounded
+        administrative wait reports it as cleanup still pending (#4328).
+        """
+        outcome = self._releases().release_agent_resources(
+            runtime.agent_name, AgentRelease(runtime=runtime),
+            agent_id=runtime.agent_id,
+        )
+        if isinstance(outcome, AgentResourcesReleased):
+            return outcome.admission.runtime_removal
+        deferred: "asyncio.Future[object]" = asyncio.get_running_loop().create_future()
+        deferred.set_result(outcome)
+        return InflightRuntimeOffboarding(
+            agent_name=runtime.agent_name,
+            agent_id=runtime.agent_id,
+            runtime_path=runtime.runtime_path,
+            task=deferred,
         )
 
     async def _admit_agent_runtime_offboarding_identity(
@@ -9289,7 +9375,6 @@ class AgentManager:
         """Register deletion for a cold agent while the caller owns ``_lock``."""
 
         from kestrel_sovereign.features.isolated_runtime import (
-            remove_runtime_namespace,
             resolve_isolated_runtime_namespace,
             resolve_legacy_isolated_runtime_root,
         )
@@ -9325,27 +9410,15 @@ class AgentManager:
         for existing in self._inflight_runtime_offboardings.values():
             if existing.agent_id == agent_id:
                 return existing
-        async def cleanup_and_retire() -> object:
-            result = await asyncio.to_thread(
-                remove_runtime_namespace,
-                scope,
-                agent_id,
-                legacy_root,
-            )
-            if retire_persistent_registration:
-                from kestrel_sovereign.features.isolated_runtime import (
-                    RuntimeNamespaceCleanupOutcome,
-                )
-
-                if result is RuntimeNamespaceCleanupOutcome.REMOVED:
-                    async with self._lock:
-                        self._retire_persistent_spawn_registration(name, agent_id)
-            return result
-
-        return self._register_runtime_offboarding(
-            cleanup_and_retire, name=name, agent_id=agent_id,
+        return self._admit_runtime_offboarding_record(RuntimeNamespaceRelease(
+            agent_name=name,
+            agent_id=agent_id,
             runtime_path=scope.path if scope is not None else None,
-        )
+            retire_persistent_registration=retire_persistent_registration,
+            scope=scope,
+            owner=agent_id,
+            legacy_root=legacy_root,
+        ))
 
     def _retain_timed_out_runtime_offboarding(
         self, record: InflightRuntimeOffboarding
@@ -9427,6 +9500,14 @@ class AgentManager:
                 )
             if failure is None:
                 result = record.task.result()
+                if isinstance(result, AgentReleaseDeferred):
+                    return cancellation_already_observed, retained(
+                        RuntimeError(
+                            "runtime offboarding waits until the agent's "
+                            "storage has let go"
+                        ),
+                        cleanup_pending=True,
+                    )
                 outcome_error = _runtime_offboarding_outcome_error(
                     agent_name=record.agent_name,
                     agent_id=record.agent_id,
@@ -9500,6 +9581,7 @@ class AgentManager:
             started_monotonic=time.monotonic(),
             runtime_outcome_required=runtime_outcome_required,
             cancel_remote_work=cancel_remote_work,
+            release_name=name,
         )
         self._quarantined_shutdown_reapers[reaper_id] = record
 
@@ -9562,23 +9644,7 @@ class AgentManager:
         if history.failure is None:
             self._quarantined_shutdown_history.append(history)
         else:
-            self._unsafe_quarantined_shutdown_failures[history.reaper_id] = history
-            while (
-                len(self._unsafe_quarantined_shutdown_failures)
-                > _UNSAFE_QUARANTINED_FAILURE_LIMIT
-            ):
-                self._unsafe_quarantined_shutdown_failures.pop(
-                    next(iter(self._unsafe_quarantined_shutdown_failures))
-                )
-                # The individual record is intentionally discarded to
-                # preserve the hard metadata bound.  Keep one aggregate
-                # reservation instead of an unbounded set of evicted
-                # names; acknowledgement below is the explicit boundary
-                # for reopening admission.
-                self._unsafe_quarantined_shutdown_failure_overflow_reserved = (
-                    True
-                )
-                self._unsafe_quarantined_shutdown_failure_evictions += 1
+            self._retain_unsafe_quarantined_history(history)
         if record.failure is None:
             logger.info(
                 "Quarantined shutdown reaper %s completed for agent %r",
@@ -9592,6 +9658,31 @@ class AgentManager:
                 record.agent_name,
                 record.failure,
             )
+        if record.release_name is not None:
+            # The quarantine reservation ends here only if the agent's
+            # storage has let go; otherwise its retained handle keeps the
+            # name until then (#4328).
+            self._releases().release_agent_resources(record.release_name)
+
+    def _retain_unsafe_quarantined_history(
+        self, history: QuarantinedShutdownHistory,
+    ) -> None:
+        """Keep one unsafe cleanup outcome until it is acknowledged."""
+        self._unsafe_quarantined_shutdown_failures[history.reaper_id] = history
+        while (
+            len(self._unsafe_quarantined_shutdown_failures)
+            > _UNSAFE_QUARANTINED_FAILURE_LIMIT
+        ):
+            self._unsafe_quarantined_shutdown_failures.pop(
+                next(iter(self._unsafe_quarantined_shutdown_failures))
+            )
+            # The individual record is intentionally discarded to
+            # preserve the hard metadata bound.  Keep one aggregate
+            # reservation instead of an unbounded set of evicted
+            # names; acknowledgement below is the explicit boundary
+            # for reopening admission.
+            self._unsafe_quarantined_shutdown_failure_overflow_reserved = True
+            self._unsafe_quarantined_shutdown_failure_evictions += 1
 
     def quarantined_shutdowns(self) -> dict[str, dict[str, object]]:
         """Return operational status for cleanup retained after removal.
@@ -9855,8 +9946,11 @@ class AgentManager:
                 reported_budget_release_failures=reported_budget_release_failures,
                 withdrawals=withdrawals,
             )
+            # Releases deferred to a joined reaper's storage can run now (#4328).
+            spawn_failures.extend(await self._releases().join_ready_releases())
             _raise_lifecycle_outcomes(
-                "One or more admitted spawns had terminal failures",
+                "One or more admitted spawns or deferred agent releases had "
+                "terminal failures",
                 spawn_failures,
             )
             return result
@@ -10289,6 +10383,12 @@ class AgentManager:
         # release. Such teardown must go through terminate_child, which cascades
         # and releases nested budgets leaf-first. terminate_child/shutdown_all
         # remove descendants BEFORE the parent, so they never trip this.
+        _published_name, published = self._published_agent_binding(name)
+        self._refuse_creditor_with_open_obligations(
+            name,
+            (_loaded_agent_did(published) if published is not None else None)
+            or self._budgeted_child_agent_id(name),
+        )
         if self._has_budgeted_descendants(name):
             raise ValueError(
                 f"Cannot remove '{name}' directly: it has budgeted child agents. "
@@ -10326,6 +10426,13 @@ class AgentManager:
                         name,
                     )
                     return False
+                if name not in self._agents and self._releases().deferred(name):
+                    # Already stopped; what is left of it is registered on its
+                    # storage handle and runs once that lets go (#4328).
+                    raise ValueError(
+                        f"Agent '{name}' is stopped, but its resources are not "
+                        "yet released: its storage is still retiring."
+                    )
                 unpublished_hold = name not in self._agents and name in self._child_budgets
                 if unpublished_hold:
                     unpublished_agent_id = self._budgeted_child_agent_id(name)
@@ -10363,15 +10470,18 @@ class AgentManager:
                                     ),
                                 )
                             )
-                    ordinary_budget_release = self._start_child_budget_release(name)
+                    ordinary_budget_release = self._admit_child_budget_release(
+                        name, agent_id=unpublished_agent_id,
+                    )
             if unpublished_hold:
-                assert ordinary_budget_release is not None
                 release_failure = None
                 try:
                     release_cancelled = (
                         await self._await_child_budget_release_cancellation_safe(
                             ordinary_budget_release.task, withdrawals=removal_withdrawals,
                         )
+                        if ordinary_budget_release is not None
+                        else False
                     )
                 except BaseException as error:
                     if not _is_lifecycle_terminal_outcome(error):
@@ -10427,6 +10537,9 @@ class AgentManager:
                 shutdown_task = asyncio.create_task(
                     agent.shutdown(), name=f"agent_shutdown:{name}"
                 )
+                # Retained before any release of this agent is admitted; the
+                # manager keeps only this handle once it lets the agent go.
+                self._retain_agent_storage(name, agent, shutdown=shutdown_task)
                 shutdown_task.add_done_callback(owned_task_error)
                 caller_cancelled = False
                 shutdown_timed_out = False
@@ -10646,8 +10759,11 @@ class AgentManager:
                     # terminal drain that follows routing withdrawal can then
                     # either observe this exact ordinary release or seal before a
                     # removal begins; it can never see both routing and the hold
-                    # gone while this task is still unowned.
-                    ordinary_budget_release = self._start_child_budget_release(name)
+                    # gone while this task is still unowned. While the agent's
+                    # storage is still retiring it is deferred to its handle.
+                    ordinary_budget_release = self._admit_child_budget_release(
+                        name, agent_id=_loaded_agent_did(agent),
+                    )
                 logger.info(f"Agent '{name}' shut down")
 
             # Release THIS agent's own budget hold AFTER it is stopped (#2113):
@@ -11115,27 +11231,24 @@ class AgentManager:
                 "durable across a reload of a persistent child (#2348). Set a TTL, "
                 "or spawn without a budget."
             )
+        # #4328 PR-A: a delegated refund is settled only through the creditor
+        # wallet's own exactly-once guarantee, which the wallet must declare
+        # (with the exact status read core settles on). Every budgeted spawn
+        # is refused by name, before any allocation, until such a wallet is
+        # installed; so is one PR-A cannot settle yet.
         parent_wallet = getattr(parent_agent, "wallet", None)
-        if parent_wallet is None:
-            raise ValueError(
-                "Spawn refused: a per-child budget requires the parent to have a "
-                "funded wallet (enable the wallet feature). Spawn without a budget "
-                "or fund the parent's wallet."
-            )
-        if has_durable_delegated_child_wallet_provisioning_contract(parent_wallet):
-            # A persistent provider's in-memory balance is explicitly only a
-            # local snapshot. Its atomic reserve-and-provision transaction is
-            # the affordability authority and also recognizes exact retries,
-            # so a synchronous preflight here would reject an already-held
-            # budget or a concurrent-process deposit before the provider can
-            # decide safely.
-            return
-        currency = _default_currency_for(parent_wallet)
-        if not parent_wallet.can_afford(budget, currency):
-            raise ValueError(
-                f"Spawn refused: parent wallet cannot afford the requested budget "
-                f"of {budget}."
-            )
+        storage = getattr(parent_agent, "storage", None)
+        capability = require_delegated_settlement_capability(
+            parent_wallet,
+            storage_backend=getattr(storage, "backend_type", None),
+        )
+        refuse_unsettled_delegated_spawn(
+            parent_wallet, capability,
+            child_spawn_rights=(getattr(mandate, "max_child_depth", 0) or 0) > 0,
+        )
+        # A declaring wallet reserves through its durable, idempotent
+        # allocation, which is the affordability authority: a synchronous
+        # preflight here would read a stale local snapshot.
 
     async def _apply_delegated_budget(
         self,
@@ -11236,35 +11349,135 @@ class AgentManager:
             else None
         )
 
+    def _refuse_creditor_with_open_obligations(
+        self, name: str, agent_id: Optional[str],
+    ) -> None:
+        """Refuse to remove, offboard or close the wallet of an owed creditor (C2).
+
+        A creditor with an unsettled delegated refund must stay live with the
+        wallet that reserved the hold: the refund is paid only into that
+        wallet, never re-targeted and never into a closed one (#4328). An
+        unreadable obligation store refuses as well (fail closed).
+        """
+        store = self._delegated_obligations()
+        try:
+            owed = store.open_for_creditor_name(name)
+            if isinstance(agent_id, str) and agent_id:
+                owed += [
+                    record for record in store.open_for_creditor(agent_id)
+                    if record not in owed
+                ]
+        except DelegatedObligationStoreError as error:
+            raise ValueError(
+                f"Cannot remove '{name}': its delegated refund obligations "
+                f"cannot be read ({error})."
+            ) from error
+        if owed:
+            raise ValueError(
+                f"Cannot remove '{name}': it is owed {len(owed)} unsettled "
+                "delegated refund(s) "
+                + ", ".join(
+                    f"{record.allocation_id} from {record.debtor_name} "
+                    f"({record.state}: {record.reason})"
+                    for record in owed
+                )
+                + ". It stays live until they settle or an operator resolves them."
+            )
+
     def _has_budgeted_descendants(
         self,
         name: str,
         *,
         known_agent_id: Optional[str] = None,
     ) -> bool:
-        """True if any descendant of ``name`` still holds a budget (#2113).
+        """True if any descendant of ``name`` still holds or owes a budget.
 
-        Keys on ``_child_budgets`` membership (not just the parent-child graph),
-        so an already-released descendant — remove_agent pops its budget but not
-        its ``_parent_children`` entry — no longer counts.
+        A descendant counts while it holds a delegated budget
+        (``_child_budgets``, #2113) or still owes an unsettled refund
+        obligation (#4328, C4). An already-settled descendant (remove_agent
+        settles its refund but keeps its ``_parent_children`` entry) no longer
+        counts. While any hold or obligation exists, a name whose DID cannot be
+        resolved counts as having descendants: its children cannot be ruled
+        out (fail closed). An unreadable obligation store fails closed too.
         """
+        try:
+            obligations = self._delegated_obligations().obligations()
+        except DelegatedObligationStoreError:
+            logger.error(
+                "Delegated obligations cannot be read; %r is treated as having "
+                "budgeted descendants",
+                name,
+                exc_info=True,
+            )
+            return True
+        owing = {record.debtor_did for record in obligations}
+        if not self._child_budgets and not owing:
+            return False
         seen: set = set()
 
-        def visit(n: str, did: Optional[str] = None) -> bool:
+        def orphaned_creditor() -> bool:
+            """Whether a hold or obligation names a creditor no known name maps to.
+
+            ``name``'s own hold and obligations are owed to its parent, never
+            by a descendant of ``name``, so they do not count.
+            """
+            creditors = [
+                record.creditor_did for record in obligations
+                if record.debtor_name.casefold() != name.casefold()
+            ]
+            for held_name, entry in self._child_budgets.items():
+                if held_name.casefold() == name.casefold():
+                    continue
+                delegated = entry[0] if isinstance(entry, tuple) and entry else None
+                creditors.append(
+                    getattr(getattr(delegated, "allocation", None), "parent_did", None)
+                )
+            return any(
+                not isinstance(creditor, str)
+                or not creditor
+                or creditor not in self._agent_names
+                for creditor in creditors
+            )
+
+        def visit(n: str, did: Optional[str] = None, *, root: bool = False) -> bool:
             did = did or self._budgeted_child_agent_id(n)
+            if not did and root:
+                _published_name, published = self._published_agent_binding(n)
+                did = _loaded_agent_did(published) if published is not None else None
             if not did:
-                return False
+                # A name whose DID cannot be resolved cannot have its children
+                # ruled out. For the name being removed that is possible only
+                # while some hold or obligation names a creditor the manager
+                # cannot map to a name; a descendant always fails closed.
+                return orphaned_creditor() if root else True
             for child in self._parent_children.get(did, []):
                 if child in seen:
                     continue
                 seen.add(child)
                 if child in self._child_budgets:
                     return True
-                if visit(child):
+                child_did = self._budgeted_child_agent_id(child)
+                if child_did in owing:
+                    return True
+                if visit(child, child_did):
                     return True
             return False
 
-        return visit(name, known_agent_id)
+        return visit(name, known_agent_id, root=True)
+
+    def _stopped_with_deferred_refund(self, child_name: str) -> bool:
+        """Whether ``child_name`` is stopped with its refund deferred (#4328).
+
+        Its delegated-budget hold stays in ``_child_budgets`` until its
+        storage lets go, but the child itself is no longer running: its
+        refund is registered on its retained storage handle, with its durable
+        obligation already recorded. A spawn rollback treats that hold as
+        owned by the deferred release, not left behind, so it does not retry.
+        """
+        return (
+            self._agents.get(child_name) is None
+            and self._releases().deferred_refund(child_name)
+        )
 
     async def _has_authoritative_descendants_under_lease(
         self,
@@ -11408,44 +11621,505 @@ class AgentManager:
         # mandate data; `_parent_children` alone remains non-authoritative.
         return projected_descendant
 
+    def _releases(self) -> AgentResourceReleases:
+        """The retained storage handles of this manager's stopped agents (#4328).
+
+        Every irreversible release of an agent's resources goes through its
+        ``release_agent_resources``: see ``agent_release``.
+        """
+        releases = vars(self).get("_agent_resource_releases")
+        if releases is None:
+            releases = self._agent_resource_releases = AgentResourceReleases(self)
+        return releases
+
+    def _retain_agent_storage(
+        self, name: str, agent: object, *,
+        shutdown: Optional["asyncio.Future[object]"] = None,
+    ) -> None:
+        """Retain ``agent``'s storage handle as its shutdown starts.
+
+        Called before any release of the agent is admitted, offboarding
+        included. Only the agent's primary database and the shutdown future
+        are kept, never the agent.
+        """
+        self._releases().retain(
+            name,
+            agent_storage_retirement_handle(agent, shutdown=shutdown),
+            agent_id=_loaded_agent_did(agent),
+        )
+
+    def agent_releases_pending(self) -> bool:
+        """Whether any stopped agent's storage or deferred release is outstanding."""
+        return self._releases().pending
+
+    def resume_deferred_agent_releases(self) -> None:
+        """Re-arm registered releases whose runner ended with its event loop."""
+        self._releases().resume_deferred_releases()
+
+    def deferred_agent_release_failures(self) -> list[BaseException]:
+        """Failures of releases that ran once their storage let go, and every
+        storage close that failed."""
+        return list(self._releases().deferred_release_failures)
+
+    def release_after_failed_storage_retirement(self, name: str) -> bool:
+        """Operator: release ``name`` although its storage close failed.
+
+        Nothing of an agent whose close failed is released automatically
+        (rv-4328-2). This runs its registered release once and lets the name
+        go. Returns False when ``name`` has no failed retirement.
+        """
+        released = self._releases().release_after_failed_retirement(name)
+        if released:
+            failures = self._releases().deferred_release_failures
+            failures[:] = [
+                failure for failure in failures
+                if getattr(failure, "agent_name", None) != name
+            ]
+        return released
+
+    def agent_release_health(self) -> dict[str, object]:
+        """What is not yet released, for health (#4328, C3).
+
+        Deferred releases (storage still retiring), failed storage closes
+        (held for an operator) and every unsettled delegated refund
+        obligation, counted by state and reason, including
+        ``requires_child_fencing_release``.
+        """
+        releases = self._releases()
+        try:
+            obligations: dict[str, object] = self._delegated_obligations().health()
+        except DelegatedObligationStoreError as error:
+            obligations = {"error": str(error)}
+        return {
+            "deferred_releases": releases.deferred_names(),
+            "failed_storage_retirements": releases.failed_retirements(),
+            "delegated_refund_obligations": obligations,
+        }
+
+    def resolve_delegated_obligation(
+        self, allocation_id: str, creditor_agent_id: str,
+    ) -> bool:
+        """Operator: drop one obligation reconciled outside core.
+
+        Use only once the creditor wallet's own record has been reconciled;
+        nothing core does clears a hold automatically. Returns False when no
+        such obligation is recorded.
+        """
+        store = self._delegated_obligations()
+        if store.get(allocation_id, creditor_agent_id) is None:
+            return False
+        store.settle(allocation_id, creditor_agent_id)
+        logger.warning(
+            "Operator resolved delegated refund obligation %s owed to %s",
+            allocation_id, creditor_agent_id,
+        )
+        return True
+
+    async def settle_open_delegated_obligations(self, creditor_name: str) -> list:
+        """Retry every ``open`` obligation owed to a live creditor.
+
+        ``open`` is the state a crash leaves between the pointer's commit and
+        a confirmed settlement. The retry asks the creditor wallet's status
+        first, so an allocation it already released is marked settled without
+        another call, and an unreleased one is released once. It is paid only
+        into the live creditor's own wallet. Deferred and held obligations are
+        not retried. Returns the settlements made.
+        """
+        creditor = self.get_agent(creditor_name)
+        creditor_did = _loaded_agent_did(creditor) if creditor is not None else None
+        wallet = getattr(creditor, "wallet", None)
+        if not creditor_did or wallet is None:
+            raise ValueError(
+                f"Creditor '{creditor_name}' is not live with a wallet; its "
+                "delegated refunds are never paid elsewhere."
+            )
+        store = self._delegated_obligations()
+        results = []
+        for record in store.open_for_creditor(creditor_did):
+            if record.state != STATE_OPEN or record.amount is None:
+                continue
+            if (
+                self._releases().reserves(record.debtor_name)
+                or record.debtor_name in self._child_budgets
+            ):
+                # Its release is still owned by ``release_agent_resources``:
+                # deferred, or settling now. The retry never overtakes it.
+                continue
+            settlement = await settle_delegated_allocation(
+                wallet,
+                allocation_id=record.allocation_id,
+                agent_id=creditor_did,
+                amount=Decimal(record.amount),
+                currency=record.currency,
+            )
+            if settlement.outcome is DelegatedSettlementOutcome.SETTLED:
+                store.settle(record.allocation_id, creditor_did)
+            else:
+                store.record(replace(
+                    record,
+                    state=(
+                        STATE_DEFERRED
+                        if settlement.outcome is DelegatedSettlementOutcome.DEFERRED
+                        else STATE_HELD
+                    ),
+                    reason=settlement.reason,
+                    detail=settlement.detail,
+                ))
+            results.append(settlement)
+        return results
+
+    def _admit_agent_release(
+        self, name: str, release: AgentRelease,
+    ) -> "_AdmittedAgentRelease":
+        """Admit ``release`` now. Only ``release_agent_resources`` calls it."""
+        runtime_removal = (
+            self._admit_runtime_namespace_removal(release.runtime)
+            if release.runtime is not None
+            else None
+        )
+        budget_release = (
+            self._start_child_budget_release(name) if release.refund else None
+        )
+        return _AdmittedAgentRelease(
+            budget_release=budget_release,
+            runtime_removal=runtime_removal,
+            runtime_agent_id=(
+                release.runtime.agent_id if release.runtime is not None else None
+            ),
+        )
+
+    def _admit_runtime_namespace_removal(
+        self, runtime: RuntimeNamespaceRelease,
+    ) -> "InflightRuntimeOffboarding | _OwnedLifecycleOperation":
+        """Start one secure runtime namespace removal; the only place one runs.
+
+        An administrative removal is registered for the terminal drain to
+        join. One owned by a quarantine reaper or a deferred release is owned
+        and joined by that owner instead.
+        """
+        from kestrel_sovereign.features.isolated_runtime import (
+            RuntimeNamespaceCleanupOutcome,
+            remove_agent_runtime_namespace,
+            remove_runtime_namespace,
+        )
+
+        async def cleanup_and_retire() -> object:
+            if runtime.target_error is not None:
+                raise runtime.target_error
+            if runtime.agent is not None:
+                result = await asyncio.to_thread(
+                    remove_agent_runtime_namespace, runtime.agent,
+                )
+            else:
+                result = await asyncio.to_thread(
+                    remove_runtime_namespace,
+                    runtime.scope,
+                    runtime.owner,
+                    runtime.legacy_root,
+                )
+            if (
+                runtime.retire_persistent_registration
+                and result is RuntimeNamespaceCleanupOutcome.REMOVED
+            ):
+                async with self._lock:
+                    self._retire_persistent_spawn_registration(
+                        runtime.agent_name, runtime.agent_id,
+                    )
+            return result
+
+        if runtime.registered:
+            return self._register_runtime_offboarding(
+                cleanup_and_retire,
+                name=runtime.agent_name,
+                agent_id=runtime.agent_id,
+                runtime_path=runtime.runtime_path,
+            )
+        removal = _OwnedLifecycleOperation(
+            cleanup_and_retire,
+            phase="isolated_runtime_namespace_quarantined_offboard",
+            resource=runtime.agent,
+        )
+        removal.start(runtime.agent_name)
+        return removal
+
+    async def _settle_agent_release(
+        self, name: str, admission: "_AdmittedAgentRelease",
+    ) -> list[BaseException]:
+        """Join a release that ran once its storage let go; keep its failures.
+
+        A refund failure is already retained as unsafe ordinary-release
+        evidence by its completion observer. A removal failure is retained
+        as unsafe quarantined cleanup, which keeps the name reserved until an
+        operator acknowledges it.
+        """
+        failures: list[BaseException] = []
+        if admission.budget_release is not None:
+            current = asyncio.current_task()
+            withdrawals_before = current.cancelling() if current is not None else 0
+            try:
+                await self._await_child_budget_release_cancellation_safe(
+                    admission.budget_release.task,
+                )
+            except asyncio.CancelledError:
+                if current is not None and current.cancelling() > withdrawals_before:
+                    raise  # This release itself was cancelled.
+                failures.append(asyncio.CancelledError("deferred refund was cancelled"))
+            except BaseException as error:  # noqa: BLE001 - nobody else can report it
+                # A deferred release has no caller to raise to. Its refund's
+                # completion observer has already kept the unsafe evidence
+                # (and any native control); keep the failure for the owner
+                # that later lets this manager go.
+                failures.append(error)
+        removal = admission.runtime_removal
+        if removal is not None:
+            cancelled, _finite_failure = await removal.join(name)
+            failure = removal.failure
+            agent_id = admission.runtime_agent_id or name
+            if failure is None and not cancelled:
+                failure = _runtime_offboarding_outcome_error(
+                    agent_name=name,
+                    agent_id=agent_id,
+                    result=removal.admission.task.result(),
+                )
+                if isinstance(failure, RuntimeOffboardingNotPerformedError):
+                    logger.warning(
+                        "Deferred runtime offboarding of agent %r removed nothing: %s",
+                        name, failure,
+                    )
+                    failure = None
+            if failure is not None:
+                failures.append(failure)
+                self._next_shutdown_reaper_id += 1
+                now = time.monotonic()
+                self._retain_unsafe_quarantined_history(QuarantinedShutdownHistory(
+                    reaper_id=_bounded_shutdown_metadata(
+                        f"{self._next_shutdown_reaper_id}:{name}"
+                    ),
+                    agent_name=_bounded_shutdown_metadata(name),
+                    canonical_agent_name=_bounded_shutdown_metadata(
+                        self._canonical_agent_name(name)
+                    ),
+                    agent_id=_bounded_shutdown_metadata(agent_id),
+                    started_monotonic=now,
+                    completed_monotonic=now,
+                    failure=_bounded_shutdown_metadata(
+                        f"{public_exception_type_name(failure)}: {failure}"
+                    ),
+                ))
+                logger.error(
+                    "Deferred runtime offboarding of agent %r failed: %s",
+                    name, failure,
+                )
+        return failures
+
+    async def _agent_release_ready(self) -> None:
+        """Wait until a terminal drain no longer seals release admission."""
+        while self._quarantined_shutdown_handoffs_sealed:
+            # Sealed means closed; never return at once while sealed.
+            self._quarantined_shutdown_handoffs_open.clear()
+            await self._quarantined_shutdown_handoffs_open.wait()
+
+    def _agent_release_admissible(self) -> bool:
+        return not self._quarantined_shutdown_handoffs_sealed
+
+    def _agent_release_lock(self) -> asyncio.Lock:
+        return self._lock
+
+    async def _agent_released(self, name: str) -> None:
+        """Reconcile child tracking once a deferred release has finished."""
+        try:
+            await self._reconcile_fully_removed_child_tracking()
+        except BaseException as error:
+            if not _is_lifecycle_terminal_outcome(error):
+                raise
+            logger.warning(
+                "Child tracking was not reconciled after agent %r was released: %s",
+                name, error,
+            )
+
     async def _release_child_budget(self, child_name: str) -> None:
-        """Credit a terminated child's unspent budget back to its parent (#2113).
+        """Settle a terminated child's unspent budget with its creditor (#2113).
 
         The admitted release task is the terminal owner of this refund: a
-        provider failure must reach it so removal and a later terminal drain
-        retain unsafe evidence instead of certifying an unknown refund state.
-        Keep the hold entry until the provider confirms the refund: a durable
-        provider can safely retry the same allocation idempotently, while a
-        legacy provider's uncertain outcome remains visibly held and refuses a
-        duplicate credit rather than disappearing from lifecycle ownership.
+        failure must reach it so removal and a later terminal drain retain
+        unsafe evidence instead of certifying an unknown refund state.
+        ``_release_child_budget_entry`` commits the refund's durable host
+        obligation before it calls the creditor wallet (#4328). The hold entry
+        is dropped only after that commit: once settled, deferred to a fencing
+        release, or held for an operator. A held refund is raised, and the
+        obligation, never the in-memory hold, owns it from then on, so nothing
+        retries it automatically. A failure before the commit keeps the entry.
         The cascade case (a budgeted child with budgeted descendants) is
-        handled by ``terminate_child`` recursing — each descendant releases
-        its own hold.
+        handled by ``terminate_child`` recursing: each descendant releases its
+        own hold.
         """
         entry = self._child_budgets.get(child_name)
         if entry is None:
             return
         delegated, parent_wallet = entry
-        await self._release_child_budget_entry(
-            child_name, delegated=delegated, parent_wallet=parent_wallet
-        )
+        try:
+            await self._release_child_budget_entry(
+                child_name, delegated=delegated, parent_wallet=parent_wallet
+            )
+        except DelegatedRefundHeld:
+            self._drop_child_budget_entry(child_name, entry)
+            raise
+        self._drop_child_budget_entry(child_name, entry)
+
+    def _drop_child_budget_entry(self, child_name: str, entry: tuple) -> None:
         # A concurrent terminal owner can only join this exact release task;
-        # it must not make the hold look released before this provider call
-        # returns. Remove the original entry only after confirmed success.
+        # it must not make the hold look released before the obligation that
+        # now owns it is committed. Remove only the original entry.
         if self._child_budgets.get(child_name) is entry:
             self._child_budgets.pop(child_name, None)
+
+    def _delegated_obligations(self) -> DelegatedObligationStore:
+        """The host's durable delegated refund obligations (#4328)."""
+        store = vars(self).get("_delegated_obligation_store")
+        if store is None:
+            store = self._delegated_obligation_store = DelegatedObligationStore(
+                self._base_data_dir
+            )
+        return store
+
+    def _delegated_obligation_pointer(
+        self, child_name: str, delegated, parent_wallet, *, state: str,
+        amount: Optional[Decimal] = None, reason: Optional[str] = None,
+        detail: str = "",
+    ) -> DelegatedRefundObligation:
+        allocation = delegated.allocation
+        creditor = allocation.parent_did
+        return DelegatedRefundObligation(
+            allocation_id=allocation.allocation_id,
+            creditor_agent_id=creditor,
+            creditor_did=creditor,
+            creditor_name=self._agent_names.get(creditor) or "",
+            debtor_name=child_name,
+            debtor_did=allocation.child_did,
+            allocation_amount=str(allocation.amount),
+            currency=_currency_value(_default_currency_for(parent_wallet)),
+            state=state,
+            amount=None if amount is None else str(amount),
+            reason=reason,
+            detail=detail,
+        )
+
+    def _creditor_wallet_is_live(self, creditor_did: str, parent_wallet) -> bool:
+        """Whether the original creditor is published with the original wallet.
+
+        A refund is paid only into the wallet that reserved the hold, while
+        its agent is live: never re-targeted, never into a closed wallet.
+        """
+        name = self._agent_names.get(creditor_did)
+        creditor = self._agents.get(name) if isinstance(name, str) else None
+        return creditor is not None and getattr(creditor, "wallet", None) is parent_wallet
 
     async def _release_child_budget_entry(
         self, child_name: str, *, delegated, parent_wallet
     ) -> None:
-        """Release an already-reserved hold through its terminal owner."""
+        """Settle an already-reserved hold through its durable obligation.
 
-        returned = await release_delegated_wallet(delegated, parent_wallet)
-        logger.info(
-            "Released delegated budget for '%s': returned %s to parent (#2113).",
-            child_name,
-            returned,
+        1. Fence the child and fix the refundable amount.
+        2. Commit the host obligation pointer, keyed ``(allocation_id,
+           creditor agent_id)``, with that amount and currency: before any
+           call to the creditor wallet.
+        3. Settle through the creditor wallet's declared status read
+           (``settle_delegated_allocation``). Only a confirmed release with
+           the same amount and currency marks the obligation settled.
+
+        A refund that cannot be paid now is held for an operator and raised
+        as :class:`DelegatedRefundHeld`; one owed to a durable child is
+        deferred (``requires_child_fencing_release``), which is not a failure.
+        """
+        store = self._delegated_obligations()
+        allocation = delegated.allocation
+        existing = store.get(allocation.allocation_id, allocation.parent_did)
+        if existing is not None and existing.state == STATE_HELD:
+            # An operator hold is never retried automatically.
+            raise DelegatedRefundHeld(existing)
+        unspent = await delegated.prepare_settlement()
+        pointer = store.record(self._delegated_obligation_pointer(
+            child_name, delegated, parent_wallet, state=STATE_OPEN, amount=unspent,
+        ))
+        if not self._creditor_wallet_is_live(allocation.parent_did, parent_wallet):
+            held = store.record(replace(
+                pointer, state=STATE_HELD, reason=HOLD_CREDITOR_UNAVAILABLE,
+                detail="the creditor is not live with the wallet that reserved the hold",
+            ))
+            raise DelegatedRefundHeld(held)
+        settlement = await settle_delegated_allocation(
+            parent_wallet,
+            allocation_id=allocation.allocation_id,
+            agent_id=allocation.parent_did,
+            amount=unspent,
+            currency=_default_currency_for(parent_wallet),
         )
+        if settlement.outcome is DelegatedSettlementOutcome.SETTLED:
+            store.settle(allocation.allocation_id, allocation.parent_did)
+            logger.info(
+                "Settled delegated budget for '%s': returned %s to its creditor "
+                "(#2113, #4328).",
+                child_name,
+                unspent,
+            )
+            return
+        state = (
+            STATE_DEFERRED
+            if settlement.outcome is DelegatedSettlementOutcome.DEFERRED
+            else STATE_HELD
+        )
+        recorded = store.record(replace(
+            pointer, state=state, reason=settlement.reason, detail=settlement.detail,
+        ))
+        if state == STATE_DEFERRED:
+            logger.warning(
+                "Delegated budget for '%s' is deferred (%s): %s",
+                child_name, settlement.reason, settlement.detail,
+            )
+            return
+        raise DelegatedRefundHeld(recorded)
+
+    def _agent_release_deferred(
+        self, name: str, release: AgentRelease, reason: str,
+    ) -> None:
+        """Record a deferred refund as a durable obligation (rv-4328-3).
+
+        Its amount is fixed only when the refund runs; until then the record
+        names the allocation, its creditor and its ceiling, so a crash leaves
+        the debt visible rather than silent.
+        """
+        if not release.refund:
+            return
+        entry = self._child_budgets.get(name)
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            return
+        delegated, parent_wallet = entry
+        allocation = getattr(delegated, "allocation", None)
+        if allocation is None:
+            return
+        store = self._delegated_obligations()
+        if store.get(allocation.allocation_id, allocation.parent_did) is not None:
+            return
+        store.record(self._delegated_obligation_pointer(
+            name, delegated, parent_wallet, state=STATE_DEFERRED,
+            reason=REASON_STORAGE_RETIRING if reason == "storage_retiring" else reason,
+            detail="the debtor's storage has not let go",
+        ))
+
+    def _admit_child_budget_release(
+        self, child_name: str, *, agent_id: Optional[str] = None,
+    ) -> Optional[InflightRemovalBudgetRelease]:
+        """Admit ``child_name``'s refund through ``release_agent_resources``.
+
+        Returns the admitted release, or None when it is deferred until the
+        agent's storage lets go (#4328), which is not a failure.
+        """
+        outcome = self._releases().release_agent_resources(
+            child_name, AgentRelease(refund=True), agent_id=agent_id,
+        )
+        if isinstance(outcome, AgentReleaseDeferred):
+            return None
+        return outcome.admission.budget_release
 
     def _handoff_child_budget_release_to_quarantined_reaper(
         self, child_name: str, *, agent_id: str
@@ -11467,14 +12141,19 @@ class AgentManager:
         delegated, parent_wallet = entry
         delegated.fence_spending()
 
-        async def release() -> None:
-            # The same release implementation keeps the exact hold until its
-            # provider confirms success. Fencing does not withdraw ownership.
-            await self._release_child_budget(child_name)
-
-        record = self._start_child_budget_release(
-            child_name, release_operation=release,
-        )
+        # The release keeps the exact hold until its provider confirms
+        # success. Fencing does not withdraw ownership. While the agent's
+        # storage is still retiring, or its shutdown still running, the
+        # refund is deferred to its handle and runs once that lets go
+        # (#4328): its outcome is not yet known.
+        record = self._admit_child_budget_release(child_name, agent_id=agent_id)
+        if record is None:
+            logger.warning(
+                "Fenced delegated budget for %r; its refund waits until the "
+                "agent's storage has let go.",
+                child_name,
+            )
+            return True
         task = record.task
         if task.done():
             failure = owned_task_error(task)
@@ -11708,6 +12387,19 @@ class AgentManager:
         # of that contract; preserve an override's completed ``True`` result
         # too. Legacy overrides returning ``None`` remain a normal success.
         return outcome.result is True
+
+    async def _release_rolled_back_child_budget(self, child_name: str) -> bool:
+        """Refund a rolled-back spawn's hold now, or defer it to its storage.
+
+        A deferred refund is not a failure (#4328): the rollback does not
+        retry it, and the hold stays owned by the child's storage handle.
+        """
+        budget_release = self._admit_child_budget_release(child_name)
+        if budget_release is None:
+            return False
+        return await self._await_child_budget_release_cancellation_safe(
+            budget_release.task,
+        )
 
     async def _release_child_budget_cancellation_safe(self, child_name: str) -> bool:
         """Release one removed child's hold before reporting caller cancellation."""
@@ -13036,7 +13728,9 @@ class AgentManager:
             if failure is not None:
                 raise_failures(failure)
             result, failure = await phase(
-                self._offboard_agent_runtime_namespace(child, withdrawals=withdrawals),
+                self._offboard_agent_runtime_namespace(
+                    child, name=admission.name, withdrawals=withdrawals,
+                ),
                 "rollback_private_spawn_offboard",
             )
             if failure is not None:
@@ -13045,7 +13739,7 @@ class AgentManager:
             if nested_failure is not None and not retain_no_hosted_cancellation(nested_failure):
                 raise_failures(nested_failure)
             _result, failure = await phase(
-                self._release_child_budget_cancellation_safe(admission.name),
+                self._release_rolled_back_child_budget(admission.name),
                 "rollback_private_spawn_budget",
             )
             if failure is not None:
@@ -13069,13 +13763,44 @@ class AgentManager:
                 )
                 if descendant_failure is not None and retain_no_hosted_cancellation(descendant_failure):
                     descendant_failure = None
-            _result, failure = await phase(
-                self.remove_agent(
-                    admission.name, offboard_runtime=True,
-                    _spawn_rollback_admission=admission,
-                ),
-                "rollback_uncommitted_spawn",
+            already_stopped = (
+                self.get_agent(admission.name) is None
+                and self._releases().deferred(admission.name)
             )
+            failure = None
+            if already_stopped:
+                # An earlier attempt stopped it; register what that removal
+                # would have released on its storage handle (#4328).
+                self._admit_child_budget_release(admission.name, agent_id=child_id)
+                if isinstance(child_id, str) and child_id:
+                    async with self._lock:
+                        self._start_agent_runtime_offboarding_identity(
+                            name=admission.name,
+                            agent_id=child_id,
+                            config=self._created_configs.get(admission.name),
+                            retire_persistent_registration=(
+                                self._has_exact_persistent_spawn_registration(
+                                    admission.name, child_id,
+                                )
+                            ),
+                        )
+            else:
+                _result, failure = await phase(
+                    self.remove_agent(
+                        admission.name, offboard_runtime=True,
+                        _spawn_rollback_admission=admission,
+                    ),
+                    "rollback_uncommitted_spawn",
+                )
+            if (
+                isinstance(failure, RuntimeOffboardingRetainedError)
+                and failure.cleanup_pending
+                and self._releases().deferred_runtime_removal(admission.name)
+            ):
+                # The child is stopped and its runtime removal is registered
+                # on its storage handle: deferred, not failed. A retry would
+                # only find it deferred again (#4328).
+                failure = None
             if failure is not None and not retain_no_hosted_cancellation(failure):
                 if isinstance(failure, (RuntimeOffboardingRetainedError, RuntimeOffboardingNotPerformedError)):
                     admission.rollback_incomplete = True
@@ -13314,7 +14039,10 @@ class AgentManager:
         async with self._lock:
             return (
                 self._agents.get(child_name) is not None,
-                child_name in self._child_budgets,
+                # A hold whose refund is registered on the child's storage
+                # handle is owned by that release, not left behind (#4328).
+                child_name in self._child_budgets
+                and not self._stopped_with_deferred_refund(child_name),
             )
 
     def _prune_child_relationship_and_mandate(
@@ -13644,7 +14372,7 @@ class AgentManager:
             hold_live = child_name in self._child_budgets
             quarantined_cleanup_live = self._quarantined_cleanup_name_is_reserved(
                 self._canonical_agent_name(child_name)
-            )
+            ) or self._releases().reserves(child_name)
             persistent_cleanup_live = (
                 self._persistent_spawn_cleanup_child_did(
                     parent_did=parent_did,
@@ -13819,6 +14547,7 @@ class AgentManager:
                         self._quarantined_cleanup_name_is_reserved(
                             self._canonical_agent_name(child_name)
                         )
+                        or self._releases().reserves(child_name)
                     )
                     persistent_cleanup_live = (
                         self._persistent_spawn_cleanup_child_did(
@@ -14760,6 +15489,28 @@ class AgentManager:
             return False
         if type(offboard_runtime) is not bool:
             raise TypeError("offboard_runtime must be a bool")
+        if self.get_agent(child_name) is None and self._releases().deferred(child_name):
+            # An earlier removal already stopped this child; what is left of
+            # it is registered on its storage handle and runs once that lets
+            # go (#4328). It is not a failed termination.
+            child_did = authority_child_did or cleanup_child_did
+            if offboard_runtime and isinstance(child_did, str) and child_did:
+                async with self._lock:
+                    self._start_agent_runtime_offboarding_identity(
+                        name=child_name,
+                        agent_id=child_did,
+                        config=(
+                            self._persistent_spawn_cleanup_config(child_name, child_did)
+                            or self._created_configs.get(child_name)
+                        ),
+                        retire_persistent_registration=True,
+                    )
+            logger.warning(
+                "Child %r is already stopped; its resources are released once "
+                "its storage lets go.",
+                child_name,
+            )
+            return True
 
         terminal_outcomes: list[BaseException] = []
 
@@ -15424,8 +16175,12 @@ class AgentManager:
         reported_budget_release_failures: set[str] = set()
 
         def fully_removed(name: str) -> bool:
-            """Whether neither a routable agent nor a delegated hold remains."""
-            return name not in self._agents and name not in self._child_budgets
+            """Whether no routable agent, delegated hold or retained storage remains."""
+            return (
+                name not in self._agents
+                and name not in self._child_budgets
+                and not self._releases().reserves(name)
+            )
 
         def record_failure(name: str, failure: BaseException) -> None:
             failures.append(failure)
@@ -15440,10 +16195,16 @@ class AgentManager:
             release_ids_before_attempt = self._removal_budget_release_ids_for_child(
                 name
             )
+            if name not in self._agents and self._releases().deferred(name):
+                # Stopped already; its release runs once its storage lets go.
+                # Not a failure: the sweep reports it incomplete (#4328).
+                return
             try:
                 if unpublished_hold:
                     async with self._lock:
-                        admitted_budget_release = self._start_child_budget_release(name)
+                        admitted_budget_release = self._admit_child_budget_release(name)
+                    if admitted_budget_release is None:
+                        return
                     release_cancelled = await self._await_child_budget_release_cancellation_safe(
                         admitted_budget_release.task
                     )
@@ -15711,6 +16472,12 @@ class AgentManager:
                 exc_info=True,
             )
 
+        # A release deferred to a reaper's storage handle runs once that
+        # reaper has closed its storage, which the drain above has joined.
+        # Join the ones that can now run; one whose storage is still retiring
+        # stays deferred and the sweep reports it incomplete (#4328).
+        failures.extend(await self._releases().join_ready_releases())
+
         # A bounded DELETE may initially look fully removed after handing a
         # fenced refund to quarantine.  The terminal drain above can then
         # observe that refund fail and restore its exact hold.  Re-evaluate the
@@ -15736,12 +16503,16 @@ class AgentManager:
 
         remaining_agents = list(self._agents)
         remaining_holds = list(self._child_budgets)
-        if remaining_agents or remaining_holds:
+        not_yet_released = self._releases().deferred_names()
+        if remaining_agents or remaining_holds or not_yet_released:
             logger.warning(
                 "Fleet shutdown incomplete; agents still published=%s, "
-                "delegated holds still active=%s",
+                "delegated holds still active=%s, stopped agents whose "
+                "resources are not yet released (their storage is still "
+                "retiring)=%s",
                 remaining_agents,
                 remaining_holds,
+                not_yet_released,
             )
         else:
             logger.info("All agents shut down")
