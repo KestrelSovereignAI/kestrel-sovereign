@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -60,11 +59,13 @@ from .owner_heartbeat import (
     PHASE_OPEN,
     PHASE_SLOT_WAIT,
     PHASE_WRITE,
+    MonotonicClock,
     OwnerHeartbeat,
     OwnerLeaseOver,
     OwnerRenewal,
     PhaseReporter,
     heartbeat_database_opener,
+    monotonic_now,
 )
 from .receipt import (
     STOP_OWNER_LEASE_SECONDS,
@@ -238,25 +239,32 @@ class _ClockReading:
     ``database_now`` is the lease store's wall clock, read on the heartbeat's
     lease connection straight after the lease statement (#4280, M1), or,
     for a renewal that changed no row, straight after its read-back (#4300):
-    the clock ``renewed_at`` is written and judged by. ``monotonic`` is
-    ``time.monotonic()`` just after it was read: the clock the owner judges
-    its own lease by. It only feeds the gaps a fence reason names.
+    the clock ``renewed_at`` is written and judged by. ``monotonic`` is the
+    registry's clock (:func:`monotonic_now`) just after it was read: the clock
+    the owner judges its own lease by. It only feeds the gaps a fence reason
+    names.
     """
 
     database_now: datetime
     monotonic: float
 
     @classmethod
-    async def read(cls, lease_db: Any, phase: PhaseReporter) -> "_ClockReading":
+    async def read(
+        cls,
+        lease_db: Any,
+        phase: PhaseReporter,
+        clock: MonotonicClock | None,
+    ) -> "_ClockReading":
         """Read both clocks on ``lease_db``, in the attempt's ``clock`` phase.
 
         Both renewal paths read the clock here, so a read that hangs is named
         as the clock read in the fence reason and the slow-renewal warning,
-        never as the ``commit`` before it (#4300).
+        never as the ``commit`` before it (#4300). ``clock`` is the
+        registry's, which its heartbeat reads too (#4340).
         """
 
         phase(PHASE_CLOCK)
-        return cls(await database_clock(lease_db), time.monotonic())
+        return cls(await database_clock(lease_db), monotonic_now(clock))
 
     def gaps_since(self, earlier: "_ClockReading") -> _ClockGaps:
         return _ClockGaps(
@@ -472,7 +480,7 @@ class _LocalGeneration:
     turn_id: str
     generation: int
     owner_id: str
-    # ``time.monotonic()`` once the durable insert had committed: an owner
+    # The registry's clock once the durable insert had committed: an owner
     # renewal that started later must have found this row.
     admitted_at: float
 
@@ -512,7 +520,7 @@ class _HeartbeatRestartFailure:
 
     ``launched_at`` is when that thread was started, or its start attempted;
     ``reason`` is the heartbeat's state when it was found to have failed, and
-    ``recorded_at`` (``time.monotonic()``) when that state was read: a
+    ``recorded_at`` (the registry's clock) when that state was read: a
     snapshot, which a reason naming it dates (#4300). The failure stands
     through every later restart, until the heartbeat renews ``owner_id`` in a
     renewal that started no earlier (#3987).
@@ -1193,6 +1201,7 @@ class DistributedInvocationStore:
         *,
         insert: bool,
         phase: PhaseReporter | None = None,
+        clock: MonotonicClock | None = None,
     ) -> _OwnerPoll | OwnerLeaseOver:
         """Renew an owner's lease, then read its exact durable inventory.
 
@@ -1218,7 +1227,8 @@ class DistributedInvocationStore:
         transaction holds a connection; then ``write``, ``commit``, ``clock``
         (the clock read, #4300) and ``inventory``. A renewal that changed no
         row reads its row back in ``commit``, then reads the clock in
-        ``clock``.
+        ``clock``. Each clock reading reads the monotonic side with ``clock``,
+        the registry's (#4340).
         """
 
         owner_id = _required_identity(owner_id, "owner identity")
@@ -1226,7 +1236,7 @@ class DistributedInvocationStore:
         # renewal's native COMMIT acknowledgement. Retain this finite original
         # transaction until physical settlement, then propagate caller Stop.
         task = create_owned_task(
-            self._renew_owner(owner_id, insert=insert, phase=phase),
+            self._renew_owner(owner_id, insert=insert, phase=phase, clock=clock),
             name=f"distributed-stop-owner-poll:{owner_id}",
         )
         return raise_owned_outcome(await await_owned_task(task),
@@ -1238,6 +1248,7 @@ class DistributedInvocationStore:
         *,
         insert: bool,
         phase: PhaseReporter | None,
+        clock: MonotonicClock | None,
     ) -> _OwnerPoll | OwnerLeaseOver:
         def enter(name: str) -> None:
             if phase is not None:
@@ -1257,14 +1268,17 @@ class DistributedInvocationStore:
             await lease.insert_if_absent(owner_id)
         changed = await lease.renew(owner_id, phase)
         if changed == 0:
-            return await self._renewal_declined(lease, owner_id, enter)
-        reading = await _ClockReading.read(lease.db, enter)
+            return await self._renewal_declined(lease, owner_id, enter, clock)
+        reading = await _ClockReading.read(lease.db, enter, clock)
         enter(PHASE_INVENTORY)
         return await self._owner_inventory(owner_id, clock=reading)
 
     @staticmethod
     async def _renewal_declined(
-        lease: StopOwnerLeaseStore, owner_id: str, phase: PhaseReporter
+        lease: StopOwnerLeaseStore,
+        owner_id: str,
+        phase: PhaseReporter,
+        clock: MonotonicClock | None,
     ) -> OwnerLeaseOver:
         """Read back a renewal that changed no row (#4280, M3).
 
@@ -1318,7 +1332,7 @@ class DistributedInvocationStore:
                 "and the lease row has ended_at set"
             )
         try:
-            reading = await _ClockReading.read(lease.db, phase)
+            reading = await _ClockReading.read(lease.db, phase, clock)
         except Exception as error:
             if is_execution_control_error(error):
                 raise
@@ -1664,6 +1678,24 @@ class DistributedInvocationRegistry:
     reports it as ``idle_heartbeat_down``, not ``healthy`` and not
     ``self_fenced`` (#4295). It is not restarted before then: the relay
     restarts only a thread that exited before renewing the owner.
+
+    Every instant the owner lease is judged by comes from one clock (#4340):
+    ``clock``, which the registry passes to the heartbeat it builds and to
+    each renewal's clock reading, read through :func:`monotonic_now`.
+    Production passes none, which reads ``time.monotonic()``. A test passes
+    a clock it advances itself, so a slow database round trip adds no lease
+    age. The event loop's own time, which paces the relay, the Stop wait and
+    close, is never this clock. Two waits do end by this clock: an
+    admission's wait for a heartbeat thread to renew the owner
+    (:meth:`_require_renewing_heartbeat`), refused one lease after the
+    thread's start, and the re-establishment of ownership after a fence
+    (:meth:`_reacquire_owner_lease`), given up one lease after it began. A
+    clock that does not advance ends neither. Nor does it order instants:
+    a generation is lost only when a renewal that did not find it began
+    after its admission (``admitted_at < renewal.started``), and a renewal
+    is a thread's when it began at or after that thread's launch
+    (:meth:`OwnerHeartbeat.renewed_since_launch`), so two readings of a clock
+    that has not moved are a tie, not an order.
     """
 
     def __init__(
@@ -1672,6 +1704,7 @@ class DistributedInvocationRegistry:
         *,
         poll_seconds: float = _DEFAULT_POLL_SECONDS,
         owner_lease_seconds: float = _DEFAULT_OWNER_LEASE_SECONDS,
+        clock: MonotonicClock | None = None,
     ) -> None:
         if not isinstance(store, DistributedInvocationStore):
             raise TypeError("distributed Stop registry requires its typed store")
@@ -1689,6 +1722,7 @@ class DistributedInvocationRegistry:
         self._owner_epoch = 1
         self._poll_seconds = float(poll_seconds)
         self._owner_lease_seconds = float(owner_lease_seconds)
+        self._clock = clock
         self._active: dict[str, _LocalGeneration] = {}
         self._by_local_generation: dict[tuple[int, str, int], str] = {}
         self._registration_lock = asyncio.Lock()
@@ -1707,12 +1741,12 @@ class DistributedInvocationRegistry:
         self._fences_cancelled_nothing = 0
         self._reacquisition_failure: str | None = None
         self._next_relay_reacquisition_at: float | None = None
-        # Per generation, a ``time.monotonic()`` instant no later than its
+        # Per generation, an instant by the registry's clock no later than its
         # durable heartbeat: the lease covers it for one lease after this.
         self._renewed_at: dict[str, float] = {}
         self._heartbeat: OwnerHeartbeat | None = None
         self._observed_renewal: OwnerRenewal | None = None
-        # ``time.monotonic()`` when the heartbeat was last observed, so a
+        # The registry's clock when the heartbeat was last observed, so a
         # fence reports how long the registry had not looked (#4081).
         self._observed_at: float | None = None
         # The two newest renewals' clock readings the registry observed, and
@@ -1749,6 +1783,11 @@ class DistributedInvocationRegistry:
         if self._terminal_control is not None:
             raise self._terminal_control
 
+    def _now(self) -> float:
+        """The registry's clock now: every lease age is read by it (#4340)."""
+
+        return monotonic_now(self._clock)
+
     def start(self) -> None:
         self._require_terminal_control()
         if self._heartbeat is None:
@@ -1762,6 +1801,7 @@ class DistributedInvocationRegistry:
                     # Until the identity's first accepted renewal (L1a).
                     insert=heartbeat.latest_accepted(owner_id) is None,
                     phase=heartbeat.enter_phase,
+                    clock=self._clock,
                 )
 
             heartbeat = OwnerHeartbeat(
@@ -1769,6 +1809,7 @@ class DistributedInvocationRegistry:
                 renew,
                 interval_seconds=self._poll_seconds,
                 lease_seconds=lease_seconds,
+                clock=self._clock,
             )
             heartbeat.start(
                 self._candidate_owner_id if self._lease_lost else self._owner_id
@@ -1801,7 +1842,7 @@ class DistributedInvocationRegistry:
         otherwise.
         """
 
-        now = time.monotonic()
+        now = self._now()
         if self._lease_lost:
             return OWNER_SELF_FENCED
         if self._heartbeat_unavailable(now) is not None:
@@ -1821,7 +1862,7 @@ class DistributedInvocationRegistry:
 
         if self.owner_lifecycle_status != OWNER_IDLE_HEARTBEAT_DOWN:
             return None
-        down = self._idle_heartbeat_down(time.monotonic())
+        down = self._idle_heartbeat_down(self._now())
         return (
             f"epoch {self._owner_epoch}: {down} while the owner holds no "
             "work; the next admission restarts it"
@@ -1859,7 +1900,7 @@ class DistributedInvocationRegistry:
         """
 
         if not self._lease_lost:
-            unavailable = self._heartbeat_unavailable(time.monotonic())
+            unavailable = self._heartbeat_unavailable(self._now())
             if unavailable is None:
                 return None
             return (
@@ -1870,7 +1911,7 @@ class DistributedInvocationRegistry:
         standing = self._standing_restart_failure()
         if standing is not None:
             # A snapshot, dated, never the heartbeat's state now (#4300).
-            age = time.monotonic() - standing.recorded_at
+            age = self._now() - standing.recorded_at
             reason = (
                 f"{reason}; the {self._unrenewed_heartbeat()}; when that "
                 f"failure was recorded, {age:.1f} s ago, the heartbeat's "
@@ -1998,13 +2039,13 @@ class DistributedInvocationRegistry:
                             request_id=target.turn_id,
                             generation=target.generation,
                         )
-            now = time.monotonic()
+            now = self._now()
             oldest = self._oldest_lease_renewal()
             if oldest is not None and now - oldest >= self._owner_lease_seconds:
                 self._fail_closed_owner(self._lease_lapse_reason(now, oldest))
         finally:
             # On every exit, after any fence this observation logged.
-            self._observed_at = time.monotonic()
+            self._observed_at = self._now()
 
     def _oldest_lease_renewal(self) -> float | None:
         """The oldest instant the current owner's lease is known to cover."""
@@ -2154,7 +2195,7 @@ class DistributedInvocationRegistry:
                 raise InvocationSelfFencedError(
                     "distributed Stop owner heartbeat could not be restarted, "
                     "so admission was refused: "
-                    + heartbeat.describe(time.monotonic(), self._owner_lease_seconds)
+                    + heartbeat.describe(self._now(), self._owner_lease_seconds)
                 )
             if self._lease_lost:
                 return
@@ -2170,10 +2211,10 @@ class DistributedInvocationRegistry:
             self._require_terminal_control()
             if self._lease_lost:
                 return
-            unavailable = self._newest_restart_failure(time.monotonic())
+            unavailable = self._newest_restart_failure(self._now())
             if unavailable is not None:
                 self._note_heartbeat_exit()
-                self._record_restart_failure(time.monotonic())
+                self._record_restart_failure(self._now())
                 raise InvocationSelfFencedError(
                     f"distributed Stop {self._unrenewed_heartbeat()}, so "
                     f"admission was refused: {unavailable}"
@@ -2240,11 +2281,11 @@ class DistributedInvocationRegistry:
         self._require_terminal_control()
         if self._lease_lost:
             return True
-        self._record_restart_failure(time.monotonic())
+        self._record_restart_failure(self._now())
         try:
             return heartbeat.ensure_running()
         finally:
-            self._record_restart_failure(time.monotonic())
+            self._record_restart_failure(self._now())
 
     def _newest_restart_failure(self, now: float) -> str | None:
         """Why the newest heartbeat thread failed the current owner.
@@ -2376,7 +2417,7 @@ class DistributedInvocationRegistry:
                 heartbeat.launches < 2
                 and heartbeat.latest_accepted(self._owner_id) is not None
             )
-            or time.monotonic() < heartbeat.launched_at + self._owner_lease_seconds
+            or self._now() < heartbeat.launched_at + self._owner_lease_seconds
         ):
             return
         async with self._registration_lock:
@@ -2384,7 +2425,7 @@ class DistributedInvocationRegistry:
                 self._closing
                 or self._lease_lost
                 or heartbeat.alive
-                or self._newest_restart_failure(time.monotonic()) is None
+                or self._newest_restart_failure(self._now()) is None
             ):
                 return
             self._restart_heartbeat()
@@ -2518,7 +2559,7 @@ class DistributedInvocationRegistry:
                 # fail, so complete_soon can retry transient deletion errors.
                 self._by_local_generation[key] = generation_id
                 self._active[generation_id] = _LocalGeneration(
-                    agent, turn_id, generation, owner_id, time.monotonic()
+                    agent, turn_id, generation, owner_id, self._now()
                 )
                 # The insert renews nothing (#4280, M5): the new row is covered
                 # by its owner's lease row, last stamped by the heartbeat's
@@ -2533,7 +2574,7 @@ class DistributedInvocationRegistry:
                 self._renewed_at[generation_id] = (
                     basis.started
                     if basis is not None
-                    else time.monotonic() - self._owner_lease_seconds
+                    else self._now() - self._owner_lease_seconds
                 )
                 # The insert awaited the database; the older rows' leases, and
                 # this one's, must still hold.
@@ -2870,7 +2911,7 @@ class DistributedInvocationRegistry:
             if observed_at is None
             else (
                 "last observed the owner heartbeat "
-                f"{time.monotonic() - observed_at:.1f} s earlier"
+                f"{self._now() - observed_at:.1f} s earlier"
             )
         )
         logger.error(
@@ -2918,7 +2959,7 @@ class DistributedInvocationRegistry:
         """Point the heartbeat at a fresh identity for the next owner epoch."""
 
         self._candidate_owner_id = uuid4().hex
-        self._candidate_since = time.monotonic()
+        self._candidate_since = self._now()
         if self._heartbeat is not None:
             self._heartbeat.retarget(self._candidate_owner_id)
 
@@ -2966,17 +3007,17 @@ class DistributedInvocationRegistry:
         heartbeat.ensure_running()
         candidate = self._candidate_owner_id
         since = self._candidate_since
-        deadline = time.monotonic() + self._owner_lease_seconds
+        deadline = self._now() + self._owner_lease_seconds
         while (
             renewal is None
             or renewal.owner_id != candidate
             or renewal.started < since
         ):
-            if time.monotonic() >= deadline:
+            if self._now() >= deadline:
                 self._record_reacquisition_failure(
                     "the owner heartbeat did not renew the new owner identity "
                     f"within {self._owner_lease_seconds:.1f} s: "
-                    + heartbeat.describe(time.monotonic(), self._owner_lease_seconds)
+                    + heartbeat.describe(self._now(), self._owner_lease_seconds)
                 )
                 return
             await asyncio.sleep(self._poll_seconds)

@@ -65,12 +65,14 @@ from kestrel_sovereign.storage.database_clock import (
 from tests.unit.test_distributed_stop_invocations import (
     _HEALTHY_LEASE_SECONDS,
     _HeartbeatThreadGate,
+    _ManualClock,
     _PublishOverGate,
     _RenewalGate,
     _ReplicaAgent,
     _SelfFencingReplicaAgent,
     _patch_heartbeat_renewal,
     _record_fences,
+    _spin_until,
     _stop_relay,
     _wait_for,
 )
@@ -148,10 +150,10 @@ class _StopDatabase:
         await store.ensure_schema()
         return database, store
 
-    async def owner(self, *, lease: float = _LEASE, start: bool = True):
+    async def owner(self, *, lease: float = _LEASE, start: bool = True, clock=None):
         database, store = await self.store()
         registry = DistributedInvocationRegistry(
-            store, poll_seconds=_POLL, owner_lease_seconds=lease
+            store, poll_seconds=_POLL, owner_lease_seconds=lease, clock=clock
         )
         self._registries.append(registry)
         _record_fences(registry)
@@ -1047,8 +1049,8 @@ async def test_s7_the_lease_file_and_its_wal_and_shm_are_private(tmp_path, monke
 # --------------------------------------------------------------------------
 
 
-async def _turning_owner(stop_database, *, lease: float = _LEASE):
-    database, store, registry = await stop_database.owner(lease=lease)
+async def _turning_owner(stop_database, *, lease: float = _LEASE, clock=None):
+    database, store, registry = await stop_database.owner(lease=lease, clock=clock)
     agent = _SelfFencingReplicaAgent(f"did:test:clock-{_suffix()}")
     registry.attach(agent)
     turn = asyncio.create_task(agent.run_turn("clock-turn"))
@@ -1211,23 +1213,73 @@ async def test_s10_a_lost_generation_fences_naming_both_clock_gaps(
 # S12: a blocked loop with an on-time heartbeat fences nothing.
 # --------------------------------------------------------------------------
 
+# S12 blocks the loop for three leases of the lease clock, a quarter lease at
+# a time (#4340).
+_S12_STEP = _LEASE / 4
+_S12_STEPS = 12
+
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(60)
 async def test_s12_a_loop_blocked_three_leases_with_an_on_time_heartbeat_fences_nothing(
     stop_database,
 ):
-    _database, _store, registry, agent, turn, _generation_id = await _turning_owner(
-        stop_database
+    """A loop blocked for three leases fences nothing while the heartbeat
+    renews on time; the renewals it made are folded in once the loop runs.
+
+    The lease clock is the test's (#4340): it moves a quarter lease at a
+    time, and only once the heartbeat has accepted a renewal that began at
+    the instant it last moved to. So the heartbeat is on time however long a
+    real commit takes, and the only lease age is the three leases the loop
+    was blocked for. Before #4340 a single commit of about a lease on a slow
+    runner lapsed the identity (M2) and fenced the owner.
+    """
+
+    clock = _ManualClock()
+    _database, _store, registry, agent, turn, generation_id = await _turning_owner(
+        stop_database, clock=clock
     )
+    heartbeat = registry._heartbeat
+    owner_id = registry._owner_id
+    folded = registry._renewed_at[generation_id]
+
+    def accepted_since(instant: float) -> bool:
+        renewal = heartbeat.latest_accepted(owner_id)
+        return renewal is not None and renewal.started >= instant
+
     try:
-        time.sleep(3 * _LEASE)
-        # A full lease and more after the loop resumes: every fold of a
-        # renewal made during the block, and every lease check after it, has
-        # run before the turn is released.
-        await asyncio.sleep(_LEASE + _SLACK)
+        # The loop is blocked from here until the loop below ends: nothing on
+        # it folds a renewal or judges the lease meanwhile.
+        blocked_from = time.monotonic()
+        for _ in range(_S12_STEPS):
+            moved_to = clock.advance(_S12_STEP)
+            _spin_until(
+                lambda: accepted_since(moved_to)
+                or heartbeat.lease_over(owner_id) is not None,
+                cause=lambda: (
+                    "the heartbeat accepted no renewal that began at the lease "
+                    f"clock's latest instant: "
+                    f"{heartbeat.describe(clock(), _LEASE)}"
+                ),
+            )
+            over = heartbeat.lease_over(owner_id)
+            assert over is None, over.over.reason
+        # The loop stays blocked for three leases of real time too, so
+        # anything still judged on the loop's own time sees the full block.
+        # This sleep adds no age on the lease clock.
+        time.sleep(max(0.0, blocked_from + 3 * _LEASE - time.monotonic()))
+        # The lease the loop folded in before the block is three leases old:
+        # had the renewals made during it not been folded in, the next
+        # observation would fence.
+        assert clock() - folded >= 3 * _LEASE
+        # Once the loop runs, the relay observes at the blocked clock's end.
+        await _wait_for(
+            lambda: registry._observed_at == clock(),
+            cause=lambda: f"the relay did not observe the heartbeat; {_no_fence(registry)}",
+        )
 
         assert not registry.fences, _no_fence(registry)
+        assert registry._renewed_at[generation_id] == clock()
         assert not turn.done()
         agent.release_operation.set()
         assert await asyncio.wait_for(turn, timeout=10) == "clock-turn"
