@@ -140,7 +140,7 @@ async def resolve_delegated_obligation(
     response.headers["Cache-Control"] = "private, no-store"
     manager = _agent_manager(request)
     try:
-        resolved = manager.resolve_delegated_obligation(
+        resolved = await manager.resolve_delegated_obligation(
             body.allocation_id, body.creditor_agent_id,
         )
     except DelegatedObligationStoreError as error:
@@ -166,18 +166,20 @@ async def resolve_delegated_obligation(
 async def settle_open_delegated_obligations(
     request: Request, response: Response, body: SettleObligationsBody,
 ):
-    """Retry every ``open`` obligation owed to a live creditor.
+    """Run one settlement pass (trigger ``operator``) for a live creditor.
 
-    ``open`` is what a crash leaves between an obligation's commit and its
-    confirmed settlement. Each retry asks the creditor wallet's status
-    first, so a refund already paid is never paid again. 409 when the
-    creditor is not live with its wallet: a refund is never paid elsewhere.
+    It covers every obligation owed to the creditor and, leaf-first, those
+    owed to their debtors (ct-4328-3 Part C). Each one not in
+    operator_conflict_hold starts again at the creditor wallet's status read,
+    so a refund already paid is never paid again; one passed less than the
+    minimum interval ago is skipped. 409 when the creditor is not live with
+    its wallet: a refund is never paid elsewhere.
     """
     actor_id = sovereign_actor_id(request)
     response.headers["Cache-Control"] = "private, no-store"
     manager = _agent_manager(request)
     try:
-        settlements = await manager.settle_open_delegated_obligations(body.creditor)
+        settlement_pass = await manager.settle_open_delegated_obligations(body.creditor)
     except DelegatedObligationStoreError as error:
         raise _obligations_unavailable(error) from error
     except ValueError as error:
@@ -187,17 +189,17 @@ async def settle_open_delegated_obligations(
             message=str(error),
         ) from error
     logger.warning(
-        "Operator %s retried %d open delegated refund obligation(s) owed to %r: %s",
-        actor_id, len(settlements), body.creditor, body.reason,
+        "Operator %s ran settlement pass %s for %r over %d obligation(s): %s",
+        actor_id, settlement_pass.record.pass_id, body.creditor,
+        settlement_pass.record.obligations, body.reason,
     )
     return {
         "creditor": body.creditor,
-        "settlements": [
-            {
-                "outcome": settlement.outcome.value,
-                "reason": settlement.reason,
-                "detail": settlement.detail,
-            }
-            for settlement in settlements
-        ],
+        "pass": {
+            "pass_id": settlement_pass.record.pass_id,
+            "trigger": settlement_pass.record.trigger,
+            "obligations": settlement_pass.record.obligations,
+            "read_unavailable": settlement_pass.record.read_unavailable,
+        },
+        "settlements": [result.to_payload() for result in settlement_pass.results],
     }

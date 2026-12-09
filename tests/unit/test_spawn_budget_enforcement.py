@@ -382,7 +382,7 @@ async def test_shutdown_all_releases_outstanding_holds(tmp_path):
 
     parent = SimpleNamespace(
         _private_key=generate_secp256k1_keypair()[0], identity=None, agent_id="did:p", features={},
-        wallet=SettlementWallet(initial_balance=Decimal("100")), _raw_storage=_SQLITE,
+        wallet=SettlementWallet(agent_id="did:p", initial_balance=Decimal("100")), _raw_storage=_SQLITE,
         shutdown=AsyncMock(),
     )
     child = SimpleNamespace(agent_id="did:c", wallet=None, wallet_agent=None)
@@ -502,7 +502,7 @@ async def test_spawn_holds_budget_and_terminate_releases(tmp_path):
 
     parent = SimpleNamespace(
         _private_key=generate_secp256k1_keypair()[0], identity=None, agent_id="did:p", features={},
-        wallet=SettlementWallet(initial_balance=Decimal("100")), _raw_storage=_SQLITE,
+        wallet=SettlementWallet(agent_id="did:p", initial_balance=Decimal("100")), _raw_storage=_SQLITE,
     )
     child = SimpleNamespace(agent_id="did:c", wallet=None, wallet_agent=None)
     mgr = _mgr_with_mock_child(child, base_data_dir=tmp_path)
@@ -548,7 +548,7 @@ async def test_spawn_cancellation_after_provider_allocation_refunds_tracked_hold
         identity=None,
         agent_id="did:test:provider-parent",
         features={},
-        wallet=LockHoldingProvisioner(initial_balance=Decimal("100")),
+        wallet=LockHoldingProvisioner(agent_id="did:test:provider-parent", initial_balance=Decimal("100")),
         _raw_storage=_SQLITE,
     )
     child = SimpleNamespace(
@@ -626,7 +626,7 @@ async def test_a_nested_budgeted_spawn_is_refused_until_leaf_first_settlement():
     from kestrel_sovereign.multi_agent.agent_manager import AgentManager
     from kestrel_sovereign.spawn.mandate import SpawnMandate
 
-    root = SettlementWallet(initial_balance=Decimal("100"))
+    root = SettlementWallet(agent_id="did:root", initial_balance=Decimal("100"))
     child_dw = await create_delegated_wallet(root, "did:root", "did:child", Decimal("30"))
     parent = SimpleNamespace(agent_id="did:child", wallet=child_dw, _raw_storage=_SQLITE)
     mandate = SpawnMandate(
@@ -648,7 +648,7 @@ async def test_direct_remove_agent_releases_budget(tmp_path):
 
     parent = SimpleNamespace(
         _private_key=generate_secp256k1_keypair()[0], identity=None, agent_id="did:p", features={},
-        wallet=SettlementWallet(initial_balance=Decimal("100")), _raw_storage=_SQLITE,
+        wallet=SettlementWallet(agent_id="did:p", initial_balance=Decimal("100")), _raw_storage=_SQLITE,
     )
     child = SimpleNamespace(
         agent_id="did:c", wallet=None, wallet_agent=None, shutdown=AsyncMock()
@@ -757,7 +757,7 @@ async def test_budget_allocation_failure_revokes_receipt_before_child_shutdown(
         identity=None,
         agent_id="did:test:budget-parent-non-hosted",
         features={},
-        wallet=SettlementWallet(initial_balance=Decimal("100")), _raw_storage=_SQLITE,
+        wallet=SettlementWallet(agent_id="did:test:budget-parent-non-hosted", initial_balance=Decimal("100")), _raw_storage=_SQLITE,
     )
 
     async def close_child() -> None:
@@ -956,7 +956,7 @@ async def test_remove_agent_is_single_agent_release(tmp_path):
     budgeted agent's hold returns to its parent."""
     from kestrel_sovereign.multi_agent.agent_manager import AgentManager
 
-    parent = SettlementWallet(initial_balance=Decimal("100"))
+    parent = SettlementWallet(agent_id="did:p", initial_balance=Decimal("100"))
     dw = await create_delegated_wallet(parent, "did:p", "did:c", Decimal("30"))
     assert parent.get_balance() == Decimal("70")
 
@@ -1040,7 +1040,7 @@ async def test_budget_refused_when_parent_cannot_afford(tmp_path):
 
     parent = SimpleNamespace(
         _private_key=generate_secp256k1_keypair()[0], identity=None, agent_id="did:p", features={},
-        wallet=SettlementWallet(initial_balance=Decimal("3")), _raw_storage=_SQLITE,
+        wallet=SettlementWallet(agent_id="did:p", initial_balance=Decimal("3")), _raw_storage=_SQLITE,
     )
     child = SimpleNamespace(agent_id="did:c", wallet=None, wallet_agent=None)
     mgr = _mgr_with_mock_child(child, base_data_dir=tmp_path)

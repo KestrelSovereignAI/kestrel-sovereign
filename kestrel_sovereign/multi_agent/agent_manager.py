@@ -72,15 +72,28 @@ from kestrel_sovereign.spawn.authority_registry import (
     _identity_anchor_birth_status,
 )
 from kestrel_sovereign.spawn.delegated_obligations import (
-    HOLD_CREDITOR_UNAVAILABLE,
-    REASON_STORAGE_RETIRING,
-    STATE_DEFERRED,
-    STATE_HELD,
+    DEFER_AWAITING_CHILD_SETTLEMENT,
+    SKIPPED_AMOUNT_NOT_FIXED,
+    SKIPPED_CHANGED_DURING_PASS,
+    SKIPPED_CREDITOR_NOT_LIVE,
+    SKIPPED_MIN_INTERVAL,
+    SKIPPED_OPERATOR_CONFLICT_HOLD,
+    SKIPPED_RELEASE_IN_PROGRESS,
     STATE_OPEN,
+    TRIGGER_DEBTOR_RELEASE,
+    TRIGGER_OPERATOR,
     DelegatedObligationStore,
     DelegatedObligationStoreError,
     DelegatedRefundHeld,
     DelegatedRefundObligation,
+    DelegatedSettlementPass,
+    ObligationPassResult,
+    deferred_after_pass,
+    has_open_descendant_obligation,
+    leaf_first,
+    pass_is_due,
+    utc_now,
+    with_descendant_obligations,
 )
 from kestrel_sovereign.spawn.delegated_wallet import (
     DelegatedSettlementOutcome,
@@ -11385,7 +11398,9 @@ class AgentManager:
                 "delegated refund(s) "
                 + ", ".join(
                     f"{record.allocation_id} from {record.debtor_name} "
-                    f"({record.state}: {record.reason})"
+                    f"({record.reason or record.state}"
+                    + (f": {record.source}" if record.source else "")
+                    + ")"
                     for record in owed
                 )
                 + ". It stays live until they settle or an operator resolves them."
@@ -11682,30 +11697,32 @@ class AgentManager:
         """What is not yet released, for health (#4328, C3).
 
         Deferred releases (storage still retiring), failed storage closes
-        (held for an operator) and every unsettled delegated refund
-        obligation, counted by state and reason, including
-        ``requires_child_fencing_release``.
+        (held for an operator), and the delegated refund obligations exactly
+        as the store's one programmatic read reports them
+        (``DelegatedObligationStore.report``: every deferral reason with its
+        count and oldest age, every hold source, the (f) occurrences per
+        pass). ``stranded_deferred_obligations`` is read from that same
+        report: the obligations with no amount whose release no live owner
+        holds.
         """
         releases = self._releases()
         deferred = releases.deferred_names()
         stranded: list[dict[str, object]] = []
         try:
-            store = self._delegated_obligations()
-            obligations: dict[str, object] = store.health()
-            # A refund deferred for its debtor's storage whose release this
-            # process no longer owns: a crash ended it. It has no amount, so
-            # nothing in core will settle it; only an operator resolves it.
+            obligations: dict[str, object] = self.delegated_obligation_report()
+            # A refund whose debtor's release this process no longer owns,
+            # before that release fixed its amount: a crash ended it.
+            # Nothing in core will settle it; only an operator resolves it.
             owned = {name.casefold() for name in (*deferred, *self._child_budgets)}
             stranded = [
                 {
-                    "allocation_id": record.allocation_id,
-                    "creditor_agent_id": record.creditor_agent_id,
-                    "debtor_name": record.debtor_name,
+                    "allocation_id": entry["allocation_id"],
+                    "creditor_agent_id": entry["creditor_agent_id"],
+                    "debtor_name": entry["debtor_name"],
                 }
-                for record in store.obligations()
-                if record.state == STATE_DEFERRED
-                and record.reason == REASON_STORAGE_RETIRING
-                and record.debtor_name.casefold() not in owned
+                for entry in obligations["obligations"]
+                if entry["amount"] is None
+                and entry["debtor_name"].casefold() not in owned
             ]
         except DelegatedObligationStoreError as error:
             obligations = {"error": str(error)}
@@ -11716,34 +11733,50 @@ class AgentManager:
             "stranded_deferred_obligations": stranded,
         }
 
-    def resolve_delegated_obligation(
+    def delegated_obligation_report(self) -> dict[str, object]:
+        """The single programmatic read of delegated refund obligations.
+
+        ct-4328-3 (6): for every deferral reason (zero counts included) its
+        count and the age of its oldest obligation, the count of every
+        operator_conflict_hold source tag, and the (f) occurrences of each
+        recent settlement pass. Health reports exactly this.
+        """
+        return self._delegated_obligations().report(self._settlement_now())
+
+    async def resolve_delegated_obligation(
         self, allocation_id: str, creditor_agent_id: str,
     ) -> bool:
         """Operator: drop one obligation reconciled outside core.
 
         Use only once the creditor wallet's own record has been reconciled;
         nothing core does clears a hold automatically. Returns False when no
-        such obligation is recorded.
+        such obligation is recorded. It waits for a settlement pass in
+        progress (the settlement lock), so a pass never writes back an
+        obligation resolved while it awaited the wallet.
         """
-        store = self._delegated_obligations()
-        if store.get(allocation_id, creditor_agent_id) is None:
-            return False
-        store.settle(allocation_id, creditor_agent_id)
+        async with self._delegated_settlement_lock():
+            store = self._delegated_obligations()
+            if store.get(allocation_id, creditor_agent_id) is None:
+                return False
+            store.settle(allocation_id, creditor_agent_id)
         logger.warning(
             "Operator resolved delegated refund obligation %s owed to %s",
             allocation_id, creditor_agent_id,
         )
         return True
 
-    async def settle_open_delegated_obligations(self, creditor_name: str) -> list:
-        """Retry every ``open`` obligation owed to a live creditor.
+    async def settle_open_delegated_obligations(
+        self, creditor_name: str,
+    ) -> DelegatedSettlementPass:
+        """Operator: run one settlement pass for a live creditor.
 
-        ``open`` is the state a crash leaves between the pointer's commit and
-        a confirmed settlement. The retry asks the creditor wallet's status
-        first, so an allocation it already released is marked settled without
-        another call, and an unreleased one is released once. It is paid only
-        into the live creditor's own wallet. Deferred and held obligations are
-        not retried. Returns the settlements made.
+        The pass (trigger ``operator``) covers every obligation owed to the
+        creditor and, leaf-first, every obligation owed to their debtors.
+        Each obligation not in operator_conflict_hold starts again at (1),
+        the wallet's status read, so a refund already paid is never paid
+        again, and is paid only into its own live creditor's wallet. An
+        obligation whose release ``release_agent_resources`` still owns is
+        skipped, never overtaken.
         """
         creditor = self.get_agent(creditor_name)
         creditor_did = _loaded_agent_did(creditor) if creditor is not None else None
@@ -11753,40 +11786,177 @@ class AgentManager:
                 f"Creditor '{creditor_name}' is not live with a wallet; its "
                 "delegated refunds are never paid elsewhere."
             )
-        store = self._delegated_obligations()
-        results = []
-        for record in store.open_for_creditor(creditor_did):
-            if record.state != STATE_OPEN or record.amount is None:
-                continue
-            if (
+        def select(store: DelegatedObligationStore) -> list[tuple[str, str]]:
+            records = store.obligations()
+            return [
+                record.key
+                for record in with_descendant_obligations(
+                    [record for record in records if record.creditor_agent_id == creditor_did],
+                    records,
+                )
+            ]
+
+        def release_in_progress(record: DelegatedRefundObligation) -> bool:
+            # Its release is still owned by ``release_agent_resources``:
+            # deferred, or settling now.
+            return (
                 self._releases().reserves(record.debtor_name)
                 or record.debtor_name in self._child_budgets
-            ):
-                # Its release is still owned by ``release_agent_resources``:
-                # deferred, or settling now. The retry never overtakes it.
-                continue
-            settlement = await settle_delegated_allocation(
-                wallet,
-                allocation_id=record.allocation_id,
-                agent_id=creditor_did,
-                amount=Decimal(record.amount),
-                currency=record.currency,
             )
-            if settlement.outcome is DelegatedSettlementOutcome.SETTLED:
-                store.settle(record.allocation_id, creditor_did)
-            else:
-                store.record(replace(
-                    record,
-                    state=(
-                        STATE_DEFERRED
-                        if settlement.outcome is DelegatedSettlementOutcome.DEFERRED
-                        else STATE_HELD
-                    ),
-                    reason=settlement.reason,
-                    detail=settlement.detail,
+
+        return await self._run_delegated_settlement_pass(
+            TRIGGER_OPERATOR,
+            select,
+            wallet_for=lambda record: self._live_creditor_wallet(record.creditor_did),
+            release_in_progress=release_in_progress,
+        )
+
+    def _settlement_now(self) -> datetime:
+        """Wall-clock time for settlement passes and their bounds."""
+        return utc_now()
+
+    def _delegated_settlement_lock(self) -> asyncio.Lock:
+        """Serializes settlement passes and operator resolves (#4328).
+
+        Every settlement pass holds it from its first read of the store to its
+        last write, and so does ``resolve_delegated_obligation``. Two passes
+        over one obligation therefore never interleave: the second reads what
+        the first wrote (its ``last_pass_at``, its streak, or no record once
+        settled), so the minimum interval holds and at most one mutating call
+        is made for an obligation at a time.
+        """
+        lock = vars(self).get("_delegated_settlement_serial")
+        if lock is None:
+            lock = self._delegated_settlement_serial = asyncio.Lock()
+        return lock
+
+    def _live_creditor_wallet(self, creditor_did: str):
+        """The wallet of the creditor published under ``creditor_did``, or None."""
+        name = self._agent_names.get(creditor_did)
+        creditor = self._agents.get(name) if isinstance(name, str) else None
+        return getattr(creditor, "wallet", None) if creditor is not None else None
+
+    async def _run_delegated_settlement_pass(
+        self,
+        trigger: str,
+        select: Callable[[DelegatedObligationStore], list[tuple[str, str]]],
+        *,
+        wallet_for,
+        release_in_progress=lambda _record: False,
+    ) -> DelegatedSettlementPass:
+        """One settlement pass over what ``select`` chooses (ct-4328-3 Part C (5), (6)).
+
+        Leaf-first: an obligation is routed after those owed to its debtor,
+        and one with an open descendant obligation is deferred
+        ``awaiting_child_settlement`` without a read or call. Otherwise it
+        goes through ``settle_delegated_allocation`` once: at most one
+        mutating call, then one fresh status read. An obligation is skipped,
+        unchanged, while it is in operator_conflict_hold, has no amount yet,
+        had a completed pass less than ``SETTLEMENT_PASS_MIN_INTERVAL`` ago,
+        has no live creditor wallet (``wallet_for`` returns None), or is still
+        owned by its release. Each outcome is committed as it is reached, with
+        the (f) bound applied to its durable streak. A completed pass is
+        logged with its (f) occurrences; a pass ended by cancellation or an
+        execution-control error is not complete and records nothing more.
+
+        The pass holds ``_delegated_settlement_lock`` throughout; ``select``
+        chooses its obligations' keys under that lock (and may commit the
+        debtor's pointer there). Every write made after awaiting the wallet
+        is a compare-and-set against the record this pass read
+        (``record_if_unchanged`` / ``settle_if_unchanged``): a record that
+        changed or disappeared meanwhile is skipped
+        (``changed_during_pass``) and nothing is written back.
+        """
+        async with self._delegated_settlement_lock():
+            store = self._delegated_obligations()
+            started = self._settlement_now()
+            wanted = set(select(store))
+            scope = leaf_first(
+                [record for record in store.obligations() if record.key in wanted],
+                store.obligations(),
+            )
+            results: list[ObligationPassResult] = []
+            read_unavailable = 0
+
+            def skipped(record: DelegatedRefundObligation, because: str) -> None:
+                results.append(ObligationPassResult(
+                    record.allocation_id, record.creditor_agent_id, "skipped",
+                    skipped_because=because, obligation=record,
                 ))
-            results.append(settlement)
-        return results
+
+            for planned in scope:
+                # Re-read: an obligation routed earlier in this pass may have
+                # settled one this one waits on.
+                record = store.get(*planned.key)
+                if record is None:
+                    continue
+                now = self._settlement_now()
+                if record.is_operator_hold:
+                    skipped(record, SKIPPED_OPERATOR_CONFLICT_HOLD)
+                    continue
+                if record.amount is None:
+                    skipped(record, SKIPPED_AMOUNT_NOT_FIXED)
+                    continue
+                if release_in_progress(record):
+                    skipped(record, SKIPPED_RELEASE_IN_PROGRESS)
+                    continue
+                if not pass_is_due(record, now):
+                    skipped(record, SKIPPED_MIN_INTERVAL)
+                    continue
+                if has_open_descendant_obligation(record, store.obligations()):
+                    waiting = store.record(deferred_after_pass(
+                        record, reason=DEFER_AWAITING_CHILD_SETTLEMENT, source=None,
+                        detail="an obligation owed to this debtor is not yet settled",
+                        now=now, read_made=False, read_unavailable_at=None,
+                    ))
+                    results.append(ObligationPassResult(
+                        record.allocation_id, record.creditor_agent_id, "deferred",
+                        reason=waiting.reason, detail=waiting.detail, obligation=waiting,
+                    ))
+                    continue
+                wallet = wallet_for(record)
+                if wallet is None:
+                    skipped(record, SKIPPED_CREDITOR_NOT_LIVE)
+                    continue
+                settlement = await settle_delegated_allocation(
+                    wallet,
+                    allocation_id=record.allocation_id,
+                    agent_id=record.creditor_agent_id,
+                    remaining=Decimal(record.amount),
+                    held_amount=Decimal(record.allocation_amount),
+                    currency=record.currency,
+                )
+                if settlement.read_unavailable_at is not None:
+                    read_unavailable += 1
+                if settlement.outcome is DelegatedSettlementOutcome.SETTLED:
+                    if not store.settle_if_unchanged(record):
+                        skipped(record, SKIPPED_CHANGED_DURING_PASS)
+                        continue
+                    results.append(ObligationPassResult(
+                        record.allocation_id, record.creditor_agent_id, "settled",
+                        detail=settlement.detail,
+                    ))
+                    continue
+                deferred = store.record_if_unchanged(record, deferred_after_pass(
+                    record, reason=settlement.reason, source=settlement.source,
+                    detail=settlement.detail, now=self._settlement_now(),
+                    read_made=settlement.read_made,
+                    read_unavailable_at=settlement.read_unavailable_at,
+                ))
+                if deferred is None:
+                    skipped(record, SKIPPED_CHANGED_DURING_PASS)
+                    continue
+                results.append(ObligationPassResult(
+                    record.allocation_id, record.creditor_agent_id, "deferred",
+                    reason=deferred.reason, source=deferred.source,
+                    detail=deferred.detail, obligation=deferred,
+                ))
+            entry = store.record_pass(
+                trigger=trigger, started_at=started, finished_at=self._settlement_now(),
+                obligations=sum(result.outcome != "skipped" for result in results),
+                read_unavailable=read_unavailable,
+            )
+            return DelegatedSettlementPass(entry, tuple(results))
 
     def _admit_agent_release(
         self, name: str, release: AgentRelease,
@@ -12007,10 +12177,11 @@ class AgentManager:
         return store
 
     def _delegated_obligation_pointer(
-        self, child_name: str, delegated, parent_wallet, *, state: str,
-        amount: Optional[Decimal] = None, reason: Optional[str] = None,
-        detail: str = "",
+        self, child_name: str, delegated, parent_wallet, *,
+        amount: Optional[Decimal] = None, detail: str = "",
     ) -> DelegatedRefundObligation:
+        """An ``open`` obligation for ``child_name``'s hold: not deferred, so
+        no reason; ``amount`` once the release fixed it."""
         allocation = delegated.allocation
         creditor = allocation.parent_did
         return DelegatedRefundObligation(
@@ -12022,9 +12193,8 @@ class AgentManager:
             debtor_did=allocation.child_did,
             allocation_amount=str(allocation.amount),
             currency=_currency_value(_default_currency_for(parent_wallet)),
-            state=state,
+            state=STATE_OPEN,
             amount=None if amount is None else str(amount),
-            reason=reason,
             detail=detail,
         )
 
@@ -12046,40 +12216,74 @@ class AgentManager:
         1. Fence the child and fix the refundable amount.
         2. Commit the host obligation pointer, keyed ``(allocation_id,
            creditor agent_id)``, with that amount and currency: before any
-           call to the creditor wallet.
-        3. Settle through the creditor wallet's declared status read
-           (``settle_delegated_allocation``). Only a confirmed release with
-           the same amount and currency marks the obligation settled.
+           call to the creditor wallet, and before the caller
+           (``_release_child_budget``) drops the ``_child_budgets`` hold
+           (C1a).
+        3. Run one settlement pass over it (trigger ``debtor_release``,
+           ct-4328-3 Part C), paid only into ``parent_wallet`` and only while
+           its creditor is live with it. Only the wallet's status read
+           settles it.
 
-        A refund that cannot be paid now is held for an operator and raised
-        as :class:`DelegatedRefundHeld`; one owed to a durable child is
-        deferred (``requires_child_fencing_release``), which is not a failure.
+        An obligation in operator_conflict_hold is raised as
+        :class:`DelegatedRefundHeld` and never retried. Any other deferral,
+        or a pass that could not route it yet (no live creditor), leaves the
+        obligation to a later pass and is not a failure.
         """
         store = self._delegated_obligations()
         allocation = delegated.allocation
-        existing = store.get(allocation.allocation_id, allocation.parent_did)
-        if existing is not None and existing.state == STATE_HELD:
+        key = (allocation.allocation_id, allocation.parent_did)
+        seen = store.get(*key)
+        if seen is not None and seen.is_operator_hold:
             # An operator hold is never retried automatically.
-            raise DelegatedRefundHeld(existing)
+            raise DelegatedRefundHeld(seen)
         unspent = await delegated.prepare_settlement()
-        pointer = store.record(self._delegated_obligation_pointer(
-            child_name, delegated, parent_wallet, state=STATE_OPEN, amount=unspent,
-        ))
-        if not self._creditor_wallet_is_live(allocation.parent_did, parent_wallet):
-            held = store.record(replace(
-                pointer, state=STATE_HELD, reason=HOLD_CREDITOR_UNAVAILABLE,
-                detail="the creditor is not live with the wallet that reserved the hold",
-            ))
-            raise DelegatedRefundHeld(held)
-        settlement = await settle_delegated_allocation(
-            parent_wallet,
-            allocation_id=allocation.allocation_id,
-            agent_id=allocation.parent_did,
-            amount=unspent,
-            currency=_default_currency_for(parent_wallet),
+
+        def select(store: DelegatedObligationStore) -> list[tuple[str, str]]:
+            # Under the settlement lock, so no pass or resolve interleaves
+            # between this write and the pass that routes it.
+            current = store.get(*key)
+            if current is not None and current.is_operator_hold:
+                raise DelegatedRefundHeld(current)
+            if current is None:
+                if seen is not None:
+                    # An operator resolved it while the child was fenced.
+                    return []
+                store.record(self._delegated_obligation_pointer(
+                    child_name, delegated, parent_wallet, amount=unspent,
+                ))
+            elif current.amount is None:
+                # The record its deferral wrote: the release now fixes the amount.
+                store.record(replace(current, amount=str(unspent)))
+            return [key]
+
+        def wallet_for(record: DelegatedRefundObligation):
+            return (
+                parent_wallet
+                if self._creditor_wallet_is_live(record.creditor_did, parent_wallet)
+                else None
+            )
+
+        settled_pass = await self._run_delegated_settlement_pass(
+            TRIGGER_DEBTOR_RELEASE, select, wallet_for=wallet_for,
         )
-        if settlement.outcome is DelegatedSettlementOutcome.SETTLED:
-            store.settle(allocation.allocation_id, allocation.parent_did)
+        result = next(
+            (
+                result for result in settled_pass.results
+                if (result.allocation_id, result.creditor_agent_id) == key
+            ),
+            None,
+        )
+        if result is None:
+            # Not recorded when its pass ran: an operator resolved it,
+            # having reconciled the creditor wallet outside core.
+            logger.warning(
+                "Delegated refund obligation %s owed to %s for '%s' was "
+                "resolved by an operator while its release ran; core does "
+                "not settle it.",
+                key[0], key[1], child_name,
+            )
+            return
+        if result.outcome == "settled":
             logger.info(
                 "Settled delegated budget for '%s': returned %s to its creditor "
                 "(#2113, #4328).",
@@ -12087,21 +12291,14 @@ class AgentManager:
                 unspent,
             )
             return
-        state = (
-            STATE_DEFERRED
-            if settlement.outcome is DelegatedSettlementOutcome.DEFERRED
-            else STATE_HELD
+        if result.obligation is not None and result.obligation.is_operator_hold:
+            raise DelegatedRefundHeld(result.obligation)
+        logger.warning(
+            "Delegated budget for '%s' is not settled yet (%s): %s",
+            child_name,
+            result.reason or result.skipped_because,
+            result.detail or "its obligation waits for a later settlement pass",
         )
-        recorded = store.record(replace(
-            pointer, state=state, reason=settlement.reason, detail=settlement.detail,
-        ))
-        if state == STATE_DEFERRED:
-            logger.warning(
-                "Delegated budget for '%s' is deferred (%s): %s",
-                child_name, settlement.reason, settlement.detail,
-            )
-            return
-        raise DelegatedRefundHeld(recorded)
 
     def _agent_release_deferred(
         self, name: str, release: AgentRelease, reason: str,
@@ -12109,8 +12306,10 @@ class AgentManager:
         """Record a deferred refund as a durable obligation (rv-4328-3).
 
         Its amount is fixed only when the refund runs; until then the record
-        names the allocation, its creditor and its ceiling, so a crash leaves
-        the debt visible rather than silent.
+        is ``open`` with no amount: it names the allocation, its creditor and
+        its ceiling, so a crash leaves the debt visible rather than silent.
+        The release's own deferral (``reason``) is not a settlement deferral
+        reason, so the record carries none (ct-4328-3 (6)).
         """
         if not release.refund:
             return
@@ -12125,9 +12324,8 @@ class AgentManager:
         if store.get(allocation.allocation_id, allocation.parent_did) is not None:
             return
         store.record(self._delegated_obligation_pointer(
-            name, delegated, parent_wallet, state=STATE_DEFERRED,
-            reason=REASON_STORAGE_RETIRING if reason == "storage_retiring" else reason,
-            detail="the debtor's storage has not let go",
+            name, delegated, parent_wallet,
+            detail=f"the debtor's release is deferred ({reason})",
         ))
 
     def _admit_child_budget_release(

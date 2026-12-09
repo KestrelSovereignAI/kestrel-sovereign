@@ -71,6 +71,7 @@ async def test_original_native_refund_survives_join_callback_and_terminal_drain(
 
     class LocalPostgresWalletLedger(DepositLedgerSettlement):
         _balances = {"FIL": {"main": Decimal("0")}}
+        agent_id = "did:test:creditor"
 
         async def settlement_released(self, allocation_id):
             # The wallet's own record: the native credit row, read back.
@@ -106,6 +107,9 @@ async def test_original_native_refund_survives_join_callback_and_terminal_drain(
         child_did="did:test:unpublished-child", parent_did="did:test:creditor",
         amount=Decimal("10"),
     ))
+    # The creditor ledger holds the allocation it reserved (#16 keys it by
+    # (allocation_id, creditor DID)).
+    parent.seed_allocation(delegated.allocation.allocation_id, Decimal("10"))
     treat_creditor_as_live(monkeypatch)
     manager = AgentManager(base_data_dir=tmp_path)
     entry = (delegated, parent)

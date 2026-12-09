@@ -1371,7 +1371,7 @@ async def test_quarantined_removal_fences_blocked_wallet_transfer_then_refunds_o
     child_wallet = BlockingChildWallet()
     # The creditor declares the settlement capability (#4328) and is live
     # with the very wallet that reserved the hold.
-    parent_wallet = SettlementWallet(initial_balance=Decimal("0"))
+    parent_wallet = SettlementWallet(agent_id="did:parent", initial_balance=Decimal("0"))
     parent_wallet.deposits = parent_wallet.credits
     manager._agents["parent"] = SimpleNamespace(agent_id="did:parent", wallet=parent_wallet)
     manager._agent_names["did:parent"] = "parent"

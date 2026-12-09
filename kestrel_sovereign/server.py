@@ -5724,10 +5724,13 @@ def _agent_release_health_check(manager) -> dict | None:
     """What a fleet has not yet released, as one health check (#4328, C3).
 
     Warns while a stopped agent's release is deferred to its retiring
-    storage, and while any delegated refund obligation is unsettled, with the
-    count of each reason (``requires_child_fencing_release`` among them).
-    Fails while something is held for an operator: a failed storage close,
-    an unreadable obligation store, or a deferred refund a crash stranded.
+    storage, and while any delegated refund obligation is unsettled. The
+    obligations are reported as the store's one programmatic read: every
+    deferral reason with its count and oldest age, every
+    operator_conflict_hold source tag, and the (f) occurrences per
+    settlement pass. Fails while something is held for an operator: a failed
+    storage close, an unreadable obligation store, or a refund a crash
+    stranded before its amount was fixed.
     """
     report = getattr(manager, "agent_release_health", None)
     if not callable(report):

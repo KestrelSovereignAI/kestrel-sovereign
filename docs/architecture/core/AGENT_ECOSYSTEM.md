@@ -157,39 +157,96 @@ A refund is a durable host obligation in
 `(allocation_id, creditor agent_id)` with the creditor's DID, the amount and
 the currency (`kestrel_sovereign/spawn/delegated_obligations.py`). It is
 committed before the in-memory hold is dropped and before the creditor wallet
-is called. Only the wallet's status read settles it:
+is called. Only the wallet's status read settles it.
 
-- released with the same amount and currency: settled, and the record removed;
-- released with another amount or currency: held as `release_conflict`;
-- not released, `durable_child`: no plain release is made; it is deferred as
-  `requires_child_fencing_release` for #4328 PR-B to drain;
-- not released otherwise: `release_delegated_allocation` once, then the status
-  read again. A wallet that still reports it not released (or raised
-  `ValueError`) is held as `release_rejected`; a `RuntimeError` is held as
-  `release_conflict`; any other failure as `release_unconfirmed`; an
-  unreadable status as `status_unknown`.
+The declaration also names the class, as a class object, that the status read
+raises for an allocation the wallet does not have (`status_not_found_error`).
+It must subclass `Exception` and must not be `ValueError`, `Exception` or
+`BaseException` themselves; a missing or invalid one refuses budgeted spawns
+by name. A wallet that can close a fully spent allocation declares
+`close_spent_allocation` and implements `close_spent_delegated_allocation`.
+
+Each settlement pass takes one obligation through these steps, in order
+(ct-4328-3 Part C):
+
+1. Leaf-first: an obligation with an unsettled obligation owed to its debtor
+   is deferred `awaiting_child_settlement`, with no read or call.
+2. The status read, outside any release call. Its error is classified by
+   type: the declared NotFound class first (`allocation_not_found`); then a
+   `sqlite3.OperationalError` whose base code is `SQLITE_BUSY` or
+   `SQLITE_LOCKED`, or an `OSError` (a lock timeout included), which defers
+   `read_unavailable_retrying`; anything else is `status_read_error`. No
+   release call follows a status-read error. Exception text is never read.
+3. Released: no release method is called. With a durable child, it settles on
+   the recorded amount unless that exceeds the held amount or the currency
+   differs. Otherwise the recorded amount and currency must equal the
+   obligation's. A mismatch is `amount_mismatch`.
+4. Held with a durable child: deferred `requires_child_fencing_release` for
+   #4328 PR-B to drain.
+5. Held without one: something remaining is released with
+   `release_delegated_allocation(amount=remaining)`. Nothing remaining calls
+   `close_spent_delegated_allocation` only when the wallet declares it;
+   otherwise it is deferred `requires_wallet_zero_close`. A zero amount is
+   never sent to the plain release.
+6. At most that one mutating call. Then exactly one fresh status read, routed
+   on that read and on whether the call raised, never on its return value or
+   exception: released goes through step 3; raised with a durable child,
+   `requires_child_fencing_release`; raised otherwise, `release_rejected`;
+   returned and still held, `call_returned_still_held`; a read error as in
+   step 2.
+
+Every deferred obligation carries exactly one reason from a closed set:
+`awaiting_child_settlement`, `requires_child_fencing_release`,
+`requires_wallet_zero_close`, `fence_failed_retrying` (PR-B only),
+`read_unavailable_retrying` and `operator_conflict_hold`. An
+`operator_conflict_hold` carries one source tag (the names above, plus
+`fence_bound_exceeded` (PR-B only) and `status_read_unavailable`) and is never
+read, called or retried until an operator acts. An `open` obligation is not
+deferred and carries no reason.
+
+A pass runs only when triggered: by the debtor's own release, once its pointer
+is committed, or by the operator's settle request below. No pass runs over one
+obligation within 60 seconds of its last completed pass. Three consecutive
+passes whose status read was unavailable, or 24 hours of wall-clock time since
+the first, move the obligation to `operator_conflict_hold`
+(`status_read_unavailable`). The streak and its first failure are stored on
+the obligation, so they survive a restart.
+
+Passes do not overlap. Each holds the manager's settlement lock from its first
+read of the store to its last write, as does an operator's resolve. A second
+settle request for the same creditor, such as a retry after a timeout, waits
+for the first and reads what it wrote: the obligation is settled, or its last
+pass is under 60 seconds old. Either way it makes no second call. Each write a
+pass makes after awaiting the wallet is a compare-and-set against the record
+it read. If another writer resolved or rewrote the record meanwhile, the pass
+writes nothing for it (`changed_during_pass`). A resolved obligation is never
+brought back, and another writer's record is never overwritten.
 
 A refund is paid only into the original creditor's wallet, while that agent is
-live (`creditor_unavailable` otherwise): never re-targeted, never into a closed
-wallet. A creditor with an unsettled obligation cannot be removed, and a child
-that still owes one counts as a budgeted descendant. Holds are never retried
-automatically. `/health/detailed` reports every unsettled obligation, counted
-by state and reason, under the `agent_resource_releases` check.
+live: never re-targeted, never into a closed wallet. Without a live creditor no
+pass runs and the obligation stays `open`. A creditor with an unsettled
+obligation cannot be removed, and a child that still owes one counts as a
+budgeted descendant. `/health/detailed` reports, under the
+`agent_resource_releases` check, the store's one programmatic read
+(`AgentManager.delegated_obligation_report`): for every reason its count and
+the age of its oldest obligation (since it was first deferred), zero counts
+included; the count of every source tag; the unavailable reads of each recent
+pass; and every unsettled obligation.
 
 An operator acts on them through two sovereign-only host routes
 (`kestrel_sovereign/endpoints/host_releases.py`), each taking a `reason` that
 is logged with the actor:
 
-- `POST /api/host/delegated-obligations/settle` retries every `open`
-  obligation (a crash between the pointer and the confirmed settlement) owed
-  to a live creditor, named by its routed name. It asks the status first, so
-  a refund already paid is never paid again. A creditor that is not live is
-  refused with 409.
+- `POST /api/host/delegated-obligations/settle` runs one settlement pass for a
+  live creditor, named by its routed name, over every obligation owed to it
+  and, leaf-first, those owed to their debtors. Each starts again at the
+  status read, so a refund already paid is never paid again. A creditor that
+  is not live is refused with 409.
 - `POST /api/host/delegated-obligations/resolve` drops one obligation by its
   `(allocation_id, creditor_agent_id)` key. It is for what core never
-  retries: a hold, and the `deferred` record a crash leaves while a refund
-  waits for the debtor's storage. That record has no amount, so nothing can
-  settle it, and it keeps the creditor from being removed until it is
+  retries: an `operator_conflict_hold`, and the `open` record with no amount a
+  crash leaves while a refund waits for the debtor's storage. Nothing can
+  settle that record, and it keeps the creditor from being removed until it is
   resolved. Health lists it under `stranded_deferred_obligations` and
   fails. Resolve it only once the creditor wallet's own record of the
   allocation has been reconciled by hand: resolving pays nothing.

@@ -18,8 +18,8 @@ generated: true
 Auto-generated file-tree + per-file purpose index. Always-loaded context for the kestrel-agent
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
-**Generated:** 2026-12-08
-**Scope:** 4015 tracked files (3081 `.py`, 410 `.md`, 524 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Generated:** 2026-12-09
+**Scope:** 4024 tracked files (3086 `.py`, 411 `.md`, 527 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -1650,7 +1650,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/stop/invocation.py** — Distributed ownership and cooperative cancellation for live invocations.
   - `class StopLegacyRegistrationsError`; `class DistributedStopTicket`; `class StopOwnerLeaseStore`; `async def open_stop_owner_lease_database(host_database)`; `async def open_distributed_invocation_store(db)`; `class OwnerFenceCounts`; `class DistributedInvocationStore`; `class DistributedInvocationRegistry`
 - **kestrel_sovereign/stop/owner_heartbeat.py** — The Distributed Stop owner's lease heartbeat, on a thread of its own (#3889).
-  - `def independent_database_opener(database)`; `def heartbeat_database_opener(stop_database, lease_database)`; `class HeartbeatDatabases`; `class OwnerLeaseOver`; `class OwnerRenewal`; `class OwnerHeartbeat`
+  - `def monotonic_now(clock)`; `def independent_database_opener(database)`; `def heartbeat_database_opener(stop_database, lease_database)`; `class HeartbeatDatabases`; `class OwnerLeaseOver`; `class OwnerRenewal`; `class OwnerHeartbeat`
 - **kestrel_sovereign/stop/receipt.py** — Durable, idempotent evidence for cooperative Stop operations.
   - `class StopReceiptError`; `class StopReceiptConflict`; `class StopReceiptCorruptError`; `class StopOperationClaim`; `class StopReceiptOutcomeRecord`; `class StopReceiptRecord`; `class StopReceiptPage`; `class StopReceipt`; `…`
 - **kestrel_sovereign/stop/runtime_target.py** — Shared live-agent adapter for cooperative Stop authorities.
@@ -2770,6 +2770,7 @@ Repo entry points and standard project files.
 - **tests/frontend/feature_store_actions.test.mjs** — (mjs asset)
 - **tests/frontend/feature_ui_contributions_loader.test.mjs** — (mjs asset)
 - **tests/frontend/fleet_hold_banner.test.mjs** — (mjs asset)
+- **tests/frontend/google-workspace-capture.test.mjs** — (mjs asset)
 - **tests/frontend/history_rename.test.mjs** — (mjs asset)
 - **tests/frontend/icons_ellipsis_vertical.test.mjs** — (mjs asset)
 - **tests/frontend/icons_history.test.mjs** — (mjs asset)
@@ -4845,6 +4846,8 @@ Repo entry points and standard project files.
   - `async def demo_seed(tmp_path, monkeypatch)`; `def test_demo_container_restores_mounted_key_and_sets_unique_tenant(tmp_path, demo_seed)`; `def test_demo_seed_reuses_pinned_keys_and_rejects_unrelated_state(tmp_path, monkeypatch, demo_seed)`; `async def test_demo_refuses_a_live_sqlite_database_replaced_on_disk(tmp_path, demo_seed)`; `def test_entrypoint_refuses_different_configured_discovery_storage(tmp_path, monkeypatch)`; `async def test_mldsa_codec_change_preserves_signed_identity_packages(tmp_path, monkeypatch)`
 - **tests/unit/test_demo_server_multi_agent_guard.py** — Unit tests for the demo-server multi_agent auto-mount guard (#868-1).
   - `def test_demo_marker_with_existing_multi_agent_disables_auto_mount(tmp_path, monkeypatch)`; `def test_explicit_multi_agent_config_honored_even_in_demo_mode(tmp_path)`; `def test_no_demo_marker_uses_multi_agent_normally(tmp_path, monkeypatch)`; `def test_demo_marker_without_multi_agent_file_no_op(tmp_path, monkeypatch)`; `def test_demo_marker_truthy_variants(tmp_path, monkeypatch)`; `def test_async_context_check_ignores_nested_lexical_scopes()`; `def test_async_context_check_rejects_a_bare_startup_context_factory_call()`; `def test_outer_scope_call_check_ignores_nested_lexical_scopes()`; `…`
+- **tests/unit/test_demo_video.py** — Exercise the actual YouTube client against a local resumable-upload endpoint.
+  - `def youtube_endpoint()`; `def cut(tmp_path)`; `def upload(cut, youtube)`; `def test_private_upload_uses_exact_bytes_and_rechecks_without_duplicate(cut)`; `def test_refuses_any_other_channel_before_sending_metadata_or_video(cut)`; `def test_changed_bundle_never_sends_data(cut, filename)`; `def test_requires_a_complete_passing_review_for_this_bundle(cut, field, value)`; `def test_rejected_upload_initiation_can_be_retried(cut)`; `…`
 - **tests/unit/test_denied_tools_dispatch.py** — Tests for security DENY enforcement at orchestrator dispatch level.
   - `class TestDeniedToolsStripping`; `class TestSubagentDeniedToolsExclusion`
 - **tests/unit/test_dependency_contract.py** — Security contracts for declared dependencies and the resolved lock.
@@ -4947,6 +4950,8 @@ Repo entry points and standard project files.
   - `class TestMeasureMandatoryFloor`; `class TestDegradedModeFlow`; `class TestHistoryOverBudgetPrune`; `class TestHistoryAbsorbsReleasedSlack`
 - **tests/unit/test_elastic_token_budget.py** — Tests for the elastic token budget (#1309).
   - `class TestBackCompat`; `class TestMandatoryFloor`; `class TestSlackDistribution`; `class TestPriorityValidation`; `class TestEffectiveBudget`; `class TestExternalReservation`; `class TestNegativeInputRejection`; `class TestSummarySurfacing`
+- **tests/unit/test_elevenlabs_voiceover.py** — The saved voiceover must match the Flight scene script and preserve old files.
+  - `def test_flight_spec_resolves_outputs_and_joins_scene_narration(tmp_path)`; `def test_decode_requires_timing_for_the_exact_script()`; `def test_conflicting_alignment_preserves_the_existing_file_and_clears_new_audio(tmp_path)`; `def test_submillisecond_mp3_rounding_is_trimmed_without_changing_earlier_timing()`; `def test_voice_timing_rejects_more_than_mp3_rounding(end)`; `def test_voice_timing_rejects_reversed_character_order()`
 - **tests/unit/test_emancipation_contract.py** — Unit tests for ``kestrel_sovereign.constitution.emancipation``.
   - `def test_parse_returns_none_when_block_absent()`; `def test_parse_dormant_when_disabled_explicitly()`; `def test_parse_active_minimal()`; `def test_parse_active_full()`; `def test_parse_active_requires_terms()`; `def test_parse_active_rejects_empty_terms()`; `def test_parse_rejects_non_string_terms()`; `def test_parse_rejects_non_list_proofs()`; `…`
 - **tests/unit/test_emancipation_unwitnessed_downgrade.py** — The Iron Rule for agents with no structured receipt (#2465).
@@ -6347,6 +6352,8 @@ Repo entry points and standard project files.
   - `def test_stop_request_and_outcome_round_trip_exact_wire_values()`; `async def test_authority_rejects_unvalidated_request_before_inventory_or_cancel()`; `def test_addressed_scopes_require_a_target(scope)`; `def test_stop_request_rejects_non_utf8_correlation_identity()`; `def test_stop_request_bounds_correlation_identity_by_encoded_bytes()`; `def test_host_scope_rejects_a_target()`; `async def test_host_fanout_preserves_partial_per_target_outcomes()`; `async def test_agent_stop_cascades_in_authoritative_descendant_order()`; `…`
 - **tests/unit/test_stop_hook_payload.py** — STOP HookInput enrichment for #1238.
   - `async def test_streaming_stop_hook_carries_user_message_and_response_text_no_tools(native_tool_effect_agent)`; `async def test_streaming_stop_hook_carries_tool_calls_and_results_when_tools_fired(native_tool_effect_agent)`; `async def test_streaming_stop_hook_captures_chained_tool_iterations(native_tool_effect_agent)`; `async def test_streaming_stop_hook_preserves_tool_calls_on_cancel_before_dispatch(native_tool_effect_agent)`; `async def test_streaming_stop_hook_skipped_when_no_hooks_manager(native_tool_effect_agent)`; `async def test_orchestrator_response_accepts_tool_results_out_param(native_tool_effect_agent)`; `def test_handle_orchestrator_response_signature_has_tool_results_kwarg()`
+- **tests/unit/test_stop_owner_clock.py** — The Stop owner lease reads one clock, and production injects none (#4340).
+  - `def test_the_lease_modules_read_time_monotonic_only_in_the_one_clock_helper()`; `def test_every_call_that_takes_the_lease_clock_passes_the_one_clock()`; `def test_without_a_clock_the_helper_reads_time_monotonic_at_each_call(monkeypatch)`; `def test_the_manual_clock_is_safe_to_read_from_another_thread()`; `async def test_every_lease_age_is_read_by_the_one_injected_clock(stop_database, monkeypatch, caplog)`; `async def test_a_renewal_that_changed_no_row_reads_the_one_injected_clock(stop_database)`; `async def test_the_servers_registry_and_its_heartbeat_are_given_no_clock(tmp_path, monkeypatch)`
 - **tests/unit/test_stop_owner_heartbeat.py** — Stop-owner liveness survives event-loop stalls (#3889).
   - `async def test_a_stall_longer_than_the_lease_in_one_turn_spares_another_agents_turn(tmp_path)`; `async def test_a_dead_heartbeat_lets_the_lease_expire_and_fences_within_it(tmp_path, monkeypatch)`; `async def test_a_heartbeat_that_died_while_idle_is_restarted_before_the_next_turn(tmp_path, monkeypatch, caplog)`; `async def test_a_restarted_heartbeat_that_does_not_renew_refuses_the_turn_by_name(tmp_path, monkeypatch, restarted)`; `async def test_server_health_reports_a_restart_that_cannot_renew_until_it_does(tmp_path, monkeypatch)`; `async def test_a_restarted_heartbeat_that_died_before_renewing_is_restarted_without_traffic(tmp_path, monkeypatch, caplog)`; `async def test_a_boot_heartbeat_that_died_before_renewing_is_restarted_without_traffic(tmp_path, monkeypatch)`; `async def test_a_failed_restart_stays_unhealthy_through_the_next_restart_until_a_renewal(tmp_path, monkeypatch)`; `…`
 - **tests/unit/test_stop_owner_idle_heartbeat.py** — An idle Stop owner whose heartbeat thread is down, and the fences it costs (#4295).
@@ -6922,7 +6929,7 @@ Repo entry points and standard project files.
 
 ## `demos/`
 
-- **demos/README.md** — Kestrel Sovereign — Demos — Every demo lives in its own subdirectory.
+- **demos/README.md** — Kestrel Sovereign — Demos — Each demo lives in its own subdirectory and uses the shared demo helpers.
 - **demos/TEMPLATE/README.md** — Demo Template — Copy This For A New Vignette — A **vignette** is a short, single-feature demo (~30s, 5–8 screenshots, one happy path).
 - **demos/TEMPLATE/config.cjs** — —
 - **demos/TEMPLATE/demo.cjs** — —
@@ -6932,6 +6939,10 @@ Repo entry points and standard project files.
 - **demos/demo-isolation/demo.cjs** — —
 - **demos/demo-isolation/eye.toml** — (configuration)
 - **demos/demo-isolation/narration.md** — Demo-Isolation Rail Vignette — Narration — ## Why this feature exists
+- **demos/demo_video.py** — Review a Flight cut with Eye and upload it privately to Kestrel Demo.
+  - `class DemoVideoError`; `def load_cut(directory)`; `def review_cut(directory, config)`; `def verify_channel(youtube)`; `def upload_private(directory, youtube, title, description)`; `def authorize(client_secrets, credentials_file)`; `def main()`
+- **demos/elevenlabs_voiceover.py** — Generate MP3 narration and character timing for a Flight render spec.
+  - `def read_spec(spec)`; `def decode_response(result, text)`; `def audio_duration(audio)`; `def fit_alignment_to_audio(alignment, duration)`; `def save_voiceover(audio_path, timing_path, audio, timing)`; `def main()`
 - **demos/ephemeral-purge/config.cjs** — —
 - **demos/ephemeral-purge/demo.cjs** — —
 - **demos/ephemeral-purge/eye.toml** — (configuration)
@@ -6940,6 +6951,9 @@ Repo entry points and standard project files.
 - **demos/feature-store/demo.cjs** — —
 - **demos/feature-store/eye.toml** — (configuration)
 - **demos/feature-store/narration.md** — Feature Store Demo — Narration — Kestrel agents aren't monolithic — their capabilities come from feature packages.
+- **demos/google-workspace/README.md** — Google Workspace Flight tutorial — This example records the steps a viewer follows to connect Google Drive to Kestrel.
+- **demos/google-workspace/capture.cjs** — —
+- **demos/google-workspace/rendered.eye.toml** — (configuration)
 - **demos/metrics/config.cjs** — —
 - **demos/metrics/demo.cjs** — —
 - **demos/metrics/eye.toml** — (configuration)

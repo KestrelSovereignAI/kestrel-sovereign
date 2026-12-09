@@ -858,7 +858,7 @@ async def test_spawn_installs_budget_custody_before_ready_hook(tmp_path):
     # A budgeted spawn needs a creditor wallet that declares the settlement
     # capability, on SQLite storage (#4328). The gate reads the parent's raw
     # storage, never its privacy wrapper, so only ``_raw_storage`` names it.
-    parent.wallet = SettlementWallet(initial_balance=0)
+    parent.wallet = SettlementWallet(agent_id=parent.agent_id, initial_balance=0)
     parent._raw_storage = SimpleNamespace(backend_type="sqlite")
     child = _make_mock_agent("did:test:budget-ready-child")
     child._raw_storage = SimpleNamespace(
@@ -870,7 +870,7 @@ async def test_spawn_installs_budget_custody_before_ready_hook(tmp_path):
     )
 
     delegated = DelegatedWallet(
-        SettlementWallet(initial_balance=5),
+        SettlementWallet(agent_id=child.agent_id, initial_balance=5),
         BudgetAllocation(
             child_did=child.agent_id, parent_did=parent.agent_id, amount=Decimal("5"),
         ),

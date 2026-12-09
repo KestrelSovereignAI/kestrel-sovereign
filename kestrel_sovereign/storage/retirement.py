@@ -94,11 +94,6 @@ class StorageRetirementHandle:
         """Whether the storage is still letting go: the release gate's question."""
         return self.state is StorageRetirementState.RETIRING
 
-    @property
-    def failed(self) -> bool:
-        """Whether the storage's close failed and it will never let go."""
-        return self.state is StorageRetirementState.FAILED
-
     async def wait(self) -> StorageRetirementState:
         """Return the state once it is no longer ``RETIRING``.
 

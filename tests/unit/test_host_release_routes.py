@@ -28,8 +28,7 @@ from kestrel_sovereign.multi_agent.agent_release import (
     AgentReleaseDeferred,
 )
 from kestrel_sovereign.spawn.delegated_obligations import (
-    REASON_STORAGE_RETIRING,
-    STATE_DEFERRED,
+    _STORE_VERSION,
     STATE_OPEN,
 )
 from kestrel_sovereign.storage.retirement import StorageRetirementHandle
@@ -147,17 +146,17 @@ async def test_an_operator_releases_an_agent_whose_storage_close_failed(tmp_path
 async def test_an_operator_resolves_the_record_a_crash_left_while_a_refund_was_deferred(
     tmp_path,
 ):
-    """A crash while a refund was deferred leaves a ``deferred`` record with
-    no amount: nothing can settle it, and it keeps the creditor from being
+    """A crash while a refund was deferred leaves an ``open`` record with no
+    amount (the release's deferral is not a settlement reason, ct-4328-3
+    (6)): nothing can settle it, and it keeps the creditor from being
     removed (C2). Once the operator has reconciled the creditor wallet,
     resolving it through the route drops it, and the creditor may go."""
     from kestrel_sovereign.server import _agent_release_health_check
 
     manager, wallet, delegated = await _held(tmp_path)
-    manager._delegated_obligations().record(manager._delegated_obligation_pointer(
-        "Debtor", delegated, wallet, state=STATE_DEFERRED,
-        reason=REASON_STORAGE_RETIRING, detail="the debtor's storage has not let go",
-    ))
+    manager._agent_release_deferred(
+        "Debtor", AgentRelease(refund=True), "storage_retiring",
+    )
     # While this process still owns the debtor's hold, the record is a live
     # deferral: reported, but not held for an operator.
     assert manager.agent_release_health()["stranded_deferred_obligations"] == []
@@ -168,8 +167,8 @@ async def test_an_operator_resolves_the_record_a_crash_left_while_a_refund_was_d
     restarted._agents["Creditor"] = SimpleNamespace(agent_id=_CREDITOR, wallet=wallet)
     restarted._agent_names[_CREDITOR] = "Creditor"
     record = _only_obligation(restarted)
-    assert record.state == STATE_DEFERRED and record.amount is None
-    assert await restarted.settle_open_delegated_obligations("Creditor") == []
+    assert (record.state, record.reason, record.amount) == (STATE_OPEN, None, None)
+    assert (await restarted.settle_open_delegated_obligations("Creditor")).routed() == []
     with pytest.raises(ValueError, match="unsettled delegated refund"):
         restarted._refuse_creditor_with_open_obligations("Creditor", _CREDITOR)
     # Nothing in core will settle it now, so health names it as held for an
@@ -241,13 +240,26 @@ async def test_releasing_a_failed_close_under_another_case_drops_its_failure(tmp
 def _write_obligations(base, records) -> None:
     path = base / "agent_data" / ".kestrel-delegated-obligations.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"version": 1, "obligations": records}))
+    path.write_text(json.dumps(
+        {"version": _STORE_VERSION, "obligations": records, "passes": []}
+    ))
 
 
 _MALFORMED_RECORDS = {
     "unknown-state": {"state": "settled"},
     "empty-allocation": {"allocation_id": ""},
     "unknown-field": {"surprise": True},
+    # ct-4328-3 (6): a reason or source outside the closed sets is a defect.
+    "unknown-reason": {
+        "state": "deferred", "reason": "release_rejected",
+        "first_deferred_at": "2026-12-01T00:00:00+00:00",
+    },
+    "unknown-source": {
+        "state": "deferred", "reason": "operator_conflict_hold",
+        "source": "creditor_unavailable",
+        "first_deferred_at": "2026-12-01T00:00:00+00:00",
+    },
+    "reason-on-open": {"reason": "requires_wallet_zero_close"},
 }
 
 
@@ -344,9 +356,20 @@ async def test_an_operator_retries_an_open_obligation_once_after_a_crash(
             json={"creditor": "Creditor", "reason": "after a crash"},
         )
     assert settled.status_code == 200, settled.text
-    assert settled.json()["settlements"] == [
-        {"outcome": "settled", "reason": None, "detail": ""},
+    answer = settled.json()
+    assert answer["settlements"] == [
+        {
+            "allocation_id": _delegated.allocation.allocation_id,
+            "creditor_agent_id": _CREDITOR,
+            "outcome": "settled", "reason": None, "source": None, "detail": "",
+            "skipped_because": None,
+        },
     ]
+    assert answer["pass"]["trigger"] == "operator"
+    assert (answer["pass"]["obligations"], answer["pass"]["read_unavailable"]) == (1, 0)
+    # The route reports the pass the store logged: one source of truth.
+    [logged] = restarted.delegated_obligation_report()["passes"]
+    assert logged["pass_id"] == answer["pass"]["pass_id"]
     assert wallet.credits == [Decimal("20")]
     assert restarted._delegated_obligations().obligations() == []
 

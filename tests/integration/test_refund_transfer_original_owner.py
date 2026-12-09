@@ -25,6 +25,7 @@ async def test_refund_transfer_never_drops_original_hold_or_accepted_owner(nativ
 
     class LocalLedger(DepositLedgerSettlement):
         _balances = {"FIL": {"main": Decimal("0")}}
+        agent_id = "did:test:creditor"
 
         async def settlement_released(self, allocation_id):
             # The wallet's own record: the native credit row, read back.
@@ -44,6 +45,9 @@ async def test_refund_transfer_never_drops_original_hold_or_accepted_owner(nativ
         child_did="did:test:refund-transfer", parent_did="did:test:creditor",
         amount=Decimal("10"),
     ))
+    # The creditor ledger holds the allocation it reserved (#16 keys it by
+    # (allocation_id, creditor DID)).
+    parent.seed_allocation(delegated.allocation.allocation_id, Decimal("10"))
     treat_creditor_as_live(monkeypatch)
     entry = (delegated, parent)
     manager = AgentManager(base_data_dir=tmp_path)

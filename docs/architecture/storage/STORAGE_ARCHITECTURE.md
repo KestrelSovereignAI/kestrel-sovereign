@@ -319,13 +319,15 @@ embedding host calling that method itself, or by ending the process.
 
 A deferred refund is also a durable obligation in the host's
 `agent_data/.kestrel-delegated-obligations.json`, written when it is deferred,
-so a crash leaves the debt visible. The release is registered, with its
-runner armed, before that record is written, so a write that fails is raised
-without leaving the release with nothing to run it. A record a crash leaves
-while its refund is deferred has no amount and is never settled by core: an
-operator resolves it by hand. Once no live release owns it, `/health/detailed`
-lists it under `stranded_deferred_obligations` and the check fails, so it
-never reads as a deferral that resolves itself. Settling and resolving are
+so a crash leaves the debt visible. It is `open`, with no amount and no
+reason: the release's own deferral is not a settlement deferral reason. The
+release is registered, with its runner armed, before that record is written,
+so a write that fails is raised without leaving the release with nothing to
+run it. A record a crash leaves while its refund is deferred has no amount and
+is never settled by core: an operator resolves it by hand. Once no live
+release owns it, `/health/detailed` lists it under
+`stranded_deferred_obligations`, read from the same obligation report, and the
+check fails, so it never reads as a deferral that resolves itself. Settling and resolving are
 described under "Budget Delegation" in
 `docs/architecture/core/AGENT_ECOSYSTEM.md`.
 

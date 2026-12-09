@@ -293,10 +293,14 @@ def test_the_refund_and_runtime_removal_have_no_caller_but_release_agent_resourc
     function (#4328). A new caller of any link fails this test."""
     expected = {
         # The refund: settled only through the creditor wallet's declared
-        # status read. The operator retry settles only an ``open`` obligation
-        # whose release this function already admitted, and refuses while
-        # the debtor is still reserved by it.
+        # status read, inside one settlement pass (ct-4328-3 Part C (5)).
+        # A pass is triggered only by the debtor's release (this chain) or
+        # the operator's settle request, which skips an obligation whose
+        # release this function still owns.
         "settle_delegated_allocation": {
+            "AgentManager._run_delegated_settlement_pass",
+        },
+        "_run_delegated_settlement_pass": {
             "AgentManager._release_child_budget_entry",
             "AgentManager.settle_open_delegated_obligations",
         },
@@ -1208,7 +1212,7 @@ async def test_a_close_that_never_started_completes_as_not_retiring(tmp_path):
         assert backend.is_connected and not backend.connection_retirement_pending
         handle = StorageRetirementHandle(backend)
         assert handle.state is StorageRetirementState.NOT_RETIRING
-        assert not handle.retiring and not handle.failed
+        assert not handle.retiring
         owner = _RecordingOwner()
         releases = AgentResourceReleases(owner)
         releases.retain("NeverClosed", handle)

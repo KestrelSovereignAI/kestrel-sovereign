@@ -29,20 +29,22 @@ from kestrel_sovereign.multi_agent import agent_manager as agent_manager_module
 from kestrel_sovereign.multi_agent.agent_manager import AgentManager
 from kestrel_sovereign.spawn import delegated_wallet as delegated_wallet_module
 from kestrel_sovereign.spawn.delegated_obligations import (
-    HOLD_CREDITOR_UNAVAILABLE,
+    DEFER_OPERATOR_CONFLICT_HOLD,
+    DEFER_REQUIRES_CHILD_FENCING_RELEASE,
+    SETTLEMENT_PASS_MIN_INTERVAL,
+    SKIPPED_RELEASE_IN_PROGRESS,
+    SOURCE_AMOUNT_MISMATCH,
+    SOURCE_CALL_RETURNED_STILL_HELD,
+    SOURCE_RELEASE_REJECTED,
+    SOURCE_STATUS_READ_ERROR,
     STATE_DEFERRED,
-    STATE_HELD,
     STATE_OPEN,
     DelegatedObligationStore,
     DelegatedRefundHeld,
 )
 from kestrel_sovereign.spawn.delegated_wallet import (
-    DEFER_REQUIRES_CHILD_FENCING_RELEASE,
     DELEGATED_ALLOCATION_STATUS_FIELDS,
     DELEGATED_ALLOCATION_STATUS_KEY,
-    HOLD_RELEASE_CONFLICT,
-    HOLD_RELEASE_REJECTED,
-    HOLD_STATUS_UNKNOWN,
     REFUSAL_CAPABILITY_MALFORMED,
     REFUSAL_CAPABILITY_NOT_DECLARED,
     REFUSAL_CHILD_SPAWN_RIGHTS,
@@ -89,7 +91,7 @@ def _refusal(wallet, *, storage=_SQLITE, depth=0) -> str:
 
 async def _held(tmp_path, wallet=None, *, spend="10", budget="30"):
     """A manager holding one real delegated budget from a live creditor."""
-    wallet = wallet if wallet is not None else SettlementWallet(initial_balance=100)
+    wallet = wallet if wallet is not None else SettlementWallet(agent_id=_CREDITOR, initial_balance=100)
     delegated = await create_delegated_wallet(
         wallet, _CREDITOR, "did:test:debtor", Decimal(budget),
     )
@@ -107,6 +109,29 @@ async def _held(tmp_path, wallet=None, *, spend="10", budget="30"):
 def _only_obligation(manager):
     [record] = manager._delegated_obligations().obligations()
     return record
+
+
+def _deferred(record, reason, source=None):
+    """``record`` as a pass would have deferred it (ct-4328-3 (6))."""
+    return replace(
+        record, state=STATE_DEFERRED, reason=reason, source=source,
+        first_deferred_at="2026-12-01T00:00:00+00:00",
+    )
+
+
+def _hold(record, source=SOURCE_AMOUNT_MISMATCH):
+    return _deferred(record, DEFER_OPERATOR_CONFLICT_HOLD, source)
+
+
+def _counts(manager):
+    """Per reason and per hold source, from the one reporting read."""
+    report = manager.agent_release_health()["delegated_refund_obligations"]
+    reasons = {
+        reason: entry["count"]
+        for reason, entry in report["reasons"].items() if entry["count"]
+    }
+    sources = {source: count for source, count in report["hold_sources"].items() if count}
+    return reasons, sources
 
 
 # ---------------------------------------------------------------------------
@@ -131,11 +156,11 @@ def test_the_declared_capability_names_the_exact_status_shape():
             REFUSAL_CAPABILITY_NOT_DECLARED,
         ),
         (
-            SettlementWallet(initial_balance=100),
+            SettlementWallet(agent_id=_CREDITOR, initial_balance=100),
             SimpleNamespace(backend_type="postgres"), 0, REFUSAL_POSTGRESQL_WALLET,
         ),
-        (SettlementWallet(initial_balance=100), None, 0, REFUSAL_WALLET_STORAGE_UNKNOWN),
-        (SettlementWallet(initial_balance=100), _SQLITE, 1, REFUSAL_CHILD_SPAWN_RIGHTS),
+        (SettlementWallet(agent_id=_CREDITOR, initial_balance=100), None, 0, REFUSAL_WALLET_STORAGE_UNKNOWN),
+        (SettlementWallet(agent_id=_CREDITOR, initial_balance=100), _SQLITE, 1, REFUSAL_CHILD_SPAWN_RIGHTS),
     ],
     ids=[
         "absent", "plain-deposit", "release-without-declaration", "postgresql",
@@ -169,7 +194,7 @@ def test_a_declared_status_read_without_the_exact_shape_is_refused_by_name(capab
     class OtherShape(SettlementWallet):
         kestrel_delegated_settlement_capability = capability
 
-    assert _refusal(OtherShape(initial_balance=100)) == REFUSAL_STATUS_SHAPE_MISMATCH
+    assert _refusal(OtherShape(agent_id=_CREDITOR, initial_balance=100)) == REFUSAL_STATUS_SHAPE_MISMATCH
 
 
 def test_a_declaration_that_is_not_a_capability_is_refused_by_name():
@@ -179,7 +204,7 @@ def test_a_declaration_that_is_not_a_capability_is_refused_by_name():
             "status_fields": DELEGATED_ALLOCATION_STATUS_FIELDS,
         }
 
-    assert _refusal(Malformed(initial_balance=100)) == REFUSAL_CAPABILITY_MALFORMED
+    assert _refusal(Malformed(agent_id=_CREDITOR, initial_balance=100)) == REFUSAL_CAPABILITY_MALFORMED
 
 
 def test_a_capability_lent_by_a_proxy_is_not_a_declaration():
@@ -193,19 +218,19 @@ def test_a_capability_lent_by_a_proxy_is_not_a_declaration():
         def __getattr__(self, name):
             return getattr(self._wallet, name)
 
-    proxy = Proxy(SettlementWallet(initial_balance=100))
+    proxy = Proxy(SettlementWallet(agent_id=_CREDITOR, initial_balance=100))
     assert proxy.kestrel_delegated_settlement_capability is not None
     assert _refusal(proxy) == REFUSAL_PLAIN_DEPOSIT_WALLET
 
 
 def test_a_declaring_wallet_passes_and_one_covering_fencing_may_grant_spawn_rights():
     parent = SimpleNamespace(
-        agent_id=_CREDITOR, wallet=SettlementWallet(initial_balance=100),
+        agent_id=_CREDITOR, wallet=SettlementWallet(agent_id=_CREDITOR, initial_balance=100),
         _raw_storage=_SQLITE,
     )
     AgentManager()._validate_budget_precondition(parent, _mandate())
     fencing = SimpleNamespace(
-        agent_id=_CREDITOR, wallet=FencingSettlementWallet(initial_balance=100),
+        agent_id=_CREDITOR, wallet=FencingSettlementWallet(agent_id=_CREDITOR, initial_balance=100),
         _raw_storage=_SQLITE,
     )
     AgentManager()._validate_budget_precondition(fencing, _mandate(depth=1))
@@ -223,7 +248,7 @@ def test_the_gate_reads_the_backend_beneath_a_real_privacy_wrapper(tmp_path):
     assert raw.backend_type == "sqlite"
     assert getattr(wrapped, "backend_type", None) is None
     parent = SimpleNamespace(
-        agent_id=_CREDITOR, wallet=SettlementWallet(initial_balance=100),
+        agent_id=_CREDITOR, wallet=SettlementWallet(agent_id=_CREDITOR, initial_balance=100),
         storage=wrapped, _raw_storage=raw,
     )
     AgentManager()._validate_budget_precondition(parent, _mandate())
@@ -305,9 +330,13 @@ async def test_a_release_with_another_amount_or_currency_is_held_as_conflict(
         wallet.release_delegated_allocation = other_currency
     with pytest.raises(DelegatedRefundHeld) as held:
         await manager._release_child_budget("Debtor")
-    assert held.value.reason == HOLD_RELEASE_CONFLICT
+    assert (held.value.reason, held.value.source) == (
+        DEFER_OPERATOR_CONFLICT_HOLD, SOURCE_AMOUNT_MISMATCH,
+    )
     record = _only_obligation(manager)
-    assert (record.state, record.reason) == (STATE_HELD, HOLD_RELEASE_CONFLICT)
+    assert (record.state, record.reason, record.source) == (
+        STATE_DEFERRED, DEFER_OPERATOR_CONFLICT_HOLD, SOURCE_AMOUNT_MISMATCH,
+    )
     assert "Debtor" not in manager._child_budgets
 
 
@@ -319,10 +348,12 @@ async def test_a_status_that_is_unknown_or_not_released_is_held_for_the_operator
     manager, wallet, delegated = await _held(tmp_path)
     if status == "unknown":
         wallet.status_override = object()
-        expected = HOLD_STATUS_UNKNOWN
+        expected = SOURCE_STATUS_READ_ERROR
     elif status == "raises":
-        wallet.status_error = OSError("the wallet database is unreachable")
-        expected = HOLD_STATUS_UNKNOWN
+        # A named wallet#16 error outside (f): a hold, never retried. (An
+        # (f)-class error defers instead: test_delegated_settlement_ordering.)
+        wallet.ledger_inconsistent = True
+        expected = SOURCE_STATUS_READ_ERROR
     else:
         # The release reports success, but the wallet's own record says the
         # allocation was never released: the return value never settles.
@@ -330,16 +361,16 @@ async def test_a_status_that_is_unknown_or_not_released_is_held_for_the_operator
             return True
 
         wallet.release_delegated_allocation = claims_success
-        expected = HOLD_RELEASE_REJECTED
+        expected = SOURCE_CALL_RETURNED_STILL_HELD
     with pytest.raises(DelegatedRefundHeld) as held:
         await manager._release_child_budget("Debtor")
-    assert held.value.reason == expected
+    assert (held.value.reason, held.value.source) == (DEFER_OPERATOR_CONFLICT_HOLD, expected)
     record = _only_obligation(manager)
-    assert (record.state, record.reason) == (STATE_HELD, expected)
+    assert (record.state, record.reason, record.source) == (
+        STATE_DEFERRED, DEFER_OPERATOR_CONFLICT_HOLD, expected,
+    )
     assert record.amount == "20"
-    assert manager.agent_release_health()["delegated_refund_obligations"][
-        "by_reason"
-    ] == {expected: 1}
+    assert _counts(manager) == ({DEFER_OPERATOR_CONFLICT_HOLD: 1}, {expected: 1})
 
 
 @pytest.mark.asyncio
@@ -349,16 +380,19 @@ async def test_a_value_error_is_held_and_never_retried(tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger=delegated_wallet_module.__name__):
         with pytest.raises(DelegatedRefundHeld) as held:
             await manager._release_child_budget("Debtor")
-    assert held.value.reason == HOLD_RELEASE_REJECTED
+    assert (held.value.reason, held.value.source) == (
+        DEFER_OPERATOR_CONFLICT_HOLD, SOURCE_RELEASE_REJECTED,
+    )
     assert len(wallet.release_calls) == 1
 
     # What the wallet said reaches the operator deciding the hold: logged
     # with its traceback, recorded on the obligation, and reported in
-    # health. It is recorded, never parsed: the type alone routed it.
+    # health. It is recorded, never parsed: whether the call raised, and
+    # the fresh status read, routed it (ct-4328-3 (5)(c)).
     [logged] = [
         record for record in caplog.records
         if record.getMessage().startswith("Delegated allocation")
-        and "release raised" in record.getMessage()
+        and "release_delegated_allocation raised" in record.getMessage()
     ]
     assert logged.exc_info is not None and logged.exc_info[1] is wallet.release_error
     said = "ValueError: allocation amount does not match"
@@ -376,7 +410,7 @@ async def test_a_value_error_is_held_and_never_retried(tmp_path, caplog):
         await manager._release_child_budget_entry(
             "Debtor", delegated=delegated, parent_wallet=wallet,
         )
-    assert await manager.settle_open_delegated_obligations("Creditor") == []
+    assert (await manager.settle_open_delegated_obligations("Creditor")).routed() == []
     assert len(wallet.release_calls) == 1
     assert wallet.credits == []
 
@@ -395,14 +429,18 @@ async def test_a_durable_child_is_deferred_for_its_fencing_release_and_counted(t
     assert (record.state, record.reason) == (
         STATE_DEFERRED, DEFER_REQUIRES_CHILD_FENCING_RELEASE,
     )
-    health = manager.agent_release_health()["delegated_refund_obligations"]
-    assert health["by_reason"] == {DEFER_REQUIRES_CHILD_FENCING_RELEASE: 1}
+    assert _counts(manager) == ({DEFER_REQUIRES_CHILD_FENCING_RELEASE: 1}, {})
     check = server._agent_release_health_check(manager)
     assert check["status"] == "warn"
-    assert check["details"]["delegated_refund_obligations"]["by_reason"] == {
-        DEFER_REQUIRES_CHILD_FENCING_RELEASE: 1,
-    }
-    assert await manager.settle_open_delegated_obligations("Creditor") == []
+    assert check["details"]["delegated_refund_obligations"]["reasons"][
+        DEFER_REQUIRES_CHILD_FENCING_RELEASE
+    ]["count"] == 1
+    # A later pass starts again at the status read and defers again: it
+    # never clears by waiting, and no plain release is ever made.
+    later = manager._settlement_now() + SETTLEMENT_PASS_MIN_INTERVAL
+    manager._settlement_now = lambda: later
+    [again] = (await manager.settle_open_delegated_obligations("Creditor")).routed()
+    assert again.reason == DEFER_REQUIRES_CHILD_FENCING_RELEASE
     assert wallet.release_calls == []
 
 
@@ -414,8 +452,12 @@ async def test_a_runtime_error_without_a_durable_child_is_a_conflict_hold(tmp_pa
     )
     with pytest.raises(DelegatedRefundHeld) as held:
         await manager._release_child_budget("Debtor")
-    assert held.value.reason == HOLD_RELEASE_CONFLICT
-    assert _only_obligation(manager).state == STATE_HELD
+    # (5)(c): the call raised and the fresh read shows it held with no
+    # durable child, whatever the exception's type or message.
+    assert (held.value.reason, held.value.source) == (
+        DEFER_OPERATOR_CONFLICT_HOLD, SOURCE_RELEASE_REJECTED,
+    )
+    assert _only_obligation(manager).is_operator_hold
     assert len(wallet.release_calls) == 1
 
 
@@ -450,13 +492,17 @@ async def test_cancellation_propagates_and_leaves_the_pointer_open(tmp_path, whe
 
 @pytest.mark.asyncio
 async def test_a_refund_is_never_paid_into_a_creditor_that_is_not_live(tmp_path):
+    """No live creditor, no pass: the obligation stays ``open`` with its
+    amount (``creditor_unavailable`` is not a reason in ct-4328-3's closed
+    set), for a later pass once its creditor is live again."""
     manager, wallet, _delegated = await _held(tmp_path)
     manager._agents.pop("Creditor")
-    with pytest.raises(DelegatedRefundHeld) as held:
-        await manager._release_child_budget("Debtor")
-    assert held.value.reason == HOLD_CREDITOR_UNAVAILABLE
+    await manager._release_child_budget("Debtor")
     assert wallet.release_calls == [] and wallet.status_calls == []
-    assert _only_obligation(manager).state == STATE_HELD
+    record = _only_obligation(manager)
+    assert (record.state, record.reason, record.amount) == (STATE_OPEN, None, "20")
+    assert record.last_pass_at is None
+    assert "Debtor" not in manager._child_budgets
 
 
 # ---------------------------------------------------------------------------
@@ -489,8 +535,8 @@ async def test_a_crash_between_the_pointer_and_the_first_refund_call_retries_onc
     restarted = AgentManager(base_data_dir=tmp_path)
     restarted._agents["Creditor"] = SimpleNamespace(agent_id=_CREDITOR, wallet=wallet)
     restarted._agent_names[_CREDITOR] = "Creditor"
-    [settlement] = await restarted.settle_open_delegated_obligations("Creditor")
-    assert settlement.outcome is DelegatedSettlementOutcome.SETTLED
+    [settlement] = (await restarted.settle_open_delegated_obligations("Creditor")).routed()
+    assert settlement.outcome == "settled"
     assert wallet.credits == [Decimal("20")]
     assert restarted._delegated_obligations().obligations() == []
 
@@ -509,8 +555,8 @@ async def test_a_crash_after_the_wallet_credited_retries_without_paying_again(tm
     restarted._agents["Creditor"] = SimpleNamespace(agent_id=_CREDITOR, wallet=wallet)
     restarted._agent_names[_CREDITOR] = "Creditor"
     wallet.release_error = None
-    [settlement] = await restarted.settle_open_delegated_obligations("Creditor")
-    assert settlement.outcome is DelegatedSettlementOutcome.SETTLED
+    [settlement] = (await restarted.settle_open_delegated_obligations("Creditor")).routed()
+    assert settlement.outcome == "settled"
     assert len(wallet.release_calls) == 1, "the retry called the release again"
     assert wallet.credits == [Decimal("20")], "the retry paid again"
     assert restarted._delegated_obligations().obligations() == []
@@ -521,10 +567,13 @@ async def test_the_retry_never_overtakes_a_release_still_owned_by_the_gate(tmp_p
     manager, wallet, _delegated = await _held(tmp_path)
     store = manager._delegated_obligations()
     store.record(manager._delegated_obligation_pointer(
-        "Debtor", *manager._child_budgets["Debtor"], state=STATE_OPEN,
-        amount=Decimal("20"),
+        "Debtor", *manager._child_budgets["Debtor"], amount=Decimal("20"),
     ))
-    assert await manager.settle_open_delegated_obligations("Creditor") == []
+    settlement_pass = await manager.settle_open_delegated_obligations("Creditor")
+    assert settlement_pass.routed() == []
+    assert [result.skipped_because for result in settlement_pass.results] == [
+        SKIPPED_RELEASE_IN_PROGRESS,
+    ]
     assert wallet.status_calls == [] and wallet.release_calls == []
 
 
@@ -534,14 +583,18 @@ async def test_the_retry_never_overtakes_a_release_still_owned_by_the_gate(tmp_p
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", [STATE_OPEN, STATE_DEFERRED, STATE_HELD])
+@pytest.mark.parametrize("state", ["open", "deferred", "operator_conflict_hold"])
 async def test_a_creditor_with_an_open_obligation_is_not_removed(tmp_path, state):
     manager, wallet, delegated = await _held(tmp_path)
     store = manager._delegated_obligations()
-    store.record(manager._delegated_obligation_pointer(
-        "Debtor", delegated, wallet, state=state, amount=Decimal("20"),
-        reason=None if state == STATE_OPEN else "release_conflict",
-    ))
+    pointer = manager._delegated_obligation_pointer(
+        "Debtor", delegated, wallet, amount=Decimal("20"),
+    )
+    store.record(
+        pointer if state == "open"
+        else _deferred(pointer, DEFER_REQUIRES_CHILD_FENCING_RELEASE) if state == "deferred"
+        else _hold(pointer)
+    )
     manager._child_budgets.pop("Debtor")
     with pytest.raises(ValueError, match="unsettled delegated refund"):
         await manager.remove_agent("Creditor")
@@ -555,10 +608,9 @@ async def test_a_child_owing_an_obligation_counts_as_a_budgeted_descendant(tmp_p
     manager._parent_children[_CREDITOR] = ["Debtor"]
     manager._child_mandates["Debtor"] = SimpleNamespace(child_did="did:test:debtor")
     store = manager._delegated_obligations()
-    store.record(manager._delegated_obligation_pointer(
-        "Debtor", delegated, wallet, state=STATE_HELD, amount=Decimal("20"),
-        reason="release_conflict",
-    ))
+    store.record(_hold(manager._delegated_obligation_pointer(
+        "Debtor", delegated, wallet, amount=Decimal("20"),
+    )))
     manager._child_budgets.pop("Debtor")
     assert manager._has_budgeted_descendants("Creditor") is True
 
@@ -590,14 +642,16 @@ def test_the_pointer_is_durable_and_keyed_by_allocation_and_creditor(tmp_path):
         PlainWallet(), BudgetAllocation(child_did="did:c", amount=Decimal("5"), parent_did=_CREDITOR),
     )
     pointer = manager._delegated_obligation_pointer(
-        "Debtor", delegated, PlainWallet(), state=STATE_OPEN, amount=Decimal("5"),
+        "Debtor", delegated, PlainWallet(), amount=Decimal("5"),
     )
     store.record(pointer)
-    store.record(replace(pointer, state=STATE_HELD, reason="release_rejected"))
+    store.record(_hold(pointer, SOURCE_RELEASE_REJECTED))
     reread = DelegatedObligationStore(tmp_path)
     [record] = reread.obligations()
     assert record.key == (delegated.allocation.allocation_id, _CREDITOR)
-    assert (record.state, record.reason, record.amount) == (STATE_HELD, "release_rejected", "5")
+    assert (record.state, record.reason, record.source, record.amount) == (
+        STATE_DEFERRED, DEFER_OPERATOR_CONFLICT_HOLD, SOURCE_RELEASE_REJECTED, "5",
+    )
     assert oct(reread.path.stat().st_mode & 0o777) == "0o600"
 
 
@@ -608,12 +662,12 @@ def test_the_pointer_is_durable_and_keyed_by_allocation_and_creditor(tmp_path):
 
 @pytest.mark.asyncio
 async def test_an_already_released_allocation_settles_without_a_release_call():
-    wallet = SettlementWallet(initial_balance=100)
+    wallet = SettlementWallet(agent_id=_CREDITOR, initial_balance=100)
     wallet.seed_allocation("a1", Decimal("5"))
     wallet.allocations["a1"].update(released=True, released_amount=Decimal("5"))
     settlement = await settle_delegated_allocation(
-        wallet, allocation_id="a1", agent_id=_CREDITOR, amount=Decimal("5"),
-        currency="FIL",
+        wallet, allocation_id="a1", agent_id=_CREDITOR, remaining=Decimal("5"),
+        held_amount=Decimal("5"), currency="FIL",
     )
     assert settlement.outcome is DelegatedSettlementOutcome.SETTLED
     assert wallet.release_calls == []
@@ -621,15 +675,16 @@ async def test_an_already_released_allocation_settles_without_a_release_call():
 
 @pytest.mark.asyncio
 async def test_a_status_for_another_key_is_unknown():
-    wallet = SettlementWallet(initial_balance=100)
+    wallet = SettlementWallet(agent_id=_CREDITOR, initial_balance=100)
     wallet.status_override = DelegatedAllocationStatus(
         allocation_id="other", agent_id=_CREDITOR, released=True,
         amount=Decimal("5"), currency="FIL", durable_child=False,
     )
     settlement = await settle_delegated_allocation(
-        wallet, allocation_id="a1", agent_id=_CREDITOR, amount=Decimal("5"),
-        currency="FIL",
+        wallet, allocation_id="a1", agent_id=_CREDITOR, remaining=Decimal("5"),
+        held_amount=Decimal("5"), currency="FIL",
     )
-    assert (settlement.outcome, settlement.reason) == (
-        DelegatedSettlementOutcome.HELD, HOLD_STATUS_UNKNOWN,
+    assert (settlement.outcome, settlement.reason, settlement.source) == (
+        DelegatedSettlementOutcome.DEFERRED, DEFER_OPERATOR_CONFLICT_HOLD,
+        SOURCE_STATUS_READ_ERROR,
     )

@@ -1034,7 +1034,10 @@ def test_only_an_explicit_retirement_reads_as_retired(tmp_path, raw_storage, pen
     (#4328): only a database explicitly reporting its connection retired
     counts as retired. An agent with no primary database has nothing to
     retire, so no handle is kept for it."""
-    from kestrel_sovereign.storage.retirement import agent_storage_retirement_handle
+    from kestrel_sovereign.storage.retirement import (
+        StorageRetirementState,
+        agent_storage_retirement_handle,
+    )
 
     agent = KestrelAgent(
         did="did:test:retirement-reader",
@@ -1048,4 +1051,4 @@ def test_only_an_explicit_retirement_reads_as_retired(tmp_path, raw_storage, pen
     else:
         assert handle.retiring is pending
         failed = getattr(raw_storage.db, "connection_retirement_failed", False) is True
-        assert handle.failed is failed
+        assert (handle.state is StorageRetirementState.FAILED) is failed
