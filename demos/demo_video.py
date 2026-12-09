@@ -62,10 +62,34 @@ def load_cut(directory: Path) -> tuple[dict, str]:
         if not isinstance(entry, dict):
             raise DemoVideoError(f"The cut has no {name} entry.")
         _asset(directory, entry, name)
+    names = set()
+    scenes: dict[int, list[str]] = {}
     for index, entry in enumerate(cut["frames"], start=1):
         if not isinstance(entry, dict):
             raise DemoVideoError(f"Invalid review frame {index}.")
-        _asset(directory, entry, f"frames/{index:02d}.png")
+        name = entry.get("file")
+        if not isinstance(name, str):
+            raise DemoVideoError(f"Invalid review frame name for frame {index}.")
+        if "scene" in entry:
+            match = re.fullmatch(r"frames/(\d{2,})(?:-([1-3]))?\.png", name or "")
+            if not match or entry["scene"] != int(match.group(1)):
+                raise DemoVideoError(f"Invalid review frame name for scene {index}.")
+            scenes.setdefault(entry["scene"], []).append(name)
+        elif name != f"frames/{index:02d}.png":
+            raise DemoVideoError(f"Invalid review frame name for frame {index}.")
+        if name in names:
+            raise DemoVideoError(f"Duplicate review frame {name}.")
+        names.add(name)
+        _asset(directory, entry, name)
+    if scenes:
+        if any("scene" not in frame for frame in cut["frames"]):
+            raise DemoVideoError("The cut mixes legacy and scene-indexed review frames.")
+        if sorted(scenes) != list(range(1, len(scenes) + 1)):
+            raise DemoVideoError("The cut has missing rendered scenes.")
+        for scene, files in scenes.items():
+            prefix = f"frames/{scene:02d}"
+            if files not in ([f"{prefix}.png"], [f"{prefix}-{sample}.png" for sample in range(1, 4)]):
+                raise DemoVideoError(f"The cut lacks a complete review sample for scene {scene}.")
     return cut, hashlib.sha256(data).hexdigest()
 
 
@@ -140,6 +164,47 @@ def review_cut(directory: Path, config: Path) -> Path:
     return receipt
 
 
+def record_audio_review(directory: Path, reviewer: str, result: str, notes: str) -> Path:
+    """Record a listening verdict against the exact rendered cut."""
+    cut, cut_hash = load_cut(directory)
+    if not reviewer.strip() or not notes.strip() or result not in {"pass", "fail"}:
+        raise DemoVideoError("Give a reviewer, a pass/fail result, and listening notes.")
+    receipt = directory / "audio-review.json"
+    with receipt.open("x", encoding="utf-8") as output:
+        json.dump(
+            {
+                "cut_sha256": cut_hash,
+                "video_sha256": cut["video"]["sha256"],
+                "captions_sha256": cut["captions"]["sha256"],
+                "reviewer": reviewer.strip(),
+                "result": result,
+                "notes": notes.strip(),
+            },
+            output,
+            indent=2,
+        )
+        output.write("\n")
+    return receipt
+
+
+def _check_audio_review(directory: Path, cut: dict, cut_hash: str) -> None:
+    receipt_path = directory / "audio-review.json"
+    if not receipt_path.is_file():
+        raise DemoVideoError("Listen to this rendered MP4 and record its audio review before upload.")
+    receipt = _object(receipt_path.read_bytes())
+    if (
+        receipt.get("cut_sha256") != cut_hash
+        or receipt.get("video_sha256") != cut["video"]["sha256"]
+        or receipt.get("captions_sha256") != cut["captions"]["sha256"]
+        or receipt.get("result") != "pass"
+        or not isinstance(receipt.get("reviewer"), str)
+        or not receipt["reviewer"].strip()
+        or not isinstance(receipt.get("notes"), str)
+        or not receipt["notes"].strip()
+    ):
+        raise DemoVideoError("A passing listening review of this exact MP4 and captions is required.")
+
+
 def verify_channel(youtube: Any) -> None:
     result = youtube.channels().list(part="id", mine=True).execute()
     channels = result.get("items", [])
@@ -193,6 +258,7 @@ def upload_private(
     if not isinstance(receipt.get("report"), dict):
         raise DemoVideoError("The Eye receipt is missing its report.")
     _check_eye_report(receipt["report"], _frame_names(cut))
+    _check_audio_review(directory, cut, cut_hash)
     if not title.strip() or len(title) > 100 or len(description.encode("utf-8")) > 5000:
         raise DemoVideoError(
             "Use a title of 1–100 characters and a description up to 5,000 bytes."
@@ -312,6 +378,11 @@ def main() -> None:
     review = commands.add_parser("review")
     review.add_argument("cut", type=Path)
     review.add_argument("--config", type=Path, required=True)
+    audio = commands.add_parser("review-audio")
+    audio.add_argument("cut", type=Path)
+    audio.add_argument("--reviewer", required=True)
+    audio.add_argument("--result", choices=("pass", "fail"), required=True)
+    audio.add_argument("--notes", required=True)
     auth = commands.add_parser("authorize")
     auth.add_argument("--client-secrets", type=Path, required=True)
     auth.add_argument("--credentials", type=Path, required=True)
@@ -329,6 +400,8 @@ def main() -> None:
     try:
         if args.command == "review":
             print(review_cut(args.cut.resolve(), args.config.resolve()))
+        elif args.command == "review-audio":
+            print(record_audio_review(args.cut.resolve(), args.reviewer, args.result, args.notes))
         elif args.command == "authorize":
             authorize(args.client_secrets, args.credentials)
         else:

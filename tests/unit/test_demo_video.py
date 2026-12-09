@@ -14,7 +14,9 @@ from googleapiclient.discovery import build_from_document
 from googleapiclient.discovery_cache import get_static_doc
 from googleapiclient.errors import ResumableUploadError
 
-from demos.demo_video import DEMO_CHANNEL_ID, DemoVideoError, load_cut, upload_private
+from demos.demo_video import (
+    DEMO_CHANNEL_ID, DemoVideoError, load_cut, record_audio_review, upload_private,
+)
 
 VIDEO_ID = "testVIDEO01"
 
@@ -138,6 +140,7 @@ def cut(tmp_path: Path):
             }
         )
     )
+    record_audio_review(tmp_path, "Demo producer", "pass", "Listened to the full MP4 at normal speed; clear names and steps.")
     return tmp_path
 
 
@@ -194,6 +197,87 @@ def test_changed_bundle_never_sends_data(cut, filename):
     ):
         upload(cut, youtube)
     assert requests == []
+
+
+def test_clip_scene_requires_every_review_sample_before_upload(cut):
+    data = json.loads((cut / "cut.json").read_text())
+    data["frames"] = []
+    for sample in range(1, 4):
+        name = f"frames/01-{sample}.png"
+        content = f"sample {sample}".encode()
+        (cut / name).write_bytes(content)
+        data["frames"].append(
+            {"file": name, "sha256": hashlib.sha256(content).hexdigest(),
+             "seconds": sample / 3, "scene": 1}
+        )
+    (cut / "cut.json").write_text(json.dumps(data))
+    _, digest = load_cut(cut)
+    report = json.loads((cut / "eye-review.json").read_text())
+    report["cut_sha256"] = digest
+    report["report"].update(
+        passed=3, total_screenshots=3,
+        reviews=[{"screenshot_name": f"01-{i}.png", "overall_status": "pass"}
+                 for i in range(1, 4)],
+    )
+    (cut / "eye-review.json").write_text(json.dumps(report))
+    (cut / "audio-review.json").unlink()
+    record_audio_review(cut, "Demo producer", "pass", "Listened to the revised rendered cut.")
+    with youtube_endpoint() as (youtube, _):
+        assert upload(cut, youtube).endswith(f"/{VIDEO_ID}/edit")
+    report["report"]["reviews"].pop()
+    (cut / "eye-review.json").write_text(json.dumps(report))
+    with youtube_endpoint() as (youtube, requests):
+        with pytest.raises(DemoVideoError, match="Eye"):
+            upload(cut, youtube)
+    assert requests == []
+
+
+def test_clip_manifest_rejects_missing_temporal_sample(cut):
+    data = json.loads((cut / "cut.json").read_text())
+    data["frames"] = []
+    for sample in (1, 3):
+        name = f"frames/01-{sample}.png"
+        content = f"sample {sample}".encode()
+        (cut / name).write_bytes(content)
+        data["frames"].append({
+            "file": name, "sha256": hashlib.sha256(content).hexdigest(), "scene": 1,
+        })
+    (cut / "cut.json").write_text(json.dumps(data))
+    with pytest.raises(DemoVideoError, match="complete review sample"):
+        load_cut(cut)
+
+
+def test_audio_review_is_required_for_the_exact_rendered_cut(cut):
+    receipt = cut / "audio-review.json"
+    receipt.unlink()
+    with youtube_endpoint() as (youtube, requests):
+        with pytest.raises(DemoVideoError, match="Listen to this rendered MP4"):
+            upload(cut, youtube)
+    assert requests == []
+    record_audio_review(cut, "Demo producer", "fail", "The product name is unclear at 00:14.")
+    with youtube_endpoint() as (youtube, requests):
+        with pytest.raises(DemoVideoError, match="passing listening review"):
+            upload(cut, youtube)
+    assert requests == []
+    receipt.unlink()
+    record_audio_review(cut, "Demo producer", "pass", "Listened to the full corrected MP4.")
+    data = json.loads(receipt.read_text())
+    data["video_sha256"] = "stale video"
+    receipt.write_text(json.dumps(data))
+    with youtube_endpoint() as (youtube, requests):
+        with pytest.raises(DemoVideoError, match="passing listening review"):
+            upload(cut, youtube)
+    assert requests == []
+
+
+def test_audio_review_requires_identity_notes_and_new_receipt(cut):
+    receipt = cut / "audio-review.json"
+    receipt.unlink()
+    with pytest.raises(DemoVideoError, match="reviewer"):
+        record_audio_review(cut, "", "pass", "")
+    record_audio_review(cut, "Demo producer", "pass", "Listened to the rendered MP4.")
+    with pytest.raises(FileExistsError):
+        record_audio_review(cut, "Demo producer", "pass", "A second verdict")
 
 
 @pytest.mark.parametrize(
