@@ -65,12 +65,14 @@ from kestrel_sovereign.storage.database_clock import database_clock
 from tests.unit.test_distributed_stop_invocations import (
     _HEALTHY_LEASE_SECONDS,
     _HeartbeatThreadGate,
+    _ManualClock,
     _PublishOverGate,
     _RenewalGate,
     _SelfFencingReplicaAgent,
     _open_sqlite_stop_store,
     _patch_heartbeat_renewal,
     _record_fences,
+    _spin_until,
     _stop_relay,
     _wait_for,
 )
@@ -1315,13 +1317,15 @@ async def test_close_stops_and_joins_the_heartbeat(tmp_path):
     assert not heartbeat.alive
 
 
-# The reply gate is held from this long before the lease the registry folded
-# in before the stall runs out (#4304). The heartbeat then has an attempt out,
-# or begins one within its 0.02 s interval, before that lease ends. The held
-# renewal lasts this long plus however long its statement had already run, so
-# the attempt after it stays inside its 0.5 s lease (M2) unless that statement
-# had run about 0.28 s; the test then fails naming the lapse.
+# The lease clock is the test's in the stall test (#4340, #4319). It moves to
+# this long before the lease the registry folded in before the stall runs
+# out, and the heartbeat accepts a renewal there. With a reply held, the next
+# renewal's reply waits at the reply gate while the clock moves on to this
+# long after that end, as a slow genuine reply would. Each move is a fraction
+# of the 0.5 s lease, so no attempt begins a lease or more after the renewal
+# accepted before it (M2), however long a real commit takes.
 _REPLY_HELD_BEFORE_EXPIRY = 0.2
+_CROSSED_AFTER_EXPIRY = 0.1
 
 
 @dataclass(frozen=True, slots=True)
@@ -1330,11 +1334,12 @@ class _HeldReply:
 
     Recorded on the heartbeat thread by the renewal itself, never recovered
     afterwards from ``OwnerHeartbeat.latest()``, which by then may name the
-    attempt after it. ``entered`` is read before the renewal's statement is
-    issued, so it is no earlier than the attempt's ``OwnerRenewal.started``;
-    ``released`` is read when the gate let the reply go, so it is no later
-    than the attempt's ``finished``. ``accepted`` is whether the held call
-    returned an inventory rather than finding its lease over.
+    attempt after it. Both instants are the lease clock's (#4340):
+    ``entered`` is read before the renewal's statement is issued, so it is no
+    earlier than the attempt's ``OwnerRenewal.started``; ``released`` is read
+    when the gate let the reply go, so it is no later than the attempt's
+    ``finished``. ``accepted`` is whether the held call returned an inventory
+    rather than finding its lease over.
     """
 
     entered: float
@@ -1347,20 +1352,6 @@ class _HeldReply:
             f"reply was released {self.released - moment:+.3f} s from the end "
             f"of the folded lease ({'accepted' if self.accepted else 'not accepted'})"
         )
-
-
-def _spin_until(predicate, *, cause, timeout: float = 10.0) -> None:
-    """Wait for ``predicate()`` while keeping the event loop blocked.
-
-    For a test that stalls the loop on purpose: it never yields, so nothing
-    on the loop runs meanwhile. On timeout it fails with ``cause()``.
-    """
-
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() >= deadline:
-            raise AssertionError(cause())
-        time.sleep(0.002)
 
 
 @pytest.mark.asyncio
@@ -1382,13 +1373,19 @@ async def test_a_failed_attempt_after_a_stall_keeps_the_renewals_made_during_it(
     out, and until an attempt after it failed. ``held_reply`` holds the reply
     of the renewal out as that lease runs out until it has, as a slow genuine
     reply would: the newest completed renewal at that moment began before it.
-    Only that reply is held, so no renewal is slowed past its lease.
+    Only that reply is held.
+
+    The lease clock is the test's (#4340): it moves only between renewals the
+    heartbeat has accepted, so how long a real commit takes moves no instant
+    this test compares, and each comparison is exact.
     """
 
+    clock = _ManualClock()
     db, store, registry = await _owner_registry(
         tmp_path / "failed-after-stall.db",
         poll_seconds=0.02,
         owner_lease_seconds=_HEALTHY_LEASE_SECONDS,
+        clock=clock,
     )
     _record_fences(registry)
     agent = _SelfFencingReplicaAgent("did:test:renewed-during-stall")
@@ -1400,13 +1397,13 @@ async def test_a_failed_attempt_after_a_stall_keeps_the_renewals_made_during_it(
     async def failable(original, store, owner_id, **kwargs):
         if failing.is_set():
             raise ConnectionError("injected renewal failure")
-        entered = time.monotonic()
+        entered = clock()
         poll = await original(store, owner_id, **kwargs)
         if reply_gate.wait_if_held():
             held_replies.append(
                 _HeldReply(
                     entered,
-                    time.monotonic(),
+                    clock(),
                     not isinstance(poll, OwnerLeaseOver),
                 )
             )
@@ -1419,7 +1416,7 @@ async def test_a_failed_attempt_after_a_stall_keeps_the_renewals_made_during_it(
     def describe() -> str:
         return (
             f"the heartbeat: "
-            f"{heartbeat.describe(time.monotonic(), _HEALTHY_LEASE_SECONDS)}; "
+            f"{heartbeat.describe(clock(), _HEALTHY_LEASE_SECONDS)}; "
             f"fences: {registry.fences}"
         )
 
@@ -1431,24 +1428,35 @@ async def test_a_failed_attempt_after_a_stall_keeps_the_renewals_made_during_it(
         )
         assert not turn.done(), f"the turn ended before it started; {describe()}"
         generation_id = _generation_of(registry, agent, "held-turn")
+        owner_id = registry._owner_id
 
-        # Block the loop. The lease the registry folded in before the stall
-        # began no later than the stall did, so it has run out by
-        # ``expired_at``.
-        stalled_at = time.monotonic()
-        expired_at = stalled_at + _HEALTHY_LEASE_SECONDS
+        def accepted_since(instant: float) -> bool:
+            renewal = heartbeat.latest_accepted(owner_id)
+            return renewal is not None and renewal.started >= instant
+
+        # Block the loop: nothing on it runs until the first await below.
+        # The lease the registry folded in before the stall ends at
+        # ``expired_at`` on the lease clock.
+        expired_at = registry._renewed_at[generation_id] + _HEALTHY_LEASE_SECONDS
+        hold_at = expired_at - _REPLY_HELD_BEFORE_EXPIRY
+        crossed_at = expired_at + _CROSSED_AFTER_EXPIRY
+        clock.move_to(hold_at)
+        _spin_until(
+            lambda: accepted_since(hold_at)
+            or heartbeat.lease_over(owner_id) is not None,
+            cause=lambda: (
+                f"no renewal that began {_REPLY_HELD_BEFORE_EXPIRY} s before "
+                f"the folded lease ran out completed; {describe()}"
+            ),
+        )
         held = None
         if held_reply:
-            hold_at = expired_at - _REPLY_HELD_BEFORE_EXPIRY
-            time.sleep(max(0.0, hold_at - time.monotonic()))
-            held_from = time.monotonic()
             reply_gate.hold()
             _spin_until(
                 reply_gate.parked.is_set,
                 cause=lambda: f"no renewal's reply reached the reply gate; {describe()}",
             )
-            while time.monotonic() <= expired_at:
-                time.sleep(0.002)
+            clock.move_to(crossed_at)
             reply_gate.open()
             # The held renewal records itself as its reply leaves the gate.
             _spin_until(
@@ -1459,23 +1467,14 @@ async def test_a_failed_attempt_after_a_stall_keeps_the_renewals_made_during_it(
             )
             (held,) = held_replies
             assert held.accepted, held.relative_to(expired_at)
-            assert held_from < expired_at, (
-                f"the test held the reply gate {held_from - expired_at:+.3f} s "
-                "from the end of the folded lease, not before it: the test's "
-                "own thread ran late, so no reply could be held across that end"
-            )
             assert held.entered < expired_at < held.released, (
-                f"{held.relative_to(expired_at)}: it did not span that end, so "
-                "the heartbeat had no attempt out from when the gate was held, "
-                f"{held_from - expired_at:+.3f} s from it"
+                f"{held.relative_to(expired_at)}: it did not span that end"
             )
+        else:
+            clock.move_to(crossed_at)
 
-        owner_id = registry._owner_id
         _spin_until(
-            lambda: (
-                (renewal := heartbeat.latest_renewed()) is not None
-                and renewal.started > expired_at
-            )
+            lambda: accepted_since(crossed_at)
             or heartbeat.lease_over(owner_id) is not None,
             cause=lambda: (
                 "no renewal that began after the folded lease ran out "
@@ -1495,23 +1494,18 @@ async def test_a_failed_attempt_after_a_stall_keeps_the_renewals_made_during_it(
             cause=lambda: f"no renewal attempt failed; {describe()}",
         )
         renewed = heartbeat.latest_renewed()
-        observed_at = time.monotonic()
+        observed_at = clock()
         # The situation the fix is for: the newest attempt failed, the newest
         # success began after the folded lease ran out and is inside its own
         # lease, and the lease the loop folded in before the stall is older
         # than a lease.
-        assert renewed.started > expired_at, renewed
+        assert renewed.started == crossed_at > expired_at, renewed
         if held is not None:
             assert held.entered < expired_at < renewed.started, (
                 f"{held.relative_to(expired_at)}; the newest completed renewal "
                 f"began {renewed.started - expired_at:+.3f} s from that end"
             )
-        assert observed_at - renewed.started < _HEALTHY_LEASE_SECONDS, (
-            f"the newest completed renewal began "
-            f"{observed_at - renewed.started:.3f} s before the failed attempt "
-            f"was observed, a lease or more: it took "
-            f"{renewed.finished - renewed.started:.3f} s, in {renewed.phases}"
-        )
+        assert observed_at - renewed.started < _HEALTHY_LEASE_SECONDS, renewed
         assert generation_id in renewed.poll.live_generation_ids
         assert observed_at - registry._renewed_at[generation_id] >= (
             _HEALTHY_LEASE_SECONDS
@@ -1523,8 +1517,9 @@ async def test_a_failed_attempt_after_a_stall_keeps_the_renewals_made_during_it(
 
         # Renewals go through again, and the registry folds in a later one.
         failing.clear()
+        later = clock.advance(_HEALTHY_LEASE_SECONDS / 4)
         await _wait_for(
-            lambda: registry._renewed_at.get(generation_id, 0.0) > renewed.started
+            lambda: registry._renewed_at.get(generation_id, 0.0) >= later
             or registry.fences,
             cause=lambda: f"the registry folded in no later renewal; {describe()}",
         )
@@ -2106,12 +2101,19 @@ async def test_held_control_outranks_lease_loss_at_the_other_admission_steps(
     tmp_path, monkeypatch, point
 ):
     """The remaining places a call can find the owner fenced while a renewal's
-    control is held each raise that original exception, not a self-fence."""
+    control is held each raise that original exception, not a self-fence.
+
+    The lease clock is the test's and never moves (#4340), so the lease
+    cannot lapse: the armed lost acknowledgement is the only thing that ends
+    it. Before #4340 an unarmed renewal whose commit took a lease on a slow
+    runner lapsed the owner first, and the call saw that fence instead.
+    """
 
     db, store, registry = await _owner_registry(
         tmp_path / "held-control-precedence.db",
         poll_seconds=0.02,
         owner_lease_seconds=_HEALTHY_LEASE_SECONDS,
+        clock=_ManualClock(),
     )
     lost_ack = _LostRenewalAcknowledgement(monkeypatch)
     agent = _SelfFencingReplicaAgent("did:test:held-control-precedence")
