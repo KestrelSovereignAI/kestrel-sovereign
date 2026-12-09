@@ -382,7 +382,7 @@ async def test_shutdown_all_releases_outstanding_holds(tmp_path):
 
     parent = SimpleNamespace(
         _private_key=generate_secp256k1_keypair()[0], identity=None, agent_id="did:p", features={},
-        wallet=SettlementWallet(initial_balance=Decimal("100")), storage=_SQLITE,
+        wallet=SettlementWallet(initial_balance=Decimal("100")), _raw_storage=_SQLITE,
         shutdown=AsyncMock(),
     )
     child = SimpleNamespace(agent_id="did:c", wallet=None, wallet_agent=None)
@@ -502,7 +502,7 @@ async def test_spawn_holds_budget_and_terminate_releases(tmp_path):
 
     parent = SimpleNamespace(
         _private_key=generate_secp256k1_keypair()[0], identity=None, agent_id="did:p", features={},
-        wallet=SettlementWallet(initial_balance=Decimal("100")), storage=_SQLITE,
+        wallet=SettlementWallet(initial_balance=Decimal("100")), _raw_storage=_SQLITE,
     )
     child = SimpleNamespace(agent_id="did:c", wallet=None, wallet_agent=None)
     mgr = _mgr_with_mock_child(child, base_data_dir=tmp_path)
@@ -549,7 +549,7 @@ async def test_spawn_cancellation_after_provider_allocation_refunds_tracked_hold
         agent_id="did:test:provider-parent",
         features={},
         wallet=LockHoldingProvisioner(initial_balance=Decimal("100")),
-        storage=_SQLITE,
+        _raw_storage=_SQLITE,
     )
     child = SimpleNamespace(
         agent_id="did:test:provider-child", wallet=None, wallet_agent=None,
@@ -628,7 +628,7 @@ async def test_a_nested_budgeted_spawn_is_refused_until_leaf_first_settlement():
 
     root = SettlementWallet(initial_balance=Decimal("100"))
     child_dw = await create_delegated_wallet(root, "did:root", "did:child", Decimal("30"))
-    parent = SimpleNamespace(agent_id="did:child", wallet=child_dw, storage=_SQLITE)
+    parent = SimpleNamespace(agent_id="did:child", wallet=child_dw, _raw_storage=_SQLITE)
     mandate = SpawnMandate(
         parent_did="did:child", purpose="x", budget_allocation=Decimal("20"),
         ttl_seconds=60,
@@ -648,7 +648,7 @@ async def test_direct_remove_agent_releases_budget(tmp_path):
 
     parent = SimpleNamespace(
         _private_key=generate_secp256k1_keypair()[0], identity=None, agent_id="did:p", features={},
-        wallet=SettlementWallet(initial_balance=Decimal("100")), storage=_SQLITE,
+        wallet=SettlementWallet(initial_balance=Decimal("100")), _raw_storage=_SQLITE,
     )
     child = SimpleNamespace(
         agent_id="did:c", wallet=None, wallet_agent=None, shutdown=AsyncMock()
@@ -757,7 +757,7 @@ async def test_budget_allocation_failure_revokes_receipt_before_child_shutdown(
         identity=None,
         agent_id="did:test:budget-parent-non-hosted",
         features={},
-        wallet=SettlementWallet(initial_balance=Decimal("100")), storage=_SQLITE,
+        wallet=SettlementWallet(initial_balance=Decimal("100")), _raw_storage=_SQLITE,
     )
 
     async def close_child() -> None:
@@ -937,7 +937,7 @@ async def test_the_always_credit_fake_declares_nothing_and_is_refused():
     from kestrel_sovereign.spawn.mandate import SpawnMandate
 
     wallet = DurableHoldOnlyWallet(initial_balance=Decimal("100"))
-    parent = SimpleNamespace(agent_id="did:p", wallet=wallet, storage=_SQLITE)
+    parent = SimpleNamespace(agent_id="did:p", wallet=wallet, _raw_storage=_SQLITE)
     mandate = SpawnMandate(
         parent_did="did:p", purpose="x", budget_allocation=Decimal("30"),
         ttl_seconds=60,
@@ -1040,7 +1040,7 @@ async def test_budget_refused_when_parent_cannot_afford(tmp_path):
 
     parent = SimpleNamespace(
         _private_key=generate_secp256k1_keypair()[0], identity=None, agent_id="did:p", features={},
-        wallet=SettlementWallet(initial_balance=Decimal("3")), storage=_SQLITE,
+        wallet=SettlementWallet(initial_balance=Decimal("3")), _raw_storage=_SQLITE,
     )
     child = SimpleNamespace(agent_id="did:c", wallet=None, wallet_agent=None)
     mgr = _mgr_with_mock_child(child, base_data_dir=tmp_path)
@@ -1070,7 +1070,7 @@ async def test_a_spawn_that_would_provision_a_durable_child_is_refused_by_name()
         delegated_allocation_status = SettlementWallet.delegated_allocation_status
 
     wallet = DeclaringProvisioner(initial_balance=Decimal("30"))
-    parent = SimpleNamespace(agent_id="did:p", wallet=wallet, storage=_SQLITE)
+    parent = SimpleNamespace(agent_id="did:p", wallet=wallet, _raw_storage=_SQLITE)
     mandate = SpawnMandate(
         parent_did="did:p",
         purpose="x",

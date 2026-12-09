@@ -78,7 +78,8 @@ def _mandate(budget="30", depth=0) -> SpawnMandate:
 
 
 def _refusal(wallet, *, storage=_SQLITE, depth=0) -> str:
-    parent = SimpleNamespace(agent_id=_CREDITOR, wallet=wallet, storage=storage)
+    # The gate reads the parent's raw storage, not its privacy wrapper.
+    parent = SimpleNamespace(agent_id=_CREDITOR, wallet=wallet, _raw_storage=storage)
     with pytest.raises(DelegatedSettlementRefused) as refused:
         AgentManager()._validate_budget_precondition(parent, _mandate(depth=depth))
     return refused.value.reason
@@ -197,14 +198,33 @@ def test_a_capability_lent_by_a_proxy_is_not_a_declaration():
 
 def test_a_declaring_wallet_passes_and_one_covering_fencing_may_grant_spawn_rights():
     parent = SimpleNamespace(
-        agent_id=_CREDITOR, wallet=SettlementWallet(initial_balance=100), storage=_SQLITE,
+        agent_id=_CREDITOR, wallet=SettlementWallet(initial_balance=100),
+        _raw_storage=_SQLITE,
     )
     AgentManager()._validate_budget_precondition(parent, _mandate())
     fencing = SimpleNamespace(
         agent_id=_CREDITOR, wallet=FencingSettlementWallet(initial_balance=100),
-        storage=_SQLITE,
+        _raw_storage=_SQLITE,
     )
     AgentManager()._validate_budget_precondition(fencing, _mandate(depth=1))
+
+
+def test_the_gate_reads_the_backend_beneath_a_real_privacy_wrapper(tmp_path):
+    """A booted agent's ``storage`` is the privacy wrapper, which does not
+    answer ``backend_type``: the gate must read the agent's raw storage, or
+    it refuses every declaring wallet as ``wallet_storage_unknown``."""
+    from kestrel_sovereign.storage.async_storage import AsyncStorage
+    from kestrel_sovereign.storage.privacy_wrapper import PrivacyEnforcingStorage
+
+    raw = AsyncStorage(str(tmp_path / "creditor.db"), backend="sqlite")
+    wrapped = PrivacyEnforcingStorage(raw)
+    assert raw.backend_type == "sqlite"
+    assert getattr(wrapped, "backend_type", None) is None
+    parent = SimpleNamespace(
+        agent_id=_CREDITOR, wallet=SettlementWallet(initial_balance=100),
+        storage=wrapped, _raw_storage=raw,
+    )
+    AgentManager()._validate_budget_precondition(parent, _mandate())
 
 
 @pytest.mark.asyncio
@@ -215,7 +235,7 @@ async def test_a_budgeted_spawn_is_refused_before_any_allocation(tmp_path):
     wallet.reserve_delegated_allocation = AsyncMock(
         side_effect=AssertionError("no allocation may be taken")
     )
-    parent = SimpleNamespace(agent_id=_CREDITOR, wallet=wallet, storage=_SQLITE)
+    parent = SimpleNamespace(agent_id=_CREDITOR, wallet=wallet, _raw_storage=_SQLITE)
     manager = AgentManager(base_data_dir=tmp_path)
     manager._agents["Creditor"] = parent
     manager._agent_names[_CREDITOR] = "Creditor"

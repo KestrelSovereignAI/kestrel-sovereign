@@ -174,10 +174,24 @@ live (`creditor_unavailable` otherwise): never re-targeted, never into a closed
 wallet. A creditor with an unsettled obligation cannot be removed, and a child
 that still owes one counts as a budgeted descendant. Holds are never retried
 automatically. `/health/detailed` reports every unsettled obligation, counted
-by state and reason, under the `agent_resource_releases` check. An `open`
-obligation (a crash between the pointer and the confirmed settlement) is
-retried by `AgentManager.settle_open_delegated_obligations`, which asks the
-status first, so a refund already paid is never paid again.
+by state and reason, under the `agent_resource_releases` check.
+
+An operator acts on them through two sovereign-only host routes
+(`kestrel_sovereign/endpoints/host_releases.py`), each taking a `reason` that
+is logged with the actor:
+
+- `POST /api/host/delegated-obligations/settle` retries every `open`
+  obligation (a crash between the pointer and the confirmed settlement) owed
+  to a live creditor, named by its routed name. It asks the status first, so
+  a refund already paid is never paid again. A creditor that is not live is
+  refused with 409.
+- `POST /api/host/delegated-obligations/resolve` drops one obligation by its
+  `(allocation_id, creditor_agent_id)` key. It is for what core never
+  retries: a hold, and the `deferred` record a crash leaves while a refund
+  waits for the debtor's storage. That record has no amount, so nothing can
+  settle it, and it keeps the creditor from being removed until it is
+  resolved. Resolve it only once the creditor wallet's own record of the
+  allocation has been reconciled by hand: resolving pays nothing.
 
 ### Lifecycle
 

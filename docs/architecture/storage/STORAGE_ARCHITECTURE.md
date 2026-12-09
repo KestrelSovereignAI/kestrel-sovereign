@@ -300,16 +300,30 @@ registered release once. It waits on the database's own close, retirement and
 SQLAlchemy disposal tasks, including a close still running after its worker
 exited, and an engine that is the only thing retiring. Nothing polls for it.
 
+A refund admitted at once is an ordinary release that the terminal drain
+joins, and a drain that has sealed admission refuses a new one. A spawn
+rollback's refund is the exception: the rollback owns and joins it, and the
+drain joins the rollback, so it is admitted while sealed and its failure
+reaches the rollback alone, leaving no unsafe ordinary-release record.
+
 A handle that reads `FAILED` releases nothing, and nothing waits on it. The
 release stays registered (`AgentReleaseDeferred` with `held` set), the name
 stays reserved, and one `StorageRetirementFailed` is recorded for the agent.
 `/health/detailed` names it under the `agent_resource_releases` check, and an
-operator releases it with `AgentManager.release_after_failed_storage_retirement`,
-which runs the registered release once.
+operator releases it with the sovereign-only
+`POST /api/host/releases/failed-storage/{name}` (body: a `reason`), which
+calls `AgentManager.release_after_failed_storage_retirement` and runs the
+registered release once. The route answers only while the fleet's lifespan is
+serving: a manager kept after its lifespan ended (below) is released by an
+embedding host calling that method itself, or by ending the process.
 
 A deferred refund is also a durable obligation in the host's
 `agent_data/.kestrel-delegated-obligations.json`, written when it is deferred,
-so a crash leaves the debt visible. Settling it is described under
+so a crash leaves the debt visible. The release is registered, with its
+runner armed, before that record is written, so a write that fails is raised
+without leaving the release with nothing to run it. A record a crash leaves
+while its refund is deferred has no amount and is never settled by core: an
+operator resolves it by hand. Settling and resolving are described under
 "Budget Delegation" in `docs/architecture/core/AGENT_ECOSYSTEM.md`.
 
 The server keeps a fleet's agent manager, or the standalone handle, until

@@ -130,16 +130,24 @@ class StorageRetirementHandle:
                 return StorageRetirementState.FAILED
 
 
+def agent_raw_storage(agent: Any) -> Any:
+    """``agent``'s own storage, beneath its privacy wrapper, or None.
+
+    Read from the agent's own instance state, never through attribute lookup
+    that a test double could answer. ``agent.storage`` is the privacy
+    wrapper, which answers neither ``db`` nor ``backend_type``.
+    """
+    return getattr(agent, "__dict__", {}).get("_raw_storage")
+
+
 def agent_storage_retirement_handle(
     agent: Any, *, shutdown: Optional[asyncio.Future] = None,
 ) -> Optional[StorageRetirementHandle]:
     """A handle for ``agent``'s primary database, or None when it has none.
 
-    Read from the agent's own instance state, never through attribute lookup
-    that a test double could answer. An agent that never opened storage has
-    nothing to retire.
+    An agent that never opened storage has nothing to retire.
     """
-    storage = getattr(agent, "__dict__", {}).get("_raw_storage")
+    storage = agent_raw_storage(agent)
     database = getattr(storage, "db", None) if storage is not None else None
     if database is None and shutdown is None:
         return None

@@ -4827,6 +4827,7 @@ from kestrel_sovereign.endpoints import (
     files_router,
     github_router,
     hold_router,
+    host_releases_router,
     host_stop_router,
     mcp_oauth_public_router,
     mcp_server_consent_router,
@@ -4868,6 +4869,7 @@ app.include_router(ui_router)
 app.include_router(rasa_shim_router)
 app.include_router(github_router)
 app.include_router(host_stop_router)
+app.include_router(host_releases_router)
 app.include_router(mcp_oauth_public_router)
 app.include_router(mcp_server_consent_router)
 app.include_router(hold_router)

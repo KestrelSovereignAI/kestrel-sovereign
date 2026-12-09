@@ -37,7 +37,10 @@ from kestrel_sovereign import server
 from kestrel_sovereign.endpoints.models import delete_agent
 from kestrel_sovereign.hold import enforcement
 from kestrel_sovereign.multi_agent import agent_manager as agent_manager_module
-from kestrel_sovereign.multi_agent.agent_manager import AgentManager
+from kestrel_sovereign.multi_agent.agent_manager import (
+    AgentManager,
+    AgentOperationAdmission,
+)
 from kestrel_sovereign.multi_agent.agent_release import (
     AgentRelease,
     AgentReleaseDeferred,
@@ -304,9 +307,16 @@ def test_the_refund_and_runtime_removal_have_no_caller_but_release_agent_resourc
             "AgentManager._release_child_budget_cancellation_safe",
         },
         "_release_child_budget_cancellation_safe": {
-            "AgentManager._start_child_budget_release",
+            "AgentManager._create_child_budget_release_task",
         },
+        "_create_child_budget_release_task": {
+            "AgentManager._start_child_budget_release",
+            "AgentManager._start_owned_child_budget_release",
+        },
+        # An ordinary refund, joined by the terminal drain, and one its
+        # caller (a spawn rollback) owns and joins.
         "_start_child_budget_release": {"AgentManager._admit_agent_release"},
+        "_start_owned_child_budget_release": {"AgentManager._admit_agent_release"},
         # The runtime namespace removal, by all three paths.
         "remove_runtime_namespace": {
             "remove_agent_runtime_namespace",
@@ -517,6 +527,36 @@ async def test_a_release_whose_runner_ended_unrun_runs_whole_and_once():
     [(name, admitted)] = owner.admitted
     assert name == "Stranded" and admitted.refund and admitted.runtime is not None
     assert owner.released == ["Stranded"]
+
+
+@pytest.mark.asyncio
+async def test_a_deferral_whose_durable_record_fails_still_runs_its_release():
+    """The owner's durable record of a deferral (a refund's obligation) can
+    fail to write. That failure reaches the caller, but the release it
+    deferred is registered with a runner already armed, so it still runs,
+    whole and once, when the storage lets go: it is never left registered
+    with nothing to run it."""
+    owner, database = _RecordingOwner(), _RetiringDatabase()
+
+    def record_fails(name, release, reason):
+        raise OSError("the obligation store is not writable")
+
+    owner._agent_release_deferred = record_fails
+    releases = AgentResourceReleases(owner)
+    releases.retain("Unrecorded", StorageRetirementHandle(database))
+    with pytest.raises(OSError, match="not writable"):
+        releases.release_agent_resources("Unrecorded", AgentRelease(refund=True))
+    [entry] = releases._entries.values()
+    assert entry.release is not None and entry.running
+    assert owner.admitted == []
+    database.retire()
+    await await_within_hang_guard(
+        _until(lambda: not releases.reserves("Unrecorded")),
+        step="the release whose deferral was not recorded",
+    )
+    [(name, admitted)] = owner.admitted
+    assert name == "Unrecorded" and admitted.refund
+    assert owner.released == ["Unrecorded"]
 
 
 @pytest.mark.asyncio
@@ -1051,6 +1091,103 @@ async def test_a_never_published_agent_keeps_its_handle_through_a_rollback(
             step="the deferred release finishing",
         )
         assert refunds.names == ["Unpublished"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_spawn_cleanup_refunds_after_the_drain_seals_and_the_drain_returns(
+    tmp_path, refunds,
+):
+    """A failed-spawn cleanup admitted before a terminal drain sealed can
+    reach its refund only after the seal. The rollback owns and joins that
+    refund, so the seal does not refuse it: refused, the cleanup would retry
+    it every second under the drain's join and the drain would never return.
+    Here the cleanup finishes, the drain returns, and the hold is refunded
+    once with no unsafe ordinary-release evidence left behind (#4328)."""
+    name = "SealedRollbackChild"
+    did = "did:test:sealed-rollback-child"
+    child = SimpleNamespace(did=did, agent_id=did)
+    manager = AgentManager(base_data_dir=tmp_path)
+    manager._child_budgets[name] = (_delegated(did), SimpleNamespace())
+    admission = AgentOperationAdmission(
+        name=name,
+        canonical_name=name.casefold(),
+        kind="spawn",
+        registration_epoch=0,
+        owner_task=asyncio.current_task(),
+        child=child,
+        unpublished_cleanup_deferred_to_spawn=True,
+    )
+    shutdown_started = asyncio.Event()
+    shutdown_may_finish = asyncio.Event()
+
+    async def discard(child_name, agent):
+        shutdown_started.set()
+        await shutdown_may_finish.wait()
+
+    manager._discard_unpublished_initialized_agent = discard
+
+    async def offboard(agent, **_kwargs):
+        return False, None
+
+    manager._offboard_agent_runtime_namespace = offboard
+
+    assert await manager._handoff_failed_spawn_cleanup(admission, child) is False
+    await await_within_hang_guard(
+        shutdown_started.wait(), step="the failed spawn's shutdown starting",
+    )
+    drain = asyncio.create_task(manager.drain_quarantined_shutdowns())
+    try:
+        await await_within_hang_guard(
+            _until(lambda: manager._quarantined_shutdown_handoffs_sealed),
+            step="the terminal drain sealing",
+        )
+        assert refunds.names == []
+        shutdown_may_finish.set()
+        await await_within_hang_guard(
+            _until(lambda: refunds.names == [name]),
+            step="the rolled-back spawn's refund after the drain sealed",
+        )
+        await await_within_hang_guard(
+            drain, step="the drain joining the failed-spawn cleanup",
+        )
+    finally:
+        shutdown_may_finish.set()
+        if not drain.done():
+            # Only a regression reaches here. Nothing can cancel the drain
+            # while it joins the cleanup, which retries its refused refund:
+            # let that retry through so the drain ends and the loop closes.
+            manager._quarantined_shutdown_handoffs_sealed = False
+            await asyncio.wait({drain}, timeout=10.0)
+    assert refunds.names == [name]
+    assert name not in manager._child_budgets
+    assert manager._quarantined_shutdown_reapers == {}
+    assert manager._inflight_removal_budget_releases == {}
+    assert manager._unsafe_removal_budget_release_failures == {}
+
+
+@pytest.mark.asyncio
+async def test_a_rollback_refund_that_fails_once_leaves_no_unsafe_release(
+    tmp_path, refunds,
+):
+    """The rollback retries its own refund. A failure its retry then fixes
+    reaches the rollback alone: it is not registered as an ordinary release,
+    whose unsafe evidence every later terminal drain would report until an
+    operator acknowledged it."""
+    name = "RetriedRollbackChild"
+    manager = AgentManager(base_data_dir=tmp_path)
+    manager._child_budgets[name] = (
+        _delegated("did:test:retried-rollback-child"), SimpleNamespace(),
+    )
+    refunds.failures[name] = RuntimeError("the creditor wallet is busy")
+    with pytest.raises(RuntimeError, match="the creditor wallet is busy"):
+        await manager._release_rolled_back_child_budget(name)
+    assert name in manager._child_budgets
+    refunds.failures.pop(name)
+    await manager._release_rolled_back_child_budget(name)
+    assert refunds.names == [name, name]
+    assert name not in manager._child_budgets
+    assert manager._inflight_removal_budget_releases == {}
+    assert manager._unsafe_removal_budget_release_failures == {}
 
 
 # ---------------------------------------------------------------------------

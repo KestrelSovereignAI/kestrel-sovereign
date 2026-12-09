@@ -116,22 +116,43 @@ class AgentRelease:
 
     refund: bool = False
     runtime: Optional[RuntimeNamespaceRelease] = None
+    #: The refund is registered as an ordinary release for the terminal drain
+    #: to join, rather than owned and joined by its caller (a spawn rollback,
+    #: which the drain itself joins). An owned refund is admitted while that
+    #: drain is sealed and leaves no ordinary-release evidence behind.
+    refund_registered: bool = True
 
     @property
     def empty(self) -> bool:
         return not self.refund and self.runtime is None
 
     def merged(self, other: "AgentRelease") -> "AgentRelease":
-        """Both releases. A runtime removal already registered stands."""
+        """Both releases. A runtime removal already registered stands.
+
+        The refund is owned by a caller only when every refund merged is.
+        """
         return AgentRelease(
             refund=self.refund or other.refund,
             runtime=self.runtime if self.runtime is not None else other.runtime,
+            refund_registered=all(
+                release.refund_registered
+                for release in (self, other) if release.refund
+            ),
         )
 
     def detached(self) -> "AgentRelease":
-        if self.runtime is None:
-            return self
-        return replace(self, runtime=self.runtime.detached())
+        """This release, owned by the deferred runner instead of its caller.
+
+        The runner joins it and has no caller to report to, so its refund is
+        registered as an ordinary release, whose completion observer keeps
+        any failure; the runner admits it only while the drain is unsealed.
+        """
+        detached = self if self.refund_registered else replace(
+            self, refund_registered=True,
+        )
+        if detached.runtime is None:
+            return detached
+        return replace(detached, runtime=detached.runtime.detached())
 
 
 @dataclass(frozen=True)
@@ -378,8 +399,9 @@ class AgentResourceReleases:
             entry.release = (
                 detached if entry.release is None else entry.release.merged(detached)
             )
-            if not release.empty and self._owner is not None:
-                self._owner._agent_release_deferred(entry.name, release, reason)
+            # Arm the runner (or record the hold) before the owner's durable
+            # record of the deferral: a write that fails then leaves the
+            # release registered with a runner that will run it, and raises.
             if held:
                 self._hold_failed(entry)
             else:
@@ -388,6 +410,8 @@ class AgentResourceReleases:
                     "Release of agent %r deferred until its storage lets go: %s",
                     name, reason,
                 )
+            if not release.empty and self._owner is not None:
+                self._owner._agent_release_deferred(entry.name, release, reason)
             return AgentReleaseDeferred(agent_name=name, reason=reason, held=held)
         admission = (
             self._owner._admit_agent_release(name, release)

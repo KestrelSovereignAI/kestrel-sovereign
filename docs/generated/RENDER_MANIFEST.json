@@ -942,7 +942,10 @@
       "type": "Architecture Spec"
     },
     {
-      "existing_code_refs": [],
+      "existing_code_refs": [
+        "kestrel_sovereign/spawn/delegated_obligations.py",
+        "kestrel_sovereign/spawn/delegated_wallet.py"
+      ],
       "findings": [],
       "missing_code_refs": [],
       "missing_links": [],

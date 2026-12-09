@@ -101,7 +101,10 @@ from kestrel_sovereign.spawn.mandate import (
 )
 from kestrel_sovereign.stop.types import AuthoritativeStopDescendant
 
-from kestrel_sovereign.storage.retirement import agent_storage_retirement_handle
+from kestrel_sovereign.storage.retirement import (
+    agent_raw_storage,
+    agent_storage_retirement_handle,
+)
 
 from .agent_release import (
     AgentRelease,
@@ -11237,10 +11240,14 @@ class AgentManager:
         # is refused by name, before any allocation, until such a wallet is
         # installed; so is one PR-A cannot settle yet.
         parent_wallet = getattr(parent_agent, "wallet", None)
-        storage = getattr(parent_agent, "storage", None)
+        # The wallet settles in the parent's own database, so the parent's
+        # raw storage names its backend. ``parent_agent.storage`` is the
+        # privacy wrapper, which does not answer ``backend_type``.
         capability = require_delegated_settlement_capability(
             parent_wallet,
-            storage_backend=getattr(storage, "backend_type", None),
+            storage_backend=getattr(
+                agent_raw_storage(parent_agent), "backend_type", None
+            ),
         )
         refuse_unsettled_delegated_spawn(
             parent_wallet, capability,
@@ -11777,9 +11784,13 @@ class AgentManager:
             if release.runtime is not None
             else None
         )
-        budget_release = (
-            self._start_child_budget_release(name) if release.refund else None
-        )
+        budget_release = None
+        if release.refund:
+            budget_release = (
+                self._start_child_budget_release(name)
+                if release.refund_registered
+                else self._start_owned_child_budget_release(name)
+            )
         return _AdmittedAgentRelease(
             budget_release=budget_release,
             runtime_removal=runtime_removal,
@@ -12108,14 +12119,18 @@ class AgentManager:
 
     def _admit_child_budget_release(
         self, child_name: str, *, agent_id: Optional[str] = None,
+        owned: bool = False,
     ) -> Optional[InflightRemovalBudgetRelease]:
         """Admit ``child_name``'s refund through ``release_agent_resources``.
 
         Returns the admitted release, or None when it is deferred until the
-        agent's storage lets go (#4328), which is not a failure.
+        agent's storage lets go (#4328), which is not a failure. An ``owned``
+        refund is joined by its caller rather than registered as an ordinary
+        release (see ``_start_owned_child_budget_release``).
         """
         outcome = self._releases().release_agent_resources(
-            child_name, AgentRelease(refund=True), agent_id=agent_id,
+            child_name, AgentRelease(refund=True, refund_registered=not owned),
+            agent_id=agent_id,
         )
         if isinstance(outcome, AgentReleaseDeferred):
             return None
@@ -12242,46 +12257,9 @@ class AgentManager:
         self._next_removal_budget_release_id += 1
         release_id = f"ordinary-budget-release:{self._next_removal_budget_release_id}"
         started_monotonic = time.monotonic()
-        from kestrel_sovereign._async_ownership import (
-            OwnedTaskAdmission,
-            owned_task_admission_error,
+        budget_release = self._create_child_budget_release_task(
+            child_name, release_operation,
         )
-        admission = OwnedTaskAdmission()
-        try:
-            release_awaitable = (
-                release_operation() if release_operation is not None else
-                self._release_child_budget_cancellation_safe(child_name)
-            )
-            # Preserve the legacy already-created Future seam; fresh
-            # awaitables use canonical admission and original-error capture.
-            if isinstance(release_awaitable, asyncio.Future):
-                budget_release = release_awaitable
-            elif inspect.isawaitable(release_awaitable):
-                budget_release = create_owned_task(
-                    release_awaitable, retain_originals=True,
-                    retirement_resource=self._child_budgets.get(child_name),
-                    admission=admission,
-                )
-            else:
-                raise TypeError("An asyncio.Future, a coroutine or an awaitable is required")
-        except BaseException as failure:
-            # A failed Future gives the caller the same await/cancellation
-            # contract as an asynchronously failed release, while ensuring the
-            # just-reserved record can retain its evidence synchronously.
-            budget_release = admission.task
-            if budget_release is not None:
-                budget_release._kestrel_owned_terminal_error = owned_task_admission_error(
-                    self._child_budgets.get(child_name), admission, failure,
-                )
-            # Keep the SAME admission carrier before projecting the legacy
-            # cancelled-Future state. A fresh Future cancellation has no cause.
-            if budget_release is None:
-                budget_release = asyncio.get_running_loop().create_future()
-                budget_release._kestrel_owned_terminal_error = failure
-                if isinstance(failure, asyncio.CancelledError):
-                    budget_release.cancel()
-                else:
-                    budget_release.set_exception(failure)
         record = InflightRemovalBudgetRelease(
             release_id=release_id,
             child_name=child_name,
@@ -12328,6 +12306,82 @@ class AgentManager:
                     failure, retain_originals=True, isolate_control_originals=True,
                 )
         return record
+
+    def _start_owned_child_budget_release(
+        self, child_name: str,
+    ) -> InflightRemovalBudgetRelease:
+        """Start a refund its caller owns and joins: a spawn rollback's.
+
+        It joins an ordinary release of the same child already admitted.
+        Otherwise it is not registered for the terminal drain to join, so a
+        sealed drain does not refuse it: the rollback that admits it is a
+        failed-spawn cleanup the drain itself joins, and refused it would
+        retry forever under that join. Its failure reaches the rollback,
+        which retries it, so it leaves no unsafe ordinary-release evidence.
+        """
+        admitted = self._inflight_removal_budget_releases_by_child.get(child_name)
+        if admitted is not None:
+            return admitted
+        self._next_removal_budget_release_id += 1
+        release_id = f"owned-budget-release:{self._next_removal_budget_release_id}"
+        started_monotonic = time.monotonic()
+        return InflightRemovalBudgetRelease(
+            release_id=release_id,
+            child_name=child_name,
+            task=self._create_child_budget_release_task(child_name),
+            started_monotonic=started_monotonic,
+        )
+
+    def _create_child_budget_release_task(
+        self, child_name: str,
+        release_operation: Optional[Callable[[], Awaitable[object]]] = None,
+    ) -> "asyncio.Future[object]":
+        """Start ``child_name``'s refund as an owned task.
+
+        Never raises: a failure to start it is the returned Future's
+        outcome, so its owner joins it like any refund that failed.
+        """
+        from kestrel_sovereign._async_ownership import (
+            OwnedTaskAdmission,
+            owned_task_admission_error,
+        )
+        admission = OwnedTaskAdmission()
+        try:
+            release_awaitable = (
+                release_operation() if release_operation is not None else
+                self._release_child_budget_cancellation_safe(child_name)
+            )
+            # Preserve the legacy already-created Future seam; fresh
+            # awaitables use canonical admission and original-error capture.
+            if isinstance(release_awaitable, asyncio.Future):
+                budget_release = release_awaitable
+            elif inspect.isawaitable(release_awaitable):
+                budget_release = create_owned_task(
+                    release_awaitable, retain_originals=True,
+                    retirement_resource=self._child_budgets.get(child_name),
+                    admission=admission,
+                )
+            else:
+                raise TypeError("An asyncio.Future, a coroutine or an awaitable is required")
+        except BaseException as failure:
+            # A failed Future gives the caller the same await/cancellation
+            # contract as an asynchronously failed release, while ensuring the
+            # just-reserved record can retain its evidence synchronously.
+            budget_release = admission.task
+            if budget_release is not None:
+                budget_release._kestrel_owned_terminal_error = owned_task_admission_error(
+                    self._child_budgets.get(child_name), admission, failure,
+                )
+            # Keep the SAME admission carrier before projecting the legacy
+            # cancelled-Future state. A fresh Future cancellation has no cause.
+            if budget_release is None:
+                budget_release = asyncio.get_running_loop().create_future()
+                budget_release._kestrel_owned_terminal_error = failure
+                if isinstance(failure, asyncio.CancelledError):
+                    budget_release.cancel()
+                else:
+                    budget_release.set_exception(failure)
+        return budget_release
 
     def _observe_budget_release_completion(
         self, record: InflightRemovalBudgetRelease, task: "asyncio.Future[object]",
@@ -12393,8 +12447,10 @@ class AgentManager:
 
         A deferred refund is not a failure (#4328): the rollback does not
         retry it, and the hold stays owned by the child's storage handle.
+        The rollback owns and joins a refund admitted now, so it is admitted
+        while a terminal drain is sealed (the drain joins the rollback).
         """
-        budget_release = self._admit_child_budget_release(child_name)
+        budget_release = self._admit_child_budget_release(child_name, owned=True)
         if budget_release is None:
             return False
         return await self._await_child_budget_release_cancellation_safe(
