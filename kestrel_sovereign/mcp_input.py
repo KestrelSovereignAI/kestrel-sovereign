@@ -25,7 +25,7 @@ from starlette.responses import JSONResponse
 from kestrel_sovereign.auth import caller_context_scope, caller_identity_digest, current_caller_context
 from kestrel_sovereign.execution_custody import is_execution_control_error
 from kestrel_sovereign.mcp_input_store import (
-    MCPInputBinding, MCPInputClaim, MCPInputConflict, MCPInputRecord, MCPInputStore,
+    MCP_INPUT_MAX_PAYLOAD_BYTES, MCPInputBinding, MCPInputClaim, MCPInputConflict, MCPInputRecord, MCPInputStore,
 )
 from kestrel_sovereign.security.capability_authority import (
     AsyncReaderWriterLock, HostCapabilityAccessDenied, HostCapabilityAuthority,
@@ -43,7 +43,7 @@ class MCPInputHostPolicy(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True, frozen=True, allow_inf_nan=False,
         hide_input_in_errors=True)
     max_pending: int = Field(default=64, gt=0, le=4096)
-    max_payload_bytes: int = Field(default=1_048_576, gt=0, le=16_777_216)
+    max_payload_bytes: int = Field(default=1_048_576, gt=0, le=MCP_INPUT_MAX_PAYLOAD_BYTES)
     max_request_bytes: int = Field(default=65_536, gt=0, le=1_048_576)
     retention_seconds: float = Field(default=900.0, gt=0, le=86400)
     operation_seconds: float = Field(default=30.0, gt=0, le=300)

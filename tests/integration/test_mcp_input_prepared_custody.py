@@ -40,7 +40,7 @@ async def test_ordinary_binding_digest_and_plaintext_keep_exact_schema_two_bytes
     assert store._binding_digest(binding()) == expected
     assert record._payload == encode_inline_json({'binding': legacy, 'checkpoint': checkpoint(),
         'responses': None, 'continuation': None})
-    assert await store.database.fetchone('SELECT revision FROM mcp_input_schema') == (2,)
+    assert await store.database.fetchone('SELECT revision FROM mcp_input_schema') == (3,)
     assert record.binding.custody is None and 'custody' not in record._payload.decode()
 
 
@@ -142,6 +142,34 @@ async def test_apply_halves_do_not_enter_crypto_or_ordinary_read_helpers(custody
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['response', 'expiry', 'settlement', 'successor'])
+async def test_prepared_input_writes_compare_the_authenticated_payload_limit(custody, operation):
+    store, _, _ = custody
+    original = await linked_create(store) if operation == 'expiry' else await create(store)
+    if operation == 'response':
+        prepared = await store._prepare_response(original, {}, now=101)
+        apply = store._apply_response
+    elif operation == 'expiry':
+        prepared = await store._prepare_expiry(original, now=1000)
+        apply = store._apply_expiry
+    else:
+        claim = await store.claim_response(original, {}, now=101)
+        if operation == 'settlement':
+            prepared = await store._prepare_settlement(claim, state='RESOLVED')
+            apply = store._apply_settlement
+        else:
+            prepared = await store._prepare_create(binding(operation_id='next-input'),
+                checkpoint(), now=102, expires_at=1000, predecessor=claim)
+            apply = store._apply_create
+    await store.database.execute('UPDATE mcp_inputs SET payload_limit=8192')
+    before = await store.database.fetchall('SELECT * FROM mcp_inputs')
+    with pytest.raises(MCPInputConflict):
+        async with store.write_transaction():
+            await apply(prepared)
+    assert await store.database.fetchall('SELECT * FROM mcp_inputs') == before
+
+
+@pytest.mark.asyncio
 async def test_response_cas_cannot_overwrite_a_different_authenticated_before_image(custody):
     store, _, _ = custody
     record = await create(store)
@@ -149,7 +177,7 @@ async def test_response_cas_cannot_overwrite_a_different_authenticated_before_im
     replacement = {**checkpoint(), 'changed-authenticated-checkpoint': True}
     ciphertext = store._encode(record.binding, record.request_id, 0, 'WAITING',
         record.expires_at, None, replacement, reservation_id=record.reservation_id,
-        predecessor_id=record.predecessor_id)
+        predecessor_id=record.predecessor_id, payload_limit=store.max_payload_bytes)
     await store.database.execute('UPDATE mcp_inputs SET payload=?', (ciphertext,))
     with pytest.raises(MCPInputConflict, match='already consumed'):
         async with store.write_transaction():
@@ -169,7 +197,8 @@ async def test_successor_lock_cannot_overwrite_a_different_authenticated_parent(
     replacement = {**checkpoint(), 'changed-authenticated-checkpoint': True}
     ciphertext = store._encode(parent.binding, parent.request_id, parent.revision, 'RESPONDING',
         parent.expires_at, hashlib.sha256(claim.secret.encode()).hexdigest(), replacement,
-        parent.responses, reservation_id=parent.reservation_id, predecessor_id=parent.predecessor_id)
+        parent.responses, reservation_id=parent.reservation_id, predecessor_id=parent.predecessor_id,
+        payload_limit=store.max_payload_bytes)
     await store.database.execute('UPDATE mcp_inputs SET payload=?', (ciphertext,))
     with pytest.raises(MCPInputConflict, match='original live response claim'):
         async with store.write_transaction():
@@ -203,9 +232,9 @@ async def test_custody_link_is_authenticated_in_both_binding_and_original_payloa
     store, _, _ = custody
     record = await linked_create(store)
     assert store._binding_digest(record.binding) != store._binding_digest(replace(record.binding, custody=None))
-    row = await store.database.fetchone('SELECT binding_digest,revision,state,expires_at,claim_hash,reservation_id,predecessor_id,payload FROM mcp_inputs')
+    row = await store.database.fetchone('SELECT binding_digest,revision,state,expires_at,claim_hash,reservation_id,predecessor_id,payload,payload_limit FROM mcp_inputs')
     cipher = AEADCipher(store._root)
-    aad = store._aad(record.request_id, *row[:7])
+    aad = store._aad(record.request_id, *row[:7], payload_limit=row[8])
     value = json.loads(cipher.decrypt(bytes(row[7]), aad=aad))
     value['binding']['custody'] = 'substituted-task-handle'
     await store.database.execute('UPDATE mcp_inputs SET payload=?',
@@ -268,7 +297,8 @@ async def test_settlement_cas_cannot_overwrite_a_different_authenticated_before_
     replacement = {**actual.payload, 'changed-authenticated-checkpoint': True}
     ciphertext = store._encode(actual.binding, actual.request_id, actual.revision, 'RESPONDING',
         actual.expires_at, hashlib.sha256(claim.secret.encode()).hexdigest(), replacement,
-        actual.responses, reservation_id=actual.reservation_id, predecessor_id=actual.predecessor_id)
+        actual.responses, reservation_id=actual.reservation_id, predecessor_id=actual.predecessor_id,
+        payload_limit=store.max_payload_bytes)
     await store.database.execute('UPDATE mcp_inputs SET payload=?', (ciphertext,))
     with pytest.raises(MCPInputConflict, match='no longer current'):
         async with store.write_transaction():

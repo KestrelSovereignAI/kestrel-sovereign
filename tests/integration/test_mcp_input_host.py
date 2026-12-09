@@ -19,6 +19,7 @@ from kestrel_sovereign.features.security.permissions import PermissionLevel
 from tests.integration.test_mcp_apps_host import (
     ALICE, BOB, apps_boundary as apps_boundary, privacy_transition_probe,
 )
+from tests.integration.test_mcp_input_store import invalid_stored_method, replace_stored_payload
 
 pytestmark = [pytest.mark.mcp_integration, pytest.mark.timeout(30)]
 
@@ -455,6 +456,21 @@ async def test_url_only_request_is_audited_and_declined_without_navigation_or_hu
     assert len(wire(b)) == 2 and b.markers == []
     assert (await pending(b)).json() == {'inputs': []}
     assert await b.feature._input_host.store.database.fetchall('SELECT reason FROM mcp_input_decisions') == [('url_mode_declined',)]
+
+
+@pytest.mark.parametrize('apps_boundary', [{'operator_input': 'form'}], indirect=True)
+async def test_malformed_stored_input_returns_service_error_without_dispatch(apps_boundary):
+    b = apps_boundary
+    await pause(b)
+    row, = (await pending(b)).json()['inputs']
+    invalid = await answer(b, row, responses=[])
+    assert invalid.status_code == 400
+    assert invalid.json() == {'error': {'code': 'invalid_mcp_input_response'}}
+    await replace_stored_payload(b.feature._input_host.store, row['request_id'], invalid_stored_method)
+    for response in (await pending(b), await answer(b, row)):
+        assert response.status_code == 500
+        assert response.json() == {'error': {'code': 'mcp_input_service_error'}}
+    assert len(wire(b)) == 1 and b.markers == []
 
 
 @pytest.mark.parametrize('apps_boundary', [{'operator_input': 'form'}], indirect=True)

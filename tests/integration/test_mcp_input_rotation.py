@@ -11,8 +11,9 @@ from kestrel_sdk.resources import ResourceOutcomeUnknown
 from kestrel_sdk.security.aead import AEADCipher
 from kestrel_sdk.security.encryption import get_agent_key, get_fernet
 from kestrel_sovereign._async_ownership import await_owned_task
+from kestrel_sovereign.a2a.media import encode_inline_json
 from kestrel_sovereign.execution_custody import execution_commit_outcome, execution_evidence_carriers
-from kestrel_sovereign.mcp_input_store import MCPInputIntegrityError, MCPInputStore
+from kestrel_sovereign.mcp_input_store import MCP_INPUT_MAX_PAYLOAD_BYTES, MCPInputIntegrityError, MCPInputStore
 from kestrel_sovereign.security.key_rotation import KeyRotationService, RotationStatus, _hash_key
 from kestrel_sovereign.storage.db.interface import TransactionError
 from tests.integration.test_key_rotation_recovery import reject_writes
@@ -26,9 +27,23 @@ async def legacy(store, *, schema_one=True):
     old = AEADCipher(get_agent_key(store.agent_did, 'service-keys')).encrypt(root)
     await store.database.execute('UPDATE mcp_input_scopes SET wrapped_key=?,wrap_version=1 WHERE scope=?', (old, store.scope))
     if schema_one:
+        await legacy_payload_schema(store, revision=1)
         await store.database.execute('ALTER TABLE mcp_input_scopes DROP COLUMN wrap_version')
-        await store.database.execute('UPDATE mcp_input_schema SET revision=1')
     return root, old
+
+
+async def legacy_payload_schema(store, *, revision=2):
+    rows = await store.database.fetchall(
+        'SELECT request_id,binding_digest,revision,state,expires_at,claim_hash,reservation_id,predecessor_id,'
+        'payload,payload_limit FROM mcp_inputs WHERE scope=?', (store.scope,))
+    cipher = AEADCipher(store._root)
+    for row in rows:
+        raw = cipher.decrypt(row[8], aad=store._aad(*row[:8], payload_limit=row[9]))
+        original_aad = encode_inline_json(['mcp-input-v1', store.scope, *row[:8]])
+        await store.database.execute('UPDATE mcp_inputs SET payload=? WHERE scope=? AND request_id=?',
+            (cipher.encrypt(raw, aad=original_aad), store.scope, row[0]))
+    await store.database.execute('ALTER TABLE mcp_inputs DROP COLUMN payload_limit')
+    await store.database.execute('UPDATE mcp_input_schema SET revision=?', (revision,))
 
 
 async def rotation_service(store, key, tmp_path):
@@ -58,7 +73,7 @@ async def test_fresh_rotation_reopens_identical_checkpoint_and_response_remains_
     finally:
         await service.shutdown()
     key.write_bytes(next_key.read_bytes())
-    restarted = await reopen()
+    restarted = await reopen(max_payload_bytes=1)
     assert await restarted.read(binding(), saved.request_id) == saved
     claimed = await restarted.claim_response(saved, {}, now=101)
     with pytest.raises(ValueError):
@@ -70,16 +85,31 @@ async def test_fresh_rotation_reopens_identical_checkpoint_and_response_remains_
 async def test_actual_legacy_root_migration_preserves_ciphertext_indexes_and_admission(custody):
     store, reopen, _ = custody
     saved = await create(store)
-    before = await store.database.fetchall('SELECT * FROM mcp_inputs')
     gate = await store.database.fetchone('SELECT revision,observed_at FROM mcp_input_scopes')
     root, old = await legacy(store)
+    before = await store.database.fetchall('SELECT * FROM mcp_inputs')
     fresh = await reopen()
     assert fresh._root == root and await fresh.read(binding(), saved.request_id) == saved
-    assert await fresh.database.fetchall('SELECT * FROM mcp_inputs') == before
+    assert await fresh.database.fetchall('SELECT * FROM mcp_inputs') == [(*row, None) for row in before]
     assert await fresh.database.fetchone('SELECT revision,observed_at FROM mcp_input_scopes') == gate
     row = await fresh.database.fetchone('SELECT wrapped_key,wrap_version FROM mcp_input_scopes')
     assert bytes(row[0]) != old and row[1] == 2
-    assert await fresh.database.fetchone('SELECT revision FROM mcp_input_schema') == (2,)
+    assert await fresh.database.fetchone('SELECT revision FROM mcp_input_schema') == (3,)
+
+
+@pytest.mark.asyncio
+async def test_revision_two_checkpoint_keeps_legacy_ceiling_and_seals_it_at_next_write(custody):
+    store, reopen, _ = custody
+    saved = await create(store)
+    await legacy_payload_schema(store)
+    before = await store.database.fetchone('SELECT payload FROM mcp_inputs')
+    lowered = await reopen(max_payload_bytes=1)
+    assert await lowered.read(saved.binding, saved.request_id) == saved
+    assert await lowered.database.fetchone('SELECT payload,payload_limit FROM mcp_inputs') == (*before, None)
+    claim = await lowered.claim_response(saved, {}, now=101)
+    assert await lowered.database.fetchone('SELECT payload_limit FROM mcp_inputs') == (MCP_INPUT_MAX_PAYLOAD_BYTES,)
+    settled = await lowered.settle(claim, state='RESOLVED')
+    assert await (await reopen(max_payload_bytes=1)).read(saved.binding, saved.request_id) == settled
 
 
 @pytest.mark.asyncio
@@ -89,7 +119,10 @@ async def test_all_scope_readiness_refuses_before_journal_or_any_ciphertext_chan
     store, reopen, key = custody
     await create(store)
     other = await reopen(agent_did='did:test:unmigrated-input-owner')
-    await legacy(other, schema_one=fault == 'schema')
+    await legacy(other, schema_one=False)
+    if fault == 'schema':
+        await legacy_payload_schema(store, revision=1)
+        await store.database.execute('ALTER TABLE mcp_input_scopes DROP COLUMN wrap_version')
     if fault == 'version':
         await store.database.execute('UPDATE mcp_input_scopes SET wrap_version=-1 WHERE scope=?', (other.scope,))
     service, next_key = await rotation_service(store, key, tmp_path)

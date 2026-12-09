@@ -704,6 +704,13 @@ the SQL-only apply half requires that exact store's open transaction. A response
 or successor compares the authenticated before-image, including its ciphertext,
 so it cannot overwrite a changed checkpoint at an unchanged public revision.
 Public methods release their result only after the owning commit acknowledges.
+The Input store authenticates the payload limit admitted by each reservation.
+New reservations use the current host limit. Existing claims, successors,
+settlements and expiry retain the original limit after a restart. Schema-1 and
+schema-2 rows carry no per-record limit. They retain their original encrypted
+format through migration and use the historical 16 MiB host ceiling. The next
+write seals that ceiling into the record. Malformed stored records report a
+custody integrity failure without exposing their contents.
 
 An optional `custody` binding identifies a Task owner. It is included in the
 binding digest and private payload when present; ordinary Input bindings omit

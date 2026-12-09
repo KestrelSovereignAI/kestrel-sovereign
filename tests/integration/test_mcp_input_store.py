@@ -4,10 +4,12 @@ import asyncio
 import base64
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
+import json
 
 import pytest
 import pytest_asyncio
 from kestrel_sdk.storage.database.interface import TransactionError
+from kestrel_sdk.security.aead import AEADCipher
 
 from kestrel_sovereign.mcp_input_store import (
     MCPInputBinding, MCPInputClaim, MCPInputConflict, MCPInputIntegrityError, MCPInputStore,
@@ -63,6 +65,72 @@ def checkpoint():
 
 async def create(store, **changes):
     return await store.create(binding(**changes), checkpoint(), expires_at=1000, now=100)
+
+
+async def replace_stored_payload(store, request_id, transform):
+    row = await store.database.fetchone(
+        'SELECT binding_digest,revision,state,expires_at,claim_hash,reservation_id,predecessor_id,payload,payload_limit '
+        'FROM mcp_inputs WHERE scope=? AND request_id=?', (store.scope, request_id))
+    cipher = AEADCipher(store._root)
+    aad = store._aad(request_id, *row[:7], payload_limit=row[8])
+    encoded = cipher.encrypt(transform(cipher.decrypt(row[7], aad=aad)), aad=aad)
+    await store.database.execute('UPDATE mcp_inputs SET payload=? WHERE scope=? AND request_id=?',
+        (encoded, store.scope, request_id))
+
+
+def invalid_stored_method(raw):
+    decoded = json.loads(raw)
+    decoded['binding']['method'] = 'invalid/method'
+    return json.dumps(decoded).encode()
+
+
+@pytest.mark.asyncio
+async def test_lower_payload_limit_preserves_original_input_read_claim_and_settlement(custody):
+    store, reopen, _ = custody
+    original = await create(store)
+    lowered = await reopen(max_payload_bytes=1)
+    assert await lowered.read(original.binding, original.request_id) == original
+    claim = await lowered.claim_response(original, {'form': {'action': 'accept'}}, now=101)
+    settled = await lowered.settle(claim, state='RESOLVED', continuation={'result': 'original'})
+    assert settled.state == 'RESOLVED' and settled.continuation == {'result': 'original'}
+    assert await lowered.read(original.binding, original.request_id) == settled
+    assert await lowered.database.fetchone('SELECT payload_limit FROM mcp_inputs') == (4096,)
+    with pytest.raises(ValueError, match='storage budget'):
+        await create(lowered, operation_id='new-work-under-lower-budget')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('corruption', ['method', 'json', 'reservation', 'nonbinary', 'limit', 'downgrade'])
+async def test_corrupt_stored_input_is_an_integrity_failure(custody, corruption):
+    store, _, _ = custody
+    original = await create(store)
+    if corruption == 'method':
+        await replace_stored_payload(store, original.request_id, invalid_stored_method)
+    elif corruption == 'json':
+        await replace_stored_payload(store, original.request_id, lambda _: b'{broken')
+    elif corruption == 'reservation':
+        await store.database.execute('UPDATE mcp_inputs SET reservation_id=?', ('',))
+    elif corruption == 'limit':
+        await store.database.execute('UPDATE mcp_inputs SET payload_limit=8192')
+    elif corruption == 'downgrade':
+        await store.database.execute('UPDATE mcp_inputs SET payload_limit=NULL')
+    elif store.is_postgres:
+        await store.database.execute('ALTER TABLE mcp_inputs ALTER COLUMN payload TYPE TEXT USING payload::text')
+    else:
+        await store.database.execute('UPDATE mcp_inputs SET payload=?', ('text instead of bytes',))
+    with pytest.raises(MCPInputIntegrityError):
+        await store.read(original.binding, original.request_id)
+
+
+@pytest.mark.asyncio
+async def test_list_classifies_malformed_database_selected_request_id(custody):
+    store, _, _ = custody
+    original = await create(store)
+    await store.database.execute('UPDATE mcp_inputs SET request_id=?', ('',))
+    with pytest.raises(MCPInputIntegrityError, match='custody metadata'):
+        await store.list_for(original.binding.principal_id, original.binding.session_id, now=101)
+    with pytest.raises(ValueError, match='bounded control-free'):
+        await store.read_for(original.binding.principal_id, original.binding.session_id, '')
 
 
 @pytest.mark.asyncio

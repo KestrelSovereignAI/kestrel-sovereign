@@ -30,10 +30,10 @@ async def joint(custody):
 
     first = await pair()
 
-    async def reopen(**limits):
+    async def reopen(*, max_input_payload_bytes=4096, **limits):
         tasks = await custody.reopen(**limits)
         inputs = MCPInputStore(tasks.database, agent_did=tasks.agent_did,
-            max_pending=2, max_payload_bytes=4096)
+            max_pending=2, max_payload_bytes=max_input_payload_bytes)
         await inputs.initialize()
         return SimpleNamespace(tasks=tasks, inputs=inputs, bridge=MCPTaskInputCustody(tasks, inputs))
 
@@ -168,6 +168,7 @@ async def test_joint_wait_and_resume_keep_original_submission_and_mint_one_pair_
 @pytest.mark.asyncio
 async def test_successive_joint_rounds_keep_one_lineage_and_never_rewrite_original_bytes(joint, monkeypatch):
     reserved, first = await waiting(joint)
+    joint = await joint.reopen(max_input_payload_bytes=1)
     before = await joint.tasks.database.fetchone('SELECT submission_limit,submission_digest,submission,input_lineage_digest FROM mcp_task_records')
     statements = []
     execute = joint.tasks.database.execute
@@ -181,6 +182,8 @@ async def test_successive_joint_rounds_keep_one_lineage_and_never_rewrite_origin
     second = await joint.bridge.suspend(first_issuance, input_binding('first-continuation'),
         checkpoint(), predecessor=first_claim, now=102, expires_at=1200)
     assert second.reservation_id == first.reservation_id and second.predecessor_id == first.request_id
+    assert await joint.inputs.database.fetchone('SELECT payload_limit FROM mcp_inputs WHERE request_id=?',
+        (second.request_id,)) == (4096,)
     await joint.inputs.settle(first_claim, state='RESOLVED', continuation={'next_request_id': second.request_id})
     second_claim, second_issuance = await joint.bridge.resume(second, {}, operation_id='second-continuation', now=103)
     attached = await attach(joint.tasks, second_issuance)
@@ -201,6 +204,7 @@ async def test_proved_local_expiry_closes_both_waits_without_a_wire_credential(j
     current = await joint.tasks.read(binding(), reserved.record.handle)
     with pytest.raises(MCPInputConflict, match='not expired'):
         await joint.bridge.close_expired(current, now=999)
+    joint = await joint.reopen(max_input_payload_bytes=1)
     closed = await joint.bridge.close_expired(replace(current, _payload=b'caller-substitution'), now=1000)
     assert closed.phase == 'INPUT_CLOSED' and closed.remote_task_id is None and closed.envelope is None
     actual = await joint.inputs.read(pending.binding, pending.request_id)
@@ -532,7 +536,7 @@ async def test_authenticated_input_cannot_point_to_a_different_tasks_wait(joint)
     digest = joint.inputs._binding_digest(changed)
     encrypted = joint.inputs._encode(changed, pending.request_id, pending.revision, 'WAITING',
         pending.expires_at, None, pending.payload, reservation_id=pending.reservation_id,
-        predecessor_id=pending.predecessor_id)
+        predecessor_id=pending.predecessor_id, payload_limit=joint.inputs.max_payload_bytes)
     await joint.inputs.database.execute('UPDATE mcp_inputs SET binding_digest=?,payload=? WHERE request_id=?',
         (digest, encrypted, pending.request_id))
     actual = await joint.inputs.read(changed, pending.request_id)
