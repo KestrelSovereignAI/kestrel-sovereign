@@ -6,24 +6,11 @@ import json
 import pytest
 
 from demos.elevenlabs_voiceover import (
-    check_spoken_narration,
     decode_response,
     fit_alignment_to_audio,
     read_spec,
     save_voiceover,
 )
-
-
-def test_ambiguous_spoken_term_fails_before_synthesis():
-    for term in ("OAuth", "OAuth2"):
-        with pytest.raises(ValueError, match=f"Rewrite {term} for spoken narration"):
-            check_spoken_narration(
-                f"Create a Google Personal mode {term} web client under the account."
-            )
-    check_spoken_narration(
-        "In Google’s Personal mode setup, choose a web application. "
-        "Then open MCP connectors and enable AI agent use for those client IDs."
-    )
 
 
 def test_flight_spec_resolves_outputs_and_joins_scene_narration(tmp_path):
@@ -50,7 +37,7 @@ def test_flight_spec_resolves_outputs_and_joins_scene_narration(tmp_path):
         read_spec(spec)
 
 
-def test_ambiguous_spoken_term_in_spec_is_rejected_before_audio_output(tmp_path):
+def test_technical_spelling_is_preserved_for_rendered_audio_review(tmp_path):
     spec = tmp_path / "spec.json"
     spec.write_text(
         json.dumps(
@@ -61,8 +48,7 @@ def test_ambiguous_spoken_term_in_spec_is_rejected_before_audio_output(tmp_path)
             }
         )
     )
-    with pytest.raises(ValueError, match="Rewrite OAuth for spoken narration"):
-        read_spec(spec)
+    assert read_spec(spec)[0] == "Create a Google OAuth web client."
 
 
 def test_decode_requires_timing_for_the_exact_script():

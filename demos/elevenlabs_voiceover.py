@@ -18,16 +18,6 @@ from tempfile import TemporaryDirectory
 import httpx
 
 
-def check_spoken_narration(text: str) -> None:
-    """Reject mixed-case terms that speech synthesis can render as letter soup."""
-    term = re.search(r"\b[A-Z]{2}[a-z]{2,}\d*\b", text)
-    if term:
-        raise ValueError(
-            f"Rewrite {term.group()} for spoken narration before generating audio. "
-            "Keep the technical spelling in the on-screen text if viewers need it."
-        )
-
-
 def read_spec(spec: Path) -> tuple[str, Path, Path]:
     raw = json.loads(spec.read_text(encoding="utf-8"))
     scenes = raw.get("scenes") if isinstance(raw, dict) else None
@@ -38,7 +28,6 @@ def read_spec(spec: Path) -> tuple[str, Path, Path]:
         narration = scene.get("narration") if isinstance(scene, dict) else None
         if not isinstance(narration, str) or not narration.strip():
             raise ValueError("Every scene needs narration.")
-        check_spoken_narration(narration)
         lines.append(" ".join(narration.split()))
     paths = []
     for field, suffix in (("audio", ".mp3"), ("alignment", ".json")):

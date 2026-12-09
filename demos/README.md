@@ -136,12 +136,10 @@ ID and generate the timed audio into fresh files. Flight can also render
 existing audio with matching character timing.
 The voiceover generator checks the encoded MP3 duration with FFprobe and bounds
 provider timestamp rounding before writing the alignment file.
-It also rejects ambiguous terms such as `OAuth` and `OAuth2` in spoken
-narration: speech synthesis can pronounce them as separate, unintelligible
-fragments even when the text alignment and an automatic transcript look
-correct. Rewrite the line in words the viewer can follow, such as "Google
-sign-in client", while keeping the technical spelling in on-screen guidance
-when useful.
+Write the narration as instructions the viewer can follow. Check the actual
+generated speech before release: character timing and an automatic transcript
+cannot establish that a name or technical term was pronounced clearly. Keep
+precise technical spelling in on-screen guidance when the viewer needs it.
 
 ```bash
 capture=demos/feature-store/demo-output
@@ -151,8 +149,12 @@ npx --no-install flight-render-cut "$capture/spec.json" "$capture/cut"
 ```
 
 Use a separate output folder for each render. A rendered cut contains the video,
-caption sidecar, numbered review frames, and a manifest. Give Eye expectations
-for the rendered frame names and the viewer-visible states, such as the
+caption sidecar, numbered review frames, and a manifest. Flight records UI
+motion with Playwright, accepts `narrator.clip(name, file)` in the same scene
+sequence as screenshots, and exports three review samples from each motion
+scene. Record at the intended viewport resolution; inspect controls and text
+at the size viewers will see. Give Eye expectations for every rendered frame
+name and the viewer-visible states, such as the
 [Google tutorial expectations](google-workspace/rendered.eye.toml).
 Fix the Flight script and regenerate the affected cut when a frame fails review.
 
@@ -170,9 +172,20 @@ uv run --script demos/demo_video.py review demo-output/cut --config rendered.eye
 The command reviews decoded frames from the MP4 and binds the verdict to the
 Flight manifest. It requires a passing review of every frame. The SRT sidecar
 remains available for editing and release captions.
-Eye checks the pictures, not speech. Before upload, play the entire rendered
-MP4 with sound at normal speed and listen for unclear names and technical
-terms. After upload, play the exact private YouTube copy with captions enabled:
+Eye checks the pictures. Play the entire rendered MP4 with sound at normal
+speed, read its captions, and listen for unclear names and technical terms.
+Record the listening result against that exact cut:
+
+```bash
+uv run --script demos/demo_video.py review-audio demo-output/cut \
+  --reviewer "Reviewer name" --result pass \
+  --notes "Listened to the full MP4; names, steps and captions are clear."
+```
+
+`upload-private` requires both a passing Eye receipt and this listening
+receipt. A failed listening review stays with the failed cut; render into a
+new directory for a revision. After upload, play the exact private YouTube
+copy with captions enabled:
 YouTube may generate its own captions rather than use the MP4's embedded track.
 If the voice is unclear, rewrite the narration, generate fresh audio, render a
 new cut, and repeat Eye review. A video file cannot be replaced at the same
