@@ -583,6 +583,9 @@ class TestServerRequestHandlerRegistration:
         }})
         try:
             await asyncio.wait_for(entered.wait(), 2)
+            c._dispatch({"id": 103, "method": "item/tool/call", "params": {
+                "threadId": "thread", "callId": "queued-before-refusal",
+            }})
             if frame == "request":
                 c._dispatch({"id": 101, "method": "unknown/native", "params": {"threadId": "thread"}})
                 with pytest.raises(CodexAppServerError, match="unknown/native"):
@@ -605,6 +608,7 @@ class TestServerRequestHandlerRegistration:
         replies = {message["id"]: message for message in c._sent}
         assert replies[100]["result"]["success"] is True
         assert replies[102]["result"]["success"] is False
+        assert replies[103]["result"]["success"] is False
 
     @pytest.mark.asyncio
     async def test_handler_exception_becomes_error_response(self):

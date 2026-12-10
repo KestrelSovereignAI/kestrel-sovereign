@@ -1478,6 +1478,7 @@ class StreamingMixin:
         # Snapshot tool schemas before planning so dry/live accounting and the
         # eventual provider payload use identical registry bytes.
         feature_tools = self._build_all_tools()
+        effective_model = model_override or await self.check_solvency()
         context_result = await self.context_manager.build_context(
             query=user_input,
             constitution=constitution,
@@ -1489,7 +1490,8 @@ class StreamingMixin:
             reflection_guidance=reflection_guidance,
             system_prompt_addendum=system_prompt_addendum,
             tools=feature_tools,
-            prepare_automatic_plan=not force_local_only and model_override in (None, "auto"),
+            prepare_turn_model=not force_local_only,
+            model_override=effective_model,
             # Span attribution only (#2940) — same as the non-streaming path.
             session_id=session_id,
         )
@@ -1576,11 +1578,6 @@ class StreamingMixin:
                     system_prompt = f"{prefix}\n{system_prompt}"
             except Exception:
                 pass
-
-        # Determine model
-        effective_model = model_override
-        if not effective_model:
-            effective_model = await self.check_solvency()
 
         # ``feature_tools`` was captured before context planning.
 

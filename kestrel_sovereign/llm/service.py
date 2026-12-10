@@ -2655,8 +2655,12 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         if self._preference_persistence_callback:
             self._schedule_preference_persistence(model, vendor, route)
 
-    async def prepare_explicit_plan_pin(self, model: str) -> None:
-        """Authorize a requested Plan pin before refreshing its live catalog."""
+    async def prepare_explicit_plan_pin(self, model: str, route: Optional[str]) -> None:
+        """Authorize an OpenAI pin and refresh Plan if it is the sole target."""
+        if route is None:
+            routes = self._filter_providers_by_selector(self.providers, "openai")
+            if [candidate["name"] for candidate in routes] != ["openai:plan"]:
+                return
         self.resolve_model_preference(model, "openai", "plan", validate=False)
         if self._filter_providers_by_selector(self.providers, "openai:plan"):
             await self.discover_models_for_route("openai", "plan")
@@ -3112,22 +3116,40 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         return resolve_active_model_selection(self)
 
     @execution_work_operation
-    async def prepare_automatic_plan_context(self) -> Optional[str]:
-        """Resolve the active automatic Plan model before context budgeting."""
-        selection = self.get_active_model_selection()
-        if not (selection["is_auto"] and selection["vendor"] == "openai" and selection["route"] == "plan"):
-            return None
-        plan_routes = self._filter_providers_by_selector(self._available_providers(), "openai:plan")
-        if not plan_routes or plan_routes[0].get("model") not in (None, "auto"):
-            return None
+    async def prepare_turn_context_model(
+        self, model_override: Optional[str],
+    ) -> tuple[Optional[str], Optional[str]]:
+        """Return the budget model and any automatic Plan model it commits to."""
+        if self._effective_force_local_only(False):
+            return None, None
+        selected = self._resolve_model_selector(model_override)
+        if selected["model"] not in (None, "", "auto"):
+            return selected["selector"], None
+        try:
+            routing = self.resolve_provider_routing(model_override=model_override)
+        except (LLMServiceError, LLMProviderUnavailableError, ProviderPolicyRefusal):
+            # The generation path reports its usual routing error.
+            return None, None
+        if routing.target_model not in (None, "", "auto"):
+            return None, None
+        primary = next((
+            provider for provider in routing.providers
+            if routing.meta.explicit_selection
+            or not self._skip_unconfigured_route(provider, routing.meta.authorized_vendors)
+        ), None)
+        if primary is None or primary.get("name") != "openai:plan":
+            return None, None
+        if primary.get("model") not in (None, "auto"):
+            return f"openai:plan/{primary['model']}", None
         try:
             await self.discover_models_for_route("openai", "plan")
         except Exception as exc:
             if is_execution_control_error(exc) or is_tool_execution_terminal_error(exc):
                 raise
             logger.warning("Could not resolve the automatic Plan model for context budgeting: %s", exc)
-            return None
-        return plan_routes[0]["adapter"].current_auto_model()
+            return None, None
+        model = primary["adapter"].current_auto_model()
+        return (f"openai:plan/{model}", model) if model else (None, None)
 
     def effective_request_timeout(
         self,
@@ -3268,9 +3290,10 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             # Admitted before it narrows anything, so a refused or denied
             # override is never served, nor reported as unconfigured (#2652).
             self._admit_call_override(model_override)
-            if "/" in model_override:
-                left, model_name = model_override.split("/", 1)
-                target_model = model_name
+            left, separator, model_name = model_override.partition("/")
+            override_selection = self._call_override_selection(model_override)
+            if separator or (override_selection and override_selection["route"]):
+                target_model = model_name or None
                 matching = self._filter_providers_by_selector(providers_to_use, left)
                 if matching:
                     providers_to_use = matching

@@ -82,7 +82,7 @@ class FakeCodexAppServer:
         if method == "thread/start":
             thread_id = f"thread-{len(self.threads) + 1}"
             self.threads.append(thread_id)
-            return {"thread": {"id": thread_id}, "approvalPolicy": "never", "sandbox": {"type": "readOnly"}}
+            return {"thread": {"id": thread_id}, "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False}}
         if method == "turn/start":
             thread_id = params["threadId"]
             if thread_id in self._running:

@@ -721,7 +721,7 @@ class _FakeAppServer:
         self.dynamic_tools = None
         self.protocol_refusals = []
         self.reported_approval_policy = "never"
-        self.reported_sandbox = {"type": "readOnly"}
+        self.reported_sandbox = {"type": "readOnly", "networkAccess": False}
         self._disabled_native_features = (
             "shell_tool", "unified_exec", "computer_use", "browser_use",
             "plugins", "hooks", "multi_agent", "brand_new_tool",
@@ -1331,7 +1331,7 @@ class TestAdapterTextPath:
                     return {"data": [{"model": "gpt-5.5"}], "nextCursor": None}
                 if method == "thread/start":
                     self._next_thread += 1
-                    return {"thread": {"id": f"thr-{self._next_thread}"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly"}}
+                    return {"thread": {"id": f"thr-{self._next_thread}"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False}}
                 if method == "turn/start":
                     thread_id = params["threadId"]
                     assert thread_id not in self.active_threads, (
@@ -1472,9 +1472,12 @@ class TestThreadStartParams:
         assert not any(method == "turn/start" for method, _ in a._client.requests)
 
     @pytest.mark.asyncio
-    async def test_thread_start_rejects_native_network_access(self):
+    @pytest.mark.parametrize("network_settings", [
+        {}, {"networkAccess": None}, {"networkAccess": 0}, {"networkAccess": True},
+    ])
+    async def test_thread_start_requires_explicit_native_network_denial(self, network_settings):
         a = _adapter_with(_TEXT_TURN)
-        a._client.reported_sandbox = {"type": "readOnly", "networkAccess": True}
+        a._client.reported_sandbox = {"type": "readOnly", **network_settings}
         with pytest.raises(CodexAppServerError, match="did not apply the read-only sandbox"):
             await a.get_response(
                 client="x", model="auto",
@@ -2342,7 +2345,7 @@ class TestToolExecutorBridge:
                     return {"data": [{"model": "gpt-5.5"}], "nextCursor": None}
                 if method == "thread/start":
                     self.dynamic_tools = (params or {}).get("dynamicTools")
-                    return {"thread": {"id": "thr-x"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly"}}
+                    return {"thread": {"id": "thr-x"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False}}
                 if method == "turn/start":
                     # Simulate the app-server issuing item/tool/call
                     # mid-turn — the handler stamps the executed_log.
@@ -2434,7 +2437,7 @@ class TestToolExecutorBridge:
                 if method == "model/list":
                     return {"data": [{"model": "gpt-5.5"}], "nextCursor": None}
                 if method == "thread/start":
-                    return {"thread": {"id": "thr-stop-boundary"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly"}}
+                    return {"thread": {"id": "thr-stop-boundary"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False}}
                 if method == "turn/start":
                     handler = self.registered[
                         ("item/tool/call", "thr-stop-boundary")
@@ -2541,7 +2544,7 @@ class TestToolExecutorBridge:
                 if method == "model/list":
                     return {"data": [{"model": "gpt-5.5"}], "nextCursor": None}
                 if method == "thread/start":
-                    return {"thread": {"id": "thr-checkpoint-failure"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly"}}
+                    return {"thread": {"id": "thr-checkpoint-failure"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False}}
                 if method == "turn/start":
                     handler = self.registered[
                         ("item/tool/call", "thr-checkpoint-failure")

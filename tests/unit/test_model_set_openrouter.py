@@ -30,6 +30,7 @@ class TestModelSetOpenRouter:
     async def _feature(self) -> tuple[ModelAgent, MagicMock]:
         llm_service = MagicMock()
         llm_service.get_model_preference.return_value = {"model": "auto"}
+        llm_service.prepare_explicit_plan_pin = AsyncMock()
         agent = SimpleNamespace(llm_service=llm_service, features={})
         feature = ModelAgent(agent)
         await feature.initialize()
@@ -41,22 +42,30 @@ class TestModelSetOpenRouter:
         return json.loads(message.split(marker, 1)[1])
 
     @pytest.mark.asyncio
-    async def test_model_set_warms_only_the_requested_plan_route(self):
+    @pytest.mark.parametrize("selector, routes, requested_route", [
+        ("openai:plan", ["api", "plan"], "plan"),
+        ("openai", ["plan"], None),
+        ("openai", ["api", "plan"], None),
+    ])
+    async def test_model_set_warms_only_the_requested_plan_route(self, selector, routes, requested_route):
         feature, llm_service = await self._feature()
-        llm_service.providers = [{"name": "openai:api"}, {"name": "openai:plan"}]
+        llm_service.providers = [{"name": f"openai:{route}", "vendor": "openai"} for route in routes]
         llm_service.prepare_explicit_plan_pin = LLMService.prepare_explicit_plan_pin.__get__(llm_service)
         llm_service._filter_providers_by_selector = LLMService._filter_providers_by_selector
         llm_service.discover_models_for_route = AsyncMock(return_value=[
             ModelInfo(id="gpt-6.2-sol", provider="openai", display_name="GPT-6.2 Sol"),
         ])
-        result = await feature.set_model("openai:plan", "gpt-6.2-sol")
+        result = await feature.set_model(selector, "gpt-6.2-sol")
         assert result.status is ToolResultStatus.OK
-        llm_service.discover_models_for_route.assert_awaited_once_with("openai", "plan")
-        assert llm_service.resolve_model_preference.call_args_list == [
-            call("gpt-6.2-sol", "openai", "plan", validate=False),
-            call("gpt-6.2-sol", "openai", "plan"),
-        ]
-        llm_service.set_model_preference.assert_called_once_with("gpt-6.2-sol", "openai", "plan")
+        checks = []
+        if requested_route or routes == ["plan"]:
+            llm_service.discover_models_for_route.assert_awaited_once_with("openai", "plan")
+            checks.append(call("gpt-6.2-sol", "openai", "plan", validate=False))
+        else:
+            llm_service.discover_models_for_route.assert_not_awaited()
+        checks.append(call("gpt-6.2-sol", "openai", requested_route))
+        assert llm_service.resolve_model_preference.call_args_list == checks
+        llm_service.set_model_preference.assert_called_once_with("gpt-6.2-sol", "openai", requested_route)
         llm_service.discover_all_models.assert_not_called()
 
     @pytest.mark.asyncio

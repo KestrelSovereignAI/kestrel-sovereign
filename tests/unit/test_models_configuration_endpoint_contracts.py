@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 
@@ -570,15 +571,21 @@ def test_current_and_set_model_endpoints_share_runtime_preference_contract():
         _restore_app(app, original)
 
 
-def test_set_model_endpoint_refreshes_an_explicit_plan_pin_before_saving():
+@pytest.mark.parametrize("route", ["plan", None])
+def test_set_model_endpoint_refreshes_an_explicit_plan_pin_before_saving(route):
+    from kestrel_sovereign.llm.service import LLMService
+
     service = MagicMock()
-    service.prepare_explicit_plan_pin = AsyncMock()
+    service.providers = [{"name": "openai:plan", "vendor": "openai"}]
+    service._filter_providers_by_selector = LLMService._filter_providers_by_selector
+    service.prepare_explicit_plan_pin = LLMService.prepare_explicit_plan_pin.__get__(service)
+    service.discover_models_for_route = AsyncMock()
     service.get_model_preference.return_value = {
-        "vendor": "openai", "model": "gpt-6.2-sol", "route": "plan",
+        "vendor": "openai", "model": "gpt-6.2-sol", "route": route,
     }
 
     def save(*args):
-        service.prepare_explicit_plan_pin.assert_awaited_once_with("gpt-6.2-sol")
+        service.discover_models_for_route.assert_awaited_once_with("openai", "plan")
 
     service.set_model_preference.side_effect = save
     app, original = _prepare_app(MagicMock(llm_service=service))
@@ -586,12 +593,13 @@ def test_set_model_endpoint_refreshes_an_explicit_plan_pin_before_saving():
         with patch.dict("os.environ", {"KESTREL_API_KEY": "test-key"}):
             with TestClient(app) as client:
                 response = client.post(
-                    "/api/model/set", json={"model": "openai:plan/gpt-6.2-sol"},
+                    "/api/model/set", json={"model": "gpt-6.2-sol", "vendor": "openai", "route": route},
                     headers=_api_headers(),
                 )
         assert response.status_code == 200
-        assert response.json()["full_model"] == "openai:plan/gpt-6.2-sol"
-        service.set_model_preference.assert_called_once_with("gpt-6.2-sol", "openai", "plan")
+        selector = "openai:plan" if route else "openai"
+        assert response.json()["full_model"] == f"{selector}/gpt-6.2-sol"
+        service.set_model_preference.assert_called_once_with("gpt-6.2-sol", "openai", route)
     finally:
         _restore_app(app, original)
 

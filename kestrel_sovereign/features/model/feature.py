@@ -608,8 +608,8 @@ class ModelAgent(Feature):
             # recorded, so a refused switch records no consent to it.
             provenance = tool_write_provenance("set_model")
             with override_writer(provenance):
-                if vendor == "openai" and route == "plan":
-                    await self.llm_service.prepare_explicit_plan_pin(model_name)
+                if vendor == "openai" and route in (None, "plan"):
+                    await self.llm_service.prepare_explicit_plan_pin(model_name, route)
                 self.llm_service.resolve_model_preference(model_name, vendor, route)
 
             # Record agent consent before applying the change

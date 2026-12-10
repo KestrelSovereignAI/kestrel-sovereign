@@ -1313,7 +1313,7 @@ class _CodexAppServer:
         if method == "model/list":
             return {"data": [{"model": "gpt-5.5", "displayName": "GPT-5.5", "hidden": False}], "nextCursor": None}
         if method == "thread/start":
-            return {"thread": {"id": "thr-1"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly"}}
+            return {"thread": {"id": "thr-1"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False}}
         if method == "turn/start":
             return {"turn": {"id": "turn-1"}}
         raise AssertionError(f"unexpected request: {method}")

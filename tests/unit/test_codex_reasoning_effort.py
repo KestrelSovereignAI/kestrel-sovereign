@@ -113,7 +113,7 @@ class _ConfigAwareAppServer:
             return {"data": list(self.models), "nextCursor": None}
         if method == "thread/start":
             self.thread_starts += 1
-            return {"thread": {"id": f"thr-{self.thread_starts}"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly"}}
+            return {"thread": {"id": f"thr-{self.thread_starts}"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False}}
         if method == "turn/start":
             return {"turn": {"id": "turn-1"}}
         raise AssertionError(f"unexpected request: {method}")

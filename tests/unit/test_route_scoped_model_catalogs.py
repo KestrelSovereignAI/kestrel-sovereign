@@ -171,7 +171,8 @@ async def test_plan_only_general_catalog_applies_catalog_visibility(tmp_path, mo
 
 
 @pytest.mark.asyncio
-async def test_plan_auto_exposes_live_model_for_budgeting_without_pinning_it(tmp_path, monkeypatch):
+@pytest.mark.parametrize("override", [None, "openai:plan", "openai:plan/auto"])
+async def test_plan_auto_exposes_live_model_for_budgeting_without_pinning_it(tmp_path, monkeypatch, override):
     from kestrel_sovereign.agent.context_manager import ContextManager, ContextResult
     from kestrel_sovereign.agent import token_counter
     from kestrel_sovereign.llm import model_catalog
@@ -207,19 +208,50 @@ async def test_plan_auto_exposes_live_model_for_budgeting_without_pinning_it(tmp
     manager.build_context_plan = AsyncMock(side_effect=plan)
     manager._commit_and_render_plan = AsyncMock(side_effect=lambda _: ContextResult("", [], 0, {}))
     assert manager.model == "openai:plan/auto"
-    first_turn = await manager.build_context(query="hi", constitution="test", prepare_automatic_plan=True)
+    first_turn = await manager.build_context(
+        query="hi", constitution="test", prepare_turn_model=True, model_override=override,
+    )
     active = svc.get_active_model_selection()
     assert active["is_auto"] and active["model"] == "openai:plan/plan-window-test"
     assert token_counter.TokenCounter(active["model"]).get_context_limit() == 128000
     assert svc.providers[0]["model"] == "auto"
     assert svc.get_active_model_id() == "plan-window-test"
     configured = "later-plan"
-    next_turn = await manager.build_context(query="hi", constitution="test", prepare_automatic_plan=True)
+    next_turn = await manager.build_context(
+        query="hi", constitution="test", prepare_turn_model=True, model_override=override,
+    )
     assert next_turn.budgeted_plan_model == "later-plan"
     assert svc.get_active_model_id() == "later-plan"
     assert svc._resolve_concrete_model(
         None, svc.providers[0], budgeted_plan_model=first_turn.budgeted_plan_model,
     ) == "plan-window-test"
+
+
+@pytest.mark.asyncio
+async def test_local_turn_override_budgets_for_ollama_without_contacting_plan():
+    from kestrel_sovereign.agent.context_manager import ContextManager, ContextResult
+    from tests.utils.process_local_llm_service import process_local_service
+
+    service = process_local_service([
+        {"name": "openai:plan", "vendor": "openai", "route": "plan", "model": "auto"},
+        {"name": "ollama:local", "vendor": "ollama", "route": "local", "model": "local-model"},
+    ])
+    service.discover_models_for_route = AsyncMock()
+    manager = ContextManager.__new__(ContextManager)
+    manager._llm_service = service
+
+    async def plan(**_kwargs):
+        assert manager.model == "ollama/local-model"
+
+    manager.build_context_plan = AsyncMock(side_effect=plan)
+    manager._commit_and_render_plan = AsyncMock(return_value=ContextResult("", [], 0, {}))
+    context = await manager.build_context(
+        query="hi", constitution="test", prepare_turn_model=True, model_override="local-model",
+    )
+
+    assert context.budget_model == "ollama/local-model"
+    assert context.budgeted_plan_model is None
+    service.discover_models_for_route.assert_not_awaited()
 
 
 @pytest.mark.asyncio

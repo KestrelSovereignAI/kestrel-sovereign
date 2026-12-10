@@ -1683,7 +1683,7 @@ class CodexAdapter(LLMAdapter):
             if (
                 not isinstance(sandbox, dict)
                 or sandbox.get("type") != "readOnly"
-                or sandbox.get("networkAccess") is True
+                or sandbox.get("networkAccess") is not False
             ):
                 raise CodexAppServerError(
                     f"Codex thread/start did not apply the read-only sandbox: {sandbox!r}"

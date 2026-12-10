@@ -1374,9 +1374,7 @@ class CodexAppServerClient:
                 handler = self._server_request_handlers.get((method, None))
             refusal = None
             if method == "item/tool/call":
-                refusal = self._thread_protocol_refusals.get(tid) or self._unbound_protocol_refusal
-                if tid is None and refusal is None:
-                    refusal = next(iter(self._thread_protocol_refusals.values()), None)
+                refusal = self._tool_callback_refusal(tid)
                 if refusal is not None:
                     handler = None
             if (
@@ -1508,6 +1506,14 @@ class CodexAppServerClient:
                 self._thread_protocol_refusals[key] = error
                 sink.put_nowait({"__bridge_error__": error})
 
+    def _tool_callback_refusal(self, thread_id: Optional[str]) -> Optional[CodexProtocolRefusal]:
+        if self._server_request_failure is not None:
+            return CodexProtocolRefusal("Codex connection refused further tool callbacks.")
+        refusal = self._thread_protocol_refusals.get(thread_id) or self._unbound_protocol_refusal
+        if thread_id is None and refusal is None:
+            return next(iter(self._thread_protocol_refusals.values()), None)
+        return refusal
+
     async def _handle_server_request(
         self,
         mid: Any,
@@ -1539,6 +1545,12 @@ class CodexAppServerClient:
                 handler = self._server_request_handlers.get((method, tid))
                 if handler is None:
                     handler = self._server_request_handlers.get((method, None))
+            if method == "item/tool/call":
+                # The reader may have latched a refusal while this callback
+                # was queued. Admission ends immediately before handler entry.
+                protocol_refusal = protocol_refusal or self._tool_callback_refusal(tid)
+                if protocol_refusal is not None:
+                    handler = None
             if handler is not None:
                 result = await handler(params)
             elif method == "account/chatgptAuthTokens/refresh":

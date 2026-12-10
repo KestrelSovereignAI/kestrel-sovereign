@@ -156,6 +156,14 @@ async def _run_streaming_tool_turn(hooks: _CapturingHooks, *, native_tool_effect
     from kestrel_sovereign.llm.adapter import LLMResponse, ToolCall
 
     agent = (await _build_streaming_agent(hooks, native_tool_effect_agent=native_tool_effect_agent))
+    build_context = agent.context_manager.build_context
+
+    def budget_context(**kwargs):
+        agent.check_solvency.assert_awaited_once()
+        assert kwargs.get("model_override") == "test-model"
+        return build_context.return_value
+
+    build_context.side_effect = budget_context
 
     async def stream():
         yield _PRE_TOOL_PROSE
@@ -166,7 +174,11 @@ async def _run_streaming_tool_turn(hooks: _CapturingHooks, *, native_tool_effect
         )
 
     agent.llm_service = MagicMock()
-    agent.llm_service.stream_with_tool_detection = lambda **kw: stream()
+    def stream_for_model(**kwargs):
+        assert kwargs["model_override"] == "test-model"
+        return stream()
+
+    agent.llm_service.stream_with_tool_detection = stream_for_model
 
     async def post_tool(*, tool_results=None, **kw):
         if tool_results is not None:
@@ -283,9 +295,18 @@ async def _run_nonstreaming_turn(hooks, monkeypatch, *, initial_response, orches
     agent.llm_service = MagicMock()
     agent.llm_service.generate_with_messages = AsyncMock(return_value=initial_response)
     agent._handle_orchestrator_response = orchestrator
+    build_context = agent.context_manager.build_context
+
+    def budget_context(**kwargs):
+        agent.check_solvency.assert_awaited_once()
+        assert kwargs.get("model_override") == "test-model"
+        return build_context.return_value
+
+    build_context.side_effect = budget_context
     await agent._process_input_traced_locked(
-        "save my color", "test-model", "s-nonstream", None,
+        "save my color", None, "s-nonstream", None,
     )
+    assert agent.llm_service.generate_with_messages.await_args.kwargs["model_override"] == "test-model"
     return hooks.post_response_input
 
 
@@ -350,7 +371,7 @@ class _CodexInlineFailedToolApp:
         if method == "model/list":
             return {"data": [{"model": "gpt-6.2-sol", "hidden": False}], "nextCursor": None}
         if method == "thread/start":
-            return {"thread": {"id": "thr-inline"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly"}}
+            return {"thread": {"id": "thr-inline"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False}}
         if method == "turn/start":
             handler = self.registered.get(("item/tool/call", "thr-inline"))
             assert handler is not None, "tool-call handler missing"

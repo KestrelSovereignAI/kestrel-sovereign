@@ -211,11 +211,12 @@ class ContextResult:
     # persistence uses it to make later fact erasure retract only artifacts
     # that actually depended on the assertion.
     semantic_recall_dependencies: Tuple[Tuple[str, str], ...] = ()
+    budget_model: Optional[str] = None
     budgeted_plan_model: Optional[str] = None
 
 
-_PLAN_MODEL_FOR_BUDGET: ContextVar[Optional[str]] = ContextVar(
-    "kestrel_plan_model_for_budget", default=None,
+_MODEL_FOR_BUDGET: ContextVar[Optional[str]] = ContextVar(
+    "kestrel_model_for_budget", default=None,
 )
 
 
@@ -391,9 +392,9 @@ class ContextManager:
         id, so callers that registered context limits under the bare
         model id continue to work.
         """
-        budgeted_plan_model = _PLAN_MODEL_FOR_BUDGET.get()
-        if budgeted_plan_model:
-            return f"openai:plan/{budgeted_plan_model}"
+        budget_model = _MODEL_FOR_BUDGET.get()
+        if budget_model:
+            return budget_model
         if self._llm_service:
             if hasattr(self._llm_service, "get_active_model_selection"):
                 try:
@@ -446,17 +447,18 @@ class ContextManager:
         anchored_doctrine: Optional["OrderedDict[str, str]"] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         session_id: Optional[str] = None,
-        prepare_automatic_plan: bool = False,
+        prepare_turn_model: bool = False,
+        model_override: Optional[str] = None,
     ) -> ContextResult:
         """Plan, commit, and render the production context for one turn."""
 
-        budgeted_plan_model = None
-        if prepare_automatic_plan:
-            prepare = getattr(self._llm_service, "prepare_automatic_plan_context", None)
+        budget_model = budgeted_plan_model = None
+        if prepare_turn_model:
+            prepare = getattr(self._llm_service, "prepare_turn_context_model", None)
             if inspect.iscoroutinefunction(prepare):
-                budgeted_plan_model = await prepare()
+                budget_model, budgeted_plan_model = await prepare(model_override)
 
-        token = _PLAN_MODEL_FOR_BUDGET.set(budgeted_plan_model)
+        token = _MODEL_FOR_BUDGET.set(budget_model)
         try:
             plan = await self.build_context_plan(
                 query=query,
@@ -476,10 +478,11 @@ class ContextManager:
                 session_id=session_id,
             )
             result = await self._commit_and_render_plan(plan)
+            result.budget_model = budget_model
             result.budgeted_plan_model = budgeted_plan_model
             return result
         finally:
-            _PLAN_MODEL_FOR_BUDGET.reset(token)
+            _MODEL_FOR_BUDGET.reset(token)
 
     async def build_context_plan(
         self,
