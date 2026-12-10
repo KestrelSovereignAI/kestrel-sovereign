@@ -30,6 +30,7 @@ from kestrel_sdk.tools.result import ToolResultStatus
 from kestrel_sovereign import paths
 from kestrel_sovereign.agent.context_builder import ContextBuilder
 from kestrel_sovereign.agent.preturn_state import build_preturn_state_block
+from kestrel_sovereign.agent.prompt_text import error_line
 from kestrel_sovereign.features.bootstrap.feature import BootstrapFeature
 from kestrel_sovereign.features.contribution_runtime import (
     ContextClauseRegistry,
@@ -860,6 +861,25 @@ async def test_an_unreadable_strategy_file_is_reported_without_its_text(tmp_path
     assert text.startswith("Decision index unavailable: strategic memory holds no copy of STRATEGY.yaml it could read")
     assert "\n" not in text
     assert "RAW-LINE" not in text
+
+
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        (
+            'mapping values are not allowed here\n  in "<unicode string>", '
+            "line 2, column 25:\n      - decision: SECRET keep: going\n"
+            "                            ^",
+            "mapping values are not allowed here",
+        ),
+        ("\n  leading blank line\nSECRET", "leading blank line"),
+        ("", ""),
+        (None, ""),
+        ("x" * 50, "x" * 39 + "…"),
+    ],
+)
+def test_an_error_is_shown_as_its_first_line_only(error, expected):
+    assert error_line(error, 40) == expected
 
 
 async def test_an_invalid_configuration_is_reported_in_place_of_the_index(

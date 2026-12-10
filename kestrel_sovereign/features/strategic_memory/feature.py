@@ -40,7 +40,7 @@ from uuid import uuid4
 from kestrel_sdk.tools.base import ToolCategory
 from kestrel_sdk.tools.result import ToolResult
 from kestrel_sovereign.agent.orchestrator_engine import ToolNotRegisteredError
-from kestrel_sovereign.agent.prompt_text import inert_text
+from kestrel_sovereign.agent.prompt_text import error_line, inert_text
 from kestrel_sovereign.execution_custody import is_execution_control_error
 from kestrel_sovereign.features.base import Feature, tool
 from kestrel_sovereign.logging_config import exception_log_summary, exception_frames
@@ -1260,14 +1260,8 @@ class StrategicMemoryFeature(Feature):
                 f'"{inert_text(e, 200, mark_truncation=True)}"'
             )
         if self._disk_digest is None:
-            # Only the error's first line, as inert text: a YAML parse error
-            # goes on to quote the file's own lines under a caret.
-            first_line = (self._load_error or "").strip().splitlines()[:1]
-            why = (
-                f': "{inert_text(first_line[0], 200, mark_truncation=True)}"'
-                if first_line
-                else ""
-            )
+            reason = error_line(self._load_error, 200)
+            why = f': "{reason}"' if reason else ""
             return (
                 f"Decision index unavailable: strategic memory holds no copy of "
                 f"{self.STRATEGY_FILENAME} it could read{why}"

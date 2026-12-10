@@ -694,6 +694,25 @@ async def test_an_unreadable_strategy_file_is_reported_not_hidden(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_an_unreadable_strategy_file_is_reported_without_its_text(tmp_path):
+    """PyYAML's error quotes the line it failed on, under a caret, after its
+    first line. Flattened onto one line, that put the file's own text in
+    the always-on block (#4418 review); only the first line is shown."""
+    feature = await _feature(tmp_path, [_decision("fine at boot")])
+    (tmp_path / "STRATEGY.yaml").write_text(
+        "decisions:\n  - decision: SECRET_PLAN_TEXT keep: going\n",
+        encoding="utf-8",
+    )
+
+    block = await build_operational_state_block(_agent_with(feature))
+
+    assert block is not None
+    assert "could not be read at turn start" in block
+    assert "mapping values are not allowed here" in block
+    assert "SECRET_PLAN_TEXT" not in block
+
+
+@pytest.mark.asyncio
 async def test_a_missing_strategy_file_or_feature_adds_nothing(tmp_path):
     feature = await _feature(tmp_path, [_decision("today")])
     (tmp_path / "STRATEGY.yaml").unlink()

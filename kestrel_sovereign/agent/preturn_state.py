@@ -35,7 +35,7 @@ from google.protobuf.json_format import MessageToDict
 
 from kestrel_sovereign.a2a.lifecycle import task_state_label
 from kestrel_sovereign.a2a.projections import message_text
-from kestrel_sovereign.agent.prompt_text import bounded_lines, inert_text
+from kestrel_sovereign.agent.prompt_text import bounded_lines, error_line, inert_text
 from kestrel_sovereign.features.storage_access import (
     AgentIdentityUnavailable,
     resolve_scoped_agent_did,
@@ -592,7 +592,7 @@ def render_recent_decisions(
     if recent.error:
         return (
             "Strategy decisions: unknown — STRATEGY.yaml could not be read at "
-            f'turn start: "{inert_text(recent.error, 200, mark_truncation=True)}"'
+            f'turn start: "{error_line(recent.error, 200)}"'
         )
     if not recent.decisions:
         return None

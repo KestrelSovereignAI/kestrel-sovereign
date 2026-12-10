@@ -38,6 +38,18 @@ def inert_text(text: Any, max_len: int, *, mark_truncation: bool = False) -> str
     return s[:max_len]
 
 
+def error_line(error: Any, max_len: int) -> str:
+    """An error, from reading a file, as one inert line: its first line only.
+
+    A parse error goes on past its first line to quote the file it failed on:
+    PyYAML prints the offending line under a caret. That is the file's own
+    text, which no prompt section may carry, and :func:`inert_text` alone
+    would only flatten it onto the line. The first line says what went wrong.
+    """
+    lines = str(error or "").strip().splitlines()
+    return inert_text(lines[0] if lines else "", max_len, mark_truncation=True)
+
+
 def bounded_lines(
     head: str,
     entries: Sequence[str],
