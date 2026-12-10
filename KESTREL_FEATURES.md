@@ -968,6 +968,7 @@ Runtime security policy can still deny a discovered tool at call time; static ge
 | `!backup` | `built-in` | `[--tier local|ipfs|filecoin]` | Create a backup |
 | `!promote-backup` | `built-in` | `[--tier ...]` | Save isolated session and backup |
 | `!reanchor-constitution` | `built-in` | `<signed_artifact.json> [expected_hash]` | Re-anchor to current constitution after legitimate update |
+| `!reanchor-doctrine` | `built-in` | `[exact_candidate_hash]` | Inspect or ratify the currently loaded doctrine bundle |
 | `!safe-mode` | `built-in` | `[exit]` | Check or exit safe mode |
 | `!verify-constitution` | `built-in` |  | Verify constitution integrity |
 | `!compact` | `built-in` | `[--keep N]` | Compact session context |
