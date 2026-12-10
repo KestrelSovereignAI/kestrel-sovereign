@@ -312,7 +312,11 @@ async def main():
             failures.append(reporting_failure)
             raise
         finally:
-            await complete_bound_agent_shutdown(agent, hold_context, prior_errors=failures)
+            not_yet_released = await complete_bound_agent_shutdown(
+                agent, hold_context, prior_errors=failures,
+            )
+            if not_yet_released is not None:
+                print(not_yet_released)
 
 
 if __name__ == "__main__":
