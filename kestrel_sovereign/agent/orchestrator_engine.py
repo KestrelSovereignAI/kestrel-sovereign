@@ -1111,7 +1111,8 @@ async def _run_tool_execution(host, operation, *, execution, dispatch_meta,
 
 
 async def _execute_feature_subagent(host, feature, dispatch, arguments, *,
-        selected_generation, execution, dispatch_meta, audit_args, session_id,
+        selected_generation, validate_feature_registration, execution,
+        dispatch_meta, audit_args, session_id,
         adapter, dispatch_start, dispatch_id):
     """Journal a custom dispatcher as one opaque effect.
 
@@ -1135,9 +1136,7 @@ async def _execute_feature_subagent(host, feature, dispatch, arguments, *,
             type(current) is MethodType and type(dispatch) is MethodType
             and current.__self__ is dispatch.__self__
             and current.__func__ is dispatch.__func__))
-        from kestrel_sovereign.agent.tool_registry import _require_original_feature_registration
-
-        _require_original_feature_registration(host, feature, registered=True)
+        validate_feature_registration()
         if not same_dispatch:
             raise ResourceConflict("Original feature dispatcher registration changed")
 
@@ -2568,6 +2567,8 @@ class OrchestratorEngineMixin:
 
         selected_generation = registry_generation(self)
         feature_dispatch = feature.execute_as_subagent
+        from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
+        validate_feature_registration = _capture_tool_feature_registration(self, None, feature)
 
         async def _recorded(row_args, result, *, status=None, error_class=None,
                             error_message=None):
@@ -2759,7 +2760,9 @@ class OrchestratorEngineMixin:
                 result = await _execute_feature_subagent(
                     self, feature, feature_dispatch,
                     dict(task=task, context=context, denied_tools=denied_tools),
-                    selected_generation=selected_generation, execution=execution,
+                    selected_generation=selected_generation,
+                    validate_feature_registration=validate_feature_registration,
+                    execution=execution,
                     dispatch_meta=dispatch_meta, audit_args=effective_args,
                     session_id=session_id, adapter=adapter,
                     dispatch_start=dispatch_start, dispatch_id=call_context.ledger_id)
@@ -3420,6 +3423,8 @@ class OrchestratorEngineMixin:
 
         selected_generation = registry_generation(self)
         feature_dispatch = feature.execute_as_subagent
+        from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
+        validate_feature_registration = _capture_tool_feature_registration(self, None, feature)
         execution = _ToolExecution()
         if dispatch_meta is None:
             dispatch_meta = {}
@@ -3506,7 +3511,9 @@ class OrchestratorEngineMixin:
                     r = await _execute_feature_subagent(
                         self, f, feature_dispatch,
                         dict(task=task, context=context, denied_tools=dt, model_override=em),
-                        selected_generation=selected_generation, execution=execution,
+                        selected_generation=selected_generation,
+                        validate_feature_registration=validate_feature_registration,
+                        execution=execution,
                         dispatch_meta=dispatch_meta, audit_args=effective_args,
                         session_id=session_id,
                         adapter=f"{type(f).__name__}.execute_as_subagent",

@@ -156,6 +156,32 @@ async def test_executing_scheduled_tool_changed_after_claim_is_refused(scheduled
         await runner.stop()
 
 
+async def test_scheduled_tool_cannot_cross_its_feature_reactivation(scheduled_case, monkeypatch):
+    case = scheduled_case
+    original_claim = case.owner.tool_effect_store.claim
+    reactivated = []
+
+    async def claim_then_reactivate_feature(*args, **kwargs):
+        claim = await original_claim(*args, **kwargs)
+        await case.owner._unregister_feature_runtime(case.feature, unload=False)
+        await case.owner._activate_feature_runtime(case.feature)
+        reactivated.append(True)
+        return claim
+
+    monkeypatch.setattr(case.owner.tool_effect_store, 'claim', claim_then_reactivate_feature)
+    runner = SchedulerRunner(case.database, case.owner.did, case.scheduler._lookup_and_run_tool,
+        owner_id='owned-native-reactivated-tool-scheduler')
+    try:
+        await seed_occurrence(case, runner, 'scheduled_file_effect', {})
+        await tick_and_settle(runner)
+        assert reactivated, 'Selected feature was not reactivated after claim'
+        assert not case.witness.exists(), 'An older activation executed the scheduled tool'
+        assert not case.observed
+        assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+    finally:
+        await runner.stop()
+
+
 async def test_scheduled_redelivery_retains_its_identity_across_transport_principals(scheduled_case):
     from kestrel_sovereign.agent.invocation import invocation_scope, request_provenance
     from kestrel_sovereign.auth import CallerContext, caller_context_scope

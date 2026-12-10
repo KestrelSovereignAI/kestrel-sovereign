@@ -19,7 +19,7 @@ Auto-generated file-tree + per-file purpose index. Always-loaded context for the
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
 **Generated:** 2026-12-10
-**Scope:** 4027 tracked files (3089 `.py`, 411 `.md`, 527 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Scope:** 4028 tracked files (3089 `.py`, 412 `.md`, 527 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -2615,6 +2615,7 @@ Repo entry points and standard project files.
 - **docs/releases/v0.66.17.md** — 0.66.17 — Native MCP OAuth scope discovery — The native MCP server publishes the scopes clients can select during setup when every registered client has the same scope profile.
 - **docs/releases/v0.66.18.md** — 0.66.18 — MCP OAuth dynamic client registration — Core accepts a public client ID issued by an MCP authorization server for the original connector setup.
 - **docs/releases/v0.66.19.md** — 0.66.19 — Issuer-specific MCP OAuth callbacks — Dynamically registered MCP clients can receive a callback on a URL specific to their authorization server.
+- **docs/releases/v0.66.20.md** — 0.66.20 — Durable MCP Input recovery — MCP Input checkpoints keep their admitted payload limit across restarts, including when the host lowers its limit.
 - **docs/releases/v0.66.3.md** — 0.66.3 — incremental co-hosted native HTTP — Candidate release notes; publication/deployment and downstream acceptance remain separate gates for [#4016](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/4016).
 - **docs/releases/v0.66.4.md** — 0.66.4: feature installs survive `kestrel update` — - **The host manifest records feature installs and removals** ([#4127](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/4127), [#4148](https://github.com/KestrelSovereignAI/kestrel-sove…
 - **docs/releases/v0.66.5.md** — 0.66.5 — explicitly isolated standalone native bootstrap — Candidate release notes; publication, deployment health and downstream acceptance remain separate gates.
@@ -6543,7 +6544,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_tool_effect_relation.py** — Closed PostgreSQL catalog grammar; native behavior is covered by backend tests.
   - `def catalog()`; `def test_exact_canonical_checks_and_four_builtin_fk_triggers_are_admitted()`; `def test_any_foreign_program_or_constraint_pair_is_refused(collection, index, key, value)`; `def test_missing_or_duplicated_catalog_members_are_refused(collection)`; `def test_check_normalization_keeps_foreign_program_names()`; `def test_literal_spelling_is_part_of_the_closed_enum_program()`
 - **tests/unit/test_tool_effect_scheduled_workflow.py** — Native scheduler occurrence, workflow task, SQL journal and file effects.
-  - `async def scheduled_case(owner, tmp_path)`; `async def seed_occurrence(case, runner, task_name, arguments)`; `async def test_native_scheduled_workflow_admits_its_original_effect_before_dispatch(scheduled_case, lane)`; `async def test_scheduled_redelivery_retains_its_identity_across_transport_principals(scheduled_case)`; `async def test_scheduled_tool_without_an_occurrence_cannot_open_a_journal(scheduled_case)`; `async def test_scheduled_completion_failure_fences_the_original_live_turn(scheduled_case, completion, route, journal)`; `async def test_foreign_scheduled_occurrence_cannot_open_this_agents_journal(scheduled_case)`; `async def test_scheduled_tool_withdrawn_during_original_admission_cannot_execute(scheduled_case, monkeypatch, withdrawal)`; `…`
+  - `async def scheduled_case(owner, tmp_path)`; `async def seed_occurrence(case, runner, task_name, arguments)`; `async def test_native_scheduled_workflow_admits_its_original_effect_before_dispatch(scheduled_case, lane)`; `async def test_unrelated_turn_tool_does_not_revoke_scheduled_effect(scheduled_case, monkeypatch)`; `async def test_executing_scheduled_tool_changed_after_claim_is_refused(scheduled_case, monkeypatch)`; `async def test_scheduled_tool_cannot_cross_its_feature_reactivation(scheduled_case, monkeypatch)`; `async def test_scheduled_redelivery_retains_its_identity_across_transport_principals(scheduled_case)`; `async def test_scheduled_tool_without_an_occurrence_cannot_open_a_journal(scheduled_case)`; `…`
 - **tests/unit/test_tool_effect_signal_provenance.py** — Real dispatcher attempts retain native SQL operation identity.
   - `async def dispatcher_for(owner)`; `async def test_fresh_dispatch_attempt_cannot_replay_original_source_effect(owner, tmp_path)`; `async def test_a2a_working_wake_reuses_input_but_continuation_is_a_new_operation(owner)`; `async def test_lost_effect_result_terminalizes_without_claiming_cursor_ack(owner, tmp_path)`; `async def test_signal_retry_namespace_is_independent_of_an_enclosing_http_caller(owner)`
 - **tests/unit/test_tool_effect_terminal.py** — Fixed native journal close cannot confer ordinary work or close a successor.
