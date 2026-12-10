@@ -619,9 +619,11 @@ restore the prior checkout bytes, restart, and verify the original anchor.
 3. Review the changed doctrine and bootstrap inputs. To authorize those exact
    bytes, send `!reanchor-doctrine <64-character candidate hash>` through the
    same Sovereign-authenticated route. A missing or unreadable checkout
-   doctrine file, a missing previously anchored extra file, invalid UTF-8, a
-   navigation page in the archived Constitution slot, a missing existing
-   anchor, a different hash, or a failed compare-and-swap refuses the write.
+   doctrine file, a missing previously anchored extra or bootstrap input,
+   invalid UTF-8, a navigation page in the archived Constitution slot, a
+   missing existing anchor, a different hash, or a failed compare-and-swap
+   refuses the write. Repair a failed bootstrap load and reload it before
+   requesting a new candidate.
 4. Send `!reanchor-doctrine` again: anchored and candidate hashes must match.
    Check the next full-doctrine signal for success and the host log for any
    new `doctrine_bundle_drift`. Repeat for every agent; one agent's receipt

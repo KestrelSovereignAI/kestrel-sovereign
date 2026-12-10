@@ -20,6 +20,7 @@ from kestrel_sovereign.agent.doctrine_bundle import (
 from kestrel_sovereign.agent.constitution import ConstitutionMixin
 from kestrel_sovereign.auth import CallerContext
 from kestrel_sovereign.command_handler import CommandHandler
+from kestrel_sovereign.features.bootstrap.loader import BootstrapLoader
 from kestrel_sovereign.storage import AsyncStorage
 from kestrel_sovereign.storage.async_graph_store import GraphNode
 from kestrel_sdk.signals import Status
@@ -225,7 +226,7 @@ async def test_reanchor_refuses_doctrine_that_cannot_enter_prompts(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("wrapper_slot", ["archive", "legacy"])
+@pytest.mark.parametrize("wrapper_slot", ["archive", "legacy", "archive-edited"])
 async def test_reanchor_refuses_navigation_page_in_place_of_archived_constitution(
     tmp_path, wrapper_slot,
 ):
@@ -246,9 +247,10 @@ async def test_reanchor_refuses_navigation_page_in_place_of_archived_constitutio
         else:
             bookmark = archive
         bookmark.parent.mkdir(parents=True, exist_ok=True)
-        bookmark.write_bytes(
-            (Path(__file__).resolve().parents[2] / "docs/principles/KESTREL_CONSTITUTION.md").read_bytes()
-        )
+        wrapper = (
+            Path(__file__).resolve().parents[2] / "docs/principles/KESTREL_CONSTITUTION.md"
+        ).read_bytes()
+        bookmark.write_bytes(wrapper + (b"\n" if wrapper_slot == "archive-edited" else b""))
         preview = await CommandHandler(agent).handle(
             "!reanchor-doctrine", caller=CallerContext.sovereign(),
         )
@@ -257,7 +259,10 @@ async def test_reanchor_refuses_navigation_page_in_place_of_archived_constitutio
 
 
 @pytest.mark.asyncio
-async def test_reanchor_refuses_missing_previously_anchored_extra(tmp_path):
+@pytest.mark.parametrize("move_checkout", [False, True])
+async def test_reanchor_refuses_missing_previously_anchored_extra(
+    tmp_path, move_checkout,
+):
     root = tmp_path / "checkout"
     _checkout(root)
     extra = root / "operator" / "EXTRA.md"
@@ -273,6 +278,12 @@ async def test_reanchor_refuses_missing_previously_anchored_extra(tmp_path):
             agent, project_root=root, bootstrap_files=OrderedDict(),
         )
         assert str(extra) in (await storage.get_node(DID)).properties["doctrine_bundle_files"]
+        if move_checkout:
+            moved = tmp_path / "moved-checkout"
+            root.rename(moved)
+            root = moved
+            extra = root / "operator" / "EXTRA.md"
+            agent._resolve_project_root_for_doctrine.return_value = root
         extra.unlink()
         preview = await CommandHandler(agent).handle(
             "!reanchor-doctrine", caller=CallerContext.sovereign(),
@@ -288,6 +299,51 @@ async def test_reanchor_refuses_missing_previously_anchored_extra(tmp_path):
             await reanchor_doctrine_bundle(
                 agent, project_root=root, bootstrap_files=OrderedDict(),
                 expected_hash=permissive.hash, authorization="test",
+            )
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
+async def test_reanchor_refuses_previously_anchored_bootstrap_after_failed_reload(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    tools_file = data_dir / "TOOLS.md"
+    tools_file.write_text("Tool instructions\n")
+    loader = BootstrapLoader(agent_data_path=str(data_dir), file_order=["TOOLS.md"])
+
+    class LiveBuilder:
+        _bootstrap_loader = loader
+
+        @property
+        def _bootstrap_files(self):
+            return loader.load()
+
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = LiveBuilder()
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(loader.load()),
+        )
+        assert "TOOLS.md" in (await storage.get_node(DID)).properties["doctrine_bundle_files"]
+        tools_file.write_bytes(b"\xff\xfe")
+        assert "TOOLS.md" not in loader.reload()
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "Previously anchored bootstrap input did not load: TOOLS.md" in preview
+        reduced = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root),
+            bootstrap_files=OrderedDict(loader.load()),
+        )
+        with pytest.raises(DoctrineBundleError, match="Previously anchored bootstrap input did not load"):
+            await reanchor_doctrine_bundle(
+                agent, project_root=root, bootstrap_files=OrderedDict(loader.load()),
+                expected_hash=reduced.hash, authorization="test",
             )
         assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
 

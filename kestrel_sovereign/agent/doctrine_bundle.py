@@ -221,6 +221,7 @@ def compute_ratifiable_doctrine_bundle(
     extra_paths: Optional[List[str]],
     bootstrap_files: OrderedDict[str, str],
     previously_anchored_files: Optional[List[str]] = None,
+    configured_bootstrap_names: Optional[List[str]] = None,
 ) -> DoctrineBundleSnapshot:
     """Measure a candidate only when all required inputs can enter prompts.
 
@@ -236,6 +237,28 @@ def compute_ratifiable_doctrine_bundle(
     ):
         raise DoctrineBundleError("Previously anchored doctrine file list is unreadable")
     previously_anchored = set(previously_anchored_files or [])
+    loaded_bootstrap = set(bootstrap_files)
+    configured_bootstrap = (
+        set(configured_bootstrap_names)
+        if configured_bootstrap_names is not None else None
+    )
+    missing_bootstrap = [
+        name for name in previously_anchored
+        if not Path(name).is_absolute()
+        and name not in loaded_bootstrap
+        and (configured_bootstrap is None or name in configured_bootstrap)
+    ]
+    if missing_bootstrap:
+        raise DoctrineBundleError(
+            "Previously anchored bootstrap input did not load: "
+            + ", ".join(sorted(missing_bootstrap))
+        )
+    previous_root = None
+    previous_list = previously_anchored_files or []
+    if len(previous_list) >= len(DEFAULT_ANCHORED_PATHS):
+        previous_agents = Path(previous_list[len(DEFAULT_ANCHORED_PATHS) - 1])
+        if previous_agents.name == "AGENTS.md" and previous_agents.is_absolute():
+            previous_root = previous_agents.parent
     contents: List[Tuple[Path, bytes]] = []
     for position, path in enumerate(paths):
         try:
@@ -245,7 +268,15 @@ def compute_ratifiable_doctrine_bundle(
                 raise DoctrineBundleError(
                     f"Required checkout doctrine file is missing: {path}"
                 ) from exc
-            if str(path) in previously_anchored:
+            rel = Path((extra_paths or [])[position - len(DEFAULT_ANCHORED_PATHS)])
+            old_path = rel if rel.is_absolute() else (
+                previous_root / rel if previous_root is not None else None
+            )
+            if old_path is None and previously_anchored:
+                raise DoctrineBundleError(
+                    f"Cannot reconcile missing configured doctrine file with prior receipt: {path}"
+                ) from exc
+            if old_path is not None and str(old_path) in previously_anchored:
                 raise DoctrineBundleError(
                     f"Previously anchored doctrine file is missing: {path}"
                 ) from exc
@@ -256,7 +287,11 @@ def compute_ratifiable_doctrine_bundle(
             ) from exc
         if (
             position == 0
-            and hashlib.sha256(content).hexdigest() in LEGACY_READER_WRAPPER_SHA256_FORMS
+            and (
+                hashlib.sha256(content).hexdigest() in LEGACY_READER_WRAPPER_SHA256_FORMS
+                or b"This bookmark formerly displayed" in content
+                or (b"status: superseded" in content[:2048] and b"canonical: false" in content[:2048])
+            )
         ):
             raise DoctrineBundleError(
                 "Archived first-edition Constitution is missing; the legacy "
@@ -271,6 +306,13 @@ def compute_ratifiable_doctrine_bundle(
         contents.append((path, content))
 
     return _hash_doctrine_contents(contents, bootstrap_files)
+
+
+def configured_bootstrap_names_for_reanchor(agent: Any) -> Optional[List[str]]:
+    """Return the runtime loader's configured names when it is available."""
+    builder = getattr(agent, "context_builder", None)
+    loader = getattr(builder, "_bootstrap_loader", None)
+    return loader.file_order if loader is not None else None
 
 
 def validate_doctrine_injection_names(paths: List[Path]) -> None:
@@ -644,6 +686,7 @@ async def reanchor_doctrine_bundle(
         project_root=project_root, extra_paths=extra_paths,
         bootstrap_files=bootstrap_files,
         previously_anchored_files=agent_node.properties.get(PROP_BUNDLE_FILES),
+        configured_bootstrap_names=configured_bootstrap_names_for_reanchor(agent),
     )
 
     if not snapshot.hash.startswith(expected_hash):
