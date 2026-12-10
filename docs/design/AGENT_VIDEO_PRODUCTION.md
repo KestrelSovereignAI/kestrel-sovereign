@@ -19,7 +19,8 @@ video were checked.
 | Export of a specific Scarlet timeline revision | Scarlet local render API |
 | Visual review of every exported scene | Kestrel Eye, through `demos/demo_video.py review` |
 | Private review upload | `demos/demo_video.py upload-private` |
-| Episode lineage, artifact custody and release gate | Proposed Kestrel video production feature |
+| Run identity, stage attempts, recovery, and authorized artifact records | Kestrel Workflows host service `workflows.runs` |
+| Episode lineage, editor integration and review criteria | Proposed Kestrel video production feature |
 
 Scarlet's installed `scarlet-engine mcp` answered a read-only MCP probe on
 2026-12-10 and listed 85 tools, including `media_import`, `timeline_propose`,
@@ -38,19 +39,19 @@ needs to revise and review the walkthrough's narration.
 
 ## Boundary
 
-Extend `kestrel-feature-mcp` with **generic local stdio MCP server support**.
-That package manages public HTTPS endpoints, Docker gateway and container servers. The new
-transport should supervise an approved local executable, mount its advertised
-tools through the existing dynamic tool registry, and unmount them on exit.
-The command, working directory, environment and accessible paths must be
-operator configured. A transient child failure must not become a successful
-tool result. This is a transport change, not Scarlet-specific editing code.
+The local stdio support in `kestrel-feature-mcp` supervises an approved
+executable and mounts its allowed tools through the existing dynamic tool
+registry. The host profile specifies the command, working directory, and
+environment. The editor's own permissions and the deployment's process
+boundary control filesystem access. If a tool loses its response after
+dispatch, Kestrel retains the unknown outcome and refuses an automatic replay.
 
-Add a separate `kestrel-feature-video-production` package only for the
-workflow Kestrel owns: episode and revision identity, artifact references,
-approval state, and verification receipts. It should invoke Flight, Scarlet,
-Eye and the existing uploader through their public interfaces. It should not
-implement another timeline, another audio pacer, or a second renderer.
+Add a video workflow producer that owns episode and revision identity,
+the editor integration, and the stage inputs and results. Use the existing
+Workflows host service for durable runs, attempts, and authorized artifact
+records. Follow the Flight + Eye composition for service discovery and
+artifact custody. Keep the existing Flight, Scarlet, Eye, and upload
+interfaces as the stage executors.
 
 The Kestrel agent gives the editing agent an episode brief, source media,
 scene order, narration, visual and audio acceptance criteria, and a bounded
@@ -113,9 +114,9 @@ source revision; a new edit creates a new revision and new receipt.
 3. Configure Scarlet's hearing helper and use the current eldercare cut as
    the audio acceptance case. An edit is successful only if a listener judges
    the scene joins and ending natural.
-4. Define the episode contract and receipt gate in the video feature. Then
-   recapture the eldercare walkthrough as real screen video and iterate on a
-   Private review copy.
+4. Register video stages with the Workflows host and reuse the existing
+   receipt gate. Use the eldercare walkthrough as the first production case
+   and iterate on a Private review copy.
 
 ## Licensing and distribution
 
