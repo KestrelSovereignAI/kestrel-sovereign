@@ -236,6 +236,32 @@ def _deadline_warnings(caplog) -> List[str]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_api_sibling", [False, True])
+async def test_silent_plan_catalog_gets_one_discovery_deadline(with_api_sibling):
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
+    plan = _Vendor("openai", silent=(CHAT,))
+    adapter = CodexAdapter()
+    adapter.list_models = plan.list_models
+    api = _Vendor("openai")
+    service = _service(api) if with_api_sibling else _service()
+    plan_route = _route(plan)
+    plan_route.update(name="openai:plan", route="plan", adapter=adapter, capabilities={})
+    service.providers.append(plan_route)
+    service.reconcile_embedding_capabilities = AsyncMock()
+    service.reconcile_decision_capabilities = AsyncMock()
+
+    models, elapsed = await _with_one_deadline(
+        service.discover_all_models(use_cache=False), plan
+    )
+
+    assert elapsed == pytest.approx(DEADLINE)
+    assert plan.calls[CHAT] == plan.cancelled[CHAT] == 1
+    assert service._route_catalogs == {"openai:plan": []}
+    assert [model.id for model in models] == (["openai-chat"] if with_api_sibling else [])
+
+
+@pytest.mark.asyncio
 async def test_a_silent_chat_catalog_is_the_vendors_failure_and_not_asked_again(caplog):
     caplog.set_level(logging.WARNING, logger=DISCOVERY_LOGGER)
     silent, answering = _Vendor("silent", silent={CHAT}), _Vendor("answering")

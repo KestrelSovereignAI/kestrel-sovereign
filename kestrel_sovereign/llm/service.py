@@ -2780,6 +2780,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
 
         # First pass: route's own default, and route-scoped catalogs.
         scoped_missed = 0  # matched routes that are scoped, populated, and missed
+        cold_plan_catalog = False
         for provider in matching:
             if provider.get("model") == model:
                 return  # the route's own configured default is always serveable
@@ -2788,10 +2789,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                 scoped = route_catalogs[route_key]
                 if not scoped:
                     if route_key == "openai:plan":
-                        raise ValueError(
-                            "Cannot set an openai:plan model before its live Codex "
-                            "catalog is loaded. Run model discovery, then retry."
-                        )
+                        cold_plan_catalog = True
+                        scoped_missed += 1
+                        continue
                     return  # empty/unbuilt route catalog → unknown, permit
                 if any(getattr(m, "id", None) == model for m in scoped):
                     return  # served by this route's own scoped catalog
@@ -2801,6 +2801,11 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         # none served the model, the route itself has proven the mandate
         # invalid — reject regardless of the (possibly empty) vendor cache.
         if matching and scoped_missed == len(matching):
+            if cold_plan_catalog:
+                raise ValueError(
+                    "Cannot set an openai:plan model before its live Codex "
+                    "catalog is loaded. List models for openai:plan, then retry."
+                )
             raise ValueError(
                 f"Cannot set model '{model}' on '{selector}': it is not served "
                 f"by that route's catalog. Use list_models to discover valid "

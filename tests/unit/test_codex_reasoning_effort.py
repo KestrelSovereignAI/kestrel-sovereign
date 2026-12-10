@@ -648,21 +648,18 @@ class TestFullTurnSettingsFreeze:
 
         from kestrel_sovereign.llm import codex_adapter as codex_adapter_module
 
-        real_await_or_cancelled = codex_adapter_module.await_or_cancelled
+        real_acquire_thread_turn_lock = codex_adapter_module._acquire_thread_turn_lock
         lock_acquires = 0
 
-        async def acquire_then_invalidate(awaitable, cancel_token, *, abandoned_result_cleanup=None):
+        async def acquire_then_invalidate(lock, cancel_token):
             nonlocal lock_acquires
-            result = await real_await_or_cancelled(
-                awaitable, cancel_token, abandoned_result_cleanup=abandoned_result_cleanup,
-            )
+            await real_acquire_thread_turn_lock(lock, cancel_token)
             lock_acquires += 1
             if lock_acquires == 1:
                 # Force the same-session poisoned-thread re-resolution path
                 # after the first lock is acquired and after model/list has
                 # refreshed the disk cache.
                 adapter._session_threads.pop("stale-cache-refresh", None)
-            return result
 
         with (
             patch.object(
@@ -672,7 +669,7 @@ class TestFullTurnSettingsFreeze:
             ),
             patch.object(
                 codex_adapter_module,
-                "await_or_cancelled",
+                "_acquire_thread_turn_lock",
                 side_effect=acquire_then_invalidate,
             ),
         ):

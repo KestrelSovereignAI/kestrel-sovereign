@@ -1250,6 +1250,15 @@ class CodexAppServerClient:
             handler = self._server_request_handlers.get((method, tid))
             if handler is None:
                 handler = self._server_request_handlers.get((method, None))
+            refusal = None
+            if (
+                handler is None
+                and method not in _DEFAULT_APPROVAL_REPLIES
+                and method not in ("account/chatgptAuthTokens/refresh", "item/tool/call")
+            ):
+                # Publish before the reader dispatches any following
+                # turn/completed frame. The request task owns the audit and reply.
+                refusal = self._publish_protocol_refusal(method, tid)
             callback_scope = getattr(handler, "_codex_native_callback_scope", None)
             active_tasks = getattr(handler, "_codex_active_tasks", None)
             caller_scopes = getattr(handler, "_codex_caller_scopes", ())
@@ -1284,7 +1293,8 @@ class CodexAppServerClient:
                 if opening is not None:
                     raise opening
                 await self._handle_server_request(mid, method, params,
-                    selected_handler=handler, handler_selected=True)
+                    selected_handler=handler, handler_selected=True,
+                    protocol_refusal=refusal)
 
             try:
                 if callback_scope is not None:
@@ -1323,6 +1333,21 @@ class CodexAppServerClient:
             for q in list(self._turn_sinks.values()):
                 q.put_nowait(msg)
 
+    def _publish_protocol_refusal(self, method: str, thread_id: Optional[str]) -> CodexProtocolRefusal:
+        error = CodexProtocolRefusal(
+            f"codex app-server requested unsupported server method {method!r}; "
+            "failing openai:plan before any unreviewed action."
+        )
+        logger.error("codex protocol refusal: %s", error)
+        sinks = (
+            (self._turn_sinks.get(thread_id),) if thread_id is not None
+            else tuple(self._turn_sinks.values())
+        )
+        for sink in sinks:
+            if sink is not None:
+                sink.put_nowait({"__bridge_error__": error})
+        return error
+
     async def _handle_server_request(
         self,
         mid: Any,
@@ -1332,6 +1357,7 @@ class CodexAppServerClient:
         cancellation_token: Optional[AuthCancellationToken] = None,
         selected_handler: Optional[ServerRequestHandler] = None,
         handler_selected: bool = False,
+        protocol_refusal: Optional[CodexProtocolRefusal] = None,
     ) -> None:
         tid = (params or {}).get("threadId")
         if cancellation_token is None:
@@ -1426,25 +1452,16 @@ class CodexAppServerClient:
                     "success": False,
                 }
             else:
-                error = CodexProtocolRefusal(
-                    f"codex app-server requested unsupported server method {method!r}; "
-                    "failing openai:plan before any unreviewed action."
-                )
-                logger.error("codex protocol refusal: %s", error)
-                await self._record_default_decline(
-                    method, params or {}, reason="unknown_server_request"
-                )
-                self._send({
-                    "id": mid,
-                    "error": {"code": -32601, "message": str(error)},
-                })
-                sinks = (
-                    (self._turn_sinks.get(tid),) if tid is not None
-                    else tuple(self._turn_sinks.values())
-                )
-                for sink in sinks:
-                    if sink is not None:
-                        sink.put_nowait({"__bridge_error__": error})
+                error = protocol_refusal or self._publish_protocol_refusal(method, tid)
+                try:
+                    self._send({
+                        "id": mid,
+                        "error": {"code": -32601, "message": str(error)},
+                    })
+                finally:
+                    await self._record_default_decline(
+                        method, params or {}, reason="unknown_server_request"
+                    )
                 return
             reply_ready = True
             self._send({"id": mid, "result": result})

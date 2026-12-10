@@ -411,6 +411,31 @@ class TestServerRequestHandlerRegistration:
         assert isinstance(sink.get_nowait()["__bridge_error__"], CodexAppServerError)
 
     @pytest.mark.asyncio
+    async def test_unknown_request_is_latched_before_completion_and_audit(self, monkeypatch):
+        import asyncio
+
+        c = self._client()
+        sink = c.open_turn_sink("thread")
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def record(*args, **kwargs):
+            entered.set()
+            await release.wait()
+
+        monkeypatch.setattr(c, "_record_default_decline", record)
+        c._dispatch({"id": 31, "method": "unknown/native", "params": {"threadId": "thread"}})
+        c._dispatch({"method": "turn/completed", "params": {"threadId": "thread"}})
+        tasks = tuple(c._server_request_tasks)
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            with pytest.raises(CodexAppServerError, match="unsupported server method"):
+                await anext(c.iter_turn_events(sink, thread_id="thread"))
+        finally:
+            release.set()
+            await asyncio.gather(*tasks)
+        assert c._sent[0]["error"]["code"] == -32601
+
+    @pytest.mark.asyncio
     async def test_handler_exception_becomes_error_response(self):
         c = self._client()
 

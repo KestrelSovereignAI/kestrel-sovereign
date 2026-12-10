@@ -289,6 +289,38 @@ class TestExplicitMandateValidation:
                 svc.set_model_preference("gpt-5-anything", vendor="openai", route="plan")
         assert svc.get_model_preference()["model"] is None
 
+    @pytest.mark.asyncio
+    async def test_warm_vendor_cache_does_not_block_live_plan_selection(self):
+        from unittest.mock import AsyncMock
+
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+        from kestrel_sovereign.llm.model_cache import get_shared_model_cache
+
+        svc = _make_service()
+        adapter = CodexAdapter()
+        adapter.list_models = AsyncMock(return_value=[_mk_model("gpt-6.2-sol", "openai")])
+        plan = _route("openai:plan", "openai", "plan")
+        plan.update(adapter=adapter, model="auto")
+        svc.providers = [plan]
+        get_shared_model_cache().set([_mk_model("gpt-5-mini", "openai")])
+
+        models = await svc.discover_models_for_route("openai", "plan")
+        assert [model.id for model in models] == ["gpt-6.2-sol"]
+        adapter.list_models.assert_awaited_once()
+        svc.set_model_preference("gpt-6.2-sol", vendor="openai", route="plan")
+        assert svc.get_model_preference()["model"] == "gpt-6.2-sol"
+        with pytest.raises(ValueError, match="route's catalog"):
+            svc.set_model_preference("gpt-5-mini", vendor="openai", route="plan")
+
+    def test_cold_plan_catalog_does_not_block_a_vendor_wide_api_pin(self):
+        svc = _make_service()
+        svc.providers = [_route("openai:plan", "openai", "plan"), _route("openai:api", "openai", "api")]
+        svc._route_catalogs = {"openai:plan": []}
+        cache = _cached([_mk_model("gpt-5-mini", "openai")])
+        with patch("kestrel_sovereign.llm.model_cache.get_shared_model_cache", return_value=cache):
+            svc.set_model_preference("gpt-5-mini", vendor="openai")
+        assert svc.get_model_preference()["model"] == "gpt-5-mini"
+
     def test_populated_route_catalog_rejects_even_when_vendor_cache_empty(self):
         """Regression (codex P2): a POPULATED route-scoped catalog that proves
         the model unservable must reject BEFORE the vendor-cache fallback —

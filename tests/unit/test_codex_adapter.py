@@ -113,6 +113,45 @@ class TestOpenAIPlanListModels:
         methods = [method for method, _ in adapter._client.requests]
         assert methods.index("model/list") < methods.index("config/read")
 
+    @pytest.mark.asyncio
+    async def test_stop_during_model_list_prevents_thread_start(self):
+        import asyncio
+
+        adapter = _adapter_with(_TEXT_TURN)
+        app = adapter._client
+        request = app.request
+        catalog_reached = asyncio.Event()
+        catalog_retired = asyncio.Event()
+        cancelled = False
+
+        async def stalled_request(method, params=None, *, timeout=120):
+            if method == "model/list":
+                catalog_reached.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    catalog_retired.set()
+            return await request(method, params, timeout=timeout)
+
+        app.request = stalled_request
+        task = asyncio.create_task(adapter.get_response(
+            client=None, model="gpt-5.5",
+            messages=[{"role": "user", "content": "hi"}],
+            session_id="stop-during-catalog",
+            cancel_token=lambda: cancelled,
+        ))
+        try:
+            await asyncio.wait_for(catalog_reached.wait(), 2)
+            cancelled = True
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2)
+            assert catalog_retired.is_set()
+            assert not any(method in ("config/read", "thread/start") for method, _ in app.requests)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
 
 class TestEffectiveModelParam:
     """Choke-point: whatever upstream resolution picks, codex never receives a
@@ -987,11 +1026,19 @@ class TestAdapterTextPath:
             assert a._model_supports_inline_system("gpt-5.4") is True
 
     @pytest.mark.asyncio
-    async def test_auto_model_declines_inline_keeps_no_collaboration_mode(self):
-        # keep_trailing_system with an ``auto`` model: no nameable slug for
-        # settings.model, so collaborationMode is omitted rather than sent
-        # with a null model (which codex rejects).
+    async def test_auto_model_delivers_inline_with_live_default(self):
         a = _adapter_with(_TEXT_TURN)
+        request = a._client.request
+
+        async def request_with_default(method, params=None, *, timeout=120):
+            result = await request(method, params, timeout=timeout)
+            if method == "model/list":
+                result["data"][0]["isDefault"] = True
+            return result
+
+        a._client.request = request_with_default
+        await a._refresh_codex_models(a._client)
+        assert a._model_supports_inline_system("auto")
         await a.get_response(
             client="ignored", model="auto",
             messages=[
@@ -1006,7 +1053,11 @@ class TestAdapterTextPath:
             params for method, params in a._client.requests
             if method == "turn/start"
         ][0]
-        assert "collaborationMode" not in turn_params
+        assert "model" not in turn_params
+        assert turn_params["collaborationMode"]["settings"]["model"] == "gpt-5.5"
+        assert turn_params["collaborationMode"]["settings"]["developer_instructions"] == (
+            "Operator context: changed."
+        )
 
     @pytest.mark.asyncio
     async def test_no_collaboration_mode_on_ordinary_turn(self):

@@ -1438,7 +1438,7 @@ class CodexAdapter(LLMAdapter):
             )
 
         model_param = self._effective_model_param(model)
-        selected_model = model_param or configured_model
+        selected_model = model_param or configured_model or self._codex_default_model()
         configured_effort = effective_config.get("model_reasoning_effort")
         reasoning_effort: Optional[str] = None
         if configured_effort is not None:
@@ -2850,7 +2850,8 @@ class CodexAdapter(LLMAdapter):
         app = self._app_server()
         raise_if_cancelled(cancel_token)
         await app.ensure_started()
-        await self._refresh_codex_models(app)
+        await await_or_cancelled(self._refresh_codex_models(app), cancel_token)
+        raise_if_cancelled(cancel_token)
         instructions, input_messages, turn_developer_instructions = (
             _extract_instructions_and_input(
                 messages, keep_trailing_system=keep_trailing_system,
@@ -2888,6 +2889,11 @@ class CodexAdapter(LLMAdapter):
                 "generate_with_messages / stream_with_tool_detection."
             )
         turn_settings = await self._resolve_codex_turn_settings(app, model)
+        if turn_developer_instructions and not turn_settings.selected_model:
+            raise CodexAppServerError(
+                "Codex cannot deliver inline operator instructions without a live model identifier."
+            )
+        raise_if_cancelled(cancel_token)
         thread_id, fresh = await self._ensure_thread(
             app,
             session_id,
@@ -3034,16 +3040,13 @@ class CodexAdapter(LLMAdapter):
             # preset (applied only when ``developer_instructions`` is null).
             # Mirrors kestrel-claw's ``collaborationMode`` turn param, whose
             # ``settings`` codex validates as ``{model, reasoning_effort,
-            # developer_instructions}`` — ``model`` is required, so we can
-            # only ride this channel when the turn has a concrete serveable
-            # model (``auto`` → subscription default carries no slug we can
-            # name). Without one, the signal stays the user-visible fallback
-            # notice the producer already prepared.
-            if turn_developer_instructions and m_for_turn:
+            # developer_instructions}``. Use the frozen selection, including
+            # the live catalog default when the route is configured as auto.
+            if turn_developer_instructions:
                 turn_params["collaborationMode"] = {
                     "mode": "default",
                     "settings": {
-                        "model": m_for_turn,
+                        "model": turn_settings.selected_model,
                         # collaborationMode takes precedence over top-level
                         # ``effort`` when present, so it must carry the same
                         # normalized value rather than restoring the ambient
@@ -3052,17 +3055,6 @@ class CodexAdapter(LLMAdapter):
                         "developer_instructions": turn_developer_instructions,
                     },
                 }
-            elif turn_developer_instructions:
-                # Defensive: the producer gates inline delivery on
-                # ``_model_supports_inline_system`` (concrete serveable model)
-                # before peeling the trailing system turn, so this branch
-                # should be unreachable. Log loudly rather than silently drop
-                # trusted operator context if the gate is ever bypassed.
-                logger.warning(
-                    "codex: operator signal peeled for inline delivery but the "
-                    "turn has no nameable model for collaborationMode.settings; "
-                    "signal not delivered this turn (model=%r).", model,
-                )
             from kestrel_sovereign.execution_custody import require_execution_work
             require_execution_work()
             async with callback_scope.wait():
@@ -3850,22 +3842,29 @@ class CodexAdapter(LLMAdapter):
             )
         return m
 
+    def _codex_default_model(self) -> Optional[str]:
+        for row in self._live_model_rows:
+            if row.get("isDefault") is True:
+                slug = row.get("model") or row.get("id")
+                if isinstance(slug, str) and slug:
+                    return slug
+        return None
+
     def _model_supports_inline_system(self, model: Optional[str]) -> bool:
         """Whether an inline operator signal can ride this turn's model.
 
         Inline delivery uses the per-turn
         ``collaborationMode.settings.developer_instructions`` channel, and
         codex validates ``settings`` with a required ``model`` field. An
-        ``auto``/``default`` route — or a model this account's codex cannot
-        serve — carries no nameable slug to put there, so those turns must
-        fall back to the user-visible ``<operator_notice>``. The operator-
+        ``auto``/``default`` route uses the current catalog's default if known.
+        Turns with no nameable model use the user-visible notice. The operator-
         signal producer consults this (``supports_inline_system_for_next_route``)
         to decide delivery *before* peeling the trailing system turn, so a
         signal is never silently dropped. Mirrors the Anthropic adapter's
         model-gated ``_model_supports_inline_system``.
         """
         try:
-            return self._effective_model_param(model) is not None
+            return (self._effective_model_param(model) or self._codex_default_model()) is not None
         except CodexAppServerError:
             return False
 

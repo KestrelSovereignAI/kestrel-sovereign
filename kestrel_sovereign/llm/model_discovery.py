@@ -504,6 +504,7 @@ class ModelDiscoveryMixin:
             async def _return_cached(snapshot: ModelCatalogSnapshot) -> List[ModelInfo]:
                 logger.debug("Using shared model cache")
                 cached_models = list(snapshot.models)
+                await self._build_route_catalogs(only_missing=True)
                 # Resolve THIS instance's ``model="auto"`` routes against the
                 # cached models before returning. A route registered after the
                 # cache was populated (e.g. an OpenRouter bootstrap route minted
@@ -583,13 +584,13 @@ class ModelDiscoveryMixin:
         # Discovery runs PER VENDOR, not per route. A vendor may have multiple
         # routes (anthropic:api + anthropic:plan); they share the catalog, so
         # we pick the first route per vendor whose adapter can list models.
-        discovery_vendors: List[str] = []
+        discovery_routes = self._select_discovery_routes()
+        discovered_by_route: dict[str, list[ModelInfo]] = {}
         discovery_tasks = []
         # Opened before any vendor's discovery is scheduled, so every one runs
         # in this pass's context however its task is created.
         with collect_discovery_outcomes() as discovery_outcomes:
-            for vendor, route in self._select_discovery_routes():
-                discovery_vendors.append(vendor)
+            for vendor, route in discovery_routes:
                 discovery_tasks.append(
                     lambda vendor=vendor, route=route: self._discover_vendor_catalog(vendor, route)
                 )
@@ -599,7 +600,10 @@ class ModelDiscoveryMixin:
             # Zip vendors back onto results (#3190): ``gather`` returns a bare
             # list, so the previous loop could neither name the failing vendor
             # in its warning nor record the outcome against it.
-            for vendor, result in zip(discovery_vendors, results):
+            for (vendor, route), result in zip(discovery_routes, results):
+                route_key = route.get("name")
+                if route_key:
+                    discovered_by_route[route_key] = result if isinstance(result, list) else []
                 if isinstance(result, BaseException):
                     logger.warning("%s: vendor discovery failed: %s", vendor, result)
                     self._note_discovery_outcome(vendor, result)
@@ -673,11 +677,9 @@ class ModelDiscoveryMixin:
         from kestrel_sovereign.agent.token_counter import register_discovered_limits
         register_discovered_limits(all_models)
 
-        # Build per-route catalogs for routes whose adapter exposes its OWN
-        # serveable set (e.g. openai:plan via codex's models_cache.json),
-        # distinct from the vendor's shared discovery. Must precede
-        # auto-resolution so those routes resolve against their own catalog.
-        await self._build_route_catalogs()
+        # Publish the separate live route catalogs and reuse any list already
+        # obtained by the vendor probe on the same route.
+        await self._build_route_catalogs(discovered_by_route)
 
         # Auto-resolve providers with model="auto" to the first discovered chat model
         self._resolve_auto_providers(all_models)
@@ -728,7 +730,7 @@ class ModelDiscoveryMixin:
             vendor: discovery_outcomes.get(
                 vendor, VendorDiscoveryOutcome.not_attempted()
             )
-            for vendor in discovery_vendors
+            for vendor, _ in discovery_routes
         }
 
         # Cache results in shared memory cache and on disk. The catalog and the
@@ -839,14 +841,25 @@ class ModelDiscoveryMixin:
         so display names / categories / hidden / context overrides apply — the
         catalog decorates, it does not inject membership.
         """
-        # Run full discovery so BOTH the vendor catalog and the per-route
-        # catalogs (self._route_catalogs) are populated for this instance.
-        vendor_models = await self.discover_all_models(
-            use_cache=use_cache,
-            providers=[vendor],
-        )
-
         route_key = f"{vendor}:{route}" if route else None
+        scoped_adapter = next(
+            (adapter for key, adapter in self._route_specific_catalog_adapters()
+             if key == route_key),
+            None,
+        )
+        if scoped_adapter is not None:
+            # A fresh vendor cache says nothing about this service's plan
+            # membership. The route picker runs the plan RPC on this loop.
+            models = await self._read_route_catalog(route_key, scoped_adapter)
+            self._route_catalogs = {
+                **(getattr(self, "_route_catalogs", None) or {}),
+                route_key: models,
+            }
+        else:
+            models = await self.discover_all_models(
+                use_cache=use_cache,
+                providers=[vendor],
+            )
         route_catalogs = getattr(self, "_route_catalogs", None) or {}
 
         if route_key is not None and route_key in route_catalogs:
@@ -858,8 +871,6 @@ class ModelDiscoveryMixin:
             catalog = get_catalog_service()
             scoped = route_catalogs[route_key] or []
             models = catalog.enrich_models(list(scoped))
-        else:
-            models = vendor_models
 
         return self._filter_models(
             models,
@@ -1916,7 +1927,12 @@ class ModelDiscoveryMixin:
                 yield route_key, adapter
 
     @execution_work_operation
-    async def _build_route_catalogs(self) -> None:
+    async def _build_route_catalogs(
+        self,
+        discovered_by_route: Optional[dict[str, list[ModelInfo]]] = None,
+        *,
+        only_missing: bool = False,
+    ) -> None:
         """Populate ``self._route_catalogs`` from route-specific adapters.
 
         Keyed by route name (e.g. ``"openai:plan"``). A route-specific route is
@@ -1927,34 +1943,31 @@ class ModelDiscoveryMixin:
         model and codex uses its own serveable subscription default (e.g. on a
         fresh install before ``models_cache.json`` exists).
         """
-        self._route_catalogs = await self._collect_route_catalogs()
-
-    @execution_work_operation
-    async def _collect_route_catalogs(self) -> dict:
-        """Build and RETURN the route-scoped catalog map (no self mutation).
-
-        Split out from :meth:`_build_route_catalogs` so the sync helper can
-        drive it on a worker thread and assign the result on the owning thread
-        (avoids cross-thread mutation of ``self._route_catalogs``).
-        """
-        catalogs: dict[str, list] = {}
+        catalogs: dict[str, list[ModelInfo]] = {}
+        known = getattr(self, "_route_catalogs", None) or {}
         for route_key, adapter in self._route_specific_catalog_adapters():
-            try:
-                models = await await_execution_work(self, lambda: adapter.list_models())
-            except NotImplementedError as execution_error:
-                if is_execution_control_error(execution_error) or execution_cleanup_debts(execution_error):
-                    raise
+            if discovered_by_route is not None and route_key in discovered_by_route:
+                catalogs[route_key] = discovered_by_route[route_key]
                 continue
-            except Exception as e:  # pragma: no cover - defensive
-                if is_execution_control_error(e) or execution_cleanup_debts(e):
-                    raise
-                logger.warning("route %s: catalog build failed: %s", route_key, e)
-                models = []
-            # Register even when empty: membership marks the route as
-            # route-scoped so it never inherits the vendor catalog.
-            catalogs[route_key] = models or []
-            logger.debug("route %s: %d route-specific models", route_key, len(models or []))
-        return catalogs
+            if only_missing and known.get(route_key):
+                catalogs[route_key] = known[route_key]
+                continue
+            catalogs[route_key] = await self._fetch_route_catalog(route_key, adapter)
+        self._route_catalogs = catalogs
+
+    async def _fetch_route_catalog(self, route_key: str, adapter) -> list[ModelInfo]:
+        try:
+            return await self._read_route_catalog(route_key, adapter)
+        except Exception as exc:
+            if is_execution_control_error(exc) or execution_cleanup_debts(exc):
+                raise
+            logger.warning("route %s: catalog build failed: %s", route_key, exc)
+            return []
+
+    async def _read_route_catalog(self, route_key: str, adapter) -> list[ModelInfo]:
+        vendor = route_key.partition(":")[0]
+        async with self._discovery_deadline(vendor, route_key, "route catalog"):
+            return await await_execution_work(self, adapter.list_models)
 
     def _ensure_route_catalogs_sync(self) -> None:
         """Synchronously ensure ``self._route_catalogs`` is populated.
