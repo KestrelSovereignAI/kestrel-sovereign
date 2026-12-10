@@ -100,16 +100,14 @@ def _strategy_section(agent: Any) -> Optional[str]:
         parts.append(f"Open decisions ({len(open_decisions)}): {head}")
     decisions = data.get("decisions") or []
     if isinstance(decisions, list) and decisions:
-        # The decision log reaches the prompt only as its index (#4418). This
-        # line used to print the log's first three entries raw, which are its
-        # oldest, labelled "Open decisions".
-        from kestrel_sovereign.features.strategic_memory.prompt_index import (
-            DECISION_INDEX_SECTION,
-        )
-
+        # This line used to print the log's first three entries raw, which are
+        # its oldest, labelled "Open decisions". The log reaches the prompt
+        # only as the bootstrap decision index (#4418), which this block does
+        # not claim is present: it may be absent (no SaveFeature, over budget,
+        # unreadable configuration).
         parts.append(
             f"Decision log: {len(decisions)} entries in STRATEGY.yaml, "
-            f"indexed newest first in the {DECISION_INDEX_SECTION} section"
+            "not listed in this block"
         )
     blockers = data.get("blockers") or data.get("active_blockers") or []
     if isinstance(blockers, list) and blockers:

@@ -1242,7 +1242,9 @@ class StrategicMemoryFeature(Feature):
         STRATEGY.yaml's own text. When the last projection did not complete,
         the index says its ids may not resolve. A configuration that cannot be
         read, and a STRATEGY.yaml this feature could not read, are each
-        reported in one line in place of the index. Not a tool.
+        reported in one line in place of the index. Raises
+        ``RenderedSectionOverBudget`` when there are decisions to index but
+        not even the index's header and notes fit. Not a tool.
         """
         if self._strategy_path is None:
             return None

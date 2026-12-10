@@ -34,7 +34,10 @@ from dataclasses import dataclass, fields
 from typing import Any, Dict, Iterable, Optional
 
 from kestrel_sovereign.agent.prompt_text import bounded_lines, inert_text
-from kestrel_sovereign.features.bootstrap.loader import RenderedSection
+from kestrel_sovereign.features.bootstrap.loader import (
+    RenderedSection,
+    RenderedSectionOverBudget,
+)
 
 from .decision_index import strategy_decision_node_id, supersession_of
 from .recent_decisions import newest_first
@@ -50,9 +53,11 @@ _NODE_TYPE = "strategy_decision"
 #: The fetch the index names for one decision, as an agent would call it.
 FETCH_ONE = f'recall_get(item_id="<decision id>", node_type="{_NODE_TYPE}")'
 
-#: Room every index needs beside one excerpt: the header, the paging note and
-#: one line's date and id. ``max_chars`` must leave this much beside
-#: ``excerpt_chars``, so a configured index can show its newest decision.
+#: Room ``max_chars`` must leave beside ``excerpt_chars``. It holds the header,
+#: the caveat and both notes, so a configured index always has room to say
+#: what it left out and how to read it. It does not promise room for a
+#: decision line as well: a line carries a decision id, which embeds the
+#: agent's DID, and is about 230 characters at a 120-character excerpt.
 _OVERHEAD_CHARS = 1000
 
 
@@ -137,8 +142,10 @@ def render_decision_index(
     how to page through every decision; another counts the superseded ones,
     which are left out. ``caveat`` is a line put under the header.
 
-    ``None`` when there is no decision, or when the header and notes alone
-    do not fit.
+    ``None`` when there is no decision. Raises
+    :class:`RenderedSectionOverBudget` when there is one but the header and
+    notes alone do not fit, so the loader reports the index as skipped for
+    budget, not as absent.
     """
     from kestrel_sovereign.features.registered_recall import MAX_PAGE_SIZE
 
@@ -182,7 +189,13 @@ def render_decision_index(
             f"({superseded} superseded decision(s) not listed; "
             f'recall(node_type="{_NODE_TYPE}", include_retired=True) includes them.)'
         )
-    return bounded_lines(head, lines, omitted, max_chars=max_chars, tail=tail)
+    text = bounded_lines(head, lines, omitted, max_chars=max_chars, tail=tail)
+    if text is None:
+        raise RenderedSectionOverBudget(
+            f"{len(lines)} current and {superseded} superseded decision(s) to "
+            f"index, but its header and notes alone exceed {max_chars} chars"
+        )
+    return text
 
 
 def _active(feature: Any) -> bool:

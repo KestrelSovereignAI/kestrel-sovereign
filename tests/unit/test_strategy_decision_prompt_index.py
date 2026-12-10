@@ -41,6 +41,7 @@ from kestrel_sovereign.features.bootstrap.loader import (
     BootstrapLoader,
     IndexOnlyFileError,
     RenderedSection,
+    RenderedSectionOverBudget,
 )
 from kestrel_sovereign.features.save.feature import SaveFeature
 from kestrel_sovereign.features.strategic_memory.decision_index import (
@@ -237,7 +238,10 @@ async def test_the_opt_in_preturn_block_prints_no_decision_text(monkeypatch, tmp
 
     assert "RAW-DECISION-" not in block
     assert "RATIONALE-NEVER-IN-PROMPT" not in block
-    assert f"Decision log: 4 entries in STRATEGY.yaml, indexed newest first in the {DECISION_INDEX_SECTION} section" in block
+    assert "Decision log: 4 entries in STRATEGY.yaml, not listed in this block" in block
+    # This agent has no index (no feature renders one), and the block must
+    # not say it has.
+    assert DECISION_INDEX_SECTION not in block
 
 
 # ---------------------------------------------------------------------------
@@ -330,6 +334,60 @@ def test_a_section_with_nothing_to_show_is_reported_not_found(tmp_path):
     assert "RENDERED_INDEX" not in loader.load()
     listed = {f["name"]: f for f in loader.list_files()}["RENDERED_INDEX"]
     assert listed["status"] == "not found"
+
+
+def _decisions_that_cannot_fit(room):
+    return render_decision_index(
+        [_decision(_long(n), days_ago=n) for n in range(50)],
+        AGENT,
+        max_chars=room,
+        excerpt_chars=120,
+    )
+
+
+def _render_defect(room):
+    raise RuntimeError("renderer defect")
+
+
+@pytest.mark.parametrize(
+    "render, status",
+    [
+        (_decisions_that_cannot_fit, "skipped (budget)"),
+        (_render_defect, "skipped (render failed)"),
+    ],
+)
+async def test_a_section_left_out_is_reported_dropped_not_absent(
+    tmp_path, mock_reload_agent, render, status
+):
+    """The index left out because it did not fit, or because its renderer
+    failed, is reported as dropped, and bootstrap_reload says so: "not
+    found" would read as a file that is simply not there."""
+    (tmp_path / "SOUL.md").write_text("S" * 1050)
+    _write_strategy(tmp_path, [])
+    loader = BootstrapLoader(
+        agent_data_path=str(tmp_path),
+        max_total_chars=1500,
+        rendered_sections=[_section(render)],
+    )
+    mock_reload_agent.context_builder._bootstrap_loader = loader
+
+    result = await BootstrapFeature(mock_reload_agent).bootstrap_reload()
+
+    listed = {f["name"]: f for f in loader.list_files()}["RENDERED_INDEX"]
+    assert listed["status"] == status
+    assert listed["path"] == str(tmp_path / STRATEGY)
+    assert result.status is ToolResultStatus.PARTIAL
+    assert "RENDERED_INDEX" in result.data["dropped_files"]
+
+
+@pytest.fixture
+def mock_reload_agent(tmp_path):
+    agent = MagicMock()
+    agent.agent_id = AGENT
+    agent.storage = None
+    agent.bootstrap_service.agent_data_path = str(tmp_path)
+    agent.context_builder = MagicMock()
+    return agent
 
 
 def test_a_rendered_section_cannot_take_an_index_only_name():
@@ -449,9 +507,12 @@ def test_an_index_that_fits_lists_every_decision_and_says_nothing_omitted():
     assert NOT_LISTED not in text
 
 
-def test_too_little_room_for_even_the_notes_renders_nothing():
+def test_too_little_room_for_even_the_notes_is_over_budget_not_nothing():
+    """An index with decisions to show that cannot fit says so, so the
+    loader reports it skipped for budget rather than absent."""
     entries = [_decision(_long(n), days_ago=n) for n in range(3)]
-    assert render_decision_index(entries, AGENT, max_chars=200, excerpt_chars=120) is None
+    with pytest.raises(RenderedSectionOverBudget, match="3 current"):
+        render_decision_index(entries, AGENT, max_chars=200, excerpt_chars=120)
 
 
 def test_nothing_to_index_renders_nothing():
@@ -582,6 +643,36 @@ async def test_every_printed_id_resolves_to_its_full_decision(tmp_path):
             node_type="strategy_decision", limit=200, include_retired=True
         )
         assert retired_id in {row["node_id"] for row in everything.data["results"]}
+
+
+async def test_an_undated_decision_resolves_as_printed(tmp_path):
+    """An entry with no readable day is listed last as "undated" (the graph
+    sorts its node last too, having no created_at), and its id resolves
+    like any other."""
+    _write_strategy(
+        tmp_path,
+        [
+            _decision("Dated decision", days_ago=1),
+            {"date": None, "decision": "Undated decision"},
+            {"date": "sometime in spring", "decision": "Unreadable day"},
+        ],
+    )
+    async with governed_storage(str(tmp_path / "kestrel.db"), AGENT) as (storage, _raw):
+        agent = _agent(storage, tmp_path)
+        _strategic, save = await _features(agent)
+        text = decision_index_section(agent).render(6000)
+
+        shown = _entries(text)
+        assert [(when, excerpt) for when, _id, excerpt in shown] == [
+            (_day(1), "Dated decision"),
+            ("undated", "Unreadable day"),
+            ("undated", "Undated decision"),
+        ]
+        assert "Caveat" not in text
+        for _when, node_id, excerpt in shown:
+            result = await save.recall_get(node_id, node_type="strategy_decision")
+            assert result.status is ToolResultStatus.OK, (node_id, result.error)
+            assert result.data["result"]["properties"]["text"] == excerpt
 
 
 async def test_no_index_without_strategic_memory_or_recall_get(tmp_path):
@@ -716,6 +807,9 @@ async def test_a_booted_agents_prompt_carries_the_index_not_the_file(
 
         index = system[system.index(opener) + len(opener) : system.index(closer)]
         assert len(index.strip()) <= 6000
+        # Boot projects the decisions (phase 4) before it renders the index
+        # (phase 5), so a real agent's index carries no caveat.
+        assert "Caveat" not in index
         shown = _entries(index)
         assert shown and len(shown) < len(decisions)
         assert f"(+{len(decisions) - len(shown)} older decision(s) not listed" in index

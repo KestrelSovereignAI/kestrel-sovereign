@@ -62,16 +62,24 @@ class IndexOnlyFileError(ValueError):
         )
 
 
+class RenderedSectionOverBudget(Exception):
+    """A rendered section has something to show, but even its smallest whole
+    form is longer than the room it was offered."""
+
+
 @dataclass(frozen=True)
 class RenderedSection:
     """A bootstrap section rendered from a file instead of read from one.
 
     ``name`` is its place in the file order and its name in the prompt and
     its audit trail. ``render(max_chars)`` returns the whole section in at
-    most ``max_chars`` characters, or ``None`` when there is nothing to show
-    or it does not fit: the loader never cuts a rendered section, so a
-    renderer owns its own budget and says itself what it left out.
-    ``source`` is the file it is rendered from, reported as its path.
+    most ``max_chars`` characters, returns ``None`` when there is nothing to
+    show, and raises :class:`RenderedSectionOverBudget` when there is
+    something to show that does not fit. The loader never cuts a rendered
+    section, so a renderer owns its own budget and says itself what it left
+    out; and it reports a section the budget or a failed render left out as
+    skipped, never as absent. ``source`` is the file it is rendered from,
+    reported as its path.
     """
 
     name: str
@@ -85,6 +93,11 @@ DEFAULT_MAX_TOTAL_CHARS = 150_000        # Backward compat with context_builder
 
 # Minimum remaining budget to bother truncating into (otherwise skip the file)
 _MIN_USEFUL_CHARS = 100
+
+# Why a rendered section was left out, as list_files reports it:
+# "skipped (budget)" / "skipped (render failed)".
+_SKIPPED_BUDGET = "budget"
+_SKIPPED_RENDER_FAILED = "render failed"
 
 
 def truncate_content(content: str, max_chars: int) -> str:
@@ -184,9 +197,9 @@ class BootstrapLoader:
         # per-file and total-budget truncation has been applied.
         self._truncated_chars: Dict[str, int] = {}
         self._source_chars: Dict[str, int] = {}
-        # Rendered sections the budget left out, which list_files reports as
-        # skipped rather than as a missing file.
-        self._sections_over_budget: set = set()
+        # Rendered sections left out, by reason (the budget or a failed
+        # render), which list_files reports as skipped, not as missing.
+        self._sections_skipped: Dict[str, str] = {}
         self._loaded = False
 
     @staticmethod
@@ -232,7 +245,7 @@ class BootstrapLoader:
         self._resolved_paths.clear()
         self._truncated_chars.clear()
         self._source_chars.clear()
-        self._sections_over_budget.clear()
+        self._sections_skipped.clear()
         return self.load()
 
     def get_bootstrap_content(self) -> Dict[str, str]:
@@ -278,18 +291,16 @@ class BootstrapLoader:
                     entry["original_chars"] = self._source_chars.get(filename, len(content))
                 result.append(entry)
             elif section is not None:
-                # Rendered, not read: nothing to show is "not found", a
-                # section the budget left out is "skipped (budget)".
+                # Rendered, not read: nothing to show is "not found"; a
+                # section the budget or a failed render left out is
+                # "skipped (...)", which bootstrap_reload reports as dropped.
                 found_path = self._find_file(section.source)
+                skipped = self._sections_skipped.get(filename)
                 result.append({
                     "name": filename,
                     "path": str(found_path) if found_path else "not found",
                     "chars": 0,
-                    "status": (
-                        "skipped (budget)"
-                        if filename in self._sections_over_budget
-                        else "not found"
-                    ),
+                    "status": f"skipped ({skipped})" if skipped else "not found",
                     "rendered_from": section.source,
                 })
             else:
@@ -347,7 +358,7 @@ class BootstrapLoader:
         self._resolved_paths.pop(filename, None)
         self._truncated_chars.pop(filename, None)
         self._source_chars.pop(filename, None)
-        self._sections_over_budget.discard(filename)
+        self._sections_skipped.pop(filename, None)
         return True
 
     @property
@@ -470,7 +481,7 @@ class BootstrapLoader:
         self._resolved_paths.clear()
         self._truncated_chars.clear()
         self._source_chars.clear()
-        self._sections_over_budget.clear()
+        self._sections_skipped.clear()
 
         if not self._agent_data_path and not self._extra_paths:
             self._loaded = True
@@ -486,19 +497,27 @@ class BootstrapLoader:
                     self._max_chars_per_file, self._max_total_chars - total_chars
                 )
                 if room <= _MIN_USEFUL_CHARS:
-                    self._sections_over_budget.add(filename)
+                    self._sections_skipped[filename] = _SKIPPED_BUDGET
                     logger.warning(
                         f"Bootstrap budget exhausted, skipping {filename}"
                     )
                     break
                 try:
                     content = section.render(room)
+                except RenderedSectionOverBudget as e:
+                    self._sections_skipped[filename] = _SKIPPED_BUDGET
+                    logger.warning(
+                        f"Bootstrap section {filename} does not fit the "
+                        f"{room} chars left for it, skipping it: {e}"
+                    )
+                    continue
                 except Exception as e:
                     # As a file that fails to read is left out below: one
                     # section must not take the whole prompt down. A renderer
                     # handles what it expects, so this is a defect: loudly.
                     if is_execution_control_error(e):
                         raise
+                    self._sections_skipped[filename] = _SKIPPED_RENDER_FAILED
                     logger.error(
                         f"Failed to render bootstrap section {filename}: {e}",
                         exc_info=True,
@@ -510,7 +529,8 @@ class BootstrapLoader:
                 if len(content) > room:
                     # Never cut: a rendered section states its own omissions,
                     # and a cut would drop that statement or split an entry.
-                    self._sections_over_budget.add(filename)
+                    # A renderer that overruns its room is a defect: loudly.
+                    self._sections_skipped[filename] = _SKIPPED_BUDGET
                     logger.error(
                         f"Bootstrap section {filename} rendered {len(content)} "
                         f"chars into {room}; leaving it out rather than "
