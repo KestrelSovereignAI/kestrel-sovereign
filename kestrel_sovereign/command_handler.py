@@ -547,7 +547,8 @@ class CommandHandler:
             compute_ratifiable_doctrine_bundle, configured_bootstrap_names_for_reanchor,
             intentionally_omitted_bootstrap_names_for_reanchor,
             rejected_bootstrap_names_for_reanchor,
-            failed_rendered_bootstrap_names_for_reanchor, reanchor_doctrine_bundle,
+            failed_rendered_bootstrap_names_for_reanchor,
+            bootstrap_config_loaded_for_reanchor, reanchor_doctrine_bundle,
             verify_doctrine_bundle,
         )
         from kestrel_sovereign.storage.db.interface import DatabaseError
@@ -578,6 +579,7 @@ class CommandHandler:
                 intentionally_omitted_bootstrap_names=intentionally_omitted_bootstrap_names_for_reanchor(self.agent),
                 rejected_bootstrap_names=rejected_bootstrap_names_for_reanchor(self.agent),
                 failed_rendered_bootstrap_names=failed_rendered_bootstrap_names_for_reanchor(self.agent),
+                bootstrap_config_loaded=bootstrap_config_loaded_for_reanchor(self.agent),
             )
             receipt_snapshot = compute_doctrine_bundle_for_receipt(
                 project_root=project_root, extra_paths=extra_paths,

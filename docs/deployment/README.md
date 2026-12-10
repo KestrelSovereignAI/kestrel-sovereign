@@ -625,17 +625,18 @@ Then, for each agent in a multi-agent home:
    bytes, send `!reanchor-doctrine <64-character candidate hash>` through the
    same Sovereign-authenticated route. A missing or unreadable checkout
    doctrine file, a missing previously anchored extra or bootstrap input,
-   invalid UTF-8, a navigation page in the archived Constitution slot, a
-   missing existing anchor, a different hash, or a failed compare-and-swap
-   refuses the write. Repair a failed bootstrap load and reload it before
-   requesting a new candidate.
+   failed bootstrap configuration loading, invalid UTF-8, a navigation page
+   in the archived Constitution slot, a missing existing anchor, a different
+   hash, or a failed compare-and-swap refuses the write. Repair a failed
+   bootstrap load and reload it before requesting a new candidate.
 3. Send `!reanchor-doctrine` again: anchored and candidate hashes must match.
    Check the next full-doctrine signal for success and the host log for any
    new `doctrine_bundle_drift`. Repeat for every agent; one agent's receipt
    does not update another's.
 
 The ratification records the previous and new hashes plus authorization on
-the agent identity node, preserving each superseded receipt in its history.
+the agent identity node, preserving each superseded anchor's file list and
+timestamp alongside its receipt in history.
 If verification after a write fails, the command
 reports that the anchor changed but does not claim success. Restore the
 intended checkout bytes and inspect a new candidate before any further

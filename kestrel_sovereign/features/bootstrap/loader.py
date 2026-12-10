@@ -199,6 +199,7 @@ class BootstrapLoader:
         ]
         self._db = db
         self._agent_id = agent_id
+        self._db_config_loaded = not (db is not None and agent_id is not None)
         self._audit_name_validator = audit_name_validator
 
         # Cached content: filename -> content (ordered)
@@ -443,6 +444,11 @@ class BootstrapLoader:
         return set(self._rejected_names)
 
     @property
+    def db_config_loaded(self) -> bool:
+        """Whether the configured bootstrap-file query completed successfully."""
+        return self._db_config_loaded
+
+    @property
     def render_failures(self) -> set[str]:
         """Rendered sections whose diagnostic text reports a failed source."""
         self.load()
@@ -461,6 +467,7 @@ class BootstrapLoader:
         if not self._db or not self._agent_id:
             return
 
+        self._db_config_loaded = False
         try:
             rows = await self._db.fetchall(
                 """
@@ -472,6 +479,7 @@ class BootstrapLoader:
                 (self._agent_id,),
             )
             if not rows:
+                self._db_config_loaded = True
                 return
 
             for row in rows:
@@ -494,6 +502,7 @@ class BootstrapLoader:
 
             # Invalidate cache so next load() picks up changes
             self._loaded = False
+            self._db_config_loaded = True
 
         except Exception as e:
             if is_execution_control_error(e):
@@ -551,6 +560,10 @@ class BootstrapLoader:
 
     def _do_load(self) -> None:
         """Scan directories and load bootstrap files into cache."""
+        for filename in list(self._rejected_names):
+            if self._admissible(filename, "reload"):
+                self._file_order.append(filename)
+                self._rejected_names.remove(filename)
         self._cache.clear()
         self._resolved_paths.clear()
         self._truncated_chars.clear()

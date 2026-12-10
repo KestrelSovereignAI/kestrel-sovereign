@@ -453,6 +453,8 @@ async def test_reanchor_preserves_prior_receipt(tmp_path):
     prior = {"old_hash": "first", "new_hash": "second", "authorization": "Sovereign"}
     agent = _make_agent({
         PROP_BUNDLE_HASH: "second",
+        "doctrine_bundle_files": ["/old/AGENTS.md"],
+        "doctrine_bundle_anchored_at": "2026-12-01T00:00:00Z",
         "doctrine_bundle_reanchor": prior,
     })
 
@@ -463,6 +465,10 @@ async def test_reanchor_preserves_prior_receipt(tmp_path):
 
     history = agent._test_node.properties["doctrine_bundle_reanchor_history"]
     assert history[0]["receipt"] == prior
+    assert history[0]["anchor"] == {
+        "hash": "second", "files": ["/old/AGENTS.md"],
+        "anchored_at": "2026-12-01T00:00:00Z",
+    }
     assert history[0]["superseded_by_doctrine_bundle_hash"] == snap.hash
     assert agent._test_node.properties["doctrine_bundle_reanchor"]["new_hash"] == snap.hash
 

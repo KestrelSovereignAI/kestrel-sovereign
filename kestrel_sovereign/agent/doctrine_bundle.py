@@ -225,6 +225,7 @@ def compute_ratifiable_doctrine_bundle(
     intentionally_omitted_bootstrap_names: Optional[set[str]] = None,
     rejected_bootstrap_names: Optional[set[str]] = None,
     failed_rendered_bootstrap_names: Optional[set[str]] = None,
+    bootstrap_config_loaded: bool = True,
 ) -> DoctrineBundleSnapshot:
     """Measure a candidate only when all required inputs can enter prompts.
 
@@ -234,6 +235,8 @@ def compute_ratifiable_doctrine_bundle(
     """
     paths = resolve_anchored_paths(project_root=project_root, extra_paths=extra_paths)
     validate_doctrine_injection_names(paths)
+    if not bootstrap_config_loaded:
+        raise DoctrineBundleError("Bootstrap configuration did not load; ratification refused")
     if previously_anchored_files is not None and (
         not isinstance(previously_anchored_files, list)
         or any(not isinstance(path, str) for path in previously_anchored_files)
@@ -258,6 +261,8 @@ def compute_ratifiable_doctrine_bundle(
             None,
         )
         if matched_suffix is None:
+            continue
+        if previous_root is not None and recorded != previous_root / default:
             continue
         cursor += 1
         if default == "AGENTS.md":
@@ -395,6 +400,12 @@ def failed_rendered_bootstrap_names_for_reanchor(agent: Any) -> Optional[set[str
     """Return cached rendered sections that contain source diagnostics."""
     loader = _runtime_bootstrap_loader(agent)
     return loader.render_failures if loader is not None else None
+
+
+def bootstrap_config_loaded_for_reanchor(agent: Any) -> bool:
+    """Require a successful persisted bootstrap configuration read."""
+    loader = _runtime_bootstrap_loader(agent)
+    return loader.db_config_loaded if loader is not None else True
 
 
 def validate_doctrine_injection_names(paths: List[Path]) -> None:
@@ -772,6 +783,7 @@ async def reanchor_doctrine_bundle(
         intentionally_omitted_bootstrap_names=intentionally_omitted_bootstrap_names_for_reanchor(agent),
         rejected_bootstrap_names=rejected_bootstrap_names_for_reanchor(agent),
         failed_rendered_bootstrap_names=failed_rendered_bootstrap_names_for_reanchor(agent),
+        bootstrap_config_loaded=bootstrap_config_loaded_for_reanchor(agent),
     )
 
     if not snapshot.hash.startswith(expected_hash):
@@ -789,18 +801,30 @@ async def reanchor_doctrine_bundle(
     if not isinstance(history, list):
         raise DoctrineBundleError("Doctrine reanchor history is unreadable; nothing was written")
     if any(
-        not isinstance(entry, dict) or not isinstance(entry.get("receipt"), dict)
+        not isinstance(entry, dict)
+        or not (
+            isinstance(entry.get("receipt"), dict)
+            or isinstance(entry.get("anchor"), dict)
+        )
         for entry in history
     ):
         raise DoctrineBundleError("Doctrine reanchor history is unreadable; nothing was written")
     if prior_receipt is not None and not isinstance(prior_receipt, dict):
         raise DoctrineBundleError("Previous doctrine reanchor receipt is unreadable; nothing was written")
+    prior_files = agent_node.properties.get(PROP_BUNDLE_FILES, [])
+    if not isinstance(prior_files, list) or any(not isinstance(path, str) for path in prior_files):
+        raise DoctrineBundleError("Previous doctrine anchor file list is unreadable; nothing was written")
 
     now = datetime.now(timezone.utc).isoformat()
-    if prior_receipt is not None:
+    if old_hash:
         history = deepcopy(history)
         history.append({
-            "receipt": deepcopy(prior_receipt),
+            "anchor": {
+                "hash": old_hash,
+                "files": deepcopy(prior_files),
+                "anchored_at": agent_node.properties.get(PROP_BUNDLE_ANCHORED_AT),
+            },
+            "receipt": deepcopy(prior_receipt) if prior_receipt is not None else None,
             "superseded_at": now,
             "superseded_by_doctrine_bundle_hash": snapshot.hash,
         })
