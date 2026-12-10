@@ -4536,6 +4536,12 @@ class KestrelAgent(
         self.command_handler = CommandHandler(self, task_manager=self.task_manager)
         # Derive agent data directory from storage path
         agent_data_dir = str(Path(self.storage_path).parent) if self.storage_path else None
+        # STRATEGY.yaml reaches the prompt only as its decision index, which
+        # StrategicMemoryFeature renders; features initialized in the phase
+        # before this one, so the loader's first load renders it (#4418).
+        from kestrel_sovereign.features.strategic_memory.prompt_index import (
+            decision_index_section,
+        )
         self.context_builder = ContextBuilder(
             self.storage,
             llm_service=self.llm_service,
@@ -4550,6 +4556,7 @@ class KestrelAgent(
             context_clause_registry=(
                 self._ensure_feature_contribution_runtime().context_clause_registry
             ),
+            rendered_bootstrap_sections=(decision_index_section(self),),
         )
         if self._host_context_clause_registry is not None:
             self.bind_host_context_clause_registry(

@@ -28,6 +28,7 @@ from kestrel_sdk.tools.base import ToolCategory
 from kestrel_sdk.tools.result import ToolResult
 from kestrel_sovereign.bootstrap import BootstrapState
 from kestrel_sovereign.bootstrap.soul_durability import inspect_soul_file
+from kestrel_sovereign.features.bootstrap.loader import INDEX_ONLY_FILES
 from kestrel_sovereign.storage.agent_resource_store import (
     ExpectedCurrentVersion,
     ResourceVersionConflictError,
@@ -752,6 +753,16 @@ class BootstrapFeature(Feature):
                 )
 
         filename = resolved.name
+
+        if filename in INDEX_ONLY_FILES:
+            # Refused before anything is written, so no bootstrap_config row
+            # names a file the loader would never load (#4418).
+            return ToolResult.failed(
+                f"{filename} is never loaded into the prompt as its own text; "
+                "the prompt carries the index rendered from it, and the "
+                "strategy tools and recall read the rest.",
+                data={"filename": filename, "file_order": list(loader.file_order)},
+            )
 
         # Check for duplicate before checking file existence
         if filename in loader.file_order:

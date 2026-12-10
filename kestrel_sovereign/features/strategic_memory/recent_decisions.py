@@ -1,7 +1,8 @@
 """Which STRATEGY.yaml decisions are recent enough to show at every turn (#3900).
 
-STRATEGY.yaml reaches the system prompt through the bootstrap loader, which
-reads it once and caches it until a reload. A decision recorded in one session
+STRATEGY.yaml's decisions reach the system prompt through the bootstrap
+loader, which renders their index (#4418) once and caches it until a reload.
+A decision recorded in one session
 is therefore not in the prompt of a turn that starts minutes later in another
 session of the same agent: on 2026-11-02 a wake turn dispatched a work order
 two minutes after a decision in another session had attached a safety
@@ -22,7 +23,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .timestamps import parse_instant
 
@@ -98,34 +99,43 @@ def earliest_recent_day(now: datetime, window: timedelta) -> date:
     return (now - window).astimezone().date()
 
 
-def decisions_since(
-    entries: Iterable[Dict[str, Any]], earliest: date
-) -> Tuple[RecentDecision, ...]:
-    """Decisions dated ``earliest`` or later, newest first.
+def newest_first(
+    entries: Iterable[Any],
+) -> List[Tuple[Optional[date], Dict[str, Any]]]:
+    """The decision entries that hold decision text, each with its day
+    (:func:`decision_day`), newest first.
 
     Entries are appended to STRATEGY.yaml in the order they were recorded, so
-    among decisions of one day the later entry is the newer one. Entries with
-    no readable day or no decision text are left out.
+    among decisions of one day the later entry is the newer one. An entry
+    whose day cannot be read sorts after every dated one, later entries first,
+    as the graph sorts a decision with no ``created_at`` last.
     """
     selected = []
     for position, entry in enumerate(entries):
         if not isinstance(entry, dict):
             continue
-        day = decision_day(entry.get("date"))
-        text = str(entry.get("decision") or "").strip()
-        if day is None or day < earliest or not text:
+        if not str(entry.get("decision") or "").strip():
             continue
-        selected.append(
-            (
-                day,
-                position,
-                RecentDecision(
-                    day=day,
-                    session=str(entry.get("session") or "").strip(),
-                    decision=text,
-                    rationale=str(entry.get("rationale") or "").strip(),
-                ),
-            )
+        day = decision_day(entry.get("date"))
+        selected.append((day is not None, day or date.min, position, day, entry))
+    selected.sort(key=lambda item: item[:3], reverse=True)
+    return [(day, entry) for _dated, _key, _position, day, entry in selected]
+
+
+def decisions_since(
+    entries: Iterable[Dict[str, Any]], earliest: date
+) -> Tuple[RecentDecision, ...]:
+    """Decisions dated ``earliest`` or later, newest first.
+
+    Entries with no readable day or no decision text are left out.
+    """
+    return tuple(
+        RecentDecision(
+            day=day,
+            session=str(entry.get("session") or "").strip(),
+            decision=str(entry.get("decision") or "").strip(),
+            rationale=str(entry.get("rationale") or "").strip(),
         )
-    selected.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    return tuple(decision for _day, _position, decision in selected)
+        for day, entry in newest_first(entries)
+        if day is not None and day >= earliest
+    )

@@ -24,7 +24,6 @@ injection path.
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import dataclass, fields
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -36,6 +35,7 @@ from google.protobuf.json_format import MessageToDict
 
 from kestrel_sovereign.a2a.lifecycle import task_state_label
 from kestrel_sovereign.a2a.projections import message_text
+from kestrel_sovereign.agent.prompt_text import bounded_lines, inert_text
 from kestrel_sovereign.features.storage_access import (
     AgentIdentityUnavailable,
     resolve_scoped_agent_did,
@@ -94,10 +94,23 @@ def _strategy_section(agent: Any) -> Optional[str]:
     vision = data.get("vision") or data.get("mission")
     if vision:
         parts.append(f"Vision: {str(vision).strip()[:240]}")
-    decisions = data.get("open_decisions") or data.get("decisions") or []
+    open_decisions = data.get("open_decisions") or []
+    if isinstance(open_decisions, list) and open_decisions:
+        head = "; ".join(str(d).strip() for d in open_decisions[:3])
+        parts.append(f"Open decisions ({len(open_decisions)}): {head}")
+    decisions = data.get("decisions") or []
     if isinstance(decisions, list) and decisions:
-        head = "; ".join(str(d).strip() for d in decisions[:3])
-        parts.append(f"Open decisions ({len(decisions)}): {head}")
+        # The decision log reaches the prompt only as its index (#4418). This
+        # line used to print the log's first three entries raw, which are its
+        # oldest, labelled "Open decisions".
+        from kestrel_sovereign.features.strategic_memory.prompt_index import (
+            DECISION_INDEX_SECTION,
+        )
+
+        parts.append(
+            f"Decision log: {len(decisions)} entries in STRATEGY.yaml, "
+            f"indexed newest first in the {DECISION_INDEX_SECTION} section"
+        )
     blockers = data.get("blockers") or data.get("active_blockers") or []
     if isinstance(blockers, list) and blockers:
         head = "; ".join(str(b).strip() for b in blockers[:3])
@@ -391,30 +404,6 @@ async def _codex_decline_section(agent: Any) -> Optional[str]:
     )
 
 
-def _inert_text(text: Any, max_len: int, *, mark_truncation: bool = False) -> str:
-    """Free-form text rendered as inert data for the operational block.
-
-    Todo titles and strategy decisions are free-form and (transitively)
-    user-influenceable, but get injected into system context on EVERY future
-    turn — so treat them as inert data, not instructions (codex review).
-    Collapse whitespace, drop non-printable/control chars (incl. the 0x1e
-    stream-sentinel and anything that could fake the operational framing),
-    swap double quotes for single so the caller's quoting holds, and cap
-    length. With ``mark_truncation`` a cut is shown as a trailing ``…``.
-    """
-    s = re.sub(r"\s+", " ", str(text or "")).strip()
-    s = "".join(ch for ch in s if ch.isprintable())
-    # Collapse any run of 2+ dashes to one: the OPERATIONAL_HEADER/FOOTER
-    # boundaries are ``--- … ---`` framed, so this stops a single-line todo
-    # title like "--- END OPERATIONAL STATE ---" from spoofing the block
-    # boundary even after newline/control stripping (codex review r2).
-    s = re.sub(r"-{2,}", "-", s)
-    s = s.replace('"', "'")
-    if mark_truncation and len(s) > max_len:
-        return s[: max(0, max_len - 1)].rstrip() + "…"
-    return s[:max_len]
-
-
 async def _active_todo_section(agent: Any) -> Optional[str]:
     """Surface active TodoFeature items so unfinished durable loops stay
     visible across signal wakes, restarts, and delayed tool callbacks
@@ -443,12 +432,12 @@ async def _active_todo_section(agent: Any) -> Optional[str]:
         return None
 
     def _fmt(it: Dict[str, Any]) -> str:
-        title = _inert_text(it.get("title") or it.get("id") or "todo", 100)
+        title = inert_text(it.get("title") or it.get("id") or "todo", 100)
         # status comes from a controlled vocabulary (TODO_STATUSES), not free
         # text, so it's safe unquoted.
         status = str(it.get("status") or "open")
         line = f'  - [{status}] "{title}"'
-        tc = _inert_text(it.get("terminal_condition"), 120)
+        tc = inert_text(it.get("terminal_condition"), 120)
         if tc:
             line += f' (done when: "{tc}")'
         return line
@@ -566,7 +555,7 @@ def render_recent_decisions(
     if recent.error:
         return (
             "Strategy decisions: unknown — STRATEGY.yaml could not be read at "
-            f'turn start: "{_inert_text(recent.error, 200, mark_truncation=True)}"'
+            f'turn start: "{inert_text(recent.error, 200, mark_truncation=True)}"'
         )
     if not recent.decisions:
         return None
@@ -577,12 +566,12 @@ def render_recent_decisions(
     )
 
     def line(decision: "RecentDecision") -> str:
-        session = _inert_text(decision.session, _SESSION_CHARS, mark_truncation=True)
+        session = inert_text(decision.session, _SESSION_CHARS, mark_truncation=True)
         label = f'session "{session}"' if session else "session not recorded"
         text = decision.decision
         if decision.rationale:
             text = f"{text} | rationale: {decision.rationale}"
-        excerpt = _inert_text(text, config.excerpt_chars, mark_truncation=True)
+        excerpt = inert_text(text, config.excerpt_chars, mark_truncation=True)
         return f'  - {decision.day.isoformat()}, {label}: "{excerpt}"'
 
     def not_shown(count: int) -> str:
@@ -592,26 +581,24 @@ def render_recent_decisions(
             "strategy_view section=decisions lists every decision)"
         )
 
-    lines = [line(decision) for decision in recent.decisions]
-    size = len(header) + sum(1 + len(entry) for entry in lines)
-    if len(lines) <= config.max_entries and size <= config.max_chars:
-        return "\n".join([header, *lines])
-    reserve = 1 + len(not_shown(len(lines)))
-    shown: List[str] = []
-    size = len(header)
-    for entry in lines[: config.max_entries]:
-        if size + 1 + len(entry) + reserve > config.max_chars:
-            break
-        shown.append(entry)
-        size += 1 + len(entry)
-    return "\n".join([header, *shown, not_shown(len(lines) - len(shown))])
+    # ``recent_decisions_config`` keeps max_chars at least excerpt_chars +
+    # _RECENT_DECISIONS_OVERHEAD_CHARS, so the header and the note always fit
+    # and the newest decision is always shown.
+    return bounded_lines(
+        header,
+        [line(decision) for decision in recent.decisions],
+        not_shown,
+        max_chars=config.max_chars,
+        max_entries=config.max_entries,
+    )
 
 
 async def _recent_decisions_section(agent: Any) -> Optional[str]:
     """Surface strategy decisions recorded in the window (#3900).
 
-    STRATEGY.yaml reaches the prompt through the bootstrap loader, which reads
-    it once and caches it, so a decision recorded in one session was not
+    STRATEGY.yaml's decisions reach the system prompt through the bootstrap
+    loader, which renders them (their index since #4418) once and caches the
+    result, so a decision recorded in one session was not
     visible to a turn starting minutes later in another — on 2026-11-02 a wake
     turn dispatched work two minutes after another session had attached a
     safety condition to that queue. This reads the file at every turn start,
@@ -627,7 +614,7 @@ async def _recent_decisions_section(agent: Any) -> Optional[str]:
         logger.warning("operational_state: recent decisions not shown: %s", exc)
         return (
             "Strategy decisions: unavailable — "
-            f'"{_inert_text(exc, 200, mark_truncation=True)}"'
+            f'"{inert_text(exc, 200, mark_truncation=True)}"'
         )
     from kestrel_sovereign.features.strategic_memory.recent_decisions import (
         earliest_recent_day,

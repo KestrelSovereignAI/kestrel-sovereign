@@ -7,8 +7,11 @@ decisions, blockers, patterns) that survives across sessions.
 Two canonical files, split by how the content is meant to be read:
 
 * ``STRATEGY.yaml`` -- the standing brief (vision, milestones, stakeholders,
-  decisions). A bootstrap file: injected into the system prompt every turn by
-  the BootstrapLoader, and therefore deliberately kept small.
+  decisions). Not loaded into the system prompt as its own text since #4418:
+  its decision log outgrew the prompt the way the ledger did. The prompt
+  carries an index of its decisions instead (:mod:`prompt_index`), one line
+  and one id per decision, and the rest is read through the strategy tools
+  and ``recall``.
 * ``STRATEGY_LEDGER.yaml`` -- the growing logs (patterns learned, blockers).
   Not a bootstrap file. Reached by query through the graph projection in
   :mod:`ledger_index`, because a 175 KB append-only log poured into a 20,000
@@ -37,6 +40,7 @@ from uuid import uuid4
 from kestrel_sdk.tools.base import ToolCategory
 from kestrel_sdk.tools.result import ToolResult
 from kestrel_sovereign.agent.orchestrator_engine import ToolNotRegisteredError
+from kestrel_sovereign.agent.prompt_text import inert_text
 from kestrel_sovereign.execution_custody import is_execution_control_error
 from kestrel_sovereign.features.base import Feature, tool
 from kestrel_sovereign.logging_config import exception_log_summary, exception_frames
@@ -106,6 +110,10 @@ from .ledger_index import (
     search_rows,
 )
 from .morning_signal import generate_morning_signal
+from .prompt_index import (
+    decision_index_config,
+    render_decision_index,
+)
 from .recent_decisions import RecentDecisions, decisions_since
 from .run_history import (
     SEND_TASK_TOOL,
@@ -366,8 +374,8 @@ def _pattern_to_supersede(
 
 def _load_yaml_simple(text: str) -> dict:
     """Minimal YAML-like loader for when PyYAML is not installed."""
-    # This is a fallback -- STRATEGY.yaml is also loaded as raw text
-    # by the BootstrapLoader, so the agent always sees the content.
+    # A fallback that holds no decisions: without PyYAML there is no decision
+    # index, and the prompt never carries STRATEGY.yaml's own text (#4418).
     return {"_raw": text}
 
 
@@ -430,6 +438,11 @@ class StrategicMemoryFeature(Feature):
         # entries before a supersession was written would otherwise land
         # after it, and put the decision back to current (#4154).
         self._decision_index_lock = asyncio.Lock()
+        # What the last decision projection reported, and why STRATEGY.yaml
+        # could not be read at load: the decision index says when its ids may
+        # not resolve, rather than print them as though they do (#4418).
+        self._decision_projection: Optional[Dict[str, Any]] = None
+        self._load_error: Optional[str] = None
 
     @property
     def tool_description(self) -> str:
@@ -501,6 +514,7 @@ class StrategicMemoryFeature(Feature):
                 logger.debug("No agent_data_dir available -- strategic memory not active")
 
         except Exception as e:
+            self._load_error = str(e)
             logger.error(f"Failed to load strategic memory: {e}")
 
         # The ledger is loaded even when STRATEGY.yaml failed above: the two
@@ -1009,7 +1023,8 @@ class StrategicMemoryFeature(Feature):
             )
         except Exception as e:  # noqa: BLE001 - the index is best-effort
             logger.warning("decision index projection failed: %s", e)
-            return {"projected": 0, "skipped": 0, "failed": len(entries)}
+            report = {"projected": 0, "skipped": 0, "failed": len(entries)}
+        self._decision_projection = report
         if report.get("failed") or report.get("skipped_reason"):
             logger.info("decision index: %s", report)
         return report
@@ -1216,6 +1231,66 @@ class StrategicMemoryFeature(Feature):
             return False
         # Entries sharing a node are projected in file order; the last lands.
         return supersession_of(node.properties or {}) == supersession_of(held[-1])
+
+    def decision_index(self, max_chars: int) -> Optional[str]:
+        """This agent's decision index for the bootstrap prompt, in at most
+        ``max_chars`` characters, or ``None`` with nothing to index (#4418).
+
+        Rendered from the entries this feature projected into the graph and
+        under the identity it projected them by, so every id it prints is the
+        id of a node ``recall_get(node_type="strategy_decision")`` reads. Never
+        STRATEGY.yaml's own text. When the last projection did not complete,
+        the index says its ids may not resolve. A configuration that cannot be
+        read, and a STRATEGY.yaml this feature could not read, are each
+        reported in one line in place of the index. Not a tool.
+        """
+        if self._strategy_path is None:
+            return None
+        agent_id = self._projection_agent_id()
+        if not agent_id:
+            return None
+        try:
+            config = decision_index_config()
+        except ValueError as e:
+            logger.warning("decision index not shown: %s", e)
+            return (
+                "Decision index unavailable: "
+                f'"{inert_text(e, 200, mark_truncation=True)}"'
+            )
+        if self._disk_digest is None:
+            # Only the error's first line, as inert text: a YAML parse error
+            # goes on to quote the file's own lines under a caret.
+            first_line = (self._load_error or "").strip().splitlines()[:1]
+            why = (
+                f': "{inert_text(first_line[0], 200, mark_truncation=True)}"'
+                if first_line
+                else ""
+            )
+            return (
+                f"Decision index unavailable: strategic memory holds no copy of "
+                f"{self.STRATEGY_FILENAME} it could read{why}"
+            )
+        report = self._decision_projection or {"skipped_reason": "not_projected"}
+        caveat = None
+        if report.get("failed") or report.get("skipped_reason"):
+            caveat = (
+                "Caveat: the last projection of these decisions into the graph "
+                f"did not complete ({report.get('failed', 0)} failed"
+                + (
+                    f", {report['skipped_reason']}"
+                    if report.get("skipped_reason")
+                    else ""
+                )
+                + "), so recall_get may not find some ids below; strategy_view "
+                "section=decisions lists every decision from the file."
+            )
+        return render_decision_index(
+            decision_entries(self._data),
+            agent_id,
+            max_chars=min(max_chars, config.max_chars),
+            excerpt_chars=config.excerpt_chars,
+            caveat=caveat,
+        )
 
     async def recent_decisions(self, earliest: date) -> RecentDecisions:
         """Decisions dated ``earliest`` or later, read from STRATEGY.yaml now.

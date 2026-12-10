@@ -905,6 +905,28 @@ role = "technical_reviewer"
 # excerpt_chars = 240
 # max_chars = 1600     # whole section, ~400 tokens; at least excerpt_chars + 400
 
+# ---------------------------------------------------------------------------
+# [bootstrap.decision_index] — STRATEGY.yaml's decisions in the prompt (#4418)
+# ---------------------------------------------------------------------------
+# STRATEGY.yaml is never loaded into the system prompt as its own text: not by
+# default, not by a bootstrap_config row, not by bootstrap_add. The bootstrap
+# prompt carries the STRATEGY_DECISION_INDEX section instead, rendered when the
+# bootstrap files load: one line per current decision (day, decision id,
+# excerpt), newest first. It never cuts a line; the decisions that do not fit
+# are counted in a final line naming the recall call that pages through them.
+# Superseded decisions are left out and counted. Each id is read in full with
+# recall_get(item_id="<id>", node_type="strategy_decision"). Needs the
+# StrategicMemoryFeature and the SaveFeature. The section is also bounded by
+# [bootstrap] max_chars_per_file and what max_total_chars has left; if it
+# would not fit there it is left out whole, never cut.
+# Every key is optional; these are the defaults. An unknown key or invalid
+# value is reported in place of the index.
+#
+# [bootstrap.decision_index]
+# max_chars = 6000      # whole section, ~2,700 tokens (ids are token-dense);
+#                       # at least excerpt_chars + 1000
+# excerpt_chars = 120
+
 
 # ---------------------------------------------------------------------------
 # Semantic inference — bounded RDFS / approved OWL 2 RL maintenance (#2746)

@@ -15,7 +15,7 @@ import json
 import logging
 from collections import OrderedDict
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
 from kestrel_sovereign.conversation_speakers import project_conversation_message
 from kestrel_sovereign.execution_custody import is_execution_control_error
@@ -112,6 +112,7 @@ from kestrel_sovereign.features.bootstrap.loader import (
     DEFAULT_MAX_CHARS_PER_FILE,
     DEFAULT_MAX_TOTAL_CHARS,
     BootstrapLoader,
+    RenderedSection,
 )
 from kestrel_sovereign.features.bootstrap.loader import (
     truncate_content as truncate_bootstrap_content,  # noqa: F401
@@ -144,6 +145,7 @@ class ContextBuilder:
         semantic_maintenance_limits=None,
         semantic_answerability_gate=None,
         context_clause_registry=None,
+        rendered_bootstrap_sections: Sequence[RenderedSection] = (),
     ):
         """
         Initialize the context builder.
@@ -160,6 +162,9 @@ class ContextBuilder:
                 ``bootstrap_remove`` entries persist and are reloaded via
                 :meth:`load_bootstrap_db_config` (#2135, F099).
             agent_id: Agent DID, required alongside ``db`` for persistence.
+            rendered_bootstrap_sections: Bootstrap sections rendered rather
+                than read, such as STRATEGY.yaml's decision index (#4418);
+                see :class:`RenderedSection`.
         """
         self.storage = storage
         self._llm_service = llm_service
@@ -208,6 +213,7 @@ class ContextBuilder:
             db=db,
             agent_id=agent_id,
             audit_name_validator=self._validate_bootstrap_audit_names,
+            rendered_sections=rendered_bootstrap_sections,
         )
 
         bind_reserved_names = getattr(

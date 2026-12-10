@@ -270,7 +270,8 @@ async def test_the_bootstrap_cache_alone_would_not_have_shown_it(
 ):
     """The control for the test above: with the new section switched off, the
     same wake turn's prompt lacks the decision. The bootstrap loader cached
-    STRATEGY.yaml at boot; that is the blind spot the section closes."""
+    STRATEGY.yaml at boot (since #4418, the decision index rendered from it);
+    that is the blind spot the section closes."""
     from kestrel_sovereign.agent import preturn_state
 
     monkeypatch.delenv("KESTREL_CONTINUATION_CHECK", raising=False)
