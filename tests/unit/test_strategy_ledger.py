@@ -221,15 +221,19 @@ async def _feature(tmp_path, *, graph=None, strategy=None, governed=True):
 
 class TestTheLedgerIsNotABootstrapFile:
     def test_ledger_is_absent_from_the_bootstrap_file_list(self):
-        """Adding it there would undo the entire point of the split."""
+        """Adding it there would undo the entire point of the split. Since
+        #4418 STRATEGY.yaml is not a bootstrap file either: the prompt carries
+        its decision index (tests/unit/test_strategy_decision_prompt_index.py).
+        """
         assert LEDGER_FILENAME not in DEFAULT_BOOTSTRAP_FILES
-        assert "STRATEGY.yaml" in DEFAULT_BOOTSTRAP_FILES
 
     @pytest.mark.asyncio
     async def test_migration_leaves_strategy_yaml_under_the_truncation_cap(
         self, tmp_path
     ):
-        """The acceptance bar: STRATEGY.yaml must load whole after migration."""
+        """Migration leaves the brief small. It was the acceptance bar while
+        STRATEGY.yaml loaded whole into the prompt; since #4418 the prompt
+        carries only its decision index, and the brief stays small anyway."""
         bulky = {
             "version": 1,
             "vision": "Ship the sovereign agent.",

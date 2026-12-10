@@ -32,7 +32,10 @@ from kestrel_sovereign.agent.system_prompt_assembler import (
     TORTOISE_DOCTRINE_FILENAME,
     legacy_bootstrap_audit_name,
 )
-from kestrel_sovereign.features.bootstrap.loader import DEFAULT_BOOTSTRAP_FILES
+from kestrel_sovereign.features.bootstrap.loader import (
+    DEFAULT_BOOTSTRAP_FILES,
+    INDEX_ONLY_FILES,
+)
 from kestrel_sovereign.operator import (
     ExecutionTargetRegistration,
     OperatorRegistrationSet,
@@ -169,15 +172,18 @@ class ContextClauseRegistry:
         ) = None
 
     _HOST_OWNED_AUDIT_NAMES = HOST_OWNED_AUDIT_NAMES
+    # A file the loader refuses to load whole stays reserved: a clause by its
+    # name would read, in the audit trail, as that file's text (#4418).
     _RESERVED_AUDIT_NAMES = frozenset(
         set(DEFAULT_BOOTSTRAP_FILES)
+        | INDEX_ONLY_FILES
         | {AGENTS_FILENAME, TORTOISE_DOCTRINE_FILENAME}
         | _HOST_OWNED_AUDIT_NAMES
     )
 
     def _local_reserved_audit_names(self) -> frozenset[str]:
         names = set(self._RESERVED_AUDIT_NAMES)
-        bootstrap_names = set(DEFAULT_BOOTSTRAP_FILES)
+        bootstrap_names = set(DEFAULT_BOOTSTRAP_FILES) | INDEX_ONLY_FILES
         if self._reserved_audit_name_provider is not None:
             provided_names = tuple(self._reserved_audit_name_provider())
             names.update(provided_names)

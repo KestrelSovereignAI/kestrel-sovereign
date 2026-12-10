@@ -270,7 +270,8 @@ async def test_the_bootstrap_cache_alone_would_not_have_shown_it(
 ):
     """The control for the test above: with the new section switched off, the
     same wake turn's prompt lacks the decision. The bootstrap loader cached
-    STRATEGY.yaml at boot; that is the blind spot the section closes."""
+    STRATEGY.yaml at boot (since #4418, the decision index rendered from it);
+    that is the blind spot the section closes."""
     from kestrel_sovereign.agent import preturn_state
 
     monkeypatch.delenv("KESTREL_CONTINUATION_CHECK", raising=False)
@@ -690,6 +691,47 @@ async def test_an_unreadable_strategy_file_is_reported_not_hidden(tmp_path):
     assert "Strategy decisions: unknown" in block
     assert "could not be read at turn start" in block
     assert "fine at boot" not in block
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_strategy_file_is_reported_without_its_text(tmp_path):
+    """PyYAML's error quotes the line it failed on, under a caret, after its
+    first line. Flattened onto one line, that put the file's own text in
+    the always-on block (#4418 review); only the first line is shown."""
+    feature = await _feature(tmp_path, [_decision("fine at boot")])
+    (tmp_path / "STRATEGY.yaml").write_text(
+        "decisions:\n  - decision: SECRET_PLAN_TEXT keep: going\n",
+        encoding="utf-8",
+    )
+
+    block = await build_operational_state_block(_agent_with(feature))
+
+    assert block is not None
+    assert "could not be read at turn start" in block
+    assert "mapping values are not allowed here" in block
+    assert "SECRET_PLAN_TEXT" not in block
+
+
+def test_a_read_error_is_rendered_as_its_first_line_only():
+    """The error above names the file by its full path, so under a long
+    temporary directory the 200-character cap alone can cut the quoted line
+    off. Rendered directly, the rule is pinned whatever the path."""
+    error = (
+        "/a/STRATEGY.yaml could not be parsed as YAML: mapping values are not "
+        'allowed here\n  in "<unicode string>", line 2, column 25:\n'
+        "      - decision: SECRET_PLAN_TEXT keep: going\n"
+        "                            ^"
+    )
+
+    section = render_recent_decisions(
+        RecentDecisions(error=error), date(2026, 11, 2), RecentDecisionsConfig()
+    )
+
+    assert section == (
+        "Strategy decisions: unknown — STRATEGY.yaml could not be read at turn "
+        'start: "/a/STRATEGY.yaml could not be parsed as YAML: mapping values '
+        'are not allowed here"'
+    )
 
 
 @pytest.mark.asyncio

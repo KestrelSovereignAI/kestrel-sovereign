@@ -1,6 +1,7 @@
 """The strategy ledger: patterns and blockers, canonical but not prompt-injected.
 
-STRATEGY.yaml is a bootstrap file. Every byte of it is read into the system
+STRATEGY.yaml was a bootstrap file (until #4418, which replaced its text in
+the prompt with a decision index). Every byte of it was read into the system
 prompt on every turn and truncated at ``DEFAULT_MAX_CHARS_PER_FILE`` (20,000)
 by head+tail character offset. That is the right treatment for vision,
 milestones and stakeholders — a short standing brief. It is the wrong treatment

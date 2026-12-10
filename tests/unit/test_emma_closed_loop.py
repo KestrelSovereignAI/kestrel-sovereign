@@ -309,7 +309,11 @@ async def test_preturn_block_enabled_for_emma(monkeypatch, tmp_path):
     )
     db = tmp_path / "k.db"
     db.write_text("")
-    (tmp_path / "strategy.yaml").write_text(
+    from kestrel_sovereign.features.strategic_memory.feature import (
+        StrategicMemoryFeature,
+    )
+
+    (tmp_path / StrategicMemoryFeature.STRATEGY_FILENAME).write_text(
         "vision: Close the loop\nblockers: [keyboard]\n"
     )
     sec = SimpleNamespace(approval_queue=SimpleNamespace(pending_count=3))

@@ -753,6 +753,18 @@ class BootstrapFeature(Feature):
 
         filename = resolved.name
 
+        if loader.is_index_only(filename):
+            # Refused before anything is written, so no bootstrap_config row
+            # names a file the loader would never load (#4418): in any case,
+            # and as a link to it, since the data volume may be case
+            # insensitive.
+            return ToolResult.failed(
+                f"{filename} is never loaded into the prompt as its own text; "
+                "the prompt carries the index rendered from it, and the "
+                "strategy tools and recall read the rest.",
+                data={"filename": filename, "file_order": list(loader.file_order)},
+            )
+
         # Check for duplicate before checking file existence
         if filename in loader.file_order:
             return ToolResult.failed(

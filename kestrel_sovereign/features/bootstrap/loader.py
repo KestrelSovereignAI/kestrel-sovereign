@@ -12,12 +12,15 @@ Features:
 - Head+tail truncation to preserve context at both ends
 - Hot-reload support via reload()
 - Database-backed custom file configuration
+- Rendered sections: text derived from a file rather than the file itself
+  (the STRATEGY.yaml decision index, #4418)
 """
 
 import logging
 from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
 from kestrel_sovereign.execution_custody import is_execution_control_error
 
@@ -36,8 +39,63 @@ DEFAULT_BOOTSTRAP_FILES = [
     "MEMORY.md",
     "CAPABILITIES.md",
     "GOALS.md",
-    "STRATEGY.yaml",
 ]
+
+#: Files whose own text never enters the prompt, whatever names them: the
+#: default order, a caller's ``file_order``, :meth:`BootstrapLoader.add_file`
+#: or a ``bootstrap_config`` row. STRATEGY.yaml was a default bootstrap file
+#: until #4418. Its decision log grew past 500,000 characters, and the
+#: per-file cap kept the oldest 70% and newest 20% of 20,000 of them, cut
+#: mid-entry. It reaches the prompt only as the decision index a
+#: :class:`RenderedSection` renders from it; the file stays canonical.
+INDEX_ONLY_FILES = frozenset({"STRATEGY.yaml"})
+
+_INDEX_ONLY_FOLDED = frozenset(name.casefold() for name in INDEX_ONLY_FILES)
+
+
+def names_index_only_file(filename: str) -> bool:
+    """Whether ``filename`` names a file of :data:`INDEX_ONLY_FILES`: in any
+    case, and behind any directory part. An agent's data volume may be case
+    insensitive, where ``strategy.yaml`` and ``./STRATEGY.yaml`` both open
+    STRATEGY.yaml. A name can still reach the file as a link, which
+    :meth:`BootstrapLoader.is_index_only` also catches."""
+    return Path(filename).name.casefold() in _INDEX_ONLY_FOLDED
+
+
+class IndexOnlyFileError(ValueError):
+    """A bootstrap file was named that is never loaded as its own text."""
+
+    def __init__(self, filename: str) -> None:
+        self.filename = filename
+        super().__init__(
+            f"{filename} is never loaded into the prompt as its own text: it "
+            "reaches the prompt only as the index rendered from it (#4418)"
+        )
+
+
+class RenderedSectionOverBudget(Exception):
+    """A rendered section has something to show, but even its smallest whole
+    form is longer than the room it was offered."""
+
+
+@dataclass(frozen=True)
+class RenderedSection:
+    """A bootstrap section rendered from a file instead of read from one.
+
+    ``name`` is its place in the file order and its name in the prompt and
+    its audit trail. ``render(max_chars)`` returns the whole section in at
+    most ``max_chars`` characters, returns ``None`` when there is nothing to
+    show, and raises :class:`RenderedSectionOverBudget` when there is
+    something to show that does not fit. The loader never cuts a rendered
+    section, so a renderer owns its own budget and says itself what it left
+    out; and it reports a section the budget or a failed render left out as
+    skipped, never as absent. ``source`` is the file it is rendered from,
+    reported as its path.
+    """
+
+    name: str
+    source: str
+    render: Callable[[int], Optional[str]]
 
 DEFAULT_MAX_BYTES_PER_FILE = 10_240      # 10 KB
 DEFAULT_MAX_TOTAL_BYTES = 51_200         # 50 KB
@@ -46,6 +104,11 @@ DEFAULT_MAX_TOTAL_CHARS = 150_000        # Backward compat with context_builder
 
 # Minimum remaining budget to bother truncating into (otherwise skip the file)
 _MIN_USEFUL_CHARS = 100
+
+# Why a rendered section was left out, as list_files reports it:
+# "skipped (budget)" / "skipped (render failed)".
+_SKIPPED_BUDGET = "budget"
+_SKIPPED_RENDER_FAILED = "render failed"
 
 
 def truncate_content(content: str, max_chars: int) -> str:
@@ -98,6 +161,9 @@ class BootstrapLoader:
         agent_id: Agent DID, required when *db* is provided.
         audit_name_validator: Optional pre-mutation validator for the complete
             prospective file-name order.
+        rendered_sections: Sections rendered rather than read. Each is placed
+            after the files of ``file_order`` unless that already names it,
+            and so before any file a ``bootstrap_config`` row adds.
     """
 
     def __init__(
@@ -110,6 +176,7 @@ class BootstrapLoader:
         db=None,
         agent_id: Optional[str] = None,
         audit_name_validator: Optional[Callable[[Iterable[str]], object]] = None,
+        rendered_sections: Sequence[RenderedSection] = (),
     ):
         self._agent_data_path = Path(agent_data_path) if agent_data_path else None
         self._extra_paths: List[Path] = [
@@ -117,7 +184,17 @@ class BootstrapLoader:
         ]
         self._max_chars_per_file = max_chars_per_file
         self._max_total_chars = max_total_chars
-        self._file_order: List[str] = list(file_order or DEFAULT_BOOTSTRAP_FILES)
+        self._sections: Dict[str, RenderedSection] = {}
+        for section in rendered_sections:
+            if section.name in self._sections or section.name in INDEX_ONLY_FILES:
+                raise ValueError(f"rendered section name {section.name!r} is taken")
+            self._sections[section.name] = section
+        order = list(file_order or DEFAULT_BOOTSTRAP_FILES)
+        order.extend(name for name in self._sections if name not in order)
+        self._file_order: List[str] = [
+            filename for filename in order
+            if self._admissible(filename, "the file order")
+        ]
         self._db = db
         self._agent_id = agent_id
         self._audit_name_validator = audit_name_validator
@@ -131,7 +208,50 @@ class BootstrapLoader:
         # per-file and total-budget truncation has been applied.
         self._truncated_chars: Dict[str, int] = {}
         self._source_chars: Dict[str, int] = {}
+        # Rendered sections left out, by reason (the budget or a failed
+        # render), which list_files reports as skipped, not as missing.
+        self._sections_skipped: Dict[str, str] = {}
+        # Files left unread because they are an index-only file under
+        # another name (a link made after the name was admitted).
+        self._refused: set = set()
         self._loaded = False
+
+    def is_index_only(self, filename: str) -> bool:
+        """Whether ``filename`` names, or opens, a file of
+        :data:`INDEX_ONLY_FILES`: by its name in any case, or as the same
+        file under another name (a link) in the search paths."""
+        if names_index_only_file(filename):
+            return True
+        found = self._find_file(filename)
+        return found is not None and self._is_index_only_path(found)
+
+    def _is_index_only_path(self, path: Path) -> bool:
+        """Whether ``path`` is the same file as a file of
+        :data:`INDEX_ONLY_FILES` in any search path."""
+        for directory in self._search_paths():
+            for name in INDEX_ONLY_FILES:
+                original = directory / name
+                if original.exists() and path.samefile(original):
+                    return True
+        return False
+
+    def _admissible(self, filename: str, named_by: str) -> bool:
+        """Whether ``filename`` may enter the file order.
+
+        The gate every way into the order passes: a file of
+        :data:`INDEX_ONLY_FILES` never does, under any name. Loading checks
+        each file's identity again before reading it, for a link made after
+        the name was admitted.
+        """
+        if self.is_index_only(filename):
+            logger.warning(
+                "Bootstrap: %s names %s, which is never loaded as its own "
+                "text; it reaches the prompt only as its index (#4418)",
+                named_by,
+                filename,
+            )
+            return False
+        return True
 
     # ------------------------------------------------------------------
     # Public API
@@ -158,6 +278,8 @@ class BootstrapLoader:
         self._resolved_paths.clear()
         self._truncated_chars.clear()
         self._source_chars.clear()
+        self._sections_skipped.clear()
+        self._refused.clear()
         return self.load()
 
     def get_bootstrap_content(self) -> Dict[str, str]:
@@ -184,6 +306,7 @@ class BootstrapLoader:
         for filename in self._file_order:
             path = self._resolved_paths.get(filename)
             content = self._cache.get(filename)
+            section = self._sections.get(filename)
             if content is not None:
                 entry = {
                     "name": filename,
@@ -195,18 +318,39 @@ class BootstrapLoader:
                         else "loaded"
                     ),
                 }
+                if section is not None:
+                    entry["rendered_from"] = section.source
                 if filename in self._truncated_chars:
                     entry["truncated_chars"] = self._truncated_chars[filename]
                     entry["original_chars"] = self._source_chars.get(filename, len(content))
                 result.append(entry)
-            else:
-                # Try to find the file path even if not loaded
-                found_path = self._find_file(filename)
+            elif section is not None:
+                # Rendered, not read: nothing to show is "not found"; a
+                # section the budget or a failed render left out is
+                # "skipped (...)", which bootstrap_reload reports as dropped.
+                found_path = self._find_file(section.source)
+                skipped = self._sections_skipped.get(filename)
                 result.append({
                     "name": filename,
                     "path": str(found_path) if found_path else "not found",
                     "chars": 0,
-                    "status": "not found" if not found_path else "skipped (budget)",
+                    "status": f"skipped ({skipped})" if skipped else "not found",
+                    "rendered_from": section.source,
+                })
+            else:
+                # Try to find the file path even if not loaded
+                found_path = self._find_file(filename)
+                if filename in self._refused:
+                    status = "refused (index-only file)"
+                elif found_path:
+                    status = "skipped (budget)"
+                else:
+                    status = "not found"
+                result.append({
+                    "name": filename,
+                    "path": str(found_path) if found_path else "not found",
+                    "chars": 0,
+                    "status": status,
                 })
 
         return result
@@ -223,9 +367,14 @@ class BootstrapLoader:
 
         Returns:
             True if the file was added (not already present).
+
+        Raises:
+            IndexOnlyFileError: ``filename`` is one of :data:`INDEX_ONLY_FILES`.
         """
         if filename in self._file_order:
             return False
+        if not self._admissible(filename, "add_file"):
+            raise IndexOnlyFileError(filename)
         if self._audit_name_validator is not None:
             self._audit_name_validator((*self._file_order, filename))
         self._file_order.append(filename)
@@ -249,6 +398,8 @@ class BootstrapLoader:
         self._resolved_paths.pop(filename, None)
         self._truncated_chars.pop(filename, None)
         self._source_chars.pop(filename, None)
+        self._sections_skipped.pop(filename, None)
+        self._refused.discard(filename)
         return True
 
     @property
@@ -303,7 +454,9 @@ class BootstrapLoader:
                     continue
 
                 # Add to order if not already present
-                if file_name not in self._file_order:
+                if file_name not in self._file_order and self._admissible(
+                    file_name, f"a bootstrap_config row of {self._agent_id}"
+                ):
                     self._file_order.append(file_name)
 
             # Invalidate cache so next load() picks up changes
@@ -369,6 +522,8 @@ class BootstrapLoader:
         self._resolved_paths.clear()
         self._truncated_chars.clear()
         self._source_chars.clear()
+        self._sections_skipped.clear()
+        self._refused.clear()
 
         if not self._agent_data_path and not self._extra_paths:
             self._loaded = True
@@ -378,6 +533,64 @@ class BootstrapLoader:
         missing: List[str] = []
 
         for filename in self._file_order:
+            section = self._sections.get(filename)
+            if section is not None:
+                room = min(
+                    self._max_chars_per_file, self._max_total_chars - total_chars
+                )
+                if room <= _MIN_USEFUL_CHARS:
+                    self._sections_skipped[filename] = _SKIPPED_BUDGET
+                    logger.warning(
+                        f"Bootstrap budget exhausted, skipping {filename}"
+                    )
+                    break
+                try:
+                    content = section.render(room)
+                except RenderedSectionOverBudget as e:
+                    self._sections_skipped[filename] = _SKIPPED_BUDGET
+                    logger.warning(
+                        f"Bootstrap section {filename} does not fit the "
+                        f"{room} chars left for it, skipping it: {e}"
+                    )
+                    continue
+                except Exception as e:
+                    # As a file that fails to read is left out below: one
+                    # section must not take the whole prompt down. A renderer
+                    # handles what it expects, so this is a defect: loudly.
+                    if is_execution_control_error(e):
+                        raise
+                    self._sections_skipped[filename] = _SKIPPED_RENDER_FAILED
+                    logger.error(
+                        f"Failed to render bootstrap section {filename}: {e}",
+                        exc_info=True,
+                    )
+                    continue
+                if content is None or not content.strip():
+                    missing.append(filename)
+                    continue
+                if len(content) > room:
+                    # Never cut: a rendered section states its own omissions,
+                    # and a cut would drop that statement or split an entry.
+                    # A renderer that overruns its room is a defect: loudly.
+                    self._sections_skipped[filename] = _SKIPPED_BUDGET
+                    logger.error(
+                        f"Bootstrap section {filename} rendered {len(content)} "
+                        f"chars into {room}; leaving it out rather than "
+                        "cutting it"
+                    )
+                    continue
+                source_path = self._find_file(section.source)
+                self._cache[filename] = content
+                self._resolved_paths[filename] = (
+                    str(source_path) if source_path else section.source
+                )
+                self._source_chars[filename] = len(content)
+                total_chars += len(content)
+                logger.info(
+                    f"Rendered bootstrap section: {filename} ({len(content)} chars)"
+                )
+                continue
+
             filepath = self._find_file(filename)
             if filepath is None:
                 # All entries in DEFAULT_BOOTSTRAP_FILES are explicitly
@@ -395,6 +608,18 @@ class BootstrapLoader:
                 continue
 
             try:
+                # Checked again here, as the file is opened: a link to an
+                # index-only file made after its name was admitted is still
+                # that file (#4418).
+                if self._is_index_only_path(filepath):
+                    self._refused.add(filename)
+                    logger.warning(
+                        "Bootstrap: %s is the same file as an index-only "
+                        "file (%s); its own text is never loaded (#4418)",
+                        filename,
+                        ", ".join(sorted(INDEX_ONLY_FILES)),
+                    )
+                    continue
                 raw_content = filepath.read_text(encoding="utf-8")
                 source_chars = len(raw_content)
                 content = raw_content
@@ -452,14 +677,17 @@ class BootstrapLoader:
         Returns the first match, giving priority to the agent data path,
         then extra paths in order.
         """
-        search_paths: List[Path] = []
-        if self._agent_data_path:
-            search_paths.append(self._agent_data_path)
-        search_paths.extend(self._extra_paths)
-
-        for directory in search_paths:
+        for directory in self._search_paths():
             candidate = directory / filename
             if candidate.exists():
                 return candidate
 
         return None
+
+    def _search_paths(self) -> List[Path]:
+        """The directories searched, agent-specific first."""
+        search_paths: List[Path] = []
+        if self._agent_data_path:
+            search_paths.append(self._agent_data_path)
+        search_paths.extend(self._extra_paths)
+        return search_paths
