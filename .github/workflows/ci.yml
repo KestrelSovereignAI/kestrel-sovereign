@@ -1013,8 +1013,8 @@ jobs:
 
   # Integration tests (with services)
   # Skipped on main-branch pushes — by then the PR that landed this code
-  # already ran integration-tests against the merge commit. Re-running on
-  # the squash-merge adds cost without new signal. The integration +
+  # already ran integration-tests against the merge commit. Re-running after
+  # merging to main adds cost without new signal. The integration +
   # llm-tests suite is also the heaviest (services, GPUs, API credits),
   # more suited to local verification and special cases. See #682.
   #
@@ -1460,7 +1460,7 @@ jobs:
   # instance.
   #
   # Same `if:` as integration-tests, byte for byte: it is a browser tier, so a
-  # squash-merge to main or a duplicate issue-* push run skips it like the
+  # merge to main or a duplicate issue-* push run skips it like the
   # other expensive tiers. Pull requests always run it.
   console-smoke:
     # Pin this browser/native-library environment; ubuntu-latest moved to
