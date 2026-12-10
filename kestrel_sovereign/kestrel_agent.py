@@ -7633,11 +7633,15 @@ class KestrelAgent(
             await feature.post_all_features_loaded(self)
             self.features[feature.name] = feature
             feature.enabled = True
-            # Captures made by newly mounted tools can become live only now.
-            feature._kestrel_activation_pending = False
             bump_registry_generation(self)
             self._cached_features_prompt = self._build_features_prompt_section()
+            # Every fallible commit step has completed; mount-time captures
+            # become live only when the committed feature is fully visible.
+            feature._kestrel_activation_pending = False
         except (Exception, asyncio.CancelledError, BaseExceptionGroup) as activation_error:
+            # Revoke every capture made during a commit that did not finish.
+            feature._kestrel_activation_pending = True
+            feature._kestrel_activation_token = object()
             # Atomic activation: undo whatever partially registered so a failed
             # enable can't strand hooks / sources / tools. Soft teardown keeps
             # the instance loaded (re-enable-able). If exact-inverse drift makes

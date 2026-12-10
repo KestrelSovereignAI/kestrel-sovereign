@@ -63,7 +63,8 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
     originals = []
     for selected, required in ((feature, require_registered), (attached, False)):
         if selected is not None and not any(value is selected for value, _, _ in originals):
-            registered = required or any(
+            registered = required or getattr(
+                selected, "_kestrel_activation_pending", False) is True or any(
                 value is selected for value in getattr(host, "features", {}).values())
             activation_token = getattr(selected, "_kestrel_activation_token", None)
             originals.append((selected, registered, activation_token))
