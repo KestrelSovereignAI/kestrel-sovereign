@@ -16,7 +16,7 @@ from kestrel_sovereign.agent.context_builder import (
     DEFAULT_MAX_TOTAL_CHARS,
     truncate_bootstrap_content,
 )
-from kestrel_sovereign.features.bootstrap.loader import BootstrapLoader
+from kestrel_sovereign.features.bootstrap.loader import BootstrapLoader, IndexOnlyFileError
 from kestrel_sovereign.features.contribution_runtime import FeatureContributionRuntimeError
 
 
@@ -170,6 +170,21 @@ def test_repaired_bootstrap_stays_rejected_when_audit_name_is_claimed(tmp_path):
     assert "TOOLS.md" not in loader.reload()
     assert loader.file_order == ["IDENTITY.md"]
     assert loader.rejected_names == {"TOOLS.md"}
+
+
+def test_rejected_add_does_not_admit_file_after_symlink_repair(tmp_path):
+    strategy = tmp_path / "STRATEGY.yaml"
+    strategy.write_text("index only\n")
+    alias = tmp_path / "ALIAS.md"
+    alias.symlink_to(strategy)
+    loader = BootstrapLoader(agent_data_path=str(tmp_path), file_order=["AGENTS.md"])
+    with pytest.raises(IndexOnlyFileError):
+        loader.add_file("ALIAS.md")
+    assert loader.rejected_names == set()
+    assert loader.remove_file("ALIAS.md") is False
+    alias.unlink()
+    alias.write_text("Unconfigured guidance\n")
+    assert "ALIAS.md" not in loader.reload()
 
 
 class TestBuildSystemPromptWithBootstrap:

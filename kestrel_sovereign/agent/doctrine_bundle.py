@@ -281,6 +281,13 @@ def compute_ratifiable_doctrine_bundle(
     # partial, and a relative project root can record a checkout as AGENTS.md.
     cursor = 0
     previous_root = None
+
+    def matches_configured_extra(recorded: Path, configured: str) -> bool:
+        rel = Path(configured)
+        if rel.is_absolute():
+            return recorded == rel
+        return recorded.parts[-len(rel.parts):] == rel.parts
+
     for default in DEFAULT_ANCHORED_PATHS:
         if cursor >= len(checkout_list):
             break
@@ -293,6 +300,13 @@ def compute_ratifiable_doctrine_bundle(
             None,
         )
         if matched_suffix is None:
+            continue
+        if any(
+            matches_configured_extra(recorded, extra)
+            for extra in (extra_paths or [])
+        ):
+            # A partial receipt can begin with an extra whose basename is
+            # AGENTS.md. It cannot establish the previous checkout root.
             continue
         if previous_root is not None and recorded != previous_root / default:
             continue
@@ -370,11 +384,13 @@ def compute_ratifiable_doctrine_bundle(
                     f"Required checkout doctrine file is missing: {path}"
                 ) from exc
             rel = Path((extra_paths or [])[position - len(DEFAULT_ANCHORED_PATHS)])
-            recorded_extra = any(
-                Path(recorded) == rel if rel.is_absolute() else (
-                    Path(recorded).parts[-len(rel.parts):] == rel.parts
+            recorded_extra = (
+                str(previous_root / rel) in checkout_list
+                if previous_root is not None and not rel.is_absolute()
+                else any(
+                    matches_configured_extra(Path(recorded), str(rel))
+                    for recorded in checkout_list
                 )
-                for recorded in checkout_list
             )
             if recorded_extra:
                 raise DoctrineBundleError(

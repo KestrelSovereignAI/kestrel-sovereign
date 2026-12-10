@@ -738,11 +738,67 @@ async def test_first_anchor_refuses_source_change_between_hash_and_receipt(tmp_p
         ))
         agent = Agent()
         agent.storage = storage
-        assert await agent.ensure_doctrine_bundle_anchored() is None
+        with pytest.raises(DoctrineBundleError, match="source changed during first anchor"):
+            await agent.ensure_doctrine_bundle_anchored()
         properties = (await storage.get_node(DID)).properties
         assert "doctrine_bundle_hash" not in properties
         assert "doctrine_bundle_files" not in properties
         assert "doctrine_bundle_input_roles" not in properties
+
+
+@pytest.mark.asyncio
+async def test_first_wake_drops_when_anchor_sources_change_between_reads(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    extra = root / "team" / "AGENTS.md"
+    extra.parent.mkdir()
+    extra.write_text("Team instructions\n")
+    template = tmp_path / "signal.md"
+    template.write_text("A full-doctrine signal: {payload}")
+
+    class RacingAgent(_AuditingAgent):
+        def __init__(self, storage):
+            super().__init__(did=DID, constitution_hash="constitution-hash")
+            self.agent_id = DID
+            self.storage = storage
+            self.context_builder = SimpleNamespace(_bootstrap_files=OrderedDict())
+
+        async def _resolve_project_root_for_doctrine(self):
+            return root
+
+        async def compute_live_doctrine_bundle_hash(self):
+            result = await ConstitutionMixin.compute_live_doctrine_bundle_hash(self)
+            if extra.exists():
+                extra.unlink()
+            return result
+
+        async def ensure_doctrine_bundle_anchored(self):
+            return await ConstitutionMixin.ensure_doctrine_bundle_anchored(self)
+
+        async def get_anchored_doctrine_bundle_hash(self):
+            return await ConstitutionMixin.get_anchored_doctrine_bundle_hash(self)
+
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Racing dispatch",
+            properties={"doctrine_anchored_paths": ["team/AGENTS.md"]},
+        ))
+        agent = RacingAgent(storage)
+        environment = await _make_dispatcher(tmp_path, agent)
+        try:
+            environment.registry.register(_cognition_reg(
+                template, name="racing_doctrine_turn", constitution_injection="full",
+            ))
+            result = await environment.dispatcher.dispatch_signal(
+                _signal("racing_doctrine_turn", target=DID)
+            )
+            await _drain(environment)
+            assert result.status == Status.DROPPED_VALIDATION
+            assert "doctrine_bundle_anchor_failed" in (result.error or "")
+            assert agent.process_input_calls == []
+            assert "doctrine_bundle_hash" not in (await storage.get_node(DID)).properties
+        finally:
+            await environment.backend.close()
 
 
 @pytest.mark.asyncio
@@ -774,6 +830,35 @@ async def test_partial_old_receipt_cannot_lose_extra_when_checkout_moves(tmp_pat
         )
         assert "Previously anchored doctrine file is missing" in preview
         assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
+async def test_missing_optional_extra_does_not_match_nested_prior_extra(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    nested = root / "guides" / "TEAM.md"
+    nested.parent.mkdir()
+    nested.write_text("Guide\n")
+    extras = ["guides/TEAM.md", "TEAM.md"]
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Nested extra",
+            properties={"doctrine_anchored_paths": extras},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root, extra_paths=extras),
+            bootstrap_files=OrderedDict(),
+        )
+        accepted = await CommandHandler(agent).handle(
+            f"!reanchor-doctrine {candidate.hash}",
+            caller=CallerContext.sovereign(),
+        )
+        assert "Doctrine bundle re-anchored" in accepted
 
 
 @pytest.mark.asyncio

@@ -8200,7 +8200,7 @@ class SignalDispatcher:
         finally:
             clear_registered_receipt(receipt_failure)
 
-    async def _ensure_doctrine_bundle_anchored(self) -> None:
+    async def _ensure_doctrine_bundle_anchored(self) -> Optional[str]:
         """Codex round-18 P1: ensure the doctrine bundle is anchored
         on the agent_node BEFORE the first drift check. Without this,
         agents upgraded to Phase 1 would have no anchored hash and
@@ -8209,9 +8209,11 @@ class SignalDispatcher:
 
         Calls the optional `agent.ensure_doctrine_bundle_anchored()`
         hook (idempotent — returns the existing anchor if set,
-        otherwise writes a new one). Failures are logged but
-        non-fatal; the dispatch proceeds with whatever state the
-        agent ended up in."""
+        otherwise writes a new one). An inconsistent first doctrine
+        snapshot returns a validation error so this wake cannot proceed
+        without an anchor. Other legacy hook failures remain logged."""
+        from kestrel_sovereign.agent.doctrine_bundle import DoctrineBundleError
+
         ensure = getattr(self._agent, "ensure_doctrine_bundle_anchored", None)
         if not callable(ensure):
             return
@@ -8219,6 +8221,8 @@ class SignalDispatcher:
             value = ensure()
             if asyncio.iscoroutine(value):
                 await value
+        except DoctrineBundleError as error:
+            return f"doctrine_bundle_anchor_failed: {error}"
         except Exception as error:
             if is_tool_execution_terminal_error(error):
                 raise
@@ -8226,6 +8230,7 @@ class SignalDispatcher:
                 "agent.ensure_doctrine_bundle_anchored raised; "
                 "drift detection may be skipped for this dispatch"
             )
+        return None
 
     async def _build_constitution_audit(
         self, signal: Signal, registration: SourceRegistration
@@ -8250,7 +8255,9 @@ class SignalDispatcher:
         # we read anchored vs live hashes — first-time dispatch on
         # a fresh agent establishes the anchor; subsequent dispatches
         # detect drift normally.
-        await self._ensure_doctrine_bundle_anchored()
+        anchor_error = await self._ensure_doctrine_bundle_anchored()
+        if anchor_error is not None:
+            audit.drift_error = anchor_error
 
         get_const = getattr(self._agent, "get_constitution_hash", None)
         if callable(get_const):
@@ -8309,6 +8316,14 @@ class SignalDispatcher:
         # injected); auditors comparing across dispatches see what
         # ran. The anchored hash is in agent_node.properties already.
         audit.doctrine_bundle_hash = live_hash
+
+        if (
+            audit.drift_error is None
+            and anchored_hash is None
+            and live_hash is not None
+            and callable(getattr(self._agent, "ensure_doctrine_bundle_anchored", None))
+        ):
+            audit.drift_error = "doctrine_bundle_not_anchored: first anchor did not persist"
 
         if (
             anchored_hash is not None

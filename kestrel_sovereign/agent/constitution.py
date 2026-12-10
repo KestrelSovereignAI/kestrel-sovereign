@@ -298,6 +298,7 @@ class ConstitutionMixin:
             return None
 
         from kestrel_sovereign.agent.doctrine_bundle import (
+            DoctrineBundleError,
             PROP_BUNDLE_ANCHORED_AT,
             PROP_BUNDLE_FILES,
             PROP_BUNDLE_HASH,
@@ -358,13 +359,17 @@ class ConstitutionMixin:
                 "ensure_doctrine_bundle_anchored: file-list snapshot failed; "
                 "refusing incomplete anchor"
             )
-            return None
+            raise DoctrineBundleError(
+                "Doctrine first anchor could not snapshot its inputs"
+            ) from control_error
 
         if snapshot.hash != live_hash:
             logging.warning(
                 "ensure_doctrine_bundle_anchored: source changed between reads; refusing anchor"
             )
-            return None
+            raise DoctrineBundleError(
+                "Doctrine source changed during first anchor"
+            )
         agent_node.properties[PROP_BUNDLE_HASH] = live_hash
         agent_node.properties[PROP_BUNDLE_ANCHORED_AT] = datetime.now(
             timezone.utc

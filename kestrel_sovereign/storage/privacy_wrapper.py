@@ -1737,6 +1737,19 @@ def _is_path_list_or_none(value: Any) -> bool:
     )
 
 
+def _is_doctrine_input_roles(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and set(value) == {"anchored_files", "bootstrap_names"}
+        and all(
+            isinstance(value[key], list)
+            and _is_path_list_or_none(value[key])
+            and all("\r" not in item for item in value[key])
+            for key in ("anchored_files", "bootstrap_names")
+        )
+    )
+
+
 def _is_governance_receipt(value: Any, _depth: int = 0) -> bool:
     """A bounded, shallow governance-receipt container (or scalar / None).
 
@@ -1874,7 +1887,7 @@ _STRUCTURAL_NODE_SHAPES: Dict[str, _StructuralNodeShape] = {
             "constitution_reanchor_history": _is_governance_receipt,
             "doctrine_bundle_hash": _is_hex_hash_or_none,
             "doctrine_bundle_files": _is_path_list_or_none,
-            "doctrine_bundle_input_roles": _is_governance_receipt,
+            "doctrine_bundle_input_roles": _is_doctrine_input_roles,
             "doctrine_bundle_anchored_at": _is_iso_timestamp_or_none,
             "doctrine_bundle_reanchor": _is_governance_receipt,
             "doctrine_bundle_reanchor_history": _is_governance_receipt,
@@ -4005,6 +4018,16 @@ class PrivacyEnforcingStorage:
                     f"otherwise-shaped value could carry user content and is "
                     f"default-denied in the current privacy config "
                     f"(storage={self._privacy_config.storage}) (#2672)."
+                )
+        if node_type == "agent" and "doctrine_bundle_input_roles" in properties:
+            roles = properties["doctrine_bundle_input_roles"]
+            files = properties.get("doctrine_bundle_files")
+            if not isinstance(files, list) or (
+                roles["anchored_files"] + roles["bootstrap_names"] != files
+            ):
+                raise PrivacyViolationError(
+                    f"Graph write '{operation}' blocked: doctrine input roles "
+                    "do not partition doctrine_bundle_files."
                 )
         if shape.hash_equals_node_id is not None:
             # The hash field must equal the node's own content-hash id, so a

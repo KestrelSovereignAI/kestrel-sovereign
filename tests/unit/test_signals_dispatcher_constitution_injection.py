@@ -1840,6 +1840,33 @@ async def test_dispatcher_auto_anchors_doctrine_bundle_on_first_dispatch(
 
 
 @pytest.mark.asyncio
+async def test_dispatcher_refuses_live_doctrine_when_first_anchor_did_not_persist(
+    tmp_path, template_path,
+):
+    class _UnanchoredAgent(_AuditingAgent):
+        async def ensure_doctrine_bundle_anchored(self):
+            return None
+
+    agent = _UnanchoredAgent(
+        constitution_hash="con_abc",
+        anchored_bundle_hash=None,
+        live_bundle_hash="live_bundle_without_anchor",
+    )
+    env = await _make_dispatcher(tmp_path, agent)
+    try:
+        env.registry.register(_cognition_reg(
+            template_path, name="unanchored_cog", constitution_injection="full",
+        ))
+        result = await env.dispatcher.dispatch_signal(_signal("unanchored_cog"))
+        await _drain(env)
+        assert result.status == Status.DROPPED_VALIDATION
+        assert "doctrine_bundle_not_anchored" in (result.error or "")
+        assert agent.process_input_calls == []
+    finally:
+        await env.backend.close()
+
+
+@pytest.mark.asyncio
 async def test_constitution_mixin_compute_live_returns_none_when_no_project_root(
     monkeypatch,
 ):

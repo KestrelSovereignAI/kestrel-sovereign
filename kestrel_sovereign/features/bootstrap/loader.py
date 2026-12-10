@@ -386,6 +386,8 @@ class BootstrapLoader:
         if filename in self._file_order:
             return False
         if not self._admissible(filename, "add_file"):
+            if filename not in self._declared_file_order:
+                self._rejected_names.discard(filename)
             raise IndexOnlyFileError(filename)
         if self._audit_name_validator is not None:
             self._audit_name_validator((*self._file_order, filename))
@@ -410,7 +412,8 @@ class BootstrapLoader:
         if filename not in self._file_order:
             if filename in self._rejected_names:
                 self._rejected_names.remove(filename)
-                self._declared_file_order.remove(filename)
+                if filename in self._declared_file_order:
+                    self._declared_file_order.remove(filename)
                 return True
             return False
         self._file_order.remove(filename)

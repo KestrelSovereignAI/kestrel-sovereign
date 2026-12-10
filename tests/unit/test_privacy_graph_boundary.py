@@ -1179,6 +1179,34 @@ async def test_agent_node_full_governance_vocabulary_admitted(tmp_path, mode):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("roles,files", [
+    ({"anchored_files": ["AGENTS.md"], "bootstrap_names": [], "note": "secret"}, ["AGENTS.md"]),
+    ({"anchored_files": ["AGENTS.md\nsecret"], "bootstrap_names": []}, ["AGENTS.md\nsecret"]),
+    ({"anchored_files": ["AGENTS.md"], "bootstrap_names": []}, ["OTHER.md"]),
+])
+async def test_volatile_doctrine_input_roles_require_exact_path_partition(
+    tmp_path, roles, files,
+):
+    async with AsyncStorage(str(tmp_path / "kestrel.db"), agent_id=AGENT_ID) as raw:
+        await raw.add_node(GraphNode(
+            node_id=AGENT_ID, node_type="agent", label="Kestrel",
+            properties={"constitution_hash": VALID_HASH},
+        ))
+        wrapper = PrivacyEnforcingStorage(raw, PrivacyMode.EPHEMERAL)
+        node = GraphNode(
+            node_id=AGENT_ID, node_type="agent", label="Kestrel",
+            properties={
+                "constitution_hash": VALID_HASH,
+                "doctrine_bundle_hash": VALID_HASH2,
+                "doctrine_bundle_files": files,
+                "doctrine_bundle_input_roles": roles,
+            },
+        )
+        with pytest.raises(PrivacyViolationError):
+            await wrapper.add_node(node, capability=CAP)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", VOLATILE_MODES)
 async def test_volatile_reanchor_superseded_receipt_refused_by_wrapper(tmp_path, mode):
     """A signed reanchor CHANGES ``genesis_audit`` and ADDS ``genesis_audit_history``
