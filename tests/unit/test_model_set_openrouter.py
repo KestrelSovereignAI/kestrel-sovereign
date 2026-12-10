@@ -8,7 +8,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 from kestrel_sdk.tools.result import ToolResultStatus
 from kestrel_sovereign.features.model.feature import ModelAgent
@@ -40,16 +40,34 @@ class TestModelSetOpenRouter:
         return json.loads(message.split(marker, 1)[1])
 
     @pytest.mark.asyncio
-    async def test_model_list_can_warm_only_the_requested_plan_route(self):
+    async def test_model_set_warms_only_the_requested_plan_route(self):
         feature, llm_service = await self._feature()
+        llm_service.providers = [{"name": "openai:api"}, {"name": "openai:plan"}]
         llm_service.discover_models_for_route = AsyncMock(return_value=[
             ModelInfo(id="gpt-6.2-sol", provider="openai", display_name="GPT-6.2 Sol"),
         ])
-        result = await feature.list_models(True, "openai:plan")
+        result = await feature.set_model("openai:plan", "gpt-6.2-sol")
         assert result.status is ToolResultStatus.OK
-        assert [model["id"] for model in result.data["models"]] == ["gpt-6.2-sol"]
-        llm_service.discover_models_for_route.assert_awaited_once_with("openai", "plan", use_cache=True)
+        llm_service.discover_models_for_route.assert_awaited_once_with("openai", "plan")
+        assert llm_service.resolve_model_preference.call_args_list == [
+            call("gpt-6.2-sol", "openai", "plan", validate=False),
+            call("gpt-6.2-sol", "openai", "plan"),
+        ]
+        llm_service.set_model_preference.assert_called_once_with("gpt-6.2-sol", "openai", "plan")
         llm_service.discover_all_models.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_refused_plan_switch_does_not_start_discovery(self):
+        feature, llm_service = await self._feature()
+        llm_service.providers = [{"name": "openai:plan"}]
+        llm_service.resolve_model_preference.side_effect = ValueError("plan route denied")
+        llm_service.discover_models_for_route = AsyncMock()
+
+        result = await feature.set_model("openai:plan", "gpt-6.2-sol")
+
+        assert result.status is ToolResultStatus.ERROR
+        llm_service.discover_models_for_route.assert_not_awaited()
+        llm_service.set_model_preference.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_cached_openrouter_model_keeps_full_id_and_uses_openrouter(self):

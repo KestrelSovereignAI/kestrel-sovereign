@@ -1489,6 +1489,7 @@ class StreamingMixin:
             reflection_guidance=reflection_guidance,
             system_prompt_addendum=system_prompt_addendum,
             tools=feature_tools,
+            prepare_automatic_plan=not force_local_only and model_override in (None, "auto"),
             # Span attribution only (#2940) — same as the non-streaming path.
             session_id=session_id,
         )

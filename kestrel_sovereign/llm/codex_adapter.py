@@ -3820,6 +3820,10 @@ class CodexAdapter(LLMAdapter):
             return None
         return self._visible_codex_models() if membership else []
 
+    def invalidate_model_catalog(self) -> None:
+        """Discard the use of a snapshot whose discovery failed admission."""
+        self._model_catalog_invalidated = True
+
     async def _load_live_codex_models(
         self, app: CodexAppServerClient, cancel_token: Optional[CancelToken] = None,
     ) -> _CodexModelCatalog:

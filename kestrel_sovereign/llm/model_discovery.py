@@ -917,10 +917,7 @@ class ModelDiscoveryMixin:
         if scoped_adapter is not None:
             # A fresh vendor cache says nothing about this service's plan
             # membership. The route picker runs the plan RPC on this loop.
-            shared_cache = get_shared_model_cache()
-            shared_cache.snapshot()
             models = await self._read_route_catalog(route_key, scoped_adapter)
-            shared_cache.snapshot()
             self._route_catalogs = {
                 **(getattr(self, "_route_catalogs", None) or {}),
                 route_key: models,
@@ -2038,10 +2035,14 @@ class ModelDiscoveryMixin:
 
     async def _read_route_catalog(self, route_key: str, adapter) -> list[ModelInfo]:
         vendor = route_key.partition(":")[0]
+        shared_cache = get_shared_model_cache()
+        shared_cache.snapshot()
         try:
             async with self._discovery_deadline(vendor, route_key, "route catalog", scoped=True):
                 models = await await_execution_work(self, adapter.list_models)
+            shared_cache.snapshot()
         except Exception as exc:
+            adapter.invalidate_model_catalog()
             if is_execution_control_error(exc) or execution_cleanup_debts(exc):
                 raise
             failures = getattr(self, "_route_discovery_failures", None)

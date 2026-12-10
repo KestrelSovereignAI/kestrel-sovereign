@@ -172,6 +172,7 @@ async def test_plan_only_general_catalog_applies_catalog_visibility(tmp_path, mo
 
 @pytest.mark.asyncio
 async def test_plan_auto_exposes_live_model_for_budgeting_without_pinning_it(tmp_path, monkeypatch):
+    from kestrel_sovereign.agent.context_manager import ContextManager
     from kestrel_sovereign.agent import token_counter
     from kestrel_sovereign.llm import model_catalog
     from kestrel_sovereign.llm.codex_adapter import CodexAdapter
@@ -187,11 +188,20 @@ async def test_plan_auto_exposes_live_model_for_budgeting_without_pinning_it(tmp
             return {"config": {"model": "plan-window-test"}}
         return {"data": [{"model": "unconfigured-default", "isDefault": True}, {"model": "plan-window-test"}]}
     adapter._client = MagicMock(ensure_started=AsyncMock(), request=request)
-    await adapter.list_models()
     svc = process_local_service([{
         "name": "openai:plan", "vendor": "openai", "route": "plan",
         "model": "auto", "adapter": adapter, "client": None,
     }])
+    manager = ContextManager.__new__(ContextManager)
+    manager._llm_service = svc
+
+    async def plan(**_kwargs):
+        assert manager.model == "openai:plan/plan-window-test"
+
+    manager.build_context_plan = AsyncMock(side_effect=plan)
+    manager._commit_and_render_plan = AsyncMock()
+    assert manager.model == "openai:plan/auto"
+    await manager.build_context(query="hi", constitution="test", prepare_automatic_plan=True)
     active = svc.get_active_model_selection()
     assert active["is_auto"] and active["model"] == "openai:plan/plan-window-test"
     assert token_counter.TokenCounter(active["model"]).get_context_limit() == 128000
@@ -237,13 +247,16 @@ async def test_warm_api_catalog_does_not_start_cold_plan_discovery(api_has_model
 async def test_scoped_plan_listing_honors_shared_discovery_control(retained_before_read):
     from kestrel_sovereign.execution_custody import ExecutionAuthorityError
     from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from tests.utils.override_writers import as_operator
     from tests.utils.process_local_llm_service import process_local_service
 
     cache = get_shared_model_cache()
     control = ExecutionAuthorityError("shared refresh authority revoked")
     adapter = CodexAdapter()
+    app = MagicMock(request=AsyncMock(return_value={"data": [{"model": "plan"}]}))
 
     async def list_models():
+        await adapter._refresh_codex_models(app)
         cache._refresh_error = control
         return [_chat("plan")]
 
@@ -257,10 +270,15 @@ async def test_scoped_plan_listing_honors_shared_discovery_control(retained_befo
     try:
         with pytest.raises(ExecutionAuthorityError, match="shared refresh authority revoked"):
             await svc.discover_models_for_route("openai", "plan")
+        with as_operator(), pytest.raises(ExecutionAuthorityError, match="shared refresh authority revoked"):
+            svc.set_model_preference("plan", vendor="openai", route="plan")
     finally:
         cache._refresh_error = None
     assert adapter.list_models.await_count == (0 if retained_before_read else 1)
-    assert not getattr(svc, "_route_catalogs", None)
+    assert not (getattr(svc, "_route_catalogs", None) or {}).get("openai:plan")
+    assert svc.get_model_preference().get("model") is None
+    with as_operator(), pytest.raises(ValueError, match="before its live Codex catalog is loaded"):
+        svc.set_model_preference("plan", vendor="openai", route="plan")
 
 
 @pytest.mark.asyncio

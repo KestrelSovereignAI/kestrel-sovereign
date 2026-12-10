@@ -2796,6 +2796,10 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         # shared vendor cache would permit e.g. ``gpt-5.5-pro`` on the plan
         # route (the #1933 skew). So we resolve the route-scoped verdict first.
         self._ensure_route_catalogs_sync()
+        from .model_cache import get_shared_model_cache
+
+        if any(provider.get("name") == "openai:plan" for provider in matching):
+            get_shared_model_cache().snapshot()
         # First pass: route's own default, and route-scoped catalogs.
         scoped_missed = 0  # matched routes that are scoped, populated, and missed
         cold_plan_catalog = False
@@ -2833,7 +2837,6 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             )
 
         # Fall back to the shared vendor catalog for non-route-scoped routes.
-        from .model_cache import get_shared_model_cache
         catalog = get_shared_model_cache().get_any()
         if not catalog:
             return  # no vendor discovery yet → permit (cold-start)
@@ -3101,6 +3104,20 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         determines the active route. A model-only mandate remains model-only.
         """
         return resolve_active_model_selection(self)
+
+    @execution_work_operation
+    async def prepare_automatic_plan_context(self) -> None:
+        """Resolve the active automatic Plan model before context budgeting."""
+        if self.get_active_model_selection()["model"] != "openai:plan/auto":
+            return
+        if not self._filter_providers_by_selector(self._available_providers(), "openai:plan"):
+            return
+        try:
+            await self.discover_models_for_route("openai", "plan")
+        except Exception as exc:
+            if is_execution_control_error(exc) or is_tool_execution_terminal_error(exc):
+                raise
+            logger.warning("Could not resolve the automatic Plan model for context budgeting: %s", exc)
 
     def effective_request_timeout(
         self,

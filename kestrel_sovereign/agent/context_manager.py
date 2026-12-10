@@ -14,6 +14,7 @@ replacing scattered context retrieval throughout the codebase.
 Refactored to serve as an orchestration layer that delegates to specialized managers.
 """
 
+import inspect
 import logging
 import os
 from copy import deepcopy
@@ -436,8 +437,14 @@ class ContextManager:
         anchored_doctrine: Optional["OrderedDict[str, str]"] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         session_id: Optional[str] = None,
+        prepare_automatic_plan: bool = False,
     ) -> ContextResult:
         """Plan, commit, and render the production context for one turn."""
+
+        if prepare_automatic_plan:
+            prepare = getattr(self._llm_service, "prepare_automatic_plan_context", None)
+            if inspect.iscoroutinefunction(prepare):
+                await prepare()
 
         plan = await self.build_context_plan(
             query=query,

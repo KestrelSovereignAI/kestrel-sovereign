@@ -9093,6 +9093,10 @@ Expected Duration: {expected_duration}
             system_prompt_budget_bytes=system_prompt_budget_bytes,
             anchored_doctrine=anchored_doctrine,
             tools=feature_tools,
+            prepare_automatic_plan=(
+                model_override in (None, "auto")
+                and self.privacy_agent.privacy_config.allows_cloud_llm()
+            ),
             # Span attribution only (#2940): memory retrieval's answerability
             # judge issues its own LLM call, and this is the only place the
             # turn's session is in scope to name it. History filtering is

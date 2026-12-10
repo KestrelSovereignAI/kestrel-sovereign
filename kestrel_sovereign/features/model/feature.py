@@ -152,26 +152,17 @@ class ModelAgent(Feature):
 
     @tool(
         name="list_models",
-        description="List available AI models. Pass a vendor:route such as openai:plan to list that route.",
+        description="List all available AI models.",
         category=ToolCategory.MODEL_MANAGEMENT,
         command_prefix="!model-list"
     )
-    async def list_models(self, use_cache: bool = True, route: Optional[str] = None) -> ToolResult:
+    async def list_models(self, use_cache: bool = True) -> ToolResult:
         """List all available models from all providers.
 
-        For one route, use ``!model-list true openai:plan`` or pass ``route``
-        by name in a tool call. Returns compact summaries.
+        Returns compact summaries to avoid context blowout (765+ models).
         """
         try:
-            if route is None:
-                models = await self.llm_service.discover_all_models(use_cache=use_cache)
-            else:
-                vendor, _, route_name = route.partition(":")
-                if not vendor or not route_name:
-                    return ToolResult.failed("Expected a vendor:route such as openai:plan.")
-                models = await self.llm_service.discover_models_for_route(
-                    vendor, route_name, use_cache=use_cache,
-                )
+            models = await self.llm_service.discover_all_models(use_cache=use_cache)
         except Exception as e:
             if is_execution_control_error(e):
                 raise
@@ -617,6 +608,10 @@ class ModelAgent(Feature):
             # recorded, so a refused switch records no consent to it.
             provenance = tool_write_provenance("set_model")
             with override_writer(provenance):
+                if vendor == "openai" and route == "plan":
+                    self.llm_service.resolve_model_preference(model_name, vendor, route, validate=False)
+                    if any(p.get("name") == "openai:plan" for p in self.llm_service.providers):
+                        await self.llm_service.discover_models_for_route(vendor, route)
                 self.llm_service.resolve_model_preference(model_name, vendor, route)
 
             # Record agent consent before applying the change
