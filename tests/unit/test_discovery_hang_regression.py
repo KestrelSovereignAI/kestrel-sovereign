@@ -74,7 +74,7 @@ async def test_generate_with_messages_lazy_resolves_auto_models():
     }
     svc.providers = [seed_provider]
 
-    async def _fake_discover(use_cache: bool = True):
+    async def _fake_discover(use_cache: bool = True, *, include_scoped_routes: bool = True):
         seed_provider["model"] = "llama3.2:3b"
         return []
 
@@ -119,7 +119,7 @@ async def test_streaming_path_lazy_resolves_auto_models():
     }
     svc.providers = [seed_provider]
 
-    async def _fake_discover(use_cache: bool = True):
+    async def _fake_discover(use_cache: bool = True, *, include_scoped_routes: bool = True):
         seed_provider["model"] = "llama3.2:3b"
         return []
 

@@ -225,6 +225,40 @@ async def test_warm_api_catalog_does_not_start_cold_plan_discovery(api_has_model
     ]
     plan.list_models.assert_not_awaited()
     api.list_models.assert_not_awaited()
+    svc.providers[0]["model"] = "auto"
+    await svc._ensure_models_discovered()
+    plan.list_models.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retained_before_read", [False, True])
+async def test_scoped_plan_listing_honors_shared_discovery_control(retained_before_read):
+    from kestrel_sovereign.execution_custody import ExecutionAuthorityError
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from tests.utils.process_local_llm_service import process_local_service
+
+    cache = get_shared_model_cache()
+    control = ExecutionAuthorityError("shared refresh authority revoked")
+    adapter = CodexAdapter()
+
+    async def list_models():
+        cache._refresh_error = control
+        return [_chat("plan")]
+
+    adapter.list_models = AsyncMock(side_effect=list_models)
+    svc = process_local_service([{
+        "name": "openai:plan", "vendor": "openai", "route": "plan",
+        "model": "auto", "adapter": adapter, "client": None,
+    }])
+    if retained_before_read:
+        cache._refresh_error = control
+    try:
+        with pytest.raises(ExecutionAuthorityError, match="shared refresh authority revoked"):
+            await svc.discover_models_for_route("openai", "plan")
+    finally:
+        cache._refresh_error = None
+    assert adapter.list_models.await_count == (0 if retained_before_read else 1)
+    assert not getattr(svc, "_route_catalogs", None)
 
 
 @pytest.mark.asyncio

@@ -2693,7 +2693,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
     ) -> Dict[str, Optional[str]]:
         """Resolve and validate a mandate; see :meth:`resolve_model_preference`."""
         if vendor is None:
-            resolved = self._resolve_vendor_for_model(model)
+            resolved = self._resolve_vendor_for_model(model, route=route)
             if isinstance(resolved, list):
                 raise ValueError(
                     f"Model '{model}' is ambiguous — served by {resolved}. "
@@ -2871,7 +2871,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             return {model.id for model in catalogs[route_key]}
         return None
 
-    def _resolve_vendor_for_model(self, model: str) -> Optional[Any]:
+    def _resolve_vendor_for_model(self, model: str, *, route: Optional[str] = None) -> Optional[Any]:
         """Resolve which vendor serves a given model id from discovery.
 
         Returns:
@@ -2886,7 +2886,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         scoped_vendors, unscoped_vendors, matching_scoped_vendors = set(), set(), set()
         for provider in getattr(self, "providers", ()) or ():
             vendor = provider.get("vendor")
-            if not vendor:
+            if not vendor or (route and provider.get("route") != route):
                 continue
             scoped_models = self._scoped_catalog_model_ids(provider)
             if scoped_models is None:
@@ -2899,6 +2899,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         vendors = sorted(matching_scoped_vendors | {
             m.provider for m in cache
             if m.id == model and m.provider and m.provider not in scoped_only
+            and (route is None or m.provider in unscoped_vendors)
         })
         if not vendors:
             return None
@@ -4061,7 +4062,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         The route's own configured model counts as available (so a route with
         a configured default still works before discovery confirms it).
         """
-        if not model_id:
+        if not model_id or model_id == "auto":
             return True
         scoped_models = self._scoped_catalog_model_ids(provider)
         if scoped_models is not None:

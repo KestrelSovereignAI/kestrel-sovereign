@@ -487,7 +487,7 @@ class StreamingMixin:
             for p in providers
         ):
             try:
-                await self.discover_all_models(use_cache=True)
+                await self.discover_all_models(use_cache=True, include_scoped_routes=False)
             except Exception as exc:
                 if is_execution_control_error(exc):
                     raise

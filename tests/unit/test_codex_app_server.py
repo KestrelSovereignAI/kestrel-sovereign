@@ -184,6 +184,19 @@ class TestFeatureInventory:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    @pytest.mark.asyncio
+    async def test_feature_inventory_timeout_is_retryable_transport_failure(self, tmp_path, monkeypatch):
+        binary = tmp_path / "probe"
+        binary.write_text("#!/bin/sh\nexec sleep 2\n")
+        binary.chmod(0o755)
+        monkeypatch.setattr(
+            "kestrel_sovereign.llm.codex_app_server._FEATURE_PROBE_TIMEOUT_SECONDS", 0.05,
+            raising=False,
+        )
+        client = CodexAppServerClient(binary=str(binary))
+        with pytest.raises(CodexAppServerTransportError, match="features list timed out"):
+            await client._read_codex_features()
+
 
 class TestPlanAccount:
     @pytest.mark.asyncio

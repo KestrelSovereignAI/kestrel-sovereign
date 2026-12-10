@@ -96,6 +96,7 @@ CODEX_APP_SERVER_READ_CHUNK_BYTES = 64 * 1024
 # An explicit override wins; otherwise use the binary embedded in ChatGPT.app.
 _CODEX_BIN_ENV = "KESTREL_CODEX_APP_SERVER_BIN"
 _FEATURE_PROBE_OUTPUT_LIMIT = 1024 * 1024
+_FEATURE_PROBE_TIMEOUT_SECONDS = 20
 _MAX_DORMANT_PROTOCOL_REFUSALS = 128
 _CODEX_BUNDLE_PATH = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
 
@@ -674,10 +675,10 @@ class CodexAppServerClient:
                 env={**os.environ, "CODEX_HOME": probe_home},
             )
             try:
-                async with asyncio.timeout(20):
+                async with asyncio.timeout(_FEATURE_PROBE_TIMEOUT_SECONDS):
                     await probe.complete
             except TimeoutError as exc:
-                raise CodexAppServerError("codex features list timed out") from exc
+                raise CodexAppServerTransportError("codex features list timed out") from exc
             finally:
                 # Close our pipe ends even when a wrapper's descendants
                 # inherited the other ends. The transport reaps the wrapper.

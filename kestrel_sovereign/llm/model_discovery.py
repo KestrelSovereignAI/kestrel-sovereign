@@ -912,7 +912,10 @@ class ModelDiscoveryMixin:
         if scoped_adapter is not None:
             # A fresh vendor cache says nothing about this service's plan
             # membership. The route picker runs the plan RPC on this loop.
+            shared_cache = get_shared_model_cache()
+            shared_cache.snapshot()
             models = await self._read_route_catalog(route_key, scoped_adapter)
+            shared_cache.snapshot()
             self._route_catalogs = {
                 **(getattr(self, "_route_catalogs", None) or {}),
                 route_key: models,

@@ -92,6 +92,19 @@ class TestBareModelResolution:
             with pytest.raises(ValueError, match="catalog has no match"):
                 svc.set_model_preference("api-only")
 
+    def test_bare_model_pin_honors_the_requested_route(self):
+        svc = _make_service()
+        svc.providers = [
+            _route("openai:plan", "openai", "plan"),
+            _route("openai:api", "openai", "api"),
+        ]
+        svc._route_catalogs = {"openai:plan": [_mk_model("plan-only", "openai")]}
+        with patch("kestrel_sovereign.llm.model_cache.get_shared_model_cache", return_value=_cached([])):
+            with pytest.raises(ValueError, match="catalog has no match"):
+                svc.set_model_preference("plan-only", route="api")
+            svc.set_model_preference("plan-only", route="plan")
+        assert svc.get_model_preference() == {"vendor": "openai", "model": "plan-only", "route": "plan"}
+
     def test_ambiguous_bare_model_refuses_with_vendor_list(self):
         """A model id served by >1 vendor (e.g. openrouter mirrors) must refuse."""
         svc = _make_service()
