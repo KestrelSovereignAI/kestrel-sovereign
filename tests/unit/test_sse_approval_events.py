@@ -9,16 +9,22 @@ so SecurityFeature approval popups never reached the browser.
 
 import asyncio
 import json
+from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
 from starlette.requests import Request
 
+from kestrel_sovereign.agent.event_manager import EventManagerMixin
+from kestrel_sovereign.auth import CallerContext
 from kestrel_sovereign.endpoints.agent import (
     _sse_connections,
     notifications_sse,
     router,
 )
+from kestrel_sovereign.features.security.approval_queue import ApprovalRequest
+from kestrel_sovereign.features.security.feature import SecurityFeature
 
 
 @pytest.fixture(autouse=True)
@@ -54,7 +60,7 @@ class _BusAgent:
         return []
 
 
-def _make_request(agent, disconnect_after_polls=3):
+def _make_request(agent, disconnect_after_polls=3, caller=None):
     """Build a real starlette Request wired to an app that holds the agent."""
     app = FastAPI()
     app.include_router(router)
@@ -84,7 +90,7 @@ def _make_request(agent, disconnect_after_polls=3):
         "client": ("testclient", 12345),
         "server": ("testserver", 80),
         "app": app,
-        "state": {},
+        "state": {"caller": caller},
     }
     return Request(scope, receive=receive)
 
@@ -140,9 +146,7 @@ async def test_approval_request_event_is_forwarded_to_sse_stream():
     # Payload preserved
     lines = [line for line in body.splitlines() if line.startswith("data: ")]
     approval_payloads = [
-        json.loads(line[len("data: "):])
-        for line in lines
-        if '"id": "req-abc"' in line
+        json.loads(line[len("data: ") :]) for line in lines if '"id": "req-abc"' in line
     ]
     assert approval_payloads, "approval_request payload missing from stream"
     assert approval_payloads[0]["feature"] == "ComputeFeature"
@@ -166,6 +170,7 @@ async def test_listener_is_registered_and_cleaned_up():
 @pytest.mark.asyncio
 async def test_agent_without_event_bus_does_not_crash():
     """An agent without add_event_listener still serves task notifications."""
+
     # MagicMock that explicitly lacks add_event_listener would still satisfy
     # hasattr() because MagicMock auto-creates attributes. Use a bare object.
     class MinimalAgent:
@@ -182,3 +187,74 @@ async def test_agent_without_event_bus_does_not_crash():
 
     # Should still send the connected event and not raise
     assert "event: connected" in body
+
+
+@pytest.mark.asyncio
+async def test_sovereign_approvals_reach_only_the_authorized_notification_stream(
+    monkeypatch,
+):
+    key = "test-sovereign-notification-key"
+    monkeypatch.setenv("KESTREL_API_KEY", key)
+
+    class Agent(EventManagerMixin):
+        agent_id = "did:test:admin-notifications"
+
+        def __init__(self):
+            self._event_listeners = []
+            self._pending_task_notifications = []
+
+    agent = Agent()
+    security = SimpleNamespace(agent=agent)
+
+    async def emit_approval(approval_id):
+        await SecurityFeature._emit_approval_request(
+            security,
+            ApprovalRequest(
+                id=approval_id,
+                feature_name="KestrelAdminFeature",
+                tool_name="kestrel_admin_configure_feature",
+                tool_args={"agent": "Nellie", "settings": {"limit": 8}},
+                created_at=datetime.now(UTC),
+                sovereign_once=True,
+                once_only=True,
+            ),
+        )
+
+    async def subscribe(caller):
+        response = await notifications_sse(
+            _make_request(
+                agent,
+                disconnect_after_polls=20,
+                caller=caller,
+            )
+        )
+        assert "event: connected" in await anext(response.body_iterator)
+        return response.body_iterator
+
+    ordinary = await subscribe(CallerContext.authenticated("other-user"))
+    owner = None
+    try:
+        async with asyncio.timeout(2):
+            await emit_approval("buffered-approval")
+            await agent.emit_event("public_test_event", {})
+            assert "public_test_event" in await anext(ordinary)
+
+            owner = await subscribe(CallerContext.sovereign(credential=key))
+            buffered = await anext(owner)
+            assert "buffered-approval" in buffered and '"limit": 8' in buffered
+            await emit_approval("live-approval")
+            await agent.emit_event("public_test_event", {})
+            assert "live-approval" in await anext(owner)
+            assert "public_test_event" in await anext(ordinary)
+            assert "public_test_event" in await anext(owner)
+
+            monkeypatch.setenv(
+                "KESTREL_API_KEY", "replacement-sovereign-notification-key"
+            )
+            await emit_approval("old-credential-must-not-see")
+            await agent.emit_event("public_test_event", {})
+            assert "public_test_event" in await anext(owner)
+    finally:
+        if owner is not None:
+            await owner.aclose()
+        await ordinary.aclose()

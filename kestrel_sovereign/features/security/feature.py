@@ -723,6 +723,7 @@ class SecurityFeature(Feature):
                     "args": request.tool_args,
                     "timestamp": request.created_at.isoformat(),
                     **({"once_only": True} if request.once_only else {}),
+                    **({"sovereign_only": True} if request.sovereign_once else {}),
                     **({"invocation_id": request.invocation_id} if request.invocation_id is not None else {}),
                     **({'native_action': request.native_action.to_dict()}
                        if request.native_action is not None else {}),
@@ -747,6 +748,7 @@ class SecurityFeature(Feature):
                 {
                     "id": request.id,
                     "reason": reason,  # "timeout" | "cancelled"
+                    **({"sovereign_only": True} if request.sovereign_once else {}),
                 },
             )
         else:
