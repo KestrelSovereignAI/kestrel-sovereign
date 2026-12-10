@@ -184,6 +184,9 @@ async def test_scheduled_tool_cannot_cross_its_feature_reactivation(scheduled_ca
 
 
 async def test_scheduled_tool_cannot_run_during_partial_reactivation(scheduled_case, monkeypatch):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
+
     case = scheduled_case
     original_claim = case.owner.tool_effect_store.claim
     original_initialize = case.feature.initialize
@@ -191,6 +194,7 @@ async def test_scheduled_tool_cannot_run_during_partial_reactivation(scheduled_c
     entered_enable = asyncio.Event()
     resume_enable = asyncio.Event()
     activation_task = None
+    selected_during_activation_refused = []
 
     async def initialize_and_restore_enabled():
         await original_initialize()
@@ -211,6 +215,12 @@ async def test_scheduled_tool_cannot_run_during_partial_reactivation(scheduled_c
         activation_task = asyncio.create_task(case.owner._activate_feature_runtime(case.feature))
         await asyncio.wait_for(entered_enable.wait(), 5)
         assert case.feature.enabled is True
+        selected_during_activation = _capture_tool_feature_registration(
+            case.owner, None, case.feature)
+        try:
+            selected_during_activation()
+        except ResourceConflict:
+            selected_during_activation_refused.append(True)
         return claim
 
     monkeypatch.setattr(case.owner.tool_effect_store, 'claim', claim_then_begin_reactivation)
@@ -220,6 +230,7 @@ async def test_scheduled_tool_cannot_run_during_partial_reactivation(scheduled_c
         await seed_occurrence(case, runner, 'scheduled_file_effect', {})
         await tick_and_settle(runner)
         assert entered_enable.is_set(), 'The reactivation never reached its awaited step'
+        assert selected_during_activation_refused, 'A tool selected during partial activation was admitted'
         assert not case.witness.exists(), 'An old call ran during partial reactivation'
         assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
     finally:
