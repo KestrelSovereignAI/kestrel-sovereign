@@ -298,4 +298,7 @@ def resolve_invocation_context(
         # merged sources so a resolve step can never silently drop a caller's
         # request to withhold prompt/response content from telemetry.
         redact_content=bool(explicit.redact_content or ambient.redact_content),
+        # This choice belongs only to the explicitly budgeted turn. Ambient
+        # billing identity must never apply a previous turn's model.
+        budgeted_plan_model=explicit.budgeted_plan_model,
     )

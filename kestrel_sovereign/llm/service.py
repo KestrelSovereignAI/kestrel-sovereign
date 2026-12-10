@@ -3120,7 +3120,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         self, model_override: Optional[str],
     ) -> tuple[Optional[str], Optional[str]]:
         """Return the budget model and any automatic Plan model it commits to."""
-        if self._effective_force_local_only(False):
+        if self.disabled or self._effective_force_local_only(False):
             return None, None
         selected = self._resolve_model_selector(model_override)
         if selected["model"] not in (None, "", "auto"):
@@ -4624,8 +4624,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         session_context = state.get_for_session(resolved.session_id)
         if session_context is None:
             return resolved
-        return LLMInvocationContext(
-            session_id=resolved.session_id,
+        return replace(
+            resolved,
             companion_id=resolved.companion_id or session_context.companion_id,
             user_id=resolved.user_id or session_context.user_id,
             correlation_id=(

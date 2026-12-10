@@ -171,6 +171,40 @@ async def test_plan_only_general_catalog_applies_catalog_visibility(tmp_path, mo
 
 
 @pytest.mark.asyncio
+async def test_cold_plan_listing_excludes_shared_api_rows_while_refreshing(monkeypatch):
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from tests.utils.process_local_llm_service import process_local_service
+
+    cache = get_shared_model_cache()
+    cache.set([_chat("api-only")], covered_vendors=frozenset({"openai"}))
+    service = process_local_service([
+        {"name": "openai:plan", "vendor": "openai", "route": "plan", "model": "auto", "adapter": CodexAdapter()},
+        {"name": "anthropic:api", "vendor": "anthropic", "route": "api", "model": "auto", "adapter": MagicMock()},
+    ])
+    schedule_refresh = MagicMock()
+    monkeypatch.setattr(cache, "refresh_in_background", schedule_refresh)
+
+    assert await service.discover_all_models(stale_while_revalidate=True) == []
+    schedule_refresh.assert_called_once()
+    assert [row.id for row in cache.get_any()] == ["api-only"]
+
+
+@pytest.mark.asyncio
+async def test_disabled_service_does_not_prepare_a_plan_turn():
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from tests.utils.process_local_llm_service import process_local_service
+
+    service = process_local_service([{
+        "name": "openai:plan", "vendor": "openai", "route": "plan", "model": "auto", "adapter": CodexAdapter(),
+    }])
+    service.discover_models_for_route = AsyncMock()
+    service.disabled = True
+
+    assert await service.prepare_turn_context_model(None) == (None, None)
+    service.discover_models_for_route.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("override", [None, "openai:plan", "openai:plan/auto"])
 async def test_plan_auto_exposes_live_model_for_budgeting_without_pinning_it(tmp_path, monkeypatch, override):
     from kestrel_sovereign.agent.context_manager import ContextManager, ContextResult

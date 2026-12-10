@@ -797,18 +797,22 @@ class ModelDiscoveryMixin:
         self, vendor_models: list[ModelInfo], include_scoped_routes: bool,
     ) -> list[ModelInfo]:
         """Include the plan catalog in a plan-only service's local model list."""
-        catalogs = getattr(self, "_route_catalogs", None) or {}
-        if not include_scoped_routes or "openai:plan" not in catalogs or any(
+        if not include_scoped_routes or any(
             route.get("vendor") == "openai" and route.get("name") != "openai:plan"
             for route in getattr(self, "providers", ())
         ):
             return vendor_models
-        current_plan_models = next((
-            adapter.current_catalog_models()
+        plan_adapter = next((
+            adapter
             for route, adapter in self._route_specific_catalog_adapters()
             if route == "openai:plan"
         ), None)
-        plan_models = catalogs["openai:plan"] if current_plan_models is None else current_plan_models
+        if plan_adapter is None:
+            return vendor_models
+        plan_models = plan_adapter.current_catalog_models()
+        if plan_models is None:
+            catalogs = getattr(self, "_route_catalogs", None) or {}
+            plan_models = catalogs.get("openai:plan", [])
         return [
             *[model for model in vendor_models if model.provider != "openai"],
             *get_catalog_service().enrich_models(list(plan_models)),

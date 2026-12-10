@@ -364,6 +364,7 @@ class CodexAppServerClient:
         self._next_id = 1
         self._pending: Dict[int, asyncio.Future] = {}
         self._pending_thread_starts: dict[int, Optional[CodexProtocolRefusal]] = {}
+        self._pending_turn_starts: dict[int, Optional[str]] = {}
         self._thread_protocol_refusals: dict[str, CodexProtocolRefusal] = {}
         self._unbound_protocol_refusal: Optional[CodexProtocolRefusal] = None
         # Notification sinks, keyed by threadId. Notifications carry
@@ -1337,10 +1338,19 @@ class CodexAppServerClient:
         if mid is not None and method is None:
             # Response to one of our requests.
             fut = self._pending.pop(mid, None)
+            result = msg.get("result")
+            if mid in self._pending_turn_starts:
+                owner = self._pending_turn_starts.pop(mid)
+                if isinstance(result, dict):
+                    turn_refusal = codex_turn_items_refusal(result.get("turn"))
+                    if turn_refusal is not None:
+                        # Preserve the reply's turn ID for interruption while
+                        # immediately fencing tool callbacks in the reader.
+                        self._latch_protocol_refusal(turn_refusal, owner)
             is_thread_start = mid in self._pending_thread_starts
             refusal = self._pending_thread_starts.pop(mid, None)
-            if is_thread_start and isinstance(msg.get("result"), dict):
-                thread = msg["result"].get("thread")
+            if is_thread_start and isinstance(result, dict):
+                thread = result.get("thread")
                 if isinstance(thread, dict) and isinstance(thread.get("id"), str):
                     refusal = self._thread_protocol_refusals.pop(thread["id"], None) or refusal
             if fut and not fut.done():
@@ -1355,7 +1365,7 @@ class CodexAppServerClient:
                         )
                     )
                 else:
-                    fut.set_result(msg.get("result"))
+                    fut.set_result(result)
             return
         if mid is not None and method is not None:
             if (
@@ -1453,7 +1463,7 @@ class CodexAppServerClient:
         refusal = None
         if method in {"item/started", "item/completed"}:
             refusal = codex_item_refusal(params.get("item"))
-        elif method in {"turn/completed", "turn/failed"}:
+        elif method in {"turn/started", "turn/completed", "turn/failed"}:
             refusal = codex_turn_items_refusal(params.get("turn"))
         if refusal is not None:
             self._latch_protocol_refusal(refusal, tid)
@@ -1853,6 +1863,8 @@ class CodexAppServerClient:
         self._pending[mid] = fut
         if method == "thread/start":
             self._pending_thread_starts[mid] = None
+        elif method == "turn/start":
+            self._pending_turn_starts[mid] = (params or {}).get("threadId")
         try:
             self._send({"id": mid, "method": method, "params": params or {}})
             return await asyncio.wait_for(
@@ -1892,6 +1904,7 @@ class CodexAppServerClient:
         finally:
             self._pending.pop(mid, None)
             self._pending_thread_starts.pop(mid, None)
+            self._pending_turn_starts.pop(mid, None)
 
     def notify(self, method: str, params: Optional[dict] = None) -> None:
         self._send({"method": method, "params": params or {}})

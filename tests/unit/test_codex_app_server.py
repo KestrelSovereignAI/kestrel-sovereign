@@ -562,7 +562,7 @@ class TestServerRequestHandlerRegistration:
         assert c._sent[-1]["error"]["code"] == -32601
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("frame", ["request", "item/started", "item/completed", "turn/completed"])
+    @pytest.mark.parametrize("frame", ["request", "item/started", "item/completed", "turn/started", "turn/completed"])
     async def test_protocol_refusal_fences_later_tool_callbacks(self, frame):
         import asyncio
 
@@ -590,7 +590,7 @@ class TestServerRequestHandlerRegistration:
                 c._dispatch({"id": 101, "method": "unknown/native", "params": {"threadId": "thread"}})
                 with pytest.raises(CodexAppServerError, match="unknown/native"):
                     await c._request_unguarded("turn/start", {"threadId": "thread"})
-            elif frame == "turn/completed":
+            elif frame.startswith("turn/"):
                 c._dispatch({"method": frame, "params": {
                     "threadId": "thread", "turn": {"status": "completed", "items": [{"type": "unknownTool"}]},
                 }})
@@ -609,6 +609,31 @@ class TestServerRequestHandlerRegistration:
         assert replies[100]["result"]["success"] is True
         assert replies[102]["result"]["success"] is False
         assert replies[103]["result"]["success"] is False
+
+    @pytest.mark.asyncio
+    async def test_initial_turn_reply_fences_tools_and_retains_id_for_interruption(self):
+        import asyncio
+
+        c = self._client()
+        sink = c.open_turn_sink("thread")
+
+        async def handle(_params):
+            pytest.fail("app-server admitted a tool after an unsafe turn/start reply")
+
+        c.register_server_request_handler("item/tool/call", handle, thread_id="thread")
+        request = asyncio.create_task(c._request_unguarded("turn/start", {"threadId": "thread"}))
+        await asyncio.sleep(0)
+        request_id = c._sent[0]["id"]
+        result = {"turn": {"id": "original-turn", "items": [{"type": "unreviewed"}]}}
+        c._dispatch({"id": request_id, "result": result})
+        c._dispatch({"id": 102, "method": "item/tool/call", "params": {"threadId": "thread"}})
+        c._dispatch({"method": "turn/completed", "params": {"threadId": "thread"}})
+
+        assert await request == result
+        await asyncio.gather(*tuple(c._server_request_tasks))
+        with pytest.raises(CodexAppServerError, match="unreviewed provider-native item"):
+            await anext(c.iter_turn_events(sink, thread_id="thread"))
+        assert c._sent[-1]["result"]["success"] is False
 
     @pytest.mark.asyncio
     async def test_handler_exception_becomes_error_response(self):

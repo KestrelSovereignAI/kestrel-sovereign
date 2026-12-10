@@ -271,6 +271,49 @@ async def llm_service(mock_config, mock_mandate_config, mock_provider_registry):
 # =============================================================================
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entrypoint", ["generate_with_messages", "stream_with_messages", "stream_with_tool_detection"])
+@pytest.mark.parametrize("recover_session_identity", [False, True])
+async def test_generation_uses_the_budgeted_plan_model(llm_service, entrypoint, recover_session_identity):
+    from tests.unit.test_codex_adapter import _TEXT_TURN, _adapter_with
+
+    adapter = _adapter_with(_TEXT_TURN)
+    app = adapter._client
+    app.aclose = AsyncMock()
+    original_request = app.request
+
+    async def request(method, params=None, *, timeout=120):
+        result = await original_request(method, params, timeout=timeout)
+        if method == "model/list":
+            result["data"].insert(0, {"model": "changed-default", "isDefault": True})
+        return result
+
+    app.request = request
+    llm_service.providers = [{
+        **llm_service.providers[0], "name": "openai:plan", "route": "plan",
+        "model": "auto", "adapter": adapter, "client": None,
+    }]
+    llm_service._track_model_usage = AsyncMock()
+    if recover_session_identity:
+        llm_service.set_observability_context("session", "companion", "user")
+        llm_service.reset_observability_context()
+    context = LLMInvocationContext(budgeted_plan_model="gpt-5.5")
+    arguments = {
+        "messages": [{"role": "user", "content": "hello"}],
+        "invocation_context": context, "session_id": "session",
+    }
+    generate = getattr(llm_service, entrypoint)
+    if entrypoint.startswith("stream_"):
+        chunks = [chunk async for chunk in generate(**arguments) if isinstance(chunk, str)]
+        assert "".join(chunks) == "Hello"
+    else:
+        assert await generate(**arguments) == "Hello"
+
+    start = next(params for method, params in app.requests if method == "turn/start")
+    assert start.get("model") == "gpt-5.5"
+    assert llm_service.providers[0]["model"] == "auto"
+
+
 class TestModelPreference:
     """Tests for model preference methods."""
 

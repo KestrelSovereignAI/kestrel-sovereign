@@ -1737,6 +1737,27 @@ class TestThreadStartParams:
 
 class TestCodexNativeToolBoundary:
     @pytest.mark.asyncio
+    async def test_unreviewed_initial_snapshot_is_audited_and_original_turn_interrupted(self, monkeypatch):
+        adapter = _adapter_with(_TEXT_TURN)
+        app = adapter._client
+        original_request = app.request
+
+        async def request(method, params=None, *, timeout=120):
+            result = await original_request(method, params, timeout=timeout)
+            if method == "turn/start":
+                result["turn"]["items"] = [{"type": "futureExecutor"}]
+            return result
+
+        monkeypatch.setattr(app, "request", request)
+        with pytest.raises(CodexAppServerError, match="unreviewed provider-native item"):
+            await adapter.get_response(
+                client="x", model="auto", messages=[{"role": "user", "content": "hi"}], session_id="s",
+            )
+        assert app.protocol_refusals == [("codex/unreviewedItem", "unknown_native_item")]
+        assert ("turn/interrupt", {"threadId": "thr-1", "turnId": "turn-1"}) in app.requests
+        assert "s" not in adapter._session_threads
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "item_type", ["commandExecution", "fileChange", "webSearch", "mcpToolCall", "futureExecutor"],
     )

@@ -3080,6 +3080,10 @@ class CodexAdapter(LLMAdapter):
             require_execution_work()
             async with callback_scope.wait():
                 turn_start_response = await app.request("turn/start", turn_params, timeout=60)
+            if isinstance(turn_start_response, dict):
+                refusal = codex_turn_items_refusal(turn_start_response.get("turn"))
+                if refusal is not None:
+                    raise refusal
 
             text_parts: List[str] = []
             final_text: Optional[str] = None
