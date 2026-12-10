@@ -16,7 +16,6 @@ import json
 import os
 import sqlite3
 import stat
-import tempfile
 import threading
 import uuid
 from contextlib import contextmanager
@@ -26,6 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from kestrel_sovereign.multi_agent.config import LocalAgentConfig
+from kestrel_sovereign.spawn.durable_json import write_json_atomically
 from kestrel_sovereign.spawn.mandate import (
     SpawnMandate,
     validate_spawn_max_child_depth,
@@ -686,7 +686,6 @@ class SpawnAuthorityRegistry:
         records: dict[str, SpawnAuthorityWitness],
         pending: dict[str, PendingSpawnAuthority],
     ) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": _REGISTRY_VERSION,
             "records": {
@@ -698,38 +697,7 @@ class SpawnAuthorityRegistry:
                 for reservation_id, reservation in sorted(pending.items())
             },
         }
-        descriptor, temporary_name = tempfile.mkstemp(
-            dir=self.path.parent,
-            prefix=f".{self.path.name}.",
-            suffix=".tmp",
-        )
-        temporary = Path(temporary_name)
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                json.dump(
-                    payload,
-                    stream,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    allow_nan=False,
-                )
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            if self.path.exists():
-                os.chmod(temporary, self.path.stat().st_mode & 0o7777)
-            else:
-                os.chmod(temporary, 0o600)
-            os.replace(temporary, self.path)
-            if os.name != "nt":
-                flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-                directory = os.open(self.path.parent, flags)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
-        finally:
-            temporary.unlink(missing_ok=True)
+        write_json_atomically(self.path, payload)
 
     def records(self) -> tuple[SpawnAuthorityWitness, ...]:
         return tuple(self._read().values())

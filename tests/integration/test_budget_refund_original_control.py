@@ -16,6 +16,7 @@ from kestrel_sovereign.execution_custody import (
     execution_commit_outcome, is_execution_control_error,
 )
 from kestrel_sovereign.multi_agent.agent_manager import AgentManager
+from tests.utils.settlement_wallet import DepositLedgerSettlement, treat_creditor_as_live
 from kestrel_sovereign.spawn.delegated_wallet import BudgetAllocation, DelegatedWallet
 from tests.integration.test_execution_authority_postgres import GenerationFence, native_pg as native_pg
 from tests.integration.test_execution_custody_review30_pg import lose_ack
@@ -68,8 +69,16 @@ async def test_original_native_refund_survives_join_callback_and_terminal_drain(
     entered, release = asyncio.Event(), asyncio.Event()
     originals, graphs, deposit_owners = [], [], []
 
-    class LocalPostgresWalletLedger:
+    class LocalPostgresWalletLedger(DepositLedgerSettlement):
         _balances = {"FIL": {"main": Decimal("0")}}
+        agent_id = "did:test:creditor"
+
+        async def settlement_released(self, allocation_id):
+            # The wallet's own record: the native credit row, read back.
+            credited = await observer.fetchval(
+                f'SELECT count(*) FROM "{schema}".effects WHERE id=184'
+            )
+            return (Decimal("10"), "FIL") if credited else None
 
         async def deposit(self, amount, currency=None, to_audit=False, memo=""):
             assert amount == Decimal("10") and currency == "FIL" and not to_audit
@@ -94,7 +103,14 @@ async def test_original_native_refund_survives_join_callback_and_terminal_drain(
             return True
 
     parent = LocalPostgresWalletLedger()
-    delegated = DelegatedWallet(parent, BudgetAllocation(child_did="did:test:unpublished-child", amount=Decimal("10")))
+    delegated = DelegatedWallet(parent, BudgetAllocation(
+        child_did="did:test:unpublished-child", parent_did="did:test:creditor",
+        amount=Decimal("10"),
+    ))
+    # The creditor ledger holds the allocation it reserved (#16 keys it by
+    # (allocation_id, creditor DID)).
+    parent.seed_allocation(delegated.allocation.allocation_id, Decimal("10"))
+    treat_creditor_as_live(monkeypatch)
     manager = AgentManager(base_data_dir=tmp_path)
     entry = (delegated, parent)
     manager._child_budgets["child"] = entry
@@ -257,6 +273,15 @@ async def test_original_native_refund_survives_join_callback_and_terminal_drain(
             assert len(withdrawals) == 1 and withdrawals[0] in chain
             assert withdrawals[0] not in tuple(_explicit_control_chain(manager._quarantined_shutdown_control)), "finite drain withdrawal leaked into shared source latch"
         assert tuple(_explicit_control_chain(originals[0])) == graphs[0], "refund completion mutated its original native source graph"
+        if route == "fleet-waiter":
+            # The terminal sweep retried the retained hold. Its settlement
+            # asked the wallet first: the uncertain credit had committed, so
+            # it settled the obligation without crediting again (#4328).
+            assert records[0].task.done() and "child" not in manager._child_budgets
+            assert manager._delegated_obligations().obligations() == []
+            assert len(deposit_owners) == 1
+            assert await observer.fetchval(f'SELECT count(*) FROM "{schema}".effects WHERE id=184') == 1
+            return
         assert records[0].task.done() and manager._child_budgets["child"] is entry
         if child_db is not None:
             assert not child_db.backend.is_connected and not child._runtime_publication_ready.is_set()

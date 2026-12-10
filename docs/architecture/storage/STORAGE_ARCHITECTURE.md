@@ -252,19 +252,118 @@ the close it withdrew from.
 The tail may instead stop watching the close before it ends: its step guard
 runs out, or the caller's deadline, by default the durable tail's own, leaves
 it no time. The close is
-then retained, and the first later shutdown or completion join that sees it
-end classifies it, once; every observer of it, concurrent ones included, gets
-that result. It is recorded as degraded, as above, only when it ended in an
-overrun report, its task was never asked to cancel, and the primary database
-explicitly reports no connection retirement pending. A retirement it cannot
-read, because primary storage, its database or the property is missing,
-counts as pending (fail closed). While the worker the close left running has
-not been confirmed retired, the overrun is raised to that observer and to
-every later one, `SQLiteCloseOverrunError` as before #4000 and never a
-`CancelledError`, so a later shutdown and the lifespan teardown fail with it.
-Releases that depend on that retirement are #4328. A retained close that
-failed, carries control evidence, or whose task was asked to cancel is raised
-as well. Each classification is logged once with the overrun's cause chain. A
+then retained, and every later shutdown or completion join that sees it end
+classifies it the same way, concurrent ones included. It is recorded as
+degraded, as above, when it ended in an overrun report and its task was never
+asked to cancel, whether or not the worker the close left running has retired
+yet (#4328): the first observer may come before that worker exits or after.
+A retained close that failed, carries control evidence, or whose task was
+asked to cancel is raised. Each classification is logged with the overrun's
+cause chain.
+
+A shutdown that completes DEGRADED can therefore leave a worker still in its
+native close. Nothing that cannot be undone is released for that agent until
+it has exited (#4328). Every such release goes through one function,
+`AgentResourceReleases.release_agent_resources`
+(`kestrel_sovereign.multi_agent.agent_release`):
+
+- the refund of the agent's delegated budget, then the pruning of its mandate
+  and parent edge;
+- the removal of its runtime namespace, by any of the three offboarding paths;
+- the end of its quarantine reservation, which lets the same name be admitted
+  again and its databases reopen;
+- a new host lifespan.
+
+The owner of those releases, the agent manager (or, in the standalone
+topology, the server), retains a `StorageRetirementHandle` when it starts the
+agent's shutdown, before anything is admitted. The handle holds the agent's
+primary database and the shutdown, never the agent, and reads one of three
+states live (`StorageRetirementState`):
+
+- `RETIRING`: the shutdown is still running, or the database reports a
+  connection retirement that can still end. Anything the database cannot
+  answer reads as retiring (fail closed).
+- `NOT_RETIRING`: nothing is retiring. That includes a shutdown that ended
+  without ever starting the storage close; such a release is admitted at
+  once rather than waiting forever.
+- `FAILED`: the database reports a retirement that nothing left can
+  complete (`connection_retirement_failed`): a retained close whose worker
+  exited and whose close and retirement tasks finished, with the native
+  connection's retirement never confirmed.
+
+While the handle is retiring, the function registers the release on the
+handle and returns `AgentReleaseDeferred`. That is not a failure: removal
+returns, a spawn rollback does not retry, and a fleet shutdown logs itself
+incomplete and returns. The name stays reserved, and a retried DELETE gets a
+409. One runner per agent awaits the handle and then runs the whole
+registered release once. It waits on the database's own close, retirement and
+SQLAlchemy disposal tasks, including a close still running after its worker
+exited, and an engine that is the only thing retiring. Nothing polls for it.
+
+A refund admitted at once is an ordinary release that the terminal drain
+joins, and a drain that has sealed admission refuses a new one. A spawn
+rollback's refund is the exception: the rollback owns and joins it, and the
+drain joins the rollback, so it is admitted while sealed and its failure
+reaches the rollback alone, leaving no unsafe ordinary-release record.
+
+A handle that reads `FAILED` releases nothing, and nothing waits on it. The
+release stays registered (`AgentReleaseDeferred` with `held` set), the name
+stays reserved, and one `StorageRetirementFailed` is recorded for the agent.
+`/health/detailed` names it under the `agent_resource_releases` check, and an
+operator releases it with the sovereign-only
+`POST /api/host/releases/failed-storage/{name}` (body: a `reason`), which
+calls `AgentManager.release_after_failed_storage_retirement` and runs the
+registered release once. Health and the host release routes ask one function,
+`host_release_manager`, which manager they mean: a fleet's, or on a
+standalone server the manager the root's Spawn feature owns for its spawn
+tree (kept by the feature while the root serves, and retained once a
+soft-disable or the root's shutdown stopped the tree). A standalone
+`/health/detailed` adds that manager's `agent_resource_releases` check to the
+root's own result. The route answers only while a lifespan is serving: a
+manager kept after its lifespan ended (below) is released by an embedding
+host calling that method itself, or by ending the process.
+
+A deferred refund is also a durable obligation in the host's
+`agent_data/.kestrel-delegated-obligations.json`, written when it is deferred,
+so a crash leaves the debt visible. It is `open`, with no amount and no
+reason: the release's own deferral is not a settlement deferral reason. The
+release is registered, with its runner armed, before that record is written,
+so a write that fails is raised without leaving the release with nothing to
+run it. A record a crash leaves while its refund is deferred has no amount and
+is never settled by core: an operator resolves it by hand. Once no live
+release owns it, `/health/detailed` lists it under
+`stranded_deferred_obligations`, read from the same obligation report, and the
+check fails, so it never reads as a deferral that resolves itself. Settling and resolving are
+described under "Budget Delegation" in
+`docs/architecture/core/AGENT_ECOSYSTEM.md`.
+
+The server keeps a fleet's agent manager, a standalone root's spawn manager,
+or the standalone handle, until then, and refuses a new lifespan meanwhile. A
+failure a deferred release left behind is surfaced in that refusal:
+`Exception`s are grouped into it, and any other `BaseException` (a
+`CancelledError`) propagates as itself. Such a failure is not a record of its
+own. It is kept only while the one record that owns it is outstanding, and
+`/health/detailed` lists it under `deferred_release_failures` with that
+record, failing the check:
+
+- a refund failure, by its unsafe ordinary-release record
+  (`unsafe_removal_budget_release:<id>`, cleared by
+  `AgentManager.acknowledge_unsafe_removal_budget_release_failure`);
+- a runtime removal failure, by its unsafe quarantined cleanup record
+  (`unsafe_quarantined_shutdown:<id>`, cleared by
+  `AgentManager.acknowledge_unsafe_quarantined_shutdown_failure`);
+- a failed storage close (`failed_storage_close:<name>`), by the operator's
+  release above.
+
+Acknowledging that record lets go of the failure, so a manager kept for it is
+let go at the next lifespan start rather than kept for good. A record evicted
+to keep its bound stays outstanding until the matching aggregate eviction
+acknowledgement. A refund held for an operator (`DelegatedRefundHeld`) is not
+kept this way: its durable obligation in `operator_conflict_hold` owns it,
+outlives the manager, and is resolved through the obligation route.
+`kestrel shell` and `python -m kestrel_sovereign.main` print that the agent's
+storage is not yet
+released and exit; the process waits on the worker before it ends. A
 storage close run by the dispatcher-fenced continuation is not covered: its
 join retries the continuation once, and while the worker is still in its
 native close that retry fails too. The join then raises

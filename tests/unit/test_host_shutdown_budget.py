@@ -138,7 +138,9 @@ async def _serving_host(agent, name: str, *, topology: str = "fleet"):
     app = FastAPI()
     manager = None
     if topology == "fleet":
-        manager = AgentManager()
+        # Its durable host state (delegated refund obligations, #4328) lives
+        # beside the agent, never in the checkout.
+        manager = AgentManager(base_data_dir=Path(agent.storage_path).parent)
         manager._agents[name] = agent
         manager._agent_names[agent.did] = name
         app.state.agent_manager = manager
@@ -654,90 +656,61 @@ async def test_a_storage_close_left_running_when_the_callers_deadline_ends_the_t
 
 
 @pytest.mark.asyncio
-async def test_a_retained_storage_close_whose_worker_has_not_retired_raises_its_overrun(
+async def test_a_retained_storage_close_overrun_is_degraded_before_its_worker_retires(
     tmp_path, host_budget, caplog, monkeypatch
 ):
-    """A retained storage-close step that ended in an overrun while the worker
-    it left running has not retired is not recorded as degraded (#4000). Its
-    observers get the overrun, ``SQLiteCloseOverrunError``, as before #4000,
-    and never a ``CancelledError``. The step is classified once, by its first
-    observer, so it is still raised once the worker has retired."""
+    """rv-4000-6, the first observer arriving before the worker retires: a
+    retained storage-close step that ended in an overrun is recorded as
+    degraded cleanup while the native close it started is still held on its
+    worker (#4328). No observer raises it, then or after the worker retires;
+    the releases that must wait for that worker are gated on the agent's
+    storage handle instead. ``test_a_storage_close_left_running_when_the_
+    callers_deadline_ends_the_tail_is_recorded_degraded`` is the other
+    ordering, its first observer arriving after the worker is joined."""
     caplog.set_level(logging.INFO)
-    body_completed = False
-    exit_failure = None
-    try:
-        async with booted_agent(
-            tmp_path, name="BudgetUnretired",
-            provenance="test:host_shutdown_budget", features=set(),
-        ) as agent:
-            async with _first_teardown_leaving_a_held_storage_close_retained(
-                agent, monkeypatch
-            ) as held:
-                assert isinstance(held.first.exception(), TimeoutError)
-                retained, worker = held.retained, held.worker
-                # The step ends in its overrun while the native close it
-                # started is still held on the worker.
-                held.step_may_finish.set()
-                await await_within_hang_guard(
-                    asyncio.wait({retained}),
-                    step="the retained storage-close step",
-                )
-                overrun = retained.exception()
-                assert isinstance(
-                    overrun, sqlite_backend_module.SQLiteCloseOverrunError
-                ), overrun
-                assert worker.is_alive()
-                assert agent._raw_storage.db.connection_retirement_pending
+    async with booted_agent(
+        tmp_path, name="BudgetUnretired",
+        provenance="test:host_shutdown_budget", features=set(),
+    ) as agent:
+        async with _first_teardown_leaving_a_held_storage_close_retained(
+            agent, monkeypatch
+        ) as held:
+            assert isinstance(held.first.exception(), TimeoutError)
+            retained, worker = held.retained, held.worker
+            # The step ends in its overrun while the native close it
+            # started is still held on the worker.
+            held.step_may_finish.set()
+            await await_within_hang_guard(
+                asyncio.wait({retained}), step="the retained storage-close step",
+            )
+            overrun = retained.exception()
+            assert isinstance(
+                overrun, sqlite_backend_module.SQLiteCloseOverrunError
+            ), overrun
+            assert worker.is_alive()
+            assert agent._raw_storage.db.connection_retirement_pending
 
-                for observer in (
-                    agent.wait_for_shutdown_completion, agent.shutdown,
-                ):
-                    with pytest.raises(BaseException) as raised:
-                        await await_within_hang_guard(
-                            observer(), step=f"a later {observer.__name__}"
-                        )
-                    assert isinstance(
-                        raised.value,
-                        sqlite_backend_module.SQLiteCloseOverrunError,
-                    ), raised.value
-                    # The overrun's own chain carries its deadline timer's
-                    # cancellation; nothing the observer adds is one.
-                    own = {id(error) for error in _explicit_control_chain(overrun)}
-                    added = [
-                        error for error in _explicit_control_chain(raised.value)
-                        if id(error) not in own
-                    ]
-                    assert id(overrun) in {
-                        id(error) for error in _explicit_control_chain(raised.value)
-                    }
-                    assert not any(
-                        isinstance(error, asyncio.CancelledError)
-                        for error in added
-                    ), added
-                assert retained in agent._durable_shutdown_tail_tasks
-            await _join_the_released_worker(worker)
-
-            with pytest.raises(
-                sqlite_backend_module.SQLiteCloseOverrunError
-            ) as still:
-                await agent.wait_for_shutdown_completion()
-            assert overrun in tuple(_explicit_control_chain(still.value))
-            body_completed = True
-    except Exception as error:
-        # The fixture's own final teardown raises the overrun again. It must
-        # not stand in for a failure of the body, which it would replace.
-        exit_failure = error
-    if not body_completed:
-        raise AssertionError(
-            "the test body failed; the fixture's teardown then raised "
-            f"{exit_failure!r}"
-        ) from exit_failure
-    assert isinstance(
-        exit_failure, sqlite_backend_module.SQLiteCloseOverrunError
-    ), exit_failure
+            for observer in (agent.wait_for_shutdown_completion, agent.shutdown):
+                try:
+                    await await_within_hang_guard(
+                        observer(), step=f"a later {observer.__name__}"
+                    )
+                except (
+                    asyncio.CancelledError,
+                    sqlite_backend_module.SQLiteCloseOverrunError,
+                ) as raised:
+                    pytest.fail(
+                        f"a later {observer.__name__} raised {raised!r} while "
+                        "the worker was still retiring"
+                    )
+            assert agent._durable_cleanup_degraded
+            assert retained not in agent._durable_shutdown_tail_tasks
+            assert worker.is_alive(), "the observers waited for the worker"
+        await _join_the_released_worker(worker)
+        await agent.wait_for_shutdown_completion()
     [classified] = [
         record for record in caplog.records
-        if "has not retired the connection it left running" in record.getMessage()
+        if "durable cleanup is recorded DEGRADED" in record.getMessage()
     ]
     assert classified.exc_info is not None and classified.exc_info[1] is overrun
 
@@ -763,11 +736,6 @@ async def test_joining_a_retained_tail_step_records_only_a_close_overrun_as_degr
     agent = KestrelAgent(
         did="did:test:retained-tail-step",
         storage_path=str(tmp_path / "unopened-agent.db"),
-    )
-    # Primary storage reports its connection retired: only then is an
-    # overrun recorded as degraded (an unreadable retirement is raised).
-    agent._raw_storage = SimpleNamespace(
-        db=SimpleNamespace(connection_retirement_pending=False)
     )
     if ending == "failure":
         ended = OSError("the retained tail step failed")
@@ -814,27 +782,25 @@ async def test_joining_a_retained_tail_step_records_only_a_close_overrun_as_degr
 @pytest.mark.parametrize(
     "observer", ["wait_for_shutdown_completion", "await_agent_shutdown_completion"]
 )
-@pytest.mark.parametrize("retirement", ["confirmed", "confirmed-between-observers"])
+@pytest.mark.parametrize("retirement", ["retired", "still-retiring"])
 async def test_concurrent_observers_of_one_held_retained_close_get_the_same_result(
     tmp_path, observer, retirement
 ):
     """Two observers that both joined one retained storage-close step while it
     was still held get the same result when it ends in a close overrun
-    (#4000). The first to resume classifies the step, and may stop retaining
-    it; the second gets that classification, and does not read the step as
-    never retained. It does so even when primary storage confirms its
-    retirement between the two: an overrun raised to the first observer, as
-    retirement was then unconfirmed, is raised to the second too."""
+    (#4000). The first to resume may stop retaining the step; the second
+    does not read it as never retained. Both record it as degraded whether
+    or not primary storage has retired its connection (#4328): that no
+    longer decides how the overrun is classified."""
     agent = KestrelAgent(
         did="did:test:concurrent-completion-observers",
         storage_path=str(tmp_path / "unopened-agent.db"),
     )
     agent._raw_storage = SimpleNamespace(
-        db=SimpleNamespace(connection_retirement_pending=False)
+        db=SimpleNamespace(
+            connection_retirement_pending=retirement == "still-retiring"
+        )
     )
-    if retirement == "confirmed-between-observers":
-        readings = iter((True, False))
-        agent._primary_storage_retirement_pending = lambda: next(readings, False)
     ended = sqlite_backend_module.SQLiteCloseOverrunError(
         "SQLite connection close did not complete within 1.01s"
     )
@@ -862,22 +828,13 @@ async def test_concurrent_observers_of_one_held_retained_close_get_the_same_resu
         observers, step="the two completion observers"
     )
 
-    if retirement == "confirmed":
-        assert not isinstance(first, BaseException), first
-        assert not isinstance(second, BaseException), (
-            f"the second observer raised what the first recorded: {second!r}"
-        )
-        assert first == second
-        assert agent._durable_cleanup_degraded
-        assert not agent._durable_shutdown_tail_tasks
-    else:
-        for result in (first, second):
-            assert isinstance(result, BaseException), (
-                f"an observer did not raise what the other did: {result!r}"
-            )
-            assert ended in tuple(_explicit_control_chain(result)), result
-        assert not agent._durable_cleanup_degraded
-        assert retained in agent._durable_shutdown_tail_tasks
+    assert not isinstance(first, BaseException), first
+    assert not isinstance(second, BaseException), (
+        f"the second observer raised what the first recorded: {second!r}"
+    )
+    assert first == second
+    assert agent._durable_cleanup_degraded
+    assert not agent._durable_shutdown_tail_tasks
 
 
 @pytest.mark.asyncio
@@ -1063,18 +1020,35 @@ async def test_without_a_scheduled_backup_the_owed_snapshot_goes_out_at_the_next
         (SimpleNamespace(db=SimpleNamespace(connection_retirement_pending=None)), True),
         (SimpleNamespace(db=SimpleNamespace(connection_retirement_pending=True)), True),
         (SimpleNamespace(db=SimpleNamespace(connection_retirement_pending=False)), False),
+        (
+            SimpleNamespace(db=SimpleNamespace(
+                connection_retirement_pending=True, connection_retirement_failed=True,
+            )),
+            False,
+        ),
     ],
-    ids=["no-storage", "no-database", "no-property", "unknown", "pending", "retired"],
+    ids=["no-storage", "no-database", "no-property", "unknown", "pending", "retired", "failed"],
 )
 def test_only_an_explicit_retirement_reads_as_retired(tmp_path, raw_storage, pending):
-    """Primary storage's retirement is read live and fails closed (#4000):
-    only the database explicitly reporting its connection retired counts as
-    retired. Anything it cannot read is unconfirmed, so a retained overrun is
-    raised as on main rather than recorded as degraded."""
+    """The agent's storage handle reads retirement live and fails closed
+    (#4328): only a database explicitly reporting its connection retired
+    counts as retired. An agent with no primary database has nothing to
+    retire, so no handle is kept for it."""
+    from kestrel_sovereign.storage.retirement import (
+        StorageRetirementState,
+        agent_storage_retirement_handle,
+    )
+
     agent = KestrelAgent(
         did="did:test:retirement-reader",
         storage_path=str(tmp_path / "unopened-agent.db"),
     )
     agent._raw_storage = raw_storage
 
-    assert agent._primary_storage_retirement_pending() is pending
+    handle = agent_storage_retirement_handle(agent)
+    if raw_storage is None or not hasattr(raw_storage, "db"):
+        assert handle is None
+    else:
+        assert handle.retiring is pending
+        failed = getattr(raw_storage.db, "connection_retirement_failed", False) is True
+        assert (handle.state is StorageRetirementState.FAILED) is failed

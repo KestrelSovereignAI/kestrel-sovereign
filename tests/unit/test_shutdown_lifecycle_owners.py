@@ -33,6 +33,7 @@ from kestrel_sovereign.kestrel_agent import (
     await_lifecycle_task_completion,
 )
 from kestrel_sovereign.multi_agent.config import LocalAgentConfig, MultiAgentConfig
+from tests.utils.settlement_wallet import SettlementWallet
 from kestrel_sovereign.multi_agent.agent_manager import (
     AgentManager,
     InflightRuntimeOffboarding,
@@ -46,6 +47,20 @@ from kestrel_sovereign.spawn.delegated_wallet import (
 from kestrel_sovereign.spawn.lifecycle import SpawnedAgentLifecycle
 from kestrel_sovereign.spawn.mandate import SpawnMandate
 
+
+
+def _patch_provider_refund(monkeypatch, refund) -> None:
+    """Replace the creditor wallet's settlement with ``refund(delegated, wallet)``.
+
+    Only ``AgentManager._release_child_budget_entry`` (the settlement through
+    the durable obligation, #4328) is replaced; every release method above it
+    runs as in production, so a failure here reaches them unchanged.
+    """
+
+    async def settle(_manager, _child_name, *, delegated, parent_wallet):
+        await refund(delegated, parent_wallet)
+
+    monkeypatch.setattr(AgentManager, "_release_child_budget_entry", settle)
 
 class _DeferredShutdownAgent:
     """Small production-shaped agent with a joinable deferred tail."""
@@ -1280,7 +1295,10 @@ async def test_manager_quarantines_cancellation_hostile_cognition_within_shutdow
 
         assert await asyncio.wait_for(removal, timeout=0.2) is True
         assert manager.get_agent("hostile") is None
-        assert released == ["hostile"]
+        # The refund is irreversible: it waits for the quarantined shutdown
+        # that still owns the agent's storage (#4328 acceptance case 1).
+        assert released == []
+        assert manager._releases().deferred_refund("hostile")
         quarantined = manager.quarantined_shutdowns()
         assert len(quarantined) == 1
         assert next(iter(quarantined.values()))["pending"] is True
@@ -1291,11 +1309,16 @@ async def test_manager_quarantines_cancellation_hostile_cognition_within_shutdow
         agent.allow_shutdown_finish.set()
         await manager.drain_quarantined_shutdowns()
     assert next(iter(manager.quarantined_shutdowns().values()))["pending"] is False
+    for _ in range(200):
+        if released:
+            break
+        await asyncio.sleep(0)
+    assert released == ["hostile"]
 
 
 @pytest.mark.asyncio
 async def test_quarantined_removal_fences_blocked_wallet_transfer_then_refunds_once(
-    monkeypatch,
+    monkeypatch, tmp_path,
 ) -> None:
     """A blocked child debit cannot pin DELETE or spend after its later refund."""
 
@@ -1341,27 +1364,22 @@ async def test_quarantined_removal_fences_blocked_wallet_transfer_then_refunds_o
         async def resolve_debit_intent(self, intent_id):
             return self._debit_intents[intent_id]["outcome"]
 
-    class ParentWallet:
-        _balances = {"FIL": {"main": Decimal("0")}}
-
-        def __init__(self) -> None:
-            self.deposits: list[Decimal] = []
-
-        async def deposit(self, amount, currency=None, to_audit=False, memo=""):
-            self.deposits.append(amount)
-            self._balances[currency]["main"] += amount
-            return True
-
-    manager = AgentManager()
+    manager = AgentManager(base_data_dir=tmp_path)
     agent = _CancellationHostileShutdownAgent()
     manager._agents["hostile"] = agent
     manager._agent_names[agent.agent_id] = "hostile"
     child_wallet = BlockingChildWallet()
-    parent_wallet = ParentWallet()
+    # The creditor declares the settlement capability (#4328) and is live
+    # with the very wallet that reserved the hold.
+    parent_wallet = SettlementWallet(agent_id="did:parent", initial_balance=Decimal("0"))
+    parent_wallet.deposits = parent_wallet.credits
+    manager._agents["parent"] = SimpleNamespace(agent_id="did:parent", wallet=parent_wallet)
+    manager._agent_names["did:parent"] = "parent"
     delegated = DelegatedWallet(
         child_wallet,
         BudgetAllocation(child_did=agent.agent_id, parent_did="did:parent", amount=Decimal("10")),
     )
+    parent_wallet.seed_allocation(delegated.allocation.allocation_id, Decimal("10"))
     entry = (delegated, parent_wallet)
     manager._child_budgets["hostile"] = entry
 
@@ -1382,11 +1400,22 @@ async def test_quarantined_removal_fences_blocked_wallet_transfer_then_refunds_o
         child_wallet.allow_transfer.set()
         assert await asyncio.wait_for(spending, timeout=30.0) is True
         for _ in range(100):
+            await asyncio.sleep(0)
+        # The quarantined shutdown still owns the agent's storage: the
+        # irreversible refund waits for it (#4328 acceptance case 1).
+        assert parent_wallet.deposits == []
+        agent.allow_shutdown_finish.set()
+        for _ in range(500):
             if parent_wallet.deposits:
                 break
             await asyncio.sleep(0)
         assert parent_wallet.deposits == [Decimal("7")]
+        for _ in range(100):
+            if "hostile" not in manager._child_budgets:
+                break
+            await asyncio.sleep(0)
         assert "hostile" not in manager._child_budgets
+        assert manager._delegated_obligations().obligations() == []
         with pytest.raises(BudgetExceededError):
             await delegated.spend(Decimal("1"), "post-refund", "FIL")
     finally:
@@ -2051,16 +2080,19 @@ async def test_manager_shutdown_all_drains_quarantined_reaper_before_returning(
     try:
         await asyncio.wait_for(agent.shutdown_entered.wait(), timeout=30.0)
         await asyncio.wait_for(agent.reaper_handed_off.wait(), timeout=30.0)
-        await asyncio.wait_for(removal_completed.wait(), timeout=30.0)
+        for _ in range(50):
+            await asyncio.sleep(0)
 
         # The per-agent control plane still unpublishes promptly, but the
         # terminal manager owner remains live until its retained reaper can
-        # finish.
+        # finish. The refund waits for that reaper's shutdown (#4328).
         assert manager.get_agent("hostile") is None
+        assert not removal_completed.is_set()
         assert not shutdown.done()
 
         agent.allow_shutdown_finish.set()
         await asyncio.wait_for(shutdown, timeout=30.0)
+        await asyncio.wait_for(removal_completed.wait(), timeout=30.0)
     finally:
         agent.allow_shutdown_finish.set()
         if not shutdown.done():
@@ -2273,7 +2305,9 @@ async def test_explicit_offboarding_intent_survives_quarantined_reaper_handoff(
         if not removal.done():
             await asyncio.wait_for(removal, timeout=30.0)
 
-    manager._offboard_agent_runtime_namespace.assert_awaited_once_with(agent, withdrawals=[])
+    manager._offboard_agent_runtime_namespace.assert_awaited_once_with(
+        agent, name="hostile", retire_persistent_registration=False, withdrawals=[],
+    )
 
 
 @pytest.mark.asyncio
@@ -2323,7 +2357,9 @@ async def test_handed_off_offboarding_failure_is_owned_once_and_remains_visible(
             with pytest.raises(RuntimeOffboardingRetainedError):
                 await asyncio.wait_for(removal, timeout=30.0)
 
-    manager._offboard_agent_runtime_namespace.assert_awaited_once_with(agent, withdrawals=[])
+    manager._offboard_agent_runtime_namespace.assert_awaited_once_with(
+        agent, name="hostile", retire_persistent_registration=False, withdrawals=[],
+    )
     assert manager.get_agent("hostile") is None
 
 
@@ -2489,7 +2525,9 @@ async def test_delete_endpoint_maps_real_shutdown_handoff_to_pending_custody(
     finally:
         agent.allow_shutdown_finish.set()
 
-    manager._offboard_agent_runtime_namespace.assert_awaited_once_with(agent, withdrawals=[])
+    manager._offboard_agent_runtime_namespace.assert_awaited_once_with(
+        agent, name="hostile", retire_persistent_registration=True, withdrawals=[],
+    )
 
 
 @pytest.mark.asyncio
@@ -2803,13 +2841,10 @@ async def test_default_budget_release_failure_remains_terminal_evidence(
             raise RuntimeError("provider refund failed")
         return Decimal("0")
 
-    # Patch the function imported by AgentManager, but retain its default
+    # Replace only the provider settlement, retaining the manager's default
     # release methods.  This guards the production path rather than an
     # override that already propagates its own failure.
-    monkeypatch.setattr(
-        "kestrel_sovereign.multi_agent.agent_manager.release_delegated_wallet",
-        fail_release,
-    )
+    _patch_provider_refund(monkeypatch, fail_release)
 
     with pytest.raises(RuntimeError, match="provider refund failed"):
         await manager.remove_agent("ordinary")
@@ -3549,10 +3584,7 @@ async def test_quarantined_refund_failure_restores_exact_hold_for_retry(monkeypa
             raise RuntimeError("quarantined provider refund failed")
         return Decimal("0")
 
-    monkeypatch.setattr(
-        "kestrel_sovereign.multi_agent.agent_manager.release_delegated_wallet",
-        release,
-    )
+    _patch_provider_refund(monkeypatch, release)
     assert manager._handoff_child_budget_release_to_quarantined_reaper(
         "quarantined", agent_id="did:test:quarantined-refund"
     )
@@ -3872,10 +3904,7 @@ async def test_remove_agent_cancellation_wins_over_settled_refund_failure(
         await allow_failure.wait()
         raise RuntimeError("refund failed after caller cancellation")
 
-    monkeypatch.setattr(
-        "kestrel_sovereign.multi_agent.agent_manager.release_delegated_wallet",
-        fail_refund,
-    )
+    _patch_provider_refund(monkeypatch, fail_refund)
     removal = asyncio.create_task(manager.remove_agent("refund-cancel"))
     await asyncio.wait_for(refund_started.wait(), timeout=30.0)
     removal.cancel()
