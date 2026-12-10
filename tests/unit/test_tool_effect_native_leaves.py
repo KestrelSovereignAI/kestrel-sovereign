@@ -282,8 +282,10 @@ async def test_actual_leaf_cannot_execute_before_claim_ack_or_repeat_after_root_
         await store.close()
 
 
-@pytest.mark.parametrize('withdrawal', ['provider-registration', 'provider-after-claim'])
-async def test_task_manager_cannot_execute_a_registration_withdrawn_during_approval(owner, tmp_path, monkeypatch, withdrawal):
+@pytest.mark.parametrize('withdrawal', [
+    'provider-registration', 'provider-after-claim', 'feature-reactivation',
+])
+async def test_task_manager_revalidates_provider_during_approval(owner, tmp_path, monkeypatch, withdrawal):
     from kestrel_sovereign.a2a.scope import NativeRecipientScope
     from tests.utils.native_a2a import manager_for
 
@@ -317,6 +319,9 @@ async def test_task_manager_cannot_execute_a_registration_withdrawn_during_appro
         async def execute(self, value):
             if withdrawal == 'provider-registration':
                 manager.unregister_provider(feature.name)
+            elif withdrawal == 'feature-reactivation':
+                await owner._unregister_feature_runtime(feature, unload=False)
+                await owner._activate_feature_runtime(feature)
             return HookOutput.allow()
 
     owner.hooks_manager.register(Withdraw())
@@ -349,7 +354,7 @@ async def test_task_manager_cannot_execute_a_registration_withdrawn_during_appro
             await invoke(owner, 'original task intention', invocation_id='original-task-intent')
         except ResourceConflict:
             pass
-        assert not witness.exists(), 'TaskManager executed a provider withdrawn during PRE_TOOL_USE'
+        assert not witness.exists(), 'TaskManager executed a changed provider during PRE_TOOL_USE'
         assert all(row == ('NOT_EXECUTED',) for row in
             await owner.tool_effect_store.database.fetchall('SELECT state FROM tool_effect_claims'))
         assert len(created) == 1
