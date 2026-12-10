@@ -2,6 +2,7 @@
 
 from collections import OrderedDict
 from pathlib import Path
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -221,6 +222,105 @@ async def test_reanchor_refuses_doctrine_that_cannot_enter_prompts(
                 authorization="test",
             )
         assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
+async def test_reanchor_refuses_navigation_page_in_place_of_archived_constitution(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        (root / "doctrine/constitutions/v1/KESTREL_CONSTITUTION.md").unlink()
+        bookmark = root / "docs/principles/KESTREL_CONSTITUTION.md"
+        bookmark.parent.mkdir(parents=True)
+        bookmark.write_bytes(
+            (Path(__file__).resolve().parents[2] / "docs/principles/KESTREL_CONSTITUTION.md").read_bytes()
+        )
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "navigation page cannot replace it" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
+async def test_reanchor_refuses_reserved_name_even_if_extra_is_missing(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        node = await storage.get_node(DID)
+        node.properties["doctrine_anchored_paths"] = ["missing/SESSION_BRIEFING"]
+        await storage.add_node(node)
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "reserved host audit name" in preview
+        with pytest.raises(ValueError, match="reserved host audit name"):
+            await reanchor_doctrine_bundle(
+                agent, project_root=root, bootstrap_files=OrderedDict(),
+                expected_hash=before.hash, authorization="test",
+            )
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["read-error-after-write", "drift-after-noop"])
+async def test_reanchor_reports_write_status_when_verification_fails(
+    tmp_path, monkeypatch, scenario,
+):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        if scenario == "read-error-after-write":
+            (root / "AGENTS.md").write_text("Updated guidance\n")
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root),
+            bootstrap_files=OrderedDict(),
+        )
+        original_get_node = storage.get_node
+        reads = 0
+
+        async def fail_verification(node_id):
+            nonlocal reads
+            reads += 1
+            if reads == 3:
+                if scenario == "read-error-after-write":
+                    raise sqlite3.OperationalError("synthetic read failed")
+                (root / "AGENTS.md").write_text("Changed after no-op\n")
+            return await original_get_node(node_id)
+
+        monkeypatch.setattr(storage, "get_node", fail_verification)
+        result = await CommandHandler(agent).handle(
+            f"!reanchor-doctrine {candidate.hash}",
+            caller=CallerContext.sovereign(),
+        )
+        assert "immediate verification failed" in result
+        if scenario == "read-error-after-write":
+            assert "anchor was updated from" in result
+            assert (await original_get_node(DID)).properties["doctrine_bundle_hash"] == candidate.hash
+        else:
+            assert "anchor was unchanged" in result
+            assert (await original_get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
 
 
 @pytest.mark.asyncio

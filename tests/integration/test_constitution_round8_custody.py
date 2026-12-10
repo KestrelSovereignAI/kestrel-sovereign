@@ -10,7 +10,8 @@ import pytest
 
 from kestrel_sovereign.agent.constitution import ConstitutionMixin
 from kestrel_sovereign.agent.doctrine_bundle import (
-    DoctrineBundleError, anchor_doctrine_bundle, reanchor_doctrine_bundle,
+    DoctrineBundleError, anchor_doctrine_bundle,
+    compute_ratifiable_doctrine_bundle, reanchor_doctrine_bundle,
 )
 from kestrel_sovereign.constitution.genesis_audit import (
     GenesisAuditRejectedError, pending_genesis_audit,
@@ -162,7 +163,19 @@ async def test_doctrine_snapshot_cannot_erase_actual_completed_genesis(db_backen
     reached, release = asyncio.Event(), asyncio.Event()
     try:
         agent = await _seed(storage)
+        reanchor_hash = None
         if writer == "reanchor":
+            for path, text in (
+                ("doctrine/constitutions/v1/KESTREL_CONSTITUTION.md", "First edition\n"),
+                ("docs/TORTOISE_DOCTRINE.md", "Slow is smooth.\n"),
+                ("AGENTS.md", "Agent guidance\n"),
+            ):
+                target = tmp_path / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+            reanchor_hash = compute_ratifiable_doctrine_bundle(
+                project_root=tmp_path, extra_paths=[], bootstrap_files=OrderedDict(),
+            ).hash
             node = await storage.get_node(storage.agent_id)
             node.properties["doctrine_bundle_hash"] = "a" * 64
             await storage.add_node(node)
@@ -182,7 +195,7 @@ async def test_doctrine_snapshot_cannot_erase_actual_completed_genesis(db_backen
             with pytest.raises(PrivacyViolationError):
                 await reanchor_doctrine_bundle(
                     agent, project_root=tmp_path, bootstrap_files=OrderedDict(),
-                    expected_hash=hashlib.sha256(b"").hexdigest(),
+                    expected_hash=reanchor_hash,
                     authorization="explicit local owner",
                 )
             assert (await storage.get_node(storage.agent_id)).properties == before
@@ -207,7 +220,7 @@ async def test_doctrine_snapshot_cannot_erase_actual_completed_genesis(db_backen
                 return await anchor_doctrine_bundle(agent, project_root=tmp_path, bootstrap_files=OrderedDict())
             return await reanchor_doctrine_bundle(
                 agent, project_root=tmp_path, bootstrap_files=OrderedDict(),
-                expected_hash=hashlib.sha256(b"").hexdigest(), authorization="explicit local owner",
+                expected_hash=reanchor_hash, authorization="explicit local owner",
             )
 
         task = asyncio.create_task(write())

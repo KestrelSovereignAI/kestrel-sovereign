@@ -8,6 +8,7 @@ making the agent class cleaner and commands easier to test.
 import inspect
 import logging
 import re
+import sqlite3
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
@@ -546,6 +547,7 @@ class CommandHandler:
             compute_ratifiable_doctrine_bundle, reanchor_doctrine_bundle,
             verify_doctrine_bundle,
         )
+        from kestrel_sovereign.storage.db.interface import DatabaseError
 
         parts = user_input.split()
         if len(parts) > 2:
@@ -604,15 +606,19 @@ class CommandHandler:
             )
         except (OSError, ValueError, DoctrineBundleError, PrivacyViolationError) as exc:
             return f"🚨 Doctrine re-anchor refused: {exc}"
+        write_status = (
+            "The anchor was unchanged" if old_hash == new_hash
+            else f"The anchor was updated from {old_hash} to {new_hash}"
+        )
         try:
             await verify_doctrine_bundle(
                 self.agent,
                 project_root=project_root,
                 bootstrap_files=bootstrap_files,
             )
-        except (OSError, ValueError, DoctrineBundleError) as exc:
+        except (OSError, ValueError, DoctrineBundleError, sqlite3.Error, DatabaseError) as exc:
             return (
-                f"⚠️ Doctrine anchor was updated to {new_hash}, but immediate "
+                f"⚠️ {write_status}, but immediate "
                 f"verification failed: {exc}"
             )
         if old_hash == new_hash:

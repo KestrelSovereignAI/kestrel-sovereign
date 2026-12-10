@@ -458,7 +458,9 @@ class ConstitutionMixin:
         wiring, full injection would record the doctrine bundle hash
         for audit but the model would never see the doctrine content.
         """
-        from kestrel_sovereign.agent.doctrine_bundle import read_doctrine_bundle_for_receipt
+        from kestrel_sovereign.agent.doctrine_bundle import (
+            read_doctrine_bundle_for_receipt, validate_doctrine_injection_names,
+        )
 
         project_root = await self._resolve_project_root_for_doctrine()
         if project_root is None:
@@ -478,13 +480,7 @@ class ConstitutionMixin:
         # only the prompt-injection set excludes it.
         skip_names = {"KESTREL_CONSTITUTION.md"}
 
-        from kestrel_sovereign.agent.system_prompt_assembler import (
-            validate_anchored_doctrine_names,
-        )
-
-        validate_anchored_doctrine_names(
-            path.name for path in anchored_paths if path.name not in skip_names
-        )
+        validate_doctrine_injection_names(anchored_paths)
 
         # Codex round-23 P2: keys are basenames so the assembler's
         # section labels match. Operators who declare two anchored

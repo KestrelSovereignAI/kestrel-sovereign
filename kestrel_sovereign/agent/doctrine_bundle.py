@@ -228,11 +228,8 @@ def compute_ratifiable_doctrine_bundle(
     receipts. Ratification must be stricter: it must never bless a digest made
     by silently omitting a required checkout file or an unreadable extra.
     """
-    from kestrel_sovereign.agent.system_prompt_assembler import (
-        validate_anchored_doctrine_names,
-    )
-
     paths = resolve_anchored_paths(project_root=project_root, extra_paths=extra_paths)
+    validate_doctrine_injection_names(paths)
     contents: List[Tuple[Path, bytes]] = []
     for position, path in enumerate(paths):
         try:
@@ -247,6 +244,15 @@ def compute_ratifiable_doctrine_bundle(
             raise DoctrineBundleError(
                 f"Doctrine file cannot be read: {path}: {exc}"
             ) from exc
+        if (
+            position == 0
+            and path == project_root / LEGACY_CONSTITUTION_MIRROR_PATH
+            and hashlib.sha256(content).hexdigest() in LEGACY_READER_WRAPPER_SHA256_FORMS
+        ):
+            raise DoctrineBundleError(
+                "Archived first-edition Constitution is missing; the legacy "
+                f"navigation page cannot replace it: {path}"
+            )
         try:
             content.decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -255,10 +261,18 @@ def compute_ratifiable_doctrine_bundle(
             ) from exc
         contents.append((path, content))
 
-    validate_anchored_doctrine_names(
-        path.name for path, _ in contents if path.name != "KESTREL_CONSTITUTION.md"
-    )
     return _hash_doctrine_contents(contents, bootstrap_files)
+
+
+def validate_doctrine_injection_names(paths: List[Path]) -> None:
+    """Apply the prompt reader's namespace check to every configured path."""
+    from kestrel_sovereign.agent.system_prompt_assembler import (
+        validate_anchored_doctrine_names,
+    )
+
+    validate_anchored_doctrine_names(
+        path.name for path in paths if path.name != "KESTREL_CONSTITUTION.md"
+    )
 
 
 def _read_anchored_files(paths: List[Path]) -> List[Tuple[Path, bytes]]:
