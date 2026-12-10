@@ -2749,8 +2749,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
           semantics as ``_filter_providers_by_selector``: ``vendor:route``
           matches a route ``name``; a bare ``vendor`` matches any route for
           that vendor). A miss is a hard error — the route doesn't exist.
-        - The model is checked only once discovery has populated a catalog. A
-          route's own configured default always counts. Route-scoped catalogs
+        - Plan pins require a live catalog. For other routes, a configured
+          default counts before discovery. Route-scoped catalogs
           (e.g. ``openai:plan`` via codex) are honored: when a matched route
           carries its own catalog, the model must be in THAT catalog, not the
           vendor's broader one. An empty/absent catalog is treated as
@@ -2806,13 +2806,14 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                     return
                 scoped_missed += 1
                 continue
+            if route_key == "openai:plan":
+                cold_plan_catalog = True
+                scoped_missed += 1
+                continue
             if provider.get("model") == model:
                 return  # the route's own configured default is always serveable
             if scoped_models is not None:
-                if route_key != "openai:plan":
-                    return  # An unbuilt non-plan catalog is unknown.
-                cold_plan_catalog = True
-                scoped_missed += 1
+                return  # An unbuilt non-plan catalog is unknown.
 
         # If EVERY matched route is route-scoped with a populated catalog and
         # none served the model, the route itself has proven the mandate
@@ -5472,11 +5473,16 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
 
         snapshot = get_shared_model_cache().snapshot()
         discovery_failures = snapshot.discovery_failures if snapshot else {}
+        route_name = provider.get("name")
+        if route_name == "openai:plan":
+            failure = (getattr(self, "_route_discovery_failures", None) or {}).get(route_name)
+        else:
+            failure = discovery_failures.get(provider.get("vendor"))
         return ModelNotAvailableForRoute(
             vendor=provider.get("vendor"),
             route=provider.get("route"),
             model=model,
-            discovery_failure=discovery_failures.get(provider.get("vendor")),
+            discovery_failure=failure,
         )
 
     @handle_llm_errors()

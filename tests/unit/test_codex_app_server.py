@@ -528,6 +528,41 @@ class TestServerRequestHandlerRegistration:
         assert c._sent[-1]["error"]["code"] == -32601
 
     @pytest.mark.asyncio
+    async def test_protocol_refusal_fences_later_tool_callbacks(self):
+        import asyncio
+
+        c = self._client()
+        c.open_turn_sink("thread")
+        entered, release = asyncio.Event(), asyncio.Event()
+        admitted = []
+
+        async def handle(params):
+            admitted.append(params["callId"])
+            entered.set()
+            await release.wait()
+            return {"success": True}
+
+        c.register_server_request_handler("item/tool/call", handle, thread_id="thread")
+        c._dispatch({"id": 100, "method": "item/tool/call", "params": {
+            "threadId": "thread", "callId": "accepted",
+        }})
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            c._dispatch({"id": 101, "method": "unknown/native", "params": {"threadId": "thread"}})
+            with pytest.raises(CodexAppServerError, match="unknown/native"):
+                await c._request_unguarded("turn/start", {"threadId": "thread"})
+            c._dispatch({"id": 102, "method": "item/tool/call", "params": {
+                "threadId": "thread", "callId": "after-refusal",
+            }})
+        finally:
+            release.set()
+            await asyncio.gather(*tuple(c._server_request_tasks))
+        assert admitted == ["accepted"]
+        replies = {message["id"]: message for message in c._sent}
+        assert replies[100]["result"]["success"] is True
+        assert replies[102]["result"]["success"] is False
+
+    @pytest.mark.asyncio
     async def test_handler_exception_becomes_error_response(self):
         c = self._client()
 

@@ -135,6 +135,14 @@ async def test_plan_only_discovery_cannot_seed_another_services_api_catalog(tmp_
     api_adapter.list_models.assert_awaited_once()
     assert api.providers[0]["model"] == "api-only"
 
+    # A subsequent plan-only refresh must preserve the API publication and
+    # its age as well as its model IDs.
+    api_snapshot = get_shared_model_cache().snapshot()
+    api_cache = (tmp_path / "models.json").read_bytes()
+    await plan.discover_all_models(use_cache=False)
+    assert get_shared_model_cache().snapshot() is api_snapshot
+    assert (tmp_path / "models.json").read_bytes() == api_cache
+
 
 @pytest.mark.asyncio
 async def test_plan_only_general_catalog_applies_catalog_visibility(tmp_path, monkeypatch):
@@ -164,17 +172,15 @@ async def test_plan_only_general_catalog_applies_catalog_visibility(tmp_path, mo
 
 @pytest.mark.asyncio
 async def test_plan_auto_exposes_live_model_for_budgeting_without_pinning_it(tmp_path, monkeypatch):
-    from kestrel_sovereign.agent.token_counter import TokenCounter
+    from kestrel_sovereign.agent import token_counter
     from kestrel_sovereign.llm import model_catalog
     from kestrel_sovereign.llm.codex_adapter import CodexAdapter
     from tests.utils.process_local_llm_service import process_local_service
 
     config = tmp_path / "catalog.toml"
     config.write_text("[context_limits_override]\nplan-window-test = 128000\n")
-    monkeypatch.setattr(
-        model_catalog, "_catalog_service",
-        model_catalog.ModelCatalogService(config_path=config, cache_path=tmp_path / "models.json"),
-    )
+    catalog = model_catalog.ModelCatalogService(config_path=config, cache_path=tmp_path / "models.json")
+    monkeypatch.setattr(token_counter, "_catalog_service", catalog)
     adapter = CodexAdapter()
     app = MagicMock(request=AsyncMock(return_value={
         "data": [{"model": "plan-window-test", "isDefault": True}],
@@ -186,7 +192,7 @@ async def test_plan_auto_exposes_live_model_for_budgeting_without_pinning_it(tmp
     }])
     active = svc.get_active_model_selection()
     assert active["is_auto"] and active["model"] == "openai:plan/plan-window-test"
-    assert TokenCounter(active["model"]).get_context_limit() == 128000
+    assert token_counter.TokenCounter(active["model"]).get_context_limit() == 128000
     assert svc.providers[0]["model"] == "auto"
 
 

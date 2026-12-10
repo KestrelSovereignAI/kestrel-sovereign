@@ -321,7 +321,7 @@ class ModelDiscoveryMixin:
 
     @contextlib.asynccontextmanager
     async def _discovery_deadline(
-        self, vendor: str, route: str, step: str
+        self, vendor: str, route: str, step: str, *, scoped: bool = False,
     ) -> AsyncIterator[None]:
         """Run one route's discovery ``step`` under the per-route deadline (#3646).
 
@@ -358,7 +358,7 @@ class ModelDiscoveryMixin:
         # current when the step began, so capture it now.
         current = (
             get_shared_model_cache().snapshot()
-            if _pass_outcomes() is None
+            if not scoped and _pass_outcomes() is None
             else None
         )
         try:
@@ -376,7 +376,7 @@ class ModelDiscoveryMixin:
             )
             logger.warning(
                 "%s: %s; %s", vendor, timeout,
-                self._record_step_overrun(timeout, current),
+                self._record_step_overrun(timeout, current, scoped=scoped),
             )
             raise timeout from exc
 
@@ -384,6 +384,8 @@ class ModelDiscoveryMixin:
         self,
         overrun: DiscoveryStepTimeout,
         current: Optional[ModelCatalogSnapshot],
+        *,
+        scoped: bool = False,
     ) -> str:
         """Record ``overrun`` as its vendor's discovery failure (#3646).
 
@@ -400,6 +402,8 @@ class ModelDiscoveryMixin:
         silent = _silent_routes()
         if silent is not None:
             silent.add(overrun.route)
+        if scoped:
+            return "recorded as that route's discovery failure"
         if _pass_outcomes() is not None:
             self._note_discovery_outcome(overrun.vendor, overrun)
             return "recorded as that vendor's discovery failure"
@@ -500,12 +504,12 @@ class ModelDiscoveryMixin:
         # use_cache selects catalog reuse, not permission to bypass an original
         # shared refresh's unresolved control or enter replacement discovery.
         shared_cache.snapshot()
-        discovery_routes = self._select_discovery_routes()
         scoped_routes = {key for key, _ in self._route_specific_catalog_adapters()}
-        needs_openai_vendor_catalog = any(
-            vendor == "openai" and route.get("name") not in scoped_routes
-            for vendor, route in discovery_routes
-        )
+        discovery_routes = [
+            (vendor, route) for vendor, route in self._select_discovery_routes()
+            if route.get("name") not in scoped_routes
+        ]
+        needs_openai_vendor_catalog = any(vendor == "openai" for vendor, _ in discovery_routes)
 
         def has_vendor_coverage(snapshot: ModelCatalogSnapshot) -> bool:
             return not needs_openai_vendor_catalog or any(
@@ -596,7 +600,6 @@ class ModelDiscoveryMixin:
         # Discovery runs PER VENDOR, not per route. A vendor may have multiple
         # routes (anthropic:api + anthropic:plan); they share the catalog, so
         # we pick the first route per vendor whose adapter can list models.
-        discovered_by_route: dict[str, list[ModelInfo]] = {}
         discovery_tasks = []
         # Opened before any vendor's discovery is scheduled, so every one runs
         # in this pass's context however its task is created.
@@ -611,14 +614,11 @@ class ModelDiscoveryMixin:
             # Zip vendors back onto results (#3190): ``gather`` returns a bare
             # list, so the previous loop could neither name the failing vendor
             # in its warning nor record the outcome against it.
-            for (vendor, route), result in zip(discovery_routes, results):
-                route_key = route.get("name")
-                if route_key:
-                    discovered_by_route[route_key] = result if isinstance(result, list) else []
+            for (vendor, _), result in zip(discovery_routes, results):
                 if isinstance(result, BaseException):
                     logger.warning("%s: vendor discovery failed: %s", vendor, result)
                     self._note_discovery_outcome(vendor, result)
-                elif isinstance(result, list) and route_key not in scoped_routes:
+                elif isinstance(result, list):
                     all_models.extend(result)
 
         # Add configured provider models (from kestrel.toml [llm]) that weren't discovered
@@ -692,10 +692,8 @@ class ModelDiscoveryMixin:
         from kestrel_sovereign.agent.token_counter import register_discovered_limits
         register_discovered_limits(all_models)
 
-        # Publish the separate live route catalogs and reuse any list already
-        # obtained by the vendor probe on the same route.
-        with collect_discovery_outcomes(discovery_outcomes):
-            await self._build_route_catalogs(discovered_by_route)
+        # Scoped model sets and outcomes belong to this service.
+        await self._build_route_catalogs()
 
         # Auto-resolve providers with model="auto" to the first discovered chat model
         self._resolve_auto_providers(all_models)
@@ -751,8 +749,20 @@ class ModelDiscoveryMixin:
 
         # Cache results in shared memory cache and on disk. The catalog and the
         # outcomes that produced it are published as one snapshot (#3197).
-        shared_cache.set(all_models, outcomes=pass_outcomes)
-        catalog.write_cache(all_models)
+        if not scoped_routes or pass_outcomes or all_models:
+            catalog_models = all_models
+            if scoped_routes:
+                previous = shared_cache.snapshot()
+                if previous is not None:
+                    covered = pass_outcomes.keys() | {model.provider for model in all_models}
+                    catalog_models = [
+                        *[model for model in previous.models or () if model.provider not in covered],
+                        *all_models,
+                    ]
+                    for vendor in previous.discovery_failures.keys() - covered:
+                        pass_outcomes[vendor] = VendorDiscoveryOutcome.not_attempted()
+            shared_cache.set(catalog_models, outcomes=pass_outcomes)
+            catalog.write_cache(catalog_models)
 
         logger.info(f"Discovered {len(all_models)} models total")
 
@@ -1958,7 +1968,6 @@ class ModelDiscoveryMixin:
     @execution_work_operation
     async def _build_route_catalogs(
         self,
-        discovered_by_route: Optional[dict[str, list[ModelInfo]]] = None,
         *,
         only_missing: bool = False,
     ) -> None:
@@ -1975,9 +1984,6 @@ class ModelDiscoveryMixin:
         catalogs: dict[str, list[ModelInfo]] = {}
         known = getattr(self, "_route_catalogs", None) or {}
         for route_key, adapter in self._route_specific_catalog_adapters():
-            if discovered_by_route is not None and route_key in discovered_by_route:
-                catalogs[route_key] = discovered_by_route[route_key]
-                continue
             if only_missing and known.get(route_key):
                 catalogs[route_key] = known[route_key]
                 continue
@@ -1995,8 +2001,21 @@ class ModelDiscoveryMixin:
 
     async def _read_route_catalog(self, route_key: str, adapter) -> list[ModelInfo]:
         vendor = route_key.partition(":")[0]
-        async with self._discovery_deadline(vendor, route_key, "route catalog"):
-            return await await_execution_work(self, adapter.list_models)
+        try:
+            async with self._discovery_deadline(vendor, route_key, "route catalog", scoped=True):
+                models = await await_execution_work(self, adapter.list_models)
+        except Exception as exc:
+            if is_execution_control_error(exc) or execution_cleanup_debts(exc):
+                raise
+            failures = getattr(self, "_route_discovery_failures", None)
+            if failures is None:
+                failures = self._route_discovery_failures = {}
+            failures[route_key] = f"{type(exc).__name__}: {exc}"[:300]
+            raise
+        failures = getattr(self, "_route_discovery_failures", None)
+        if failures is not None:
+            failures.pop(route_key, None)
+        return models
 
     def _ensure_route_catalogs_sync(self) -> None:
         """Synchronously ensure ``self._route_catalogs`` is populated.

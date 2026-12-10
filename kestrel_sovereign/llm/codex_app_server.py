@@ -1330,6 +1330,12 @@ class CodexAppServerClient:
             if handler is None:
                 handler = self._server_request_handlers.get((method, None))
             refusal = None
+            if method == "item/tool/call":
+                refusal = self._thread_protocol_refusals.get(tid) or self._unbound_protocol_refusal
+                if tid is None and refusal is None:
+                    refusal = next(iter(self._thread_protocol_refusals.values()), None)
+                if refusal is not None:
+                    handler = None
             if (
                 handler is None
                 and method not in _DEFAULT_APPROVAL_REPLIES
@@ -1533,10 +1539,10 @@ class CodexAppServerClient:
                 # No bridge registered (e.g. text-only turn). Reply with
                 # an explicit failure rather than silently saying ok.
                 result = {
-                    "contentItems": [{
-                        "type": "inputText",
-                        "text": "Kestrel did not register an item/tool/call handler for this turn.",
-                    }],
+                    "contentItems": [{"type": "inputText", "text": (
+                        str(protocol_refusal) if protocol_refusal is not None
+                        else "Kestrel did not register an item/tool/call handler for this turn."
+                    )}],
                     "success": False,
                 }
             else:
@@ -1756,7 +1762,9 @@ class CodexAppServerClient:
             self._unbound_protocol_refusal = None
             if method == "turn/start":
                 thread_id = (params or {}).get("threadId")
-                refusal = self._thread_protocol_refusals.pop(thread_id, None) or refusal
+                refusal = self._thread_protocol_refusals.get(thread_id) or refusal
+                if refusal is not None and isinstance(thread_id, str):
+                    self._thread_protocol_refusals[thread_id] = refusal
             if refusal is not None:
                 raise refusal
         mid = self._next_id

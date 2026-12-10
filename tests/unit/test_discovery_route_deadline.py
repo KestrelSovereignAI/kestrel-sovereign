@@ -217,7 +217,8 @@ async def _with_one_deadline(call, *silent, deadline: float = DEADLINE):
 
 
 def _failures() -> Dict[str, str]:
-    return get_shared_model_cache().snapshot().discovery_failures
+    snapshot = get_shared_model_cache().snapshot()
+    return snapshot.discovery_failures if snapshot is not None else {}
 
 
 def _deadline_warnings(caplog) -> List[str]:
@@ -259,7 +260,8 @@ async def test_silent_plan_catalog_gets_one_discovery_deadline(with_api_sibling)
     assert plan.calls[CHAT] == plan.cancelled[CHAT] == 1
     assert service._route_catalogs == {"openai:plan": []}
     assert [model.id for model in models] == (["openai-chat"] if with_api_sibling else [])
-    assert "openai:plan" in _failures()["openai"]
+    assert "openai" not in _failures()
+    assert "openai:plan" in service._route_discovery_failures["openai:plan"]
 
 
 @pytest.mark.asyncio

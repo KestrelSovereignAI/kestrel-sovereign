@@ -280,6 +280,14 @@ class TestExplicitMandateValidation:
             svc.set_model_preference("gpt-5-configured", vendor="openai", route="api")
         assert svc.get_model_preference()["model"] == "gpt-5-configured"
 
+    def test_cold_plan_catalog_refuses_even_its_configured_default(self):
+        svc = _make_service()
+        svc.providers = [_route("openai:plan", "openai", "plan", model="stale-plan")]
+        svc._route_catalogs = {"openai:plan": []}
+        with pytest.raises(ValueError, match="before its live Codex catalog is loaded"):
+            svc.set_model_preference("stale-plan", vendor="openai", route="plan")
+        assert svc.get_model_preference()["model"] is None
+
     def test_route_scoped_catalog_enforced(self):
         """A route with its OWN catalog (e.g. codex/openai:plan) must serve from it."""
         svc = _make_service()
