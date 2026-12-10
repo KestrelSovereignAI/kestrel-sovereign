@@ -74,6 +74,8 @@ class TestOpenAIPlanListModels:
             async def ensure_started(self):
                 pass
             async def request(self, method, params, *, timeout):
+                if method == "config/read":
+                    return {"config": {}}
                 assert method == "model/list"
                 return {"data": [
                     {"model": "gpt-6.2-sol", "displayName": "GPT-6.2 Sol", "hidden": False},
@@ -122,7 +124,7 @@ class TestOpenAIPlanListModels:
 
         async def competing_request(method, params=None, *, timeout=120):
             nonlocal pick_new_model
-            if method == "config/read":
+            if method == "config/read" and not pick_new_model:
                 pick_new_model = True
                 assert [m.id for m in await adapter.list_models()] == ["gpt-6.2-sol"]
             if method == "model/list" and pick_new_model:
@@ -135,6 +137,24 @@ class TestOpenAIPlanListModels:
             messages=[{"role": "user", "content": "hi"}],
         )
         assert result.model == "gpt-5.5"
+
+    @pytest.mark.asyncio
+    async def test_stale_inherited_model_refuses_auto_before_thread_start(self):
+        adapter = _adapter_with(_TEXT_TURN)
+        app = adapter._client
+        request = app.request
+
+        async def with_stale_config(method, params=None, *, timeout=120):
+            if method == "config/read":
+                return {"config": {"model": "stale-model"}}
+            return await request(method, params, timeout=timeout)
+
+        app.request = with_stale_config
+        with pytest.raises(CodexAppServerError, match="Configured Codex model 'stale-model'"):
+            await adapter.get_response(
+                client=None, model="auto", messages=[{"role": "user", "content": "hi"}],
+            )
+        assert not any(method == "thread/start" for method, _ in app.requests)
 
     @pytest.mark.asyncio
     async def test_stop_during_model_list_prevents_thread_start(self):

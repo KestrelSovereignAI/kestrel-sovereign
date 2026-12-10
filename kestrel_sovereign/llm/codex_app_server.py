@@ -158,6 +158,17 @@ def codex_item_refusal(item: object) -> Optional[CodexNativeItemRefusal]:
     return CodexNativeItemRefusal(item_type)
 
 
+def codex_turn_items_refusal(turn: object) -> Optional[CodexNativeItemRefusal]:
+    items = turn.get("items", []) if isinstance(turn, dict) else []
+    if not isinstance(items, list):
+        return CodexNativeItemRefusal(None)
+    for item in items:
+        refusal = codex_item_refusal(item)
+        if refusal is not None:
+            return refusal
+    return None
+
+
 class CodexChatGPTAccountRequired(CodexAppServerError):
     """The app-server is not signed in with a ChatGPT account."""
 
@@ -449,7 +460,9 @@ class CodexAppServerClient:
             except BaseException as retirement_error:
                 raise execution_terminal_error(startup_error, retirement_error)
             self._startup_retryable = (
-                isinstance(startup_error, (asyncio.CancelledError, CodexChatGPTAccountRequired))
+                isinstance(startup_error, (
+                    asyncio.CancelledError, CodexChatGPTAccountRequired, CodexAppServerTransportError,
+                ))
                 and not is_execution_control_error(startup_error)
                 and not self._explicitly_closed
             )
@@ -1043,7 +1056,7 @@ class CodexAppServerClient:
 
     @property
     def replaceable_after_failed_startup(self) -> bool:
-        """Replace a cleanly retired cancelled startup or sign-in refusal."""
+        """Replace a cleanly retired startup after cancellation or a recoverable failure."""
         task = self._close_task
         return (
             self._startup_retryable
@@ -1436,11 +1449,14 @@ class CodexAppServerClient:
         # act on).
         params = msg.get("params") or {}
         tid = params.get("threadId")
+        refusal = None
         if method in {"item/started", "item/completed"}:
             refusal = codex_item_refusal(params.get("item"))
-            if refusal is not None:
-                self._latch_protocol_refusal(refusal, tid)
-                return
+        elif method in {"turn/completed", "turn/failed"}:
+            refusal = codex_turn_items_refusal(params.get("turn"))
+        if refusal is not None:
+            self._latch_protocol_refusal(refusal, tid)
+            return
         if tid is not None:
             q = self._turn_sinks.get(tid)
             if q is not None:

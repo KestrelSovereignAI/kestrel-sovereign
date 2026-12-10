@@ -798,9 +798,15 @@ class ModelDiscoveryMixin:
             for route in getattr(self, "providers", ())
         ):
             return vendor_models
+        current_plan_models = next((
+            adapter.current_catalog_models()
+            for route, adapter in self._route_specific_catalog_adapters()
+            if route == "openai:plan"
+        ), None)
+        plan_models = catalogs["openai:plan"] if current_plan_models is None else current_plan_models
         return [
             *[model for model in vendor_models if model.provider != "openai"],
-            *get_catalog_service().enrich_models(list(catalogs["openai:plan"])),
+            *get_catalog_service().enrich_models(list(plan_models)),
         ]
 
     @staticmethod
@@ -2002,9 +2008,14 @@ class ModelDiscoveryMixin:
         catalogs: dict[str, list[ModelInfo]] = {}
         known = getattr(self, "_route_catalogs", None) or {}
         for route_key, adapter in self._route_specific_catalog_adapters():
-            if only_missing and known.get(route_key):
-                catalogs[route_key] = known[route_key]
-                continue
+            if only_missing:
+                current = adapter.current_catalog_models()
+                if current:
+                    catalogs[route_key] = current
+                    continue
+                if current is None and known.get(route_key):
+                    catalogs[route_key] = known[route_key]
+                    continue
             catalogs[route_key] = await self._fetch_route_catalog(route_key, adapter)
         self._route_catalogs = catalogs
 
@@ -2103,10 +2114,14 @@ class ModelDiscoveryMixin:
             True if cache was loaded, False otherwise
         """
         shared_cache = get_shared_model_cache()
-        if shared_cache.has_data():
+        snapshot = shared_cache.snapshot()
+        if snapshot is not None and snapshot.models is not None:
             # Another LLMService instance already populated the shared cache.
             # Still resolve auto providers for THIS instance's provider list.
-            cached = shared_cache.get_any()
+            cached = [
+                model for model in snapshot.models
+                if snapshot.covered_vendors is None or model.provider in snapshot.covered_vendors
+            ]
             if cached:
                 self._resolve_auto_providers(cached)
             return False

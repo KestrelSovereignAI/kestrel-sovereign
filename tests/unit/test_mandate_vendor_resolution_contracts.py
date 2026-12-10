@@ -369,7 +369,8 @@ class TestExplicitMandateValidation:
             svc.set_model_preference("old-plan", vendor="openai", route="plan")
 
     @pytest.mark.asyncio
-    async def test_failed_plan_catalog_refresh_refuses_new_pins(self):
+    @pytest.mark.parametrize("failed_step", ["startup", "config/read"])
+    async def test_failed_plan_catalog_refresh_refuses_new_pins(self, failed_step):
         from unittest.mock import AsyncMock
         from kestrel_sovereign.llm.codex_adapter import CodexAdapter
         from kestrel_sovereign.llm.codex_app_server import CodexChatGPTAccountRequired
@@ -385,7 +386,18 @@ class TestExplicitMandateValidation:
         plan["adapter"] = adapter
         svc.providers = [plan]
         svc._route_catalogs = {"openai:plan": await adapter.list_models()}
-        app.ensure_started.side_effect = CodexChatGPTAccountRequired("sign in")
+        failure = CodexChatGPTAccountRequired("sign in")
+        if failed_step == "startup":
+            app.ensure_started.side_effect = failure
+        else:
+            catalog = app.request.return_value
+
+            async def request_with_failed_config(method, *_args, **_kwargs):
+                if method == "config/read":
+                    raise failure
+                return catalog
+
+            app.request.side_effect = request_with_failed_config
         with pytest.raises(CodexChatGPTAccountRequired):
             await adapter.list_models()
         with pytest.raises(ValueError, match="before its live Codex catalog is loaded"):

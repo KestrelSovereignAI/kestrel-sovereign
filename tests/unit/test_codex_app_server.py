@@ -14,6 +14,8 @@ from kestrel_sovereign.llm.codex_app_server import (
     CodexAppServerConnectionClosed,
     CodexAppServerError,
     CodexAppServerFrameTooLarge,
+    CodexAppServerTransportError,
+    CodexChatGPTAccountRequired,
     _CODEX_INFERENCE_FEATURE_ALLOWLIST,
     _parse_codex_features,
     _extract_safe_user_config_defaults,
@@ -215,9 +217,9 @@ class TestPlanAccount:
         assert calls == ["initialize", "account/read"]
 
     @pytest.mark.asyncio
-    async def test_route_recovers_with_a_new_client_after_sign_in(self, monkeypatch):
+    @pytest.mark.parametrize("failure", [CodexChatGPTAccountRequired, CodexAppServerTransportError])
+    async def test_route_recovers_with_a_new_client_after_startup_failure(self, monkeypatch, failure):
         from kestrel_sovereign.llm.codex_adapter import CodexAdapter
-        from kestrel_sovereign.llm.codex_app_server import CodexChatGPTAccountRequired
 
         monkeypatch.setattr(
             "kestrel_sovereign.llm.codex_app_server.resolve_codex_binary",
@@ -230,13 +232,13 @@ class TestPlanAccount:
 
         async def handshake(_client, **kwargs):
             if not signed_in:
-                raise CodexChatGPTAccountRequired("sign in")
+                raise failure("account/read failed")
 
         monkeypatch.setattr(CodexAppServerClient, "_spawn", spawn)
         monkeypatch.setattr(CodexAppServerClient, "_handshake", handshake)
         adapter = CodexAdapter()
         first = adapter._app_server()
-        with pytest.raises(CodexChatGPTAccountRequired):
+        with pytest.raises(failure):
             await first.ensure_started()
         signed_in = True
         replacement = adapter._app_server()
@@ -528,7 +530,7 @@ class TestServerRequestHandlerRegistration:
         assert c._sent[-1]["error"]["code"] == -32601
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("frame", ["request", "item/started", "item/completed"])
+    @pytest.mark.parametrize("frame", ["request", "item/started", "item/completed", "turn/completed"])
     async def test_protocol_refusal_fences_later_tool_callbacks(self, frame):
         import asyncio
 
@@ -553,6 +555,10 @@ class TestServerRequestHandlerRegistration:
                 c._dispatch({"id": 101, "method": "unknown/native", "params": {"threadId": "thread"}})
                 with pytest.raises(CodexAppServerError, match="unknown/native"):
                     await c._request_unguarded("turn/start", {"threadId": "thread"})
+            elif frame == "turn/completed":
+                c._dispatch({"method": frame, "params": {
+                    "threadId": "thread", "turn": {"status": "completed", "items": [{"type": "unknownTool"}]},
+                }})
             else:
                 c._dispatch({"method": frame, "params": {
                     "threadId": "thread", "item": {"type": "unknownTool"},

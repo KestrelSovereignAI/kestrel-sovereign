@@ -91,6 +91,7 @@ from .codex_app_server import (
     CodexNativeItemRefusal,
     CodexProtocolRefusal,
     codex_item_refusal,
+    codex_turn_items_refusal,
 )
 from .codex_reasoning import (
     normalize_codex_reasoning_effort,
@@ -1021,6 +1022,7 @@ class CodexAdapter(LLMAdapter):
         self._model_catalog_loaded = False
         self._model_catalog_invalidated = False
         self._configured_codex_model: Optional[str] = None
+        self._codex_config_known = False
         # session_id → (thread_id, fingerprint). The fingerprint guards
         # against silently reusing a thread whose initial config (model,
         # system prompt, tool set) no longer matches what the caller is
@@ -1369,6 +1371,7 @@ class CodexAdapter(LLMAdapter):
             if self._client is not None:
                 self._model_catalog_invalidated = True
                 self._configured_codex_model = None
+                self._codex_config_known = False
             self._client = CodexAppServerClient(require_chatgpt_account=True)
             if hasattr(self._client, "attach_audit_agent"):
                 self._client.attach_audit_agent(self._agent_for_audit)
@@ -1382,20 +1385,8 @@ class CodexAdapter(LLMAdapter):
             return None
         return model
 
-    async def _resolve_codex_turn_settings(
-        self,
-        app: CodexAppServerClient,
-        model: str,
-        catalog: Optional[_CodexModelCatalog] = None,
-    ) -> _CodexTurnSettings:
-        """Freeze the effective model, cwd, and effort for one turn.
-
-        The app-server must already be started so ``config/read`` and
-        ``model/list`` describe the same running process that will receive the
-        turn. Use this turn's own model list even if another request publishes
-        a new catalog while config/read is in flight.
-        """
-        cwd = self._resolve_thread_cwd()
+    async def _read_effective_codex_config(self, app: CodexAppServerClient, cwd: str) -> dict:
+        self._codex_config_known = False
         config_snapshot = await app.request(
             "config/read",
             {"cwd": cwd, "includeLayers": False},
@@ -1414,6 +1405,22 @@ class CodexAdapter(LLMAdapter):
                 "codex config/read returned a non-object config; update the "
                 "Codex app/CLI before starting a turn."
             )
+        configured_model = effective_config.get("model")
+        if configured_model is not None and not isinstance(configured_model, str):
+            raise CodexAppServerError("Codex config model must be a string.")
+        self._configured_codex_model = configured_model
+        self._codex_config_known = True
+        return effective_config
+
+    async def _resolve_codex_turn_settings(
+        self,
+        app: CodexAppServerClient,
+        model: str,
+        catalog: Optional[_CodexModelCatalog] = None,
+    ) -> _CodexTurnSettings:
+        """Freeze effective settings using this turn's own live catalog."""
+        cwd = self._resolve_thread_cwd()
+        effective_config = await self._read_effective_codex_config(app, cwd)
         features = effective_config.get("features") or {}
         if not isinstance(features, dict):
             raise CodexAppServerError(
@@ -1444,15 +1451,18 @@ class CodexAdapter(LLMAdapter):
                 "because host actions must use Kestrel dynamic tools."
             )
         configured_model = effective_config.get("model")
-        if configured_model is not None and not isinstance(configured_model, str):
-            raise CodexAppServerError(
-                "Codex config model must be a string before starting a turn."
-            )
-        self._configured_codex_model = configured_model
-
         model_param = (
             self._effective_model_param(model, catalog) or self._codex_hinted_model(catalog)
         )
+        if model_param is None and configured_model:
+            try:
+                self._effective_model_param(configured_model, catalog)
+            except CodexAppServerError as exc:
+                raise CodexAppServerError(
+                    f"Configured Codex model {configured_model!r} is absent from this account's "
+                    "live openai:plan catalog. Update the Codex model configuration or pin "
+                    "an available openai:plan model."
+                ) from exc
         selected_model = model_param or configured_model or self._codex_default_model(catalog)
         configured_effort = effective_config.get("model_reasoning_effort")
         reasoning_effort: Optional[str] = None
@@ -3302,6 +3312,9 @@ class CodexAdapter(LLMAdapter):
                         if isinstance(p.get("toModel"), str) and p["toModel"]:
                             answered_model = p["toModel"]
                     elif method == "turn/failed":
+                        refusal = codex_turn_items_refusal(p.get("turn"))
+                        if refusal is not None:
+                            raise refusal
                         err = p.get("error") or p.get("turn", {}).get("error") or {}
                         raise CodexAppServerError(
                             f"codex turn failed: "
@@ -3333,6 +3346,9 @@ class CodexAdapter(LLMAdapter):
                                 f"codex turn failed: {msg or 'unknown'}"
                             )
                     elif method == "turn/completed":
+                        refusal = codex_turn_items_refusal(p.get("turn"))
+                        if refusal is not None:
+                            raise refusal
                         # Terminal event. If the turn entered failed state
                         # (upstream rejection that didn't already raise via
                         # the ``error`` branch), surface it as an exception
@@ -3789,7 +3805,20 @@ class CodexAdapter(LLMAdapter):
     async def list_models(self, client: Any = None) -> List[ModelInfo]:
         """Discover this account's current serveable models from app-server."""
         app = self._app_server()
-        return self._visible_codex_models(await self._load_live_codex_models(app))
+        catalog = await self._load_live_codex_models(app)
+        try:
+            await self._read_effective_codex_config(app, self._resolve_thread_cwd())
+        except (Exception, asyncio.CancelledError):
+            self._model_catalog_invalidated = True
+            raise
+        return self._visible_codex_models(catalog)
+
+    def current_catalog_models(self) -> Optional[list[ModelInfo]]:
+        """Project the same verified snapshot used by explicit plan pins."""
+        membership = self.live_model_membership()
+        if membership is None:
+            return None
+        return self._visible_codex_models() if membership else []
 
     async def _load_live_codex_models(
         self, app: CodexAppServerClient, cancel_token: Optional[CancelToken] = None,
@@ -3907,13 +3936,17 @@ class CodexAdapter(LLMAdapter):
 
     def current_auto_model(self) -> Optional[str]:
         """Best available model identity for synchronous context budgeting."""
-        if self.live_model_membership() == set():
+        membership = self.live_model_membership()
+        if not membership:
             return None
-        return (
-            self._codex_hinted_model()
-            or self._configured_codex_model
-            or self._codex_default_model()
-        )
+        hinted = self._codex_hinted_model()
+        if hinted:
+            return hinted
+        if not self._codex_config_known:
+            return None
+        if self._configured_codex_model:
+            return self._configured_codex_model if self._configured_codex_model in membership else None
+        return self._codex_default_model()
 
     def live_model_membership(self) -> Optional[set[str]]:
         """Return verified membership, empty if invalidated and None before discovery."""

@@ -182,10 +182,12 @@ async def test_plan_auto_exposes_live_model_for_budgeting_without_pinning_it(tmp
     catalog = model_catalog.ModelCatalogService(config_path=config, cache_path=tmp_path / "models.json")
     monkeypatch.setattr(token_counter, "_catalog_service", catalog)
     adapter = CodexAdapter()
-    app = MagicMock(request=AsyncMock(return_value={
-        "data": [{"model": "plan-window-test", "isDefault": True}],
-    }))
-    await adapter._refresh_codex_models(app)
+    async def request(method, params, *, timeout):
+        if method == "config/read":
+            return {"config": {"model": "plan-window-test"}}
+        return {"data": [{"model": "unconfigured-default", "isDefault": True}, {"model": "plan-window-test"}]}
+    adapter._client = MagicMock(ensure_started=AsyncMock(), request=request)
+    await adapter.list_models()
     svc = process_local_service([{
         "name": "openai:plan", "vendor": "openai", "route": "plan",
         "model": "auto", "adapter": adapter, "client": None,
@@ -259,8 +261,30 @@ async def test_partial_plan_refresh_does_not_rejuvenate_stale_api_rows(tmp_path,
     }])
     svc.reconcile_embedding_capabilities = AsyncMock()
     svc.reconcile_decision_capabilities = AsyncMock()
+    svc._load_from_disk_cache()
+    assert svc.providers[0]["model"] == "auto"
     assert [m.id for m in await svc.discover_models_for_route("openai", "api")] == ["api-current"]
     assert svc.get_active_model_id() == "api-current"
+
+
+@pytest.mark.asyncio
+async def test_warm_plan_listing_uses_latest_verified_adapter_catalog():
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from tests.utils.process_local_llm_service import process_local_service
+
+    adapter = CodexAdapter()
+    app = MagicMock(request=AsyncMock(return_value={"data": [{"model": "latest-plan"}]}))
+    await adapter._refresh_codex_models(app)
+    svc = process_local_service([{
+        "name": "openai:plan", "vendor": "openai", "route": "plan",
+        "model": "auto", "adapter": adapter, "client": None,
+    }])
+    svc.reconcile_embedding_capabilities = AsyncMock()
+    svc.reconcile_decision_capabilities = AsyncMock()
+    svc._route_catalogs = {"openai:plan": [_chat("stale-plan")]}
+    get_shared_model_cache().set([_chat("other-vendor", "other")])
+    models = await svc.discover_all_models(providers=["openai"])
+    assert [m.id for m in models] == ["latest-plan"]
 
 
 class TestUnderlyingProvider:
