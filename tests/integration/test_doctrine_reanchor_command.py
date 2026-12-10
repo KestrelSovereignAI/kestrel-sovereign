@@ -225,7 +225,10 @@ async def test_reanchor_refuses_doctrine_that_cannot_enter_prompts(
 
 
 @pytest.mark.asyncio
-async def test_reanchor_refuses_navigation_page_in_place_of_archived_constitution(tmp_path):
+@pytest.mark.parametrize("wrapper_slot", ["archive", "legacy"])
+async def test_reanchor_refuses_navigation_page_in_place_of_archived_constitution(
+    tmp_path, wrapper_slot,
+):
     root = tmp_path / "checkout"
     _checkout(root)
     async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
@@ -236,9 +239,13 @@ async def test_reanchor_refuses_navigation_page_in_place_of_archived_constitutio
         before = await anchor_doctrine_bundle(
             agent, project_root=root, bootstrap_files=OrderedDict(),
         )
-        (root / "doctrine/constitutions/v1/KESTREL_CONSTITUTION.md").unlink()
-        bookmark = root / "docs/principles/KESTREL_CONSTITUTION.md"
-        bookmark.parent.mkdir(parents=True)
+        archive = root / "doctrine/constitutions/v1/KESTREL_CONSTITUTION.md"
+        if wrapper_slot == "legacy":
+            archive.unlink()
+            bookmark = root / "docs/principles/KESTREL_CONSTITUTION.md"
+        else:
+            bookmark = archive
+        bookmark.parent.mkdir(parents=True, exist_ok=True)
         bookmark.write_bytes(
             (Path(__file__).resolve().parents[2] / "docs/principles/KESTREL_CONSTITUTION.md").read_bytes()
         )
@@ -246,6 +253,42 @@ async def test_reanchor_refuses_navigation_page_in_place_of_archived_constitutio
             "!reanchor-doctrine", caller=CallerContext.sovereign(),
         )
         assert "navigation page cannot replace it" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
+async def test_reanchor_refuses_missing_previously_anchored_extra(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    extra = root / "operator" / "EXTRA.md"
+    extra.parent.mkdir()
+    extra.write_text("Operator doctrine\n")
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent",
+            properties={"doctrine_anchored_paths": ["operator/EXTRA.md"]},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        assert str(extra) in (await storage.get_node(DID)).properties["doctrine_bundle_files"]
+        extra.unlink()
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "Previously anchored doctrine file is missing" in preview
+        permissive = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(
+                project_root=root, extra_paths=["operator/EXTRA.md"],
+            ),
+            bootstrap_files=OrderedDict(),
+        )
+        with pytest.raises(DoctrineBundleError, match="Previously anchored doctrine file is missing"):
+            await reanchor_doctrine_bundle(
+                agent, project_root=root, bootstrap_files=OrderedDict(),
+                expected_hash=permissive.hash, authorization="test",
+            )
         assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
 
 

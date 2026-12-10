@@ -468,6 +468,31 @@ async def test_reanchor_preserves_prior_receipt(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_reanchor_continues_after_many_preserved_receipts(tmp_path):
+    project = _make_project(tmp_path)
+    snap = compute_doctrine_bundle_hash(
+        anchored_files=resolve_anchored_paths(project_root=project),
+        bootstrap_files=OrderedDict(),
+    )
+    prior = {"old_hash": "first", "new_hash": "second", "authorization": "Sovereign"}
+    existing = [{"receipt": {"old_hash": str(i)}} for i in range(128)]
+    agent = _make_agent({
+        PROP_BUNDLE_HASH: "second",
+        "doctrine_bundle_reanchor": prior,
+        "doctrine_bundle_reanchor_history": existing,
+    })
+
+    await reanchor_doctrine_bundle(
+        agent, project_root=project, bootstrap_files=OrderedDict(),
+        expected_hash=snap.hash, authorization="Sovereign update",
+    )
+    history = agent._test_node.properties["doctrine_bundle_reanchor_history"]
+    assert len(history) == 129
+    assert history[:128] == existing
+    assert history[-1]["receipt"] == prior
+
+
+@pytest.mark.asyncio
 async def test_reanchor_refuses_unreadable_history_without_mutation(tmp_path):
     project = _make_project(tmp_path)
     snap = compute_doctrine_bundle_hash(

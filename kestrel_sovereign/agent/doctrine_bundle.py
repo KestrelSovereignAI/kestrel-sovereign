@@ -131,7 +131,6 @@ PROP_BUNDLE_ANCHORED_AT = "doctrine_bundle_anchored_at"
 PROP_BUNDLE_ANCHORED_PATHS = "doctrine_anchored_paths"
 PROP_BUNDLE_REANCHOR = "doctrine_bundle_reanchor"
 PROP_BUNDLE_REANCHOR_HISTORY = "doctrine_bundle_reanchor_history"
-MAX_DOCTRINE_REANCHOR_HISTORY = 128
 
 # Default anchored doctrine files. Each path is repo-relative; the
 # caller resolves to absolute via ``project_root``. The order MATTERS
@@ -221,6 +220,7 @@ def compute_ratifiable_doctrine_bundle(
     project_root: Path,
     extra_paths: Optional[List[str]],
     bootstrap_files: OrderedDict[str, str],
+    previously_anchored_files: Optional[List[str]] = None,
 ) -> DoctrineBundleSnapshot:
     """Measure a candidate only when all required inputs can enter prompts.
 
@@ -230,6 +230,12 @@ def compute_ratifiable_doctrine_bundle(
     """
     paths = resolve_anchored_paths(project_root=project_root, extra_paths=extra_paths)
     validate_doctrine_injection_names(paths)
+    if previously_anchored_files is not None and (
+        not isinstance(previously_anchored_files, list)
+        or any(not isinstance(path, str) for path in previously_anchored_files)
+    ):
+        raise DoctrineBundleError("Previously anchored doctrine file list is unreadable")
+    previously_anchored = set(previously_anchored_files or [])
     contents: List[Tuple[Path, bytes]] = []
     for position, path in enumerate(paths):
         try:
@@ -239,6 +245,10 @@ def compute_ratifiable_doctrine_bundle(
                 raise DoctrineBundleError(
                     f"Required checkout doctrine file is missing: {path}"
                 ) from exc
+            if str(path) in previously_anchored:
+                raise DoctrineBundleError(
+                    f"Previously anchored doctrine file is missing: {path}"
+                ) from exc
             continue
         except OSError as exc:
             raise DoctrineBundleError(
@@ -246,7 +256,6 @@ def compute_ratifiable_doctrine_bundle(
             ) from exc
         if (
             position == 0
-            and path == project_root / LEGACY_CONSTITUTION_MIRROR_PATH
             and hashlib.sha256(content).hexdigest() in LEGACY_READER_WRAPPER_SHA256_FORMS
         ):
             raise DoctrineBundleError(
@@ -634,6 +643,7 @@ async def reanchor_doctrine_bundle(
     snapshot = compute_ratifiable_doctrine_bundle(
         project_root=project_root, extra_paths=extra_paths,
         bootstrap_files=bootstrap_files,
+        previously_anchored_files=agent_node.properties.get(PROP_BUNDLE_FILES),
     )
 
     if not snapshot.hash.startswith(expected_hash):
@@ -648,15 +658,13 @@ async def reanchor_doctrine_bundle(
 
     history = agent_node.properties.get(PROP_BUNDLE_REANCHOR_HISTORY, [])
     prior_receipt = agent_node.properties.get(PROP_BUNDLE_REANCHOR)
-    if not isinstance(history, list) or len(history) > MAX_DOCTRINE_REANCHOR_HISTORY:
-        raise DoctrineBundleError("Doctrine reanchor history is unreadable or full; nothing was written")
+    if not isinstance(history, list):
+        raise DoctrineBundleError("Doctrine reanchor history is unreadable; nothing was written")
     if any(
         not isinstance(entry, dict) or not isinstance(entry.get("receipt"), dict)
         for entry in history
     ):
         raise DoctrineBundleError("Doctrine reanchor history is unreadable; nothing was written")
-    if prior_receipt is not None and len(history) == MAX_DOCTRINE_REANCHOR_HISTORY:
-        raise DoctrineBundleError("Doctrine reanchor history is full; nothing was written")
     if prior_receipt is not None and not isinstance(prior_receipt, dict):
         raise DoctrineBundleError("Previous doctrine reanchor receipt is unreadable; nothing was written")
 

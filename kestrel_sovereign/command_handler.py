@@ -543,7 +543,7 @@ class CommandHandler:
         """
         from kestrel_sovereign.agent.doctrine_bundle import (
             DoctrineBundleError, PROP_BUNDLE_ANCHORED_PATHS,
-            PROP_BUNDLE_HASH, compute_doctrine_bundle_for_receipt,
+            PROP_BUNDLE_FILES, PROP_BUNDLE_HASH, compute_doctrine_bundle_for_receipt,
             compute_ratifiable_doctrine_bundle, reanchor_doctrine_bundle,
             verify_doctrine_bundle,
         )
@@ -570,6 +570,7 @@ class CommandHandler:
             candidate = compute_ratifiable_doctrine_bundle(
                 project_root=project_root, extra_paths=extra_paths,
                 bootstrap_files=bootstrap_files,
+                previously_anchored_files=node.properties.get(PROP_BUNDLE_FILES),
             )
             receipt_snapshot = compute_doctrine_bundle_for_receipt(
                 project_root=project_root, extra_paths=extra_paths,
