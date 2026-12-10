@@ -15,6 +15,7 @@ agent's data.
 
 from __future__ import annotations
 
+import os
 import re
 from datetime import date, timedelta
 from pathlib import Path
@@ -167,8 +168,58 @@ def test_add_file_refuses_it(tmp_path):
     assert STRATEGY not in loader.load()
 
 
+#: Other names for STRATEGY.yaml. An agent's data volume may be case
+#: insensitive (macOS's default), where each of these opens the file; on a
+#: case-sensitive one the name alone is refused.
+OTHER_SPELLINGS = ["strategy.yaml", "Strategy.YAML", "./STRATEGY.yaml", "sub/../STRATEGY.yaml"]
+
+
+def _link(kind: str, link: Path, target: Path) -> None:
+    if kind == "symlink":
+        link.symlink_to(target)
+    else:
+        os.link(target, link)
+
+
+@pytest.mark.parametrize("name", OTHER_SPELLINGS)
+def test_no_other_spelling_of_the_name_reaches_its_text(tmp_path, name):
+    _write_strategy(tmp_path, [_decision("RAW-DECISION-TEXT")])
+    (tmp_path / "sub").mkdir()
+
+    loader = BootstrapLoader(agent_data_path=str(tmp_path), file_order=["SOUL.md", name])
+
+    assert loader.file_order == ["SOUL.md"]
+    with pytest.raises(IndexOnlyFileError):
+        loader.add_file(name)
+    assert not any("RAW-DECISION-TEXT" in text for text in loader.load().values())
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink"])
+def test_a_link_to_it_is_refused_when_named_and_when_read(tmp_path, kind):
+    """A link is STRATEGY.yaml under another name. It is refused when named,
+    and a link made after its name was admitted is refused as it is read."""
+    _write_strategy(tmp_path, [_decision("RAW-DECISION-TEXT")])
+    _link(kind, tmp_path / "NOTES.yaml", tmp_path / STRATEGY)
+    loader = BootstrapLoader(agent_data_path=str(tmp_path))
+    with pytest.raises(IndexOnlyFileError):
+        loader.add_file("NOTES.yaml")
+
+    (tmp_path / "LATER.yaml").write_text("a file of its own, for now")
+    assert loader.add_file("LATER.yaml")
+    (tmp_path / "LATER.yaml").unlink()
+    _link(kind, tmp_path / "LATER.yaml", tmp_path / STRATEGY)
+
+    loaded = loader.load()
+
+    assert "LATER.yaml" not in loaded
+    assert not any("RAW-DECISION-TEXT" in text for text in loaded.values())
+    listed = {f["name"]: f for f in loader.list_files()}["LATER.yaml"]
+    assert listed["status"] == "refused (index-only file)"
+
+
+@pytest.mark.parametrize("name", [STRATEGY, "strategy.yaml"])
 async def test_a_bootstrap_config_row_cannot_bring_the_dump_back(
-    tmp_path, sqlite_database_factory
+    tmp_path, sqlite_database_factory, name
 ):
     """A per-agent row naming STRATEGY.yaml, as ``bootstrap_add`` could write
     once it left the default list, is ignored on the next start."""
@@ -176,26 +227,28 @@ async def test_a_bootstrap_config_row_cannot_bring_the_dump_back(
     _write_strategy(tmp_path, [_decision("RAW-DECISION-TEXT")])
     (tmp_path / "SOUL.md").write_text("I am the agent.")
     writer = BootstrapLoader(agent_data_path=str(tmp_path), db=db, agent_id=AGENT)
-    await writer.save_db_entry(file_name=STRATEGY, enabled=True, priority=5)
+    await writer.save_db_entry(file_name=name, enabled=True, priority=5)
     rows = await db.fetchall(
         "SELECT file_name FROM bootstrap_config WHERE agent_id = ?", (AGENT,)
     )
-    assert [row[0] for row in rows] == [STRATEGY]
+    assert [row[0] for row in rows] == [name]
 
     builder = ContextBuilder(
         storage=None, db=db, agent_id=AGENT, agent_data_path=str(tmp_path)
     )
     await builder.load_bootstrap_db_config()
 
-    assert STRATEGY not in builder._bootstrap_loader.file_order
+    assert name not in builder._bootstrap_loader.file_order
     prompt = builder.build_system_prompt(constitution="C", include_briefing=False)
     assert "I am the agent." in prompt
     assert "RAW-DECISION-TEXT" not in prompt
-    assert "STRATEGY.YAML" not in prompt
+    assert "--- STRATEGY.YAML ---" not in prompt.upper()
 
 
-async def test_bootstrap_add_refuses_it_before_writing_a_row(tmp_path):
+@pytest.mark.parametrize("name", [STRATEGY, "strategy.yaml", "NOTES.yaml"])
+async def test_bootstrap_add_refuses_it_before_writing_a_row(tmp_path, name):
     _write_strategy(tmp_path, [_decision("RAW-DECISION-TEXT")])
+    (tmp_path / "NOTES.yaml").symlink_to(tmp_path / STRATEGY)
     db = MagicMock()
     db.execute = AsyncMock()
     loader = BootstrapLoader(agent_data_path=str(tmp_path), db=db, agent_id=AGENT)
@@ -204,12 +257,12 @@ async def test_bootstrap_add_refuses_it_before_writing_a_row(tmp_path):
     agent.context_builder._bootstrap_loader = loader
     agent.bootstrap_service.agent_data_path = str(tmp_path)
 
-    result = await BootstrapFeature(agent).bootstrap_add(STRATEGY)
+    result = await BootstrapFeature(agent).bootstrap_add(name)
 
     assert result.status is ToolResultStatus.ERROR
     assert "never loaded into the prompt as its own text" in result.error
     db.execute.assert_not_called()
-    assert STRATEGY not in loader.file_order
+    assert name not in loader.file_order
 
 
 async def test_the_opt_in_preturn_block_prints_no_decision_text(monkeypatch, tmp_path):

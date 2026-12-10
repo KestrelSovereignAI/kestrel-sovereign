@@ -50,6 +50,17 @@ DEFAULT_BOOTSTRAP_FILES = [
 #: :class:`RenderedSection` renders from it; the file stays canonical.
 INDEX_ONLY_FILES = frozenset({"STRATEGY.yaml"})
 
+_INDEX_ONLY_FOLDED = frozenset(name.casefold() for name in INDEX_ONLY_FILES)
+
+
+def names_index_only_file(filename: str) -> bool:
+    """Whether ``filename`` names a file of :data:`INDEX_ONLY_FILES`: in any
+    case, and behind any directory part. An agent's data volume may be case
+    insensitive, where ``strategy.yaml`` and ``./STRATEGY.yaml`` both open
+    STRATEGY.yaml. A name can still reach the file as a link, which
+    :meth:`BootstrapLoader.is_index_only` also catches."""
+    return Path(filename).name.casefold() in _INDEX_ONLY_FOLDED
+
 
 class IndexOnlyFileError(ValueError):
     """A bootstrap file was named that is never loaded as its own text."""
@@ -200,17 +211,39 @@ class BootstrapLoader:
         # Rendered sections left out, by reason (the budget or a failed
         # render), which list_files reports as skipped, not as missing.
         self._sections_skipped: Dict[str, str] = {}
+        # Files left unread because they are an index-only file under
+        # another name (a link made after the name was admitted).
+        self._refused: set = set()
         self._loaded = False
 
-    @staticmethod
-    def _admissible(filename: str, named_by: str) -> bool:
+    def is_index_only(self, filename: str) -> bool:
+        """Whether ``filename`` names, or opens, a file of
+        :data:`INDEX_ONLY_FILES`: by its name in any case, or as the same
+        file under another name (a link) in the search paths."""
+        if names_index_only_file(filename):
+            return True
+        found = self._find_file(filename)
+        return found is not None and self._is_index_only_path(found)
+
+    def _is_index_only_path(self, path: Path) -> bool:
+        """Whether ``path`` is the same file as a file of
+        :data:`INDEX_ONLY_FILES` in any search path."""
+        for directory in self._search_paths():
+            for name in INDEX_ONLY_FILES:
+                original = directory / name
+                if original.exists() and path.samefile(original):
+                    return True
+        return False
+
+    def _admissible(self, filename: str, named_by: str) -> bool:
         """Whether ``filename`` may enter the file order.
 
-        The one gate every way into the order passes: a file of
-        :data:`INDEX_ONLY_FILES` never does, so its text cannot reach the
-        prompt however it is named.
+        The gate every way into the order passes: a file of
+        :data:`INDEX_ONLY_FILES` never does, under any name. Loading checks
+        each file's identity again before reading it, for a link made after
+        the name was admitted.
         """
-        if filename in INDEX_ONLY_FILES:
+        if self.is_index_only(filename):
             logger.warning(
                 "Bootstrap: %s names %s, which is never loaded as its own "
                 "text; it reaches the prompt only as its index (#4418)",
@@ -246,6 +279,7 @@ class BootstrapLoader:
         self._truncated_chars.clear()
         self._source_chars.clear()
         self._sections_skipped.clear()
+        self._refused.clear()
         return self.load()
 
     def get_bootstrap_content(self) -> Dict[str, str]:
@@ -306,11 +340,17 @@ class BootstrapLoader:
             else:
                 # Try to find the file path even if not loaded
                 found_path = self._find_file(filename)
+                if filename in self._refused:
+                    status = "refused (index-only file)"
+                elif found_path:
+                    status = "skipped (budget)"
+                else:
+                    status = "not found"
                 result.append({
                     "name": filename,
                     "path": str(found_path) if found_path else "not found",
                     "chars": 0,
-                    "status": "not found" if not found_path else "skipped (budget)",
+                    "status": status,
                 })
 
         return result
@@ -359,6 +399,7 @@ class BootstrapLoader:
         self._truncated_chars.pop(filename, None)
         self._source_chars.pop(filename, None)
         self._sections_skipped.pop(filename, None)
+        self._refused.discard(filename)
         return True
 
     @property
@@ -482,6 +523,7 @@ class BootstrapLoader:
         self._truncated_chars.clear()
         self._source_chars.clear()
         self._sections_skipped.clear()
+        self._refused.clear()
 
         if not self._agent_data_path and not self._extra_paths:
             self._loaded = True
@@ -566,6 +608,18 @@ class BootstrapLoader:
                 continue
 
             try:
+                # Checked again here, as the file is opened: a link to an
+                # index-only file made after its name was admitted is still
+                # that file (#4418).
+                if self._is_index_only_path(filepath):
+                    self._refused.add(filename)
+                    logger.warning(
+                        "Bootstrap: %s is the same file as an index-only "
+                        "file (%s); its own text is never loaded (#4418)",
+                        filename,
+                        ", ".join(sorted(INDEX_ONLY_FILES)),
+                    )
+                    continue
                 raw_content = filepath.read_text(encoding="utf-8")
                 source_chars = len(raw_content)
                 content = raw_content
@@ -623,14 +677,17 @@ class BootstrapLoader:
         Returns the first match, giving priority to the agent data path,
         then extra paths in order.
         """
-        search_paths: List[Path] = []
-        if self._agent_data_path:
-            search_paths.append(self._agent_data_path)
-        search_paths.extend(self._extra_paths)
-
-        for directory in search_paths:
+        for directory in self._search_paths():
             candidate = directory / filename
             if candidate.exists():
                 return candidate
 
         return None
+
+    def _search_paths(self) -> List[Path]:
+        """The directories searched, agent-specific first."""
+        search_paths: List[Path] = []
+        if self._agent_data_path:
+            search_paths.append(self._agent_data_path)
+        search_paths.extend(self._extra_paths)
+        return search_paths
