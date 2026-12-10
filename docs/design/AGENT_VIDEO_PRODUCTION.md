@@ -15,7 +15,8 @@ video were checked.
 | Concern | Canonical owner |
 | --- | --- |
 | Application actions, assertions, capture, scene intent, order and deterministic first cut | Kestrel Flight, `NarrationEngine.toCutScenes()` and `flight-render-cut` |
-| Non-destructive video timeline, speech-aware cuts, audio joins, captions and export | Scarlet, through its documented MCP server |
+| Non-destructive video timeline, speech-aware cuts, audio joins and captions | Scarlet MCP |
+| Export of a specific Scarlet timeline revision | Scarlet local render API |
 | Visual review of every exported scene | Kestrel Eye, through `demos/demo_video.py review` |
 | Private review upload | `demos/demo_video.py upload-private` |
 | Episode lineage, artifact custody and release gate | Proposed Kestrel video production feature |
@@ -23,13 +24,22 @@ video were checked.
 Scarlet's installed `scarlet-engine mcp` answered a read-only MCP probe on
 2026-12-10 and listed 85 tools, including `media_import`, `timeline_propose`,
 `dialogue_check_join`, `timeline_crossfade_audio`, and `export_manage`. Its MCP
-server follows the latest project by default; production must select an
-explicit project so an agent cannot edit the wrong episode.
+server follows the latest project by default. A production profile passes the
+project ID at startup and omits project switching tools from its allowlist.
+Scarlet's `export_manage` tool opens a handoff to the editor. For headless
+export, use the local render API with the proposed or approved version ID and
+download the resulting MP4. Read the version explicitly when checking a draft.
+
+The isolated integration trial imported the eldercare MP4 into a new Scarlet
+project, mounted the three approved tools on a Kestrel agent, proposed a
+four-second timeline, and downloaded that version's render. The trial checked
+project and version selection, tool registration, and export. The editor still
+needs to revise and review the walkthrough's narration.
 
 ## Boundary
 
 Extend `kestrel-feature-mcp` with **generic local stdio MCP server support**.
-That package currently manages Docker gateway and container servers. The new
+That package manages public HTTPS endpoints, Docker gateway and container servers. The new
 transport should supervise an approved local executable, mount its advertised
 tools through the existing dynamic tool registry, and unmount them on exit.
 The command, working directory, environment and accessible paths must be
@@ -82,8 +92,10 @@ source revision; a new edit creates a new revision and new receipt.
    This catches semantic gibberish before it reaches both captions and audio.
 3. A listening-capable reviewer checks the rendered audio, including every
    join and ending. Transcript equality alone cannot certify breaths, clipped
-   words or pacing. If Scarlet has no hearing helper configured, this gate is
-   incomplete.
+   words or pacing. Scarlet's `tools/hear.mjs` verifies that a configured
+   listener received the sound using a spoken check phrase. The observations
+   must still make sense against the cut. Use `demo_video.py review-audio`
+   to bind the verdict to the exact MP4, captions, and manifest.
 4. Eye reviews every rendered scene on the exact MP4 and captions. A warning
    or failure goes back to capture or editing; the receipt cannot be reused
    after any byte changes.
