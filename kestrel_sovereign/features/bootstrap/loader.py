@@ -189,6 +189,7 @@ class BootstrapLoader:
             if section.name in self._sections or section.name in INDEX_ONLY_FILES:
                 raise ValueError(f"rendered section name {section.name!r} is taken")
             self._sections[section.name] = section
+        self._rejected_names: set[str] = set()
         order = list(file_order or DEFAULT_BOOTSTRAP_FILES)
         order.extend(name for name in self._sections if name not in order)
         self._file_order: List[str] = [
@@ -248,6 +249,7 @@ class BootstrapLoader:
         the name was admitted.
         """
         if self.is_index_only(filename):
+            self._rejected_names.add(filename)
             logger.warning(
                 "Bootstrap: %s names %s, which is never loaded as its own "
                 "text; it reaches the prompt only as its index (#4418)",
@@ -383,6 +385,7 @@ class BootstrapLoader:
         if self._audit_name_validator is not None:
             self._audit_name_validator((*self._file_order, filename))
         self._file_order.append(filename)
+        self._rejected_names.discard(filename)
         # Force reload to pick up the new file
         self._loaded = False
         return True
@@ -397,6 +400,9 @@ class BootstrapLoader:
             True if the file was present and removed.
         """
         if filename not in self._file_order:
+            if filename in self._rejected_names:
+                self._rejected_names.remove(filename)
+                return True
             return False
         self._file_order.remove(filename)
         self._cache.pop(filename, None)
@@ -427,6 +433,11 @@ class BootstrapLoader:
         """Rendered sections that deliberately returned no content on load."""
         self.load()
         return set(self._intentional_omissions)
+
+    @property
+    def rejected_names(self) -> set[str]:
+        """Configured names refused before they could enter file_order."""
+        return set(self._rejected_names)
 
     # ------------------------------------------------------------------
     # Database persistence (bootstrap_config table)
@@ -462,6 +473,7 @@ class BootstrapLoader:
                     # Disabled in DB -- remove from order if present
                     if file_name in self._file_order:
                         self._file_order.remove(file_name)
+                    self._rejected_names.discard(file_name)
                     continue
 
                 # Add to order if not already present
@@ -469,6 +481,7 @@ class BootstrapLoader:
                     file_name, f"a bootstrap_config row of {self._agent_id}"
                 ):
                     self._file_order.append(file_name)
+                    self._rejected_names.discard(file_name)
 
             # Invalidate cache so next load() picks up changes
             self._loaded = False

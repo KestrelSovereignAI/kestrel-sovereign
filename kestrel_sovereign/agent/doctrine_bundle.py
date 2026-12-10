@@ -223,6 +223,7 @@ def compute_ratifiable_doctrine_bundle(
     previously_anchored_files: Optional[List[str]] = None,
     configured_bootstrap_names: Optional[List[str]] = None,
     intentionally_omitted_bootstrap_names: Optional[set[str]] = None,
+    rejected_bootstrap_names: Optional[set[str]] = None,
 ) -> DoctrineBundleSnapshot:
     """Measure a candidate only when all required inputs can enter prompts.
 
@@ -250,9 +251,11 @@ def compute_ratifiable_doctrine_bundle(
         if prior_defaults_present else previous_list
     )
     if (
-        prior_defaults_present
-        and Path(previous_list[0]).parts[-4:]
-        == Path(HISTORICAL_CONSTITUTION_MIRROR_PATH).parts
+        any(
+            Path(recorded).parts[-4:]
+            == Path(HISTORICAL_CONSTITUTION_MIRROR_PATH).parts
+            for recorded in previous_list
+        )
         and Path(paths[0]).parts[-3:]
         == Path(LEGACY_CONSTITUTION_MIRROR_PATH).parts
     ):
@@ -270,7 +273,11 @@ def compute_ratifiable_doctrine_bundle(
         if Path(name).parent == Path(".")
         and name not in loaded_bootstrap
         and name not in (intentionally_omitted_bootstrap_names or set())
-        and (configured_bootstrap is None or name in configured_bootstrap)
+        and (
+            configured_bootstrap is None
+            or name in configured_bootstrap
+            or name in (rejected_bootstrap_names or set())
+        )
     ]
     if missing_bootstrap:
         raise DoctrineBundleError(
@@ -342,6 +349,13 @@ def intentionally_omitted_bootstrap_names_for_reanchor(agent: Any) -> Optional[s
     builder = getattr(agent, "context_builder", None)
     loader = getattr(builder, "_bootstrap_loader", None)
     return loader.intentional_omissions if loader is not None else None
+
+
+def rejected_bootstrap_names_for_reanchor(agent: Any) -> Optional[set[str]]:
+    """Return names the loader refused before admitting them to its order."""
+    builder = getattr(agent, "context_builder", None)
+    loader = getattr(builder, "_bootstrap_loader", None)
+    return loader.rejected_names if loader is not None else None
 
 
 def validate_doctrine_injection_names(paths: List[Path]) -> None:
@@ -717,6 +731,7 @@ async def reanchor_doctrine_bundle(
         previously_anchored_files=agent_node.properties.get(PROP_BUNDLE_FILES),
         configured_bootstrap_names=configured_bootstrap_names_for_reanchor(agent),
         intentionally_omitted_bootstrap_names=intentionally_omitted_bootstrap_names_for_reanchor(agent),
+        rejected_bootstrap_names=rejected_bootstrap_names_for_reanchor(agent),
     )
 
     if not snapshot.hash.startswith(expected_hash):

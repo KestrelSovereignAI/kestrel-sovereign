@@ -20,9 +20,11 @@ from kestrel_sovereign.agent.doctrine_bundle import (
 from kestrel_sovereign.agent.constitution import ConstitutionMixin
 from kestrel_sovereign.auth import CallerContext
 from kestrel_sovereign.command_handler import CommandHandler
+from kestrel_sovereign.execution_custody import ExecutionAuthorityError
 from kestrel_sovereign.features.bootstrap.loader import BootstrapLoader, RenderedSection
 from kestrel_sovereign.storage import AsyncStorage
 from kestrel_sovereign.storage.async_graph_store import GraphNode
+from kestrel_sovereign.storage.db.interface import QueryError
 from kestrel_sdk.signals import Status
 from tests.unit.test_signals_dispatcher_constitution_injection import (
     _AuditingAgent, _cognition_reg, _drain, _make_dispatcher, _signal,
@@ -354,6 +356,40 @@ async def test_reanchor_refuses_previously_anchored_bootstrap_after_failed_reloa
 
 
 @pytest.mark.asyncio
+async def test_reanchor_refuses_bootstrap_name_rejected_before_file_order(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    tools_file = data_dir / "TOOLS.md"
+    tools_file.write_text("Original tool guidance\n")
+    loader = BootstrapLoader(agent_data_path=str(data_dir), file_order=["TOOLS.md"])
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = _LoaderBuilder(loader)
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(loader.load()),
+        )
+        tools_file.unlink()
+        (data_dir / "STRATEGY.yaml").write_text("index source\n")
+        tools_file.symlink_to(data_dir / "STRATEGY.yaml")
+        restarted_loader = BootstrapLoader(
+            agent_data_path=str(data_dir), file_order=["TOOLS.md"],
+        )
+        assert "TOOLS.md" not in restarted_loader.file_order
+        assert "TOOLS.md" in restarted_loader.rejected_names
+        agent.context_builder = _LoaderBuilder(restarted_loader)
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "Previously anchored bootstrap input did not load: TOOLS.md" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
 async def test_reanchor_allows_intentionally_empty_rendered_section(tmp_path):
     root = tmp_path / "checkout"
     _checkout(root)
@@ -445,6 +481,34 @@ async def test_reanchor_refuses_legacy_fallback_when_prior_archive_disappears(tm
 
 
 @pytest.mark.asyncio
+async def test_reanchor_refuses_missing_prior_archive_from_partial_receipt(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    tortoise = root / "docs/TORTOISE_DOCTRINE.md"
+    tortoise.unlink()
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Partial anchor", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        prior_files = (await storage.get_node(DID)).properties["doctrine_bundle_files"]
+        assert len(prior_files) == 2
+        assert "doctrine/constitutions/v1" in prior_files[0]
+        (root / "doctrine/constitutions/v1/KESTREL_CONSTITUTION.md").unlink()
+        tortoise.write_text("Restored doctrine\n")
+        legacy = root / "docs/principles/KESTREL_CONSTITUTION.md"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text("Custom legacy first-edition text\n")
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "Previously anchored archived first-edition Constitution is missing" in preview
+
+
+@pytest.mark.asyncio
 async def test_reanchor_refuses_reserved_name_even_if_extra_is_missing(tmp_path):
     root = tmp_path / "checkout"
     _checkout(root)
@@ -472,7 +536,9 @@ async def test_reanchor_refuses_reserved_name_even_if_extra_is_missing(tmp_path)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["read-error-after-write", "drift-after-noop"])
+@pytest.mark.parametrize(
+    "scenario", ["read-error-after-write", "control-error-after-write", "drift-after-noop"],
+)
 async def test_reanchor_reports_write_status_when_verification_fails(
     tmp_path, monkeypatch, scenario,
 ):
@@ -486,7 +552,7 @@ async def test_reanchor_reports_write_status_when_verification_fails(
         before = await anchor_doctrine_bundle(
             agent, project_root=root, bootstrap_files=OrderedDict(),
         )
-        if scenario == "read-error-after-write":
+        if scenario in ("read-error-after-write", "control-error-after-write"):
             (root / "AGENTS.md").write_text("Updated guidance\n")
         candidate = compute_doctrine_bundle_hash(
             anchored_files=resolve_anchored_paths(project_root=root),
@@ -501,10 +567,22 @@ async def test_reanchor_reports_write_status_when_verification_fails(
             if reads == 3:
                 if scenario == "read-error-after-write":
                     raise sqlite3.OperationalError("synthetic read failed")
+                if scenario == "control-error-after-write":
+                    raise QueryError("synthetic wrapped query failure") from ExecutionAuthorityError(
+                        "execution authority revoked"
+                    )
                 (root / "AGENTS.md").write_text("Changed after no-op\n")
             return await original_get_node(node_id)
 
         monkeypatch.setattr(storage, "get_node", fail_verification)
+        if scenario == "control-error-after-write":
+            with pytest.raises(QueryError, match="synthetic wrapped query failure"):
+                await CommandHandler(agent).handle(
+                    f"!reanchor-doctrine {candidate.hash}",
+                    caller=CallerContext.sovereign(),
+                )
+            assert (await original_get_node(DID)).properties["doctrine_bundle_hash"] == candidate.hash
+            return
         result = await CommandHandler(agent).handle(
             f"!reanchor-doctrine {candidate.hash}",
             caller=CallerContext.sovereign(),
