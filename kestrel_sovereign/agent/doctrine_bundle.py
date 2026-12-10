@@ -216,6 +216,51 @@ def compute_doctrine_bundle_hash(
     )
 
 
+def compute_ratifiable_doctrine_bundle(
+    *,
+    project_root: Path,
+    extra_paths: Optional[List[str]],
+    bootstrap_files: OrderedDict[str, str],
+) -> DoctrineBundleSnapshot:
+    """Measure a candidate only when all required inputs can enter prompts.
+
+    The ordinary reader tolerates missing or unreadable paths for historical
+    receipts. Ratification must be stricter: it must never bless a digest made
+    by silently omitting a required checkout file or an unreadable extra.
+    """
+    from kestrel_sovereign.agent.system_prompt_assembler import (
+        validate_anchored_doctrine_names,
+    )
+
+    paths = resolve_anchored_paths(project_root=project_root, extra_paths=extra_paths)
+    contents: List[Tuple[Path, bytes]] = []
+    for position, path in enumerate(paths):
+        try:
+            content = path.read_bytes()
+        except FileNotFoundError as exc:
+            if position < len(DEFAULT_ANCHORED_PATHS):
+                raise DoctrineBundleError(
+                    f"Required checkout doctrine file is missing: {path}"
+                ) from exc
+            continue
+        except OSError as exc:
+            raise DoctrineBundleError(
+                f"Doctrine file cannot be read: {path}: {exc}"
+            ) from exc
+        try:
+            content.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise DoctrineBundleError(
+                f"Doctrine file is not UTF-8 and cannot enter prompts: {path}"
+            ) from exc
+        contents.append((path, content))
+
+    validate_anchored_doctrine_names(
+        path.name for path, _ in contents if path.name != "KESTREL_CONSTITUTION.md"
+    )
+    return _hash_doctrine_contents(contents, bootstrap_files)
+
+
 def _read_anchored_files(paths: List[Path]) -> List[Tuple[Path, bytes]]:
     contents = []
     for path in paths:
@@ -572,11 +617,9 @@ async def reanchor_doctrine_bundle(
     expected_properties = deepcopy(agent_node.properties)
 
     extra_paths = agent_node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
-    anchored_paths = resolve_anchored_paths(
-        project_root=project_root, extra_paths=extra_paths
-    )
-    snapshot = compute_doctrine_bundle_hash(
-        anchored_files=anchored_paths, bootstrap_files=bootstrap_files
+    snapshot = compute_ratifiable_doctrine_bundle(
+        project_root=project_root, extra_paths=extra_paths,
+        bootstrap_files=bootstrap_files,
     )
 
     if not snapshot.hash.startswith(expected_hash):

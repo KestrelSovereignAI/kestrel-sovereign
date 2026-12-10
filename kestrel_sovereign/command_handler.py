@@ -542,8 +542,8 @@ class CommandHandler:
         """
         from kestrel_sovereign.agent.doctrine_bundle import (
             DoctrineBundleError, PROP_BUNDLE_ANCHORED_PATHS,
-            PROP_BUNDLE_HASH, compute_doctrine_bundle_hash,
-            reanchor_doctrine_bundle, resolve_anchored_paths,
+            PROP_BUNDLE_HASH, compute_doctrine_bundle_for_receipt,
+            compute_ratifiable_doctrine_bundle, reanchor_doctrine_bundle,
             verify_doctrine_bundle,
         )
 
@@ -564,19 +564,14 @@ class CommandHandler:
         if not anchored_hash:
             return "🚨 Doctrine re-anchor refused: this agent has no existing doctrine anchor."
         try:
-            default_paths = resolve_anchored_paths(project_root=project_root)
-            missing = [str(path) for path in default_paths if not path.is_file()]
-            if missing:
-                return (
-                    "🚨 Doctrine re-anchor refused: required checkout doctrine "
-                    f"files are missing: {', '.join(missing)}"
-                )
-            paths = resolve_anchored_paths(
-                project_root=project_root,
-                extra_paths=node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or [],
+            extra_paths = node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
+            candidate = compute_ratifiable_doctrine_bundle(
+                project_root=project_root, extra_paths=extra_paths,
+                bootstrap_files=bootstrap_files,
             )
-            candidate = compute_doctrine_bundle_hash(
-                anchored_files=paths, bootstrap_files=bootstrap_files,
+            receipt_snapshot = compute_doctrine_bundle_for_receipt(
+                project_root=project_root, extra_paths=extra_paths,
+                bootstrap_files=bootstrap_files, anchored_hash=anchored_hash,
             )
         except (OSError, ValueError, DoctrineBundleError) as exc:
             return f"🚨 Doctrine candidate could not be read: {exc}"
@@ -584,7 +579,8 @@ class CommandHandler:
         if len(parts) == 1:
             return (
                 f"Doctrine bundle anchored: {anchored_hash}\n"
-                f"Candidate from this agent's loaded inputs: {candidate.hash}\n"
+                f"Current receipt: {'verified' if receipt_snapshot.hash == anchored_hash else 'drifted'}\n"
+                f"Literal candidate from this agent's loaded inputs: {candidate.hash}\n"
                 f"Files: {', '.join(candidate.files) or '(none)'}\n"
                 "To ratify, send !reanchor-doctrine followed by the exact "
                 "64-character candidate hash."

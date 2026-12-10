@@ -605,14 +605,15 @@ For each agent in a multi-agent home:
    candidate hash is measured.
 2. In that agent's chat, authenticated as the Sovereign, send
    `!reanchor-doctrine` with no argument. This recovery command works even
-   when normal cognition is restricted. It reports the current anchor, the
-   exact candidate hash from the agent's loaded inputs, and contributing
-   files without writing.
+   when normal cognition is restricted. It reports whether the existing
+   receipt still verifies, the literal candidate hash from the agent's loaded
+   inputs, and contributing files without writing. A historical receipt may
+   verify even when the literal candidate differs.
 3. Review the changed doctrine and bootstrap inputs. To authorize those exact
    bytes, send `!reanchor-doctrine <64-character candidate hash>` through the
-   same Sovereign-authenticated route. A missing checkout doctrine file, a
-   missing existing anchor, a different hash, or a failed compare-and-swap
-   refuses the write.
+   same Sovereign-authenticated route. A missing or unreadable checkout
+   doctrine file, invalid UTF-8, a missing existing anchor, a different hash,
+   or a failed compare-and-swap refuses the write.
 4. Send `!reanchor-doctrine` again: anchored and candidate hashes must match.
    Check the next full-doctrine signal for success and the host log for any
    new `doctrine_bundle_drift`. Repeat for every agent; one agent's receipt

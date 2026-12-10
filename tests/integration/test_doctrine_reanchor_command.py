@@ -1,15 +1,18 @@
 """A Sovereign recovery command ratifies the exact live doctrine bundle."""
 
 from collections import OrderedDict
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from kestrel_sovereign.agent.doctrine_bundle import (
+    DoctrineBundleError,
     DoctrineBundleDriftError,
     anchor_doctrine_bundle,
     compute_doctrine_bundle_hash,
+    reanchor_doctrine_bundle,
     resolve_anchored_paths,
     verify_doctrine_bundle,
 )
@@ -166,7 +169,57 @@ async def test_reanchor_refuses_missing_anchor_and_checkout_doctrine(tmp_path):
         missing = await handler.handle(
             "!reanchor-doctrine", caller=CallerContext.sovereign(),
         )
-        assert "required checkout doctrine files are missing" in missing
+        assert "Required checkout doctrine file is missing" in missing
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_input", ["unreadable", "invalid-utf8"])
+async def test_reanchor_refuses_doctrine_that_cannot_enter_prompts(
+    tmp_path, monkeypatch, bad_input,
+):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        target = root / "AGENTS.md"
+        if bad_input == "invalid-utf8":
+            target.write_bytes(b"\xff\xfeA\x00")
+        else:
+            original_read = Path.read_bytes
+
+            def refuse_target(path):
+                if path == target:
+                    raise PermissionError("access denied")
+                return original_read(path)
+
+            monkeypatch.setattr(Path, "read_bytes", refuse_target)
+
+        permissive = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root),
+            bootstrap_files=OrderedDict(),
+        )
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "cannot be read" in preview or "not UTF-8" in preview
+        ratification = await CommandHandler(agent).handle(
+            f"!reanchor-doctrine {permissive.hash}",
+            caller=CallerContext.sovereign(),
+        )
+        assert "cannot be read" in ratification or "not UTF-8" in ratification
+        with pytest.raises(DoctrineBundleError, match="cannot be read|not UTF-8"):
+            await reanchor_doctrine_bundle(
+                agent, project_root=root, bootstrap_files=OrderedDict(),
+                expected_hash=permissive.hash,
+                authorization="test",
+            )
         assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
 
 
