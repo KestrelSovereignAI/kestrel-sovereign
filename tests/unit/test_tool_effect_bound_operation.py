@@ -455,8 +455,9 @@ async def test_direct_tool_wrapper_without_original_registration_is_refused(boun
     from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
 
     owner, binding, _ = bound_operation
+    validate = _capture_tool_feature_registration(owner, selected, tool_name=binding.name)
     with pytest.raises(ResourceConflict, match='no stable registration'):
-        _capture_tool_feature_registration(owner, selected, tool_name=binding.name)
+        validate()
 
 
 async def test_external_named_intent_and_effect_share_the_same_owned_argument_snapshot(bound_operation, monkeypatch):

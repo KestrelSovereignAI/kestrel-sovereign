@@ -65,7 +65,10 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
             activation_token = getattr(selected, "_kestrel_activation_token", None)
             originals.append((selected, registered, activation_token))
     if not originals and not direct_selected:
-        raise ResourceConflict("Selected tool has no stable registration")
+        def require_stable_selection():
+            raise ResourceConflict("Selected tool has no stable registration")
+
+        return require_stable_selection
     originals = tuple(originals)
 
     def require_current():
