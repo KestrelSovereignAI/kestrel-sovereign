@@ -1725,7 +1725,7 @@ class TestCodexNativeToolBoundary:
                 messages=[{"role": "user", "content": "go"}],
                 session_id="s",
             )
-        assert a._client.protocol_refusals == [(f"item/{item_type}", "unknown_native_item")]
+        assert a._client.protocol_refusals == [("codex/unreviewedItem", "unknown_native_item")]
         assert "s" not in a._session_threads
         assert any(
             method == "turn/interrupt" and params == {

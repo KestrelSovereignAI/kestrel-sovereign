@@ -16,6 +16,7 @@ from kestrel_sovereign.llm.codex_app_server import (
     CodexAppServerFrameTooLarge,
     CodexAppServerTransportError,
     CodexChatGPTAccountRequired,
+    CodexProtocolRefusal,
     _CODEX_INFERENCE_FEATURE_ALLOWLIST,
     _parse_codex_features,
     _extract_safe_user_config_defaults,
@@ -489,8 +490,26 @@ class TestServerRequestHandlerRegistration:
         monkeypatch.setattr(c, "_record_default_decline", record)
         await c._handle_server_request(31, "new/native/execute", {"threadId": "turn"})
         assert c._sent[0]["error"]["code"] == -32601
-        assert audited == [("new/native/execute", "unknown_server_request")]
+        assert audited == [("codex/unsupportedServerRequest", "unknown_server_request")]
         assert isinstance(sink.get_nowait()["__bridge_error__"], CodexAppServerError)
+
+    @pytest.mark.asyncio
+    async def test_dormant_refusal_overflow_fences_all_further_retention(self, monkeypatch):
+        import asyncio
+
+        monkeypatch.setattr(
+            "kestrel_sovereign.llm.codex_app_server._MAX_DORMANT_PROTOCOL_REFUSALS", 1,
+        )
+        client = self._client()
+        pending = asyncio.get_running_loop().create_future()
+        client._pending[40] = pending
+        for thread in ("first", "overflow", "later"):
+            client._dispatch({"method": "item/started", "params": {
+                "threadId": thread, "item": {"type": "unknownTool"},
+            }})
+        with pytest.raises(CodexProtocolRefusal, match="dormant protocol-refusal limit"):
+            await pending
+        assert list(client._thread_protocol_refusals) == ["first"]
 
     @pytest.mark.asyncio
     async def test_unknown_request_is_latched_before_completion_and_audit(self, monkeypatch):

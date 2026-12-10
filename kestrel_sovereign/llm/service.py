@@ -4064,6 +4064,11 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         """
         if not model_id or model_id == "auto":
             return True
+        from .codex_adapter import CodexAdapter
+
+        if isinstance(provider.get("adapter"), CodexAdapter):
+            # Codex verifies the requested model on the running client per turn.
+            return True
         scoped_models = self._scoped_catalog_model_ids(provider)
         if scoped_models is not None:
             return not scoped_models or model_id in scoped_models
@@ -5402,6 +5407,10 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         route_model = provider.get("model")
         if route_model and route_model != "auto":
             return route_model
+        from .codex_adapter import CodexAdapter
+
+        if isinstance(provider.get("adapter"), CodexAdapter):
+            return "auto"
         # Route-scoped routes (e.g. codex/openai:plan) own their serveable
         # catalog and must NEVER fall back to the vendor discovery cache —
         # that cache can hold API-only models the route can't serve (e.g.
@@ -5835,15 +5844,7 @@ No other text or formatting.
                 # that, an auditor that refuses to vouch for a route it cannot
                 # verify is behaving correctly. Degrading a fail-closed security
                 # check to make an outage more comfortable is the wrong trade.
-                from .codex_adapter import CodexAdapter
-
-                # The app-server already validates every explicit model against
-                # its own fresh list. A cached miss must not prevent that check.
-                if (
-                    target_model
-                    and not isinstance(provider.get("adapter"), CodexAdapter)
-                    and not self._model_available_for_route(provider, target_model)
-                ):
+                if target_model and not self._model_available_for_route(provider, target_model):
                     # Record the skip so that if EVERY route rejects the
                     # mandated model, the loop fails closed (risk=3) instead of
                     # falling through to the benign "no providers" risk=1. A
@@ -6244,8 +6245,14 @@ No other text or formatting.
         invocation_context = self._resolve_invocation_context(invocation_context)
         provider_for_model = None
         permitted = self._without_denied(self.providers)
+
+        def matches_model(provider: Dict[str, Any]) -> bool:
+            if model_id in provider["model"]:
+                return True
+            return model_id in (self._scoped_catalog_model_ids(provider) or ())
+
         for provider in permitted:
-            if provider["model"] == model_id or model_id in provider["model"]:
+            if matches_model(provider):
                 provider_for_model = provider
                 break
 
@@ -6253,8 +6260,7 @@ No other text or formatting.
             denied_match = next(
                 (
                     p for p in self.providers
-                    if p not in permitted
-                    and (p["model"] == model_id or model_id in p["model"])
+                    if p not in permitted and matches_model(p)
                 ),
                 None,
             )

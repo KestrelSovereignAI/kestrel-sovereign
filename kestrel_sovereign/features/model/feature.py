@@ -152,17 +152,26 @@ class ModelAgent(Feature):
 
     @tool(
         name="list_models",
-        description="List all available AI models.",
+        description="List available AI models. Pass a vendor:route such as openai:plan to list that route.",
         category=ToolCategory.MODEL_MANAGEMENT,
         command_prefix="!model-list"
     )
-    async def list_models(self, use_cache: bool = True) -> ToolResult:
+    async def list_models(self, use_cache: bool = True, route: Optional[str] = None) -> ToolResult:
         """List all available models from all providers.
 
-        Returns compact summaries to avoid context blowout (765+ models).
+        For one route, use ``!model-list true openai:plan`` or pass ``route``
+        by name in a tool call. Returns compact summaries.
         """
         try:
-            models = await self.llm_service.discover_all_models(use_cache=use_cache)
+            if route is None:
+                models = await self.llm_service.discover_all_models(use_cache=use_cache)
+            else:
+                vendor, _, route_name = route.partition(":")
+                if not vendor or not route_name:
+                    return ToolResult.failed("Expected a vendor:route such as openai:plan.")
+                models = await self.llm_service.discover_models_for_route(
+                    vendor, route_name, use_cache=use_cache,
+                )
         except Exception as e:
             if is_execution_control_error(e):
                 raise

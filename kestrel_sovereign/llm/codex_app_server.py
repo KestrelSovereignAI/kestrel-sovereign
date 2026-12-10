@@ -140,15 +140,15 @@ _ALLOWED_CODEX_ITEM_TYPES = frozenset({
 
 class CodexNativeItemRefusal(CodexProtocolRefusal):
     def __init__(self, item_type: object) -> None:
-        self.item_type = item_type
+        label = item_type[:128] if isinstance(item_type, str) else None
         super().__init__(
-            f"Codex emitted unreviewed provider-native item {item_type!r}; "
+            f"Codex emitted unreviewed provider-native item {label!r}; "
             "failing openai:plan because its effects did not enter Kestrel's dispatcher."
         )
 
     async def audit(self, app: CodexAppServerClient) -> None:
         await app._record_default_decline(
-            f"item/{self.item_type}", {}, reason="unknown_native_item",
+            "codex/unreviewedItem", {}, reason="unknown_native_item",
         )
 
 
@@ -1226,6 +1226,8 @@ class CodexAppServerClient:
                     logger.warning("codex app-server: non-JSON line: %s", line[:200])
                     continue
                 self._dispatch(msg)
+                if isinstance(self._server_request_failure, CodexProtocolRefusal):
+                    break
         except asyncio.CancelledError as exc:
             if is_execution_control_error(exc):
                 self._retain_request_failure(exc)
@@ -1469,7 +1471,7 @@ class CodexAppServerClient:
 
     def _publish_protocol_refusal(self, method: str, thread_id: Optional[str]) -> CodexProtocolRefusal:
         error = CodexProtocolRefusal(
-            f"codex app-server requested unsupported server method {method!r}; "
+            f"codex app-server requested unsupported server method {str(method)[:128]!r}; "
             "failing openai:plan before any unreviewed action."
         )
         self._latch_protocol_refusal(error, thread_id)
@@ -1478,15 +1480,25 @@ class CodexAppServerClient:
     def _latch_protocol_refusal(
         self, error: CodexProtocolRefusal, thread_id: Optional[str],
     ) -> None:
+        if self._server_request_failure is not None:
+            return
         logger.error("codex protocol refusal: %s", error)
         if thread_id is not None:
+            if (
+                thread_id not in self._turn_sinks
+                and thread_id not in self._thread_protocol_refusals
+                and sum(key not in self._turn_sinks for key in self._thread_protocol_refusals)
+                >= _MAX_DORMANT_PROTOCOL_REFUSALS
+            ):
+                self._server_request_failure = CodexProtocolRefusal(
+                    "Codex exceeded the dormant protocol-refusal limit."
+                )
+                self._fail_all(self._server_request_failure)
+                return
             self._thread_protocol_refusals[thread_id] = error
             sink = self._turn_sinks.get(thread_id)
             if sink is not None:
                 sink.put_nowait({"__bridge_error__": error})
-            if len(self._thread_protocol_refusals) > _MAX_DORMANT_PROTOCOL_REFUSALS:
-                self._server_request_failure = error
-                self._fail_all(error)
         else:
             if not self._pending_thread_starts and not self._turn_sinks:
                 self._unbound_protocol_refusal = error
@@ -1608,7 +1620,7 @@ class CodexAppServerClient:
                     })
                 finally:
                     await self._record_default_decline(
-                        method, params or {}, reason="unknown_server_request"
+                        "codex/unsupportedServerRequest", {}, reason="unknown_server_request"
                     )
                 return
             reply_ready = True

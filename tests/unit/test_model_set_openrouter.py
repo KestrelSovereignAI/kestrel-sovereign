@@ -8,7 +8,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 from kestrel_sdk.tools.result import ToolResultStatus
 from kestrel_sovereign.features.model.feature import ModelAgent
@@ -38,6 +38,18 @@ class TestModelSetOpenRouter:
         marker = "MODEL_CHANGED:"
         assert marker in message
         return json.loads(message.split(marker, 1)[1])
+
+    @pytest.mark.asyncio
+    async def test_model_list_can_warm_only_the_requested_plan_route(self):
+        feature, llm_service = await self._feature()
+        llm_service.discover_models_for_route = AsyncMock(return_value=[
+            ModelInfo(id="gpt-6.2-sol", provider="openai", display_name="GPT-6.2 Sol"),
+        ])
+        result = await feature.list_models(True, "openai:plan")
+        assert result.status is ToolResultStatus.OK
+        assert [model["id"] for model in result.data["models"]] == ["gpt-6.2-sol"]
+        llm_service.discover_models_for_route.assert_awaited_once_with("openai", "plan", use_cache=True)
+        llm_service.discover_all_models.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_cached_openrouter_model_keeps_full_id_and_uses_openrouter(self):

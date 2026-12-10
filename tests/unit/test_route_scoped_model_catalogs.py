@@ -325,6 +325,28 @@ async def test_warm_plan_listing_uses_latest_verified_adapter_catalog():
     assert [m.id for m in models] == ["latest-plan"]
 
 
+@pytest.mark.asyncio
+async def test_explicit_model_lookup_finds_a_model_on_an_automatic_plan_route():
+    from kestrel_sovereign.llm.adapter import LLMResponse
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from tests.utils.override_writers import as_operator
+    from tests.utils.process_local_llm_service import process_local_service
+
+    adapter = CodexAdapter()
+    app = MagicMock(request=AsyncMock(return_value={"data": [{"model": "plan-model"}]}))
+    await adapter._refresh_codex_models(app)
+    adapter.get_response = AsyncMock(return_value=LLMResponse(content="ok"))
+    svc = process_local_service([{
+        "name": "openai:plan", "vendor": "openai", "route": "plan",
+        "model": "auto", "adapter": adapter, "client": None,
+    }])
+    with as_operator():
+        result = await svc.get_response_with_model("plan-model", "system", "hello", auto_pull=False)
+    assert result.content == "ok"
+    assert adapter.get_response.await_args.kwargs["model"] == "plan-model"
+    assert svc.providers[0]["model"] == "auto"
+
+
 class TestUnderlyingProvider:
     def test_openrouter_populates_underlying_provider(self):
         m = ModelInfo(

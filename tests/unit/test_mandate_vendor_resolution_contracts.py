@@ -88,9 +88,24 @@ class TestBareModelResolution:
             svc.set_model_preference("plan-only")
             assert svc.get_model_preference() == {"vendor": "openai", "model": "plan-only", "route": None}
             assert svc._model_available_for_route(plan, "plan-only")
-            assert not svc._model_available_for_route(plan, "api-only")
+            assert svc._model_available_for_route(plan, "model-added-after-discovery")
+            assert svc._scoped_catalog_model_ids(plan) == {"plan-only"}
             with pytest.raises(ValueError, match="catalog has no match"):
                 svc.set_model_preference("api-only")
+
+    def test_plan_auto_resolution_ignores_lookup_order_of_scoped_catalogs(self):
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
+        svc = _make_service()
+        svc._route_catalogs = {}
+        plan = _route("openai:plan", "openai", "plan", model="auto")
+        plan["adapter"] = CodexAdapter()
+        svc.providers = [plan]
+        with patch(
+            "kestrel_sovereign.llm.model_selection.resolve_provider_default",
+            side_effect=AssertionError("Codex auto is resolved by the app-server"),
+        ):
+            assert svc._resolve_concrete_model(None, plan) == "auto"
 
     def test_bare_model_pin_honors_the_requested_route(self):
         svc = _make_service()
