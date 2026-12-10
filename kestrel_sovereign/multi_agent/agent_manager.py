@@ -8493,6 +8493,7 @@ class AgentManager:
         ] = None,
         _lifecycle_cleanup_expected_agent_id: Optional[str] = None,
         _allow_stopped_persistent_descendants: bool = False,
+        _terminal_fleet_shutdown: bool = False,
     ) -> bool:
         """Stop/unpublish an agent and optionally offboard its runtime tree.
 
@@ -8513,6 +8514,11 @@ class AgentManager:
             raise ValueError(
                 "stopped persistent descendants may be retained only by a "
                 "non-destructive fleet shutdown"
+            )
+        if _terminal_fleet_shutdown and offboard_runtime:
+            raise ValueError(
+                "an agent owed or owing a durable delegated refund may be "
+                "stopped only by a non-destructive fleet shutdown"
             )
         if _prestarted_spawn_retirement is not None:
             if not offboard_runtime or _spawn_rollback_admission is not None:
@@ -8615,6 +8621,7 @@ class AgentManager:
                         _allow_stopped_persistent_descendants=(
                             _allow_stopped_persistent_descendants
                         ),
+                        _terminal_fleet_shutdown=_terminal_fleet_shutdown,
                     )
                 finally:
                     for fence in reversed(fences):
@@ -8659,6 +8666,7 @@ class AgentManager:
                 allow_stopped_persistent_descendants=(
                     _allow_stopped_persistent_descendants
                 ),
+                terminal_fleet_shutdown=_terminal_fleet_shutdown,
             )
         except BaseException as exc:
             primary_failure = exc
@@ -8782,6 +8790,7 @@ class AgentManager:
         scheduler_lifecycle_lock_held: bool = False,
         preserve_scheduler_authority: bool = False,
         allow_stopped_persistent_descendants: bool = False,
+        terminal_fleet_shutdown: bool = False,
     ) -> bool:
         """Stop and unpublish an agent while serializing with cold wakes.
 
@@ -8871,6 +8880,7 @@ class AgentManager:
                     allow_stopped_persistent_descendants=(
                         allow_stopped_persistent_descendants
                     ),
+                    terminal_fleet_shutdown=terminal_fleet_shutdown,
                 )
 
         cold_identity_offboarding: Optional[
@@ -8946,10 +8956,14 @@ class AgentManager:
                                 "Registered agent DID belongs to a different routing "
                                 "name; offboarding was refused."
                             )
-                        self._refuse_creditor_with_open_obligations(name, agent_id)
+                        self._refuse_creditor_with_open_obligations(
+                            name, agent_id,
+                            terminal_fleet_shutdown=terminal_fleet_shutdown,
+                        )
                         if self._has_budgeted_descendants(
                             name,
                             known_agent_id=agent_id,
+                            terminal_fleet_shutdown=terminal_fleet_shutdown,
                         ):
                             raise ValueError(
                                 f"Cannot remove '{name}' directly: it has budgeted "
@@ -8962,6 +8976,7 @@ class AgentManager:
                             allow_stopped_persistent=(
                                 allow_stopped_persistent_descendants
                             ),
+                            terminal_fleet_shutdown=terminal_fleet_shutdown,
                         ):
                             raise ValueError(
                                 f"Cannot remove '{name}' directly: it has signed "
@@ -8997,6 +9012,7 @@ class AgentManager:
                             allow_stopped_persistent_descendants=(
                                 allow_stopped_persistent_descendants
                             ),
+                            terminal_fleet_shutdown=terminal_fleet_shutdown,
                         )
                 else:
                     if current_did != agent_id:
@@ -9032,6 +9048,7 @@ class AgentManager:
                             allow_stopped_persistent_descendants=(
                                 allow_stopped_persistent_descendants
                             ),
+                            terminal_fleet_shutdown=terminal_fleet_shutdown,
                         )
                     except BaseException:
                         if self._published_agent_binding(name)[1] is not None:
@@ -10392,8 +10409,15 @@ class AgentManager:
         pending_offboarding: list[InflightRuntimeOffboarding],
         offboarding_admission: Optional[RuntimeOffboardingAdmission],
         allow_stopped_persistent_descendants: bool = False,
+        terminal_fleet_shutdown: bool = False,
     ) -> bool:
         """Shutdown and remove an agent with an explicit state-retention policy.
+
+        ``terminal_fleet_shutdown`` is the non-destructive fleet sweep, which
+        stops every agent: a durable delegated refund owed to or by this
+        agent does not keep it live then (#4328). See
+        ``_refuse_creditor_with_open_obligations`` and
+        ``_has_budgeted_descendants``.
 
         Returns:
             True if agent was found and removed.
@@ -10423,8 +10447,11 @@ class AgentManager:
             name,
             (_loaded_agent_did(published) if published is not None else None)
             or self._budgeted_child_agent_id(name),
+            terminal_fleet_shutdown=terminal_fleet_shutdown,
         )
-        if self._has_budgeted_descendants(name):
+        if self._has_budgeted_descendants(
+            name, terminal_fleet_shutdown=terminal_fleet_shutdown,
+        ):
             raise ValueError(
                 f"Cannot remove '{name}' directly: it has budgeted child agents. "
                 f"Use terminate_child, which cascades and releases nested budgets "
@@ -10433,6 +10460,7 @@ class AgentManager:
         if await self._has_authoritative_descendants_under_lease(
             name,
             allow_stopped_persistent=allow_stopped_persistent_descendants,
+            terminal_fleet_shutdown=terminal_fleet_shutdown,
         ):
             raise ValueError(
                 f"Cannot remove '{name}' directly: it has signed child agents. "
@@ -11395,7 +11423,8 @@ class AgentManager:
         )
 
     def _refuse_creditor_with_open_obligations(
-        self, name: str, agent_id: Optional[str],
+        self, name: str, agent_id: Optional[str], *,
+        terminal_fleet_shutdown: bool = False,
     ) -> None:
         """Refuse to remove, offboard or close the wallet of an owed creditor (C2).
 
@@ -11403,6 +11432,14 @@ class AgentManager:
         wallet that reserved the hold: the refund is paid only into that
         wallet, never re-targeted and never into a closed one (#4328). An
         unreadable obligation store refuses as well (fail closed).
+
+        The non-destructive fleet sweep (``terminal_fleet_shutdown``) stops
+        the creditor anyway: every agent is stopping, so no pass can pay a
+        creditor in this process any more, and no pass pays one that is not
+        live. Its obligations stay durable, into the next lifespan, and are
+        reported as not yet released instead of refusing the stop; a refusal
+        would fail the sweep and, with it, every later lifespan (rv-4328-18
+        B2).
         """
         store = self._delegated_obligations()
         try:
@@ -11417,7 +11454,15 @@ class AgentManager:
                 f"Cannot remove '{name}': its delegated refund obligations "
                 f"cannot be read ({error})."
             ) from error
-        if owed:
+        if owed and terminal_fleet_shutdown:
+            logger.warning(
+                "Stopping agent %r in the fleet shutdown while it is owed %d "
+                "unsettled delegated refund(s); they are not yet released and "
+                "stay durable into the next lifespan: %s",
+                name, len(owed),
+                ", ".join(f"{record.allocation_id} from {record.debtor_name}" for record in owed),
+            )
+        elif owed:
             raise ValueError(
                 f"Cannot remove '{name}': it is owed {len(owed)} unsettled "
                 "delegated refund(s) "
@@ -11436,6 +11481,7 @@ class AgentManager:
         name: str,
         *,
         known_agent_id: Optional[str] = None,
+        terminal_fleet_shutdown: bool = False,
     ) -> bool:
         """True if any descendant of ``name`` still holds or owes a budget.
 
@@ -11446,6 +11492,15 @@ class AgentManager:
         counts. While any hold or obligation exists, a name whose DID cannot be
         resolved counts as having descendants: its children cannot be ruled
         out (fail closed). An unreadable obligation store fails closed too.
+
+        In the non-destructive fleet sweep (``terminal_fleet_shutdown``) a
+        descendant that is no longer live owes its refund durably: an
+        obligation it owes, or a stopped descendant whose refund the release
+        gate held and whose obligation pointer is recorded
+        (``_hold_owned_by_obligation``). Neither counts then; only a hold that
+        is still live does. ``name``'s own refund then waits, as an
+        obligation, for theirs (``awaiting_child_settlement``), so nothing is
+        stranded (#4328).
         """
         try:
             obligations = self._delegated_obligations().obligations()
@@ -11457,8 +11512,17 @@ class AgentManager:
                 exc_info=True,
             )
             return True
-        owing = {record.debtor_did for record in obligations}
-        if not self._child_budgets and not owing:
+        if terminal_fleet_shutdown:
+            recorded = {record.key for record in obligations}
+            holds = {
+                held_name for held_name in self._child_budgets
+                if not self._hold_owned_by_obligation(held_name, recorded)
+            }
+            owing: set = set()
+        else:
+            holds = set(self._child_budgets)
+            owing = {record.debtor_did for record in obligations}
+        if not holds and not owing:
             return False
         seen: set = set()
 
@@ -11472,9 +11536,10 @@ class AgentManager:
                 record.creditor_did for record in obligations
                 if record.debtor_name.casefold() != name.casefold()
             ]
-            for held_name, entry in self._child_budgets.items():
+            for held_name in holds:
                 if held_name.casefold() == name.casefold():
                     continue
+                entry = self._child_budgets.get(held_name)
                 delegated = entry[0] if isinstance(entry, tuple) and entry else None
                 creditors.append(
                     getattr(getattr(delegated, "allocation", None), "parent_did", None)
@@ -11501,7 +11566,7 @@ class AgentManager:
                 if child in seen:
                     continue
                 seen.add(child)
-                if child in self._child_budgets:
+                if child in holds:
                     return True
                 child_did = self._budgeted_child_agent_id(child)
                 if child_did in owing:
@@ -11518,6 +11583,7 @@ class AgentManager:
         *,
         known_agent_id: Optional[str] = None,
         allow_stopped_persistent: bool = False,
+        terminal_fleet_shutdown: bool = False,
     ) -> bool:
         """Whether removal would orphan descendants proven under the writer.
 
@@ -11527,6 +11593,12 @@ class AgentManager:
         stronger lease. A cold, unpublished identity has no loaded verification
         key; in that exceptional path a committed signed projection remains a
         conservative destruction interlock, never a grant of child control.
+
+        In the non-destructive fleet sweep (``terminal_fleet_shutdown``) a
+        child that sweep already stopped, whose refund the release gate held
+        and whose obligation owns it (``_child_stopped_owing_durably``),
+        keeps its edge only until its storage lets go, which the new-lifespan
+        gate covers; it does not keep its parent live (#4328).
         """
 
         agent_id = known_agent_id
@@ -11562,6 +11634,22 @@ class AgentManager:
             or len(stopped_persistent_dids) != len(persistent_children)
         ):
             return True
+        stopped_owing_dids: set[str] = set()
+        if terminal_fleet_shutdown:
+            try:
+                recorded = {
+                    record.key for record in self._delegated_obligations().obligations()
+                }
+            except DelegatedObligationStoreError:
+                # Fail closed: no hold is owned by an obligation it cannot read.
+                recorded = set()
+            stopped_owing_dids = {
+                mandate.child_did
+                for child_name, mandate in self._child_mandates.items()
+                if isinstance(mandate, SpawnMandate)
+                and isinstance(mandate.child_did, str)
+                and self._child_stopped_owing_durably(child_name, recorded)
+            }
 
         loaded_parent = next(
             (
@@ -11623,6 +11711,7 @@ class AgentManager:
                 not allow_stopped_persistent
                 or mandate.child_did not in stopped_persistent_dids
             )
+            and mandate.child_did not in stopped_owing_dids
             for mandate in self._child_mandates.values()
         )
         if not projected_descendant:
@@ -11639,6 +11728,7 @@ class AgentManager:
                 not allow_stopped_persistent
                 or child_did not in stopped_persistent_dids
             )
+            and child_did not in stopped_owing_dids
             for child_did, (parent_did, _name) in relations.items()
         ):
             return True
@@ -14056,6 +14146,58 @@ class AgentManager:
                 and not self._stopped_with_held_refund(child_name),
             )
 
+    def _child_stopped_owing_durably(
+        self, child_name: str, recorded: set[tuple[str, str]],
+    ) -> bool:
+        """Whether ``child_name`` is stopped and owes only what stays durable.
+
+        For the non-destructive fleet sweep (#4328): the child is unpublished,
+        its delegated hold is owned by its recorded obligation
+        (``_hold_owned_by_obligation``), and no quarantined shutdown still
+        reserves its name. Only its storage may still be letting go, which
+        the new-lifespan gate covers.
+        """
+        return (
+            self._published_agent_binding(child_name)[1] is None
+            and self._hold_owned_by_obligation(child_name, recorded)
+            and not self._quarantined_cleanup_name_is_reserved(
+                self._canonical_agent_name(child_name)
+            )
+        )
+
+    def _durable_refunds_outstanding(self) -> bool:
+        """Whether any delegated refund is owed durably (#4328).
+
+        A refund the release gate held, or any recorded obligation; an
+        unreadable obligation store counts too, so the removal reads it and
+        fails closed there.
+        """
+        if any(self._stopped_with_held_refund(name) for name in self._child_budgets):
+            return True
+        try:
+            return bool(self._delegated_obligations().obligations())
+        except DelegatedObligationStoreError:
+            return True
+
+    def _hold_owned_by_obligation(
+        self, child_name: str, recorded: set[tuple[str, str]],
+    ) -> bool:
+        """Whether ``child_name``'s hold is stopped, gate-held and recorded.
+
+        ``recorded`` holds the keys of the durable obligations. The hold is
+        owned by its obligation when the child is stopped, its refund was
+        held by the release gate (``_stopped_with_held_refund``), and its
+        obligation pointer was committed: then the debt survives this process
+        without the in-memory hold (#4328).
+        """
+        if not self._stopped_with_held_refund(child_name):
+            return False
+        entry = self._child_budgets.get(child_name)
+        allocation = getattr(entry[0], "allocation", None) if entry else None
+        return allocation is not None and (
+            allocation.allocation_id, allocation.parent_did
+        ) in recorded
+
     def _stopped_with_held_refund(self, child_name: str) -> bool:
         """Whether ``child_name`` is stopped and its refund was held (#4328).
 
@@ -16207,26 +16349,28 @@ class AgentManager:
                     removed = fully_removed(name)
                 else:
                     # Keep the ordinary single-agent call shape unchanged.
-                    # The private exception is needed only when this exact
-                    # parent retains cold persistent children; passing it for
+                    # The private exceptions are needed only when this exact
+                    # parent retains cold persistent children, or while a
+                    # delegated refund is owed durably; passing them for
                     # every fleet member needlessly widens the interception
                     # seam used by shutdown owners and test doubles.
                     candidate = self._agents.get(name)
                     candidate_did = _loaded_agent_did(candidate)
+                    exceptions: dict[str, bool] = {}
                     if isinstance(candidate_did, str) and (
                         self._persistent_spawn_cleanup_children(candidate_did)
                         or self._registry_spawn_cleanup_witnesses(candidate_did)
                     ):
-                        removed = await self.remove_agent(
-                            name,
-                            offboard_runtime=False,
-                            _allow_stopped_persistent_descendants=True,
-                        )
-                    else:
-                        removed = await self.remove_agent(
-                            name,
-                            offboard_runtime=False,
-                        )
+                        exceptions["_allow_stopped_persistent_descendants"] = True
+                    if self._durable_refunds_outstanding():
+                        # Every agent is stopping: an obligation owed to or by
+                        # it stays durable, so it does not keep it live (#4328).
+                        exceptions["_terminal_fleet_shutdown"] = True
+                    removed = await self.remove_agent(
+                        name,
+                        offboard_runtime=False,
+                        **exceptions,
+                    )
             except asyncio.CancelledError as exc:
                 # The single-agent primitive completes its durable tail before
                 # propagating cancellation.  Continue sweeping later agents;

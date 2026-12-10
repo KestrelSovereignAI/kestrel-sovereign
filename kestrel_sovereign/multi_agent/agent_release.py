@@ -254,6 +254,42 @@ class AgentResourceReleases:
 AgentResourcesOutcome = AgentReleaseAdmitted | AgentReleaseHeld
 
 
+def standalone_spawn_manager_of(agent: object) -> Optional[object]:
+    """The manager a standalone root's Spawn feature owns for its spawn tree.
+
+    A standalone root's descendants, their retained storage handles and their
+    held releases live in that manager, never on the server. Every standalone
+    shutdown path (the server's and ``complete_bound_agent_shutdown``, which
+    ``kestrel shell`` and ``python -m kestrel_sovereign.main`` finish with)
+    asks the root for it here. None when the root has no Spawn feature or
+    never built a spawn tree.
+    """
+    get_feature = getattr(agent, "get_feature", None)
+    spawn = get_feature("SpawnFeature") if callable(get_feature) else None
+    manager_of = getattr(spawn, "standalone_spawn_manager", None)
+    return manager_of() if callable(manager_of) else None
+
+
+def release_reports(*owners: object) -> list[dict[str, object]]:
+    """The :meth:`AgentResourceReleases.report` of each owner that has one.
+
+    ``owners`` are agent managers (``agent_release_report``), release gates
+    (``report``) or None, which is skipped.
+    """
+    reports = []
+    for owner in owners:
+        if owner is None:
+            continue
+        report = getattr(owner, "agent_release_report", None) or getattr(
+            owner, "report", None,
+        )
+        if callable(report):
+            result = report()
+            if isinstance(result, dict):
+                reports.append(result)
+    return reports
+
+
 def not_yet_released_summary(reports: list[dict[str, object]]) -> Optional[str]:
     """One line naming what is not yet released by reason, or None.
 

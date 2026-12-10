@@ -64,10 +64,12 @@ from kestrel_sovereign.spawn.delegated_wallet import (
 )
 from kestrel_sovereign.spawn.mandate import SpawnMandate
 from tests.utils.settlement_wallet import (
+    FakeCurrency,
     FencingSettlementWallet,
     PlainWallet,
     SettlementWallet,
     UndeclaredDurableWallet,
+    ZeroCloseSettlementWallet,
 )
 
 _SQLITE = SimpleNamespace(backend_type="sqlite")
@@ -354,6 +356,34 @@ async def test_the_real_refund_commits_the_pointer_first_and_settles_once(tmp_pa
     assert manager._delegated_obligations().obligations() == []
     assert "Debtor" not in manager._child_budgets
     assert delegated.can_spend(Decimal("1")) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["release", "close_spent"])
+async def test_each_settlement_call_is_given_the_wallets_own_currency_key(tmp_path, call):
+    """The allocation is reserved under the creditor wallet's own balance key,
+    here an ``Enum`` that is not a ``str``; the obligation records only its
+    value (``"FIL"``). The real refund gives the release, and the
+    spent-allocation close, that same key, so a wallet that indexes its
+    balances with it is credited instead of refusing a string it has no
+    balance under."""
+    wallet = ZeroCloseSettlementWallet(
+        agent_id=_CREDITOR, initial_balance=100, initial_currency=FakeCurrency.FIL,
+    )
+    spend = "10" if call == "release" else "30"
+    manager, wallet, delegated = await _held(tmp_path, wallet, spend=spend)
+
+    await manager._release_child_budget("Debtor")
+
+    assert wallet.call_currencies == [FakeCurrency.FIL]
+    assert manager._delegated_obligations().obligations() == []
+    assert "Debtor" not in manager._child_budgets
+    if call == "release":
+        assert wallet.credits == [Decimal("20")]
+        assert wallet.get_balance(FakeCurrency.FIL) == Decimal("90")
+    else:
+        assert wallet.close_spent_calls == [delegated.allocation.allocation_id]
+        assert wallet.get_balance(FakeCurrency.FIL) == Decimal("70")
 
 
 @pytest.mark.asyncio
@@ -655,6 +685,16 @@ async def test_a_creditor_with_an_open_obligation_is_not_removed(tmp_path, state
     assert manager.get_agent("Creditor") is not None
     manager._agents["Creditor"].shutdown.assert_not_awaited()
 
+    # The fleet shutdown's sweep stops it anyway: every agent is stopping, and
+    # the obligation stays durable, unchanged, into the next lifespan (#4328).
+    creditor = manager._agents["Creditor"]
+    owed = store.obligations()
+    assert await manager.remove_agent("Creditor", _terminal_fleet_shutdown=True) is True
+    creditor.shutdown.assert_awaited()
+    assert "Creditor" not in manager._agents
+    assert store.obligations() == owed
+    assert wallet.release_calls == []
+
 
 @pytest.mark.asyncio
 async def test_a_child_owing_an_obligation_counts_as_a_budgeted_descendant(tmp_path):
@@ -667,6 +707,10 @@ async def test_a_child_owing_an_obligation_counts_as_a_budgeted_descendant(tmp_p
     )))
     manager._child_budgets.pop("Debtor")
     assert manager._has_budgeted_descendants("Creditor") is True
+    # A stopped descendant owes it durably: the fleet sweep stops its parent.
+    assert manager._has_budgeted_descendants(
+        "Creditor", terminal_fleet_shutdown=True,
+    ) is False
 
     store.settle(delegated.allocation.allocation_id, _CREDITOR)
     assert manager._has_budgeted_descendants("Creditor") is False

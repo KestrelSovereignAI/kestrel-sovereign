@@ -755,7 +755,10 @@ async def settle_delegated_allocation(
             status=status, read_made=True,
             detail="the allocation provisioned a durable child; only its fencing release settles it",
         )
-    # (4) Held, no durable child: the one mutating call of this pass.
+    # (4) Held, no durable child: the one mutating call of this pass. The
+    # obligation records the currency as its value; the call is given the
+    # wallet's own key for it, as the reserve was.
+    currency = _wallet_currency_key(wallet, currency)
     if remaining == 0:
         if not capability.close_spent_allocation:
             return DelegatedSettlement(
@@ -1507,3 +1510,20 @@ def _default_currency_for(wallet: WalletProtocol) -> Any:
 
 def _currency_value(currency: Any) -> str:
     return str(getattr(currency, "value", currency))
+
+
+def _wallet_currency_key(wallet: object, currency: Any) -> Any:
+    """``wallet``'s own key for ``currency``, as ``_default_currency_for`` gave it.
+
+    A delegated allocation is reserved with the creditor wallet's own balance
+    key (``create_delegated_wallet``), which a wallet may key by an ``Enum``
+    that is not a ``str``. Its obligation records only the key's value
+    (``"FIL"``), so a settlement call is given the wallet's key with that value
+    (#4328). A wallet that holds no balance under such a key is given the
+    recorded value, which is what ``_default_currency_for`` reserved with.
+    """
+    value = _currency_value(currency)
+    for key in getattr(wallet, "_balances", None) or ():
+        if _currency_value(key) == value:
+            return key
+    return currency

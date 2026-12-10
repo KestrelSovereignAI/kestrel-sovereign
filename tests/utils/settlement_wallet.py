@@ -35,6 +35,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from decimal import Decimal
+from enum import Enum
 from typing import Any, Optional
 
 from kestrel_sovereign.spawn.delegated_wallet import (
@@ -43,6 +44,17 @@ from kestrel_sovereign.spawn.delegated_wallet import (
     DelegatedAllocationStatus,
     DelegatedSettlementCapability,
 )
+
+
+class FakeCurrency(Enum):
+    """A wallet's own balance key that is not a ``str``.
+
+    kestrel-feature-wallet keys its balances by ``Currency``, a plain
+    ``Enum``; a wallet built with ``initial_currency=FakeCurrency.FIL`` keys
+    them the same way, and its release indexes them with the key it is given.
+    """
+
+    FIL = "FIL"
 
 
 class FakeAllocationNotFound(ValueError):
@@ -179,6 +191,8 @@ class SettlementWallet(PlainWallet):
         self.allocations: dict[str, dict[str, Any]] = {}
         self.release_calls: list[tuple[str, Decimal]] = []
         self.close_spent_calls: list[str] = []
+        #: The currency each release or spent-allocation close was given.
+        self.call_currencies: list[Any] = []
         self.status_calls: list[tuple[str, str]] = []
         self.credits: list[Decimal] = []
         #: Raise this from the release, after crediting when ``pay_then_raise``.
@@ -242,6 +256,7 @@ class SettlementWallet(PlainWallet):
     async def release_delegated_allocation(self, *, allocation_id, amount, currency):
         """The real release's checks, in its order (wallet main 3b86ebc)."""
         self.release_calls.append((allocation_id, Decimal(amount)))
+        self.call_currencies.append(currency)
         _require_positive_release(amount)
         # The row keyed (allocation_id, self.agent_id). The release raises a
         # plain ValueError for one it does not own; only the status read
@@ -262,8 +277,10 @@ class SettlementWallet(PlainWallet):
             raise ValueError("delegated allocation release exceeds held amount")
         else:
             # One transaction: credit and mark released, keyed by allocation.
+            # The balance is indexed with the key the call was given, as a
+            # wallet keyed by its own currency type does.
             credited = Decimal(amount) if self.credit_amount is None else self.credit_amount
-            self._balances[record["currency"]]["main"] += credited
+            self._balances[currency]["main"] += credited
             self.credits.append(credited)
             record["released"] = True
             record["released_amount"] = credited
@@ -310,6 +327,7 @@ class ZeroCloseSettlementWallet(SettlementWallet):
     async def close_spent_delegated_allocation(self, *, allocation_id, currency):
         """Part A item 3, checks (i)-(vi) in order; nothing is credited."""
         self.close_spent_calls.append(allocation_id)
+        self.call_currencies.append(currency)
         if self.close_spent_error is not None:
             raise self.close_spent_error
         record = self._allocation(allocation_id, self.agent_id)              # (i)

@@ -72,6 +72,7 @@ from tests.utils.settlement_wallet import SettlementWallet
 from tests.utils.virtual_clock import await_within_hang_guard
 
 _CREDITOR = "did:test:gate-creditor"
+_REPO = Path(__file__).resolve().parents[2]
 
 
 class _Database:
@@ -302,6 +303,279 @@ async def test_case_4_a_retried_delete_while_storage_retires_is_a_controlled_409
     assert wallet.release_calls == []
     [pointer] = manager._delegated_obligations().obligations()
     assert pointer.amount == "4"
+
+
+async def _spawned_budgeted_child(tmp_path):
+    """A fleet manager with a published parent and a budgeted child it spawned.
+
+    The real ``spawn_agent`` reserves the delegated hold from the parent's
+    declaring wallet and commits the signed mandate; the child's storage is
+    a retained handle the test controls.
+    """
+    from unittest.mock import AsyncMock
+
+    from kestrel_sovereign.inception_service import generate_secp256k1_keypair
+    from tests.unit.test_spawn_budget_enforcement import (
+        _mgr_with_mock_child,
+        _register_spawn_parent,
+    )
+
+    parent = SimpleNamespace(
+        _private_key=generate_secp256k1_keypair()[0], identity=None,
+        agent_id="did:test:fleet-parent", features={},
+        wallet=SettlementWallet(agent_id="did:test:fleet-parent", initial_balance=Decimal("100")),
+        _raw_storage=SimpleNamespace(backend_type="sqlite"), shutdown=AsyncMock(),
+    )
+    child = SimpleNamespace(agent_id="did:test:fleet-child", wallet=None, wallet_agent=None)
+    manager = _mgr_with_mock_child(child, base_data_dir=tmp_path)
+    _register_spawn_parent(manager, parent)
+    await manager.spawn_agent(
+        "Kid", parent,
+        SpawnMandate(
+            parent_did=parent.agent_id, purpose="held refund",
+            budget_allocation=Decimal("30"),
+        ),
+    )
+    assert parent.wallet.get_balance() == Decimal("70")
+    database = _Database(True)
+    manager._releases().retain("Kid", StorageRetirementHandle(database))
+    return manager, parent, database
+
+
+@pytest.mark.asyncio
+async def test_a_fleet_shutdown_stops_the_creditor_of_a_held_refund_and_admits_the_next_lifespan(
+    tmp_path, monkeypatch, caplog,
+):
+    """B2 across the fleet teardown: a child's refund the gate held is a
+    durable obligation owed to its parent. The terminal sweep stops that
+    parent anyway (it is owed the refund, C2, and its child still holds the
+    budget, C4), the teardown does not fail, and the obligation carries into
+    the next lifespan, which is admitted once the child's storage lets go.
+    Nothing is paid while the storage has not let go, and nothing into a
+    stopped creditor."""
+
+    async def noop(_app, **_finite_collectors):
+        return None
+
+    monkeypatch.setattr(server, "_shutdown_host_scheduler", noop)
+    monkeypatch.setattr(server, "_shutdown_host_features", noop)
+    monkeypatch.setattr(server, "_shutdown_phoenix", noop)
+    caplog.set_level(logging.WARNING)
+    manager, parent, database = await _spawned_budgeted_child(tmp_path)
+    app = FastAPI()
+    app.state.agent_manager = manager
+    app.state.startup_cleanup_agent_manager = None
+    app.state.agent = None
+
+    cancelled, failure = await server._shutdown_server_resources(app)
+
+    assert (cancelled, failure) == (False, None)
+    assert app.state._lifespan_teardown_error is None
+    parent.shutdown.assert_awaited()
+    assert "Parent" not in manager._agents
+    # Held, not paid: the child keeps its hold and its obligation is open,
+    # owed to the stopped parent, with no amount fixed.
+    assert parent.wallet.release_calls == [] and parent.wallet.credits == []
+    held = manager._releases().held_release("Kid", RELEASE_DELEGATED_REFUND)
+    assert held is not None and held.reason == HOLD_STORAGE_RETIRING
+    [pointer] = manager._delegated_obligations().obligations()
+    assert pointer.state == STATE_OPEN and pointer.amount is None
+    assert pointer.creditor_did == parent.agent_id
+    assert any(
+        record.getMessage().startswith(f"Agent resources {NOT_YET_RELEASED}")
+        and f"1 release(s) held ({HOLD_STORAGE_RETIRING}: 1)" in record.getMessage()
+        for record in caplog.records
+    ), "the teardown reports the held refund as not yet released"
+
+    # The child's storage has not let go: the manager is kept and a new
+    # lifespan refused. Once it has, the next lifespan is admitted, and the
+    # held refund, a durable obligation, does not block it.
+    assert app.state.agent_managers_releasing == [manager]
+    with pytest.raises(RuntimeError, match="must retire before restart"):
+        server._require_retired_server_resources(app)
+    database.connection_retirement_pending = False
+    server._require_retired_server_resources(app)
+    assert app.state.agent_manager is None
+    assert app.state.agent_managers_releasing == []
+    assert manager._delegated_obligations().obligations() == [pointer]
+
+
+@pytest.mark.asyncio
+async def test_the_standalone_teardown_keeps_the_roots_storage_and_spawn_tree_until_both_let_go(
+    tmp_path, monkeypatch, caplog,
+):
+    """Acceptance case 6 through the server's own teardown phases, standalone:
+    after the root stops, its storage handle and its Spawn feature's manager
+    (holding a stopped descendant whose storage has not let go) are both kept,
+    a new lifespan is refused until each has let go, and the teardown reports
+    what is not yet released without failing."""
+
+    async def noop(_app, **_finite_collectors):
+        return None
+
+    async def stopped(_agent, **_kwargs):
+        return True
+
+    monkeypatch.setattr(server, "_shutdown_host_scheduler", noop)
+    monkeypatch.setattr(server, "_shutdown_host_features", noop)
+    monkeypatch.setattr(server, "_shutdown_phoenix", noop)
+    monkeypatch.setattr(server, "_shutdown_single_agent", stopped)
+    caplog.set_level(logging.WARNING)
+    tree = AgentManager(base_data_dir=tmp_path / "tree", standalone_spawn_tree=True)
+    descendant_db = _Database(True)
+    tree._releases().retain("Descendant", StorageRetirementHandle(descendant_db))
+    root_db = _Database(True)
+    spawn = SimpleNamespace(standalone_spawn_manager=lambda: tree)
+    root = SimpleNamespace(
+        _raw_storage=SimpleNamespace(db=root_db),
+        get_feature=lambda name: spawn if name == "SpawnFeature" else None,
+    )
+    app = FastAPI()
+    app.state.agent = root
+    app.state.agent_manager = None
+    app.state.startup_cleanup_agent_manager = None
+    app.state.startup_cleanup_agent = None
+
+    cancelled, failure = await server._shutdown_server_resources(app)
+
+    assert (cancelled, failure) == (False, None)
+    assert app.state.agent is None
+    assert app.state.agent_resource_releases is not None
+    assert app.state.agent_managers_releasing == [tree]
+    assert any(
+        record.getMessage().startswith(f"Agent resources {NOT_YET_RELEASED}")
+        for record in caplog.records
+    )
+    with pytest.raises(RuntimeError, match="must retire before restart"):
+        server._require_retired_server_resources(app)
+    root_db.connection_retirement_pending = False
+    with pytest.raises(RuntimeError, match="must retire before restart"):
+        server._require_retired_server_resources(app)
+    assert app.state.agent_resource_releases is None
+    descendant_db.connection_retirement_pending = False
+    server._require_retired_server_resources(app)
+    assert app.state.agent_managers_releasing == []
+
+
+@pytest.mark.parametrize("unreleased", ["held_release", "open_obligation"])
+def test_detailed_health_reports_what_the_fleet_has_not_released(tmp_path, unreleased):
+    """``/health/detailed`` carries the fleet manager's release check: a
+    release the gate held, or an unsettled delegated refund obligation,
+    warns under ``agent_resource_releases`` and degrades the fleet."""
+    from unittest.mock import MagicMock, patch
+
+    from fastapi.testclient import TestClient
+
+    from tests.unit.test_server_health import _make_health_agent
+
+    releasing = AgentManager(base_data_dir=tmp_path)
+    if unreleased == "held_release":
+        releasing._releases().retain("Stopped", StorageRetirementHandle(_Database(True)))
+        releasing._releases().release_agent_resources(
+            "Stopped", RELEASE_RUNTIME_OFFBOARDING,
+        )
+    else:
+        wallet = SettlementWallet(agent_id=_CREDITOR, initial_balance=Decimal("0"))
+        delegated = DelegatedWallet(
+            SettlementWallet(agent_id="did:test:debtor", initial_balance=Decimal("0")),
+            BudgetAllocation(
+                child_did="did:test:debtor", parent_did=_CREDITOR, amount=Decimal("4"),
+            ),
+        )
+        releasing._delegated_obligations().record(
+            releasing._delegated_obligation_pointer(
+                "Debtor", delegated, wallet, amount=Decimal("4"),
+            )
+        )
+    manager = MagicMock()
+    manager.list_agents.return_value = {
+        "Emma": _make_health_agent("healthy", checks=[{"name": "database", "status": "pass"}]),
+    }
+    manager.agent_release_health = releasing.agent_release_health
+
+    @asynccontextmanager
+    async def noop_lifespan(_app):
+        yield
+
+    app = server.app
+    original = (
+        app.router.lifespan_context,
+        getattr(app.state, "agent", None),
+        getattr(app.state, "agent_manager", None),
+    )
+    try:
+        app.router.lifespan_context = noop_lifespan
+        app.state.agent = None
+        app.state.agent_manager = manager
+        with patch.dict("os.environ", {"KESTREL_API_KEY": "test-key"}):
+            with TestClient(app, client=("203.0.113.10", 55000)) as client:
+                response = client.get("/health/detailed", headers={"X-API-Key": "test-key"})
+    finally:
+        app.router.lifespan_context, app.state.agent, app.state.agent_manager = original
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    [check] = [c for c in body["checks"] if c["name"] == "agent_resource_releases"]
+    assert check["status"] == "warn"
+    if unreleased == "held_release":
+        assert check["details"]["releases"]["held"][HOLD_STORAGE_RETIRING] == 1
+    else:
+        assert check["details"]["delegated_refund_obligations"]["open_obligations"] == 1
+    assert body["agents"]["Emma"]["status"] == "healthy"
+    assert body["status"] == "degraded"
+
+
+@pytest.mark.asyncio
+async def test_outside_the_fleet_sweep_an_owed_creditor_is_still_refused(tmp_path):
+    """Only the terminal sweep stops an owed creditor: a direct removal of
+    the same parent is still refused (C2), and the descendant whose refund
+    was held still counts as budgeted (C4)."""
+    manager, parent, _database = await _spawned_budgeted_child(tmp_path)
+    assert await manager.remove_agent("Kid") is True
+    assert manager._stopped_with_held_refund("Kid")
+    assert manager._has_budgeted_descendants("Parent") is True
+    assert manager._has_budgeted_descendants(
+        "Parent", terminal_fleet_shutdown=True,
+    ) is False
+    with pytest.raises(ValueError, match="unsettled delegated refund"):
+        await manager.remove_agent("Parent")
+    parent.shutdown.assert_not_awaited()
+    with pytest.raises(ValueError, match="non-destructive fleet shutdown"):
+        await manager.remove_agent(
+            "Parent", offboard_runtime=True, _terminal_fleet_shutdown=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_in_the_fleet_sweep_only_a_durably_owed_stopped_child_lets_its_parent_stop(
+    tmp_path,
+):
+    """The sweep's exemption is exact: a stopped child whose held refund has
+    no recorded obligation still counts as budgeted (its debt would not
+    survive the process), and a child whose quarantined shutdown still
+    reserves its name still counts as a signed descendant, as on main."""
+    manager, _parent, _database = await _spawned_budgeted_child(tmp_path)
+    assert await manager.remove_agent("Kid") is True
+
+    async def signed_descendant() -> bool:
+        async with manager._a2a_lifecycle_lock:
+            return await manager._has_authoritative_descendants_under_lease(
+                "Parent", terminal_fleet_shutdown=True,
+            )
+
+    assert await signed_descendant() is False
+    unfinished = asyncio.get_running_loop().create_future()
+    manager._retain_quarantined_cleanup(
+        name="Kid", agent_id="did:test:fleet-child", task=unfinished,
+    )
+    assert await signed_descendant() is True
+    unfinished.cancel()
+
+    [pointer] = manager._delegated_obligations().obligations()
+    manager._delegated_obligations().settle(*pointer.key)
+    assert manager._has_budgeted_descendants(
+        "Parent", terminal_fleet_shutdown=True,
+    ) is True
 
 
 # ---------------------------------------------------------------------------
@@ -610,9 +884,55 @@ async def test_case_5_a_standalone_process_reports_not_yet_released_and_exits_cl
             await enforcement.complete_bound_agent_shutdown(agent, object())
 
     for module in ("kestrel_sovereign/cli.py", "kestrel_sovereign/main.py"):
-        text = Path(module).read_text(encoding="utf-8")
+        text = (_REPO / module).read_text(encoding="utf-8")
         assert "not_yet_released = await complete_bound_agent_shutdown(" in text
         assert "print(not_yet_released)" in text
+
+
+@pytest.mark.asyncio
+async def test_case_5_the_standalone_report_counts_the_roots_spawn_tree(
+    tmp_path, monkeypatch, caplog,
+):
+    """``complete_bound_agent_shutdown`` also counts what the root's own spawn
+    tree has not released (``SpawnFeature.standalone_spawn_manager()``): a
+    stopped descendant whose storage has not let go and a descendant release
+    the gate held, as the server's standalone teardown does. It reports them
+    even once the root's own storage has let go and its recorded overrun is
+    raised as on main."""
+
+    async def close_context(_context):
+        return None
+
+    monkeypatch.setattr(enforcement, "close_bound_host_context", close_context)
+    caplog.set_level(logging.WARNING)
+    tree = AgentManager(base_data_dir=tmp_path / "tree", standalone_spawn_tree=True)
+    tree._releases().retain("Descendant", StorageRetirementHandle(_Database(True)))
+    held = tree._releases().release_agent_resources(
+        "Descendant", RELEASE_RUNTIME_OFFBOARDING,
+    )
+    assert isinstance(held, AgentReleaseHeld)
+    async with _retiring_agent(tmp_path, monkeypatch, "TreeRoot") as (agent, let_go):
+        get_feature = agent.get_feature
+        spawn = SimpleNamespace(standalone_spawn_manager=lambda: tree)
+        monkeypatch.setattr(
+            agent, "get_feature",
+            lambda name: spawn if name == "SpawnFeature" else get_feature(name),
+        )
+        reported = await enforcement.complete_bound_agent_shutdown(agent, object())
+        assert reported is not None and NOT_YET_RELEASED in reported
+        assert f"2 agent storage(s) still retiring ({HOLD_STORAGE_RETIRING}: 2)" in reported
+        assert f"1 release(s) held ({HOLD_STORAGE_RETIRING}: 1)" in reported
+
+        await let_go()
+        caplog.clear()
+        with pytest.raises(sqlite_backend_module.SQLiteCloseOverrunError):
+            await enforcement.complete_bound_agent_shutdown(agent, object())
+        [line] = [
+            record.getMessage() for record in caplog.records
+            if NOT_YET_RELEASED in record.getMessage()
+        ]
+        assert f"1 agent storage(s) still retiring ({HOLD_STORAGE_RETIRING}: 1)" in line
+        assert f"1 release(s) held ({HOLD_STORAGE_RETIRING}: 1)" in line
 
 
 # ---------------------------------------------------------------------------

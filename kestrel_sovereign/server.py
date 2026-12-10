@@ -74,6 +74,8 @@ from kestrel_sovereign.main import get_agent_did_async
 from kestrel_sovereign.multi_agent.agent_release import (
     AgentResourceReleases,
     not_yet_released_summary,
+    release_reports,
+    standalone_spawn_manager_of,
 )
 from kestrel_sovereign.paths import SKIP_DOTENV_ENV
 from kestrel_sovereign.rate_limit import limiter
@@ -3201,16 +3203,7 @@ def _report_not_yet_released(*owners) -> None:
     stopped agent's storage that has not let go is reported, never raised:
     the process still exits cleanly.
     """
-    reports = []
-    for owner in owners:
-        report = getattr(owner, "agent_release_report", None) or getattr(
-            owner, "report", None,
-        )
-        if callable(report):
-            result = report()
-            if isinstance(result, dict):
-                reports.append(result)
-    summary = not_yet_released_summary(reports)
+    summary = not_yet_released_summary(release_reports(*owners))
     if summary is not None:
         logger.warning(summary)
 
@@ -3247,10 +3240,7 @@ def _retain_standalone_spawn_manager(app: FastAPI, agent) -> None:
     (``_retain_releasing_agent_manager``) while a stopped descendant's storage
     has not let go (#4328).
     """
-    get_feature = getattr(agent, "get_feature", None)
-    spawn = get_feature("SpawnFeature") if callable(get_feature) else None
-    manager_of = getattr(spawn, "standalone_spawn_manager", None)
-    manager = manager_of() if callable(manager_of) else None
+    manager = standalone_spawn_manager_of(agent)
     if manager is not None:
         _report_not_yet_released(manager)
         _retain_releasing_agent_manager(app, manager)
