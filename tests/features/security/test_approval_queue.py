@@ -12,12 +12,49 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
+from kestrel_sovereign.auth import CallerContext, caller_context_scope
 
 from kestrel_sovereign.features.security.approval_queue import (
     ApprovalQueue,
     ApprovalRequest,
     ApprovalStatus,
 )
+
+
+async def test_sovereign_approval_is_bound_to_the_waiter_and_an_operator_decision(monkeypatch):
+    credential = "test-sovereign-approval-credential"
+    monkeypatch.setenv("KESTREL_API_KEY", credential)
+    operator = CallerContext.sovereign(credential=credential)
+    queue = ApprovalQueue()
+    details = {"agent": "Nellie", "settings": {"limit": 5}}
+    waiter = asyncio.create_task(queue.request_approval(
+        feature_name="AdminFeature",
+        tool_name="configure",
+        tool_args=details,
+        timeout=10,
+        sovereign_once=True,
+    ))
+    async with asyncio.timeout(2):
+        while not queue.pending_requests:
+            await asyncio.sleep(0)
+    (pending,) = queue.pending_requests
+    details["settings"]["limit"] = 9
+    assert pending.tool_args["settings"] == {"limit": 5}
+    with caller_context_scope(operator):
+        assert not (await queue.submit_decision(pending.id, True)).in_memory
+    assert not (await queue.submit_decision(
+        pending.id, True, operator_caller=CallerContext.authenticated("chat-user"),
+    )).in_memory
+    assert not (await queue.submit_decision(
+        pending.id, True, "always", operator_caller=operator,
+    )).in_memory
+    assert (await queue.submit_decision(
+        pending.id, True, operator_caller=operator,
+    )).in_memory
+    assert await waiter == (True, "once")
+    assert not (await queue.submit_decision(
+        pending.id, True, operator_caller=operator,
+    )).in_memory
 
 
 async def _start_and_cancel() -> tuple[ApprovalQueue, str]:

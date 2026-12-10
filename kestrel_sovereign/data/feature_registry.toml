@@ -413,6 +413,16 @@ tags = ["communication", "voice", "tts", "stt", "realtime", "cloud", "xai"]
 icon = "microphone"
 core = false
 
+[kestrel-admin]
+boundary = "feature-package"
+package = "kestrel-feature-kestrel-admin"
+git = "https://github.com/KestrelSovereignAI/kestrel-feature-kestrel-admin.git"
+features = ["KestrelAdminFeature"]
+description = "A conversational guide for setting up Kestrel, finding extensions, and creating features and connectors"
+tags = ["administration", "onboarding", "extensions"]
+icon = "settings"
+core = false
+
 [mcp]
 boundary = "feature-package"
 package = "kestrel-feature-mcp"

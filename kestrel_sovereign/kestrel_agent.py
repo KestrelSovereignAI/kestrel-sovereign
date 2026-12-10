@@ -667,6 +667,10 @@ def _dispatcher_release_outcome(result: object) -> ReleaseOutcome:
     return reported_outcome(result)
 
 
+class FeatureRoutesRequireStartup(RuntimeError):
+    """A new feature declares web routes the running host has yet to mount."""
+
+
 def require_feature_lifecycle_integrity(agent: object) -> None:
     """A failed original generation cannot grant a new activation or READY."""
     if getattr(agent, "_feature_lifecycle_integrity_uncertain", False) is True:
@@ -7540,6 +7544,7 @@ class KestrelAgent(
         *,
         prepared_contributions=None,
         notify_ready: bool = True,
+        allow_new_web_routes: bool = True,
     ) -> None:
         """Bring an already-loaded feature fully live — the inverse of
         :meth:`_unregister_feature_runtime` (kestrel-sovereign#2522 P1).
@@ -7629,6 +7634,10 @@ class KestrelAgent(
                 self._register_explored_feature_tools(feature)
                 self._pinned_features.add(feature.tool_name)
             await feature.post_all_features_loaded(self)
+            if not allow_new_web_routes and feature.get_router() is not None:
+                # The router may appear during initialization or live wiring.
+                # Roll back before publishing this generation as active.
+                raise FeatureRoutesRequireStartup(feature.name)
             self.features[feature.name] = feature
             feature.enabled = True
             bump_registry_generation(self)
