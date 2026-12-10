@@ -708,7 +708,47 @@ async def test_legacy_relative_receipt_refuses_ambiguous_source_even_after_resto
             "!reanchor-doctrine",
             caller=CallerContext.sovereign(),
         )
+        assert "Current receipt: verified" in refused_again
         assert "ambiguous AGENTS.md source" in refused_again
+
+
+@pytest.mark.asyncio
+async def test_reanchor_refuses_existing_hash_without_file_list(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    extra = root / "TEAM.md"
+    extra.write_text("Team doctrine\n")
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Incomplete old receipt",
+            properties={"doctrine_anchored_paths": ["TEAM.md"]},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        node = await storage.get_node(DID)
+        node.properties.pop("doctrine_bundle_files")
+        node.properties.pop("doctrine_bundle_input_roles")
+        await storage.add_node(node)
+        extra.unlink()
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "Current receipt: drifted" in preview
+        assert "no contributing file list" in preview
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(
+                project_root=root, extra_paths=["TEAM.md"],
+            ),
+            bootstrap_files=OrderedDict(),
+        )
+        with pytest.raises(DoctrineBundleError, match="no contributing file list"):
+            await reanchor_doctrine_bundle(
+                agent, project_root=root, bootstrap_files=OrderedDict(),
+                expected_hash=candidate.hash, authorization="test",
+            )
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
 
 
 @pytest.mark.asyncio
@@ -937,6 +977,40 @@ async def test_reanchor_refuses_missing_prior_archive_from_partial_receipt(tmp_p
             "!reanchor-doctrine", caller=CallerContext.sovereign(),
         )
         assert "Previously anchored archived first-edition Constitution is missing" in preview
+
+
+@pytest.mark.asyncio
+async def test_archive_named_extra_does_not_impersonate_prior_default(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    (root / "doctrine/constitutions/v1/KESTREL_CONSTITUTION.md").unlink()
+    legacy = root / "docs/principles/KESTREL_CONSTITUTION.md"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("Custom legacy Constitution\n")
+    extra = tmp_path / "other/doctrine/constitutions/v1/KESTREL_CONSTITUTION.md"
+    extra.parent.mkdir(parents=True)
+    extra.write_text("Other explicit Constitution archive\n")
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Legacy with explicit archive",
+            properties={"doctrine_anchored_paths": [str(extra)]},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(
+                project_root=root, extra_paths=[str(extra)],
+            ),
+            bootstrap_files=OrderedDict(),
+        )
+        accepted = await CommandHandler(agent).handle(
+            f"!reanchor-doctrine {candidate.hash}",
+            caller=CallerContext.sovereign(),
+        )
+        assert "Doctrine bundle re-anchored" in accepted
 
 
 @pytest.mark.asyncio

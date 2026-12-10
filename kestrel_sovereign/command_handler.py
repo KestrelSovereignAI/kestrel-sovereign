@@ -569,8 +569,25 @@ class CommandHandler:
         anchored_hash = node.properties.get(PROP_BUNDLE_HASH)
         if not anchored_hash:
             return "🚨 Doctrine re-anchor refused: this agent has no existing doctrine anchor."
+        extra_paths = node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
         try:
-            extra_paths = node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
+            receipt_snapshot = compute_doctrine_bundle_for_receipt(
+                project_root=project_root, extra_paths=extra_paths,
+                bootstrap_files=bootstrap_files, anchored_hash=anchored_hash,
+            )
+            receipt_status = (
+                "verified" if receipt_snapshot.hash == anchored_hash else "drifted"
+            )
+        except (OSError, ValueError, DoctrineBundleError) as exc:
+            receipt_status = f"unavailable ({exc})"
+            if len(parts) != 1:
+                return f"🚨 Doctrine re-anchor refused: current receipt could not be read: {exc}"
+        try:
+            if not isinstance(node.properties.get(PROP_BUNDLE_FILES), list):
+                raise DoctrineBundleError(
+                    "Existing doctrine anchor has no contributing file list; "
+                    "recover that receipt evidence before ratification"
+                )
             candidate = compute_ratifiable_doctrine_bundle(
                 project_root=project_root, extra_paths=extra_paths,
                 bootstrap_files=bootstrap_files,
@@ -582,17 +599,19 @@ class CommandHandler:
                 failed_rendered_bootstrap_names=failed_rendered_bootstrap_names_for_reanchor(self.agent),
                 bootstrap_config_loaded=bootstrap_config_loaded_for_reanchor(self.agent),
             )
-            receipt_snapshot = compute_doctrine_bundle_for_receipt(
-                project_root=project_root, extra_paths=extra_paths,
-                bootstrap_files=bootstrap_files, anchored_hash=anchored_hash,
-            )
         except (OSError, ValueError, DoctrineBundleError) as exc:
+            if len(parts) == 1:
+                return (
+                    f"Doctrine bundle anchored: {anchored_hash}\n"
+                    f"Current receipt: {receipt_status}\n"
+                    f"Literal candidate: unavailable ({exc}). Nothing was written."
+                )
             return f"🚨 Doctrine candidate could not be read: {exc}"
 
         if len(parts) == 1:
             return (
                 f"Doctrine bundle anchored: {anchored_hash}\n"
-                f"Current receipt: {'verified' if receipt_snapshot.hash == anchored_hash else 'drifted'}\n"
+                f"Current receipt: {receipt_status}\n"
                 f"Literal candidate from this agent's loaded inputs: {candidate.hash}\n"
                 f"Files: {', '.join(candidate.files) or '(none)'}\n"
                 "To ratify, send !reanchor-doctrine followed by the exact "

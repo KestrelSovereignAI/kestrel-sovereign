@@ -384,7 +384,7 @@ async def test_reanchor_requires_expected_hash_min_8_chars(tmp_path):
 @pytest.mark.asyncio
 async def test_reanchor_rejects_mismatched_prefix(tmp_path):
     project = _make_project(tmp_path)
-    agent = _make_agent({PROP_BUNDLE_HASH: "old_hash_value"})
+    agent = _make_agent({PROP_BUNDLE_HASH: "old_hash_value", PROP_BUNDLE_FILES: []})
 
     with pytest.raises(ValueError, match="does not match the new bundle"):
         await reanchor_doctrine_bundle(
@@ -403,7 +403,9 @@ async def test_reanchor_success_records_metadata(tmp_path):
         anchored_files=resolve_anchored_paths(project_root=project),
         bootstrap_files=OrderedDict(),
     )
-    agent = _make_agent({PROP_BUNDLE_HASH: "old_hash_value_for_reanchor"})
+    agent = _make_agent({
+        PROP_BUNDLE_HASH: "old_hash_value_for_reanchor", PROP_BUNDLE_FILES: [],
+    })
 
     old_hash, new_hash = await reanchor_doctrine_bundle(
         agent,
@@ -429,7 +431,7 @@ async def test_reanchor_is_noop_when_hash_already_matches(tmp_path):
         anchored_files=resolve_anchored_paths(project_root=project),
         bootstrap_files=OrderedDict(),
     )
-    agent = _make_agent({PROP_BUNDLE_HASH: snap.hash})
+    agent = _make_agent({PROP_BUNDLE_HASH: snap.hash, PROP_BUNDLE_FILES: []})
 
     old_hash, new_hash = await reanchor_doctrine_bundle(
         agent,
@@ -484,6 +486,7 @@ async def test_reanchor_continues_after_many_preserved_receipts(tmp_path):
     existing = [{"receipt": {"old_hash": str(i)}} for i in range(128)]
     agent = _make_agent({
         PROP_BUNDLE_HASH: "second",
+        PROP_BUNDLE_FILES: [],
         "doctrine_bundle_reanchor": prior,
         "doctrine_bundle_reanchor_history": existing,
     })
@@ -507,6 +510,7 @@ async def test_reanchor_refuses_unreadable_history_without_mutation(tmp_path):
     )
     agent = _make_agent({
         PROP_BUNDLE_HASH: "old",
+        PROP_BUNDLE_FILES: [],
         "doctrine_bundle_reanchor_history": "not a list",
     })
 
@@ -528,7 +532,7 @@ async def test_reanchor_refuses_concurrent_anchor_change(tmp_path):
         anchored_files=resolve_anchored_paths(project_root=project),
         bootstrap_files=OrderedDict(),
     )
-    agent = _make_agent({PROP_BUNDLE_HASH: "old"})
+    agent = _make_agent({PROP_BUNDLE_HASH: "old", PROP_BUNDLE_FILES: []})
     agent.storage.compare_and_swap_node.return_value = NodeSwapResult.PREDICATE_FAILED
 
     with pytest.raises(DoctrineBundleError, match="snapshot changed"):

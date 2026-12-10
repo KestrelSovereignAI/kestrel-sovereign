@@ -281,6 +281,8 @@ def compute_ratifiable_doctrine_bundle(
     # partial, and a relative project root can record a checkout as AGENTS.md.
     cursor = 0
     previous_root = None
+    previous_archive_is_default = False
+    ambiguous_archive_source = False
 
     def matches_configured_extra(recorded: Path, configured: str) -> bool:
         rel = Path(configured)
@@ -307,10 +309,18 @@ def compute_ratifiable_doctrine_bundle(
         ):
             # A partial receipt can begin with an extra whose basename is
             # AGENTS.md. It cannot establish the previous checkout root.
+            if default == HISTORICAL_CONSTITUTION_MIRROR_PATH and (
+                matched_suffix == Path(HISTORICAL_CONSTITUTION_MIRROR_PATH).parts
+            ):
+                ambiguous_archive_source = True
             continue
         if previous_root is not None and recorded != previous_root / default:
             continue
         cursor += 1
+        if default == HISTORICAL_CONSTITUTION_MIRROR_PATH and (
+            matched_suffix == Path(HISTORICAL_CONSTITUTION_MIRROR_PATH).parts
+        ):
+            previous_archive_is_default = True
         if default == "AGENTS.md":
             previous_root = recorded.parent
         elif previous_root is None and default == "docs/TORTOISE_DOCTRINE.md":
@@ -336,11 +346,7 @@ def compute_ratifiable_doctrine_bundle(
         if previous_input_roles is not None else previous_list[cursor:]
     )
     if (
-        any(
-            Path(recorded).parts[-4:]
-            == Path(HISTORICAL_CONSTITUTION_MIRROR_PATH).parts
-            for recorded in checkout_list
-        )
+        (previous_archive_is_default or ambiguous_archive_source)
         and Path(paths[0]).parts[-3:]
         == Path(LEGACY_CONSTITUTION_MIRROR_PATH).parts
     ):
@@ -848,6 +854,13 @@ async def reanchor_doctrine_bundle(
             "Cannot re-anchor doctrine bundle: agent identity node not found"
         )
     expected_properties = deepcopy(agent_node.properties)
+    if agent_node.properties.get(PROP_BUNDLE_HASH) and not isinstance(
+        agent_node.properties.get(PROP_BUNDLE_FILES), list
+    ):
+        raise DoctrineBundleError(
+            "Existing doctrine anchor has no contributing file list; "
+            "recover that receipt evidence before ratification"
+        )
 
     extra_paths = agent_node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
     snapshot = compute_ratifiable_doctrine_bundle(

@@ -476,6 +476,10 @@ class BootstrapLoader:
         if not self._db or not self._agent_id:
             return
 
+        from kestrel_sovereign.features.contribution_runtime import (
+            FeatureContributionRuntimeError,
+        )
+
         self._db_config_loaded = False
         try:
             rows = await self._db.fetchall(
@@ -510,13 +514,14 @@ class BootstrapLoader:
                 if file_name not in self._file_order and self._admissible(
                     file_name, f"a bootstrap_config row of {self._agent_id}"
                 ):
-                    self._file_order.append(file_name)
-                    self._rejected_names.discard(file_name)
+                    self._insert_in_declared_order(file_name, strict_audit=True)
 
             # Invalidate cache so next load() picks up changes
             self._loaded = False
             self._db_config_loaded = True
 
+        except (FeatureContributionRuntimeError, ValueError):
+            raise
         except Exception as e:
             if is_execution_control_error(e):
                 raise
@@ -571,12 +576,43 @@ class BootstrapLoader:
     # Internal
     # ------------------------------------------------------------------
 
-    def _do_load(self) -> None:
-        """Scan directories and load bootstrap files into cache."""
+    def _insert_in_declared_order(self, filename: str, *, strict_audit: bool = False) -> bool:
+        """Admit a repaired/configured name without changing prompt order."""
         from kestrel_sovereign.features.contribution_runtime import (
             FeatureContributionRuntimeError,
         )
 
+        positions = {
+            name: index for index, name in enumerate(self._declared_file_order)
+        }
+        position = positions.get(filename, len(positions))
+        insert_at = next(
+            (
+                index for index, existing in enumerate(self._file_order)
+                if positions.get(existing, len(positions)) > position
+            ),
+            len(self._file_order),
+        )
+        prospective = list(self._file_order)
+        prospective.insert(insert_at, filename)
+        if self._audit_name_validator is not None:
+            try:
+                self._audit_name_validator(tuple(prospective))
+            except (FeatureContributionRuntimeError, ValueError) as exc:
+                if strict_audit:
+                    raise
+                self._rejected_names.add(filename)
+                logger.warning(
+                    "Bootstrap: repaired file %s still conflicts with an audit name: %s",
+                    filename, exc,
+                )
+                return False
+        self._file_order = prospective
+        self._rejected_names.discard(filename)
+        return True
+
+    def _do_load(self) -> None:
+        """Scan directories and load bootstrap files into cache."""
         declared_positions = {
             name: index for index, name in enumerate(self._declared_file_order)
         }
@@ -585,27 +621,7 @@ class BootstrapLoader:
             key=lambda name: declared_positions.get(name, len(declared_positions)),
         ):
             if self._admissible(filename, "reload"):
-                position = declared_positions.get(filename, len(declared_positions))
-                insert_at = next(
-                    (
-                        index for index, existing in enumerate(self._file_order)
-                        if declared_positions.get(existing, len(declared_positions)) > position
-                    ),
-                    len(self._file_order),
-                )
-                prospective = list(self._file_order)
-                prospective.insert(insert_at, filename)
-                if self._audit_name_validator is not None:
-                    try:
-                        self._audit_name_validator(tuple(prospective))
-                    except (FeatureContributionRuntimeError, ValueError) as exc:
-                        logger.warning(
-                            "Bootstrap: repaired file %s still conflicts with an audit name: %s",
-                            filename, exc,
-                        )
-                        continue
-                self._file_order = prospective
-                self._rejected_names.remove(filename)
+                self._insert_in_declared_order(filename)
         self._cache.clear()
         self._resolved_paths.clear()
         self._truncated_chars.clear()

@@ -628,13 +628,15 @@ Then, for each agent in a multi-agent home:
    when normal cognition is restricted. It reports whether the existing
    receipt still verifies, the literal candidate hash from the agent's loaded
    inputs, and contributing files without writing. A historical receipt may
-   verify even when the literal candidate differs.
+   verify even when the literal candidate differs. If the replacement candidate
+   is ineligible, the preview still reports whether the existing receipt verifies.
 2. Review the changed doctrine and bootstrap inputs. To authorize those exact
    bytes, send `!reanchor-doctrine <64-character candidate hash>` through the
    same Sovereign-authenticated route. A missing or unreadable checkout
    doctrine file, a missing previously anchored extra or bootstrap input,
    failed bootstrap configuration loading, invalid UTF-8, a navigation page
-   in the archived Constitution slot, a missing existing anchor, a different
+   in the archived Constitution slot, a missing existing anchor or its prior
+   contributing-file list, a different
    hash, or a failed compare-and-swap refuses the write. Repair a failed
    bootstrap load and reload it before requesting a new candidate.
 3. Send `!reanchor-doctrine` again: anchored and candidate hashes must match.

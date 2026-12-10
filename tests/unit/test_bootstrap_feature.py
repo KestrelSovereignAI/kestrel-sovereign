@@ -469,8 +469,15 @@ class TestBootstrapLoaderDB:
         assert "FIRST.md" in loader.rejected_names
         first.unlink()
         first.write_text("First guidance\n")
+        await loader.load_db_config()
         assert list(loader.reload()) == ["FIRST.md", "SECOND.md"]
         assert loader.file_order == ["IDENTITY.md", "FIRST.md", "SECOND.md"]
+        clean_restart = BootstrapLoader(
+            agent_data_path=str(tmp_agent_dir), file_order=["IDENTITY.md"],
+            db=mock_db, agent_id="did:test:123",
+        )
+        await clean_restart.load_db_config()
+        assert list(loader.load().items()) == list(clean_restart.load().items())
         assert loader.remove_file("SECOND.md") is True
         assert loader.file_order == ["IDENTITY.md", "FIRST.md"]
 

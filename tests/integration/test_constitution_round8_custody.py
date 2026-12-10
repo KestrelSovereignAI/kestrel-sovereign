@@ -179,6 +179,7 @@ async def test_doctrine_snapshot_cannot_erase_actual_completed_genesis(db_backen
             if writer == "reanchor":
                 node = await storage.get_node(storage.agent_id)
                 node.properties["doctrine_bundle_hash"] = "a" * 64
+                node.properties["doctrine_bundle_files"] = []
                 await storage.add_node(node)
         # Explicit ratification introduces a free-text receipt and remains
         # default-denied in volatile mode; do not weaken that privacy rule.

@@ -1867,6 +1867,37 @@ async def test_dispatcher_refuses_live_doctrine_when_first_anchor_did_not_persis
 
 
 @pytest.mark.asyncio
+async def test_dispatcher_keeps_observation_failure_distinct_from_missing_anchor(
+    tmp_path, template_path,
+):
+    class _UnreadableAnchorAgent(_AuditingAgent):
+        async def ensure_doctrine_bundle_anchored(self):
+            return None
+
+        async def get_anchored_doctrine_bundle_hash(self):
+            raise OSError("governance observation unavailable")
+
+    agent = _UnreadableAnchorAgent(
+        constitution_hash="con_abc",
+        anchored_bundle_hash=None,
+        live_bundle_hash="live_bundle",
+    )
+    env = await _make_dispatcher(tmp_path, agent)
+    try:
+        env.registry.register(_cognition_reg(
+            template_path, name="unreadable_anchor_cog", constitution_injection="full",
+        ))
+        result = await env.dispatcher.dispatch_signal(
+            _signal("unreadable_anchor_cog")
+        )
+        await _drain(env)
+        assert result.status == Status.OK
+        assert len(agent.process_input_calls) == 1
+    finally:
+        await env.backend.close()
+
+
+@pytest.mark.asyncio
 async def test_constitution_mixin_compute_live_returns_none_when_no_project_root(
     monkeypatch,
 ):

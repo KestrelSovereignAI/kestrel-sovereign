@@ -8276,6 +8276,7 @@ class SignalDispatcher:
                 )
 
         anchored_hash: Optional[str] = None
+        anchored_read_ok = False
         live_hash: Optional[str] = None
 
         get_anchored = getattr(
@@ -8287,6 +8288,7 @@ class SignalDispatcher:
                 if asyncio.iscoroutine(value):
                     value = await value
                 anchored_hash = value
+                anchored_read_ok = True
             except Exception as error:
                 if is_tool_execution_terminal_error(error):
                     raise
@@ -8319,6 +8321,7 @@ class SignalDispatcher:
 
         if (
             audit.drift_error is None
+            and anchored_read_ok
             and anchored_hash is None
             and live_hash is not None
             and callable(getattr(self._agent, "ensure_doctrine_bundle_anchored", None))
