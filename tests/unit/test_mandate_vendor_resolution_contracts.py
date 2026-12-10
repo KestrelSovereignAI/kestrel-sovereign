@@ -368,6 +368,30 @@ class TestExplicitMandateValidation:
         with pytest.raises(ValueError, match="route's catalog"):
             svc.set_model_preference("old-plan", vendor="openai", route="plan")
 
+    @pytest.mark.asyncio
+    async def test_failed_plan_catalog_refresh_refuses_new_pins(self):
+        from unittest.mock import AsyncMock
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+        from kestrel_sovereign.llm.codex_app_server import CodexChatGPTAccountRequired
+
+        svc = _make_service()
+        adapter = CodexAdapter()
+        app = MagicMock(
+            ensure_started=AsyncMock(),
+            request=AsyncMock(return_value={"data": [{"model": "gpt-6.2-sol"}]}),
+        )
+        adapter._client = app
+        plan = _route("openai:plan", "openai", "plan", model="auto")
+        plan["adapter"] = adapter
+        svc.providers = [plan]
+        svc._route_catalogs = {"openai:plan": await adapter.list_models()}
+        app.ensure_started.side_effect = CodexChatGPTAccountRequired("sign in")
+        with pytest.raises(CodexChatGPTAccountRequired):
+            await adapter.list_models()
+        with pytest.raises(ValueError, match="before its live Codex catalog is loaded"):
+            svc.set_model_preference("gpt-6.2-sol", vendor="openai", route="plan")
+        assert svc.get_model_preference()["model"] is None
+
     def test_populated_route_catalog_rejects_even_when_vendor_cache_empty(self):
         """Regression (codex P2): a POPULATED route-scoped catalog that proves
         the model unservable must reject BEFORE the vendor-cache fallback —

@@ -131,6 +131,33 @@ class CodexProtocolRefusal(CodexAppServerError):
     """A provider event or request crossed the reviewed protocol boundary."""
 
 
+_ALLOWED_CODEX_ITEM_TYPES = frozenset({
+    "userMessage", "agentMessage", "reasoning", "plan", "functionCallOutput",
+    "contextCompaction", "dynamicToolCall",
+})
+
+
+class CodexNativeItemRefusal(CodexProtocolRefusal):
+    def __init__(self, item_type: object) -> None:
+        self.item_type = item_type
+        super().__init__(
+            f"Codex emitted unreviewed provider-native item {item_type!r}; "
+            "failing openai:plan because its effects did not enter Kestrel's dispatcher."
+        )
+
+    async def audit(self, app: CodexAppServerClient) -> None:
+        await app._record_default_decline(
+            f"item/{self.item_type}", {}, reason="unknown_native_item",
+        )
+
+
+def codex_item_refusal(item: object) -> Optional[CodexNativeItemRefusal]:
+    item_type = item.get("type") if isinstance(item, dict) else None
+    if isinstance(item_type, str) and item_type in _ALLOWED_CODEX_ITEM_TYPES:
+        return None
+    return CodexNativeItemRefusal(item_type)
+
+
 class CodexChatGPTAccountRequired(CodexAppServerError):
     """The app-server is not signed in with a ChatGPT account."""
 
@@ -1409,6 +1436,11 @@ class CodexAppServerClient:
         # act on).
         params = msg.get("params") or {}
         tid = params.get("threadId")
+        if method in {"item/started", "item/completed"}:
+            refusal = codex_item_refusal(params.get("item"))
+            if refusal is not None:
+                self._latch_protocol_refusal(refusal, tid)
+                return
         if tid is not None:
             q = self._turn_sinks.get(tid)
             if q is not None:
@@ -1423,6 +1455,12 @@ class CodexAppServerClient:
             f"codex app-server requested unsupported server method {method!r}; "
             "failing openai:plan before any unreviewed action."
         )
+        self._latch_protocol_refusal(error, thread_id)
+        return error
+
+    def _latch_protocol_refusal(
+        self, error: CodexProtocolRefusal, thread_id: Optional[str],
+    ) -> None:
         logger.error("codex protocol refusal: %s", error)
         if thread_id is not None:
             self._thread_protocol_refusals[thread_id] = error
@@ -1440,7 +1478,6 @@ class CodexAppServerClient:
             for key, sink in self._turn_sinks.items():
                 self._thread_protocol_refusals[key] = error
                 sink.put_nowait({"__bridge_error__": error})
-        return error
 
     async def _handle_server_request(
         self,
@@ -1766,6 +1803,8 @@ class CodexAppServerClient:
                 if refusal is not None and isinstance(thread_id, str):
                     self._thread_protocol_refusals[thread_id] = refusal
             if refusal is not None:
+                if method == "thread/start" and isinstance(refusal, CodexNativeItemRefusal):
+                    await refusal.audit(self)
                 raise refusal
         mid = self._next_id
         self._next_id += 1
@@ -1783,6 +1822,10 @@ class CodexAppServerClient:
                 ),
                 timeout=timeout,
             )
+        except CodexNativeItemRefusal as exc:
+            if method == "thread/start":
+                await exc.audit(self)
+            raise
         except CodexAppServerCancelled:
             self._pending.pop(mid, None)
             raise
@@ -2003,7 +2046,7 @@ class CodexAppServerClient:
                 raise self._closed_error or CodexAppServerConnectionClosed(
                     "codex app-server closed mid-turn"
                 )
-            bridge_error = msg.get("__bridge_error__")
+            bridge_error = self._thread_protocol_refusals.get(thread_id) or msg.get("__bridge_error__")
             if bridge_error is not None:
                 raise bridge_error
             yield msg

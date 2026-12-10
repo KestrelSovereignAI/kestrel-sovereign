@@ -88,7 +88,9 @@ from .codex_app_server import (
     CodexAppServerError,
     CodexAppServerFrameTooLarge,
     CodexAppServerTransportError,
+    CodexNativeItemRefusal,
     CodexProtocolRefusal,
+    codex_item_refusal,
 )
 from .codex_reasoning import (
     normalize_codex_reasoning_effort,
@@ -653,14 +655,6 @@ _KESTREL_DISPATCHED_TOOL_ITEM_TYPES = frozenset({
     "toolCall", "customToolCall",
 })
 
-# Only these item types are known to be passive. Every other item except a
-# Kestrel-dispatched dynamicToolCall fails the turn before UI projection.
-_PASSIVE_CODEX_ITEM_TYPES = frozenset({
-    "userMessage", "agentMessage", "reasoning", "plan",
-    "functionCallOutput", "contextCompaction",
-})
-
-
 # Codex thread/start sandbox + approval profile (#1965).
 # Constants so the same values feed both the params block AND the
 # thread fingerprint — without them as a single source of truth a
@@ -1025,6 +1019,7 @@ class CodexAdapter(LLMAdapter):
         self._model_catalog: List[Dict[str, Any]] = []
         self._live_model_rows: List[Dict[str, Any]] = []
         self._model_catalog_loaded = False
+        self._model_catalog_invalidated = False
         self._configured_codex_model: Optional[str] = None
         # session_id → (thread_id, fingerprint). The fingerprint guards
         # against silently reusing a thread whose initial config (model,
@@ -1371,6 +1366,9 @@ class CodexAdapter(LLMAdapter):
             isinstance(self._client, CodexAppServerClient)
             and self._client.replaceable_after_failed_startup
         ):
+            if self._client is not None:
+                self._model_catalog_invalidated = True
+                self._configured_codex_model = None
             self._client = CodexAppServerClient(require_chatgpt_account=True)
             if hasattr(self._client, "attach_audit_agent"):
                 self._client.attach_audit_agent(self._agent_for_audit)
@@ -1481,18 +1479,9 @@ class CodexAdapter(LLMAdapter):
 
     @staticmethod
     async def _validate_codex_item_type(app: CodexAppServerClient, item: dict) -> None:
-        item_type = item.get("type")
-        if item_type in _PASSIVE_CODEX_ITEM_TYPES or item_type == "dynamicToolCall":
-            return
-        error = CodexProtocolRefusal(
-            f"Codex emitted unreviewed provider-native item {item_type!r}; "
-            "failing openai:plan because its effects did not enter Kestrel's dispatcher."
-        )
-        logger.error("codex protocol refusal: %s", error)
-        await app._record_default_decline(
-            f"item/{item_type}", item, reason="unknown_native_item"
-        )
-        raise error
+        refusal = codex_item_refusal(item)
+        if refusal is not None:
+            raise refusal
 
     @staticmethod
     def _thread_fingerprint(
@@ -2872,8 +2861,7 @@ class CodexAdapter(LLMAdapter):
         """
         app = self._app_server()
         raise_if_cancelled(cancel_token)
-        await app.ensure_started()
-        catalog = await await_or_cancelled(self._refresh_codex_models(app), cancel_token)
+        catalog = await self._load_live_codex_models(app, cancel_token)
         raise_if_cancelled(cancel_token)
         instructions, input_messages, turn_developer_instructions = (
             _extract_instructions_and_input(
@@ -3447,6 +3435,11 @@ class CodexAdapter(LLMAdapter):
             )
             checkpoint_error = None
             try:
+                if isinstance(unwind_error, CodexNativeItemRefusal):
+                    try:
+                        await unwind_error.audit(app)
+                    except BaseException as audit_error:
+                        inline_terminal_errors.append(audit_error)
                 # These handlers already have physical reader-owned Tasks.
                 # Retiring them must not depend on admitting another collector
                 # Task, or an allocator refusal releases the mutex underneath
@@ -3796,8 +3789,17 @@ class CodexAdapter(LLMAdapter):
     async def list_models(self, client: Any = None) -> List[ModelInfo]:
         """Discover this account's current serveable models from app-server."""
         app = self._app_server()
-        await app.ensure_started()
-        return self._visible_codex_models(await self._refresh_codex_models(app))
+        return self._visible_codex_models(await self._load_live_codex_models(app))
+
+    async def _load_live_codex_models(
+        self, app: CodexAppServerClient, cancel_token: Optional[CancelToken] = None,
+    ) -> _CodexModelCatalog:
+        try:
+            await app.ensure_started()
+            return await await_or_cancelled(self._refresh_codex_models(app), cancel_token)
+        except (Exception, asyncio.CancelledError):
+            self._model_catalog_invalidated = True
+            raise
 
     def _visible_codex_models(self, catalog: Optional[_CodexModelCatalog] = None) -> List[ModelInfo]:
         from .model_metadata import ModelCategory
@@ -3843,6 +3845,7 @@ class CodexAdapter(LLMAdapter):
         self._model_catalog = catalog
         self._live_model_rows = rows
         self._model_catalog_loaded = True
+        self._model_catalog_invalidated = False
         return _CodexModelCatalog(rows=rows, models=catalog)
 
     def _read_codex_models_cache(self) -> List[Dict[str, Any]]:
@@ -3904,11 +3907,21 @@ class CodexAdapter(LLMAdapter):
 
     def current_auto_model(self) -> Optional[str]:
         """Best available model identity for synchronous context budgeting."""
+        if self.live_model_membership() == set():
+            return None
         return (
             self._codex_hinted_model()
             or self._configured_codex_model
             or self._codex_default_model()
         )
+
+    def live_model_membership(self) -> Optional[set[str]]:
+        """Return verified membership, empty if invalidated and None before discovery."""
+        if self._model_catalog_invalidated or (
+            isinstance(self._client, CodexAppServerClient) and not self._client._initialized
+        ):
+            return set()
+        return self._codex_serveable_slugs() if self._model_catalog_loaded else None
 
     def _model_supports_inline_system(self, model: Optional[str]) -> bool:
         """Whether an inline operator signal can ride this turn's model.

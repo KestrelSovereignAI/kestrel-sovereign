@@ -121,6 +121,8 @@ class ModelCatalogSnapshot:
     models: Optional[Tuple[ModelInfo, ...]]
     outcomes: Mapping[str, VendorDiscoveryOutcome]
     timestamp: float
+    # A partial refresh can retain rows for vendors it did not query.
+    covered_vendors: Optional[frozenset[str]] = None
 
     @property
     def discovery_failures(self) -> Dict[str, str]:
@@ -246,6 +248,8 @@ class SharedModelCache:
         self,
         models: List[ModelInfo],
         outcomes: Optional[Mapping[str, VendorDiscoveryOutcome]] = None,
+        *,
+        covered_vendors: Optional[frozenset[str]] = None,
     ) -> None:
         """Publish newly discovered models with the outcomes that produced them.
 
@@ -256,7 +260,7 @@ class SharedModelCache:
         require_execution_work()
         with self._lock:
             self._raise_refresh_control_locked()
-            self._publish(models, outcomes, time.time())
+            self._publish(models, outcomes, time.time(), covered_vendors=covered_vendors)
             logger.debug(
                 "Shared model cache updated: %d models (snapshot %d)",
                 len(models), self._version,
@@ -351,6 +355,8 @@ class SharedModelCache:
         models: Optional[List[ModelInfo]],
         outcomes: Optional[Mapping[str, VendorDiscoveryOutcome]],
         timestamp: float,
+        *,
+        covered_vendors: Optional[frozenset[str]] = None,
     ) -> None:
         """Replace the snapshot. The caller holds ``self._lock``."""
         self._version += 1
@@ -360,6 +366,7 @@ class SharedModelCache:
             models=None if models is None else tuple(models),
             outcomes=_settle_outcomes(outcomes, self._snapshot, self._version),
             timestamp=timestamp,
+            covered_vendors=covered_vendors,
         )
 
     def has_data(self) -> bool:

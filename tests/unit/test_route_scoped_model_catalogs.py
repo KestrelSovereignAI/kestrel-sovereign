@@ -45,7 +45,7 @@ class _Svc(ModelDiscoveryMixin):
         self._route_catalogs = dict(route_catalogs)
 
     async def discover_all_models(self, *, use_cache=True, featured_only=False,
-                                  category=None, providers=None):
+                                  category=None, providers=None, include_scoped_routes=True):
         # Stand in for the real discovery: return the vendor set filtered the
         # same way the real method would, and leave ``_route_catalogs`` as
         # pre-seeded by the test.
@@ -194,6 +194,73 @@ async def test_plan_auto_exposes_live_model_for_budgeting_without_pinning_it(tmp
     assert active["is_auto"] and active["model"] == "openai:plan/plan-window-test"
     assert token_counter.TokenCounter(active["model"]).get_context_limit() == 128000
     assert svc.providers[0]["model"] == "auto"
+    assert svc.get_active_model_id() == "plan-window-test"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_has_models", [False, True])
+async def test_warm_api_catalog_does_not_start_cold_plan_discovery(api_has_models):
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from kestrel_sovereign.llm.model_cache import VendorDiscoveryOutcome
+    from tests.utils.process_local_llm_service import process_local_service
+
+    api_rows = [_chat("api-ready")] if api_has_models else []
+    get_shared_model_cache().set(api_rows, outcomes={"openai": VendorDiscoveryOutcome.ok()})
+    api = MagicMock()
+    api.list_models = AsyncMock(return_value=api_rows)
+    plan = CodexAdapter()
+    plan.list_models = AsyncMock(return_value=[_chat("plan-only")])
+    svc = process_local_service([
+        {"name": "openai:api", "vendor": "openai", "route": "api",
+         "model": "auto", "adapter": api, "client": object()},
+        {"name": "openai:plan", "vendor": "openai", "route": "plan",
+         "model": "auto", "adapter": plan, "client": None},
+    ])
+    svc.reconcile_embedding_capabilities = AsyncMock()
+    svc.reconcile_decision_capabilities = AsyncMock()
+    assert [m.id for m in await svc.discover_models_for_route("openai", "api")] == [
+        m.id for m in api_rows
+    ]
+    plan.list_models.assert_not_awaited()
+    api.list_models.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_partial_plan_refresh_does_not_rejuvenate_stale_api_rows(tmp_path, monkeypatch):
+    from kestrel_sovereign.llm import model_catalog
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from tests.utils.process_local_llm_service import process_local_service
+
+    monkeypatch.setattr(
+        model_catalog, "_catalog_service",
+        model_catalog.ModelCatalogService(cache_path=tmp_path / "models.json"),
+    )
+    get_shared_model_cache().set_stale([_chat("stale-api")])
+    plan = CodexAdapter()
+    plan.list_models = AsyncMock(return_value=[_chat("plan-only")])
+    other = MagicMock()
+    other.list_models = AsyncMock(return_value=[_chat("other-current", "other")])
+    partial = process_local_service([
+        {"name": "openai:plan", "vendor": "openai", "route": "plan",
+         "model": "auto", "adapter": plan, "client": None},
+        {"name": "other:api", "vendor": "other", "route": "api",
+         "model": "auto", "adapter": other, "client": object()},
+    ])
+    partial.reconcile_embedding_capabilities = AsyncMock()
+    partial.reconcile_decision_capabilities = AsyncMock()
+    await partial.discover_all_models(use_cache=False)
+    assert "stale-api" in {m.id for m in get_shared_model_cache().get_any()}
+
+    api = MagicMock()
+    api.list_models = AsyncMock(return_value=[_chat("api-current")])
+    svc = process_local_service([{
+        "name": "openai:api", "vendor": "openai", "route": "api",
+        "model": "auto", "adapter": api, "client": object(),
+    }])
+    svc.reconcile_embedding_capabilities = AsyncMock()
+    svc.reconcile_decision_capabilities = AsyncMock()
+    assert [m.id for m in await svc.discover_models_for_route("openai", "api")] == ["api-current"]
+    assert svc.get_active_model_id() == "api-current"
 
 
 class TestUnderlyingProvider:

@@ -269,6 +269,8 @@ def resolve_active_model_selection(llm_service) -> Dict[str, Optional[str]]:
     """
     pref = llm_service.get_model_preference() or {}
     model_name = pref.get("model")
+    if model_name == "auto":
+        model_name = None
     vendor = pref.get("vendor")
     route = pref.get("route")
     # Auto = the operator never pinned a model; routing picks the default for
@@ -2859,9 +2861,11 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         catalogs = getattr(self, "_route_catalogs", None) or {}
         route_key = provider.get("name")
         if isinstance(adapter, CodexAdapter):
-            live_ids = adapter._codex_serveable_slugs()
-            if live_ids:
+            live_ids = adapter.live_model_membership()
+            if live_ids is not None:
                 return live_ids
+            if route_key in (getattr(self, "_route_discovery_failures", None) or {}):
+                return set()
             return {model.id for model in catalogs.get(route_key, ())}
         if route_key in catalogs:
             return {model.id for model in catalogs[route_key]}
@@ -3085,27 +3089,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             raise terminal
 
     def get_active_model_id(self) -> str:
-        """Get the resolved model ID currently in use.
-
-        Single source of truth for model identity. Used by TokenCounter,
-        ContextBuilder, TokenBudget, etc.
-
-        Resolution order:
-        1. Mandate preference (user selected via UI or !model-set)
-        2. First provider's resolved model
-        3. "auto" as last resort
-
-        Returns:
-            Model ID string (e.g., "Kimi-K2.5-...", "gpt-5-mini")
-        """
-        pref = self._mandate_preference
-        if pref.get("model") and pref["model"] != "auto":
-            return pref["model"]
-        if self.providers:
-            model = self.providers[0].get("model", "auto")
-            if model != "auto":
-                return model
-        return "auto"
+        """Return the bare ID from the canonical active model selection."""
+        return self.get_active_model_selection()["model_name"] or "auto"
 
     def get_active_model_selection(self) -> Dict[str, Optional[str]]:
         """Return canonical current-model metadata for UI, commands, and runtime.

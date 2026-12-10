@@ -528,7 +528,8 @@ class TestServerRequestHandlerRegistration:
         assert c._sent[-1]["error"]["code"] == -32601
 
     @pytest.mark.asyncio
-    async def test_protocol_refusal_fences_later_tool_callbacks(self):
+    @pytest.mark.parametrize("frame", ["request", "item/started", "item/completed"])
+    async def test_protocol_refusal_fences_later_tool_callbacks(self, frame):
         import asyncio
 
         c = self._client()
@@ -548,9 +549,14 @@ class TestServerRequestHandlerRegistration:
         }})
         try:
             await asyncio.wait_for(entered.wait(), 2)
-            c._dispatch({"id": 101, "method": "unknown/native", "params": {"threadId": "thread"}})
-            with pytest.raises(CodexAppServerError, match="unknown/native"):
-                await c._request_unguarded("turn/start", {"threadId": "thread"})
+            if frame == "request":
+                c._dispatch({"id": 101, "method": "unknown/native", "params": {"threadId": "thread"}})
+                with pytest.raises(CodexAppServerError, match="unknown/native"):
+                    await c._request_unguarded("turn/start", {"threadId": "thread"})
+            else:
+                c._dispatch({"method": frame, "params": {
+                    "threadId": "thread", "item": {"type": "unknownTool"},
+                }})
             c._dispatch({"id": 102, "method": "item/tool/call", "params": {
                 "threadId": "thread", "callId": "after-refusal",
             }})

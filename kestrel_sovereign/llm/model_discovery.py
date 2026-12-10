@@ -457,6 +457,8 @@ class ModelDiscoveryMixin:
         category: Optional[ModelCategory] = None,
         providers: Optional[List[str]] = None,
         stale_while_revalidate: bool = False,
+        *,
+        include_scoped_routes: bool = True,
     ) -> List[ModelInfo]:
         """
         Discover all available models from all configured providers.
@@ -487,6 +489,7 @@ class ModelDiscoveryMixin:
                 category=category,
                 providers=providers,
                 stale_while_revalidate=stale_while_revalidate,
+                include_scoped_routes=include_scoped_routes,
             )
 
     async def _discover_all_models(
@@ -497,6 +500,7 @@ class ModelDiscoveryMixin:
         category: Optional[ModelCategory],
         providers: Optional[List[str]],
         stale_while_revalidate: bool,
+        include_scoped_routes: bool,
     ) -> List[ModelInfo]:
         """:meth:`discover_all_models` within its discovery-call scope."""
         # Check shared process-wide cache
@@ -512,7 +516,11 @@ class ModelDiscoveryMixin:
         needs_openai_vendor_catalog = any(vendor == "openai" for vendor, _ in discovery_routes)
 
         def has_vendor_coverage(snapshot: ModelCatalogSnapshot) -> bool:
-            return not needs_openai_vendor_catalog or any(
+            if not needs_openai_vendor_catalog:
+                return True
+            if snapshot.covered_vendors is not None:
+                return "openai" in snapshot.covered_vendors
+            return "openai" in snapshot.outcomes or any(
                 model.provider == "openai" for model in snapshot.models or ()
             )
 
@@ -520,7 +528,8 @@ class ModelDiscoveryMixin:
             async def _return_cached(snapshot: ModelCatalogSnapshot) -> List[ModelInfo]:
                 logger.debug("Using shared model cache")
                 cached_models = list(snapshot.models)
-                await self._build_route_catalogs(only_missing=True)
+                if include_scoped_routes:
+                    await self._build_route_catalogs(only_missing=True)
                 # Resolve THIS instance's ``model="auto"`` routes against the
                 # cached models before returning. A route registered after the
                 # cache was populated (e.g. an OpenRouter bootstrap route minted
@@ -561,7 +570,7 @@ class ModelDiscoveryMixin:
                 # control, even when there are no availability amendments.
                 shared_cache.snapshot()
                 return self._filter_models(
-                    self._models_for_configured_routes(cached_models),
+                    self._models_for_configured_routes(cached_models, include_scoped_routes),
                     featured_only=featured_only,
                     category=category,
                     providers=providers,
@@ -582,12 +591,16 @@ class ModelDiscoveryMixin:
             stale = shared_cache.get_any() if stale_while_revalidate else None
             if stale is not None:
                 logger.debug("Serving stale model catalog while refreshing")
-                self._resolve_auto_providers(stale)
+                stale_snapshot = shared_cache.snapshot()
+                if stale_snapshot is not None and has_vendor_coverage(stale_snapshot):
+                    self._resolve_auto_providers(stale)
                 shared_cache.refresh_in_background(
-                    lambda: self.discover_all_models(use_cache=False)
+                    lambda: self.discover_all_models(
+                        use_cache=False, include_scoped_routes=include_scoped_routes,
+                    )
                 )
                 return self._filter_models(
-                    self._models_for_configured_routes(stale),
+                    self._models_for_configured_routes(stale, include_scoped_routes),
                     featured_only=featured_only,
                     category=category,
                     providers=providers,
@@ -693,7 +706,8 @@ class ModelDiscoveryMixin:
         register_discovered_limits(all_models)
 
         # Scoped model sets and outcomes belong to this service.
-        await self._build_route_catalogs()
+        if include_scoped_routes:
+            await self._build_route_catalogs()
 
         # Auto-resolve providers with model="auto" to the first discovered chat model
         self._resolve_auto_providers(all_models)
@@ -751,32 +765,35 @@ class ModelDiscoveryMixin:
         # outcomes that produced it are published as one snapshot (#3197).
         if not scoped_routes or pass_outcomes or all_models:
             catalog_models = all_models
+            covered = None
             if scoped_routes:
+                covered = frozenset(pass_outcomes.keys() | {model.provider for model in all_models})
                 previous = shared_cache.snapshot()
                 if previous is not None:
-                    covered = pass_outcomes.keys() | {model.provider for model in all_models}
                     catalog_models = [
                         *[model for model in previous.models or () if model.provider not in covered],
                         *all_models,
                     ]
                     for vendor in previous.discovery_failures.keys() - covered:
                         pass_outcomes[vendor] = VendorDiscoveryOutcome.not_attempted()
-            shared_cache.set(catalog_models, outcomes=pass_outcomes)
+            shared_cache.set(catalog_models, outcomes=pass_outcomes, covered_vendors=covered)
             catalog.write_cache(catalog_models)
 
         logger.info(f"Discovered {len(all_models)} models total")
 
         return self._filter_models(
-            self._models_for_configured_routes(all_models),
+            self._models_for_configured_routes(all_models, include_scoped_routes),
             featured_only=featured_only,
             category=category,
             providers=providers
         )
 
-    def _models_for_configured_routes(self, vendor_models: list[ModelInfo]) -> list[ModelInfo]:
+    def _models_for_configured_routes(
+        self, vendor_models: list[ModelInfo], include_scoped_routes: bool,
+    ) -> list[ModelInfo]:
         """Include the plan catalog in a plan-only service's local model list."""
         catalogs = getattr(self, "_route_catalogs", None) or {}
-        if "openai:plan" not in catalogs or any(
+        if not include_scoped_routes or "openai:plan" not in catalogs or any(
             route.get("vendor") == "openai" and route.get("name") != "openai:plan"
             for route in getattr(self, "providers", ())
         ):
@@ -898,6 +915,7 @@ class ModelDiscoveryMixin:
             models = await self.discover_all_models(
                 use_cache=use_cache,
                 providers=[vendor],
+                include_scoped_routes=route_key is None,
             )
         route_catalogs = getattr(self, "_route_catalogs", None) or {}
 
