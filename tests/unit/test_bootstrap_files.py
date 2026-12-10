@@ -16,6 +16,8 @@ from kestrel_sovereign.agent.context_builder import (
     DEFAULT_MAX_TOTAL_CHARS,
     truncate_bootstrap_content,
 )
+from kestrel_sovereign.features.bootstrap.loader import BootstrapLoader
+from kestrel_sovereign.features.contribution_runtime import FeatureContributionRuntimeError
 
 
 @pytest.fixture
@@ -144,6 +146,30 @@ class TestBootstrapFileLoading:
         builder = ContextBuilder(mock_storage, agent_data_path=str(tmp_agent_dir))
         loaded_names = list(builder._bootstrap_files.keys())
         assert loaded_names == BOOTSTRAP_FILE_ORDER
+
+
+def test_repaired_bootstrap_stays_rejected_when_audit_name_is_claimed(tmp_path):
+    tools = tmp_path / "TOOLS.md"
+    strategy = tmp_path / "STRATEGY.yaml"
+    strategy.write_text("index only\n")
+    tools.symlink_to(strategy)
+
+    def validate(names):
+        if "TOOLS.md" in names:
+            raise FeatureContributionRuntimeError("feature already claims TOOLS.md")
+
+    loader = BootstrapLoader(
+        agent_data_path=str(tmp_path),
+        file_order=["TOOLS.md", "IDENTITY.md"],
+        audit_name_validator=validate,
+    )
+    assert loader.file_order == ["IDENTITY.md"]
+    assert loader.rejected_names == {"TOOLS.md"}
+    tools.unlink()
+    tools.write_text("repaired guidance\n")
+    assert "TOOLS.md" not in loader.reload()
+    assert loader.file_order == ["IDENTITY.md"]
+    assert loader.rejected_names == {"TOOLS.md"}
 
 
 class TestBuildSystemPromptWithBootstrap:

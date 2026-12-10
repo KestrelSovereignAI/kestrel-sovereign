@@ -127,6 +127,7 @@ class DoctrineBundleNotAnchoredError(DoctrineBundleError):
 # update one place.
 PROP_BUNDLE_HASH = "doctrine_bundle_hash"
 PROP_BUNDLE_FILES = "doctrine_bundle_files"
+PROP_BUNDLE_INPUT_ROLES = "doctrine_bundle_input_roles"
 PROP_BUNDLE_ANCHORED_AT = "doctrine_bundle_anchored_at"
 PROP_BUNDLE_ANCHORED_PATHS = "doctrine_anchored_paths"
 PROP_BUNDLE_REANCHOR = "doctrine_bundle_reanchor"
@@ -215,12 +216,27 @@ def compute_doctrine_bundle_hash(
     )
 
 
+def doctrine_input_roles(
+    snapshot: DoctrineBundleSnapshot,
+    bootstrap_files: OrderedDict[str, str],
+) -> dict[str, List[str]]:
+    """Record which receipt entries came from checkout files and bootstrap."""
+    names = list(bootstrap_files)
+    if names and snapshot.files[-len(names):] != names:
+        raise DoctrineBundleError("Doctrine snapshot does not match loaded bootstrap inputs")
+    return {
+        "anchored_files": list(snapshot.files[:len(snapshot.files) - len(names)]),
+        "bootstrap_names": names,
+    }
+
+
 def compute_ratifiable_doctrine_bundle(
     *,
     project_root: Path,
     extra_paths: Optional[List[str]],
     bootstrap_files: OrderedDict[str, str],
     previously_anchored_files: Optional[List[str]] = None,
+    previous_input_roles: Optional[dict[str, List[str]]] = None,
     configured_bootstrap_names: Optional[List[str]] = None,
     intentionally_omitted_bootstrap_names: Optional[set[str]] = None,
     rejected_bootstrap_names: Optional[set[str]] = None,
@@ -244,15 +260,31 @@ def compute_ratifiable_doctrine_bundle(
         raise DoctrineBundleError("Previously anchored doctrine file list is unreadable")
     previous_list = previously_anchored_files or []
     previously_anchored = set(previous_list)
+    if previous_input_roles is not None:
+        if (
+            not isinstance(previous_input_roles, dict)
+            or set(previous_input_roles) != {"anchored_files", "bootstrap_names"}
+            or any(
+                not isinstance(previous_input_roles[key], list)
+                or any(not isinstance(value, str) for value in previous_input_roles[key])
+                for key in ("anchored_files", "bootstrap_names")
+            )
+            or previous_input_roles["anchored_files"]
+            + previous_input_roles["bootstrap_names"] != previous_list
+        ):
+            raise DoctrineBundleError("Previous doctrine input roles do not match the anchor receipt")
+        checkout_list = previous_input_roles["anchored_files"]
+    else:
+        checkout_list = previous_list
     # Receipt file order is defaults, configured extras, then bootstrap keys.
     # Consume the defaults that actually contributed: older receipts may be
     # partial, and a relative project root can record a checkout as AGENTS.md.
     cursor = 0
     previous_root = None
     for default in DEFAULT_ANCHORED_PATHS:
-        if cursor >= len(previous_list):
+        if cursor >= len(checkout_list):
             break
-        recorded = Path(previous_list[cursor])
+        recorded = Path(checkout_list[cursor])
         suffixes = [Path(default).parts]
         if default == HISTORICAL_CONSTITUTION_MIRROR_PATH:
             suffixes.append(Path(LEGACY_CONSTITUTION_MIRROR_PATH).parts)
@@ -272,20 +304,28 @@ def compute_ratifiable_doctrine_bundle(
         elif previous_root is None and default == HISTORICAL_CONSTITUTION_MIRROR_PATH:
             previous_root = recorded.parents[len(matched_suffix) - 1]
     for extra in extra_paths or []:
-        if cursor >= len(previous_list):
+        if cursor >= len(checkout_list):
             break
         rel = Path(extra)
         expected = rel if rel.is_absolute() else (
             previous_root / rel if previous_root is not None else None
         )
-        if expected is not None and Path(previous_list[cursor]) == expected:
+        if expected is not None and Path(checkout_list[cursor]) == expected:
             cursor += 1
-    prior_bootstrap = previous_list[cursor:]
+    if previous_input_roles is None and "AGENTS.md" in previous_list:
+        raise DoctrineBundleError(
+            "Legacy doctrine receipt has an ambiguous AGENTS.md source; "
+            "establish checkout versus bootstrap provenance before migrating the receipt"
+        )
+    prior_bootstrap = (
+        previous_input_roles["bootstrap_names"]
+        if previous_input_roles is not None else previous_list[cursor:]
+    )
     if (
         any(
             Path(recorded).parts[-4:]
             == Path(HISTORICAL_CONSTITUTION_MIRROR_PATH).parts
-            for recorded in previous_list
+            for recorded in checkout_list
         )
         and Path(paths[0]).parts[-3:]
         == Path(LEGACY_CONSTITUTION_MIRROR_PATH).parts
@@ -655,7 +695,22 @@ async def anchor_doctrine_bundle(
     )
 
     if existing == snapshot.hash:
-        # Already anchored to this exact bundle.
+        # A verified old receipt can safely acquire the source-role metadata
+        # needed to disambiguate a relative checkout AGENTS.md on later drift.
+        if (
+            PROP_BUNDLE_INPUT_ROLES not in agent_node.properties
+            and agent_node.properties.get(PROP_BUNDLE_FILES) == snapshot.files
+            and "AGENTS.md" not in snapshot.files
+        ):
+            agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(
+                snapshot, bootstrap_files
+            )
+            result = await agent.storage.compare_and_swap_node(
+                agent.agent_id, expected_properties, agent_node,
+                capability=acquire_control_plane_capability(),
+            )
+            if result != NodeSwapResult.SWAPPED:
+                raise DoctrineBundleError("Doctrine anchor snapshot changed; retry from current identity")
         logger.debug(f"Doctrine bundle already anchored: {snapshot.hash[:16]}...")
         return snapshot
 
@@ -669,6 +724,7 @@ async def anchor_doctrine_bundle(
 
     agent_node.properties[PROP_BUNDLE_HASH] = snapshot.hash
     agent_node.properties[PROP_BUNDLE_FILES] = list(snapshot.files)
+    agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(snapshot, bootstrap_files)
     agent_node.properties[PROP_BUNDLE_ANCHORED_AT] = datetime.now(
         timezone.utc
     ).isoformat()
@@ -779,6 +835,7 @@ async def reanchor_doctrine_bundle(
         project_root=project_root, extra_paths=extra_paths,
         bootstrap_files=bootstrap_files,
         previously_anchored_files=agent_node.properties.get(PROP_BUNDLE_FILES),
+        previous_input_roles=agent_node.properties.get(PROP_BUNDLE_INPUT_ROLES),
         configured_bootstrap_names=configured_bootstrap_names_for_reanchor(agent),
         intentionally_omitted_bootstrap_names=intentionally_omitted_bootstrap_names_for_reanchor(agent),
         rejected_bootstrap_names=rejected_bootstrap_names_for_reanchor(agent),
@@ -822,6 +879,8 @@ async def reanchor_doctrine_bundle(
             "anchor": {
                 "hash": old_hash,
                 "files": deepcopy(prior_files),
+                **({"input_roles": deepcopy(agent_node.properties[PROP_BUNDLE_INPUT_ROLES])}
+                   if PROP_BUNDLE_INPUT_ROLES in agent_node.properties else {}),
                 "anchored_at": agent_node.properties.get(PROP_BUNDLE_ANCHORED_AT),
             },
             "receipt": deepcopy(prior_receipt) if prior_receipt is not None else None,
@@ -831,6 +890,7 @@ async def reanchor_doctrine_bundle(
         agent_node.properties[PROP_BUNDLE_REANCHOR_HISTORY] = history
     agent_node.properties[PROP_BUNDLE_HASH] = snapshot.hash
     agent_node.properties[PROP_BUNDLE_FILES] = list(snapshot.files)
+    agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(snapshot, bootstrap_files)
     agent_node.properties[PROP_BUNDLE_ANCHORED_AT] = now
     agent_node.properties[PROP_BUNDLE_REANCHOR] = {
         "timestamp": now,

@@ -543,7 +543,7 @@ class CommandHandler:
         """
         from kestrel_sovereign.agent.doctrine_bundle import (
             DoctrineBundleError, PROP_BUNDLE_ANCHORED_PATHS,
-            PROP_BUNDLE_FILES, PROP_BUNDLE_HASH, compute_doctrine_bundle_for_receipt,
+            PROP_BUNDLE_FILES, PROP_BUNDLE_HASH, PROP_BUNDLE_INPUT_ROLES, compute_doctrine_bundle_for_receipt,
             compute_ratifiable_doctrine_bundle, configured_bootstrap_names_for_reanchor,
             intentionally_omitted_bootstrap_names_for_reanchor,
             rejected_bootstrap_names_for_reanchor,
@@ -575,6 +575,7 @@ class CommandHandler:
                 project_root=project_root, extra_paths=extra_paths,
                 bootstrap_files=bootstrap_files,
                 previously_anchored_files=node.properties.get(PROP_BUNDLE_FILES),
+                previous_input_roles=node.properties.get(PROP_BUNDLE_INPUT_ROLES),
                 configured_bootstrap_names=configured_bootstrap_names_for_reanchor(self.agent),
                 intentionally_omitted_bootstrap_names=intentionally_omitted_bootstrap_names_for_reanchor(self.agent),
                 rejected_bootstrap_names=rejected_bootstrap_names_for_reanchor(self.agent),

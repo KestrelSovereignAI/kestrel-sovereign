@@ -1874,6 +1874,7 @@ _STRUCTURAL_NODE_SHAPES: Dict[str, _StructuralNodeShape] = {
             "constitution_reanchor_history": _is_governance_receipt,
             "doctrine_bundle_hash": _is_hex_hash_or_none,
             "doctrine_bundle_files": _is_path_list_or_none,
+            "doctrine_bundle_input_roles": _is_governance_receipt,
             "doctrine_bundle_anchored_at": _is_iso_timestamp_or_none,
             "doctrine_bundle_reanchor": _is_governance_receipt,
             "doctrine_bundle_reanchor_history": _is_governance_receipt,

@@ -301,6 +301,7 @@ class ConstitutionMixin:
             PROP_BUNDLE_ANCHORED_AT,
             PROP_BUNDLE_FILES,
             PROP_BUNDLE_HASH,
+            PROP_BUNDLE_INPUT_ROLES,
         )
 
         existing = agent_node.properties.get(PROP_BUNDLE_HASH)
@@ -324,6 +325,7 @@ class ConstitutionMixin:
             from kestrel_sovereign.agent.doctrine_bundle import (
                 PROP_BUNDLE_ANCHORED_PATHS,
                 compute_doctrine_bundle_hash,
+                doctrine_input_roles,
                 resolve_anchored_paths,
             )
 
@@ -352,6 +354,9 @@ class ConstitutionMixin:
                     anchored_files=paths, bootstrap_files=bootstrap
                 )
                 agent_node.properties[PROP_BUNDLE_FILES] = list(snapshot.files)
+                agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(
+                    snapshot, bootstrap
+                )
         except Exception as control_error:
             from kestrel_sovereign.execution_custody import is_execution_control_error
 
