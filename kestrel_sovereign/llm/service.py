@@ -281,6 +281,12 @@ def resolve_active_model_selection(llm_service) -> Dict[str, Optional[str]]:
         vendor = vendor or first.get("vendor") or first.get("name")
         route = route or first.get("route")
         model_name = first.get("model")
+        if model_name in (None, "auto") and vendor == "openai" and route == "plan":
+            from .codex_adapter import CodexAdapter
+
+            adapter = first.get("adapter")
+            if isinstance(adapter, CodexAdapter):
+                model_name = adapter.current_auto_model()
 
     if not model_name:
         model_name = "auto"
@@ -2788,35 +2794,24 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         # shared vendor cache would permit e.g. ``gpt-5.5-pro`` on the plan
         # route (the #1933 skew). So we resolve the route-scoped verdict first.
         self._ensure_route_catalogs_sync()
-        route_catalogs = getattr(self, "_route_catalogs", None) or {}
-
         # First pass: route's own default, and route-scoped catalogs.
         scoped_missed = 0  # matched routes that are scoped, populated, and missed
         cold_plan_catalog = False
-        from .codex_adapter import CodexAdapter
 
         for provider in matching:
             route_key = provider.get("name")
-            adapter = provider.get("adapter")
-            if isinstance(adapter, CodexAdapter):
-                live_slugs = adapter._codex_serveable_slugs()
-                if live_slugs:
-                    if model in live_slugs:
-                        return
-                    scoped_missed += 1
-                    continue
+            scoped_models = self._scoped_catalog_model_ids(provider)
+            if scoped_models:
+                if model in scoped_models:
+                    return
+                scoped_missed += 1
+                continue
             if provider.get("model") == model:
                 return  # the route's own configured default is always serveable
-            if route_key in route_catalogs:
-                scoped = route_catalogs[route_key]
-                if not scoped:
-                    if route_key == "openai:plan":
-                        cold_plan_catalog = True
-                        scoped_missed += 1
-                        continue
-                    return  # empty/unbuilt route catalog → unknown, permit
-                if any(getattr(m, "id", None) == model for m in scoped):
-                    return  # served by this route's own scoped catalog
+            if scoped_models is not None:
+                if route_key != "openai:plan":
+                    return  # An unbuilt non-plan catalog is unknown.
+                cold_plan_catalog = True
                 scoped_missed += 1
 
         # If EVERY matched route is route-scoped with a populated catalog and
@@ -2855,6 +2850,22 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             f"Use list_models to discover valid vendor/route/model values."
         )
 
+    def _scoped_catalog_model_ids(self, provider: Dict[str, Any]) -> Optional[set[str]]:
+        """Return scoped membership, or None when the route uses the vendor catalog."""
+        from .codex_adapter import CodexAdapter
+
+        adapter = provider.get("adapter")
+        catalogs = getattr(self, "_route_catalogs", None) or {}
+        route_key = provider.get("name")
+        if isinstance(adapter, CodexAdapter):
+            live_ids = adapter._codex_serveable_slugs()
+            if live_ids:
+                return live_ids
+            return {model.id for model in catalogs.get(route_key, ())}
+        if route_key in catalogs:
+            return {model.id for model in catalogs[route_key]}
+        return None
+
     def _resolve_vendor_for_model(self, model: str) -> Optional[Any]:
         """Resolve which vendor serves a given model id from discovery.
 
@@ -2866,10 +2877,24 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
               hasn't populated yet).
         """
         from .model_cache import get_shared_model_cache
-        cache = get_shared_model_cache().get_any()
-        if not cache:
-            return None
-        vendors = sorted({m.provider for m in cache if m.id == model and m.provider})
+        cache = get_shared_model_cache().get_any() or ()
+        scoped_vendors, unscoped_vendors, matching_scoped_vendors = set(), set(), set()
+        for provider in getattr(self, "providers", ()) or ():
+            vendor = provider.get("vendor")
+            if not vendor:
+                continue
+            scoped_models = self._scoped_catalog_model_ids(provider)
+            if scoped_models is None:
+                unscoped_vendors.add(vendor)
+            else:
+                scoped_vendors.add(vendor)
+                if model in scoped_models:
+                    matching_scoped_vendors.add(vendor)
+        scoped_only = scoped_vendors - unscoped_vendors
+        vendors = sorted(matching_scoped_vendors | {
+            m.provider for m in cache
+            if m.id == model and m.provider and m.provider not in scoped_only
+        })
         if not vendors:
             return None
         if len(vendors) == 1:
@@ -4040,7 +4065,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                 self._verified_space_pins.pop(pin.name, None)
 
     def _model_available_for_route(self, provider: Dict[str, Any], model_id: str) -> bool:
-        """Return True iff the model is discoverable in this route's vendor catalog.
+        """Gate known mismatches in the route's own catalog or its vendor catalog.
 
         Uses the shared discovery cache. If discovery hasn't populated yet
         (cold-start before any list-models call), we permit the call rather
@@ -4052,6 +4077,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         """
         if not model_id:
             return True
+        scoped_models = self._scoped_catalog_model_ids(provider)
+        if scoped_models is not None:
+            return not scoped_models or model_id in scoped_models
         # Route's own configured default is always considered available.
         if provider.get("model") == model_id:
             return True

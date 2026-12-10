@@ -71,6 +71,27 @@ class TestBareModelResolution:
         assert pref["model"] == "claude-opus-4-7"
         assert pref["route"] is None
 
+    @pytest.mark.asyncio
+    async def test_bare_plan_model_uses_the_service_local_live_catalog(self):
+        from unittest.mock import AsyncMock
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
+        svc = _make_service()
+        adapter = CodexAdapter()
+        app = MagicMock(request=AsyncMock(return_value={"data": [{"model": "plan-only"}]}))
+        await adapter._refresh_codex_models(app)
+        plan = _route("openai:plan", "openai", "plan")
+        plan.update(adapter=adapter, model="auto")
+        svc.providers = [plan]
+        cache = _cached([_mk_model("api-only", "openai")])
+        with patch("kestrel_sovereign.llm.model_cache.get_shared_model_cache", return_value=cache), as_operator():
+            svc.set_model_preference("plan-only")
+            assert svc.get_model_preference() == {"vendor": "openai", "model": "plan-only", "route": None}
+            assert svc._model_available_for_route(plan, "plan-only")
+            assert not svc._model_available_for_route(plan, "api-only")
+            with pytest.raises(ValueError, match="catalog has no match"):
+                svc.set_model_preference("api-only")
+
     def test_ambiguous_bare_model_refuses_with_vendor_list(self):
         """A model id served by >1 vendor (e.g. openrouter mirrors) must refuse."""
         svc = _make_service()

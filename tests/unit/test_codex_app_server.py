@@ -143,62 +143,44 @@ class TestFeatureInventory:
             _parse_codex_features(output)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("stop", ["cancel", "stdout-limit", "stderr-limit"])
-    async def test_feature_inventory_reaps_bounded_probe(self, monkeypatch, stop):
-        from pathlib import Path
+    @pytest.mark.parametrize("stream", ["stdout", "stderr"])
+    async def test_feature_inventory_bounds_both_streams(self, tmp_path, stream):
         import asyncio
 
-        class Probe:
-            def __init__(self):
-                self.returncode = None
-                self.started = asyncio.Event()
-                self.released = asyncio.Event()
-                self.killed = False
-                self.communicate_calls = 0
-                self.stdout = self.stream("stdout")
-                self.stderr = self.stream("stderr")
+        binary = tmp_path / "probe"
+        redirect = " 1>&2" if stream == "stderr" else ""
+        binary.write_text(f"#!/bin/sh\ndd if=/dev/zero bs=65536 count=32{redirect} 2>/dev/null\n")
+        binary.chmod(0o755)
+        client = CodexAppServerClient(binary=str(binary))
+        with pytest.raises(CodexAppServerError, match="output limit"):
+            await asyncio.wait_for(client._read_codex_features(), 4)
 
-            def stream(self, name):
-                from types import SimpleNamespace
+    @pytest.mark.asyncio
+    async def test_feature_inventory_cancel_ignores_inherited_pipe_writers(self, tmp_path, monkeypatch):
+        import asyncio
 
-                async def readexactly(size):
-                    self.started.set()
-                    if stop == f"{name}-limit":
-                        return b"x" * size
-                    await self.released.wait()
-                    raise asyncio.IncompleteReadError(b"", size)
-
-                return SimpleNamespace(readexactly=readexactly)
-
-            async def communicate(self):
-                self.communicate_calls += 1
-                await self.released.wait()
-                return b"shell_tool stable false\n", b""
-
-            def kill(self):
-                self.killed = True
-                self.returncode = -9
-                self.released.set()
-
-        probe = Probe()
-
-        async def spawn(*_args, **kwargs):
-            probe_home = Path(kwargs["env"]["CODEX_HOME"])
-            assert probe_home.is_dir() and not list(probe_home.iterdir())
-            return probe
-
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-        client = CodexAppServerClient(binary="unused-offline-codex")
+        marker = tmp_path / "started"
+        monkeypatch.setenv("KESTREL_FEATURE_PROBE_TEST_MARKER", str(marker))
+        binary = tmp_path / "probe"
+        binary.write_text(
+            '#!/bin/sh\n[ -z "$(ls -A "$CODEX_HOME")" ] || exit 1\n'
+            'sleep 3 &\n: > "$KESTREL_FEATURE_PROBE_TEST_MARKER"\nwait\n'
+        )
+        binary.chmod(0o755)
+        client = CodexAppServerClient(binary=str(binary))
         task = asyncio.create_task(client._read_codex_features())
-        if stop == "cancel":
-            await asyncio.wait_for(probe.started.wait(), 2)
+        try:
+            async with asyncio.timeout(2):
+                while not marker.exists():
+                    await asyncio.sleep(0.01)
+            started = asyncio.get_running_loop().time()
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-        else:
-            with pytest.raises(CodexAppServerError, match="output limit"):
-                await asyncio.wait_for(task, 2)
-        assert probe.killed and probe.communicate_calls == 1
+            assert asyncio.get_running_loop().time() - started < 1
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 class TestPlanAccount:
@@ -522,7 +504,7 @@ class TestServerRequestHandlerRegistration:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("thread_id", ["new-thread", None])
-    async def test_unknown_request_fails_thread_start_without_affecting_live_turn(self, thread_id):
+    async def test_unknown_request_fails_all_plausible_owners(self, thread_id):
         import asyncio
 
         c = self._client()
@@ -537,8 +519,12 @@ class TestServerRequestHandlerRegistration:
             await asyncio.wait_for(request, 2)
         await asyncio.gather(*tuple(c._server_request_tasks))
         c._dispatch({"method": "turn/completed", "params": {"threadId": "other-thread"}})
-        events = [event async for event in c.iter_turn_events(active, thread_id="other-thread")]
-        assert [event["method"] for event in events] == ["turn/completed"]
+        events = c.iter_turn_events(active, thread_id="other-thread")
+        if thread_id is None:
+            with pytest.raises(CodexAppServerError, match="unknown/startup"):
+                await anext(events)
+        else:
+            assert [event["method"] async for event in events] == ["turn/completed"]
         assert c._sent[-1]["error"]["code"] == -32601
 
     @pytest.mark.asyncio

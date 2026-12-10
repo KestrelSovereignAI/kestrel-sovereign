@@ -275,6 +275,38 @@ def _extract_safe_user_config_defaults(toml_text: str) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
+class _CodexFeatureProbe(asyncio.SubprocessProtocol):
+    """Collect bounded output from the feature inventory subprocess."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.output = {1: bytearray(), 2: bytearray()}
+        self.complete: asyncio.Future[None] = loop.create_future()
+        self.closed = asyncio.Event()
+
+    def pipe_data_received(self, fd: int, data: bytes) -> None:
+        if self.complete.done():
+            return
+        output = self.output[fd]
+        if len(output) + len(data) > _FEATURE_PROBE_OUTPUT_LIMIT:
+            self.complete.set_exception(
+                CodexAppServerError("codex features list exceeded its output limit")
+            )
+        else:
+            output.extend(data)
+
+    def pipe_connection_lost(self, fd: int, exc: Exception | None) -> None:
+        if exc is not None and not self.complete.done():
+            self.complete.set_exception(exc)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        if not self.complete.done():
+            if exc is None:
+                self.complete.set_result(None)
+            else:
+                self.complete.set_exception(exc)
+        self.closed.set()
+
+
 class CodexAppServerClient:
     """One managed ``codex app-server`` process + JSON-RPC multiplexer."""
 
@@ -591,48 +623,35 @@ class CodexAppServerClient:
             return await self._read_codex_features_in_home(probe_home)
 
     async def _read_codex_features_in_home(self, probe_home: str) -> dict[str, str]:
+        loop = asyncio.get_running_loop()
+        probe = _CodexFeatureProbe(loop)
         try:
-            proc = await asyncio.create_subprocess_exec(
-                self._binary, "features", "list",
+            transport, _ = await loop.subprocess_exec(
+                lambda: probe, self._binary, "features", "list",
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env={**os.environ, "CODEX_HOME": probe_home},
             )
-            async def read_output(stream: asyncio.StreamReader) -> bytes:
-                try:
-                    await stream.readexactly(_FEATURE_PROBE_OUTPUT_LIMIT + 1)
-                except asyncio.IncompleteReadError as eof:
-                    return eof.partial
-                raise CodexAppServerError("codex features list exceeded its output limit")
-
-            readers = [asyncio.create_task(read_output(stream)) for stream in (proc.stdout, proc.stderr)]
             try:
                 async with asyncio.timeout(20):
-                    stdout, stderr = await asyncio.gather(*readers)
-                    await proc.wait()
-            except BaseException as exc:
-                if proc.returncode is None:
-                    try:
-                        proc.kill()
-                    except ProcessLookupError:
-                        pass
-                for reader in readers:
-                    reader.cancel()
-                await asyncio.gather(*readers, return_exceptions=True)
-                # After kill, only already buffered pipe data remains.
-                await proc.communicate()
-                if isinstance(exc, asyncio.TimeoutError):
-                    raise CodexAppServerError("codex features list timed out") from exc
-                raise
+                    await probe.complete
+            except TimeoutError as exc:
+                raise CodexAppServerError("codex features list timed out") from exc
+            finally:
+                # Close our pipe ends even when a wrapper's descendants
+                # inherited the other ends. The transport reaps the wrapper.
+                transport.close()
+                await probe.closed.wait()
         except OSError as exc:
             raise CodexAppServerError(f"codex features list could not start: {exc}") from exc
-        if proc.returncode != 0:
+        if transport.get_returncode() != 0:
             raise CodexAppServerError(
-                "codex features list failed or exceeded its output limit: "
-                f"exit={proc.returncode}; stderr={stderr[:200]!r}"
+                "codex features list failed: "
+                f"exit={transport.get_returncode()}; stderr={bytes(probe.output[2][:200])!r}"
             )
         try:
-            return _parse_codex_features(stdout.decode("utf-8"))
+            return _parse_codex_features(probe.output[1].decode("utf-8"))
         except UnicodeDecodeError as exc:
             raise CodexAppServerError("codex features list was not UTF-8") from exc
 
@@ -1407,15 +1426,14 @@ class CodexAppServerClient:
             if len(self._thread_protocol_refusals) > _MAX_DORMANT_PROTOCOL_REFUSALS:
                 self._server_request_failure = error
                 self._fail_all(error)
-        elif self._pending_thread_starts:
+        else:
+            if not self._pending_thread_starts and not self._turn_sinks:
+                self._unbound_protocol_refusal = error
             for request_id in self._pending_thread_starts:
                 self._pending_thread_starts[request_id] = error
-        elif self._turn_sinks:
             for key, sink in self._turn_sinks.items():
                 self._thread_protocol_refusals[key] = error
                 sink.put_nowait({"__bridge_error__": error})
-        else:
-            self._unbound_protocol_refusal = error
         return error
 
     async def _handle_server_request(

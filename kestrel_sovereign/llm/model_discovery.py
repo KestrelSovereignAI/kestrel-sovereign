@@ -773,7 +773,7 @@ class ModelDiscoveryMixin:
             return vendor_models
         return [
             *[model for model in vendor_models if model.provider != "openai"],
-            *catalogs["openai:plan"],
+            *get_catalog_service().enrich_models(list(catalogs["openai:plan"])),
         ]
 
     @staticmethod

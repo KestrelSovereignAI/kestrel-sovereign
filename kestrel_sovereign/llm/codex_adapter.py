@@ -1025,6 +1025,7 @@ class CodexAdapter(LLMAdapter):
         self._model_catalog: List[Dict[str, Any]] = []
         self._live_model_rows: List[Dict[str, Any]] = []
         self._model_catalog_loaded = False
+        self._configured_codex_model: Optional[str] = None
         # session_id → (thread_id, fingerprint). The fingerprint guards
         # against silently reusing a thread whose initial config (model,
         # system prompt, tool set) no longer matches what the caller is
@@ -1449,6 +1450,7 @@ class CodexAdapter(LLMAdapter):
             raise CodexAppServerError(
                 "Codex config model must be a string before starting a turn."
             )
+        self._configured_codex_model = configured_model
 
         model_param = (
             self._effective_model_param(model, catalog) or self._codex_hinted_model(catalog)
@@ -3899,6 +3901,14 @@ class CodexAdapter(LLMAdapter):
             self._visible_codex_models(catalog), self._selection_hints,
         )
         return match.id if match else None
+
+    def current_auto_model(self) -> Optional[str]:
+        """Best available model identity for synchronous context budgeting."""
+        return (
+            self._codex_hinted_model()
+            or self._configured_codex_model
+            or self._codex_default_model()
+        )
 
     def _model_supports_inline_system(self, model: Optional[str]) -> bool:
         """Whether an inline operator signal can ride this turn's model.

@@ -136,6 +136,60 @@ async def test_plan_only_discovery_cannot_seed_another_services_api_catalog(tmp_
     assert api.providers[0]["model"] == "api-only"
 
 
+@pytest.mark.asyncio
+async def test_plan_only_general_catalog_applies_catalog_visibility(tmp_path, monkeypatch):
+    from kestrel_sovereign.llm import model_catalog
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from tests.utils.process_local_llm_service import process_local_service
+
+    config = tmp_path / "catalog.toml"
+    config.write_text('[hidden]\nopenai = ["plan-hidden"]\n[featured]\nopenai = ["plan-visible"]\n')
+    monkeypatch.setattr(
+        model_catalog, "_catalog_service",
+        model_catalog.ModelCatalogService(config_path=config, cache_path=tmp_path / "models.json"),
+    )
+    adapter = CodexAdapter()
+    adapter.list_models = AsyncMock(return_value=[_chat("plan-hidden"), _chat("plan-visible")])
+    svc = process_local_service([{
+        "name": "openai:plan", "vendor": "openai", "route": "plan",
+        "model": "auto", "adapter": adapter, "client": None,
+    }])
+    svc.reconcile_embedding_capabilities = AsyncMock()
+    svc.reconcile_decision_capabilities = AsyncMock()
+    for use_cache in (False, True):
+        models = await svc.discover_all_models(use_cache=use_cache, featured_only=True)
+        assert [model.id for model in models] == ["plan-visible"]
+    assert [model.id for model in await svc.discover_all_models()] == ["plan-visible"]
+
+
+@pytest.mark.asyncio
+async def test_plan_auto_exposes_live_model_for_budgeting_without_pinning_it(tmp_path, monkeypatch):
+    from kestrel_sovereign.agent.token_counter import TokenCounter
+    from kestrel_sovereign.llm import model_catalog
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from tests.utils.process_local_llm_service import process_local_service
+
+    config = tmp_path / "catalog.toml"
+    config.write_text("[context_limits_override]\nplan-window-test = 128000\n")
+    monkeypatch.setattr(
+        model_catalog, "_catalog_service",
+        model_catalog.ModelCatalogService(config_path=config, cache_path=tmp_path / "models.json"),
+    )
+    adapter = CodexAdapter()
+    app = MagicMock(request=AsyncMock(return_value={
+        "data": [{"model": "plan-window-test", "isDefault": True}],
+    }))
+    await adapter._refresh_codex_models(app)
+    svc = process_local_service([{
+        "name": "openai:plan", "vendor": "openai", "route": "plan",
+        "model": "auto", "adapter": adapter, "client": None,
+    }])
+    active = svc.get_active_model_selection()
+    assert active["is_auto"] and active["model"] == "openai:plan/plan-window-test"
+    assert TokenCounter(active["model"]).get_context_limit() == 128000
+    assert svc.providers[0]["model"] == "auto"
+
+
 class TestUnderlyingProvider:
     def test_openrouter_populates_underlying_provider(self):
         m = ModelInfo(
