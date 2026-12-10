@@ -1669,6 +1669,9 @@ class StreamingMixin:
         resolved_context = resolve_turn_invocation_context(
             self.llm_service, invocation_context, session_id
         )
+        budgeted_plan_model = getattr(context_result, "budgeted_plan_model", None)
+        if isinstance(resolved_context, LLMInvocationContext) and isinstance(budgeted_plan_model, str):
+            resolved_context = replace(resolved_context, budgeted_plan_model=budgeted_plan_model)
 
         # #2674 finding 2: ``audit_hook_snapshot`` was captured at the TOP of
         # this method — BEFORE USER_PROMPT_SUBMIT — so a USER_PROMPT hook that

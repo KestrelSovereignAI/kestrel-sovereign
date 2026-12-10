@@ -570,6 +570,32 @@ def test_current_and_set_model_endpoints_share_runtime_preference_contract():
         _restore_app(app, original)
 
 
+def test_set_model_endpoint_refreshes_an_explicit_plan_pin_before_saving():
+    service = MagicMock()
+    service.prepare_explicit_plan_pin = AsyncMock()
+    service.get_model_preference.return_value = {
+        "vendor": "openai", "model": "gpt-6.2-sol", "route": "plan",
+    }
+
+    def save(*args):
+        service.prepare_explicit_plan_pin.assert_awaited_once_with("gpt-6.2-sol")
+
+    service.set_model_preference.side_effect = save
+    app, original = _prepare_app(MagicMock(llm_service=service))
+    try:
+        with patch.dict("os.environ", {"KESTREL_API_KEY": "test-key"}):
+            with TestClient(app) as client:
+                response = client.post(
+                    "/api/model/set", json={"model": "openai:plan/gpt-6.2-sol"},
+                    headers=_api_headers(),
+                )
+        assert response.status_code == 200
+        assert response.json()["full_model"] == "openai:plan/gpt-6.2-sol"
+        service.set_model_preference.assert_called_once_with("gpt-6.2-sol", "openai", "plan")
+    finally:
+        _restore_app(app, original)
+
+
 def test_embedding_settings_endpoints_round_trip_and_expose_dims():
     """#2263 — GET reports the resolved embedding state (incl. dim fields);
     POST sets/clears the embedding_route and echoes the updated settings."""

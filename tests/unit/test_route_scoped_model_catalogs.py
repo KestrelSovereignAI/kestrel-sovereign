@@ -172,7 +172,7 @@ async def test_plan_only_general_catalog_applies_catalog_visibility(tmp_path, mo
 
 @pytest.mark.asyncio
 async def test_plan_auto_exposes_live_model_for_budgeting_without_pinning_it(tmp_path, monkeypatch):
-    from kestrel_sovereign.agent.context_manager import ContextManager
+    from kestrel_sovereign.agent.context_manager import ContextManager, ContextResult
     from kestrel_sovereign.agent import token_counter
     from kestrel_sovereign.llm import model_catalog
     from kestrel_sovereign.llm.codex_adapter import CodexAdapter
@@ -183,10 +183,16 @@ async def test_plan_auto_exposes_live_model_for_budgeting_without_pinning_it(tmp
     catalog = model_catalog.ModelCatalogService(config_path=config, cache_path=tmp_path / "models.json")
     monkeypatch.setattr(token_counter, "_catalog_service", catalog)
     adapter = CodexAdapter()
+    configured = "plan-window-test"
+
     async def request(method, params, *, timeout):
         if method == "config/read":
-            return {"config": {"model": "plan-window-test"}}
-        return {"data": [{"model": "unconfigured-default", "isDefault": True}, {"model": "plan-window-test"}]}
+            return {"config": {"model": configured}}
+        return {"data": [
+            {"model": "unconfigured-default", "isDefault": True},
+            {"model": "plan-window-test"},
+            {"model": "later-plan"},
+        ]}
     adapter._client = MagicMock(ensure_started=AsyncMock(), request=request)
     svc = process_local_service([{
         "name": "openai:plan", "vendor": "openai", "route": "plan",
@@ -196,17 +202,24 @@ async def test_plan_auto_exposes_live_model_for_budgeting_without_pinning_it(tmp
     manager._llm_service = svc
 
     async def plan(**_kwargs):
-        assert manager.model == "openai:plan/plan-window-test"
+        assert manager.model == f"openai:plan/{configured}"
 
     manager.build_context_plan = AsyncMock(side_effect=plan)
-    manager._commit_and_render_plan = AsyncMock()
+    manager._commit_and_render_plan = AsyncMock(side_effect=lambda _: ContextResult("", [], 0, {}))
     assert manager.model == "openai:plan/auto"
-    await manager.build_context(query="hi", constitution="test", prepare_automatic_plan=True)
+    first_turn = await manager.build_context(query="hi", constitution="test", prepare_automatic_plan=True)
     active = svc.get_active_model_selection()
     assert active["is_auto"] and active["model"] == "openai:plan/plan-window-test"
     assert token_counter.TokenCounter(active["model"]).get_context_limit() == 128000
     assert svc.providers[0]["model"] == "auto"
     assert svc.get_active_model_id() == "plan-window-test"
+    configured = "later-plan"
+    next_turn = await manager.build_context(query="hi", constitution="test", prepare_automatic_plan=True)
+    assert next_turn.budgeted_plan_model == "later-plan"
+    assert svc.get_active_model_id() == "later-plan"
+    assert svc._resolve_concrete_model(
+        None, svc.providers[0], budgeted_plan_model=first_turn.budgeted_plan_model,
+    ) == "plan-window-test"
 
 
 @pytest.mark.asyncio

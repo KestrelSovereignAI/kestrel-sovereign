@@ -106,6 +106,32 @@ class TestOpenAIPlanListModels:
             await adapter.list_models()
 
     @pytest.mark.asyncio
+    async def test_new_model_is_not_published_until_config_validation_finishes(self):
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+
+        adapter = CodexAdapter()
+        reached_config, complete_config = asyncio.Event(), asyncio.Event()
+
+        async def request(method, *_args, **_kwargs):
+            if method == "config/read":
+                reached_config.set()
+                await complete_config.wait()
+                raise CodexAppServerError("config validation failed")
+            return {"data": [{"model": "unverified-model"}]}
+
+        adapter._client = MagicMock(ensure_started=AsyncMock(), request=request)
+        listing = asyncio.create_task(adapter.list_models())
+        try:
+            await asyncio.wait_for(reached_config.wait(), 2)
+            assert "unverified-model" not in (adapter.live_model_membership() or ())
+        finally:
+            complete_config.set()
+            with pytest.raises(CodexAppServerError, match="config validation failed"):
+                await listing
+        assert adapter.live_model_membership() == set()
+
+    @pytest.mark.asyncio
     async def test_turn_refreshes_catalog_before_model_selection(self):
         adapter = _adapter_with(_TEXT_TURN)
         await adapter.get_response(

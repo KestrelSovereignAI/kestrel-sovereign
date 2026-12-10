@@ -14,6 +14,7 @@ from kestrel_sdk.tools.result import ToolResultStatus
 from kestrel_sovereign.features.model.feature import ModelAgent
 from kestrel_sovereign.llm.model_cache import get_shared_model_cache
 from kestrel_sovereign.llm.model_metadata import ModelInfo
+from kestrel_sovereign.llm.service import LLMService
 
 
 class TestModelSetOpenRouter:
@@ -43,6 +44,8 @@ class TestModelSetOpenRouter:
     async def test_model_set_warms_only_the_requested_plan_route(self):
         feature, llm_service = await self._feature()
         llm_service.providers = [{"name": "openai:api"}, {"name": "openai:plan"}]
+        llm_service.prepare_explicit_plan_pin = LLMService.prepare_explicit_plan_pin.__get__(llm_service)
+        llm_service._filter_providers_by_selector = LLMService._filter_providers_by_selector
         llm_service.discover_models_for_route = AsyncMock(return_value=[
             ModelInfo(id="gpt-6.2-sol", provider="openai", display_name="GPT-6.2 Sol"),
         ])
@@ -60,6 +63,7 @@ class TestModelSetOpenRouter:
     async def test_refused_plan_switch_does_not_start_discovery(self):
         feature, llm_service = await self._feature()
         llm_service.providers = [{"name": "openai:plan"}]
+        llm_service.prepare_explicit_plan_pin = LLMService.prepare_explicit_plan_pin.__get__(llm_service)
         llm_service.resolve_model_preference.side_effect = ValueError("plan route denied")
         llm_service.discover_models_for_route = AsyncMock()
 

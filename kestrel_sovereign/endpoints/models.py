@@ -2337,12 +2337,16 @@ async def set_current_model(request: Request):
             # waits for this selection to be persisted (#3554).
             async with agent.llm_service.mandate_change():
                 with override_writer(provenance):
+                    if vendor == "openai" and route == "plan":
+                        await agent.llm_service.prepare_explicit_plan_pin(model_name)
                     agent.llm_service.set_model_preference(model_name, vendor, route)
                 # Re-read the selection so the response reflects any vendor
                 # auto-resolution that happened inside set_model_preference.
                 pref = agent.llm_service.get_model_preference()
         except ProviderPolicyRefusal as refusal:
             raise HTTPException(status_code=403, detail=str(refusal))
+        except CodexChatGPTAccountRequired as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as ve:
             # set_model_preference raises ValueError for bare models that
             # can't be auto-resolved (unknown or ambiguous). Surface the

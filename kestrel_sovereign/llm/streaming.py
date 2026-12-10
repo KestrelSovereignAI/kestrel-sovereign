@@ -1648,7 +1648,10 @@ class StreamingMixin:
             try:
                 provider_name = provider["name"]
                 last_provider_name = provider_name
-                model_to_use = self._resolve_concrete_model(target_model, provider)
+                model_to_use = self._resolve_concrete_model(
+                    target_model, provider,
+                    budgeted_plan_model=getattr(invocation_context, "budgeted_plan_model", None),
+                )
 
                 logger.info(f"Attempting streaming from {provider_name} with {model_to_use}")
                 messages = messages_for(provider["adapter"], user_prompt=user_prompt, system_prompt=system_prompt)
@@ -1980,7 +1983,10 @@ class StreamingMixin:
             try:
                 last_provider_name = provider["name"]
                 adapter = provider["adapter"]
-                model = self._resolve_concrete_model(target_model, provider)
+                model = self._resolve_concrete_model(
+                    target_model, provider,
+                    budgeted_plan_model=getattr(invocation_context, "budgeted_plan_model", None),
+                )
 
                 if callable(getattr(adapter, "get_streaming_response", None)) or (
                     self._adapter_has_usage_stream(adapter)
@@ -2347,7 +2353,10 @@ class StreamingMixin:
             route_emitted = False
             try:
                 adapter = provider["adapter"]
-                model = self._resolve_concrete_model(target_model, provider)
+                model = self._resolve_concrete_model(
+                    target_model, provider,
+                    budgeted_plan_model=getattr(invocation_context, "budgeted_plan_model", None),
+                )
                 provider_name = provider["name"]
 
                 logger.info(f"Attempting streaming with tools from {provider_name} with {model}")

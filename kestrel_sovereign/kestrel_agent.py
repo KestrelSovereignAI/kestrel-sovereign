@@ -9294,6 +9294,9 @@ Expected Duration: {expected_duration}
             resolved_context = resolve_turn_invocation_context(
                 self.llm_service, invocation_context, session_id
             )
+            budgeted_plan_model = getattr(context_result, "budgeted_plan_model", None)
+            if isinstance(resolved_context, LLMInvocationContext) and isinstance(budgeted_plan_model, str):
+                resolved_context = _replace_dataclass(resolved_context, budgeted_plan_model=budgeted_plan_model)
             # #2674 finding 3: under an enforcing (fail-closed) POST_RESPONSE audit
             # the assistant prose is withheld pending the verdict, so the main
             # provider call's raw prompt/response must not land in durable llm_calls

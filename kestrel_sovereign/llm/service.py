@@ -2655,6 +2655,12 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         if self._preference_persistence_callback:
             self._schedule_preference_persistence(model, vendor, route)
 
+    async def prepare_explicit_plan_pin(self, model: str) -> None:
+        """Authorize a requested Plan pin before refreshing its live catalog."""
+        self.resolve_model_preference(model, "openai", "plan", validate=False)
+        if self._filter_providers_by_selector(self.providers, "openai:plan"):
+            await self.discover_models_for_route("openai", "plan")
+
     def resolve_model_preference(
         self,
         model: str,
@@ -3106,18 +3112,22 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         return resolve_active_model_selection(self)
 
     @execution_work_operation
-    async def prepare_automatic_plan_context(self) -> None:
+    async def prepare_automatic_plan_context(self) -> Optional[str]:
         """Resolve the active automatic Plan model before context budgeting."""
-        if self.get_active_model_selection()["model"] != "openai:plan/auto":
-            return
-        if not self._filter_providers_by_selector(self._available_providers(), "openai:plan"):
-            return
+        selection = self.get_active_model_selection()
+        if not (selection["is_auto"] and selection["vendor"] == "openai" and selection["route"] == "plan"):
+            return None
+        plan_routes = self._filter_providers_by_selector(self._available_providers(), "openai:plan")
+        if not plan_routes or plan_routes[0].get("model") not in (None, "auto"):
+            return None
         try:
             await self.discover_models_for_route("openai", "plan")
         except Exception as exc:
             if is_execution_control_error(exc) or is_tool_execution_terminal_error(exc):
                 raise
             logger.warning("Could not resolve the automatic Plan model for context budgeting: %s", exc)
+            return None
+        return plan_routes[0]["adapter"].current_auto_model()
 
     def effective_request_timeout(
         self,
@@ -5403,6 +5413,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         self,
         target_model: Optional[str],
         provider: Dict[str, Any],
+        *,
+        budgeted_plan_model: Optional[str] = None,
     ) -> str:
         """Resolve the concrete model id to send to a provider client.
 
@@ -5427,7 +5439,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         from .codex_adapter import CodexAdapter
 
         if isinstance(provider.get("adapter"), CodexAdapter):
-            return "auto"
+            return budgeted_plan_model or "auto"
         # Route-scoped routes (e.g. codex/openai:plan) own their serveable
         # catalog and must NEVER fall back to the vendor discovery cache —
         # that cache can hold API-only models the route can't serve (e.g.
@@ -5573,7 +5585,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         if target_model and target_model != "auto" and not skip_catalog:
             if not self._model_available_for_route(provider, target_model):
                 raise self._catalog_rejection(provider, target_model)
-        model_to_use = self._resolve_concrete_model(target_model, provider)
+        model_to_use = self._resolve_concrete_model(
+            target_model, provider, budgeted_plan_model=invocation_context.budgeted_plan_model,
+        )
 
         frozen_context = (
             invocation_context
@@ -7092,7 +7106,9 @@ No other text or formatting.
                 # (#1408): a route whose discovery failed or timed out (#3646)
                 # raises ModelNotAvailableForRoute here and the chain moves
                 # on, instead of sending the literal "auto" to the route.
-                model = self._resolve_concrete_model(target_model, provider)
+                model = self._resolve_concrete_model(
+                    target_model, provider, budgeted_plan_model=invocation_context.budgeted_plan_model,
+                )
                 logger.info(f"Attempting provider: {provider['name']} with model: {model}")
                 response = await self._run_provider_attempt(
                     provider["adapter"].get_response(

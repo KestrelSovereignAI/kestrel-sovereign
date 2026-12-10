@@ -2906,6 +2906,7 @@ class CodexAdapter(LLMAdapter):
                 "generate_with_messages / stream_with_tool_detection."
             )
         turn_settings = await self._resolve_codex_turn_settings(app, model, catalog)
+        self._publish_codex_models(catalog)
         instructions = self.contribute_system_prompt(
             turn_settings.selected_model or model, instructions,
         )
@@ -3808,6 +3809,7 @@ class CodexAdapter(LLMAdapter):
         catalog = await self._load_live_codex_models(app)
         try:
             await self._read_effective_codex_config(app, self._resolve_thread_cwd())
+            self._publish_codex_models(catalog)
         except (Exception, asyncio.CancelledError):
             self._model_catalog_invalidated = True
             raise
@@ -3829,7 +3831,7 @@ class CodexAdapter(LLMAdapter):
     ) -> _CodexModelCatalog:
         try:
             await app.ensure_started()
-            return await await_or_cancelled(self._refresh_codex_models(app), cancel_token)
+            return await await_or_cancelled(self._read_codex_models(app), cancel_token)
         except (Exception, asyncio.CancelledError):
             self._model_catalog_invalidated = True
             raise
@@ -3861,6 +3863,11 @@ class CodexAdapter(LLMAdapter):
         return out
 
     async def _refresh_codex_models(self, app: CodexAppServerClient) -> _CodexModelCatalog:
+        catalog = await self._read_codex_models(app)
+        self._publish_codex_models(catalog)
+        return catalog
+
+    async def _read_codex_models(self, app: CodexAppServerClient) -> _CodexModelCatalog:
         rows = await read_codex_model_list(app)
         if not rows:
             raise CodexAppServerError("model/list returned no models for openai:plan")
@@ -3875,11 +3882,16 @@ class CodexAdapter(LLMAdapter):
                 "visibility": "hide" if row.get("hidden") else "list",
                 "priority": row.get("priority"),
             })
-        self._model_catalog = catalog
-        self._live_model_rows = rows
+        return _CodexModelCatalog(rows=rows, models=catalog)
+
+    def _publish_codex_models(self, catalog: _CodexModelCatalog) -> None:
+        from .model_cache import get_shared_model_cache
+
+        get_shared_model_cache().snapshot()
+        self._model_catalog = catalog.models
+        self._live_model_rows = catalog.rows
         self._model_catalog_loaded = True
         self._model_catalog_invalidated = False
-        return _CodexModelCatalog(rows=rows, models=catalog)
 
     def _read_codex_models_cache(self) -> List[Dict[str, Any]]:
         """Current process's model snapshot (legacy accessor for callers)."""

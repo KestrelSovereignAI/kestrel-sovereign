@@ -211,6 +211,12 @@ class ContextResult:
     # persistence uses it to make later fact erasure retract only artifacts
     # that actually depended on the assertion.
     semantic_recall_dependencies: Tuple[Tuple[str, str], ...] = ()
+    budgeted_plan_model: Optional[str] = None
+
+
+_PLAN_MODEL_FOR_BUDGET: ContextVar[Optional[str]] = ContextVar(
+    "kestrel_plan_model_for_budget", default=None,
+)
 
 
 class ContextManager:
@@ -385,6 +391,9 @@ class ContextManager:
         id, so callers that registered context limits under the bare
         model id continue to work.
         """
+        budgeted_plan_model = _PLAN_MODEL_FOR_BUDGET.get()
+        if budgeted_plan_model:
+            return f"openai:plan/{budgeted_plan_model}"
         if self._llm_service:
             if hasattr(self._llm_service, "get_active_model_selection"):
                 try:
@@ -441,29 +450,36 @@ class ContextManager:
     ) -> ContextResult:
         """Plan, commit, and render the production context for one turn."""
 
+        budgeted_plan_model = None
         if prepare_automatic_plan:
             prepare = getattr(self._llm_service, "prepare_automatic_plan_context", None)
             if inspect.iscoroutinefunction(prepare):
-                await prepare()
+                budgeted_plan_model = await prepare()
 
-        plan = await self.build_context_plan(
-            query=query,
-            constitution=constitution,
-            include_briefing=include_briefing,
-            include_memories=include_memories,
-            include_rag=include_rag,
-            privacy_mode=privacy_mode,
-            emotional_context=emotional_context,
-            conversation_history=conversation_history,
-            reflection_guidance=reflection_guidance,
-            system_prompt_addendum=system_prompt_addendum,
-            system_prompt_budget_bytes=system_prompt_budget_bytes,
-            anchored_doctrine=anchored_doctrine,
-            tools=tools,
-            mode=ContextBuildMode.LIVE,
-            session_id=session_id,
-        )
-        return await self._commit_and_render_plan(plan)
+        token = _PLAN_MODEL_FOR_BUDGET.set(budgeted_plan_model)
+        try:
+            plan = await self.build_context_plan(
+                query=query,
+                constitution=constitution,
+                include_briefing=include_briefing,
+                include_memories=include_memories,
+                include_rag=include_rag,
+                privacy_mode=privacy_mode,
+                emotional_context=emotional_context,
+                conversation_history=conversation_history,
+                reflection_guidance=reflection_guidance,
+                system_prompt_addendum=system_prompt_addendum,
+                system_prompt_budget_bytes=system_prompt_budget_bytes,
+                anchored_doctrine=anchored_doctrine,
+                tools=tools,
+                mode=ContextBuildMode.LIVE,
+                session_id=session_id,
+            )
+            result = await self._commit_and_render_plan(plan)
+            result.budgeted_plan_model = budgeted_plan_model
+            return result
+        finally:
+            _PLAN_MODEL_FOR_BUDGET.reset(token)
 
     async def build_context_plan(
         self,

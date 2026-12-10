@@ -609,9 +609,7 @@ class ModelAgent(Feature):
             provenance = tool_write_provenance("set_model")
             with override_writer(provenance):
                 if vendor == "openai" and route == "plan":
-                    self.llm_service.resolve_model_preference(model_name, vendor, route, validate=False)
-                    if any(p.get("name") == "openai:plan" for p in self.llm_service.providers):
-                        await self.llm_service.discover_models_for_route(vendor, route)
+                    await self.llm_service.prepare_explicit_plan_pin(model_name)
                 self.llm_service.resolve_model_preference(model_name, vendor, route)
 
             # Record agent consent before applying the change

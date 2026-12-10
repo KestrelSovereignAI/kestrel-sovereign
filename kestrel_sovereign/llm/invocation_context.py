@@ -45,6 +45,7 @@ class LLMInvocationContext:
     user_id: Optional[str] = None
     correlation_id: Optional[str] = None
     redact_content: bool = False
+    budgeted_plan_model: Optional[str] = None
 
 
 _EMPTY_INVOCATION_CONTEXT = LLMInvocationContext()
