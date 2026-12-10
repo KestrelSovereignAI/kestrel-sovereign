@@ -5835,7 +5835,15 @@ No other text or formatting.
                 # that, an auditor that refuses to vouch for a route it cannot
                 # verify is behaving correctly. Degrading a fail-closed security
                 # check to make an outage more comfortable is the wrong trade.
-                if target_model and not self._model_available_for_route(provider, target_model):
+                from .codex_adapter import CodexAdapter
+
+                # The app-server already validates every explicit model against
+                # its own fresh list. A cached miss must not prevent that check.
+                if (
+                    target_model
+                    and not isinstance(provider.get("adapter"), CodexAdapter)
+                    and not self._model_available_for_route(provider, target_model)
+                ):
                     # Record the skip so that if EVERY route rejects the
                     # mandated model, the loop fails closed (risk=3) instead of
                     # falling through to the benign "no providers" risk=1. A

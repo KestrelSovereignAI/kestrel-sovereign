@@ -225,6 +225,8 @@ async def test_warm_api_catalog_does_not_start_cold_plan_discovery(api_has_model
     ]
     plan.list_models.assert_not_awaited()
     api.list_models.assert_not_awaited()
+    assert [m.id for m in await svc.discover_all_models()] == [m.id for m in api_rows]
+    plan.list_models.assert_not_awaited()
     svc.providers[0]["model"] = "auto"
     await svc._ensure_models_discovered()
     plan.list_models.assert_not_awaited()
@@ -262,7 +264,8 @@ async def test_scoped_plan_listing_honors_shared_discovery_control(retained_befo
 
 
 @pytest.mark.asyncio
-async def test_partial_plan_refresh_does_not_rejuvenate_stale_api_rows(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stale_vendor", ["openai", "anthropic"])
+async def test_partial_plan_refresh_does_not_rejuvenate_stale_api_rows(tmp_path, monkeypatch, stale_vendor):
     from kestrel_sovereign.llm import model_catalog
     from kestrel_sovereign.llm.codex_adapter import CodexAdapter
     from tests.utils.process_local_llm_service import process_local_service
@@ -271,7 +274,7 @@ async def test_partial_plan_refresh_does_not_rejuvenate_stale_api_rows(tmp_path,
         model_catalog, "_catalog_service",
         model_catalog.ModelCatalogService(cache_path=tmp_path / "models.json"),
     )
-    get_shared_model_cache().set_stale([_chat("stale-api")])
+    get_shared_model_cache().set_stale([_chat("stale-api", stale_vendor)])
     plan = CodexAdapter()
     plan.list_models = AsyncMock(return_value=[_chat("plan-only")])
     other = MagicMock()
@@ -286,18 +289,19 @@ async def test_partial_plan_refresh_does_not_rejuvenate_stale_api_rows(tmp_path,
     partial.reconcile_decision_capabilities = AsyncMock()
     await partial.discover_all_models(use_cache=False)
     assert "stale-api" in {m.id for m in get_shared_model_cache().get_any()}
+    assert "stale-api" not in {m.id for m in model_catalog.get_catalog_service().load_cache()}
 
     api = MagicMock()
-    api.list_models = AsyncMock(return_value=[_chat("api-current")])
+    api.list_models = AsyncMock(return_value=[_chat("api-current", stale_vendor)])
     svc = process_local_service([{
-        "name": "openai:api", "vendor": "openai", "route": "api",
+        "name": f"{stale_vendor}:api", "vendor": stale_vendor, "route": "api",
         "model": "auto", "adapter": api, "client": object(),
     }])
     svc.reconcile_embedding_capabilities = AsyncMock()
     svc.reconcile_decision_capabilities = AsyncMock()
     svc._load_from_disk_cache()
     assert svc.providers[0]["model"] == "auto"
-    assert [m.id for m in await svc.discover_models_for_route("openai", "api")] == ["api-current"]
+    assert [m.id for m in await svc.discover_models_for_route(stale_vendor, "api")] == ["api-current"]
     assert svc.get_active_model_id() == "api-current"
 
 

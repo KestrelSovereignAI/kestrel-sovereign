@@ -513,14 +513,17 @@ class ModelDiscoveryMixin:
             (vendor, route) for vendor, route in self._select_discovery_routes()
             if route.get("name") not in scoped_routes
         ]
-        needs_openai_vendor_catalog = any(vendor == "openai" for vendor, _ in discovery_routes)
+        discovery_vendors = {vendor for vendor, _ in discovery_routes}
+        needs_openai_vendor_catalog = "openai" in discovery_vendors
+        include_scoped_routes = (
+            include_scoped_routes and not needs_openai_vendor_catalog
+            and (providers is None or "openai" in providers)
+        )
 
         def has_vendor_coverage(snapshot: ModelCatalogSnapshot) -> bool:
-            if not needs_openai_vendor_catalog:
-                return True
             if snapshot.covered_vendors is not None:
-                return "openai" in snapshot.covered_vendors
-            return "openai" in snapshot.outcomes or any(
+                return discovery_vendors <= snapshot.covered_vendors
+            return not needs_openai_vendor_catalog or "openai" in snapshot.outcomes or any(
                 model.provider == "openai" for model in snapshot.models or ()
             )
 
@@ -777,7 +780,9 @@ class ModelDiscoveryMixin:
                     for vendor in previous.discovery_failures.keys() - covered:
                         pass_outcomes[vendor] = VendorDiscoveryOutcome.not_attempted()
             shared_cache.set(catalog_models, outcomes=pass_outcomes, covered_vendors=covered)
-            catalog.write_cache(catalog_models)
+            # The disk format has no per-vendor coverage. Carry old rows only
+            # in memory, where their coverage can be enforced during selection.
+            catalog.write_cache(all_models)
 
         logger.info(f"Discovered {len(all_models)} models total")
 

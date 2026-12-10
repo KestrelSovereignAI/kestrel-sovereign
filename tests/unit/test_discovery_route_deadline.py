@@ -252,9 +252,19 @@ async def test_silent_plan_catalog_gets_one_discovery_deadline(with_api_sibling)
     service.reconcile_embedding_capabilities = AsyncMock()
     service.reconcile_decision_capabilities = AsyncMock()
 
-    models, elapsed = await _with_one_deadline(
-        service.discover_all_models(use_cache=False), plan
-    )
+    if with_api_sibling:
+        models = await service.discover_all_models(use_cache=False)
+        assert plan.calls[CHAT] == 0
+
+        async def list_plan():
+            with pytest.raises(DiscoveryStepTimeout):
+                await service.discover_models_for_route("openai", "plan")
+
+        _, elapsed = await _with_one_deadline(list_plan(), plan)
+    else:
+        models, elapsed = await _with_one_deadline(
+            service.discover_all_models(use_cache=False), plan
+        )
 
     assert elapsed == pytest.approx(DEADLINE)
     assert plan.calls[CHAT] == plan.cancelled[CHAT] == 1

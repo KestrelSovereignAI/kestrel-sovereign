@@ -121,3 +121,27 @@ async def test_audit_accepts_automatic_plan_route_with_a_live_catalog():
     verdict = await svc.get_audit_response(AUDITED_TEXT)
     assert verdict["risk_level"] == 1
     adapter.get_response.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("served_live", [True, False])
+async def test_plan_audit_validates_a_cached_miss_against_live_models(served_live):
+    adapter = CodexAdapter()
+    stale = MagicMock(request=AsyncMock(return_value={"data": [{"model": "old-plan"}]}))
+    await adapter._refresh_codex_models(stale)
+    current = "new-plan" if served_live else "other-plan"
+    live = MagicMock(request=AsyncMock(return_value={"data": [{"model": current}]}))
+
+    async def response(*, model, **_kwargs):
+        catalog = await adapter._refresh_codex_models(live)
+        adapter._effective_model_param(model, catalog)
+        return LLMResponse(content='{"risk_level": 1, "reasoning": "ok"}')
+
+    adapter.get_response = AsyncMock(side_effect=response)
+    adapter.provider_capabilities = _StubRoute().provider_capabilities
+    svc = _service([_route("openai:plan", adapter, model="new-plan")])
+    del svc._model_available_for_route
+    svc.mandate_config = {"defaults": {"preferred": "openai:plan/new-plan"}}
+    verdict = await svc.get_audit_response(AUDITED_TEXT)
+    adapter.get_response.assert_awaited_once()
+    assert verdict["risk_level"] == (1 if served_live else 3)
