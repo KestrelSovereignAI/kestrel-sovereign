@@ -5,6 +5,7 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import httpx
 import pytest
 
 from demos.scarlet_video import RenderTicket, ScarletVideo, ScarletVideoError
@@ -27,6 +28,7 @@ def editor_endpoint():
         "status_fields": {},
         "export": EXPORT,
         "export_type": "video/mp4",
+        "truncate": False,
         "redirect": False,
     }
 
@@ -34,13 +36,13 @@ def editor_endpoint():
         def log_message(self, *_args):
             pass
 
-        def _reply(self, status, content, *, kind="application/json"):
+        def _reply(self, status, content, *, kind="application/json", truncate=False):
             body = json.dumps(content).encode() if isinstance(content, dict) else content
             self.send_response(status)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(body[:-1] if truncate else body)
 
         def _render(self, state, **fields):
             return {"render": {"projectId": PROJECT, "version": VERSION, "id": RENDER,
@@ -78,7 +80,7 @@ def editor_endpoint():
                 self.send_header("Location", "/different-file")
                 self.end_headers()
             elif self.path == FILE_ROUTE:
-                self._reply(200, domain["export"], kind=domain["export_type"])
+                self._reply(200, domain["export"], kind=domain["export_type"], truncate=domain["truncate"])
             else:
                 self._reply(404, {})
 
@@ -158,6 +160,21 @@ async def test_bad_download_does_not_publish_bytes(editor_endpoint, tmp_path, ch
             await editor.download_export(RenderTicket(PROJECT, VERSION, RENDER), tmp_path / "scene.mp4", timeout=2)
     assert not list(tmp_path.iterdir())
     assert [path for _, path, _ in domain["requests"]] == [STATUS_ROUTE, FILE_ROUTE]
+
+
+async def test_interrupted_export_can_resume_without_publishing_partial_file(editor_endpoint, tmp_path):
+    origin, domain = editor_endpoint
+    domain.update(states=["done"], truncate=True)
+    destination = tmp_path / "scene.mp4"
+    ticket = RenderTicket(PROJECT, VERSION, RENDER)
+    async with ScarletVideo.connect(origin, "test-token") as editor:
+        with pytest.raises(httpx.RemoteProtocolError):
+            await editor.download_export(ticket, destination, timeout=2)
+        assert not list(tmp_path.iterdir())
+        domain["truncate"] = False
+        await editor.download_export(ticket, destination, timeout=2)
+    assert destination.read_bytes() == EXPORT
+    assert all(method == "GET" for method, _, _ in domain["requests"])
 
 
 @pytest.mark.parametrize("origin", [

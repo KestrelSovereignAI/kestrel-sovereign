@@ -7,7 +7,7 @@ import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 import httpx
@@ -145,17 +145,14 @@ class ScarletVideo:
 async def _save_clip(response: httpx.Response, ticket: RenderTicket, destination: Path) -> ExportedClip:
     digest = hashlib.sha256()
     size = 0
-    with NamedTemporaryFile(dir=destination.parent, prefix=".scarlet-", delete=False) as partial:
-        provisional = Path(partial.name)
-        try:
+    with TemporaryDirectory(dir=destination.parent, prefix=".scarlet-") as staging:
+        provisional = Path(staging) / "export.mp4"
+        with provisional.open("xb") as partial:
             async for chunk in response.aiter_bytes():
                 partial.write(chunk)
                 digest.update(chunk)
                 size += len(chunk)
-            partial.close()
-            if not size:
-                raise ScarletVideoError("Scarlet returned an empty render.")
-            os.link(provisional, destination)
-        finally:
-            provisional.unlink(missing_ok=True)
+        if not size:
+            raise ScarletVideoError("Scarlet returned an empty render.")
+        os.link(provisional, destination)
     return ExportedClip(ticket, digest.hexdigest(), size)
