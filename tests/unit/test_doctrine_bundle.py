@@ -441,3 +441,68 @@ async def test_reanchor_is_noop_when_hash_already_matches(tmp_path):
     assert old_hash == new_hash == snap.hash
     # No write because it's a no-op
     agent.storage.compare_and_swap_node.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reanchor_preserves_prior_receipt(tmp_path):
+    project = _make_project(tmp_path)
+    snap = compute_doctrine_bundle_hash(
+        anchored_files=resolve_anchored_paths(project_root=project),
+        bootstrap_files=OrderedDict(),
+    )
+    prior = {"old_hash": "first", "new_hash": "second", "authorization": "Sovereign"}
+    agent = _make_agent({
+        PROP_BUNDLE_HASH: "second",
+        "doctrine_bundle_reanchor": prior,
+    })
+
+    await reanchor_doctrine_bundle(
+        agent, project_root=project, bootstrap_files=OrderedDict(),
+        expected_hash=snap.hash, authorization="Sovereign update",
+    )
+
+    history = agent._test_node.properties["doctrine_bundle_reanchor_history"]
+    assert history[0]["receipt"] == prior
+    assert history[0]["superseded_by_doctrine_bundle_hash"] == snap.hash
+    assert agent._test_node.properties["doctrine_bundle_reanchor"]["new_hash"] == snap.hash
+
+
+@pytest.mark.asyncio
+async def test_reanchor_refuses_unreadable_history_without_mutation(tmp_path):
+    project = _make_project(tmp_path)
+    snap = compute_doctrine_bundle_hash(
+        anchored_files=resolve_anchored_paths(project_root=project),
+        bootstrap_files=OrderedDict(),
+    )
+    agent = _make_agent({
+        PROP_BUNDLE_HASH: "old",
+        "doctrine_bundle_reanchor_history": "not a list",
+    })
+
+    with pytest.raises(DoctrineBundleError, match="history is unreadable"):
+        await reanchor_doctrine_bundle(
+            agent, project_root=project, bootstrap_files=OrderedDict(),
+            expected_hash=snap.hash, authorization="Sovereign update",
+        )
+    agent.storage.compare_and_swap_node.assert_not_awaited()
+    assert agent._test_node.properties[PROP_BUNDLE_HASH] == "old"
+
+
+@pytest.mark.asyncio
+async def test_reanchor_refuses_concurrent_anchor_change(tmp_path):
+    from kestrel_sovereign.storage.async_graph_store import NodeSwapResult
+
+    project = _make_project(tmp_path)
+    snap = compute_doctrine_bundle_hash(
+        anchored_files=resolve_anchored_paths(project_root=project),
+        bootstrap_files=OrderedDict(),
+    )
+    agent = _make_agent({PROP_BUNDLE_HASH: "old"})
+    agent.storage.compare_and_swap_node.return_value = NodeSwapResult.PREDICATE_FAILED
+
+    with pytest.raises(DoctrineBundleError, match="snapshot changed"):
+        await reanchor_doctrine_bundle(
+            agent, project_root=project, bootstrap_files=OrderedDict(),
+            expected_hash=snap.hash, authorization="Sovereign update",
+        )
+    agent.storage.compare_and_swap_node.assert_awaited_once()

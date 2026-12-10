@@ -89,7 +89,9 @@ async def test_fresh_audits_do_not_admit_cognition_after_failed_governing_replay
         with pytest.raises(ExecutionAuthorityError, match="cognition admission refused"):
             await agent.require_cognition_admission()
 
-        for diagnostic in ("!verify-constitution", "!reanchor-constitution"):
+        for diagnostic in (
+            "!verify-constitution", "!reanchor-constitution", "!reanchor-doctrine",
+        ):
             assert await agent._genesis_audit_cognition_block(diagnostic) is None
             assert safe_mode_cognition_block(agent, diagnostic) is None
 

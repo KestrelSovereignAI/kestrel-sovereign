@@ -1876,6 +1876,7 @@ _STRUCTURAL_NODE_SHAPES: Dict[str, _StructuralNodeShape] = {
             "doctrine_bundle_files": _is_path_list_or_none,
             "doctrine_bundle_anchored_at": _is_iso_timestamp_or_none,
             "doctrine_bundle_reanchor": _is_governance_receipt,
+            "doctrine_bundle_reanchor_history": _is_governance_receipt,
             "doctrine_anchored_paths": _is_path_list_or_none,
             "graduated_at": _is_iso_timestamp_or_none,
             # ``openrouter_key_hash`` is the provider-issued hash of the agent's
@@ -1917,6 +1918,7 @@ _STRUCTURAL_NODE_SHAPES: Dict[str, _StructuralNodeShape] = {
             "constitution_reanchor",
             "constitution_reanchor_history",
             "doctrine_bundle_reanchor",
+            "doctrine_bundle_reanchor_history",
         }),
         # label = the agent's own name, or ``f"Agent {did}"`` — identity.
     ),

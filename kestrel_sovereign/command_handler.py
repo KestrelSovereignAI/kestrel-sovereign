@@ -7,6 +7,8 @@ making the agent class cleaner and commands easier to test.
 
 import inspect
 import logging
+import re
+from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Dict, Optional
@@ -51,6 +53,13 @@ BUILTIN_COMMAND_SPECS = [
         "handler": "_cmd_reanchor_constitution",
         "description": "Re-anchor to current constitution after legitimate update",
         "args": "<signed_artifact.json> [expected_hash]",
+        "category": "Constitution",
+    },
+    {
+        "cmd": "!reanchor-doctrine",
+        "handler": "_cmd_reanchor_doctrine",
+        "description": "Inspect or ratify the currently loaded doctrine bundle",
+        "args": "[exact_candidate_hash]",
         "category": "Constitution",
     },
     {"cmd": "!safe-mode", "handler": "_cmd_safe_mode", "description": "Check or exit safe mode", "args": "[exit]", "category": "Constitution"},
@@ -523,6 +532,96 @@ class CommandHandler:
         if result.startswith("Error:"):
             return f"🚨 {result}"
         return f"✅ {result}"
+
+    async def _cmd_reanchor_doctrine(self, user_input: str) -> str:
+        """Inspect, then ratify, the live bundle the dispatcher will read.
+
+        The command policy admits only a Sovereign caller. Reusing this
+        agent's loaded bootstrap cache is essential: rebuilding it offline
+        would omit rendered sections such as the strategic decision index.
+        """
+        from kestrel_sovereign.agent.doctrine_bundle import (
+            DoctrineBundleError, PROP_BUNDLE_ANCHORED_PATHS,
+            PROP_BUNDLE_HASH, compute_doctrine_bundle_hash,
+            reanchor_doctrine_bundle, resolve_anchored_paths,
+            verify_doctrine_bundle,
+        )
+
+        parts = user_input.split()
+        if len(parts) > 2:
+            return "Usage: !reanchor-doctrine [exact_candidate_hash]"
+        project_root = await self.agent._resolve_project_root_for_doctrine()
+        if project_root is None:
+            return "🚨 Doctrine re-anchor refused: the runtime has no project root."
+        builder = getattr(self.agent, "context_builder", None)
+        if builder is None:
+            return "🚨 Doctrine re-anchor refused: bootstrap context is unavailable."
+        bootstrap_files = OrderedDict(builder._bootstrap_files)
+        node = await self.agent.storage.get_node(self.agent.agent_id)
+        if node is None:
+            return "🚨 Doctrine re-anchor refused: agent identity node is missing."
+        anchored_hash = node.properties.get(PROP_BUNDLE_HASH)
+        if not anchored_hash:
+            return "🚨 Doctrine re-anchor refused: this agent has no existing doctrine anchor."
+        try:
+            default_paths = resolve_anchored_paths(project_root=project_root)
+            missing = [str(path) for path in default_paths if not path.is_file()]
+            if missing:
+                return (
+                    "🚨 Doctrine re-anchor refused: required checkout doctrine "
+                    f"files are missing: {', '.join(missing)}"
+                )
+            paths = resolve_anchored_paths(
+                project_root=project_root,
+                extra_paths=node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or [],
+            )
+            candidate = compute_doctrine_bundle_hash(
+                anchored_files=paths, bootstrap_files=bootstrap_files,
+            )
+        except (OSError, ValueError, DoctrineBundleError) as exc:
+            return f"🚨 Doctrine candidate could not be read: {exc}"
+
+        if len(parts) == 1:
+            return (
+                f"Doctrine bundle anchored: {anchored_hash}\n"
+                f"Candidate from this agent's loaded inputs: {candidate.hash}\n"
+                f"Files: {', '.join(candidate.files) or '(none)'}\n"
+                "To ratify, send !reanchor-doctrine followed by the exact "
+                "64-character candidate hash."
+            )
+
+        expected_hash = parts[1]
+        if re.fullmatch(r"[0-9a-f]{64}", expected_hash) is None:
+            return "🚨 Doctrine re-anchor refused: provide the exact 64-character lowercase candidate hash."
+        if expected_hash != candidate.hash:
+            return (
+                f"🚨 Doctrine re-anchor refused: candidate is {candidate.hash}, "
+                "not the supplied hash. Nothing was written."
+            )
+        try:
+            old_hash, new_hash = await reanchor_doctrine_bundle(
+                self.agent,
+                project_root=project_root,
+                bootstrap_files=bootstrap_files,
+                expected_hash=expected_hash,
+                authorization="sovereign_api_key (!reanchor-doctrine)",
+            )
+        except (OSError, ValueError, DoctrineBundleError, PrivacyViolationError) as exc:
+            return f"🚨 Doctrine re-anchor refused: {exc}"
+        try:
+            await verify_doctrine_bundle(
+                self.agent,
+                project_root=project_root,
+                bootstrap_files=bootstrap_files,
+            )
+        except (OSError, ValueError, DoctrineBundleError) as exc:
+            return (
+                f"⚠️ Doctrine anchor was updated to {new_hash}, but immediate "
+                f"verification failed: {exc}"
+            )
+        if old_hash == new_hash:
+            return f"✅ Doctrine bundle already anchored at {new_hash}; no write needed."
+        return f"✅ Doctrine bundle re-anchored: {old_hash} → {new_hash}."
 
     async def _cmd_safe_mode(self, user_input: str) -> str:
         """Handle !safe-mode command."""

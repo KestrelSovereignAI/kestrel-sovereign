@@ -1128,6 +1128,9 @@ async def test_agent_node_full_governance_vocabulary_admitted(tmp_path, mode):
         "emancipation_contract": {"kind": "none"},
         "constitution_reanchor": {"hash": VALID_HASH, "authorization": "sovereign"},
         "doctrine_bundle_reanchor": {"hash": VALID_HASH},
+        "doctrine_bundle_reanchor_history": [
+            {"receipt": {"hash": VALID_HASH}, "superseded_at": _now_iso()}
+        ],
     }
     async with AsyncStorage(str(tmp_path / "kestrel.db"), agent_id=AGENT_ID) as raw:
         await raw.add_node(GraphNode(

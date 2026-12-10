@@ -588,6 +588,44 @@ when missing, but never its parent, so a root on an unmounted volume is refused
 rather than recreated on the boot disk. Kestrel never deletes a copy: which
 ones to keep is the Sovereign's decision.
 
+### Updating checkout doctrine for an existing agent
+
+The source-checkout doctrine bundle includes the root `AGENTS.md`, the
+archived first-edition Constitution, the Tortoise Doctrine, and the agent's
+loaded bootstrap sections. A checkout update that changes one of these can
+make full-doctrine signals fail with `doctrine_bundle_drift` until the
+Sovereign ratifies the new bundle. `kestrel constitution reanchor` changes a
+different anchor and does not repair this condition.
+
+For each agent in a multi-agent home:
+
+1. Take a recoverable database backup using the deployment's normal backup
+   procedure, update the checkout, and restart the agent.
+   Restarting loads the new bootstrap files and rendered sections before a
+   candidate hash is measured.
+2. In that agent's chat, authenticated as the Sovereign, send
+   `!reanchor-doctrine` with no argument. This recovery command works even
+   when normal cognition is restricted. It reports the current anchor, the
+   exact candidate hash from the agent's loaded inputs, and contributing
+   files without writing.
+3. Review the changed doctrine and bootstrap inputs. To authorize those exact
+   bytes, send `!reanchor-doctrine <64-character candidate hash>` through the
+   same Sovereign-authenticated route. A missing checkout doctrine file, a
+   missing existing anchor, a different hash, or a failed compare-and-swap
+   refuses the write.
+4. Send `!reanchor-doctrine` again: anchored and candidate hashes must match.
+   Check the next full-doctrine signal for success and the host log for any
+   new `doctrine_bundle_drift`. Repeat for every agent; one agent's receipt
+   does not update another's.
+
+The ratification records the previous and new hashes plus authorization on
+the agent identity node, preserving each superseded receipt in its history.
+If verification after a write fails, the command
+reports that the anchor changed but does not claim success. Restore the
+intended checkout bytes and inspect a new candidate before any further
+ratification. The command uses the running agent's bootstrap cache, including
+rendered sections, rather than guessing those inputs from an offline shell.
+
 ## Typical dev deploy flow
 
 ```bash

@@ -158,7 +158,7 @@ def safe_mode_cognition_block(agent, user_input: str) -> str | None:
             "🚨 SAFE MODE ACTIVE\n\n"
             f"The agent is operating in restricted mode due to {blocked_by}.\n"
             "Only diagnostic commands are available: !safe-mode, "
-            "!verify-constitution, !reanchor-constitution, !status, !help\n\n"
+            "!verify-constitution, !reanchor-constitution, !reanchor-doctrine, !status, !help\n\n"
             "Please contact your administrator to resolve it."
         )
 

@@ -129,6 +129,9 @@ PROP_BUNDLE_HASH = "doctrine_bundle_hash"
 PROP_BUNDLE_FILES = "doctrine_bundle_files"
 PROP_BUNDLE_ANCHORED_AT = "doctrine_bundle_anchored_at"
 PROP_BUNDLE_ANCHORED_PATHS = "doctrine_anchored_paths"
+PROP_BUNDLE_REANCHOR = "doctrine_bundle_reanchor"
+PROP_BUNDLE_REANCHOR_HISTORY = "doctrine_bundle_reanchor_history"
+MAX_DOCTRINE_REANCHOR_HISTORY = 128
 
 # Default anchored doctrine files. Each path is repo-relative; the
 # caller resolves to absolute via ``project_root``. The order MATTERS
@@ -586,13 +589,34 @@ async def reanchor_doctrine_bundle(
     if old_hash == snapshot.hash:
         return (old_hash, snapshot.hash)  # no-op
 
+    history = agent_node.properties.get(PROP_BUNDLE_REANCHOR_HISTORY, [])
+    prior_receipt = agent_node.properties.get(PROP_BUNDLE_REANCHOR)
+    if not isinstance(history, list) or len(history) > MAX_DOCTRINE_REANCHOR_HISTORY:
+        raise DoctrineBundleError("Doctrine reanchor history is unreadable or full; nothing was written")
+    if any(
+        not isinstance(entry, dict) or not isinstance(entry.get("receipt"), dict)
+        for entry in history
+    ):
+        raise DoctrineBundleError("Doctrine reanchor history is unreadable; nothing was written")
+    if prior_receipt is not None and len(history) == MAX_DOCTRINE_REANCHOR_HISTORY:
+        raise DoctrineBundleError("Doctrine reanchor history is full; nothing was written")
+    if prior_receipt is not None and not isinstance(prior_receipt, dict):
+        raise DoctrineBundleError("Previous doctrine reanchor receipt is unreadable; nothing was written")
+
+    now = datetime.now(timezone.utc).isoformat()
+    if prior_receipt is not None:
+        history = deepcopy(history)
+        history.append({
+            "receipt": deepcopy(prior_receipt),
+            "superseded_at": now,
+            "superseded_by_doctrine_bundle_hash": snapshot.hash,
+        })
+        agent_node.properties[PROP_BUNDLE_REANCHOR_HISTORY] = history
     agent_node.properties[PROP_BUNDLE_HASH] = snapshot.hash
     agent_node.properties[PROP_BUNDLE_FILES] = list(snapshot.files)
-    agent_node.properties[PROP_BUNDLE_ANCHORED_AT] = datetime.now(
-        timezone.utc
-    ).isoformat()
-    agent_node.properties["doctrine_bundle_reanchor"] = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+    agent_node.properties[PROP_BUNDLE_ANCHORED_AT] = now
+    agent_node.properties[PROP_BUNDLE_REANCHOR] = {
+        "timestamp": now,
         "old_hash": old_hash,
         "new_hash": snapshot.hash,
         "authorization": authorization,
