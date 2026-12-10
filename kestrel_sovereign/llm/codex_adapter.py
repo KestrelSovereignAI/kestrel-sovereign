@@ -1001,8 +1001,12 @@ async def _acquire_thread_turn_lock(lock: asyncio.Lock, cancel_token: Optional[C
 class CodexAdapter(LLMAdapter):
     """OpenAI ChatGPT-subscription adapter backed by the codex app-server."""
 
-    def __init__(self, continuation_store: Optional[ContinuationStore] = None):
+    def __init__(
+        self, continuation_store: Optional[ContinuationStore] = None,
+        *, selection_hints: tuple[str, ...] = (),
+    ):
         self.name = "openai_plan"
+        self._selection_hints = selection_hints
         # Accepted for API stability; the app-server owns continuity via
         # server-side threads, so it is not used for replay anymore.
         self._continuation_store: ContinuationStore = (
@@ -1357,7 +1361,7 @@ class CodexAdapter(LLMAdapter):
             isinstance(self._client, CodexAppServerClient)
             and self._client.replaceable_after_failed_startup
         ):
-            self._client = CodexAppServerClient()
+            self._client = CodexAppServerClient(require_chatgpt_account=True)
             if hasattr(self._client, "attach_audit_agent"):
                 self._client.attach_audit_agent(self._agent_for_audit)
         return self._client
@@ -1437,7 +1441,7 @@ class CodexAdapter(LLMAdapter):
                 "Codex config model must be a string before starting a turn."
             )
 
-        model_param = self._effective_model_param(model)
+        model_param = self._effective_model_param(model) or self._codex_hinted_model()
         selected_model = model_param or configured_model or self._codex_default_model()
         configured_effort = effective_config.get("model_reasoning_effort")
         reasoning_effort: Optional[str] = None
@@ -2857,10 +2861,6 @@ class CodexAdapter(LLMAdapter):
                 messages, keep_trailing_system=keep_trailing_system,
             )
         )
-        # Nothing in the LLM pipeline calls contribute_system_prompt for
-        # us — the adapter owns it (regresses the GPT-5 <persona_latch>
-        # overlay otherwise).
-        instructions = self.contribute_system_prompt(model, instructions)
         # Sanctioned subscription model + tools requires a hook-enforcing
         # executor (the app-server runs an inline tool loop). Without
         # one, the model would request tools and we'd have no safe way
@@ -2889,6 +2889,9 @@ class CodexAdapter(LLMAdapter):
                 "generate_with_messages / stream_with_tool_detection."
             )
         turn_settings = await self._resolve_codex_turn_settings(app, model)
+        instructions = self.contribute_system_prompt(
+            turn_settings.selected_model or model, instructions,
+        )
         if turn_developer_instructions and not turn_settings.selected_model:
             raise CodexAppServerError(
                 "Codex cannot deliver inline operator instructions without a live model identifier."
@@ -3064,6 +3067,7 @@ class CodexAdapter(LLMAdapter):
             final_text: Optional[str] = None
             # The ``turn/completed`` status: the turn's stop reason (#3552).
             turn_status: Optional[str] = None
+            answered_model = turn_settings.selected_model
             tool_calls: List[ToolCall] = []
             usage: Dict[str, Optional[int]] = {}
             seen_tool_ids: set = set()
@@ -3284,6 +3288,9 @@ class CodexAdapter(LLMAdapter):
                         usage = _usage_from(
                             p.get("tokenUsage") or p.get("token_usage") or {}
                         )
+                    elif method == "model/rerouted":
+                        if isinstance(p.get("toModel"), str) and p["toModel"]:
+                            answered_model = p["toModel"]
                     elif method == "turn/failed":
                         err = p.get("error") or p.get("turn", {}).get("error") or {}
                         raise CodexAppServerError(
@@ -3343,6 +3350,7 @@ class CodexAdapter(LLMAdapter):
                 # How the turn ended (``completed``, ``interrupted``), recorded
                 # on the response as its stop reason (#3552).
                 "stop_reason": turn_status,
+                "model": answered_model,
                 # The orchestrator reads this via getattr(response,
                 # "executed_tool_calls", None) and produces standard
                 # chat-history breadcrumbs from it.
@@ -3654,6 +3662,7 @@ class CodexAdapter(LLMAdapter):
         executed: List[Dict[str, Any]] = []
         pre_tool_prose: Optional[str] = None
         stop_reason: Optional[str] = None
+        answered_model: Optional[str] = None
         async with owned_execution_stream(self, self._run_turn_with_retry(
             model, messages, tools, session_id, tool_executor,
             cancel_token=cancel_token,
@@ -3667,6 +3676,7 @@ class CodexAdapter(LLMAdapter):
                     executed = ev.get("executed") or []
                     pre_tool_prose = ev.get("pre_tool_prose")
                     stop_reason = ev.get("stop_reason")
+                    answered_model = ev.get("model")
         resp = attach_stop_reason(LLMResponse(
             content=content,
             tool_calls=tool_calls,
@@ -3675,6 +3685,7 @@ class CodexAdapter(LLMAdapter):
             total_tokens=usage.get("total_tokens"),
             cache_read_input_tokens=usage.get("cache_read_input_tokens"),
         ), stop_reason)
+        resp.model = answered_model
         # Attach inline-executed tool record as a runtime attribute. The
         # SDK ``LLMResponse`` dataclass is not frozen, so this is a
         # legal (if currently undocumented) extension. A follow-up SDK
@@ -3753,6 +3764,7 @@ class CodexAdapter(LLMAdapter):
                         total_tokens=usage.get("total_tokens"),
                         cache_read_input_tokens=usage.get("cache_read_input_tokens"),
                     ), ev.get("stop_reason"))
+                    resp.model = ev.get("model")
                     executed = ev.get("executed") or []
                     if executed:
                         resp.executed_tool_calls = executed
@@ -3760,11 +3772,14 @@ class CodexAdapter(LLMAdapter):
 
     async def list_models(self, client: Any = None) -> List[ModelInfo]:
         """Discover this account's current serveable models from app-server."""
-        from .model_metadata import ModelCategory
-
         app = self._app_server()
         await app.ensure_started()
         await self._refresh_codex_models(app)
+        return self._visible_codex_models()
+
+    def _visible_codex_models(self) -> List[ModelInfo]:
+        from .model_metadata import ModelCategory
+
         out: List[ModelInfo] = []
         for entry in self._read_codex_models_cache():
             if not isinstance(entry, dict):
@@ -3786,7 +3801,6 @@ class CodexAdapter(LLMAdapter):
                 supports_tools=True,
                 supports_streaming=True,
             ))
-        logger.debug("codex: discovered %d list-visible models from model/list", len(out))
         return out
 
     async def _refresh_codex_models(self, app: CodexAppServerClient) -> None:
@@ -3850,6 +3864,16 @@ class CodexAdapter(LLMAdapter):
                     return slug
         return None
 
+    def _codex_hinted_model(self) -> Optional[str]:
+        if not self._selection_hints:
+            return None
+        from .model_selection import _match_model_selection_hint
+
+        match = _match_model_selection_hint(
+            self._visible_codex_models(), self._selection_hints,
+        )
+        return match.id if match else None
+
     def _model_supports_inline_system(self, model: Optional[str]) -> bool:
         """Whether an inline operator signal can ride this turn's model.
 
@@ -3864,7 +3888,10 @@ class CodexAdapter(LLMAdapter):
         model-gated ``_model_supports_inline_system``.
         """
         try:
-            return (self._effective_model_param(model) or self._codex_default_model()) is not None
+            return (
+                self._effective_model_param(model) or self._codex_hinted_model()
+                or self._codex_default_model()
+            ) is not None
         except CodexAppServerError:
             return False
 

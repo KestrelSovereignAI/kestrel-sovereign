@@ -148,6 +148,23 @@ async def test_streaming_path_lazy_resolves_auto_models():
 
 
 @pytest.mark.asyncio
+async def test_plan_auto_does_not_warm_discovery_before_a_healthy_api_turn():
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from kestrel_sovereign.llm.service import LLMService
+
+    svc = LLMService.__new__(LLMService)
+    svc._disabled_routes = {}
+    svc.providers = [
+        {"name": "openai:plan", "model": "auto", "adapter": CodexAdapter()},
+        {"name": "openai:api", "model": "gpt-5-mini"},
+    ]
+    svc.discover_all_models = AsyncMock()
+
+    await svc._ensure_models_discovered()
+    svc.discover_all_models.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_ensure_models_discovered_skips_when_already_resolved():
     """The warm-up is a no-op once every route has a concrete model — it must
     not fire discovery on every turn after the first."""

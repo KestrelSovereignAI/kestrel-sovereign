@@ -2119,6 +2119,25 @@ class TestInvocationBoundary:
             )
 
     @pytest.mark.asyncio
+    async def test_automatic_plan_usage_uses_answering_model(self, llm_service):
+        from kestrel_sovereign.llm.completion_protocol import response_usage_only
+
+        store = AsyncMock()
+        llm_service.set_observability_store(store)
+        response = LLMResponse(content="answer", input_tokens=4, output_tokens=2)
+        response.model = "gpt-6.2-sol"
+
+        await llm_service._finalize_successful_invocation(
+            response_usage_only(response), "openai:plan", "auto",
+            path="stream", invocation_context=LLMInvocationContext(),
+        )
+
+        assert llm_service.get_last_response_identity() == {
+            "model": "gpt-6.2-sol", "provider": "openai:plan",
+        }
+        assert store.log_llm_call.await_args.kwargs["model"] == "gpt-6.2-sol"
+
+    @pytest.mark.asyncio
     async def test_nested_audit_cannot_change_persisted_visible_identity(
         self, llm_service, mock_adapter
     ):

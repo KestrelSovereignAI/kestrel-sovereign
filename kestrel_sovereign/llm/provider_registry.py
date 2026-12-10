@@ -522,7 +522,9 @@ class ProviderRegistry:
                 raise ValueError(
                     f"{vendor}:{route} codex app-server unavailable: {e}"
                 ) from e
-            return binary, adapter_cls()
+            return binary, adapter_cls(
+                selection_hints=tuple(route_cfg.get("selection_hints") or ()),
+            )
 
         # --- OpenRouter (OpenAI-compatible client, custom adapter) ---
         if adapter_cls is OpenRouterAdapter:

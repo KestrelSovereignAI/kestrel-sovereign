@@ -17,6 +17,7 @@ import logging
 from kestrel_sovereign.kestrel_config.defaults import get_ipfs_api_url
 from kestrel_sovereign.api_errors import rate_limited_until
 from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.llm.codex_app_server import CodexChatGPTAccountRequired
 from kestrel_sovereign.llm.retry import advised_wait_exceeding_budget
 from kestrel_sovereign.llm.model_metadata import ModelCategory
 from kestrel_sovereign.llm.provider_policy import (
@@ -2258,6 +2259,8 @@ async def list_agent_models(
         }
     except HTTPException:
         raise
+    except CodexChatGPTAccountRequired as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as e:
         logger.error(f"Error listing models: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Error listing models.")

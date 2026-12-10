@@ -38,6 +38,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import tomllib
 from pathlib import Path
 from functools import wraps
@@ -126,6 +127,10 @@ class CodexAppServerError(RuntimeError):
 
 class CodexProtocolRefusal(CodexAppServerError):
     """A provider event or request crossed the reviewed protocol boundary."""
+
+
+class CodexChatGPTAccountRequired(CodexAppServerError):
+    """The app-server is not signed in with a ChatGPT account."""
 
 
 class CodexAppServerTransportError(CodexAppServerError):
@@ -271,8 +276,12 @@ def _extract_safe_user_config_defaults(toml_text: str) -> str:
 class CodexAppServerClient:
     """One managed ``codex app-server`` process + JSON-RPC multiplexer."""
 
-    def __init__(self, binary: Optional[str] = None, *, client_version: str = "0.1.0"):
+    def __init__(
+        self, binary: Optional[str] = None, *, client_version: str = "0.1.0",
+        require_chatgpt_account: bool = False,
+    ):
         self._binary = binary or resolve_codex_binary()
+        self._require_chatgpt_account = require_chatgpt_account
         self._disabled_native_features: tuple[str, ...] = ()
         self._disabled_active_features: tuple[str, ...] = ()
         self._client_version = client_version
@@ -522,7 +531,7 @@ class CodexAppServerClient:
         # ``auth-bridge.ts``. Codex review #1394 P2.
         usable_oauth_login = self._load_chatgpt_login_params() is not None
         spawn_env = {**os.environ, "CODEX_HOME": str(kestrel_codex_home)}
-        if usable_oauth_login:
+        if usable_oauth_login or self._require_chatgpt_account:
             spawn_env.pop("OPENAI_API_KEY", None)
             spawn_env.pop("CODEX_API_KEY", None)
         try:
@@ -567,12 +576,18 @@ class CodexAppServerClient:
 
     async def _read_codex_features(self) -> dict[str, str]:
         """Read the binary's feature registry before constructing launch flags."""
+        # The CLI loads configuration before listing features. A stale or
+        # partially written managed config must not prevent regenerating it.
+        with tempfile.TemporaryDirectory(prefix="kestrel-codex-features-") as probe_home:
+            return await self._read_codex_features_in_home(probe_home)
+
+    async def _read_codex_features_in_home(self, probe_home: str) -> dict[str, str]:
         try:
             proc = await asyncio.create_subprocess_exec(
                 self._binary, "features", "list",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env={**os.environ, "CODEX_HOME": str(self._codex_home)},
+                env={**os.environ, "CODEX_HOME": probe_home},
             )
             try:
                 stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=20)
@@ -641,6 +656,17 @@ class CodexAppServerClient:
                 logger.warning(
                     "codex account/login/start failed (continuing — auth "
                     "may still resolve from auth.json): %s", e,
+                )
+        if self._require_chatgpt_account:
+            reply = await self._request_unguarded(
+                "account/read", {"refreshToken": False}, timeout=15,
+                cancellation_token=cancellation_token,
+            )
+            account = reply.get("account") if isinstance(reply, dict) else None
+            if not isinstance(account, dict) or account.get("type") != "chatgpt":
+                raise CodexChatGPTAccountRequired(
+                    "openai:plan requires a signed-in ChatGPT account. "
+                    "Sign in to Codex with ChatGPT and retry."
                 )
 
     def _load_chatgpt_login_params(self) -> Optional[dict]:

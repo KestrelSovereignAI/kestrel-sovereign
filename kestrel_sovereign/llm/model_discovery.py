@@ -679,7 +679,8 @@ class ModelDiscoveryMixin:
 
         # Publish the separate live route catalogs and reuse any list already
         # obtained by the vendor probe on the same route.
-        await self._build_route_catalogs(discovered_by_route)
+        with collect_discovery_outcomes(discovery_outcomes):
+            await self._build_route_catalogs(discovered_by_route)
 
         # Auto-resolve providers with model="auto" to the first discovered chat model
         self._resolve_auto_providers(all_models)
@@ -1997,15 +1998,11 @@ class ModelDiscoveryMixin:
         """
         if not candidates:
             return None
-        for hint in selection_hints:
-            hint_lower = str(hint).lower()
-            matches = [
-                m for m in candidates
-                if hint_lower in m.id.lower() or hint_lower in (m.display_name or "").lower()
-            ]
-            ranked_matches = self._rank_auto_candidates(matches)
-            if ranked_matches:
-                return ranked_matches[0]
+        from .model_selection import _match_model_selection_hint
+
+        hinted = _match_model_selection_hint(candidates, selection_hints)
+        if hinted is not None:
+            return hinted
 
         featured = [m for m in candidates if m.is_featured]
         ranked_featured = self._rank_auto_candidates(featured)

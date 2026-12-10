@@ -488,6 +488,27 @@ def test_models_endpoint_scopes_list_to_vendor_route():
         _restore_app(app, original)
 
 
+def test_plan_models_endpoint_reports_chatgpt_sign_in_required():
+    from kestrel_sovereign.llm.codex_app_server import CodexChatGPTAccountRequired
+
+    detail = "openai:plan requires a signed-in ChatGPT account."
+    service = MagicMock()
+    service.discover_models_for_route = AsyncMock(
+        side_effect=CodexChatGPTAccountRequired(detail),
+    )
+    app, original = _prepare_app(MagicMock(llm_service=service))
+    try:
+        with patch.dict("os.environ", {"KESTREL_API_KEY": "test-key"}):
+            with TestClient(app) as client:
+                response = client.get(
+                    "/api/models?vendor=openai&route=plan", headers=_api_headers(),
+                )
+        assert response.status_code == 409
+        assert response.json()["detail"] == detail
+    finally:
+        _restore_app(app, original)
+
+
 def test_current_and_set_model_endpoints_share_runtime_preference_contract():
     # Simulate a realistic set→get roundtrip: the endpoint now re-reads the
     # persisted mandate after set_model_preference (so auto-resolution or

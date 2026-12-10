@@ -402,7 +402,7 @@ async def test_implicit_sdk_http_close_has_one_retained_owner(provider, tools):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("replacement", [False, True])
 async def test_actual_codex_turn_releases_a_cancelled_successful_lock_acquisition(replacement):
-    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter, _CodexTurnSettings
 
     adapter = CodexAdapter()
     parent = None
@@ -422,7 +422,7 @@ async def test_actual_codex_turn_releases_a_cancelled_successful_lock_acquisitio
         pass
     adapter._refresh_codex_models = catalog
     async def settings(*args):
-        return None
+        return _CodexTurnSettings("offline", "offline", None, None, "/tmp")
     adapter._resolve_codex_turn_settings = settings
     threads = iter([("old", False), ("new", False)])
     async def ensure(*args, **kwargs):

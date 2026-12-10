@@ -259,6 +259,7 @@ async def test_silent_plan_catalog_gets_one_discovery_deadline(with_api_sibling)
     assert plan.calls[CHAT] == plan.cancelled[CHAT] == 1
     assert service._route_catalogs == {"openai:plan": []}
     assert [model.id for model in models] == (["openai-chat"] if with_api_sibling else [])
+    assert "openai:plan" in _failures()["openai"]
 
 
 @pytest.mark.asyncio

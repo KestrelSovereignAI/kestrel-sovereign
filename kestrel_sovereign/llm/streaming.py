@@ -482,7 +482,10 @@ class StreamingMixin:
                         "provider['model'] as-is): %s", exc,
                     )
             return
-        if any(p.get("model") == "auto" for p in providers):
+        if any(
+            p.get("model") == "auto" and not isinstance(p.get("adapter"), CodexAdapter)
+            for p in providers
+        ):
             try:
                 await self.discover_all_models(use_cache=True)
             except Exception as exc:

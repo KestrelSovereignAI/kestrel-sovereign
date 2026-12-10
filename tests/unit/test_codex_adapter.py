@@ -1039,7 +1039,7 @@ class TestAdapterTextPath:
         a._client.request = request_with_default
         await a._refresh_codex_models(a._client)
         assert a._model_supports_inline_system("auto")
-        await a.get_response(
+        response = await a.get_response(
             client="ignored", model="auto",
             messages=[
                 {"role": "system", "content": "You are Kestrel."},
@@ -1058,6 +1058,40 @@ class TestAdapterTextPath:
         assert turn_params["collaborationMode"]["settings"]["developer_instructions"] == (
             "Operator context: changed."
         )
+        assert response.model == "gpt-5.5"
+
+    @pytest.mark.asyncio
+    async def test_auto_turn_picks_fresh_hint_and_applies_selected_model_overlay(self):
+        app = _FakeAppServer(_TEXT_TURN)
+        original = app.request
+        available = ["gpt-5.4-mini", "gpt-5.6-sol"]
+
+        async def listing(method, params=None, *, timeout=120):
+            if method == "model/list":
+                return {"data": [
+                    {"model": model, "isDefault": model == "gpt-5.6-sol"}
+                    for model in available
+                ], "nextCursor": None}
+            return await original(method, params, timeout=timeout)
+
+        app.request = listing
+        adapter = CodexAdapter(selection_hints=("mini",))
+        adapter._client = app
+        kwargs = {
+            "client": None,
+            "model": "auto",
+            "messages": [{"role": "system", "content": "You are Kestrel."},
+                         {"role": "user", "content": "Hi"}],
+            "session_id": "auto-hint",
+        }
+        first = await adapter.get_response(**kwargs)
+        available.remove("gpt-5.4-mini")
+        second = await adapter.get_response(**kwargs)
+
+        starts = [params for method, params in app.requests if method == "thread/start"]
+        assert [response.model for response in (first, second)] == ["gpt-5.4-mini", "gpt-5.6-sol"]
+        assert [params.get("model") for params in starts] == ["gpt-5.4-mini", None]
+        assert all(params["developerInstructions"].startswith("<persona_latch>") for params in starts)
 
     @pytest.mark.asyncio
     async def test_no_collaboration_mode_on_ordinary_turn(self):

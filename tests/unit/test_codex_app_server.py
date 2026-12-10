@@ -144,6 +144,7 @@ class TestFeatureInventory:
 
     @pytest.mark.asyncio
     async def test_cancelled_inventory_kills_and_reaps_probe(self, monkeypatch):
+        from pathlib import Path
         import asyncio
 
         class Probe:
@@ -167,17 +168,51 @@ class TestFeatureInventory:
 
         probe = Probe()
 
-        async def spawn(*_args, **_kwargs):
+        async def spawn(*_args, **kwargs):
+            probe_home = Path(kwargs["env"]["CODEX_HOME"])
+            assert probe_home.is_dir() and not list(probe_home.iterdir())
             return probe
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
         client = CodexAppServerClient(binary="unused-offline-codex")
         task = asyncio.create_task(client._read_codex_features())
-        await probe.started.wait()
+        await asyncio.wait_for(probe.started.wait(), 2)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
         assert probe.killed and probe.communicate_calls == 2
+
+
+class TestPlanAccount:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("account_type", [None, "apiKey", "chatgpt"])
+    async def test_adapter_client_requires_chatgpt_sign_in(self, monkeypatch, account_type):
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+        from kestrel_sovereign.llm.codex_app_server import CodexChatGPTAccountRequired
+
+        monkeypatch.setattr(
+            "kestrel_sovereign.llm.codex_app_server.resolve_codex_binary",
+            lambda: "/offline/codex",
+        )
+        client = CodexAdapter()._app_server()
+        calls = []
+
+        async def rpc(method, params, **_kwargs):
+            calls.append(method)
+            if method == "initialize":
+                return {"userAgent": f"codex/{MIN_CODEX_APP_SERVER_VERSION}"}
+            assert method == "account/read"
+            return {"account": {"type": account_type} if account_type else None}
+
+        monkeypatch.setattr(client, "_request_unguarded", rpc)
+        monkeypatch.setattr(client, "_load_chatgpt_login_params", lambda: None)
+        monkeypatch.setattr(client, "notify", lambda *_args: None)
+        if account_type == "chatgpt":
+            await client._handshake()
+        else:
+            with pytest.raises(CodexChatGPTAccountRequired, match="signed-in ChatGPT"):
+                await client._handshake()
+        assert calls == ["initialize", "account/read"]
 
 
 class TestDispatchLogic:

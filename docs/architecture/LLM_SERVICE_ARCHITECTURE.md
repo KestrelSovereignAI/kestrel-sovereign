@@ -72,10 +72,19 @@ One vendor can have **several** routes. For example:
 
 A route's composite key is `"<vendor>:<route>"`. The route key is the routing identity; the vendor is the grouping identity.
 
-#### Codex reasoning-effort compatibility
+#### Codex plan transport and reasoning effort
 
-`openai:plan` reads the running Codex app-server's model catalog before a turn
-when `model_reasoning_effort` is configured. Legacy `max` remains a native
+`openai:plan` launches the Codex app-server using the configured
+`KESTREL_CODEX_APP_SERVER_BIN` override or the CLI bundled in ChatGPT.app.
+Startup verifies a ChatGPT account before publishing models. Kestrel disables
+all Codex features outside its reviewed inference list, checks effective
+settings before a turn, and requires the thread to report a read-only sandbox
+and approval policy `never`. Kestrel dispatches and audits dynamic tools.
+
+The adapter reads one live model catalog before each turn. It resolves
+`auto` against any route selection hints and the current Codex default.
+Explicit pins must appear in that catalog. The same live snapshot determines
+`model_reasoning_effort`. Legacy `max` remains a native
 value for models that advertise it; for a model with a lower advertised
 ceiling (currently GPT-5.5 at `xhigh`), Kestrel treats `max` as a compatibility
 alias for that ceiling. Unknown capability metadata fails before
@@ -83,9 +92,7 @@ alias for that ceiling. Unknown capability metadata fails before
 the resulting model/effort pair for both `thread/start` and `turn/start`.
 
 The static compatibility rank is scheduled for removal in Kestrel 1.0 once
-the Codex protocol exposes stable semantic ranks. Live capability negotiation
-remains authoritative; the disk model cache is only a bounded fallback when
-the live catalog RPC is unavailable.
+the Codex protocol exposes stable semantic ranks.
 
 #### Native provider retirement and turn isolation
 
@@ -271,16 +278,21 @@ There are **two paths** depending on whether the adapter ships in this repo or a
 
 ### Per-vendor discovery rule
 
-Multiple routes can target the same vendor. Discovery runs **once per vendor**: we pick the first route whose adapter implements `list_models()`. Subscription adapters (`ClaudeMaxAdapter`, `CodexAdapter`) raise `NotImplementedError` — their routes share the api-route's catalog by virtue of being under the same vendor.
-
-This means `openai:plan` shows the same model list as `openai:api`, without alias tables.
+Multiple routes can target the same vendor. Shared discovery usually runs
+once per vendor and prefers an API route when one exists. A route with its
+own catalog supplies its own model membership. In particular, `openai:plan`
+loads its catalog from the running Codex app-server, including when the
+vendor cache is already warm. Specific plan listings and model pins use this
+catalog. `openai:api` continues to use the API catalog.
 
 ### Discovery deadline
 
 Each route's discovery steps run under one per-route deadline,
 `[llm] discovery_route_deadline_seconds` (default 5; a non-positive or
 non-numeric value fails at startup). The steps are the vendor's chat catalog,
-the route's embedding listing, and its decision listing. A step that overruns
+any separate route-scoped chat catalog, the route's embedding listing, and
+its decision listing. Reuse a catalog already obtained from the same route.
+A step that overruns
 is cancelled, logged at WARNING with the vendor, route and step, and recorded
 as that vendor's discovery failure, which the `model_discovery` health check
 shows. The rest of discovery returns without it, and within one discovery call
@@ -290,7 +302,8 @@ one deadline instead of stalling it (#3646). A route with a pinned
 `decision_model` that did not answer is not sent its pin canary either; the pin
 keeps its last verification, marked stale. A turn whose route stays `auto`
 because its discovery failed is refused by the route chain, with that failure
-named, rather than sent the literal `auto`.
+named, rather than sent the literal `auto`. Codex resolves its own automatic
+selection inside the adapter and does not trigger the vendor discovery warm-up.
 
 A cache hit still reconciles every route's embedding and decision listings. An
 overrun there amends the snapshot the hit served: the same catalog and age,

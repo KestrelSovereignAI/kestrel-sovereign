@@ -801,6 +801,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         records it here and exposes the same fields to callers that
         receive a full ``LLMResponse``.
         """
+        model = self._response_model_id(response, model, provider)
         identity = {"model": model, "provider": provider}
         self._response_identity_state().set(identity)
         if isinstance(response, LLMResponse):
@@ -813,6 +814,17 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                     provider, model,
                     exc_info=True,
                 )
+
+    @staticmethod
+    def _response_model_id(
+        response: Any, model: Optional[str], provider: Optional[str],
+    ) -> Optional[str]:
+        """Use the native Codex model when it reports the model that ran."""
+        if provider == "openai:plan" and isinstance(response, LLMResponse):
+            reported_model = getattr(response, "model", None)
+            if isinstance(reported_model, str) and reported_model:
+                return reported_model
+        return model
 
     def get_last_response_identity(self) -> Dict[str, Optional[str]]:
         """Return the most recent resolved LLM route/model identity."""
@@ -4604,6 +4616,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         deliberately never swallowed.
         """
 
+        model = self._response_model_id(response, model, provider_name)
         if publish_identity and success:
             self._stamp_response_identity(
                 response,
