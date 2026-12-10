@@ -18,10 +18,9 @@ from kestrel_sovereign.llm.adapter import ToolCall
 from kestrel_sovereign.mcp_tasks import MCPTaskHostPolicy
 from kestrel_sovereign.tools.effect_journal import (
     ToolEffectJournalUnavailable, bind_tool_effect_turn, current_tool_effect_execution,
-    execute_tool_effect,
 )
 from kestrel_sovereign.turn_scope import capture_turn_scope
-from tests.unit.test_tool_effect_execution import owner as owner, admit
+from tests.unit.test_tool_effect_execution import owner as owner, admit, execute_tool_effect
 from tests.unit.test_tool_effect_invocation import governed
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(30)]

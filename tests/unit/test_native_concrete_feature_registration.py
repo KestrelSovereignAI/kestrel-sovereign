@@ -444,7 +444,7 @@ async def test_native_task_invariant_failure_keeps_one_original_effect(concrete_
 async def test_result_classification_failure_settles_and_fences_its_original_claim(native_tool_effect_agent, tmp_path, error_type):
     from kestrel_sdk.resources import ResourceOutcomeUnknown
     from kestrel_sovereign.execution_custody import execution_evidence_carriers
-    from kestrel_sovereign.tools.effect_journal import execute_tool_effect
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
 
     host = await native_tool_effect_agent(did='did:test:original-result-classification')
     witness = tmp_path / 'classification-effects'

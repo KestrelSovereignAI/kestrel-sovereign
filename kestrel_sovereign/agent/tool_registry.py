@@ -53,7 +53,8 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
         getattr(tool, "name", None) if tool is not None else None
     )
     direct_tools = getattr(host, "_direct_tools", {})
-    direct_selected = direct_name is not None and direct_tools.get(direct_name) is tool
+    direct_selected = (tool is not None and direct_name is not None
+                       and direct_tools.get(direct_name) is tool)
     direct_owner = host._tool_to_feature.get(direct_name) if direct_selected else None
     direct_batch = host._explored_features.get(direct_owner) if direct_selected else None
     attached = getattr(tool, "feature", None)
@@ -64,7 +65,7 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
             activation_token = getattr(selected, "_kestrel_activation_token", None)
             originals.append((selected, registered, activation_token))
     if not originals and not direct_selected:
-        return None
+        raise ResourceConflict("Selected tool has no stable registration")
     originals = tuple(originals)
 
     def require_current():

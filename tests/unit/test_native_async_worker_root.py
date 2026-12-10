@@ -11,9 +11,9 @@ from kestrel_sovereign.execution_custody import execution_evidence_carriers
 from kestrel_sovereign.features.base import Feature, tool
 from kestrel_sovereign.tool_effect_store import ToolEffectReconciliationRequired
 from kestrel_sovereign.tools.effect_journal import (
-    ToolEffectTurn, ToolEffectJournalUnavailable, current_tool_effect_turn, execute_tool_effect,
+    ToolEffectTurn, ToolEffectJournalUnavailable, current_tool_effect_turn,
 )
-from tests.unit.test_tool_effect_execution import owner as owner
+from tests.unit.test_tool_effect_execution import owner as owner, execute_tool_effect
 from tests.unit.test_tool_effect_invocation import governed
 from tests.utils.native_a2a import manager_for
 

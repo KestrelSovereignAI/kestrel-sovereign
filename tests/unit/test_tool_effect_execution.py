@@ -22,13 +22,23 @@ from kestrel_sovereign.tool_effect_store import (
 from kestrel_sovereign.tools.effect_journal import (
     ToolEffectJournalUnavailable, ToolEffectOutcomeUnconfirmed,
     ToolEffectPrivacyRefused, admit_tool_effect_turn, bind_tool_effect_turn,
-    execute_tool_effect, logical_operation_key, require_persistent_tool_effects,
+    execute_tool_effect as _execute_tool_effect, logical_operation_key,
+    require_persistent_tool_effects,
 )
 from kestrel_sovereign.turn_scope import capture_turn_scope
 from kestrel_sovereign.testing.fixtures import native_tool_effect_agent as native_tool_effect_agent
 
 
 pytestmark = pytest.mark.timeout(30)
+
+
+def _static_registration() -> None:
+    """The synthetic registrations in this component suite never change."""
+
+
+async def execute_tool_effect(owner, **kwargs):
+    kwargs.setdefault("validate_registration", _static_registration)
+    return await _execute_tool_effect(owner, **kwargs)
 
 
 @pytest_asyncio.fixture
@@ -42,6 +52,22 @@ async def admit(owner, key="owned-op"):
         client_key=key, request={"input": "owned-input", "session_id": None},
         invocation_id="owned-invocation",
     )
+
+
+@pytest.mark.asyncio
+async def test_component_effect_without_selected_registration_validator_is_refused(owner, tmp_path):
+    turn = await admit(owner)
+    witness = tmp_path / "effect"
+
+    async def effect():
+        witness.write_text("executed")
+
+    with bind_tool_effect_turn((turn, None)):
+        with pytest.raises(TypeError, match="registration validation is required"):
+            await _execute_tool_effect(owner, registration="unvalidated-tool", arguments={},
+                                       execute=effect)
+    await turn.close()
+    assert not witness.exists()
 
 
 @pytest.mark.asyncio
