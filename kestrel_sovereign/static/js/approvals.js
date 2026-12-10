@@ -134,7 +134,7 @@ function renderPending(pending) {
               <div class="row-flex" style="gap:0.5rem;margin-top:0.75rem;">
                 <button class="btn btn-primary text-sm" onclick="Approvals.decide('${id}',true,'once',false)">Approve</button>
                 <button class="btn btn-secondary text-sm" onclick="Approvals.decide('${id}',false,'once',false)">Reject</button>
-                ${r.native_action ? '' : `<button class="btn btn-secondary text-sm" onclick="Approvals.decide('${id}',true,'once',true)" title="Approve and add a scoped, revocable auto-approve rule">Approve &amp; remember</button>`}
+                ${r.native_action || r.once_only ? '' : `<button class="btn btn-secondary text-sm" onclick="Approvals.decide('${id}',true,'once',true)" title="Approve and add a scoped, revocable auto-approve rule">Approve &amp; remember</button>`}
               </div>
             </div>`;
         })

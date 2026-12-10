@@ -428,8 +428,9 @@ def main():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("merge_existing", [False, True])
 async def test_proxy_uses_negotiated_sdk_transition_before_replacement(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, merge_existing
 ):
     """The host invokes the public SDK lifecycle over real JSON-RPC, not a tool."""
 
@@ -443,6 +444,8 @@ async def test_proxy_uses_negotiated_sdk_transition_before_replacement(
         "token": "new-token-not-for-logs",
         "transport": "polling",
     }
+    if merge_existing:
+        next_config = {**old_config, "enabled": False}
     observed = []
     service_tasks = []
     clients = []
@@ -490,7 +493,15 @@ async def test_proxy_uses_negotiated_sdk_transition_before_replacement(
     try:
         await feature.persist_config(old_config)
         await feature.initialize()
-        await feature.set_config(next_config)
+        if merge_existing:
+            await feature.set_config_with_secret_preservation(
+                {"enabled": False},
+                {"token"},
+                lambda effective: None,
+                merge_existing=True,
+            )
+        else:
+            await feature.set_config(next_config)
 
         # The first service sees old config during ordered cleanup. Only after
         # that lifecycle request resolves does the host issue shutdown and

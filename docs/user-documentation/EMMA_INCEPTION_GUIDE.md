@@ -25,6 +25,9 @@ agent the optional `KestrelAdminFeature` in its feature profile. The
 `kestrel-feature-kestrel-admin` package provides the conversational setup
 guide, feature catalog, and extension guidance. The role is separate from
 Emma’s genesis identity and applies to whichever agent you select.
+In sovereign chat, ask Emma to load an installed feature or update its non-secret
+settings on another running local agent. The approval shows the exact target
+and change, and Emma applies it after you approve.
 
 ## Prerequisites
 

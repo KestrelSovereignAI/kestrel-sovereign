@@ -1,0 +1,380 @@
+"""Sovereign-approved feature changes on a running agent of the same host."""
+
+import asyncio
+import json
+import logging
+from contextlib import AsyncExitStack
+
+from fastapi import HTTPException
+from kestrel_sdk.tools.result import ToolResult
+
+from kestrel_sovereign.agent.turn_lifecycle import current_turn_is_signal_driven
+from kestrel_sovereign.endpoints.features import (
+    ConfigUpdateRequest,
+    _feature_config_ingress_fence,
+    _feature_config_update_lock,
+    _settle_feature_transition,
+    _update_feature_config_generation,
+)
+from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.feature_registry import (
+    feature_disable_refusal,
+    get_installed_feature_runtime,
+)
+from kestrel_sovereign.features import (
+    agent_profile_includes_feature,
+    discover_feature_selections,
+    ensure_subagent_dispatch,
+    get_disabled_features,
+)
+from kestrel_sovereign.features.security.approval_queue import classify_denial
+from kestrel_sovereign.security.host_authority import (
+    HostAuthorityError,
+    require_sovereign_caller,
+)
+
+_APPROVAL_SECONDS = 300
+# Emma's turn owns its own conversation lock. Bound only admission to the
+# peer's locks, so a peer that is waiting on Emma cannot deadlock this turn.
+_ADMISSION_SECONDS = 5
+logger = logging.getLogger(__name__)
+
+
+class PeerFeatureChangeRefused(ValueError):
+    """A diagnostic safe to share in the requesting chat."""
+
+
+def _resolve_peer(admin, agent_name: str):
+    actor = require_sovereign_caller("Managing another agent's features")
+    source = admin.agent
+    manager = getattr(source, "_agent_manager", None)
+    if (
+        manager is None
+        or source.features.get(admin.name) is not admin
+        or not getattr(admin, "enabled", True)
+        or not agent_profile_includes_feature(source, admin.name)
+        or manager.get_agent(manager.get_agent_name(source.did) or "") is not source
+        or current_turn_is_signal_driven()
+    ):
+        raise PeerFeatureChangeRefused(
+            "Use this feature from the designated admin agent's sovereign chat."
+        )
+    target = manager.get_agent(agent_name.strip())
+    if target is None or not target.did:
+        raise PeerFeatureChangeRefused(
+            "Choose a running local agent on this Kestrel host."
+        )
+    if target is source:
+        raise PeerFeatureChangeRefused(
+            "Use the local feature tools to manage this agent."
+        )
+    routing_name = manager.get_agent_name(target.did)
+    if not routing_name or manager.get_agent(routing_name) is not target:
+        raise PeerFeatureChangeRefused("The target agent is no longer available.")
+    return actor, routing_name, target
+
+
+def _check_target_policy(target, name: str) -> None:
+    if not name.isidentifier():
+        raise PeerFeatureChangeRefused(
+            "Use the exact feature class name from the catalog."
+        )
+    if feature_disable_refusal(name) or name in get_disabled_features():
+        raise PeerFeatureChangeRefused(
+            "This feature is protected or disabled by host policy."
+        )
+    mandate = target._persisted_spawn_mandate
+    if mandate and mandate.features_allowed and name not in mandate.features_allowed:
+        raise PeerFeatureChangeRefused(
+            "The target agent's mandate does not allow this feature."
+        )
+
+
+def _private_or_ambiguous(schema: dict) -> bool:
+    # Objects are replaced as a whole. Refuse any field that could contain
+    # credentials we cannot safely preserve through a top-level patch.
+    return (
+        schema.get("readOnly") is True
+        or schema.get("writeOnly") is True
+        or schema.get("format") == "password"
+        or bool(
+            {"$ref", "allOf", "anyOf", "oneOf", "patternProperties"} & schema.keys()
+        )
+        or any(
+            _private_or_ambiguous(child)
+            for child in schema.get("properties", {}).values()
+            if isinstance(child, dict)
+        )
+        or (
+            isinstance(schema.get("items"), dict)
+            and _private_or_ambiguous(schema["items"])
+        )
+    )
+
+
+def _declares_value(schema: dict, value: object) -> bool:
+    if isinstance(value, dict):
+        fields = schema.get("properties") or {}
+        return all(
+            isinstance(fields.get(key), dict) and _declares_value(fields[key], nested)
+            for key, nested in value.items()
+        )
+    if isinstance(value, list):
+        item = schema.get("items")
+        return isinstance(item, dict) and all(
+            _declares_value(item, nested) for nested in value
+        )
+    return True
+
+
+def _check_public_patch(feature, patch: dict) -> None:
+    schema = feature.config_schema or {}
+    fields = schema.get("properties", {})
+    for key, value in patch.items():
+        declared = fields.get(key)
+        if (
+            not isinstance(declared, dict)
+            or _private_or_ambiguous(declared)
+            or not _declares_value(declared, value)
+        ):
+            raise PeerFeatureChangeRefused(
+                "Use only declared non-secret settings. Enter credentials through credential setup."
+            )
+
+
+def _load_candidate(target, name: str):
+    selection = discover_feature_selections().get(name)
+    if selection is not None:
+        cls = selection.feature_class
+        if getattr(cls, "requires_explicit_agent_profile", False):
+            raise PeerFeatureChangeRefused(
+                "This feature requires explicit selection in the host profile."
+            )
+        feature = ensure_subagent_dispatch(cls)(target)
+    else:
+        runtime = get_installed_feature_runtime(name)
+        if runtime is None or runtime.runtime != "isolated-venv":
+            raise PeerFeatureChangeRefused("This feature is not installed on the host.")
+        from kestrel_sovereign.features.isolated_runtime import ProxyFeature
+
+        feature = ProxyFeature(target, runtime)
+    if feature.get_router() is not None:
+        raise PeerFeatureChangeRefused(
+            "This feature's web routes require loading at agent startup."
+        )
+    return feature
+
+
+async def _load(target, name: str, current, actor: str) -> dict:
+    if current is not None and getattr(current, "enabled", True):
+        return {"status": "already_enabled"}
+    feature = current if current is not None else _load_candidate(target, name)
+    await target._activate_feature_runtime(feature, notify_ready=False)
+    try:
+        if target._feature_enablement_store is None:
+            return {"status": "persistence_unconfirmed"}
+        await target.persist_feature_enablement("feature", name, "enabled", actor=actor)
+    except Exception as error:
+        if is_execution_control_error(error):
+            raise
+        logger.warning(
+            "Could not confirm peer feature enablement persistence (%s)",
+            type(error).__name__,
+        )
+        return {"status": "persistence_unconfirmed"}
+    finally:
+        await target._notify_feature_runtime_ready(feature)
+    return {"status": "enabled"}
+
+
+def inspect_peer_features(admin, agent_name: str, feature_name: str = "") -> ToolResult:
+    try:
+        _, routing_name, target = _resolve_peer(admin, agent_name)
+        if feature_name:
+            feature = target.features.get(feature_name)
+            if feature is None:
+                return ToolResult.failed(
+                    f"{feature_name} is not loaded on {routing_name}."
+                )
+            schema = feature.config_schema or {}
+            fields = {
+                name: {
+                    "type": prop.get("type"),
+                    "description": prop.get("description", ""),
+                }
+                for name, prop in schema.get("properties", {}).items()
+                if isinstance(prop, dict) and not _private_or_ambiguous(prop)
+            }
+            return ToolResult.ok(
+                f"Found {feature_name} on {routing_name}.",
+                data={
+                    "agent": routing_name,
+                    "feature": feature_name,
+                    "enabled": getattr(feature, "enabled", True),
+                    "settings": fields,
+                },
+            )
+        return ToolResult.ok(
+            f"Found {routing_name}.",
+            data={
+                "agent": routing_name,
+                "features": [
+                    {"feature": name, "enabled": getattr(feature, "enabled", True)}
+                    for name, feature in sorted(target.features.items())
+                ],
+            },
+        )
+    except (HostAuthorityError, PeerFeatureChangeRefused) as error:
+        return ToolResult.failed(str(error))
+
+
+async def request_peer_feature_change(
+    admin,
+    tool_name: str,
+    agent_name: str,
+    feature_name: str,
+    patch: dict | None = None,
+) -> ToolResult:
+    """Hold no target locks during approval, then mutate the exact live generation."""
+    operation = "configure" if patch is not None else "load"
+    try:
+        actor, routing_name, target = _resolve_peer(admin, agent_name)
+        _check_target_policy(target, feature_name)
+        current = target.features.get(feature_name)
+        target_did = target.did
+        if current is not None and getattr(
+            type(current), "requires_explicit_agent_profile", False
+        ):
+            raise PeerFeatureChangeRefused(
+                "This feature is controlled by the host profile."
+            )
+        if patch is not None:
+            patch = _copy_patch(patch)
+            if current is None:
+                raise PeerFeatureChangeRefused(
+                    "Load this feature before configuring it."
+                )
+            _check_public_patch(current, patch)
+
+        security = admin.agent.features.get("SecurityFeature")
+        if security is None or not getattr(security, "enabled", True):
+            raise PeerFeatureChangeRefused(
+                "This admin agent's approval queue is unavailable."
+            )
+        details = {
+            "operation": operation,
+            "agent": routing_name,
+            "agent_did": target_did,
+            "feature": feature_name,
+        }
+        if patch is not None:
+            details["settings"] = patch
+        if len(json.dumps(details, indent=2)) > 4000:
+            raise PeerFeatureChangeRefused(
+                "Split the settings into smaller changes so the full approval can be reviewed."
+            )
+        approved, scope = await security.approval_queue.request_approval(
+            admin.name,
+            tool_name,
+            details,
+            timeout=_APPROVAL_SECONDS,
+            sovereign_once=True,
+            audit_action="peer_feature_change",
+        )
+        if not approved:
+            decision = classify_denial(scope)
+            return ToolResult.failed(
+                f"Feature change declined: {decision.description}."
+            )
+
+        async with AsyncExitStack() as stack:
+            async with asyncio.timeout(_ADMISSION_SECONDS):
+                await stack.enter_async_context(_feature_config_update_lock(target))
+                lease = (
+                    await stack.enter_async_context(
+                        _feature_config_ingress_fence(current)
+                    )
+                    if patch is not None
+                    else None
+                )
+
+            async def apply():
+                current_actor, _, resolved = _resolve_peer(admin, routing_name)
+                if (
+                    actor != current_actor
+                    or resolved is not target
+                    or target.did != target_did
+                    or target.features.get(feature_name) is not current
+                ):
+                    raise PeerFeatureChangeRefused(
+                        "The agent or feature changed while approval was pending. Ask again."
+                    )
+                _check_target_policy(target, feature_name)
+                if patch is None:
+                    return await _load(target, feature_name, current, actor)
+                _check_public_patch(current, patch)
+                await _update_feature_config_generation(
+                    target,
+                    current,
+                    feature_name,
+                    ConfigUpdateRequest(config=patch),
+                    lease,
+                    merge_nonsecret=True,
+                )
+                return {"status": "configured"}
+
+            result = await _settle_feature_transition(
+                target,
+                apply,
+                feature_name=feature_name,
+                operation=operation,
+                admission_timeout=_ADMISSION_SECONDS,
+            )
+    except (HostAuthorityError, PeerFeatureChangeRefused) as error:
+        return ToolResult.failed(str(error))
+    except TimeoutError as error:
+        if is_execution_control_error(error):
+            raise
+        return ToolResult.failed(
+            "The feature change timed out. Check its state before retrying."
+        )
+    except Exception as error:
+        # Feature code and validation errors can quote stored configuration.
+        if is_execution_control_error(error):
+            raise
+        logger.warning(
+            "Peer feature %s did not complete (%s)", operation, type(error).__name__
+        )
+        detail = (
+            "The feature rejected these settings."
+            if isinstance(error, HTTPException) and error.status_code == 422
+            else "Kestrel could not confirm the feature change. Check its state before retrying."
+        )
+        return ToolResult.failed(detail)
+
+    result.update(agent=routing_name, feature=feature_name)
+    if result["status"] == "persistence_unconfirmed":
+        return ToolResult.partial(
+            confirmation=f"Loaded {feature_name} on {routing_name}.",
+            error="Kestrel could not confirm that it will stay enabled after restart.",
+            data=result,
+        )
+    verb = {
+        "configured": "Configured",
+        "enabled": "Loaded",
+        "already_enabled": "Already enabled",
+    }[result["status"]]
+    return ToolResult.ok(f"{verb} {feature_name} on {routing_name}.", data=result)
+
+
+def _copy_patch(patch: dict) -> dict:
+    if not isinstance(patch, dict):
+        raise PeerFeatureChangeRefused("Supply the settings as a JSON object.")
+    try:
+        encoded = json.dumps(patch, allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as error:
+        raise PeerFeatureChangeRefused("Settings must be valid JSON.") from error
+    # Leave room for the target and action in the approval preview.
+    if not patch or len(encoded) > 3000:
+        raise PeerFeatureChangeRefused("Provide a small, nonempty set of settings.")
+    return json.loads(encoded)

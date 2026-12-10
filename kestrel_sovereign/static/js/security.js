@@ -299,7 +299,7 @@ export const Security = {
                         <p style="margin-top: 1rem; color: var(--text-secondary); font-size: 0.875rem;">
                             Choose how to handle this permission:
                         </p>
-                        ${data.native_action ? '' : `<p style="margin: 0.5rem 0 0; color: var(--warning); font-size: 0.8125rem;">
+                        ${data.native_action || data.once_only ? '' : `<p style="margin: 0.5rem 0 0; color: var(--warning); font-size: 0.8125rem;">
                             Choosing Auto approves this request once and enables server approval
                             for eligible future requests. Explicit Deny blocks; Always Ask still prompts.
                             <strong>Auto: Session</strong> lasts until the session is reset;
@@ -356,7 +356,7 @@ export const Security = {
                         type: 'danger',
                         onClick: () => this._enableGlobalAutoFromModal('always', wrappedResolve, approvalModal)
                     }
-                ].filter((_, index) => !data.native_action || index < 2),
+                ].filter((_, index) => !(data.native_action || data.once_only) || index < 2),
                 onClose: () => wrappedResolve({ approved: false, scope: 'once' })
             });
             if (approvalModal.isCurrent()) this._activeApprovalModal = approvalModal;
