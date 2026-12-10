@@ -507,10 +507,11 @@ async def execute_tool_effect(
     execution_lifetime: Callable[[], AbstractAsyncContextManager] | None = None,
     witness: object | None = None,
 ) -> Any:
-    """Claim durably and revalidate the registration selected before hooks.
+    """Claim durably and revalidate the selected registration before execution.
 
-    Dispatchers retain ``expected_generation`` from selection through awaited
-    approval. Component callers without hooks capture it here before admission.
+    The registry generation is retained in claim evidence, but admission uses
+    the selected tool's validator. Unrelated tools can mount or unmount while
+    a claim waits for permission.
     """
     turn = current_tool_effect_turn(owner)
     if turn is None:
@@ -566,8 +567,6 @@ async def execute_tool_effect(
                 async with execution_lifetime() if execution_lifetime is not None else nullcontext():
                     require_execution_work(owner)
                     turn.require_confirmed()
-                    if registry_generation(owner) != generation:
-                        raise ResourceConflict('Tool registration changed during effect admission')
                     validators = ([prepared.validate] if prepared is not None else [])
                     if validate_registration is not None:
                         validators.append(validate_registration)

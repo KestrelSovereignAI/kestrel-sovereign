@@ -426,6 +426,29 @@ async def test_external_named_dispatch_owns_its_explicit_operation_without_a_mod
     assert not owner._active_request_ids
 
 
+async def test_named_direct_tool_withdrawn_after_claim_cannot_execute(bound_operation, monkeypatch):
+    from kestrel_sdk.resources import ResourceConflict
+
+    owner, binding, witness = bound_operation
+    original_claim = owner.tool_effect_store.claim
+    withdrawn = []
+
+    async def claim_then_unmount(*args, **kwargs):
+        claim = await original_claim(*args, **kwargs)
+        assert owner.unregister_dynamic_tools('mcp:owned-operation') == 1
+        withdrawn.append(True)
+        return claim
+
+    monkeypatch.setattr(owner.tool_effect_store, 'claim', claim_then_unmount)
+    with pytest.raises(ResourceConflict, match='Original direct tool registration changed'):
+        await owner.execute_named_tool(binding.name, {'marker': 'forbidden'},
+            session_id='owned-withdrawn-session', operation_id='owned-withdrawn-intent')
+    assert withdrawn, 'The original direct tool was not unmounted after claim'
+    assert not witness.exists(), 'An unmounted direct tool executed'
+    assert await owner.tool_effect_store.database.fetchone(
+        'SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+
+
 async def test_external_named_intent_and_effect_share_the_same_owned_argument_snapshot(bound_operation, monkeypatch):
     owner, binding, witness = bound_operation
     arguments = {'marker': 'original'}
@@ -973,7 +996,7 @@ async def test_custom_feature_dispatch_cannot_repeat_an_unconfirmed_file_effect(
 
 
 @pytest.mark.parametrize('lane', ['chat', 'named'])
-@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'foreign-owner', 'registry'])
+@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'foreign-owner'])
 async def test_custom_feature_revalidates_its_original_registration_after_permission(
     custom_feature_dispatch, native_tool_effect_agent, lane, change,
 ):
@@ -997,9 +1020,6 @@ async def test_custom_feature_revalidates_its_original_registration_after_permis
                 feature.execute_as_subagent = replacement.execute_as_subagent
             elif change == 'disabled':
                 feature.enabled = False
-            elif change == 'registry':
-                assert owner.register_dynamic_tools('owned-permission-generation',
-                    list(owner._direct_tools.values())[:1]) == 1
             else:
                 feature.agent = foreign
             return HookOutput.allow()
@@ -1016,6 +1036,36 @@ async def test_custom_feature_revalidates_its_original_registration_after_permis
     assert not witness.exists(), 'A replaced or foreign feature entered its physical effect'
     assert await owner.tool_effect_store.database.fetchone(
         'SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+
+
+@pytest.mark.parametrize('lane', ['chat', 'named'])
+async def test_custom_feature_survives_unrelated_tool_mount_during_permission(
+    custom_feature_dispatch, lane,
+):
+    from kestrel_sdk.hooks.base import Hook, HookEvent, HookOutput
+    from kestrel_sdk.resources import ResourceOutcomeUnknown
+
+    owner, _feature, witness, _original, invoke = custom_feature_dispatch
+
+    class MountUnrelatedTool(Hook):
+        def __init__(self):
+            super().__init__('unrelated-custom-feature-approval', [HookEvent.PRE_SUBAGENT_CALL])
+            self.calls = 0
+
+        async def execute(self, value):
+            self.calls += 1
+            assert owner.register_dynamic_tools('owned-permission-unrelated',
+                list(owner._direct_tools.values())[:1]) == 1
+            return HookOutput.allow()
+
+    hook = MountUnrelatedTool()
+    owner.hooks_manager.register(hook)
+    with pytest.raises(ResourceOutcomeUnknown):
+        await invoke(lane)
+    assert hook.calls == 1, 'Permission hook never mounted the unrelated tool'
+    assert witness.read_text().splitlines() == ['once']
+    assert await owner.tool_effect_store.database.fetchone(
+        'SELECT state FROM tool_effect_claims') == ('UNCONFIRMED',)
 
 
 @pytest.mark.parametrize('lane', ['chat', 'named', 'bound'])
