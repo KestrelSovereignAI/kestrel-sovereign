@@ -30,7 +30,7 @@ class TestModelSetOpenRouter:
     async def _feature(self) -> tuple[ModelAgent, MagicMock]:
         llm_service = MagicMock()
         llm_service.get_model_preference.return_value = {"model": "auto"}
-        llm_service.prepare_explicit_plan_pin = AsyncMock()
+        llm_service.prepare_plan_pin = AsyncMock()
         agent = SimpleNamespace(llm_service=llm_service, features={})
         feature = ModelAgent(agent)
         await feature.initialize()
@@ -50,7 +50,7 @@ class TestModelSetOpenRouter:
     async def test_model_set_warms_only_the_requested_plan_route(self, selector, routes, requested_route):
         feature, llm_service = await self._feature()
         llm_service.providers = [{"name": f"openai:{route}", "vendor": "openai"} for route in routes]
-        llm_service.prepare_explicit_plan_pin = LLMService.prepare_explicit_plan_pin.__get__(llm_service)
+        llm_service.prepare_plan_pin = LLMService.prepare_plan_pin.__get__(llm_service)
         llm_service._filter_providers_by_selector = LLMService._filter_providers_by_selector
         llm_service.discover_models_for_route = AsyncMock(return_value=[
             ModelInfo(id="gpt-6.2-sol", provider="openai", display_name="GPT-6.2 Sol"),
@@ -72,7 +72,7 @@ class TestModelSetOpenRouter:
     async def test_refused_plan_switch_does_not_start_discovery(self):
         feature, llm_service = await self._feature()
         llm_service.providers = [{"name": "openai:plan"}]
-        llm_service.prepare_explicit_plan_pin = LLMService.prepare_explicit_plan_pin.__get__(llm_service)
+        llm_service.prepare_plan_pin = LLMService.prepare_plan_pin.__get__(llm_service)
         llm_service.resolve_model_preference.side_effect = ValueError("plan route denied")
         llm_service.discover_models_for_route = AsyncMock()
 
@@ -81,6 +81,33 @@ class TestModelSetOpenRouter:
         assert result.status is ToolResultStatus.ERROR
         llm_service.discover_models_for_route.assert_not_awaited()
         llm_service.set_model_preference.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_bare_plan_switch_rechecks_live_membership(self):
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+        from tests.utils.process_local_llm_service import process_local_service
+
+        adapter = CodexAdapter()
+        service = process_local_service([{
+            "name": "openai:plan", "vendor": "openai", "route": "plan", "model": "auto", "adapter": adapter,
+        }])
+        service._route_catalogs = {"openai:plan": [
+            ModelInfo(id="retired-model", provider="openai", display_name="Retired Model"),
+        ]}
+
+        async def refresh(_vendor, _route):
+            adapter.invalidate_model_catalog()
+            return []
+
+        service.discover_models_for_route = AsyncMock(side_effect=refresh)
+        feature = ModelAgent(SimpleNamespace(llm_service=service, features={}))
+        await feature.initialize()
+
+        result = await feature.set_model("retired-model")
+
+        assert result.status is ToolResultStatus.ERROR
+        assert not service.get_model_preference()
+        service.discover_models_for_route.assert_awaited_once_with("openai", "plan")
 
     @pytest.mark.asyncio
     async def test_cached_openrouter_model_keeps_full_id_and_uses_openrouter(self):

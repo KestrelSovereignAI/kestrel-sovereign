@@ -578,7 +578,7 @@ def test_set_model_endpoint_refreshes_an_explicit_plan_pin_before_saving(route):
     service = MagicMock()
     service.providers = [{"name": "openai:plan", "vendor": "openai"}]
     service._filter_providers_by_selector = LLMService._filter_providers_by_selector
-    service.prepare_explicit_plan_pin = LLMService.prepare_explicit_plan_pin.__get__(service)
+    service.prepare_plan_pin = LLMService.prepare_plan_pin.__get__(service)
     service.discover_models_for_route = AsyncMock()
     service.get_model_preference.return_value = {
         "vendor": "openai", "model": "gpt-6.2-sol", "route": route,
@@ -600,6 +600,38 @@ def test_set_model_endpoint_refreshes_an_explicit_plan_pin_before_saving(route):
         selector = "openai:plan" if route else "openai"
         assert response.json()["full_model"] == f"{selector}/gpt-6.2-sol"
         service.set_model_preference.assert_called_once_with("gpt-6.2-sol", "openai", route)
+    finally:
+        _restore_app(app, original)
+
+
+def test_set_model_endpoint_rechecks_a_bare_plan_model_before_persisting():
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from kestrel_sovereign.llm.model_metadata import ModelInfo
+    from tests.utils.process_local_llm_service import process_local_service
+
+    adapter = CodexAdapter()
+    service = process_local_service([{
+        "name": "openai:plan", "vendor": "openai", "route": "plan", "model": "auto", "adapter": adapter,
+    }])
+    service._route_catalogs = {"openai:plan": [
+        ModelInfo(id="retired-model", provider="openai", display_name="Retired Model"),
+    ]}
+
+    async def refresh(vendor, route):
+        assert (vendor, route) == ("openai", "plan")
+        adapter.invalidate_model_catalog()
+        return []
+
+    service.discover_models_for_route = AsyncMock(side_effect=refresh)
+    app, original = _prepare_app(MagicMock(llm_service=service))
+    try:
+        with patch.dict("os.environ", {"KESTREL_API_KEY": "test-key"}):
+            with TestClient(app) as client:
+                response = client.post("/api/model/set", json={"model": "retired-model"}, headers=_api_headers())
+        assert response.status_code == 400
+        assert "discovery catalog has no match" in response.json()["detail"]
+        assert not service.get_model_preference()
+        service.discover_models_for_route.assert_awaited_once_with("openai", "plan")
     finally:
         _restore_app(app, original)
 

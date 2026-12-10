@@ -26,6 +26,7 @@ from kestrel_sovereign.execution_custody import (
 
 from .discovery_deadline import DiscoveryStepTimeout, discovery_route_deadline_seconds
 from .model_cache import (
+    DEFAULT_CACHE_TTL_SECONDS,
     DiscoveryStatus,
     ModelCatalogSnapshot,
     SharedModelCache,
@@ -2009,15 +2010,11 @@ class ModelDiscoveryMixin:
         fresh install before ``models_cache.json`` exists).
         """
         catalogs: dict[str, list[ModelInfo]] = {}
-        known = getattr(self, "_route_catalogs", None) or {}
         for route_key, adapter in self._route_specific_catalog_adapters():
             if only_missing:
-                current = adapter.current_catalog_models()
+                current = adapter.current_catalog_models(max_age=DEFAULT_CACHE_TTL_SECONDS)
                 if current:
                     catalogs[route_key] = current
-                    continue
-                if current is None and known.get(route_key):
-                    catalogs[route_key] = known[route_key]
                     continue
             catalogs[route_key] = await self._fetch_route_catalog(route_key, adapter)
         self._route_catalogs = catalogs

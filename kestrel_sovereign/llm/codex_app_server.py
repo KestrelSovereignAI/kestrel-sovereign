@@ -414,6 +414,7 @@ class CodexAppServerClient:
         # only tasks registered with a turn's dynamic-tool handler.
         self._server_request_tasks: dict[asyncio.Task, Callable] = {}
         self._server_request_failure: BaseException | None = None
+        self._protocol_retirement = False
         self._closing = False
         self._retiring = False
         self._close_task: asyncio.Task | None = None
@@ -1042,9 +1043,10 @@ class CodexAppServerClient:
 
     async def _join_server_requests(self) -> None:
         requests = tuple(self._server_request_tasks.items())
-        for task, _ in requests:
-            if not task.done():
-                task.cancel()
+        if not self._protocol_retirement:
+            for task, _ in requests:
+                if not task.done():
+                    task.cancel()
         for task, completion in requests:
             outcome = await await_owned_task(task)
             # Cancellation before the original Task's first step cannot run
@@ -1231,7 +1233,7 @@ class CodexAppServerClient:
                     logger.warning("codex app-server: non-JSON line: %s", line[:200])
                     continue
                 self._dispatch(msg)
-                if isinstance(self._server_request_failure, CodexProtocolRefusal):
+                if self._protocol_retirement:
                     break
         except asyncio.CancelledError as exc:
             if is_execution_control_error(exc):
@@ -1506,10 +1508,7 @@ class CodexAppServerClient:
                 and sum(key not in self._turn_sinks for key in self._thread_protocol_refusals)
                 >= _MAX_DORMANT_PROTOCOL_REFUSALS
             ):
-                self._server_request_failure = CodexProtocolRefusal(
-                    "Codex exceeded the dormant protocol-refusal limit."
-                )
-                self._fail_all(self._server_request_failure)
+                self._refuse_connection("Codex exceeded the dormant protocol-refusal limit.")
                 return
             self._thread_protocol_refusals[thread_id] = error
             sink = self._turn_sinks.get(thread_id)
@@ -1525,6 +1524,14 @@ class CodexAppServerClient:
             for key, sink in self._turn_sinks.items():
                 self._thread_protocol_refusals[key] = error
                 sink.put_nowait({"__bridge_error__": error})
+
+    def _refuse_connection(self, message: str) -> CodexProtocolRefusal:
+        """Fence admission while already-started, governed callbacks settle."""
+        refusal = CodexProtocolRefusal(message)
+        self._protocol_retirement = True
+        self._server_request_failure = refusal
+        self._fail_all(refusal)
+        return refusal
 
     def _tool_callback_refusal(self, thread_id: Optional[str]) -> Optional[CodexProtocolRefusal]:
         if self._server_request_failure is not None:
@@ -1926,10 +1933,7 @@ class CodexAppServerClient:
     def _retain_thread_start(self, thread_id: str, owner: asyncio.Task) -> Optional[CodexProtocolRefusal]:
         self._release_thread_start(thread_id)
         if len(self._unclaimed_thread_starts) >= _MAX_DORMANT_PROTOCOL_REFUSALS:
-            refusal = CodexProtocolRefusal("Codex exceeded the unclaimed thread-start limit.")
-            self._server_request_failure = refusal
-            self._fail_all(refusal)
-            return refusal
+            return self._refuse_connection("Codex exceeded the unclaimed thread-start limit.")
 
         def abandon(_finished: asyncio.Task) -> None:
             # Validation, cancellation, or lock withdrawal may stop this

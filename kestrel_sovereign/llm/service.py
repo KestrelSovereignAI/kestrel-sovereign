@@ -2655,15 +2655,24 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         if self._preference_persistence_callback:
             self._schedule_preference_persistence(model, vendor, route)
 
-    async def prepare_explicit_plan_pin(self, model: str, route: Optional[str]) -> None:
-        """Authorize an OpenAI pin and refresh Plan if it is the sole target."""
-        if route is None:
+    async def prepare_plan_pin(
+        self, model: str, vendor: Optional[str], route: Optional[str],
+    ) -> None:
+        """Authorize and refresh a pin which relies on Plan membership."""
+        plan_routes = self._filter_providers_by_selector(self.providers, "openai:plan")
+        if not plan_routes:
+            return
+        if vendor is None:
+            if self._resolve_vendor_for_model(model, route=route) != "openai" or not any(
+                model in (self._scoped_catalog_model_ids(candidate) or ()) for candidate in plan_routes
+            ):
+                return
+        elif route is None:
             routes = self._filter_providers_by_selector(self.providers, "openai")
-            if [candidate["name"] for candidate in routes] != ["openai:plan"]:
+            if routes != plan_routes:
                 return
         self.resolve_model_preference(model, "openai", "plan", validate=False)
-        if self._filter_providers_by_selector(self.providers, "openai:plan"):
-            await self.discover_models_for_route("openai", "plan")
+        await self.discover_models_for_route("openai", "plan")
 
     def resolve_model_preference(
         self,

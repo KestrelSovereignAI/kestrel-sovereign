@@ -2337,8 +2337,8 @@ async def set_current_model(request: Request):
             # waits for this selection to be persisted (#3554).
             async with agent.llm_service.mandate_change():
                 with override_writer(provenance):
-                    if vendor == "openai" and route in (None, "plan"):
-                        await agent.llm_service.prepare_explicit_plan_pin(model_name, route)
+                    if vendor in (None, "openai") and route in (None, "plan"):
+                        await agent.llm_service.prepare_plan_pin(model_name, vendor, route)
                     agent.llm_service.set_model_preference(model_name, vendor, route)
                 # Re-read the selection so the response reflects any vendor
                 # auto-resolution that happened inside set_model_preference.

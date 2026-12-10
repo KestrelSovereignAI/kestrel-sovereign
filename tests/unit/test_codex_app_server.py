@@ -512,6 +512,49 @@ class TestServerRequestHandlerRegistration:
         assert list(client._thread_protocol_refusals) == ["first"]
 
     @pytest.mark.asyncio
+    async def test_protocol_retirement_lets_admitted_tool_callback_finish(self, monkeypatch):
+        import asyncio
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        monkeypatch.setattr("kestrel_sovereign.llm.codex_app_server._MAX_DORMANT_PROTOCOL_REFUSALS", 1)
+        client = self._client()
+        client._proc = SimpleNamespace(stdout=object(), wait=AsyncMock(return_value=0))
+        sink = client.open_turn_sink("active")
+        entered, release = asyncio.Event(), asyncio.Event()
+        finished = []
+
+        async def handle(params):
+            entered.set()
+            await release.wait()
+            finished.append(params["callId"])
+            return {"success": True}
+
+        async def frames():
+            for thread in ("first", "overflow"):
+                yield json.dumps({"method": "item/started", "params": {
+                    "threadId": thread, "item": {"type": "unknownTool"},
+                }}).encode()
+
+        client._iter_stdout_frames = frames
+        client.register_server_request_handler("item/tool/call", handle, thread_id="active")
+        client._dispatch({"id": 10, "method": "item/tool/call", "params": {"threadId": "active", "callId": "accepted"}})
+        await asyncio.wait_for(entered.wait(), 2)
+        reader = asyncio.create_task(client._read_loop())
+        try:
+            with pytest.raises(CodexProtocolRefusal, match="dormant protocol-refusal limit"):
+                await asyncio.wait_for(anext(client.iter_turn_events(sink, thread_id="active")), 2)
+            client._dispatch({"id": 11, "method": "item/tool/call", "params": {"threadId": "active", "callId": "too-late"}})
+            assert not reader.done()
+        finally:
+            release.set()
+            with pytest.raises(CodexProtocolRefusal, match="dormant protocol-refusal limit"):
+                await asyncio.wait_for(reader, 2)
+        assert finished == ["accepted"]
+        assert client._sent == [{"id": 10, "result": {"success": True}}]
+
+    @pytest.mark.asyncio
     async def test_unknown_request_is_latched_before_completion_and_audit(self, monkeypatch):
         import asyncio
 

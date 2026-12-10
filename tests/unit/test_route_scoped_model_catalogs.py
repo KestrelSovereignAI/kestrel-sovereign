@@ -172,6 +172,42 @@ async def test_plan_only_general_catalog_applies_catalog_visibility(tmp_path, mo
 
 
 @pytest.mark.asyncio
+async def test_general_plan_listing_refreshes_its_expired_catalog_even_with_a_warm_shared_cache(monkeypatch):
+    from kestrel_sovereign.llm import codex_adapter
+    from kestrel_sovereign.llm.model_cache import DEFAULT_CACHE_TTL_SECONDS
+    from tests.utils.process_local_llm_service import process_local_service
+
+    adapter = codex_adapter.CodexAdapter()
+    now = 1000.0
+    advertised_model = "original-plan-model"
+    requests = []
+
+    async def request(method, _params, *, timeout):
+        if method == "model/list":
+            requests.append(advertised_model)
+            return {"data": [{"model": advertised_model}]}
+        assert method == "config/read"
+        return {"config": {}}
+
+    monkeypatch.setattr(codex_adapter, "time", SimpleNamespace(monotonic=lambda: now), raising=False)
+    adapter._client = SimpleNamespace(ensure_started=AsyncMock(), request=request)
+    service = process_local_service([{
+        "name": "openai:plan", "vendor": "openai", "route": "plan", "model": "auto", "adapter": adapter,
+    }])
+    service.reconcile_embedding_capabilities = AsyncMock()
+    service.reconcile_decision_capabilities = AsyncMock()
+    get_shared_model_cache().set([_chat("api-only")])
+
+    assert [model.id for model in await service.discover_all_models()] == ["original-plan-model"]
+    advertised_model = "new-plan-model"
+    now += DEFAULT_CACHE_TTL_SECONDS - 1
+    assert [model.id for model in await service.discover_all_models()] == ["original-plan-model"]
+    now += 1
+    assert [model.id for model in await service.discover_all_models()] == ["new-plan-model"]
+    assert requests == ["original-plan-model", "new-plan-model"]
+
+
+@pytest.mark.asyncio
 async def test_cold_plan_listing_excludes_shared_api_rows_while_refreshing(monkeypatch):
     from kestrel_sovereign.llm.codex_adapter import CodexAdapter
     from tests.utils.process_local_llm_service import process_local_service

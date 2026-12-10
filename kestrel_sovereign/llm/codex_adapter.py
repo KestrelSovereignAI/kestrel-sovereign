@@ -46,6 +46,7 @@ import os
 import random
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
@@ -1022,6 +1023,7 @@ class CodexAdapter(LLMAdapter):
         self._live_model_rows: List[Dict[str, Any]] = []
         self._model_catalog_loaded = False
         self._model_catalog_invalidated = False
+        self._model_catalog_published_at = 0.0
         self._configured_codex_model: Optional[str] = None
         self._codex_config_known = False
         # session_id → (thread_id, fingerprint). The fingerprint guards
@@ -3828,11 +3830,13 @@ class CodexAdapter(LLMAdapter):
             raise
         return self._visible_codex_models(catalog)
 
-    def current_catalog_models(self) -> Optional[list[ModelInfo]]:
+    def current_catalog_models(self, *, max_age: Optional[float] = None) -> Optional[list[ModelInfo]]:
         """Project the same verified snapshot used by explicit plan pins."""
         membership = self.live_model_membership()
         if membership is None:
             return None
+        if max_age is not None and time.monotonic() - self._model_catalog_published_at >= max_age:
+            return []
         return self._visible_codex_models() if membership else []
 
     def invalidate_model_catalog(self) -> None:
@@ -3905,6 +3909,7 @@ class CodexAdapter(LLMAdapter):
         self._live_model_rows = catalog.rows
         self._model_catalog_loaded = True
         self._model_catalog_invalidated = False
+        self._model_catalog_published_at = time.monotonic()
 
     def _read_codex_models_cache(self) -> List[Dict[str, Any]]:
         """Current process's model snapshot (legacy accessor for callers)."""
