@@ -154,6 +154,7 @@ async def test_reanchor_preview_labels_verified_historical_receipt_separately(tm
     assert literal.hash != prior.hash
     node = SimpleNamespace(properties={
         "doctrine_bundle_hash": prior.hash,
+        "doctrine_bundle_files": prior.files,
         "doctrine_anchored_paths": [OLD],
     })
     agent = SimpleNamespace(

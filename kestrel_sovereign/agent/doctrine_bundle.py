@@ -306,7 +306,7 @@ def compute_ratifiable_doctrine_bundle(
         if any(
             matches_configured_extra(recorded, extra)
             for extra in (extra_paths or [])
-        ):
+        ) and checkout_list.count(str(recorded)) == 1:
             # A partial receipt can begin with an extra whose basename is
             # AGENTS.md. It cannot establish the previous checkout root.
             if default == HISTORICAL_CONSTITUTION_MIRROR_PATH and (
