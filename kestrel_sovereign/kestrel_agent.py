@@ -7785,6 +7785,9 @@ class KestrelAgent(
             What the teardown reported: ``RELEASED``, or the outcome
             ``feature.shutdown()`` returned when that was not ``RELEASED``.
         """
+        # Revoke pending selections before the first awaited teardown step.
+        # initialize() may set enabled=True during a later reactivation.
+        feature._kestrel_activation_token = object()
         feature_key = next(
             (key for key, value in self.features.items() if value is feature),
             getattr(feature, "name", None),

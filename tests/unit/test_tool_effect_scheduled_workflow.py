@@ -3,6 +3,7 @@
 This is a component path through a real Runner, not a READY/model boot claim.
 """
 
+import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -179,6 +180,52 @@ async def test_scheduled_tool_cannot_cross_its_feature_reactivation(scheduled_ca
         assert not case.observed
         assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
     finally:
+        await runner.stop()
+
+
+async def test_scheduled_tool_cannot_run_during_partial_reactivation(scheduled_case, monkeypatch):
+    case = scheduled_case
+    original_claim = case.owner.tool_effect_store.claim
+    original_initialize = case.feature.initialize
+    original_on_enable = case.feature.on_enable
+    entered_enable = asyncio.Event()
+    resume_enable = asyncio.Event()
+    activation_task = None
+
+    async def initialize_and_restore_enabled():
+        await original_initialize()
+        case.feature.enabled = True
+
+    async def held_on_enable():
+        entered_enable.set()
+        await resume_enable.wait()
+        await original_on_enable()
+
+    monkeypatch.setattr(case.feature, 'initialize', initialize_and_restore_enabled)
+    monkeypatch.setattr(case.feature, 'on_enable', held_on_enable)
+
+    async def claim_then_begin_reactivation(*args, **kwargs):
+        nonlocal activation_task
+        claim = await original_claim(*args, **kwargs)
+        await case.owner._unregister_feature_runtime(case.feature, unload=False)
+        activation_task = asyncio.create_task(case.owner._activate_feature_runtime(case.feature))
+        await asyncio.wait_for(entered_enable.wait(), 5)
+        assert case.feature.enabled is True
+        return claim
+
+    monkeypatch.setattr(case.owner.tool_effect_store, 'claim', claim_then_begin_reactivation)
+    runner = SchedulerRunner(case.database, case.owner.did, case.scheduler._lookup_and_run_tool,
+        owner_id='owned-native-partial-reactivation-scheduler')
+    try:
+        await seed_occurrence(case, runner, 'scheduled_file_effect', {})
+        await tick_and_settle(runner)
+        assert entered_enable.is_set(), 'The reactivation never reached its awaited step'
+        assert not case.witness.exists(), 'An old call ran during partial reactivation'
+        assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+    finally:
+        resume_enable.set()
+        if activation_task is not None:
+            await activation_task
         await runner.stop()
 
 
