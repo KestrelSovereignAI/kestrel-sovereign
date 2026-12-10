@@ -31,11 +31,11 @@ Scarlet's `export_manage` tool opens a handoff to the editor. For headless
 export, use the local render API with the proposed or approved version ID and
 download the resulting MP4. Read the version explicitly when checking a draft.
 
-The isolated integration trial imported the eldercare MP4 into a new Scarlet
-project, mounted the three approved tools on a Kestrel agent, proposed a
-four-second timeline, and downloaded that version's render. The trial checked
-project and version selection, tool registration, and export. The editor still
-needs to revise and review the walkthrough's narration.
+The pilot imported the original footage of Robert's first chat into an isolated
+Scarlet project. The mounted Kestrel tools saved a trim that keeps his typed
+message, click, and the resulting bubble. The local export adapter returned a
+project, version, render ID, and file digest. Flight used that clip in the
+original narrated scene layout and produced the review frames.
 
 ## Boundary
 
@@ -52,6 +52,11 @@ Workflows host service for durable runs, attempts, and authorized artifact
 records. Follow the Flight + Eye composition for service discovery and
 artifact custody. Keep the existing Flight, Scarlet, Eye, and upload
 interfaces as the stage executors.
+
+The export stage persists the Scarlet render ticket as soon as the engine
+acknowledges it. A retry can resume download using the same ticket. When the
+start response is lost, the stage reports an unknown outcome for reconciliation.
+Review stages consume the Flight manifest and the immutable rendered cut.
 
 The Kestrel agent gives the editing agent an episode brief, source media,
 scene order, narration, visual and audio acceptance criteria, and a bounded

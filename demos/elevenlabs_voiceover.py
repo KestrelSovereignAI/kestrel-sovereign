@@ -128,6 +128,24 @@ def save_voiceover(
         raise
 
 
+def require_speech_response(response: httpx.Response) -> None:
+    if response.is_success:
+        return
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    reason = detail.get("status") if isinstance(detail, dict) else None
+    if reason == "quota_exceeded":
+        raise ValueError(
+            "ElevenLabs quota exceeded for a full narration take. Check the workspace credits and API key limit."
+        )
+    if reason == "missing_permissions":
+        raise ValueError("The configured ElevenLabs API key needs text-to-speech access.")
+    raise ValueError(f"ElevenLabs returned HTTP {response.status_code}.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("spec", type=Path)
@@ -152,8 +170,7 @@ def main() -> None:
             trust_env=False,
             follow_redirects=False,
         )
-        if not response.is_success:
-            raise ValueError(f"ElevenLabs returned HTTP {response.status_code}.")
+        require_speech_response(response)
         audio, timing = decode_response(response.json(), text)
         timing = fit_alignment_to_audio(timing, audio_duration(audio))
         save_voiceover(audio_path, alignment_path, audio, timing)

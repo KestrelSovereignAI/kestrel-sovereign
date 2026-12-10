@@ -3,14 +3,29 @@
 import base64
 import json
 
+import httpx
 import pytest
 
 from demos.elevenlabs_voiceover import (
     decode_response,
     fit_alignment_to_audio,
     read_spec,
+    require_speech_response,
     save_voiceover,
 )
+
+
+@pytest.mark.parametrize(
+    ("reason", "message"),
+    [("quota_exceeded", "quota exceeded for a full narration"),
+     ("missing_permissions", "needs text-to-speech access"),
+     ("unknown", "HTTP 401")],
+)
+def test_provider_error_reports_the_blocker_without_echoing_the_response(reason, message):
+    response = httpx.Response(401, json={"detail": {"status": reason, "message": "private provider data"}})
+    with pytest.raises(ValueError, match=message) as error:
+        require_speech_response(response)
+    assert "private provider data" not in str(error.value)
 
 
 def test_flight_spec_resolves_outputs_and_joins_scene_narration(tmp_path):
