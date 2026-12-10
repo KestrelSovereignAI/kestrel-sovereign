@@ -712,6 +712,28 @@ async def test_an_unreadable_strategy_file_is_reported_without_its_text(tmp_path
     assert "SECRET_PLAN_TEXT" not in block
 
 
+def test_a_read_error_is_rendered_as_its_first_line_only():
+    """The error above names the file by its full path, so under a long
+    temporary directory the 200-character cap alone can cut the quoted line
+    off. Rendered directly, the rule is pinned whatever the path."""
+    error = (
+        "/a/STRATEGY.yaml could not be parsed as YAML: mapping values are not "
+        'allowed here\n  in "<unicode string>", line 2, column 25:\n'
+        "      - decision: SECRET_PLAN_TEXT keep: going\n"
+        "                            ^"
+    )
+
+    section = render_recent_decisions(
+        RecentDecisions(error=error), date(2026, 11, 2), RecentDecisionsConfig()
+    )
+
+    assert section == (
+        "Strategy decisions: unknown — STRATEGY.yaml could not be read at turn "
+        'start: "/a/STRATEGY.yaml could not be parsed as YAML: mapping values '
+        'are not allowed here"'
+    )
+
+
 @pytest.mark.asyncio
 async def test_a_missing_strategy_file_or_feature_adds_nothing(tmp_path):
     feature = await _feature(tmp_path, [_decision("today")])
