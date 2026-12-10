@@ -18,8 +18,8 @@ generated: true
 Auto-generated file-tree + per-file purpose index. Always-loaded context for the kestrel-agent
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
-**Generated:** 2026-12-09
-**Scope:** 4024 tracked files (3086 `.py`, 411 `.md`, 527 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Generated:** 2026-12-10
+**Scope:** 4027 tracked files (3089 `.py`, 411 `.md`, 527 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -238,6 +238,8 @@ Repo entry points and standard project files.
   - `async def build_preturn_state_block(agent)`; `class RecentDecisionsConfig`; `def recent_decisions_config()`; `def render_recent_decisions(recent, earliest, config)`; `async def build_operational_state_block(agent)`; `async def prepare_turn_state_addendum(agent, system_prompt_addendum)`
 - **kestrel_sovereign/agent/privacy_state.py** — The agent's privacy mode, recorded durably per agent (#3554).
   - `class PrivacyStateUnreadableError`; `class SavedModelPreference`; `class PrivacyState`; `async def load_privacy_state(db, agent_id)`; `async def write_privacy_state(db, agent_id, state)`; `class RestoredPrivacyState`; `async def resolve_recorded_privacy_state(db, agent_id)`; `async def restore_privacy_state(db, agent_id)`; `…`
+- **kestrel_sovereign/agent/prompt_text.py** — Free-form text shown to the model as inert data, in bounded lists.
+  - `def inert_text(text, max_len)`; `def error_line(error, max_len)`; `def bounded_lines(head, entries, omitted)`
 - **kestrel_sovereign/agent/request_lifecycle.py** — Request lifecycle mixin for KestrelAgent.
   - `class RequestCompletionDisposition`; `def bind_request_operation_if_supported(agent, request_id, operation)`; `def capture_request_stream_binding_if_supported(agent, request_id)`; `class RequestLifecycleMixin`
 - **kestrel_sovereign/agent/runtime_start.py** — Host-owned maintenance boot policy, separate from durable SafeMode/Hold.
@@ -564,7 +566,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/features/bootstrap/feature.py** — Bootstrap Feature - Commands for agent wake-up and discovery management.
   - `class RenameOutcome`; `async def rename_agent_core(agent, new_name)`; `class BootstrapFeature`
 - **kestrel_sovereign/features/bootstrap/loader.py** — Bootstrap file loader for Kestrel agents.
-  - `def truncate_content(content, max_chars)`; `class BootstrapLoader`
+  - `def names_index_only_file(filename)`; `class IndexOnlyFileError`; `class RenderedSectionOverBudget`; `class RenderedSection`; `def truncate_content(content, max_chars)`; `class BootstrapLoader`
 - **kestrel_sovereign/features/bridge/__init__.py** — KestrelClaw Bridge Feature.
 - **kestrel_sovereign/features/bridge/feature.py** — Bridge Feature -- exposes the sovereign brain for external gateway integration.
   - `class BridgeFeature`
@@ -846,8 +848,10 @@ Repo entry points and standard project files.
   - `def ledger_node_id(node_type, agent_id, row_id)`; `class LedgerSection`; `async def project_ledger(graph_store, agent_id, ledger)`; `class IndexedRow`; `async def index_membership(graph_store, agent_id, node_type)`; `def recalled_row(node)`; `def search_rows(ledger_data, query, kind, limit, …)`
 - **kestrel_sovereign/features/strategic_memory/morning_signal.py** — Morning Signal briefing generator for Strategic Memory.
   - `async def generate_morning_signal(data, workflow_runs)`
+- **kestrel_sovereign/features/strategic_memory/prompt_index.py** — The decision index the system prompt carries in STRATEGY.yaml's place (#4418).
+  - `class DecisionIndexConfig`; `def decision_index_config()`; `def is_superseded(entry)`; `def render_decision_index(entries, agent_id)`; `def decision_index_section(agent)`
 - **kestrel_sovereign/features/strategic_memory/recent_decisions.py** — Which STRATEGY.yaml decisions are recent enough to show at every turn (#3900).
-  - `class RecentDecision`; `class RecentDecisions`; `def decision_day(value)`; `def earliest_recent_day(now, window)`; `def decisions_since(entries, earliest)`
+  - `class RecentDecision`; `class RecentDecisions`; `def decision_day(value)`; `def earliest_recent_day(now, window)`; `def newest_first(entries)`; `def decisions_since(entries, earliest)`
 - **kestrel_sovereign/features/strategic_memory/run_history.py** — What Talon's job registry says about each issue's most recent run (#3398).
   - `class RunHistoryUnreadable`; `class TalonProviderOutdated`; `class TalonRun`; `class OutstandingOrder`; `class RunHistory`; `async def read_run_history(agent)`; `def tool_payload(result)`; `def tool_succeeded(payload)`; `…`
 - **kestrel_sovereign/features/strategic_memory/session_log.py** — Session Log collector for Strategic Memory.
@@ -3369,9 +3373,9 @@ Repo entry points and standard project files.
 - **tests/integration/test_mcp_input_prepared_custody.py** — Canonical Input prepare/apply on native databases, including linked-row refusal.
   - `async def linked_create(store)`; `async def linked_claim(store, record)`; `async def test_ordinary_binding_digest_and_plaintext_keep_exact_schema_two_bytes(custody)`; `async def test_public_creation_refuses_task_link_before_writing(custody)`; `async def test_ordinary_response_cannot_consume_sql_authenticated_task_link(custody, forged)`; `async def test_ordinary_successor_cannot_launder_a_linked_predecessor(custody, stripped)`; `async def test_prepared_writes_require_their_actual_owner_and_an_open_transaction(custody)`; `async def test_apply_halves_do_not_enter_crypto_or_ordinary_read_helpers(custody, monkeypatch)`; `…`
 - **tests/integration/test_mcp_input_rotation.py** — Real input-envelope migration, rotation and native failure custody (#4152).
-  - `async def legacy(store)`; `async def rotation_service(store, key, tmp_path)`; `async def test_fresh_rotation_reopens_identical_checkpoint_and_response_remains_single_use(custody, tmp_path)`; `async def test_actual_legacy_root_migration_preserves_ciphertext_indexes_and_admission(custody)`; `async def test_all_scope_readiness_refuses_before_journal_or_any_ciphertext_change(custody, tmp_path, operation, fault)`; `async def test_native_migration_write_refusal_keeps_original_schema_and_envelope(custody, failure)`; `async def test_real_migration_commit_ack_loss_retains_original_and_recovers_same_root(custody, monkeypatch)`; `async def test_invalid_original_envelope_remains_unusable_before_and_after_rotation(custody, tmp_path, rotated, fault)`; `…`
+  - `async def legacy(store)`; `async def legacy_payload_schema(store)`; `async def rotation_service(store, key, tmp_path)`; `async def test_fresh_rotation_reopens_identical_checkpoint_and_response_remains_single_use(custody, tmp_path)`; `async def test_actual_legacy_root_migration_preserves_ciphertext_indexes_and_admission(custody)`; `async def test_revision_two_checkpoint_keeps_legacy_ceiling_and_seals_it_at_next_write(custody)`; `async def test_all_scope_readiness_refuses_before_journal_or_any_ciphertext_change(custody, tmp_path, operation, fault)`; `async def test_native_migration_write_refusal_keeps_original_schema_and_envelope(custody, failure)`; `…`
 - **tests/integration/test_mcp_input_store.py** — Native database continuation encryption, durable consumption and refusals.
-  - `async def custody(tmp_path, monkeypatch, request)`; `def binding()`; `def checkpoint()`; `async def create(store)`; `async def test_expiry_release_and_original_response_admission_share_one_capacity_fence(custody, monkeypatch)`; `async def test_missing_admission_scope_fails_before_checkpoint_write(custody)`; `async def test_invalid_admission_time_fails_before_checkpoint_write(custody)`; `async def test_lower_pending_limit_does_not_strand_existing_reservations(custody)`; `…`
+  - `async def custody(tmp_path, monkeypatch, request)`; `def binding()`; `def checkpoint()`; `async def create(store)`; `async def replace_stored_payload(store, request_id, transform)`; `def invalid_stored_method(raw)`; `async def test_lower_payload_limit_preserves_original_input_read_claim_and_settlement(custody)`; `async def test_corrupt_stored_input_is_an_integrity_failure(custody, corruption)`; `…`
 - **tests/integration/test_mcp_permission_boundary.py** — Installed MCP package, native peers, and the host's actual security rail.
   - `async def test_owned_native_provider_wire_has_no_remote_tool_effect(tmp_path, monkeypatch)`; `async def test_full_boot_http_invoke_governs_external_mcp_effect(tmp_path, monkeypatch, permission, decision, …)`; `class MCPBoundary`; `async def mcp_boundary(request, tmp_path, monkeypatch, native_tool_effect_agent)`; `async def test_denied_tool_has_no_generic_dispatcher_bypass(mcp_boundary)`; `async def test_one_shot_approval_cannot_be_replayed_for_an_external_call(mcp_boundary, approved_timeout)`; `async def test_pending_approval_cannot_execute_against_a_replacement_connection(mcp_boundary, approved_timeout)`; `async def test_same_instance_disable_enable_restores_the_governed_connection(mcp_boundary)`; `…`
 - **tests/integration/test_mcp_permission_host_restart.py** — Actual host lifespan/process restart preserves remote MCP permission effects.
@@ -4847,7 +4851,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_demo_server_multi_agent_guard.py** — Unit tests for the demo-server multi_agent auto-mount guard (#868-1).
   - `def test_demo_marker_with_existing_multi_agent_disables_auto_mount(tmp_path, monkeypatch)`; `def test_explicit_multi_agent_config_honored_even_in_demo_mode(tmp_path)`; `def test_no_demo_marker_uses_multi_agent_normally(tmp_path, monkeypatch)`; `def test_demo_marker_without_multi_agent_file_no_op(tmp_path, monkeypatch)`; `def test_demo_marker_truthy_variants(tmp_path, monkeypatch)`; `def test_async_context_check_ignores_nested_lexical_scopes()`; `def test_async_context_check_rejects_a_bare_startup_context_factory_call()`; `def test_outer_scope_call_check_ignores_nested_lexical_scopes()`; `…`
 - **tests/unit/test_demo_video.py** — Exercise the actual YouTube client against a local resumable-upload endpoint.
-  - `def youtube_endpoint()`; `def cut(tmp_path)`; `def upload(cut, youtube)`; `def test_private_upload_uses_exact_bytes_and_rechecks_without_duplicate(cut)`; `def test_refuses_any_other_channel_before_sending_metadata_or_video(cut)`; `def test_changed_bundle_never_sends_data(cut, filename)`; `def test_requires_a_complete_passing_review_for_this_bundle(cut, field, value)`; `def test_rejected_upload_initiation_can_be_retried(cut)`; `…`
+  - `def youtube_endpoint()`; `def cut(tmp_path)`; `def upload(cut, youtube)`; `def test_private_upload_uses_exact_bytes_and_rechecks_without_duplicate(cut)`; `def test_refuses_any_other_channel_before_sending_metadata_or_video(cut)`; `def test_changed_bundle_never_sends_data(cut, filename)`; `def test_clip_scene_requires_every_review_sample_before_upload(cut)`; `def test_clip_manifest_rejects_missing_temporal_sample(cut)`; `…`
 - **tests/unit/test_denied_tools_dispatch.py** — Tests for security DENY enforcement at orchestrator dispatch level.
   - `class TestDeniedToolsStripping`; `class TestSubagentDeniedToolsExclusion`
 - **tests/unit/test_dependency_contract.py** — Security contracts for declared dependencies and the resolved lock.
@@ -4951,7 +4955,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_elastic_token_budget.py** — Tests for the elastic token budget (#1309).
   - `class TestBackCompat`; `class TestMandatoryFloor`; `class TestSlackDistribution`; `class TestPriorityValidation`; `class TestEffectiveBudget`; `class TestExternalReservation`; `class TestNegativeInputRejection`; `class TestSummarySurfacing`
 - **tests/unit/test_elevenlabs_voiceover.py** — The saved voiceover must match the Flight scene script and preserve old files.
-  - `def test_flight_spec_resolves_outputs_and_joins_scene_narration(tmp_path)`; `def test_decode_requires_timing_for_the_exact_script()`; `def test_conflicting_alignment_preserves_the_existing_file_and_clears_new_audio(tmp_path)`; `def test_submillisecond_mp3_rounding_is_trimmed_without_changing_earlier_timing()`; `def test_voice_timing_rejects_more_than_mp3_rounding(end)`; `def test_voice_timing_rejects_reversed_character_order()`
+  - `def test_flight_spec_resolves_outputs_and_joins_scene_narration(tmp_path)`; `def test_technical_spelling_is_preserved_for_rendered_audio_review(tmp_path)`; `def test_decode_requires_timing_for_the_exact_script()`; `def test_conflicting_alignment_preserves_the_existing_file_and_clears_new_audio(tmp_path)`; `def test_submillisecond_mp3_rounding_is_trimmed_without_changing_earlier_timing()`; `def test_voice_timing_rejects_more_than_mp3_rounding(end)`; `def test_voice_timing_rejects_reversed_character_order()`
 - **tests/unit/test_emancipation_contract.py** — Unit tests for ``kestrel_sovereign.constitution.emancipation``.
   - `def test_parse_returns_none_when_block_absent()`; `def test_parse_dormant_when_disabled_explicitly()`; `def test_parse_active_minimal()`; `def test_parse_active_full()`; `def test_parse_active_requires_terms()`; `def test_parse_active_rejects_empty_terms()`; `def test_parse_rejects_non_string_terms()`; `def test_parse_rejects_non_list_proofs()`; `…`
 - **tests/unit/test_emancipation_unwitnessed_downgrade.py** — The Iron Rule for agents with no structured receipt (#2465).
@@ -6400,6 +6404,8 @@ Repo entry points and standard project files.
   - `async def test_strategy_view_no_data_returns_error()`; `async def test_strategy_view_unknown_section_returns_error()`; `async def test_strategy_view_vision_falls_back_when_empty()`; `async def test_strategy_view_vision_present()`; `async def test_resolve_blocker_missing_returns_error()`; `async def test_resolve_blocker_present_returns_ok()`; `async def test_backlog_hygiene_prereq_failure_returns_error()`; `async def test_backlog_hygiene_dry_run_returns_partial()`; `…`
 - **tests/unit/test_strategic_memory_workspace_readiness.py** — Tests for reading Talon's workspace readiness through its wait provider (#3548).
   - `def test_the_workspace_vocabulary_matches_talons()`; `def test_the_requirement_is_the_first_release_with_workspace_readiness()`; `def test_without_a_talon_provider_there_is_no_workspace_to_confirm(agent)`; `def test_a_provider_without_the_read_names_the_release_it_needs()`; `def test_resolving_the_read_reads_nothing()`; `async def test_a_provisioned_repository_is_ready()`; `async def test_the_read_is_given_the_spelling_the_run_will_be_given()`; `async def test_an_unprovisioned_repository_carries_talons_report()`; `…`
+- **tests/unit/test_strategy_decision_prompt_index.py** — STRATEGY.yaml reaches the system prompt only as a decision index (#4418).
+  - `def test_strategy_yaml_is_not_a_default_bootstrap_file()`; `def test_the_default_loader_reads_none_of_it(tmp_path)`; `def test_a_callers_file_order_cannot_name_it(tmp_path)`; `def test_add_file_refuses_it(tmp_path)`; `def test_no_other_spelling_of_the_name_reaches_its_text(tmp_path, name)`; `def test_the_name_is_refused_even_where_it_opens_no_file(tmp_path, name)`; `def test_a_link_to_it_is_refused_when_named_and_when_read(tmp_path, kind)`; `async def test_a_bootstrap_config_row_cannot_bring_the_dump_back(tmp_path, sqlite_database_factory, name)`; `…`
 - **tests/unit/test_strategy_ledger.py** — Patterns and blockers move out of the prompt and into an addressable ledger (#2954).
   - `class TestTheLedgerIsNotABootstrapFile`; `class TestRowsAreIndividuallyAddressable`; `class TestSupersession`; `class TestProjection`; `class TestQueryLayer`; `class TestBlockerReconciliation`; `class TestExistingReadersStillSeeBlockers`; `class TestUnreadableLedgerCannotDeleteTheIndex`; `…`
 - **tests/unit/test_strategy_ledger_external_edits.py** — STRATEGY_LEDGER.yaml edits made while the agent runs must survive its writes (#3636).
@@ -6940,7 +6946,7 @@ Repo entry points and standard project files.
 - **demos/demo-isolation/eye.toml** — (configuration)
 - **demos/demo-isolation/narration.md** — Demo-Isolation Rail Vignette — Narration — ## Why this feature exists
 - **demos/demo_video.py** — Review a Flight cut with Eye and upload it privately to Kestrel Demo.
-  - `class DemoVideoError`; `def load_cut(directory)`; `def review_cut(directory, config)`; `def verify_channel(youtube)`; `def upload_private(directory, youtube, title, description)`; `def authorize(client_secrets, credentials_file)`; `def main()`
+  - `class DemoVideoError`; `def load_cut(directory)`; `def review_cut(directory, config)`; `def record_audio_review(directory, reviewer, result, notes)`; `def verify_channel(youtube)`; `def upload_private(directory, youtube, title, description)`; `def authorize(client_secrets, credentials_file)`; `def main()`
 - **demos/elevenlabs_voiceover.py** — Generate MP3 narration and character timing for a Flight render spec.
   - `def read_spec(spec)`; `def decode_response(result, text)`; `def audio_duration(audio)`; `def fit_alignment_to_audio(alignment, duration)`; `def save_voiceover(audio_path, timing_path, audio, timing)`; `def main()`
 - **demos/ephemeral-purge/config.cjs** — —
