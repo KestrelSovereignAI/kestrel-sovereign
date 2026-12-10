@@ -36,6 +36,7 @@ def _require_original_feature_registration(host, feature, *, registered, activat
     """Validate the original Feature and its runtime activation."""
     if (getattr(feature, "agent", None) is not host
             or getattr(feature, "enabled", True) is not True
+            or getattr(feature, "_kestrel_activation_pending", False) is True
             or getattr(feature, "_kestrel_activation_token", None) is not activation_token
             or (registered and not any(value is feature
                 for value in getattr(host, "features", {}).values()))):
@@ -58,6 +59,8 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
     direct_owner = host._tool_to_feature.get(direct_name) if direct_selected else None
     direct_batch = host._explored_features.get(direct_owner) if direct_selected else None
     attached = getattr(tool, "feature", None)
+    selected_func = getattr(tool, "func", None)
+    selected_schema = getattr(tool, "schema", None) if attached is not None else None
     originals = []
     for selected in (feature, attached):
         if selected is not None and not any(value is selected for value, _, _ in originals):
@@ -83,6 +86,17 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
                 activation_token=activation_token)
         if attached is not None and getattr(tool, "feature", None) is not attached:
             raise ResourceConflict("Original concrete tool feature changed")
+        if attached is not None and not any(
+            candidate.name == tool.name and (
+                candidate is tool or (
+                    selected_func is not None
+                    and getattr(candidate, "func", None) == selected_func
+                    and candidate.schema == selected_schema
+                )
+            )
+            for candidate in attached.get_tools()
+        ):
+            raise ResourceConflict("Original concrete tool registration changed")
 
     return require_current
 

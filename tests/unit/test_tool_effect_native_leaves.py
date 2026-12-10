@@ -467,7 +467,8 @@ async def test_approved_binding_survives_native_admission_without_borrowed_argum
 
 
 @pytest.mark.parametrize('lane', ['named', 'direct', 'subagent'])
-async def test_original_registration_withdrawn_during_pre_hook_cannot_execute(owner, tmp_path, lane):
+@pytest.mark.parametrize('withdrawal', ['feature', 'tool'])
+async def test_original_registration_withdrawn_during_pre_hook_cannot_execute(owner, tmp_path, lane, withdrawal):
     from kestrel_sovereign.llm.adapter import ToolCall
 
     witness = tmp_path / 'withdrawn-effect'
@@ -497,8 +498,10 @@ async def test_original_registration_withdrawn_during_pre_hook_cannot_execute(ow
             super().__init__('withdraw-original-registration', [HookEvent.PRE_TOOL_USE])
 
         async def execute(self, value):
-            # Withdrawing the selected feature during approval must revoke it.
-            owner.features.pop(feature.name)
+            if withdrawal == 'feature':
+                owner.features.pop(feature.name)
+            else:
+                feature.disabled_skills.add(registered.name)
             return HookOutput.allow()
 
     owner.hooks_manager.register(Withdraw())

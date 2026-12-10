@@ -7579,6 +7579,7 @@ class KestrelAgent(
         :meth:`_register_feature` (which additionally handles first-load
         discovery and the mandatory-feature readiness contract).
         """
+        feature._kestrel_activation_pending = True
         require_feature_lifecycle_integrity(self)
         if prepared_contributions is None:
             try:
@@ -7634,6 +7635,7 @@ class KestrelAgent(
             # Soft re-enable retains this object; pending calls must not cross
             # into the new activation merely because it is enabled again.
             feature._kestrel_activation_token = object()
+            feature._kestrel_activation_pending = False
             bump_registry_generation(self)
             self._cached_features_prompt = self._build_features_prompt_section()
         except (Exception, asyncio.CancelledError, BaseExceptionGroup) as activation_error:
@@ -7787,6 +7789,7 @@ class KestrelAgent(
         """
         # Revoke pending selections before the first awaited teardown step.
         # initialize() may set enabled=True during a later reactivation.
+        feature._kestrel_activation_pending = True
         feature._kestrel_activation_token = object()
         feature_key = next(
             (key for key, value in self.features.items() if value is feature),
