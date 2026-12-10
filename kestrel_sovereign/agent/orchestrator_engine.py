@@ -2569,7 +2569,8 @@ class OrchestratorEngineMixin:
         selected_generation = registry_generation(self)
         feature_dispatch = feature.execute_as_subagent
         from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
-        validate_feature_registration = _capture_tool_feature_registration(self, None, feature)
+        validate_feature_registration = _capture_tool_feature_registration(
+            self, None, feature, require_registered=True)
 
         async def _recorded(row_args, result, *, status=None, error_class=None,
                             error_message=None):
@@ -3425,7 +3426,8 @@ class OrchestratorEngineMixin:
         selected_generation = registry_generation(self)
         feature_dispatch = feature.execute_as_subagent
         from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
-        validate_feature_registration = _capture_tool_feature_registration(self, None, feature)
+        validate_feature_registration = _capture_tool_feature_registration(
+            self, None, feature, require_registered=True)
         execution = _ToolExecution()
         if dispatch_meta is None:
             dispatch_meta = {}
