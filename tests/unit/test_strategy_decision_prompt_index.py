@@ -43,6 +43,7 @@ from kestrel_sovereign.features.bootstrap.loader import (
     IndexOnlyFileError,
     RenderedSection,
     RenderedSectionOverBudget,
+    names_index_only_file,
 )
 from kestrel_sovereign.features.save.feature import SaveFeature
 from kestrel_sovereign.features.strategic_memory.decision_index import (
@@ -192,6 +193,17 @@ def test_no_other_spelling_of_the_name_reaches_its_text(tmp_path, name):
     with pytest.raises(IndexOnlyFileError):
         loader.add_file(name)
     assert not any("RAW-DECISION-TEXT" in text for text in loader.load().values())
+
+
+@pytest.mark.parametrize("name", OTHER_SPELLINGS)
+def test_the_name_is_refused_even_where_it_opens_no_file(tmp_path, name):
+    """The name alone is refused, on any volume: where it opens no file
+    yet, so the identity check has nothing to compare."""
+    assert names_index_only_file(name)
+    loader = BootstrapLoader(agent_data_path=str(tmp_path), file_order=[name])
+    assert loader.file_order == []
+    with pytest.raises(IndexOnlyFileError):
+        loader.add_file(name)
 
 
 @pytest.mark.parametrize("kind", ["symlink", "hardlink"])
