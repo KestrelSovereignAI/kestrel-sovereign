@@ -57,6 +57,14 @@ _OPERATIONAL_HEADER = (
 )
 _OPERATIONAL_FOOTER = "--- END OPERATIONAL STATE ---"
 
+# STRATEGY.yaml's standing brief in the opt-in block: free-form text from the
+# file, so each value is inert and capped, and each list shows at most a few
+# entries and counts the rest (#4418).
+_STRATEGY_VISION_CHARS = 240
+_STRATEGY_ENTRY_CHARS = 160
+_STRATEGY_LIST_ENTRIES = 3
+_STRATEGY_LIST_CHARS = 700
+
 
 def _get_feature(agent: Any, name: str) -> Any:
     try:
@@ -75,29 +83,61 @@ def _truncate_to_tokens(text: str, max_tokens: int) -> str:
     return text[: budget - 3].rstrip() + "..."
 
 
+def _strategy_list(label: str, items: List[Any]) -> str:
+    """``label`` and at most :data:`_STRATEGY_LIST_ENTRIES` of ``items``, each
+    inert and capped, with a count of the rest."""
+    entries = [
+        f'  - "{inert_text(item, _STRATEGY_ENTRY_CHARS, mark_truncation=True)}"'
+        for item in items
+    ]
+    rendered = bounded_lines(
+        f"{label} ({len(items)}):",
+        entries,
+        lambda count: f"  (+{count} more not shown)",
+        max_chars=_STRATEGY_LIST_CHARS,
+        max_entries=_STRATEGY_LIST_ENTRIES,
+    )
+    if rendered is None:
+        # The header and the note are a few dozen characters, far inside the
+        # list's budget; reaching this means the constants were changed.
+        raise ValueError(
+            f"_STRATEGY_LIST_CHARS ({_STRATEGY_LIST_CHARS}) cannot hold the "
+            f"{label} header and its note"
+        )
+    return rendered
+
+
 def _strategy_section(agent: Any) -> Optional[str]:
+    # The file strategic memory keeps, by its one name: this block read
+    # "strategy.yaml", which only a case-insensitive volume maps to it (#4418).
+    from kestrel_sovereign.features.strategic_memory.feature import (
+        StrategicMemoryFeature,
+    )
+
+    filename = StrategicMemoryFeature.STRATEGY_FILENAME
     storage_path = getattr(agent, "storage_path", None)
     if not storage_path:
         return "Strategy: (unavailable)"
-    path = Path(storage_path).parent / "strategy.yaml"
+    path = Path(storage_path).parent / filename
     if not path.exists():
-        return None  # No strategy.yaml — say nothing rather than noise.
+        return None  # No STRATEGY.yaml — say nothing rather than noise.
     try:
         import yaml
 
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except Exception as exc:  # noqa: BLE001
-        logger.debug("preturn_state: strategy.yaml parse failed: %s", exc)
+        logger.debug("preturn_state: %s parse failed: %s", filename, exc)
         return "Strategy: (unreadable)"
 
     parts: List[str] = []
     vision = data.get("vision") or data.get("mission")
     if vision:
-        parts.append(f"Vision: {str(vision).strip()[:240]}")
+        parts.append(
+            f'Vision: "{inert_text(vision, _STRATEGY_VISION_CHARS, mark_truncation=True)}"'
+        )
     open_decisions = data.get("open_decisions") or []
     if isinstance(open_decisions, list) and open_decisions:
-        head = "; ".join(str(d).strip() for d in open_decisions[:3])
-        parts.append(f"Open decisions ({len(open_decisions)}): {head}")
+        parts.append(_strategy_list("Open decisions", open_decisions))
     decisions = data.get("decisions") or []
     if isinstance(decisions, list) and decisions:
         # This line used to print the log's first three entries raw, which are
@@ -111,8 +151,7 @@ def _strategy_section(agent: Any) -> Optional[str]:
         )
     blockers = data.get("blockers") or data.get("active_blockers") or []
     if isinstance(blockers, list) and blockers:
-        head = "; ".join(str(b).strip() for b in blockers[:3])
-        parts.append(f"Blockers ({len(blockers)}): {head}")
+        parts.append(_strategy_list("Blockers", blockers))
     return "\n".join(parts) if parts else None
 
 
