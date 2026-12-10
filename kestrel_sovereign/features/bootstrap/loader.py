@@ -211,6 +211,10 @@ class BootstrapLoader:
         # Rendered sections left out, by reason (the budget or a failed
         # render), which list_files reports as skipped, not as missing.
         self._sections_skipped: Dict[str, str] = {}
+        # A rendered section may intentionally return no content when its
+        # supplying feature is disabled. Keep that distinct from a failed
+        # render or an unreadable file for doctrine ratification.
+        self._intentional_omissions: set[str] = set()
         # Files left unread because they are an index-only file under
         # another name (a link made after the name was admitted).
         self._refused: set = set()
@@ -279,6 +283,7 @@ class BootstrapLoader:
         self._truncated_chars.clear()
         self._source_chars.clear()
         self._sections_skipped.clear()
+        self._intentional_omissions.clear()
         self._refused.clear()
         return self.load()
 
@@ -417,6 +422,12 @@ class BootstrapLoader:
         """Current file loading order."""
         return list(self._file_order)
 
+    @property
+    def intentional_omissions(self) -> set[str]:
+        """Rendered sections that deliberately returned no content on load."""
+        self.load()
+        return set(self._intentional_omissions)
+
     # ------------------------------------------------------------------
     # Database persistence (bootstrap_config table)
     # ------------------------------------------------------------------
@@ -523,6 +534,7 @@ class BootstrapLoader:
         self._truncated_chars.clear()
         self._source_chars.clear()
         self._sections_skipped.clear()
+        self._intentional_omissions.clear()
         self._refused.clear()
 
         if not self._agent_data_path and not self._extra_paths:
@@ -566,6 +578,7 @@ class BootstrapLoader:
                     )
                     continue
                 if content is None or not content.strip():
+                    self._intentional_omissions.add(filename)
                     missing.append(filename)
                     continue
                 if len(content) > room:

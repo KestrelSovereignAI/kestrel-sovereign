@@ -20,7 +20,7 @@ from kestrel_sovereign.agent.doctrine_bundle import (
 from kestrel_sovereign.agent.constitution import ConstitutionMixin
 from kestrel_sovereign.auth import CallerContext
 from kestrel_sovereign.command_handler import CommandHandler
-from kestrel_sovereign.features.bootstrap.loader import BootstrapLoader
+from kestrel_sovereign.features.bootstrap.loader import BootstrapLoader, RenderedSection
 from kestrel_sovereign.storage import AsyncStorage
 from kestrel_sovereign.storage.async_graph_store import GraphNode
 from kestrel_sdk.signals import Status
@@ -39,6 +39,15 @@ def _agent(storage, root, bootstrap):
         _resolve_project_root_for_doctrine=AsyncMock(return_value=root),
         context_builder=SimpleNamespace(_bootstrap_files=bootstrap),
     )
+
+
+class _LoaderBuilder:
+    def __init__(self, loader):
+        self._bootstrap_loader = loader
+
+    @property
+    def _bootstrap_files(self):
+        return self._bootstrap_loader.load()
 
 
 def _checkout(root):
@@ -254,7 +263,10 @@ async def test_reanchor_refuses_navigation_page_in_place_of_archived_constitutio
         preview = await CommandHandler(agent).handle(
             "!reanchor-doctrine", caller=CallerContext.sovereign(),
         )
-        assert "navigation page cannot replace it" in preview
+        if wrapper_slot == "legacy":
+            assert "Previously anchored archived first-edition Constitution is missing" in preview
+        else:
+            assert "navigation page cannot replace it" in preview
         assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
 
 
@@ -313,19 +325,12 @@ async def test_reanchor_refuses_previously_anchored_bootstrap_after_failed_reloa
     tools_file.write_text("Tool instructions\n")
     loader = BootstrapLoader(agent_data_path=str(data_dir), file_order=["TOOLS.md"])
 
-    class LiveBuilder:
-        _bootstrap_loader = loader
-
-        @property
-        def _bootstrap_files(self):
-            return loader.load()
-
     async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
         await storage.add_node(GraphNode(
             node_id=DID, node_type="agent", label="Anchored agent", properties={},
         ))
         agent = _agent(storage, root, OrderedDict())
-        agent.context_builder = LiveBuilder()
+        agent.context_builder = _LoaderBuilder(loader)
         before = await anchor_doctrine_bundle(
             agent, project_root=root, bootstrap_files=OrderedDict(loader.load()),
         )
@@ -345,6 +350,97 @@ async def test_reanchor_refuses_previously_anchored_bootstrap_after_failed_reloa
                 agent, project_root=root, bootstrap_files=OrderedDict(loader.load()),
                 expected_hash=reduced.hash, authorization="test",
             )
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
+async def test_reanchor_allows_intentionally_empty_rendered_section(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    active = {"enabled": True}
+    loader = BootstrapLoader(
+        agent_data_path=str(data_dir),
+        rendered_sections=[RenderedSection(
+            name="STRATEGY_DECISION_INDEX", source="STRATEGY.md",
+            render=lambda _room: "Decision index\n" if active["enabled"] else None,
+        )],
+    )
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = _LoaderBuilder(loader)
+        await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(loader.load()),
+        )
+        active["enabled"] = False
+        assert "STRATEGY_DECISION_INDEX" not in loader.reload()
+        assert "STRATEGY_DECISION_INDEX" in loader.intentional_omissions
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root),
+            bootstrap_files=OrderedDict(loader.load()),
+        )
+        result = await CommandHandler(agent).handle(
+            f"!reanchor-doctrine {candidate.hash}",
+            caller=CallerContext.sovereign(),
+        )
+        assert "Doctrine bundle re-anchored" in result
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == candidate.hash
+
+
+@pytest.mark.asyncio
+async def test_reanchor_with_relative_project_root_keeps_checkout_agents_separate(
+    tmp_path, monkeypatch,
+):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    monkeypatch.chdir(root)
+    relative_root = Path(".")
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent", properties={},
+        ))
+        agent = _agent(storage, relative_root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=relative_root, bootstrap_files=OrderedDict(),
+        )
+        assert "AGENTS.md" in (await storage.get_node(DID)).properties["doctrine_bundle_files"]
+        (root / "AGENTS.md").write_text("New relative-root guidance\n")
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=relative_root),
+            bootstrap_files=OrderedDict(),
+        )
+        result = await CommandHandler(agent).handle(
+            f"!reanchor-doctrine {candidate.hash}",
+            caller=CallerContext.sovereign(),
+        )
+        assert "Doctrine bundle re-anchored" in result
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] != before.hash
+
+
+@pytest.mark.asyncio
+async def test_reanchor_refuses_legacy_fallback_when_prior_archive_disappears(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        (root / "doctrine/constitutions/v1/KESTREL_CONSTITUTION.md").unlink()
+        legacy = root / "docs/principles/KESTREL_CONSTITUTION.md"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text("Custom legacy first-edition text\n")
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "Previously anchored archived first-edition Constitution is missing" in preview
         assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
 
 
