@@ -282,8 +282,9 @@ async def test_scheduled_completion_failure_fences_the_original_live_turn(schedu
     from kestrel_sdk.hooks.base import Hook, HookEvent, HookOutput
     from kestrel_sdk.resources import ResourceOutcomeUnknown
     from kestrel_sovereign.tools.effect_journal import (
-        ToolEffectOutcomeUnconfirmed, current_tool_effect_turn, execute_tool_effect,
+        ToolEffectOutcomeUnconfirmed, current_tool_effect_turn,
     )
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     from tests.unit.test_tool_effect_invocation import governed
     from kestrel_sdk.signals import Signal, SignalMode
     from kestrel_sovereign.signals.sources.scheduler import build_cron_registrations, cron_source_name

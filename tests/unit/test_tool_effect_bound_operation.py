@@ -219,7 +219,7 @@ async def test_nested_foreign_operation_retains_its_original_privacy_frame(bound
 
 async def _nested_scenario(bound_operation, lane, *, foreign):
     from tests.unit.test_tool_effect_invocation import governed
-    from kestrel_sovereign.tools.effect_journal import execute_tool_effect
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
 
     owner, binding, witness = bound_operation
 
@@ -447,6 +447,16 @@ async def test_named_direct_tool_withdrawn_after_claim_cannot_execute(bound_oper
     assert not witness.exists(), 'An unmounted direct tool executed'
     assert await owner.tool_effect_store.database.fetchone(
         'SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+
+
+@pytest.mark.parametrize('selected', [None, object()])
+async def test_direct_tool_wrapper_without_original_registration_is_refused(bound_operation, selected):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
+
+    owner, binding, _ = bound_operation
+    with pytest.raises(ResourceConflict, match='no stable registration'):
+        _capture_tool_feature_registration(owner, selected, tool_name=binding.name)
 
 
 async def test_external_named_intent_and_effect_share_the_same_owned_argument_snapshot(bound_operation, monkeypatch):
@@ -1173,7 +1183,8 @@ async def test_original_required_audit_joins_before_repeated_cancellation_retire
 async def test_explicit_nested_intent_cannot_replace_original_uncertainty_fence(bound_operation, route, uncertain):
     from kestrel_sdk.resources import ResourceOutcomeUnknown
     from kestrel_sovereign.execution_custody import execution_evidence_carriers
-    from kestrel_sovereign.tools.effect_journal import bind_tool_effect_turn, current_tool_effect_turn, execute_tool_effect
+    from kestrel_sovereign.tools.effect_journal import bind_tool_effect_turn, current_tool_effect_turn
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     from tests.unit.test_tool_effect_execution import admit
     from tests.unit.test_tool_effect_invocation import governed
     host, binding, witness = bound_operation
@@ -1241,7 +1252,8 @@ async def test_explicit_nested_intent_cannot_replace_original_uncertainty_fence(
 async def test_nested_admitted_input_retains_one_original_live_uncertainty_fence(bound_operation, uncertain):
     from kestrel_sdk.resources import ResourceOutcomeUnknown
     from kestrel_sovereign.execution_custody import execution_evidence_carriers
-    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn, execute_tool_effect
+    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     from tests.unit.test_tool_effect_invocation import governed
     host, _binding, witness = bound_operation
     original, seen = ResourceOutcomeUnknown('nested original effect reply unavailable'), {}
@@ -1309,7 +1321,8 @@ async def test_fresh_intent_requires_original_parent_native_membership(bound_ope
 async def test_nested_claim_free_terminal_publishes_original_input_uncertainty(bound_operation, uncertain):
     from kestrel_sdk.resources import ResourceConflict, ResourceOutcomeUnknown
     from kestrel_sovereign.execution_custody import execution_evidence_carriers
-    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn, execute_tool_effect
+    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     from tests.unit.test_tool_effect_invocation import governed
     host, _binding, witness = bound_operation
     original = (ResourceOutcomeUnknown if uncertain else ResourceConflict)('original claim-free nested terminal')
@@ -1368,7 +1381,8 @@ async def test_nested_close_commit_uncertainty_fences_original_parent(bound_oper
     import aiosqlite
     from kestrel_sovereign.execution_custody import execution_commit_outcome, execution_evidence_carriers
     from kestrel_sovereign.tools.effect_invocation import ToolEffectOperation, journal_tool_operation
-    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn, execute_tool_effect
+    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     from tests.unit.test_native_completion_observations import sqlite_commit_ack_loss
     from tests.unit.test_tool_effect_invocation import governed
     host, _binding, witness = bound_operation
@@ -1419,7 +1433,8 @@ async def test_nested_terminal_fences_parent_before_native_retirement(bound_oper
     from kestrel_sovereign._async_ownership import await_owned_task, create_owned_task
     from kestrel_sovereign.execution_custody import execution_evidence_carriers
     from kestrel_sovereign.tools.effect_invocation import ToolEffectOperation, journal_tool_operation
-    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn, execute_tool_effect
+    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     from tests.unit.test_native_completion_observations import write_required_denial_audit
     from tests.unit.test_tool_effect_invocation import governed
     host, _binding, witness = bound_operation
@@ -1487,7 +1502,7 @@ async def test_copied_request_generation_cannot_detach_original_journal(bound_op
     from kestrel_sovereign.agent.invocation import invocation_scope
     from kestrel_sovereign.execution_custody import ExecutionAuthorityError
     from kestrel_sovereign.tools.effect_invocation import journal_async_invocation
-    from kestrel_sovereign.tools.effect_journal import execute_tool_effect
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     from tests.unit.test_tool_effect_invocation import governed
     host, _binding, witness = bound_operation
     copied_id = 'copied-generation-without-original-input-task'
@@ -1556,7 +1571,7 @@ async def test_root_terminal_commit_loss_cannot_replay_after_database_restart(
     import aiosqlite
     from kestrel_sovereign.execution_custody import execution_commit_outcome, execution_evidence_carriers
     from kestrel_sovereign.storage.db import SQLiteBackend
-    from kestrel_sovereign.tools.effect_journal import execute_tool_effect
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     from tests.unit.test_native_completion_observations import sqlite_commit_ack_loss
     from tests.unit.test_tool_effect_invocation import governed
 

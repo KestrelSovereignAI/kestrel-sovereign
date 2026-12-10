@@ -528,6 +528,8 @@ async def execute_tool_effect(
     prepared = _current_registration.get()
     if prepared is not None and prepared.owner is not owner:
         prepared = None
+    if prepared is None and validate_registration is None:
+        raise TypeError('Tool effect registration validation is required')
     generation = expected_generation
     if generation is None:
         generation = prepared.generation if prepared is not None else registry_generation(owner)
