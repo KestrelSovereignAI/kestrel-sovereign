@@ -614,8 +614,9 @@ The host restart loads new bootstrap files and rendered sections before a
 candidate hash is measured.
 
 New doctrine receipts record which entries came from the checkout and which
-came from bootstrap. An older receipt containing a relative `AGENTS.md` entry
-without that source metadata is ambiguous. The command refuses to ratify it;
+came from bootstrap. An older receipt whose checkout `AGENTS.md` path is the
+bare relative name may be ambiguous without that source metadata. The command
+refuses to ratify it;
 an operator must establish the original source from backups or audit evidence
 and migrate the receipt metadata before retrying. A matching hash alone does
 not establish that source.

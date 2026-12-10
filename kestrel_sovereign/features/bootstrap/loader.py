@@ -496,10 +496,14 @@ class BootstrapLoader:
                     # Disabled in DB -- remove from order if present
                     if file_name in self._file_order:
                         self._file_order.remove(file_name)
+                    if file_name in self._declared_file_order:
+                        self._declared_file_order.remove(file_name)
                     self._rejected_names.discard(file_name)
                     continue
 
                 # Add to order if not already present
+                if file_name not in self._declared_file_order:
+                    self._declared_file_order.append(file_name)
                 if file_name not in self._file_order and self._admissible(
                     file_name, f"a bootstrap_config row of {self._agent_id}"
                 ):

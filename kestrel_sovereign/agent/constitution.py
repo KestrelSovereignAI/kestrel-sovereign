@@ -313,14 +313,9 @@ class ConstitutionMixin:
         if not live_hash:
             return None
 
-        agent_node.properties[PROP_BUNDLE_HASH] = live_hash
-        agent_node.properties[PROP_BUNDLE_ANCHORED_AT] = datetime.now(
-            timezone.utc
-        ).isoformat()
-        # Recompute the contributing files list so an auditor knows
-        # which files went into the anchored hash. Codex round-22 P3:
-        # include operator-declared `doctrine_anchored_paths` so the
-        # file list matches the hash for that extensibility case.
+        # The file list and input roles must describe the exact hash being
+        # anchored. A source can change between the two reads, so refuse an
+        # inconsistent first anchor instead of persisting misleading metadata.
         try:
             from kestrel_sovereign.agent.doctrine_bundle import (
                 PROP_BUNDLE_ANCHORED_PATHS,
@@ -330,33 +325,30 @@ class ConstitutionMixin:
             )
 
             project_root = await self._resolve_project_root_for_doctrine()
-            if project_root is not None:
-                extra_paths = (
-                    agent_node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
-                )
-                paths = resolve_anchored_paths(
-                    project_root=project_root, extra_paths=extra_paths
-                )
-                cb = getattr(self, "context_builder", None)
-                bootstrap = OrderedDict()
-                if cb is not None:
-                    try:
-                        bootstrap = OrderedDict(cb._bootstrap_files)
-                    except Exception as control_error:
-                        from kestrel_sovereign.execution_custody import (
-                            is_execution_control_error,
-                        )
+            if project_root is None:
+                return None
+            extra_paths = (
+                agent_node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
+            )
+            paths = resolve_anchored_paths(
+                project_root=project_root, extra_paths=extra_paths
+            )
+            cb = getattr(self, "context_builder", None)
+            bootstrap = OrderedDict()
+            if cb is not None:
+                try:
+                    bootstrap = OrderedDict(cb._bootstrap_files)
+                except Exception as control_error:
+                    from kestrel_sovereign.execution_custody import (
+                        is_execution_control_error,
+                    )
 
-                        if is_execution_control_error(control_error):
-                            raise
-                        bootstrap = OrderedDict()
-                snapshot = compute_doctrine_bundle_hash(
-                    anchored_files=paths, bootstrap_files=bootstrap
-                )
-                agent_node.properties[PROP_BUNDLE_FILES] = list(snapshot.files)
-                agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(
-                    snapshot, bootstrap
-                )
+                    if is_execution_control_error(control_error):
+                        raise
+                    bootstrap = OrderedDict()
+            snapshot = compute_doctrine_bundle_hash(
+                anchored_files=paths, bootstrap_files=bootstrap
+            )
         except Exception as control_error:
             from kestrel_sovereign.execution_custody import is_execution_control_error
 
@@ -364,8 +356,23 @@ class ConstitutionMixin:
                 raise
             logging.exception(
                 "ensure_doctrine_bundle_anchored: file-list snapshot failed; "
-                "anchoring hash without file list"
+                "refusing incomplete anchor"
             )
+            return None
+
+        if snapshot.hash != live_hash:
+            logging.warning(
+                "ensure_doctrine_bundle_anchored: source changed between reads; refusing anchor"
+            )
+            return None
+        agent_node.properties[PROP_BUNDLE_HASH] = live_hash
+        agent_node.properties[PROP_BUNDLE_ANCHORED_AT] = datetime.now(
+            timezone.utc
+        ).isoformat()
+        agent_node.properties[PROP_BUNDLE_FILES] = list(snapshot.files)
+        agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(
+            snapshot, bootstrap
+        )
 
         try:
             from kestrel_sovereign.storage.async_graph_store import NodeSwapResult

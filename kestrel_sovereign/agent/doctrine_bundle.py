@@ -312,7 +312,7 @@ def compute_ratifiable_doctrine_bundle(
         )
         if expected is not None and Path(checkout_list[cursor]) == expected:
             cursor += 1
-    if previous_input_roles is None and "AGENTS.md" in previous_list:
+    if previous_input_roles is None and "AGENTS.md" in previous_list[:cursor]:
         raise DoctrineBundleError(
             "Legacy doctrine receipt has an ambiguous AGENTS.md source; "
             "establish checkout versus bootstrap provenance before migrating the receipt"
@@ -370,16 +370,19 @@ def compute_ratifiable_doctrine_bundle(
                     f"Required checkout doctrine file is missing: {path}"
                 ) from exc
             rel = Path((extra_paths or [])[position - len(DEFAULT_ANCHORED_PATHS)])
-            old_path = rel if rel.is_absolute() else (
-                previous_root / rel if previous_root is not None else None
+            recorded_extra = any(
+                Path(recorded) == rel if rel.is_absolute() else (
+                    Path(recorded).parts[-len(rel.parts):] == rel.parts
+                )
+                for recorded in checkout_list
             )
-            if old_path is None and previously_anchored:
-                raise DoctrineBundleError(
-                    f"Cannot reconcile missing configured doctrine file with prior receipt: {path}"
-                ) from exc
-            if old_path is not None and str(old_path) in previously_anchored:
+            if recorded_extra:
                 raise DoctrineBundleError(
                     f"Previously anchored doctrine file is missing: {path}"
+                ) from exc
+            if previously_anchored and previous_input_roles is None and previous_root is None:
+                raise DoctrineBundleError(
+                    f"Cannot reconcile missing configured doctrine file with prior receipt: {path}"
                 ) from exc
             continue
         except OSError as exc:

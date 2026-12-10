@@ -450,6 +450,31 @@ class TestBootstrapLoaderDB:
         assert "SOUL.md" not in loader.file_order
 
     @pytest.mark.asyncio
+    async def test_repaired_db_file_keeps_priority_and_can_be_removed(self, tmp_agent_dir, mock_db):
+        strategy = tmp_agent_dir / "STRATEGY.yaml"
+        strategy.write_text("index only\n")
+        first = tmp_agent_dir / "FIRST.md"
+        first.symlink_to(strategy)
+        (tmp_agent_dir / "SECOND.md").write_text("Second guidance\n")
+        mock_db.fetchall = AsyncMock(return_value=[
+            ("FIRST.md", "", 1, 10),
+            ("SECOND.md", "", 1, 20),
+        ])
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_agent_dir), file_order=["IDENTITY.md"],
+            db=mock_db, agent_id="did:test:123",
+        )
+        await loader.load_db_config()
+        assert loader.file_order == ["IDENTITY.md", "SECOND.md"]
+        assert "FIRST.md" in loader.rejected_names
+        first.unlink()
+        first.write_text("First guidance\n")
+        assert list(loader.reload()) == ["FIRST.md", "SECOND.md"]
+        assert loader.file_order == ["IDENTITY.md", "FIRST.md", "SECOND.md"]
+        assert loader.remove_file("SECOND.md") is True
+        assert loader.file_order == ["IDENTITY.md", "FIRST.md"]
+
+    @pytest.mark.asyncio
     async def test_save_db_entry(self, tmp_agent_dir, mock_db):
         loader = BootstrapLoader(
             agent_data_path=str(tmp_agent_dir),
