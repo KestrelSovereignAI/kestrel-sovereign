@@ -47,6 +47,9 @@ from kestrel_sovereign.features.bootstrap.loader import (
     names_index_only_file,
 )
 from kestrel_sovereign.features.save.feature import SaveFeature
+from kestrel_sovereign.features.strategic_memory import (
+    feature as strategic_feature_module,
+)
 from kestrel_sovereign.features.strategic_memory.decision_index import (
     strategy_decision_node_id,
 )
@@ -861,6 +864,31 @@ async def test_an_unreadable_strategy_file_is_reported_without_its_text(tmp_path
     assert text.startswith("Decision index unavailable: strategic memory holds no copy of STRATEGY.yaml it could read")
     assert "\n" not in text
     assert "RAW-LINE" not in text
+
+
+async def test_the_index_shows_a_read_errors_first_line_only(tmp_path, monkeypatch):
+    """The error above names the file by its full path, so under a long
+    temporary directory the 200-character cap alone can cut the quoted line
+    off. A controlled error pins the rule whatever the path."""
+    (tmp_path / STRATEGY).write_text("vision: v\n", encoding="utf-8")
+
+    def refuse(raw, path):
+        raise strategic_feature_module._StrategyFileConflict(
+            "/a/STRATEGY.yaml could not be parsed as YAML: mapping values are "
+            'not allowed here\n  in "<unicode string>", line 2, column 25:\n'
+            "      - decision: SECRET_PLAN_TEXT keep: going\n"
+            "                            ^"
+        )
+
+    monkeypatch.setattr(strategic_feature_module, "_parse_strategy", refuse)
+    strategic = StrategicMemoryFeature(_agent(None, tmp_path))
+    await strategic.initialize()
+
+    assert strategic.decision_index(6000) == (
+        "Decision index unavailable: strategic memory holds no copy of "
+        'STRATEGY.yaml it could read: "/a/STRATEGY.yaml could not be parsed '
+        'as YAML: mapping values are not allowed here"'
+    )
 
 
 @pytest.mark.parametrize(
