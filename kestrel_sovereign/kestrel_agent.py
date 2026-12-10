@@ -7662,6 +7662,9 @@ class KestrelAgent(
                 raise FeatureRoutesRequireStartup(feature.name)
             self.features[feature.name] = feature
             feature.enabled = True
+            # Soft re-enable retains this object; pending calls must not cross
+            # into the new activation merely because it is enabled again.
+            feature._kestrel_activation_token = object()
             bump_registry_generation(self)
             self._cached_features_prompt = self._build_features_prompt_section()
         except (Exception, asyncio.CancelledError, BaseExceptionGroup) as activation_error:

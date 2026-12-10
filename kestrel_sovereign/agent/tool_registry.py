@@ -32,10 +32,11 @@ from kestrel_sovereign.tools.result_contract import enforce_tool_result_contract
 from kestrel_sovereign.tools.execution_outcome import TOOL_OUTCOME_UNCONFIRMED
 
 
-def _require_original_feature_registration(host, feature, *, registered):
-    """Validate the original Feature, independently of its concrete producer."""
+def _require_original_feature_registration(host, feature, *, registered, activation_token):
+    """Validate the original Feature and its runtime activation."""
     if (getattr(feature, "agent", None) is not host
             or getattr(feature, "enabled", True) is not True
+            or getattr(feature, "_kestrel_activation_token", None) is not activation_token
             or (registered and not any(value is feature
                 for value in getattr(host, "features", {}).values()))):
         raise ResourceConflict("Original feature ownership or registration changed")
@@ -58,9 +59,10 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
     attached = getattr(tool, "feature", None)
     originals = []
     for selected in (feature, attached):
-        if selected is not None and not any(value is selected for value, _ in originals):
+        if selected is not None and not any(value is selected for value, _, _ in originals):
             registered = any(value is selected for value in getattr(host, "features", {}).values())
-            originals.append((selected, registered))
+            activation_token = getattr(selected, "_kestrel_activation_token", None)
+            originals.append((selected, registered, activation_token))
     if not originals and not direct_selected:
         return None
     originals = tuple(originals)
@@ -72,8 +74,9 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
             or host._explored_features.get(direct_owner) is not direct_batch
         ):
             raise ResourceConflict("Original direct tool registration changed")
-        for selected, registered in originals:
-            _require_original_feature_registration(host, selected, registered=registered)
+        for selected, registered, activation_token in originals:
+            _require_original_feature_registration(host, selected, registered=registered,
+                activation_token=activation_token)
         if attached is not None and getattr(tool, "feature", None) is not attached:
             raise ResourceConflict("Original concrete tool feature changed")
 

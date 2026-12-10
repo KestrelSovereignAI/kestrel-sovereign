@@ -996,7 +996,7 @@ async def test_custom_feature_dispatch_cannot_repeat_an_unconfirmed_file_effect(
 
 
 @pytest.mark.parametrize('lane', ['chat', 'named'])
-@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'foreign-owner'])
+@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'toggle', 'foreign-owner'])
 async def test_custom_feature_revalidates_its_original_registration_after_permission(
     custom_feature_dispatch, native_tool_effect_agent, lane, change,
 ):
@@ -1020,6 +1020,9 @@ async def test_custom_feature_revalidates_its_original_registration_after_permis
                 feature.execute_as_subagent = replacement.execute_as_subagent
             elif change == 'disabled':
                 feature.enabled = False
+            elif change == 'toggle':
+                await owner._unregister_feature_runtime(feature, unload=False)
+                await owner._activate_feature_runtime(feature)
             else:
                 feature.agent = foreign
             return HookOutput.allow()
