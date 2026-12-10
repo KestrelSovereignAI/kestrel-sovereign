@@ -576,6 +576,12 @@ async def test_every_printed_id_resolves_to_its_full_decision(tmp_path):
             retired_id, node_type="strategy_decision", include_retired=True
         )
         assert lookup.status is ToolResultStatus.OK
+        withheld = await save.recall_get(retired_id, node_type="strategy_decision")
+        assert withheld.status is not ToolResultStatus.OK
+        everything = await save.recall(
+            node_type="strategy_decision", limit=200, include_retired=True
+        )
+        assert retired_id in {row["node_id"] for row in everything.data["results"]}
 
 
 async def test_no_index_without_strategic_memory_or_recall_get(tmp_path):
