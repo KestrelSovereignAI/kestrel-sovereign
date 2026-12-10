@@ -1,4 +1,11 @@
-"""Actual registered removal preserves earlier withdrawal at later admission."""
+"""Actual registered removal preserves earlier withdrawal at later admission.
+
+Since #4328 a refund attempted while the removed child's shutdown still holds
+its storage is held by the release gate: nothing is paid, and the refund's
+durable obligation pointer is recorded (``open``, no amount yet) naming the
+creditor. Production always names that creditor; a test that leaves
+``parent_did`` empty would only reach the pointer's ``ValueError`` (r7 F2).
+"""
 import asyncio
 from decimal import Decimal
 
@@ -7,6 +14,7 @@ import pytest
 from kestrel_sovereign._async_ownership import await_owned_task, create_owned_task
 from kestrel_sovereign.execution_custody import _explicit_control_chain, execution_cleanup_debts
 from kestrel_sovereign.multi_agent.agent_manager import AgentManager
+from kestrel_sovereign.spawn.delegated_obligations import STATE_OPEN
 from kestrel_sovereign.spawn.delegated_wallet import BudgetAllocation, DelegatedWallet
 from tests.integration.test_budget_refund_original_control import registered_cleanup_component
 from tests.integration.test_execution_authority_postgres import native_pg as native_pg
@@ -26,13 +34,18 @@ async def test_public_registered_removal_retains_withdrawal_before_refund_refusa
 
     class Parent:
         _balances = {"FIL": {"main": Decimal("0")}}
+        agent_id = "did:test:creditor"
 
         async def deposit(self, *args, **kwargs):
             await backend.execute("INSERT INTO effects VALUES (223, 'unaccepted refund')")
             return True
 
     parent = Parent()
-    delegated = DelegatedWallet(parent, BudgetAllocation(child_did=child.did, amount=Decimal("10")))
+    # Production always names the creditor (``create_delegated_wallet``).
+    delegated = DelegatedWallet(parent, BudgetAllocation(
+        child_did=child.did, parent_did=parent.agent_id, amount=Decimal("10"),
+    ))
+    allocation_id = delegated.allocation.allocation_id
     entry = (delegated, parent)
     manager._child_budgets["child"] = entry
     loop, previous = asyncio.get_running_loop(), asyncio.get_running_loop().get_task_factory()
@@ -73,6 +86,18 @@ async def test_public_registered_removal_retains_withdrawal_before_refund_refusa
         assert manager._child_budgets["child"] is entry
         assert any(resource is entry and task is None for resource, task in execution_cleanup_debts(outcome.error))
         assert manager.get_agent("child") is None and not delegated.can_spend(Decimal("1"))
+        assert not any(isinstance(error, ValueError) for error in chain), chain
+        assert await observer.fetchval(f'SELECT count(*) FROM "{schema}".effects WHERE id=223') == 0
+        # A later refund while the shutdown still holds the child's storage
+        # (#4328 case 2) is held, not paid: it returns without a ValueError
+        # and commits the obligation's pointer for the named creditor.
+        await manager._release_child_budget("child")
+        held = manager._releases().held_release("child", "delegated_refund")
+        assert held is not None and held.reason == "shutdown_running"
+        [pointer] = manager._delegated_obligations().obligations()
+        assert pointer.key == (allocation_id, parent.agent_id)
+        assert pointer.state == STATE_OPEN and pointer.amount is None
+        assert manager._child_budgets["child"] is entry
         assert await observer.fetchval(f'SELECT count(*) FROM "{schema}".effects WHERE id=223') == 0
     finally:
         loop.set_task_factory(previous)

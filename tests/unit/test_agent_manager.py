@@ -853,23 +853,29 @@ async def test_spawn_installs_budget_custody_before_ready_hook(tmp_path):
     parent.identity = None
     parent.features = {}
 
-    class ParentWallet:
-        _balances = {}
+    from tests.utils.settlement_wallet import SettlementWallet
 
-        @staticmethod
-        def can_afford(_amount, _currency):
-            return True
-
-    parent.wallet = ParentWallet()
+    # A budgeted spawn needs a creditor wallet that declares the settlement
+    # capability, on SQLite storage (#4328). The gate reads the parent's raw
+    # storage, never its privacy wrapper, so only ``_raw_storage`` names it.
+    parent.wallet = SettlementWallet(agent_id=parent.agent_id, initial_balance=0)
+    parent._raw_storage = SimpleNamespace(backend_type="sqlite")
     child = _make_mock_agent("did:test:budget-ready-child")
     child._raw_storage = SimpleNamespace(
         graph=SimpleNamespace(add_trusted_cross_agent_edge=AsyncMock())
     )
-    delegated = SimpleNamespace(
-        allocation=SimpleNamespace(child_did=child.agent_id),
-        refund_to_parent=AsyncMock(return_value=Decimal("5")),
-        spent=Decimal("0"),
+    from kestrel_sovereign.spawn.delegated_wallet import (
+        BudgetAllocation,
+        DelegatedWallet,
     )
+
+    delegated = DelegatedWallet(
+        SettlementWallet(agent_id=child.agent_id, initial_balance=5),
+        BudgetAllocation(
+            child_did=child.agent_id, parent_did=parent.agent_id, amount=Decimal("5"),
+        ),
+    )
+    parent.wallet.seed_allocation(delegated.allocation.allocation_id, Decimal("5"))
     manager = AgentManager(base_data_dir=tmp_path)
     manager._register_agent("BudgetReadyParent", parent)
     manager._initialize_agent = AsyncMock(return_value=child)
@@ -911,6 +917,7 @@ async def test_spawn_installs_budget_custody_before_ready_hook(tmp_path):
         parent.agent_id,
         "BudgetReadyChild",
     ) is True
+    assert parent.wallet.credits == [Decimal("5")]
 
 
 @pytest.mark.asyncio
