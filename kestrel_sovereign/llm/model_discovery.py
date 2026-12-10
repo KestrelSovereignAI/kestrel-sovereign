@@ -521,8 +521,9 @@ class ModelDiscoveryMixin:
         )
 
         def has_vendor_coverage(snapshot: ModelCatalogSnapshot) -> bool:
-            if snapshot.covered_vendors is not None:
-                return discovery_vendors <= snapshot.covered_vendors
+            fresh_vendors = shared_cache.fresh_vendors(snapshot)
+            if fresh_vendors is not None:
+                return discovery_vendors <= fresh_vendors
             return not needs_openai_vendor_catalog or "openai" in snapshot.outcomes or any(
                 model.provider == "openai" for model in snapshot.models or ()
             )
@@ -597,9 +598,11 @@ class ModelDiscoveryMixin:
                 stale_snapshot = shared_cache.snapshot()
                 if stale_snapshot is not None and has_vendor_coverage(stale_snapshot):
                     self._resolve_auto_providers(stale)
+                if include_scoped_routes:
+                    await self._build_route_catalogs(only_missing=True)
                 shared_cache.refresh_in_background(
                     lambda: self.discover_all_models(
-                        use_cache=False, include_scoped_routes=include_scoped_routes,
+                        use_cache=False, include_scoped_routes=False,
                     )
                 )
                 return self._filter_models(
@@ -767,19 +770,10 @@ class ModelDiscoveryMixin:
         # Cache results in shared memory cache and on disk. The catalog and the
         # outcomes that produced it are published as one snapshot (#3197).
         if not scoped_routes or pass_outcomes or all_models:
-            catalog_models = all_models
             covered = None
             if scoped_routes:
                 covered = frozenset(pass_outcomes.keys() | {model.provider for model in all_models})
-                previous = shared_cache.snapshot()
-                if previous is not None:
-                    catalog_models = [
-                        *[model for model in previous.models or () if model.provider not in covered],
-                        *all_models,
-                    ]
-                    for vendor in previous.discovery_failures.keys() - covered:
-                        pass_outcomes[vendor] = VendorDiscoveryOutcome.not_attempted()
-            shared_cache.set(catalog_models, outcomes=pass_outcomes, covered_vendors=covered)
+            shared_cache.set(all_models, outcomes=pass_outcomes, covered_vendors=covered)
             # The disk format has no per-vendor coverage. Carry old rows only
             # in memory, where their coverage can be enforced during selection.
             catalog.write_cache(all_models)
@@ -2131,9 +2125,10 @@ class ModelDiscoveryMixin:
         if snapshot is not None and snapshot.models is not None:
             # Another LLMService instance already populated the shared cache.
             # Still resolve auto providers for THIS instance's provider list.
+            fresh_vendors = shared_cache.fresh_vendors(snapshot)
             cached = [
                 model for model in snapshot.models
-                if snapshot.covered_vendors is None or model.provider in snapshot.covered_vendors
+                if fresh_vendors is None or model.provider in fresh_vendors
             ]
             if cached:
                 self._resolve_auto_providers(cached)

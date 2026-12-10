@@ -314,6 +314,51 @@ async def test_generation_uses_the_budgeted_plan_model(llm_service, entrypoint, 
     assert llm_service.providers[0]["model"] == "auto"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entrypoint", ["generate_with_messages", "get_response"])
+async def test_codex_refusal_does_not_replay_a_completed_inline_tool(llm_service, entrypoint):
+    from kestrel_sovereign.llm.codex_app_server import CodexProtocolRefusal
+    from kestrel_sovereign.llm.generation_gate import UnfinishedAfterInlineToolsError
+    from tests.unit.test_codex_adapter import _adapter_with
+
+    adapter = _adapter_with([])
+    app = adapter._client
+    app.aclose = AsyncMock()
+
+    async def events(*_args, **_kwargs):
+        handle = app.registered_handlers["item/tool/call", "thr-1"]
+        result = await handle({"threadId": "thr-1", "callId": "effect-1", "tool": "effect", "arguments": {}})
+        assert result["success"] is True
+        yield {"method": "item/started", "params": {"item": {"type": "futureExecutor"}}}
+
+    app.iter_turn_events = events
+    llm_service.providers[0].update(
+        name="openai:plan", route="plan", model="auto", adapter=adapter, client=None,
+    )
+    llm_service.config["route_priority"] = ["openai:plan", "anthropic:api"]
+    llm_service.config["allow_paid_fallback"] = True
+    llm_service._track_model_usage = AsyncMock()
+    fallback = llm_service.providers[1]["adapter"].get_response
+    executor = AsyncMock(return_value={"success": True, "result": "effect done"})
+    tools = [{"type": "function", "function": {
+        "name": "effect", "description": "Run the test effect",
+        "parameters": {"type": "object", "properties": {}},
+    }}]
+
+    with pytest.raises(UnfinishedAfterInlineToolsError) as failure:
+        if entrypoint == "get_response":
+            await llm_service.get_response("system", "go", tools=tools, tool_executor=executor)
+        else:
+            await llm_service.generate_with_messages(
+                messages=[{"role": "user", "content": "go"}], tools=tools, tool_executor=executor,
+            )
+    executor.assert_awaited_once_with("effect", {})
+    fallback.assert_not_awaited()
+    assert isinstance(failure.value.__cause__, CodexProtocolRefusal)
+    assert [call["id"] for call in failure.value.executed_tool_calls] == ["effect-1"]
+    assert ("turn/interrupt", {"threadId": "thr-1", "turnId": "turn-1"}) in app.requests
+
+
 class TestModelPreference:
     """Tests for model preference methods."""
 

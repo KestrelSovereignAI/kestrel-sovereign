@@ -364,6 +364,8 @@ class CodexAppServerClient:
         self._next_id = 1
         self._pending: Dict[int, asyncio.Future] = {}
         self._pending_thread_starts: dict[int, Optional[CodexProtocolRefusal]] = {}
+        self._thread_start_owners: dict[int, asyncio.Task] = {}
+        self._unclaimed_thread_starts: dict[str, tuple[asyncio.Task, Callable]] = {}
         self._pending_turn_starts: dict[int, Optional[str]] = {}
         self._thread_protocol_refusals: dict[str, CodexProtocolRefusal] = {}
         self._unbound_protocol_refusal: Optional[CodexProtocolRefusal] = None
@@ -648,6 +650,8 @@ class CodexAppServerClient:
         # from an involuntary app-server exit without restarting
         # kestrel.
         self._closed_error = None
+        for thread_id in tuple(self._unclaimed_thread_starts):
+            self._release_thread_start(thread_id)
         self._thread_protocol_refusals.clear()
         self._unbound_protocol_refusal = None
         self._stderr_tail = []
@@ -1349,10 +1353,14 @@ class CodexAppServerClient:
                         self._latch_protocol_refusal(turn_refusal, owner)
             is_thread_start = mid in self._pending_thread_starts
             refusal = self._pending_thread_starts.pop(mid, None)
+            owner = self._thread_start_owners.pop(mid, None)
             if is_thread_start and isinstance(result, dict):
                 thread = result.get("thread")
                 if isinstance(thread, dict) and isinstance(thread.get("id"), str):
-                    refusal = self._thread_protocol_refusals.pop(thread["id"], None) or refusal
+                    thread_id = thread["id"]
+                    refusal = self._thread_protocol_refusals.pop(thread_id, None) or refusal
+                    if refusal is None and owner is not None and fut and not fut.done():
+                        refusal = self._retain_thread_start(thread_id, owner)
             if fut and not fut.done():
                 if refusal is not None:
                     fut.set_exception(refusal)
@@ -1508,10 +1516,12 @@ class CodexAppServerClient:
             if sink is not None:
                 sink.put_nowait({"__bridge_error__": error})
         else:
-            if not self._pending_thread_starts and not self._turn_sinks:
+            if not (self._pending_thread_starts or self._unclaimed_thread_starts or self._turn_sinks):
                 self._unbound_protocol_refusal = error
             for request_id in self._pending_thread_starts:
                 self._pending_thread_starts[request_id] = error
+            for thread_id in self._unclaimed_thread_starts:
+                self._thread_protocol_refusals[thread_id] = error
             for key, sink in self._turn_sinks.items():
                 self._thread_protocol_refusals[key] = error
                 sink.put_nowait({"__bridge_error__": error})
@@ -1863,6 +1873,8 @@ class CodexAppServerClient:
         self._pending[mid] = fut
         if method == "thread/start":
             self._pending_thread_starts[mid] = None
+            if (owner := asyncio.current_task()) is not None:
+                self._thread_start_owners[mid] = owner
         elif method == "turn/start":
             self._pending_turn_starts[mid] = (params or {}).get("threadId")
         try:
@@ -1904,18 +1916,46 @@ class CodexAppServerClient:
         finally:
             self._pending.pop(mid, None)
             self._pending_thread_starts.pop(mid, None)
+            self._thread_start_owners.pop(mid, None)
             self._pending_turn_starts.pop(mid, None)
 
     def notify(self, method: str, params: Optional[dict] = None) -> None:
         self._send({"method": method, "params": params or {}})
 
     # ------------------------------------------------------- turn event streaming
+    def _retain_thread_start(self, thread_id: str, owner: asyncio.Task) -> Optional[CodexProtocolRefusal]:
+        self._release_thread_start(thread_id)
+        if len(self._unclaimed_thread_starts) >= _MAX_DORMANT_PROTOCOL_REFUSALS:
+            refusal = CodexProtocolRefusal("Codex exceeded the unclaimed thread-start limit.")
+            self._server_request_failure = refusal
+            self._fail_all(refusal)
+            return refusal
+
+        def abandon(_finished: asyncio.Task) -> None:
+            # Validation, cancellation, or lock withdrawal may stop this
+            # owner before it registers a sink.
+            if self._unclaimed_thread_starts.get(thread_id) == (owner, abandon):
+                self._unclaimed_thread_starts.pop(thread_id)
+                self._thread_protocol_refusals.pop(thread_id, None)
+
+        self._unclaimed_thread_starts[thread_id] = (owner, abandon)
+        owner.add_done_callback(abandon, context=contextvars.Context())
+        return None
+
+    def _release_thread_start(self, thread_id: str) -> None:
+        start = self._unclaimed_thread_starts.pop(thread_id, None)
+        if start is not None:
+            owner, abandon = start
+            owner.remove_done_callback(abandon)
+
     def open_turn_sink(self, key: Any) -> "asyncio.Queue[dict]":
         q: "asyncio.Queue[dict]" = asyncio.Queue()
         self._turn_sinks[key] = q
+        self._release_thread_start(key)
         return q
 
     def close_turn_sink(self, key: Any) -> None:
+        self._release_thread_start(key)
         self._turn_sinks.pop(key, None)
         self._thread_protocol_refusals.pop(key, None)
 

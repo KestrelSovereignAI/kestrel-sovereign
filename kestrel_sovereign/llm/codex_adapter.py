@@ -100,6 +100,7 @@ from .codex_reasoning import (
 )
 from .continuation_store import ContinuationStore, InMemoryContinuationStore
 from .gpt5_overlay import prepend_gpt5_overlay
+from .generation_gate import UnfinishedAfterInlineToolsError
 from .model_metadata import ModelInfo
 from .output_ceiling import attach_stop_reason
 
@@ -3536,6 +3537,14 @@ class CodexAdapter(LLMAdapter):
                     if not session_id:
                         self._thread_models.pop(thread_id, None)
                     lock.release()
+            if isinstance(unwind_error, CodexProtocolRefusal) and executed_log:
+                # Capture after joining the original callback owners. A tool
+                # that was already running at refusal can finish during cleanup.
+                failure = UnfinishedAfterInlineToolsError(
+                    "openai:plan", unwind_error, executed_tool_calls=executed_log,
+                )
+                failure.__cause__ = unwind_error
+                unwind_error = failure
             terminal_error = execution_terminal_error(
                 unwind_error, *inline_terminal_errors,
                 pending_cleanup_cancellation, checkpoint_error,

@@ -121,8 +121,8 @@ class ModelCatalogSnapshot:
     models: Optional[Tuple[ModelInfo, ...]]
     outcomes: Mapping[str, VendorDiscoveryOutcome]
     timestamp: float
-    # A partial refresh can retain rows for vendors it did not query.
-    covered_vendors: Optional[frozenset[str]] = None
+    # Partial refreshes retain each vendor's original observation time.
+    vendor_timestamps: Optional[Mapping[str, float]] = None
 
     @property
     def discovery_failures(self) -> Dict[str, str]:
@@ -233,6 +233,13 @@ class SharedModelCache:
         snapshot = self.fresh_snapshot()
         return None if snapshot is None else list(snapshot.models)
 
+    def fresh_vendors(self, snapshot: ModelCatalogSnapshot) -> Optional[frozenset[str]]:
+        """Return fresh partial coverage, or None for a full publication."""
+        if snapshot.vendor_timestamps is None:
+            return None
+        cutoff = time.time() - self._ttl
+        return frozenset(vendor for vendor, stamp in snapshot.vendor_timestamps.items() if stamp > cutoff)
+
     def get_any(self) -> Optional[List[ModelInfo]]:
         """Return cached models regardless of freshness (for pre-discovery fallback).
 
@@ -260,7 +267,26 @@ class SharedModelCache:
         require_execution_work()
         with self._lock:
             self._raise_refresh_control_locked()
-            self._publish(models, outcomes, time.time(), covered_vendors=covered_vendors)
+            timestamp = time.time()
+            vendor_timestamps = None
+            if covered_vendors is not None:
+                vendor_timestamps = {}
+                previous = self._snapshot
+                if previous is not None and previous.models is not None:
+                    if previous.vendor_timestamps is None:
+                        vendors = {model.provider for model in previous.models} | previous.outcomes.keys()
+                        vendor_timestamps.update(dict.fromkeys(vendors, previous.timestamp))
+                    else:
+                        vendor_timestamps.update(previous.vendor_timestamps)
+                    models = [
+                        *[model for model in previous.models if model.provider not in covered_vendors],
+                        *models,
+                    ]
+                    outcomes = dict(outcomes or {})
+                    for vendor in previous.discovery_failures.keys() - covered_vendors:
+                        outcomes[vendor] = VendorDiscoveryOutcome.not_attempted()
+                vendor_timestamps.update(dict.fromkeys(covered_vendors, timestamp))
+            self._publish(models, outcomes, timestamp, vendor_timestamps=vendor_timestamps)
             logger.debug(
                 "Shared model cache updated: %d models (snapshot %d)",
                 len(models), self._version,
@@ -356,7 +382,7 @@ class SharedModelCache:
         outcomes: Optional[Mapping[str, VendorDiscoveryOutcome]],
         timestamp: float,
         *,
-        covered_vendors: Optional[frozenset[str]] = None,
+        vendor_timestamps: Optional[Dict[str, float]] = None,
     ) -> None:
         """Replace the snapshot. The caller holds ``self._lock``."""
         self._version += 1
@@ -366,7 +392,7 @@ class SharedModelCache:
             models=None if models is None else tuple(models),
             outcomes=_settle_outcomes(outcomes, self._snapshot, self._version),
             timestamp=timestamp,
-            covered_vendors=covered_vendors,
+            vendor_timestamps=MappingProxyType(vendor_timestamps) if vendor_timestamps is not None else None,
         )
 
     def has_data(self) -> bool:

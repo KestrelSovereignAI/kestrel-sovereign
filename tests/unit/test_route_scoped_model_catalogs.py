@@ -11,6 +11,7 @@ tests pin:
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -177,16 +178,73 @@ async def test_cold_plan_listing_excludes_shared_api_rows_while_refreshing(monke
 
     cache = get_shared_model_cache()
     cache.set([_chat("api-only")], covered_vendors=frozenset({"openai"}))
+    plan = CodexAdapter()
+    plan.list_models = AsyncMock(return_value=[_chat("plan-live")])
     service = process_local_service([
-        {"name": "openai:plan", "vendor": "openai", "route": "plan", "model": "auto", "adapter": CodexAdapter()},
+        {"name": "openai:plan", "vendor": "openai", "route": "plan", "model": "auto", "adapter": plan},
         {"name": "anthropic:api", "vendor": "anthropic", "route": "api", "model": "auto", "adapter": MagicMock()},
     ])
     schedule_refresh = MagicMock()
     monkeypatch.setattr(cache, "refresh_in_background", schedule_refresh)
 
-    assert await service.discover_all_models(stale_while_revalidate=True) == []
+    assert [row.id for row in await service.discover_all_models(stale_while_revalidate=True)] == ["plan-live"]
+    plan.list_models.assert_awaited_once()
     schedule_refresh.assert_called_once()
     assert [row.id for row in cache.get_any()] == ["api-only"]
+
+
+@pytest.mark.asyncio
+async def test_alternating_partial_refreshes_preserve_each_vendors_expiration(tmp_path, monkeypatch):
+    from kestrel_sovereign.llm import model_cache, model_catalog
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from tests.utils.process_local_llm_service import process_local_service
+
+    now = 100_000_000.0
+    monkeypatch.setattr(model_cache, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(
+        model_catalog, "_catalog_service",
+        model_catalog.ModelCatalogService(config_path=tmp_path / "catalog.toml", cache_path=tmp_path / "models.json"),
+    )
+
+    def service_for(vendor):
+        service = process_local_service([
+            {"name": "openai:plan", "vendor": "openai", "route": "plan", "model": "auto", "adapter": CodexAdapter()},
+            {"name": f"{vendor}:api", "vendor": vendor, "route": "api", "model": "auto", "adapter": MagicMock()},
+        ])
+        service._discover_for_vendor_route = AsyncMock(return_value=[_chat(f"{vendor}-chat", vendor)])
+        service.reconcile_embedding_capabilities = AsyncMock()
+        service.reconcile_decision_capabilities = AsyncMock()
+        return service
+
+    a = service_for("anthropic")
+    b = service_for("google")
+    step = get_shared_model_cache()._ttl / 4
+    await a.discover_all_models(include_scoped_routes=False)
+    now += 2 * step
+    await b.discover_all_models(include_scoped_routes=False)
+    now += step
+    for service in (a, b):
+        await service.discover_all_models(include_scoped_routes=False)
+        service._discover_for_vendor_route.assert_awaited_once()
+
+    now += 2 * step
+    await a.discover_all_models(include_scoped_routes=False)
+    await b.discover_all_models(include_scoped_routes=False)
+    assert a._discover_for_vendor_route.await_count == 2
+    b._discover_for_vendor_route.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_bare_plan_model_override_uses_route_qualified_budget():
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from tests.utils.process_local_llm_service import process_local_service
+
+    service = process_local_service([{
+        "name": "openai:plan", "vendor": "openai", "route": "plan", "model": "auto", "adapter": CodexAdapter(),
+    }])
+    service.discover_models_for_route = AsyncMock()
+    assert await service.prepare_turn_context_model("gpt-6.2-sol") == ("openai:plan/gpt-6.2-sol", None)
+    service.discover_models_for_route.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -562,6 +562,32 @@ class TestServerRequestHandlerRegistration:
         assert c._sent[-1]["error"]["code"] == -32601
 
     @pytest.mark.asyncio
+    async def test_unscoped_refusal_fences_acknowledged_thread_before_its_sink(self):
+        import asyncio
+
+        c = self._client()
+        sibling = c.open_turn_sink("sibling")
+        proceed = asyncio.Event()
+
+        async def start():
+            await c._request_unguarded("thread/start")
+            await proceed.wait()
+            c.open_turn_sink("new-thread")
+            await c._request_unguarded("turn/start", {"threadId": "new-thread"}, timeout=0.01)
+
+        request = asyncio.create_task(start())
+        await asyncio.sleep(0)
+        c._dispatch({"id": c._sent[0]["id"], "result": {"thread": {"id": "new-thread"}}})
+        c._dispatch({"method": "item/started", "params": {"item": {"type": "unreviewed"}}})
+        proceed.set()
+
+        with pytest.raises(CodexAppServerError, match="unreviewed provider-native item"):
+            await request
+        with pytest.raises(CodexAppServerError, match="unreviewed provider-native item"):
+            await anext(c.iter_turn_events(sibling, thread_id="sibling"))
+        assert not any(message.get("method") == "turn/start" for message in c._sent)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("frame", ["request", "item/started", "item/completed", "turn/started", "turn/completed"])
     async def test_protocol_refusal_fences_later_tool_callbacks(self, frame):
         import asyncio

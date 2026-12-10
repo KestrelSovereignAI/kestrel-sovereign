@@ -3123,14 +3123,13 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         if self.disabled or self._effective_force_local_only(False):
             return None, None
         selected = self._resolve_model_selector(model_override)
-        if selected["model"] not in (None, "", "auto"):
+        concrete_override = selected["model"] not in (None, "", "auto")
+        if concrete_override and selected["provider"] not in (None, "openai", "openai:plan"):
             return selected["selector"], None
         try:
             routing = self.resolve_provider_routing(model_override=model_override)
         except (LLMServiceError, LLMProviderUnavailableError, ProviderPolicyRefusal):
             # The generation path reports its usual routing error.
-            return None, None
-        if routing.target_model not in (None, "", "auto"):
             return None, None
         primary = next((
             provider for provider in routing.providers
@@ -3138,7 +3137,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             or not self._skip_unconfigured_route(provider, routing.meta.authorized_vendors)
         ), None)
         if primary is None or primary.get("name") != "openai:plan":
-            return None, None
+            return (selected["selector"], None) if concrete_override else (None, None)
+        if routing.target_model not in (None, "", "auto"):
+            return f"openai:plan/{routing.target_model}", None
         if primary.get("model") not in (None, "auto"):
             return f"openai:plan/{primary['model']}", None
         try:
