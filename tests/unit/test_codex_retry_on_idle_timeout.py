@@ -85,6 +85,8 @@ class _RuntimeFakeApp:
 
     async def request(self, method, params=None, *, timeout=120):
         self.requests.append((method, params))
+        if method == "model/list":
+            return {"data": [{"model": "gpt-5.5"}], "nextCursor": None}
         return {}
 
     def open_turn_sink(self, thread_id):

@@ -418,6 +418,9 @@ async def test_actual_codex_turn_releases_a_cancelled_successful_lock_acquisitio
     async def started():
         pass
     adapter._app_server = lambda: SimpleNamespace(ensure_started=started)
+    async def catalog(_app):
+        pass
+    adapter._refresh_codex_models = catalog
     async def settings(*args):
         return None
     adapter._resolve_codex_turn_settings = settings

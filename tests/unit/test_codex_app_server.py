@@ -9,13 +9,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from kestrel_sovereign.llm.codex_app_server import (
-    MAX_CODEX_APP_SERVER_VERSION_EXCLUSIVE,
     MIN_CODEX_APP_SERVER_VERSION,
     CodexAppServerClient,
     CodexAppServerConnectionClosed,
     CodexAppServerError,
     CodexAppServerFrameTooLarge,
-    _CODEX_DISABLED_NATIVE_FEATURES,
+    _CODEX_INFERENCE_FEATURE_ALLOWLIST,
+    _parse_codex_features,
     _extract_safe_user_config_defaults,
     _parse_user_agent_version,
     _validated_codex_version,
@@ -38,9 +38,10 @@ class TestVersionGate:
 
     def test_prerelease_ranks_below_same_numeric_stable(self):
         assert _version_tuple("0.131.0-alpha.9") < _version_tuple("0.131.0")
+        assert _version_tuple("0.171.0-alpha.13.1") < _version_tuple(MIN_CODEX_APP_SERVER_VERSION)
 
     def test_alpha_still_clears_lower_floor(self):
-        assert _version_tuple("0.145.0-alpha.18") >= _version_tuple(
+        assert _version_tuple("0.171.0-alpha.13.2") >= _version_tuple(
             MIN_CODEX_APP_SERVER_VERSION
         )
 
@@ -51,17 +52,17 @@ class TestVersionGate:
 
     @pytest.mark.parametrize(
         "user_agent",
-        ["codex/0.144.9", "codex/0.146.0-alpha.1", "codex/0.146.0"],
+        ["codex/0.170.9", "codex/0.171.0-alpha.13.1"],
     )
-    def test_version_outside_reviewed_window_fails_closed(self, user_agent):
-        with pytest.raises(CodexAppServerError, match="reviewed security window"):
+    def test_version_below_verified_floor_fails_closed(self, user_agent):
+        with pytest.raises(CodexAppServerError, match="verified feature-flag floor"):
             _validated_codex_version(user_agent)
 
     def test_current_reviewed_build_is_accepted(self):
         assert _validated_codex_version(
-            "codex/0.145.0-alpha.18 (Mac OS; arm64)"
-        ) == "0.145.0-alpha.18"
-        assert MAX_CODEX_APP_SERVER_VERSION_EXCLUSIVE.startswith("0.146.")
+            "codex/0.171.0-alpha.13.2 (Mac OS; arm64)"
+        ) == "0.171.0-alpha.13.2"
+        assert _validated_codex_version("codex/0.172.0") == "0.172.0"
 
 
 class TestIsolatedConfigBoundary:
@@ -106,28 +107,77 @@ class TestBinaryResolution:
             with pytest.raises(CodexAppServerError, match="does not exist"):
                 resolve_codex_binary()
 
-    def test_chatgpt_bundle_preferred_over_legacy(self):
+    def test_env_override_directory_raises(self, tmp_path):
+        with patch.dict(os.environ, {"KESTREL_CODEX_APP_SERVER_BIN": str(tmp_path)}):
+            with pytest.raises(CodexAppServerError, match="not a file"):
+                resolve_codex_binary()
+
+    def test_chatgpt_embedded_binary_resolves(self):
         with patch.dict(os.environ, {}, clear=True), \
-             patch("kestrel_sovereign.llm.codex_app_server.Path.exists",
+             patch("kestrel_sovereign.llm.codex_app_server.Path.is_file",
                    autospec=True, side_effect=lambda self: True):
             assert resolve_codex_binary() == (
-                "/Applications/ChatGPT.app/Contents/Resources/codex"
+                "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
             )
 
-    def test_legacy_codex_bundle_still_resolves(self):
-        legacy = "/Applications/Codex.app/Contents/Resources/codex"
+    def test_legacy_paths_and_path_are_not_consulted(self):
         with patch.dict(os.environ, {}, clear=True), \
-             patch("kestrel_sovereign.llm.codex_app_server.Path.exists",
-                   autospec=True, side_effect=lambda self: str(self) == legacy):
-            assert resolve_codex_binary() == legacy
-
-    def test_raises_with_hint_when_unfound(self):
-        with patch.dict(os.environ, {}, clear=True), \
-             patch("kestrel_sovereign.llm.codex_app_server.Path.exists",
+             patch("kestrel_sovereign.llm.codex_app_server.Path.is_file",
                    return_value=False), \
-             patch("shutil.which", return_value=None):
-            with pytest.raises(CodexAppServerError, match="off PATH"):
+             patch("shutil.which", side_effect=AssertionError("PATH consulted")):
+            with pytest.raises(CodexAppServerError, match="codex-cli/bin/codex"):
                 resolve_codex_binary()
+
+
+class TestFeatureInventory:
+    def test_new_feature_is_in_disabled_set_by_default(self):
+        names = _parse_codex_features(
+            "reasoning_effort_override stable true\n"
+            "new_local_executor under development false\n"
+        )
+        assert "new_local_executor" in names.keys() - _CODEX_INFERENCE_FEATURE_ALLOWLIST.keys()
+
+    @pytest.mark.parametrize("output", ["", "broken line", "shell_tool stable true\nshell_tool stable false"])
+    def test_malformed_inventory_refused(self, output):
+        with pytest.raises(CodexAppServerError, match="features list"):
+            _parse_codex_features(output)
+
+    @pytest.mark.asyncio
+    async def test_cancelled_inventory_kills_and_reaps_probe(self, monkeypatch):
+        import asyncio
+
+        class Probe:
+            def __init__(self):
+                self.returncode = None
+                self.started = asyncio.Event()
+                self.released = asyncio.Event()
+                self.killed = False
+                self.communicate_calls = 0
+
+            async def communicate(self):
+                self.communicate_calls += 1
+                self.started.set()
+                await self.released.wait()
+                return b"shell_tool stable false\n", b""
+
+            def kill(self):
+                self.killed = True
+                self.returncode = -9
+                self.released.set()
+
+        probe = Probe()
+
+        async def spawn(*_args, **_kwargs):
+            return probe
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        client = CodexAppServerClient(binary="unused-offline-codex")
+        task = asyncio.create_task(client._read_codex_features())
+        await probe.started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert probe.killed and probe.communicate_calls == 2
 
 
 class TestDispatchLogic:
@@ -344,6 +394,21 @@ class TestServerRequestHandlerRegistration:
         await c._handle_server_request(10, "item/tool/call", {})
         assert c._sent[0]["result"]["success"] is False
         assert "did not register" in c._sent[0]["result"]["contentItems"][0]["text"]
+
+    @pytest.mark.asyncio
+    async def test_unknown_server_request_refused_audited_and_fails_turn(self, monkeypatch):
+        import asyncio
+        c = self._client()
+        sink = asyncio.Queue()
+        c._turn_sinks["turn"] = sink
+        audited = []
+        async def record(method, params, *, reason="auto_default"):
+            audited.append((method, reason))
+        monkeypatch.setattr(c, "_record_default_decline", record)
+        await c._handle_server_request(31, "new/native/execute", {"threadId": "turn"})
+        assert c._sent[0]["error"]["code"] == -32601
+        assert audited == [("new/native/execute", "unknown_server_request")]
+        assert isinstance(sink.get_nowait()["__bridge_error__"], CodexAppServerError)
 
     @pytest.mark.asyncio
     async def test_handler_exception_becomes_error_response(self):
@@ -732,6 +797,9 @@ class TestInvoluntaryExitRecovery:
         c._pending = {}
         c._turn_sinks = {}
         c._stderr_tail = ["old stderr line"]
+        async def fake_features():
+            return {"shell_tool": "stable"}
+        monkeypatch.setattr(c, "_read_codex_features", fake_features)
 
         # Replace create_subprocess_exec with a stub so we don't shell
         # out — we only care that ``_spawn`` clears the prior error.
@@ -783,6 +851,14 @@ class TestInvoluntaryExitRecovery:
 
         c = CodexAppServerClient(binary="unused-offline-codex")
         c._binary = "/usr/bin/true"
+        async def fake_features():
+            return {
+                "reasoning_effort_override": "stable",
+                "shell_tool": "stable",
+                "brand_new_tool": "under development",
+                "guardianv2.thread_context": "removed",
+            }
+        monkeypatch.setattr(c, "_read_codex_features", fake_features)
         c._closed_error = None
         c._pending = {}
         c._turn_sinks = {}
@@ -804,7 +880,7 @@ class TestInvoluntaryExitRecovery:
         await c._spawn()
 
         args = list(captured["args"])
-        for feature in _CODEX_DISABLED_NATIVE_FEATURES:
+        for feature in ("shell_tool", "brand_new_tool"):
             positions = [
                 i for i, value in enumerate(args[:-1])
                 if value == "--disable" and args[i + 1] == feature
@@ -820,9 +896,11 @@ class TestInvoluntaryExitRecovery:
         assert "mcp_servers" not in managed_config
         assert "[[hooks" not in managed_config
         assert 'web_search = "disabled"' in managed_config
-        assert "tools_view_image = false" in managed_config
-        for feature in _CODEX_DISABLED_NATIVE_FEATURES:
-            assert f"{feature} = false" in managed_config
+        assert "[agents]\nenabled = false" in managed_config
+        for feature in ("shell_tool", "brand_new_tool"):
+            assert f'"{feature}" = false' in managed_config
+        assert '"guardianv2.thread_context" = false' in managed_config
+        assert "guardianv2.thread_context" not in c._disabled_active_features
 
         if c._reader_task:
             c._reader_task.cancel()

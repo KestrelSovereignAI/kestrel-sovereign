@@ -23,7 +23,6 @@ from kestrel_sovereign.execution_custody import (
     owned_native_http_client,
     require_execution_work,
 )
-from kestrel_sovereign.turn_scope import capture_turn_scope
 
 from .discovery_deadline import DiscoveryStepTimeout, discovery_route_deadline_seconds
 from .model_cache import (
@@ -1840,11 +1839,10 @@ class ModelDiscoveryMixin:
         Most routes inherit the model catalog of their *vendor*; selection is
         driven by the route's ``selection_hints`` (config), then rank heuristics.
 
-        A route whose adapter exposes its OWN serveable catalog (e.g.
-        ``openai:plan`` via codex's ``models_cache.json``) resolves against
-        THAT catalog instead — its serveable set differs from the vendor's
-        full discovery (``openai:api``'s full OpenAI catalog), so resolving
-        against the shared catalog picks models codex rejects.
+        Route-scoped catalogs differ from vendor discovery. In particular,
+        ``openai:plan`` keeps ``auto`` for Codex's current account default;
+        mutating it to a discovered slug would leave a stale implicit pin when
+        the account's serveable models change.
 
         ``only_providers``: restrict mutation to this exact subset of route
         dicts instead of every provider. The local-only resolver
@@ -1856,9 +1854,8 @@ class ModelDiscoveryMixin:
         if not hasattr(self, 'providers') or not isinstance(self.providers, list):
             return
         targets = only_providers if only_providers is not None else self.providers
-        # On the sync cache-hit paths (``_load_from_disk_cache``) route catalogs
-        # haven't been built by the async discovery phase yet — build them now
-        # so route-scoped routes still resolve correctly. No-op if already built.
+        # On sync cache-hit paths, publish route scope without blocking this
+        # caller for a live model/list RPC. Async discovery fills it later.
         self._ensure_route_catalogs_sync()
         route_catalogs = getattr(self, "_route_catalogs", None) or {}
         for provider in targets:
@@ -1866,6 +1863,11 @@ class ModelDiscoveryMixin:
                 continue
             vendor = provider.get("vendor") or provider.get("name", "").split(":", 1)[0]
             route_key = provider.get("name")
+            if route_key == "openai:plan" and route_key in route_catalogs:
+                # A mutable account catalog must not turn an automatic choice
+                # into a persistent pin. Leave Codex's native default in charge
+                # for auto; explicit Kestrel mandates are checked per turn.
+                continue
             if route_key in route_catalogs:
                 # Route-scoped (e.g. codex/openai:plan): resolve ONLY against the
                 # route's own serveable catalog — never the vendor catalog. An
@@ -1957,63 +1959,18 @@ class ModelDiscoveryMixin:
     def _ensure_route_catalogs_sync(self) -> None:
         """Synchronously ensure ``self._route_catalogs`` is populated.
 
-        Used by the sync disk-cache resolution path (``_load_from_disk_cache``
-        runs in ``LLMService.__init__``, outside any event loop) AND by the
-        sync ``set_model_preference`` validator, which may run *inside* a
-        running loop (the ``set_model`` tool is async). Route-specific adapters
-        (codex) build their catalog from a local JSON cache with no awaits, so
-        the async builder is loop-independent and safe to drive to completion
-        on a worker thread when a loop is already running. No-op if catalogs
-        were already built by the async discovery phase.
+        Synchronous callers may run on the server event loop. Publishing an
+        empty route-scoped snapshot here prevents API-only models from being
+        selected for Codex without starting subprocesses or blocking that loop.
+        Async discovery replaces this snapshot from the live app-server later.
         """
 
         require_execution_work(self)
         if getattr(self, "_route_catalogs", None) is not None:
             return
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            # No running loop — safe to drive the async builder synchronously.
-            try:
-                asyncio.run(self._build_route_catalogs())
-            except Exception as e:  # pragma: no cover - defensive
-                if is_execution_control_error(e) or execution_cleanup_debts(e):
-                    raise
-                logger.debug("sync route-catalog build skipped: %s", e)
-                self._route_catalogs = {}
-        else:
-            # A loop is already running. We can't ``asyncio.run`` here, but the
-            # route-specific builder only reads a local JSON cache (no awaits
-            # that depend on THIS loop), so drive it to completion on a worker
-            # thread with its own loop. This yields the REAL catalog rather
-            # than an empty placeholder, so the validator can distinguish a
-            # model that codex can't serve from "catalog not built yet" — the
-            # placeholder otherwise let an api-only model land on the plan
-            # route (gpt-5.5-pro). On any failure, fall back to registering
-            # every route-specific route as EMPTY so it stays route-scoped
-            # (never inherits the vendor catalog); the async discovery phase
-            # later overwrites with the real catalog.
-            import concurrent.futures
-
-            original_scope = capture_turn_scope(self)
-
-            def _build_in_thread() -> dict:
-                with original_scope.bind():
-                    return asyncio.run(self._collect_route_catalogs())
-
-            try:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                    catalogs = pool.submit(_build_in_thread).result()
-                    require_execution_work(self)
-                    self._route_catalogs = catalogs
-            except Exception as e:  # pragma: no cover - defensive
-                if is_execution_control_error(e) or execution_cleanup_debts(e):
-                    raise
-                logger.debug("threaded route-catalog build skipped: %s", e)
-                self._route_catalogs = {
-                    route_key: []
-                    for route_key, _ in self._route_specific_catalog_adapters()
-                }
+        self._route_catalogs = {
+            route_key: [] for route_key, _ in self._route_specific_catalog_adapters()
+        }
 
     def _select_auto_model_for_route(
         self,

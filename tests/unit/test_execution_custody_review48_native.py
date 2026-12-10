@@ -220,8 +220,10 @@ async def test_codex_native_finalization_never_downgrades_original_control(monke
     async def nothing(*args, **kwargs):
         pass
     async def request(method, params=None, **kwargs):
+        if method == "model/list":
+            return {"data": [{"model": "gpt-6.2-sol", "hidden": False}], "nextCursor": None}
         if method == "thread/start":
-            return {"thread": {"id": "offline-original-thread"}}
+            return {"thread": {"id": "offline-original-thread"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly"}}
         if method == "turn/start":
             readers.append(asyncio.create_task(app._handle_server_request(
                 1, "item/tool/call", {"threadId": "offline-original-thread", "callId": "offline-effect", "tool": "effect", "arguments": {}},

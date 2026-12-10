@@ -347,8 +347,10 @@ class _CodexInlineFailedToolApp:
         pass
 
     async def request(self, method, params=None, *, timeout=120):
+        if method == "model/list":
+            return {"data": [{"model": "gpt-6.2-sol", "hidden": False}], "nextCursor": None}
         if method == "thread/start":
-            return {"thread": {"id": "thr-inline"}}
+            return {"thread": {"id": "thr-inline"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly"}}
         if method == "turn/start":
             handler = self.registered.get(("item/tool/call", "thr-inline"))
             assert handler is not None, "tool-call handler missing"

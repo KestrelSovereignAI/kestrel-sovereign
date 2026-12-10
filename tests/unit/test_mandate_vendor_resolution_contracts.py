@@ -14,6 +14,7 @@ Regression for issue observed in host.log at
 2026-04-23T14:58+ (see epic #688).
 """
 
+import asyncio
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -277,15 +278,16 @@ class TestExplicitMandateValidation:
             with pytest.raises(ValueError):
                 svc.set_model_preference("gpt-5-pro", vendor="openai", route="plan")
 
-    def test_empty_route_catalog_permits_coldstart(self):
-        """An empty (unbuilt) route-scoped catalog is 'unknown' → permit."""
+    def test_empty_route_catalog_refuses_plan_pin_until_discovery(self):
+        """The plan route needs live evidence before persisting a model pin."""
         svc = _make_service()
         svc.providers = [_route("openai:plan", "openai", "plan")]
         svc._route_catalogs = {"openai:plan": []}  # not yet built
         cache = _cached([_mk_model("gpt-5-codex", "openai")])
         with patch("kestrel_sovereign.llm.model_cache.get_shared_model_cache", return_value=cache):
-            svc.set_model_preference("gpt-5-anything", vendor="openai", route="plan")
-        assert svc.get_model_preference()["model"] == "gpt-5-anything"
+            with pytest.raises(ValueError, match="live Codex catalog"):
+                svc.set_model_preference("gpt-5-anything", vendor="openai", route="plan")
+        assert svc.get_model_preference()["model"] is None
 
     def test_populated_route_catalog_rejects_even_when_vendor_cache_empty(self):
         """Regression (codex P2): a POPULATED route-scoped catalog that proves
@@ -308,13 +310,8 @@ class TestExplicitMandateValidation:
         """Regression: a route-scoped route must be recognized even when
         ``_route_catalogs`` is unset at validate time.
 
-        This instance may have been created before the shared vendor cache was
-        populated (by another instance), so ``_route_catalogs`` is still unset
-        while the vendor catalog is non-empty. The validator must build route
-        catalogs first (via ``_ensure_route_catalogs_sync``) so a route-scoped
-        route (codex/openai:plan) is held to its OWN catalog rather than
-        falling through to the broader vendor catalog and accepting an
-        api-only model. (codex finding on #1946.)
+        A cold synchronous caller must establish route scope without starting
+        the Codex process. Explicit pins wait for async live discovery.
         """
         from unittest.mock import AsyncMock
 
@@ -339,7 +336,11 @@ class TestExplicitMandateValidation:
             _mk_model("gpt-5-pro", "openai"),
         ])
         with patch("kestrel_sovereign.llm.model_cache.get_shared_model_cache", return_value=cache):
-            # In the route-scoped catalog → accepted.
+            with pytest.raises(ValueError, match="live Codex catalog"):
+                svc.set_model_preference("gpt-5-codex", vendor="openai", route="plan")
+            codex_adapter.list_models.assert_not_awaited()
+            assert svc._route_catalogs == {"openai:plan": []}
+            asyncio.run(svc._build_route_catalogs())
             svc.set_model_preference("gpt-5-codex", vendor="openai", route="plan")
             assert svc.get_model_preference()["model"] == "gpt-5-codex"
             # Vendor-catalog-only (api-only) model → rejected on the plan route,
@@ -348,17 +349,7 @@ class TestExplicitMandateValidation:
                 svc.set_model_preference("gpt-5-pro", vendor="openai", route="plan")
 
     def test_route_catalogs_built_inside_running_loop(self):
-        """Regression (codex P1): validating inside a running event loop must
-        build the REAL route-scoped catalog, not an empty placeholder.
-
-        The ``set_model`` tool is async, so ``set_model_preference`` runs inside
-        a loop. ``_ensure_route_catalogs_sync`` previously registered an empty
-        placeholder there, and "empty route catalog → permit" let an api-only
-        model land on the plan route. The sync helper now drives the (loop-
-        independent) builder on a worker thread, so the plan route is held to
-        codex's actual serveable subset.
-        """
-        import asyncio
+        """The sync validator never blocks a running loop for live discovery."""
         from unittest.mock import AsyncMock
 
         from kestrel_sovereign.llm.codex_adapter import CodexAdapter
@@ -379,6 +370,10 @@ class TestExplicitMandateValidation:
                 _mk_model("gpt-5-pro", "openai"),  # api-only, NOT in codex cache
             ])
             with patch("kestrel_sovereign.llm.model_cache.get_shared_model_cache", return_value=cache):
+                with pytest.raises(ValueError, match="live Codex catalog"):
+                    svc.set_model_preference("gpt-5-codex", vendor="openai", route="plan")
+                codex_adapter.list_models.assert_not_awaited()
+                await svc._build_route_catalogs()
                 svc.set_model_preference("gpt-5-codex", vendor="openai", route="plan")
                 assert svc.get_model_preference()["model"] == "gpt-5-codex"
                 with pytest.raises(ValueError):

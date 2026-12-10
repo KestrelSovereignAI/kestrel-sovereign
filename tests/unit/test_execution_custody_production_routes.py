@@ -435,8 +435,10 @@ async def test_codex_shutdown_retains_reader_normalized_terminal_error():
     app.close_turn_sink = close
 
     async def request(method, params=None, **kwargs):
+        if method == "model/list":
+            return {"data": [{"model": "gpt-6.2-sol", "hidden": False}], "nextCursor": None}
         if method == "thread/start":
-            return {"thread": {"id": "synthetic-thread"}}
+            return {"thread": {"id": "synthetic-thread"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly"}}
         if method == "turn/start":
             readers.append(asyncio.create_task(app._handle_server_request(
                 1, "item/tool/call", {"threadId": "synthetic-thread", "tool": "effect", "arguments": {}},

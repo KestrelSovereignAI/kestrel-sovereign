@@ -156,7 +156,7 @@ class TestCodexInstructionsAugmentation:
         async def request(self, method, params=None, *, timeout=120):
             if method == "thread/start":
                 self.thread_start_params = params
-                return {"thread": {"id": "t1"}}
+                return {"thread": {"id": "t1"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly"}}
             return {}
 
     @pytest.mark.asyncio

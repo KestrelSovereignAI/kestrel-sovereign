@@ -2767,12 +2767,11 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             matching = []
 
         # --- Model serveability ---------------------------------------------
-        # Gate only against known mismatches. If discovery hasn't populated a
-        # catalog yet, permit (cold-start) — same contract as
-        # ``_model_available_for_route``.
+        # Gate known mismatches. Cold API routes can defer to provider
+        # validation; openai:plan needs live evidence before a pin is persisted.
         #
         # Ordering matters: a POPULATED route-scoped catalog (e.g. codex's
-        # models_cache for ``openai:plan``) that proves the model unservable
+        # live model/list for ``openai:plan``) that proves the model unservable
         # must reject BEFORE the vendor-catalog fallback — otherwise an empty
         # shared vendor cache would permit e.g. ``gpt-5.5-pro`` on the plan
         # route (the #1933 skew). So we resolve the route-scoped verdict first.
@@ -2788,6 +2787,11 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             if route_key in route_catalogs:
                 scoped = route_catalogs[route_key]
                 if not scoped:
+                    if route_key == "openai:plan":
+                        raise ValueError(
+                            "Cannot set an openai:plan model before its live Codex "
+                            "catalog is loaded. Run model discovery, then retry."
+                        )
                     return  # empty/unbuilt route catalog → unknown, permit
                 if any(getattr(m, "id", None) == model for m in scoped):
                     return  # served by this route's own scoped catalog

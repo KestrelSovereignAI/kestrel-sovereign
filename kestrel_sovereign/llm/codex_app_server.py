@@ -38,7 +38,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import tomllib
 from pathlib import Path
 from functools import wraps
@@ -74,35 +73,17 @@ logger = logging.getLogger(__name__)
 # Security floor for the native-tool isolation flags below. Older builds may
 # expose provider-native shell/MCP/browser surfaces that bypass Kestrel's
 # dynamic-tool dispatcher, hooks, approval queue, and audit log (#1965).
-MIN_CODEX_APP_SERVER_VERSION = "0.145.0-alpha.0"
-# New Codex minor releases can add native item/tool types. Refuse an unreviewed
-# protocol line until Kestrel updates its allow/deny inventory (#1965).
-MAX_CODEX_APP_SERVER_VERSION_EXCLUSIVE = "0.146.0-alpha.0"
+MIN_CODEX_APP_SERVER_VERSION = "0.171.0-alpha.13.2"
 
-# Kestrel is the tool host. Codex is only the inference transport. Every
-# provider-native surface that can execute locally, load third-party code, or
-# discover an ambient host integration is disabled at process launch. These
-# names are stable in the 0.145+ feature registry guarded by the floor above.
-_CODEX_DISABLED_NATIVE_FEATURES = (
-    "apps",
-    "browser_use",
-    "browser_use_external",
-    "browser_use_full_cdp_access",
-    "code_mode",
-    "code_mode_host",
-    "computer_use",
-    "hooks",
-    "in_app_browser",
-    "multi_agent",
-    "plugins",
-    "remote_plugin",
-    "shell_snapshot",
-    "shell_tool",
-    "skill_mcp_dependency_install",
-    "tool_suggest",
-    "unified_exec",
-    "workspace_dependencies",
-)
+# Kestrel is the tool host. Codex is only the inference transport. Read every
+# feature from the selected binary and disable all except these reviewed
+# inference-only capabilities. New names are disabled automatically.
+_CODEX_INFERENCE_FEATURE_ALLOWLIST = {
+    "compaction_image_budget": "Limits images used by remote compaction.",
+    "enable_request_compression": "Compresses upstream inference requests.",
+    "reasoning_effort_override": "Selects remote reasoning effort.",
+    "unified_image_budget": "Limits images sent for remote inference.",
+}
 
 # Codex app-server frames are newline-delimited JSON, but a completed item can
 # include a full reasoning snapshot.  Keep an explicit ceiling so a malformed
@@ -111,17 +92,9 @@ _CODEX_DISABLED_NATIVE_FEATURES = (
 CODEX_APP_SERVER_MAX_FRAME_BYTES = 64 * 1024 * 1024
 CODEX_APP_SERVER_READ_CHUNK_BYTES = 64 * 1024
 
-# Resolution order for the binary. It ships inside a desktop app bundle
-# and is deliberately NOT on PATH (reference: codex-cli-path), which is
-# why ``which codex`` misleads. An explicit env override wins. The
-# standalone Codex.app was absorbed into ChatGPT.app (mid-2026), which
-# carries the binary at the same Resources-relative location — probe the
-# current bundle first, then the legacy one for unmigrated machines.
+# An explicit override wins; otherwise use the binary embedded in ChatGPT.app.
 _CODEX_BIN_ENV = "KESTREL_CODEX_APP_SERVER_BIN"
-_CODEX_BUNDLE_PATHS = (
-    "/Applications/ChatGPT.app/Contents/Resources/codex",
-    "/Applications/Codex.app/Contents/Resources/codex",
-)
+_CODEX_BUNDLE_PATH = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
 
 # Server→client approval/elicitation requests we answer deterministically
 # so a turn can complete (mirrors kestrel-claw's
@@ -149,6 +122,10 @@ class CodexAppServerError(RuntimeError):
     (which fallback should handle as usual) should check
     :class:`CodexAppServerTransportError` instead.
     """
+
+
+class CodexProtocolRefusal(CodexAppServerError):
+    """A provider event or request crossed the reviewed protocol boundary."""
 
 
 class CodexAppServerTransportError(CodexAppServerError):
@@ -190,36 +167,30 @@ def resolve_codex_binary() -> str:
     """Return the path to the codex binary or raise with a fix hint."""
     override = os.environ.get(_CODEX_BIN_ENV)
     if override:
-        if not Path(override).exists():
+        if not Path(override).is_file():
             raise CodexAppServerError(
-                f"{_CODEX_BIN_ENV}={override!r} does not exist."
+                f"{_CODEX_BIN_ENV}={override!r} does not exist or is not a file."
             )
         return override
-    for bundle_path in _CODEX_BUNDLE_PATHS:
-        if Path(bundle_path).exists():
-            return bundle_path
-    found = shutil.which("codex")
-    if found:
-        return found
+    if Path(_CODEX_BUNDLE_PATH).is_file():
+        return _CODEX_BUNDLE_PATH
     raise CodexAppServerError(
-        "codex binary not found. Install the ChatGPT app (or the legacy "
-        f"Codex app/CLI), or set {_CODEX_BIN_ENV} to its path. (It ships "
-        "inside ChatGPT.app and is intentionally off PATH.)"
+        "codex binary not found in ChatGPT.app at "
+        f"{_CODEX_BUNDLE_PATH}; install ChatGPT.app or set {_CODEX_BIN_ENV}."
     )
 
 
 def _version_tuple(v: str) -> tuple:
-    """``0.131.0-alpha.9`` → comparable key.
-
-    Numeric (major, minor, patch) dominates; a prerelease/build suffix
-    ranks *below* the same numeric with no suffix (``-1`` sentinel),
-    matching kestrel-claw's ``parseVersionForComparison``.
-    """
-    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(.*)$", v.strip())
+    """Comparable semantic version, including numeric prerelease components."""
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?", v.strip())
     if not m:
-        return (0, 0, 0, 0)
+        raise ValueError(f"invalid codex version: {v!r}")
     major, minor, patch, suffix = m.groups()
-    return (int(major), int(minor), int(patch), 0 if not suffix else -1)
+    prerelease = tuple(
+        (0, int(part)) if part.isdigit() else (1, part)
+        for part in suffix.split(".")
+    ) if suffix else ()
+    return (int(major), int(minor), int(patch), bool(not suffix), prerelease)
 
 
 def _parse_user_agent_version(user_agent: str) -> Optional[str]:
@@ -232,7 +203,7 @@ def _parse_user_agent_version(user_agent: str) -> Optional[str]:
 
 
 def _validated_codex_version(user_agent: str) -> str:
-    """Return a version inside Kestrel's reviewed security window.
+    """Return a version at or above Kestrel's verified feature-flag floor.
 
     An unidentified build cannot prove that the native-tool disable flags and
     protocol item inventory have the semantics this boundary relies on.
@@ -244,17 +215,34 @@ def _validated_codex_version(user_agent: str) -> str:
             "to start without a verifiable native-tool security boundary."
         )
     version = _version_tuple(detected)
-    if (
-        version < _version_tuple(MIN_CODEX_APP_SERVER_VERSION)
-        or version >= _version_tuple(MAX_CODEX_APP_SERVER_VERSION_EXCLUSIVE)
-    ):
+    if version < _version_tuple(MIN_CODEX_APP_SERVER_VERSION):
         raise CodexAppServerError(
-            "codex app-server version outside Kestrel's reviewed security "
-            f"window [{MIN_CODEX_APP_SERVER_VERSION}, "
-            f"{MAX_CODEX_APP_SERVER_VERSION_EXCLUSIVE}); detected "
-            f"{detected}. Update Kestrel or install a reviewed Codex build."
+            "codex app-server version below Kestrel's verified feature-flag "
+            f"floor {MIN_CODEX_APP_SERVER_VERSION}; detected {detected}."
         )
     return detected
+
+
+def _parse_codex_features(output: str) -> dict[str, str]:
+    """Inventory every feature the selected binary knows, or fail closed."""
+    names: dict[str, str] = {}
+    for line in output.splitlines():
+        match = re.fullmatch(
+            r"([A-Za-z_][A-Za-z_0-9.]*)\s+"
+            r"(stable|experimental|under development|deprecated|removed)\s+"
+            r"(true|false)", line.strip(),
+        )
+        if match is None or match.group(1) in names:
+            raise CodexAppServerError(
+                "codex features list returned an unparseable or duplicate feature; "
+                "refusing the native-tool boundary."
+            )
+        names[match.group(1)] = match.group(2)
+    if not names:
+        raise CodexAppServerError(
+            "codex features list returned no features; refusing the native-tool boundary."
+        )
+    return names
 
 
 def _extract_safe_user_config_defaults(toml_text: str) -> str:
@@ -285,6 +273,8 @@ class CodexAppServerClient:
 
     def __init__(self, binary: Optional[str] = None, *, client_version: str = "0.1.0"):
         self._binary = binary or resolve_codex_binary()
+        self._disabled_native_features: tuple[str, ...] = ()
+        self._disabled_active_features: tuple[str, ...] = ()
         self._client_version = client_version
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._reader_task: Optional[asyncio.Task] = None
@@ -475,18 +465,27 @@ class CodexAppServerClient:
         # review #1394 P2.
         cwd_escaped = cwd_for_codex.replace("\\", "\\\\").replace('"', '\\"')
         bridged_config = kestrel_codex_home / "config.toml"
+        feature_names = await self._read_codex_features()
+        disabled_features = tuple(sorted(
+            feature_names.keys() - _CODEX_INFERENCE_FEATURE_ALLOWLIST.keys(),
+            key=lambda name: (-name.count("."), name),
+        ))
+        self._disabled_native_features = disabled_features
+        self._disabled_active_features = tuple(
+            name for name in disabled_features if feature_names[name] != "removed"
+        )
         # This fixed block is redundant with the process flags and the
         # per-thread config. The three layers deliberately fail closed if a
-        # future refactor drops one. ``tools_view_image`` is a top-level
-        # native filesystem reader; web search is provider-native network IO.
+        # future refactor drops one. Web search is provider-native network IO.
         native_boundary_block = (
             'web_search = "disabled"\n'
-            'tools_view_image = false\n\n'
+            '\n'
             '[features]\n'
             + "".join(
-                f'{feature} = false\n'
-                for feature in _CODEX_DISABLED_NATIVE_FEATURES
+                f'{json.dumps(feature)} = false\n'
+                for feature in disabled_features
             )
+            + '\n[agents]\nenabled = false\n'
         )
         trusted_block = (
             f'\n[projects."{cwd_escaped}"]\n'
@@ -539,7 +538,7 @@ class CodexAppServerClient:
             # parsed, while a peer still cannot grow the asyncio buffer
             # without bound. See #1438 and #2711.
             codex_args = [self._binary]
-            for feature in _CODEX_DISABLED_NATIVE_FEATURES:
+            for feature in disabled_features:
                 codex_args.extend(("--disable", feature))
             codex_args.extend(("app-server", "--listen", "stdio://"))
             self._proc = await asyncio.create_subprocess_exec(
@@ -565,6 +564,36 @@ class CodexAppServerClient:
         # occurrence's eventually retired authority/caller/lock contexts.
         self._reader_task = asyncio.create_task(self._read_loop(), context=contextvars.Context())
         self._stderr_task = asyncio.create_task(self._drain_stderr(), context=contextvars.Context())
+
+    async def _read_codex_features(self) -> dict[str, str]:
+        """Read the binary's feature registry before constructing launch flags."""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self._binary, "features", "list",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env={**os.environ, "CODEX_HOME": str(self._codex_home)},
+            )
+            try:
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=20)
+            except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+                if proc.returncode is None:
+                    proc.kill()
+                await proc.communicate()
+                if isinstance(exc, asyncio.TimeoutError):
+                    raise CodexAppServerError("codex features list timed out") from exc
+                raise
+        except OSError as exc:
+            raise CodexAppServerError(f"codex features list could not start: {exc}") from exc
+        if proc.returncode != 0 or len(stdout) > 1024 * 1024:
+            raise CodexAppServerError(
+                "codex features list failed or exceeded its output limit: "
+                f"exit={proc.returncode}; stderr={stderr[:200]!r}"
+            )
+        try:
+            return _parse_codex_features(stdout.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise CodexAppServerError("codex features list was not UTF-8") from exc
 
     async def _handshake(
         self,
@@ -1397,7 +1426,26 @@ class CodexAppServerClient:
                     "success": False,
                 }
             else:
-                result = {}
+                error = CodexProtocolRefusal(
+                    f"codex app-server requested unsupported server method {method!r}; "
+                    "failing openai:plan before any unreviewed action."
+                )
+                logger.error("codex protocol refusal: %s", error)
+                await self._record_default_decline(
+                    method, params or {}, reason="unknown_server_request"
+                )
+                self._send({
+                    "id": mid,
+                    "error": {"code": -32601, "message": str(error)},
+                })
+                sinks = (
+                    (self._turn_sinks.get(tid),) if tid is not None
+                    else tuple(self._turn_sinks.values())
+                )
+                for sink in sinks:
+                    if sink is not None:
+                        sink.put_nowait({"__bridge_error__": error})
+                return
             reply_ready = True
             self._send({"id": mid, "result": result})
         except CodexAppServerCancelled:
@@ -1460,7 +1508,7 @@ class CodexAppServerClient:
         self._audit_agent = agent
 
     async def _record_default_decline(
-        self, method: str, params: Dict[str, Any],
+        self, method: str, params: Dict[str, Any], *, reason: str = "auto_default",
     ) -> None:
         """Persist an auto-default decline as a typed event for the
         attached agent's next-turn operational state block. No-op
@@ -1497,7 +1545,7 @@ class CodexAppServerClient:
                 agent_id=str(agent_id),
                 request=method,
                 tool=method.rsplit("/", 1)[0],
-                reason="auto_default",
+                reason=reason,
             )
         except Exception as exc:  # noqa: BLE001
             if is_execution_control_error(exc):

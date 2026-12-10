@@ -113,7 +113,7 @@ class _ConfigAwareAppServer:
             return {"data": list(self.models), "nextCursor": None}
         if method == "thread/start":
             self.thread_starts += 1
-            return {"thread": {"id": f"thr-{self.thread_starts}"}}
+            return {"thread": {"id": f"thr-{self.thread_starts}"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly"}}
         if method == "turn/start":
             return {"turn": {"id": "turn-1"}}
         raise AssertionError(f"unexpected request: {method}")
@@ -594,6 +594,7 @@ class TestFullTurnSettingsFreeze:
             )
 
         assert response.content == "ok"
+        assert [method for method, _ in app.requests].count("model/list") == 1
         thread_params = _request_params(app, "thread/start")[0]
         turn_params = _request_params(app, "turn/start")[0]
         assert thread_params["model"] == turn_params["model"] == "gpt-5.5"
@@ -686,11 +687,11 @@ class TestFullTurnSettingsFreeze:
         thread_starts = _request_params(app, "thread/start")
         assert len(thread_starts) == 2
         turn_params = _request_params(app, "turn/start")[0]
-        assert all("model" not in params for params in thread_starts)
-        assert "model" not in turn_params
+        assert all(params["model"] == "gpt-5.5" for params in thread_starts)
+        assert turn_params["model"] == "gpt-5.5"
         assert all(
-            params["config"]["model_reasoning_effort"] == "ultra"
+            params["config"]["model_reasoning_effort"] == "xhigh"
             for params in thread_starts
         )
-        assert turn_params["effort"] == "ultra"
-        assert cache_reads == [("gpt-5.6-sol",)]
+        assert turn_params["effort"] == "xhigh"
+        assert cache_reads == [("gpt-5.6-sol", "gpt-5.5")]

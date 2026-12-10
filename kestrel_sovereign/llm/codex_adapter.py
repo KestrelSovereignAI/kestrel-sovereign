@@ -84,15 +84,16 @@ from .adapter import LLMAdapter, LLMResponse, ThinkingDelta, ToolCall
 from .call_progress import report_call_progress
 from .cancellation import CancelToken, await_or_cancelled, raise_if_cancelled
 from .codex_app_server import (
-    _CODEX_DISABLED_NATIVE_FEATURES,
     CodexAppServerClient,
     CodexAppServerError,
     CodexAppServerFrameTooLarge,
     CodexAppServerTransportError,
+    CodexProtocolRefusal,
 )
 from .codex_reasoning import (
     normalize_codex_reasoning_effort,
-    resolve_codex_reasoning_capability,
+    read_codex_model_list,
+    reasoning_capability_from_models,
 )
 from .continuation_store import ContinuationStore, InMemoryContinuationStore
 from .gpt5_overlay import prepend_gpt5_overlay
@@ -632,8 +633,7 @@ def _usage_from(tu: dict) -> Dict[str, Optional[int]]:
 # ``orchestrator_engine._stream_with_tools`` line "Calling {tc.name}...").
 _TOOL_ITEM_TYPES = frozenset({
     "dynamicToolCall", "mcpToolCall", "functionCall", "function_call",
-    "toolCall", "customToolCall",
-    "commandExecution", "fileChange", "webSearch",
+    "toolCall", "customToolCall", "commandExecution", "fileChange", "webSearch",
 })
 
 # These item types resolve to an inline kestrel tool-call (via the
@@ -645,11 +645,11 @@ _KESTREL_DISPATCHED_TOOL_ITEM_TYPES = frozenset({
     "toolCall", "customToolCall",
 })
 
-# Any one of these means the process/thread controls below drifted and Codex
-# regained a provider-native tool path. Fail the turn loudly instead of
-# rendering an unaudited side effect as ordinary activity (#1965).
-_FORBIDDEN_CODEX_NATIVE_TOOL_ITEM_TYPES = frozenset({
-    "commandExecution", "fileChange", "webSearch",
+# Only these item types are known to be passive. Every other item except a
+# Kestrel-dispatched dynamicToolCall fails the turn before UI projection.
+_PASSIVE_CODEX_ITEM_TYPES = frozenset({
+    "userMessage", "agentMessage", "reasoning", "plan",
+    "functionCallOutput", "contextCompaction",
 })
 
 
@@ -1010,6 +1010,9 @@ class CodexAdapter(LLMAdapter):
             else InMemoryContinuationStore()
         )
         self._client: Optional[CodexAppServerClient] = None
+        self._model_catalog: List[Dict[str, Any]] = []
+        self._live_model_rows: List[Dict[str, Any]] = []
+        self._model_catalog_loaded = False
         # session_id → (thread_id, fingerprint). The fingerprint guards
         # against silently reusing a thread whose initial config (model,
         # system prompt, tool set) no longer matches what the caller is
@@ -1406,8 +1409,8 @@ class CodexAdapter(LLMAdapter):
                 "refusing to start without a verifiable native-tool boundary."
             )
         enabled_native = sorted(
-            feature for feature in _CODEX_DISABLED_NATIVE_FEATURES
-            if features.get(feature) is True
+            feature for feature in getattr(app, "_disabled_active_features", ())
+            if features.get(feature) is not False
         )
         ambient_execution = sorted(
             key for key in ("hooks", "mcp_servers", "notify")
@@ -1418,10 +1421,13 @@ class CodexAdapter(LLMAdapter):
             ambient_execution.append(f"web_search={web_search}")
         if effective_config.get("tools_view_image") is True:
             ambient_execution.append("tools_view_image")
+        agents_config = effective_config.get("agents")
+        if isinstance(agents_config, dict) and agents_config.get("enabled") is True:
+            ambient_execution.append("agents.enabled")
         if enabled_native or ambient_execution:
             unsafe = enabled_native + ambient_execution
             raise CodexAppServerError(
-                "Codex native-tool isolation was overridden by effective "
+                "Codex native-tool isolation is not disabled in effective "
                 f"configuration ({', '.join(unsafe)}); refusing openai:plan "
                 "because host actions must use Kestrel dynamic tools."
             )
@@ -1436,10 +1442,10 @@ class CodexAdapter(LLMAdapter):
         configured_effort = effective_config.get("model_reasoning_effort")
         reasoning_effort: Optional[str] = None
         if configured_effort is not None:
-            capability = await resolve_codex_reasoning_capability(
-                app,
-                selected_model,
-                self._read_codex_models_cache,
+            if not self._model_catalog_loaded:
+                await self._refresh_codex_models(app)
+            capability = reasoning_capability_from_models(
+                self._live_model_rows, selected_model,
             )
             reasoning_effort = normalize_codex_reasoning_effort(
                 configured_effort,
@@ -1454,6 +1460,21 @@ class CodexAdapter(LLMAdapter):
             reasoning_effort=reasoning_effort,
             cwd=cwd,
         )
+
+    @staticmethod
+    async def _validate_codex_item_type(app: CodexAppServerClient, item: dict) -> None:
+        item_type = item.get("type")
+        if item_type in _PASSIVE_CODEX_ITEM_TYPES or item_type == "dynamicToolCall":
+            return
+        error = CodexProtocolRefusal(
+            f"Codex emitted unreviewed provider-native item {item_type!r}; "
+            "failing openai:plan because its effects did not enter Kestrel's dispatcher."
+        )
+        logger.error("codex protocol refusal: %s", error)
+        await app._record_default_decline(
+            f"item/{item_type}", item, reason="unknown_native_item"
+        )
+        raise error
 
     @staticmethod
     def _thread_fingerprint(
@@ -1582,38 +1603,19 @@ class CodexAdapter(LLMAdapter):
                 # Native elevation must never be accepted. Authorized host
                 # actions are Kestrel dynamic tools and use Kestrel's own
                 # policy/approval/audit pipeline instead.
-                "approval_policy": _CODEX_APPROVAL_POLICY,
+                "approvalPolicy": _CODEX_APPROVAL_POLICY,
                 "cwd": cwd,
                 "experimentalRawEvents": True,
                 "persistExtendedHistory": True,
-                # Matches kestrel-claw's CODEX_CODE_MODE_DISABLED_THREAD_CONFIG
-                # — kestrel uses dynamicTools for its own dispatch, not
-                # codex's native code-mode bridge. Without this field,
-                # codex 0.131+ enters session_loop on turn/start and never
-                # makes the upstream Responses API call (hangs indefinitely
-                # at thread-lifecycle.ts:599).
+                # Repeat the process's complete feature denial in the thread
+                # configuration so per-thread overrides cannot revive tools.
                 "config": {
-                    "features.code_mode": False,
-                    "features.code_mode_only": False,
-                    "features.shell_tool": False,
-                    "features.unified_exec": False,
-                    "features.shell_snapshot": False,
-                    "features.computer_use": False,
-                    "features.browser_use": False,
-                    "features.browser_use_external": False,
-                    "features.browser_use_full_cdp_access": False,
-                    "features.in_app_browser": False,
-                    "features.apps": False,
-                    "features.plugins": False,
-                    "features.remote_plugin": False,
-                    "features.hooks": False,
-                    "features.multi_agent": False,
-                    "features.code_mode_host": False,
-                    "features.skill_mcp_dependency_install": False,
-                    "features.tool_suggest": False,
-                    "features.workspace_dependencies": False,
+                    **{
+                        f"features.{feature}": False
+                        for feature in getattr(app, "_disabled_native_features", ())
+                    },
                     "web_search": "disabled",
-                    "tools_view_image": False,
+                    "agents.enabled": False,
                 },
             }
             # #1844 Stage 2: optionally raise codex's own auto-compaction
@@ -1656,6 +1658,20 @@ class CodexAdapter(LLMAdapter):
             if dynamic_tools:
                 params["dynamicTools"] = dynamic_tools
             result = await app.request("thread/start", params, timeout=60)
+            if not isinstance(result, dict) or result.get("approvalPolicy") != _CODEX_APPROVAL_POLICY:
+                raise CodexAppServerError(
+                    "Codex thread/start did not apply approvalPolicy=never; "
+                    f"reported {result.get('approvalPolicy') if isinstance(result, dict) else result!r}"
+                )
+            sandbox = result.get("sandbox")
+            if (
+                not isinstance(sandbox, dict)
+                or sandbox.get("type") != "readOnly"
+                or sandbox.get("networkAccess") is True
+            ):
+                raise CodexAppServerError(
+                    f"Codex thread/start did not apply the read-only sandbox: {sandbox!r}"
+                )
             thread_id = (result or {}).get("thread", {}).get("id")
             if not thread_id:
                 raise CodexAppServerError(
@@ -2834,6 +2850,7 @@ class CodexAdapter(LLMAdapter):
         app = self._app_server()
         raise_if_cancelled(cancel_token)
         await app.ensure_started()
+        await self._refresh_codex_models(app)
         instructions, input_messages, turn_developer_instructions = (
             _extract_instructions_and_input(
                 messages, keep_trailing_system=keep_trailing_system,
@@ -3148,13 +3165,7 @@ class CodexAdapter(LLMAdapter):
                         item = p.get("item") or {}
                         itype = item.get("type") or ""
                         iid = item.get("id") or item.get("callId") or ""
-                        if itype in _FORBIDDEN_CODEX_NATIVE_TOOL_ITEM_TYPES:
-                            raise CodexAppServerError(
-                                "Codex emitted forbidden provider-native tool "
-                                f"{itype!r}; aborting openai:plan because the "
-                                "action did not enter Kestrel's security/audit "
-                                "dispatcher."
-                            )
+                        await self._validate_codex_item_type(app, item)
                         # Only dedupe when the protocol gives us an id;
                         # falling back to ``""`` would collapse every
                         # id-less item into one dedupe slot and silently
@@ -3194,13 +3205,7 @@ class CodexAdapter(LLMAdapter):
                         item = p.get("item") or {}
                         itype = item.get("type")
                         iid = item.get("id") or item.get("callId") or ""
-                        if itype in _FORBIDDEN_CODEX_NATIVE_TOOL_ITEM_TYPES:
-                            raise CodexAppServerError(
-                                "Codex completed forbidden provider-native tool "
-                                f"{itype!r}; failing openai:plan because the "
-                                "action bypassed Kestrel's security/audit "
-                                "dispatcher."
-                            )
+                        await self._validate_codex_item_type(app, item)
                         if itype == "agentMessage":
                             final_text = item.get("text") or final_text
                         elif itype in _TOOL_ITEM_TYPES:
@@ -3394,7 +3399,8 @@ class CodexAdapter(LLMAdapter):
             # Host control also ends consumption before provider completion.
             # Retire its unfinished thread without revoking unrelated turns.
             if session_id and not turn_ended and (
-                    isinstance(error, (asyncio.CancelledError, GeneratorExit)) or is_host_control_error(error)):
+                    isinstance(error, (asyncio.CancelledError, GeneratorExit, CodexProtocolRefusal))
+                    or is_host_control_error(error)):
                 self.reset_thread(session_id)
             raise
         finally:
@@ -3460,7 +3466,10 @@ class CodexAdapter(LLMAdapter):
                                 True,
                             )
                 from kestrel_sovereign.tools.effect_journal import tool_input_suspension
-                if not turn_ended and tool_input_suspension(unwind_error) is not None:
+                if not turn_ended and (
+                    tool_input_suspension(unwind_error) is not None
+                    or isinstance(unwind_error, CodexProtocolRefusal)
+                ):
                     # Original callbacks have physically settled and admission
                     # is closed. Stop remote inference through its native RPC,
                     # without cancelling a still-running governed tool owner.
@@ -3758,26 +3767,12 @@ class CodexAdapter(LLMAdapter):
                     yield resp
 
     async def list_models(self, client: Any = None) -> List[ModelInfo]:
-        """Discover the codex (ChatGPT app-server) serveable model catalog.
-
-        Codex fetches the account's serveable models from chatgpt.com and
-        caches them at ``<CODEX_HOME>/models_cache.json`` where the
-        kestrel-managed ``CODEX_HOME = ~/.kestrel/codex-home`` (mirrors
-        ``codex_app_server._spawn``). That file is the source of truth for
-        what a ChatGPT-account Codex session can actually run — a *subset*
-        of the full OpenAI API catalog. The plan route MUST resolve
-        ``auto`` against this subset, not ``openai:api``'s full catalog,
-        or it picks models codex rejects (e.g. ``gpt-5.5-pro``).
-
-        Returns one :class:`ModelInfo` per ``visibility == "list"`` model
-        (user-selectable); ``"hide"`` models are codex-internal and skipped.
-        No model ids are hardcoded — everything comes from the cache. If the
-        cache is missing/unreadable/empty we return ``[]`` (callers tolerate
-        empty; the route then stays ``auto`` and codex uses its own default,
-        which is still serveable).
-        """
+        """Discover this account's current serveable models from app-server."""
         from .model_metadata import ModelCategory
 
+        app = self._app_server()
+        await app.ensure_started()
+        await self._refresh_codex_models(app)
         out: List[ModelInfo] = []
         for entry in self._read_codex_models_cache():
             if not isinstance(entry, dict):
@@ -3799,47 +3794,39 @@ class CodexAdapter(LLMAdapter):
                 supports_tools=True,
                 supports_streaming=True,
             ))
-        logger.debug("codex: discovered %d list-visible models from cache", len(out))
+        logger.debug("codex: discovered %d list-visible models from model/list", len(out))
         return out
 
-    @staticmethod
-    def _codex_home() -> Path:
-        """Resolve the kestrel-managed CODEX_HOME (mirrors ``_spawn``)."""
-        env_home = os.environ.get("CODEX_HOME", "").strip()
-        managed_home = Path.home() / ".kestrel" / "codex-home"
-        # Prefer the env override only when it points at the managed dir;
-        # otherwise the managed home is authoritative for the plan route.
-        if env_home and Path(env_home) == managed_home:
-            return Path(env_home)
-        return managed_home
+    async def _refresh_codex_models(self, app: CodexAppServerClient) -> None:
+        rows = await read_codex_model_list(app)
+        if not rows:
+            raise CodexAppServerError("model/list returned no models for openai:plan")
+        catalog: List[Dict[str, Any]] = []
+        for row in rows:
+            slug = row.get("model") or row.get("id")
+            if not isinstance(slug, str) or not slug:
+                raise CodexAppServerError("model/list returned a model without an id")
+            catalog.append({
+                "slug": slug,
+                "display_name": row.get("displayName") or slug,
+                "visibility": "hide" if row.get("hidden") else "list",
+                "priority": row.get("priority"),
+            })
+        self._model_catalog = catalog
+        self._live_model_rows = rows
+        self._model_catalog_loaded = True
 
     def _read_codex_models_cache(self) -> List[Dict[str, Any]]:
-        """Raw ``models`` list from ``<CODEX_HOME>/models_cache.json``.
-
-        Codex fetches the account's serveable models from chatgpt.com and
-        caches them here. Returns ``[]`` on any missing/unreadable cache —
-        callers treat empty as "can't validate / use codex default". No model
-        ids are hardcoded; everything is account-sourced.
-        """
-        cache_path = self._codex_home() / "models_cache.json"
-        try:
-            data = json.loads(cache_path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            logger.debug("codex: models_cache.json not found at %s", cache_path)
-            return []
-        except (OSError, ValueError) as e:
-            logger.info("codex: could not read models_cache.json (%s): %s", cache_path, e)
-            return []
-        models = (data or {}).get("models") or []
-        return models if isinstance(models, list) else []
+        """Current process's model snapshot (legacy accessor for callers)."""
+        return self._model_catalog
 
     def _codex_serveable_slugs(self) -> set:
         """Every model slug the account's codex can run (any visibility).
 
         The 400 "model is not supported" rejection fires for slugs ABSENT from
         this set (e.g. ``gpt-5.5-pro``), so serveability is membership here —
-        including ``visibility=="hide"`` codex-internal models. Empty set when
-        the cache is unavailable (cannot validate).
+        including ``visibility=="hide"`` codex-internal models. Empty set before
+        the live catalog has loaded.
         """
         return {
             e["slug"]
@@ -3850,27 +3837,17 @@ class CodexAdapter(LLMAdapter):
     def _effective_model_param(self, model: Optional[str]) -> Optional[str]:
         """Final guard before a model reaches codex (the choke-point).
 
-        Drops ``auto``/``default`` (``_model_param``) AND any model the
-        account's codex cannot serve to ``None`` so the app-server uses its own
-        serveable subscription default instead of 400-ing. Whatever upstream
-        discovery/mandate resolution picked, codex never receives an
-        unserveable model. Logs loudly when it overrides (no silent vendor
-        swap — the operator sees why their pin was dropped). If the cache is
-        unavailable (empty set) we cannot validate, so we pass the model
-        through and let the app-server's error surface.
+        Refuse an explicit model absent from the running process's catalog.
         """
         m = self._model_param(model)
         if m is None:
             return None
         serveable = self._codex_serveable_slugs()
-        if serveable and m not in serveable:
-            logger.warning(
-                "codex: model %r is not in this account's serveable set %s; "
-                "sending no model so codex uses its subscription default. Pin a "
-                "listed model under [llm.vendors.openai.routes.plan] to override.",
-                m, sorted(serveable),
+        if self._model_catalog_loaded and m not in serveable:
+            raise CodexAppServerError(
+                f"codex model {m!r} is not in this account's live openai:plan "
+                f"catalog {sorted(serveable)}; refusing a silent model change."
             )
-            return None
         return m
 
     def _model_supports_inline_system(self, model: Optional[str]) -> bool:
@@ -3887,7 +3864,10 @@ class CodexAdapter(LLMAdapter):
         signal is never silently dropped. Mirrors the Anthropic adapter's
         model-gated ``_model_supports_inline_system``.
         """
-        return self._effective_model_param(model) is not None
+        try:
+            return self._effective_model_param(model) is not None
+        except CodexAppServerError:
+            return False
 
     def contribute_system_prompt(
         self, model_id: str, base: Optional[str]

@@ -899,6 +899,7 @@ async def test_codex_transport_reader_does_not_inherit_first_occurrence(monkeypa
             require_execution_work()
     client._read_loop = reader
     client._drain_stderr = AsyncMock()
+    client._read_codex_features = AsyncMock(return_value={"shell_tool": "stable"})
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=MagicMock()))
     with bind_execution_custody(Authority()):
         await client._spawn()
