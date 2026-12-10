@@ -2132,10 +2132,7 @@ async def list_agent_models(
                     from kestrel_sovereign.llm.model_cache import get_shared_model_cache
 
                     shared_catalog = get_shared_model_cache()
-                    served_stale_catalog = (
-                        shared_catalog.get() is None
-                        and shared_catalog.get_any() is not None
-                    )
+                    served_stale_catalog = agent.llm_service.model_catalog_is_stale(shared_catalog) is True
                     if served_stale_catalog:
                         # Keep discovery-only embedding routes truthful without
                         # putting provider I/O back on the latency-sensitive

@@ -402,26 +402,28 @@ def test_models_endpoint_groups_results_and_rejects_invalid_category():
         _restore_app(app, original)
 
 
-def test_stale_models_endpoint_preserves_cached_discovery_only_embedding_route():
+@pytest.mark.parametrize("partial_publication", [False, True])
+def test_stale_models_endpoint_preserves_cached_discovery_only_embedding_route(partial_publication):
     """A stale fast response must not temporarily hide a discovered route."""
     from kestrel_sovereign.llm.model_cache import get_shared_model_cache
+    from kestrel_sovereign.llm.model_metadata import ModelInfo
+    from tests.utils.process_local_llm_service import process_local_service
 
     chat_model = MagicMock()
     chat_model.provider = "openrouter"
     chat_model.is_featured = True
     chat_model.to_dict.return_value = {"id": "chat-model", "provider": "openrouter"}
 
-    llm_service = MagicMock()
-    llm_service.discover_all_models = AsyncMock(return_value=[chat_model])
-    llm_service.discover_embedding_models = AsyncMock(return_value=[])
-    llm_service.get_active_model_id = MagicMock(return_value="openrouter/chat-model")
-    llm_service.providers = [{
+    llm_service = process_local_service([{
         "name": "openrouter:api",
         "vendor": "openrouter",
         "route": "api",
         "model": "chat-model",
         "capabilities": {"supports_embeddings": False},
-    }]
+    }])
+    llm_service.discover_all_models = AsyncMock(return_value=[chat_model])
+    llm_service.discover_embedding_models = AsyncMock(return_value=[])
+    llm_service.get_active_model_id = MagicMock(return_value="openrouter/chat-model")
     llm_service._embedding_discovery_cache = [
         SimpleNamespace(route="openrouter:api")
     ]
@@ -430,6 +432,9 @@ def test_stale_models_endpoint_preserves_cached_discovery_only_embedding_route()
     cache = get_shared_model_cache()
     cache.clear()
     cache.set_stale([chat_model])
+    if partial_publication:
+        cache.set([ModelInfo(id="fresh-google", provider="google", display_name="Fresh Google")],
+                  covered_vendors=frozenset({"google"}))
     app, original = _prepare_app(agent)
     try:
         with patch.dict("os.environ", {"KESTREL_API_KEY": "test-key"}):
@@ -630,6 +635,38 @@ def test_set_model_endpoint_rechecks_a_bare_plan_model_before_persisting():
                 response = client.post("/api/model/set", json={"model": "retired-model"}, headers=_api_headers())
         assert response.status_code == 400
         assert "discovery catalog has no match" in response.json()["detail"]
+        assert not service.get_model_preference()
+        service.discover_models_for_route.assert_awaited_once_with("openai", "plan")
+    finally:
+        _restore_app(app, original)
+
+
+def test_set_model_endpoint_rechecks_a_vendor_wide_pin_known_only_to_plan():
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from kestrel_sovereign.llm.model_metadata import ModelInfo
+    from tests.utils.process_local_llm_service import process_local_service
+
+    adapter = CodexAdapter()
+    service = process_local_service([
+        {"name": "openai:plan", "vendor": "openai", "route": "plan", "model": "auto", "adapter": adapter},
+        {"name": "openai:api", "vendor": "openai", "route": "api", "model": "api-model", "adapter": MagicMock()},
+    ])
+    service._route_catalogs = {"openai:plan": [
+        ModelInfo(id="retired-model", provider="openai", display_name="Retired Model"),
+    ]}
+
+    async def refresh(_vendor, _route):
+        adapter.invalidate_model_catalog()
+        return []
+
+    service.discover_models_for_route = AsyncMock(side_effect=refresh)
+    app, original = _prepare_app(MagicMock(llm_service=service))
+    try:
+        with patch.dict("os.environ", {"KESTREL_API_KEY": "test-key"}):
+            with TestClient(app) as client:
+                response = client.post("/api/model/set", json={"vendor": "openai", "model": "retired-model"}, headers=_api_headers())
+        assert response.status_code == 400
+        assert "live openai:plan catalog" in response.json()["detail"]
         assert not service.get_model_preference()
         service.discover_models_for_route.assert_awaited_once_with("openai", "plan")
     finally:

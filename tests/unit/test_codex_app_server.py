@@ -549,10 +549,13 @@ class TestServerRequestHandlerRegistration:
             assert not reader.done()
         finally:
             release.set()
-            with pytest.raises(CodexProtocolRefusal, match="dormant protocol-refusal limit"):
-                await asyncio.wait_for(reader, 2)
+            await asyncio.wait_for(reader, 2)
         assert finished == ["accepted"]
         assert client._sent == [{"id": 10, "result": {"success": True}}]
+        with pytest.raises(CodexProtocolRefusal, match="dormant protocol-refusal limit"):
+            await client.ensure_started()
+        await client.aclose()
+        assert client._proc is None
 
     @pytest.mark.asyncio
     async def test_unknown_request_is_latched_before_completion_and_audit(self, monkeypatch):

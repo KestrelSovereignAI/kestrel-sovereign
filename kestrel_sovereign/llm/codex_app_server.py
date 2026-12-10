@@ -414,7 +414,7 @@ class CodexAppServerClient:
         # only tasks registered with a turn's dynamic-tool handler.
         self._server_request_tasks: dict[asyncio.Task, Callable] = {}
         self._server_request_failure: BaseException | None = None
-        self._protocol_retirement = False
+        self._protocol_retirement: Optional[CodexProtocolRefusal] = None
         self._closing = False
         self._retiring = False
         self._close_task: asyncio.Task | None = None
@@ -1000,7 +1000,7 @@ class CodexAppServerClient:
         return out
 
     def _require_connection_open(self) -> None:
-        failure = getattr(self, "_server_request_failure", None)
+        failure = getattr(self, "_server_request_failure", None) or self._protocol_retirement
         if failure is not None:
             raise failure
         if getattr(self, "_closing", False) or getattr(self, "_retiring", False):
@@ -1119,7 +1119,7 @@ class CodexAppServerClient:
                         or is_execution_control_error(outcome.error)
                     ):
                         error = execution_terminal_error(error, outcome.error)
-            self._fail_all(error or CodexAppServerConnectionClosed("codex app-server closed"))
+            self._fail_all(error or self._protocol_retirement or CodexAppServerConnectionClosed("codex app-server closed"))
             self._initialized = False
             self._proc = None
         if error is not None:
@@ -1319,7 +1319,7 @@ class CodexAppServerClient:
                     rc_value, tail,
                 )
             self._fail_all(
-                request_error or CodexAppServerConnectionClosed(
+                request_error or self._protocol_retirement or CodexAppServerConnectionClosed(
                     f"codex app-server exited (rc={rc_value})"
                 )
             )
@@ -1382,6 +1382,7 @@ class CodexAppServerClient:
                 getattr(self, "_closing", False)
                 or getattr(self, "_retiring", False)
                 or getattr(self, "_server_request_failure", None) is not None
+                or self._protocol_retirement is not None
             ):
                 return
             # Server→client request. Dispatch in a task so the read loop
@@ -1498,7 +1499,7 @@ class CodexAppServerClient:
     def _latch_protocol_refusal(
         self, error: CodexProtocolRefusal, thread_id: Optional[str],
     ) -> None:
-        if self._server_request_failure is not None:
+        if self._server_request_failure is not None or self._protocol_retirement is not None:
             return
         logger.error("codex protocol refusal: %s", error)
         if thread_id is not None:
@@ -1528,13 +1529,12 @@ class CodexAppServerClient:
     def _refuse_connection(self, message: str) -> CodexProtocolRefusal:
         """Fence admission while already-started, governed callbacks settle."""
         refusal = CodexProtocolRefusal(message)
-        self._protocol_retirement = True
-        self._server_request_failure = refusal
+        self._protocol_retirement = refusal
         self._fail_all(refusal)
         return refusal
 
     def _tool_callback_refusal(self, thread_id: Optional[str]) -> Optional[CodexProtocolRefusal]:
-        if self._server_request_failure is not None:
+        if self._server_request_failure is not None or self._protocol_retirement is not None:
             return CodexProtocolRefusal("Codex connection refused further tool callbacks.")
         refusal = self._thread_protocol_refusals.get(thread_id) or self._unbound_protocol_refusal
         if thread_id is None and refusal is None:

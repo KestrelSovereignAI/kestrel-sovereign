@@ -2662,17 +2662,27 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         plan_routes = self._filter_providers_by_selector(self.providers, "openai:plan")
         if not plan_routes:
             return
-        if vendor is None:
-            if self._resolve_vendor_for_model(model, route=route) != "openai" or not any(
-                model in (self._scoped_catalog_model_ids(candidate) or ()) for candidate in plan_routes
-            ):
-                return
-        elif route is None:
+        plan = plan_routes[0]
+        if vendor is None and self._resolve_vendor_for_model(model, route=route) != "openai":
+            return
+        mixed_routes = False
+        if route is None:
             routes = self._filter_providers_by_selector(self.providers, "openai")
-            if routes != plan_routes:
-                return
+            mixed_routes = routes != plan_routes
+            if mixed_routes:
+                if model not in (self._scoped_catalog_model_ids(plan) or ()):
+                    return
+                from .model_cache import get_shared_model_cache
+
+                if any(candidate.get("model") == model for candidate in routes if candidate not in plan_routes) or any(
+                    row.provider == "openai" and row.id == model
+                    for row in get_shared_model_cache().get_any() or ()
+                ):
+                    return
         self.resolve_model_preference(model, "openai", "plan", validate=False)
         await self.discover_models_for_route("openai", "plan")
+        if mixed_routes and model not in (self._scoped_catalog_model_ids(plan) or ()):
+            raise ValueError(f"The live openai:plan catalog does not serve '{model}'. Choose an available model.")
 
     def resolve_model_preference(
         self,

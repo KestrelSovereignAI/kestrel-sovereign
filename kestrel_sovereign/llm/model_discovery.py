@@ -493,6 +493,35 @@ class ModelDiscoveryMixin:
                 include_scoped_routes=include_scoped_routes,
             )
 
+    def _catalog_discovery_scope(self) -> tuple[list[tuple[str, dict]], set[str]]:
+        scoped_routes = {key for key, _ in self._route_specific_catalog_adapters()}
+        vendor_routes = [
+            (vendor, route) for vendor, route in self._select_discovery_routes()
+            if route.get("name") not in scoped_routes
+        ]
+        return vendor_routes, scoped_routes
+
+    @staticmethod
+    def _has_vendor_coverage(
+        cache: SharedModelCache, snapshot: ModelCatalogSnapshot, vendors: set[str],
+    ) -> bool:
+        fresh_vendors = cache.fresh_vendors(snapshot)
+        if fresh_vendors is not None:
+            return vendors <= fresh_vendors
+        return "openai" not in vendors or "openai" in snapshot.outcomes or any(
+            model.provider == "openai" for model in snapshot.models or ()
+        )
+
+    def model_catalog_is_stale(self, cache: SharedModelCache) -> bool:
+        """Whether this service's list can be served from stale shared rows."""
+        snapshot = cache.snapshot()
+        if snapshot is None or snapshot.models is None:
+            return False
+        vendor_routes, _ = self._catalog_discovery_scope()
+        return not cache.is_fresh(snapshot) or not self._has_vendor_coverage(
+            cache, snapshot, {vendor for vendor, _ in vendor_routes},
+        )
+
     async def _discover_all_models(
         self,
         *,
@@ -509,25 +538,13 @@ class ModelDiscoveryMixin:
         # use_cache selects catalog reuse, not permission to bypass an original
         # shared refresh's unresolved control or enter replacement discovery.
         shared_cache.snapshot()
-        scoped_routes = {key for key, _ in self._route_specific_catalog_adapters()}
-        discovery_routes = [
-            (vendor, route) for vendor, route in self._select_discovery_routes()
-            if route.get("name") not in scoped_routes
-        ]
+        discovery_routes, scoped_routes = self._catalog_discovery_scope()
         discovery_vendors = {vendor for vendor, _ in discovery_routes}
         needs_openai_vendor_catalog = "openai" in discovery_vendors
         include_scoped_routes = (
             include_scoped_routes and not needs_openai_vendor_catalog
             and (providers is None or "openai" in providers)
         )
-
-        def has_vendor_coverage(snapshot: ModelCatalogSnapshot) -> bool:
-            fresh_vendors = shared_cache.fresh_vendors(snapshot)
-            if fresh_vendors is not None:
-                return discovery_vendors <= fresh_vendors
-            return not needs_openai_vendor_catalog or "openai" in snapshot.outcomes or any(
-                model.provider == "openai" for model in snapshot.models or ()
-            )
 
         if use_cache:
             async def _return_cached(snapshot: ModelCatalogSnapshot) -> List[ModelInfo]:
@@ -582,7 +599,7 @@ class ModelDiscoveryMixin:
                 )
 
             cached = shared_cache.fresh_snapshot()
-            if cached is not None and has_vendor_coverage(cached):
+            if cached is not None and self._has_vendor_coverage(shared_cache, cached, discovery_vendors):
                 return await _return_cached(cached)
 
             if (
@@ -590,14 +607,14 @@ class ModelDiscoveryMixin:
                 and await await_execution_work(self, lambda: shared_cache.wait_for_refresh())
             ):
                 cached = shared_cache.fresh_snapshot()
-                if cached is not None and has_vendor_coverage(cached):
+                if cached is not None and self._has_vendor_coverage(shared_cache, cached, discovery_vendors):
                     return await _return_cached(cached)
 
             stale = shared_cache.get_any() if stale_while_revalidate else None
             if stale is not None:
                 logger.debug("Serving stale model catalog while refreshing")
                 stale_snapshot = shared_cache.snapshot()
-                if stale_snapshot is not None and has_vendor_coverage(stale_snapshot):
+                if stale_snapshot is not None and self._has_vendor_coverage(shared_cache, stale_snapshot, discovery_vendors):
                     self._resolve_auto_providers(stale)
                 if include_scoped_routes:
                     await self._build_route_catalogs(only_missing=True)

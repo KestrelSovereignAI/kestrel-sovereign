@@ -222,11 +222,10 @@ class SharedModelCache:
         """Return the current snapshot if its catalog is fresh, None if stale
         or empty."""
         snapshot = self.snapshot()
-        if snapshot is None or snapshot.models is None:
-            return None
-        if time.time() - snapshot.timestamp >= self._ttl:
-            return None
-        return snapshot
+        return snapshot if snapshot is not None and self.is_fresh(snapshot) else None
+
+    def is_fresh(self, snapshot: ModelCatalogSnapshot) -> bool:
+        return snapshot.models is not None and time.time() - snapshot.timestamp < self._ttl
 
     def get(self) -> Optional[List[ModelInfo]]:
         """Return cached models if fresh, None if stale or empty."""

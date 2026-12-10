@@ -602,7 +602,10 @@ class TestRepairTurnIsPruned:
     """
 
     async def test_repair_path_prunes_the_history_bearing_array(self, native_tool_effect_agent):
+        from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
+
         agent = await _base_agent(native_tool_effect_agent)
+        invocation_context = LLMInvocationContext(session_id="s-1", budgeted_plan_model="gpt-6.2-sol")
         agent.llm_service = MagicMock()
         agent.llm_service.generate_with_messages = AsyncMock(
             return_value=LLMResponse(content="done", tool_calls=None)
@@ -630,6 +633,7 @@ class TestRepairTurnIsPruned:
                 effective_model="claude-opus-5",
                 user_message="ask",
                 session_id="s-1",
+                invocation_context=invocation_context,
                 conversation_history=HISTORY,
             ))
 
@@ -641,6 +645,7 @@ class TestRepairTurnIsPruned:
         assert kwargs["history_len"] == len(HISTORY)
         assert kwargs["protected_prefix"] == 1 + len(HISTORY) + 1
         agent._repair_premature_turn_yield.assert_awaited()
+        assert agent._repair_premature_turn_yield.await_args.kwargs["invocation_context"] is invocation_context
 
 
 class TestSeedIdentity:

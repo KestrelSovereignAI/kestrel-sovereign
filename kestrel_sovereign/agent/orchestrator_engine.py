@@ -4434,6 +4434,7 @@ class OrchestratorEngineMixin:
                     force_local_only=force_local_only,
                     effective_model=effective_model,
                     session_id=session_id,
+                    invocation_context=invocation_context,
                 )
                 if isinstance(response, ToolInputSuspensionResponse):
                     await self._append_executed_tool_breadcrumbs([], response.executed_tool_calls,
@@ -4538,6 +4539,7 @@ class OrchestratorEngineMixin:
                         force_local_only=force_local_only,
                         effective_model=effective_model,
                         session_id=session_id,
+                        invocation_context=invocation_context,
                     )
                     if isinstance(response, ToolInputSuspensionResponse):
                         await self._append_executed_tool_breadcrumbs([], response.executed_tool_calls,
