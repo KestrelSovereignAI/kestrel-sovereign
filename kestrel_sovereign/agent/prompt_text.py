@@ -41,10 +41,16 @@ def inert_text(text: Any, max_len: int, *, mark_truncation: bool = False) -> str
 def error_line(error: Any, max_len: int) -> str:
     """An error, from reading a file, as one inert line: its first line only.
 
-    A parse error goes on past its first line to quote the file it failed on:
-    PyYAML prints the offending line under a caret. That is the file's own
-    text, which no prompt section may carry, and :func:`inert_text` alone
-    would only flatten it onto the line. The first line says what went wrong.
+    A YAML syntax error goes on past its first line to quote the file it
+    failed on: PyYAML prints the offending line under a caret, and
+    :func:`inert_text` alone would only flatten that onto the line. Taking
+    the first line drops the caret snippet.
+
+    The first line is not free of the file's text in every case. The safe
+    loader's constructor errors name the value they rejected in their first
+    line (a bad ``!!int`` quotes the literal; an unknown tag quotes the tag),
+    so up to ``max_len`` characters of the file can still appear here, made
+    inert. Quoting only the error's type and position is tracked in #4422.
     """
     lines = str(error or "").strip().splitlines()
     return inert_text(lines[0] if lines else "", max_len, mark_truncation=True)
