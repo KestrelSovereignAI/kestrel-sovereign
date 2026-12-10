@@ -43,7 +43,8 @@ def _require_original_feature_registration(host, feature, *, registered, activat
         raise ResourceConflict("Original feature ownership or registration changed")
 
 
-def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=None):
+def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=None,
+                                       require_registered=False):
     """Retain both the exposing Feature and a wrapper's actual bound Feature.
 
     A plain mounted tool has no Feature, but its direct-tool entry and owner
@@ -59,12 +60,11 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
     direct_owner = host._tool_to_feature.get(direct_name) if direct_selected else None
     direct_batch = host._explored_features.get(direct_owner) if direct_selected else None
     attached = getattr(tool, "feature", None)
-    selected_func = getattr(tool, "func", None)
-    selected_schema = getattr(tool, "schema", None) if attached is not None else None
     originals = []
-    for selected in (feature, attached):
+    for selected, required in ((feature, require_registered), (attached, False)):
         if selected is not None and not any(value is selected for value, _, _ in originals):
-            registered = any(value is selected for value in getattr(host, "features", {}).values())
+            registered = required or any(
+                value is selected for value in getattr(host, "features", {}).values())
             activation_token = getattr(selected, "_kestrel_activation_token", None)
             originals.append((selected, registered, activation_token))
     if not originals and not direct_selected:
@@ -86,15 +86,8 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
                 activation_token=activation_token)
         if attached is not None and getattr(tool, "feature", None) is not attached:
             raise ResourceConflict("Original concrete tool feature changed")
-        if attached is not None and not any(
-            candidate.name == tool.name and (
-                candidate is tool or (
-                    selected_func is not None
-                    and getattr(candidate, "func", None) == selected_func
-                    and candidate.schema == selected_schema
-                )
-            )
-            for candidate in attached.get_tools()
+        if attached is not None and getattr(tool, "name", None) in getattr(
+            attached, "disabled_skills", ()
         ):
             raise ResourceConflict("Original concrete tool registration changed")
 

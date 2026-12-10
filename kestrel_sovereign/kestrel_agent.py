@@ -7580,6 +7580,7 @@ class KestrelAgent(
         discovery and the mandatory-feature readiness contract).
         """
         feature._kestrel_activation_pending = True
+        feature._kestrel_activation_token = object()
         require_feature_lifecycle_integrity(self)
         if prepared_contributions is None:
             try:
@@ -7632,9 +7633,7 @@ class KestrelAgent(
             await feature.post_all_features_loaded(self)
             self.features[feature.name] = feature
             feature.enabled = True
-            # Soft re-enable retains this object; pending calls must not cross
-            # into the new activation merely because it is enabled again.
-            feature._kestrel_activation_token = object()
+            # Captures made by newly mounted tools can become live only now.
             feature._kestrel_activation_pending = False
             bump_registry_generation(self)
             self._cached_features_prompt = self._build_features_prompt_section()

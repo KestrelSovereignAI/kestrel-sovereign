@@ -194,6 +194,7 @@ async def test_scheduled_tool_cannot_run_during_partial_reactivation(scheduled_c
     entered_enable = asyncio.Event()
     resume_enable = asyncio.Event()
     activation_task = None
+    selected_during_activation = None
     selected_during_activation_refused = []
 
     async def initialize_and_restore_enabled():
@@ -209,7 +210,7 @@ async def test_scheduled_tool_cannot_run_during_partial_reactivation(scheduled_c
     monkeypatch.setattr(case.feature, 'on_enable', held_on_enable)
 
     async def claim_then_begin_reactivation(*args, **kwargs):
-        nonlocal activation_task
+        nonlocal activation_task, selected_during_activation
         claim = await original_claim(*args, **kwargs)
         await case.owner._unregister_feature_runtime(case.feature, unload=False)
         activation_task = asyncio.create_task(case.owner._activate_feature_runtime(case.feature))
@@ -237,6 +238,8 @@ async def test_scheduled_tool_cannot_run_during_partial_reactivation(scheduled_c
         resume_enable.set()
         if activation_task is not None:
             await activation_task
+            assert selected_during_activation is not None
+            selected_during_activation()  # capture becomes valid after activation commits
         await runner.stop()
 
 

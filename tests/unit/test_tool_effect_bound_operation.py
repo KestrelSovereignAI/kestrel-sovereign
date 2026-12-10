@@ -1006,6 +1006,14 @@ async def test_custom_feature_dispatch_cannot_repeat_an_unconfirmed_file_effect(
         'SELECT state FROM tool_effect_claims') == ('UNCONFIRMED',)
 
 
+async def test_custom_feature_subagent_requires_host_registration_at_selection(custom_feature_dispatch):
+    owner, feature, witness, _original, invoke = custom_feature_dispatch
+    owner.features.pop(feature.name)
+    result = await invoke('chat')
+    assert result['success'] is False
+    assert not witness.exists()
+
+
 @pytest.mark.parametrize('lane', ['chat', 'named'])
 @pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'toggle', 'foreign-owner'])
 async def test_custom_feature_revalidates_its_original_registration_after_permission(
