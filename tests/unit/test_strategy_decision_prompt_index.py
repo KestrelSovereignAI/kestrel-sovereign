@@ -30,6 +30,11 @@ from kestrel_sovereign import paths
 from kestrel_sovereign.agent.context_builder import ContextBuilder
 from kestrel_sovereign.agent.preturn_state import build_preturn_state_block
 from kestrel_sovereign.features.bootstrap.feature import BootstrapFeature
+from kestrel_sovereign.features.contribution_runtime import (
+    ContextClauseRegistry,
+    FeatureContributionRuntimeError,
+    ResolvedContextClause,
+)
 from kestrel_sovereign.features.bootstrap.loader import (
     DEFAULT_BOOTSTRAP_FILES,
     INDEX_ONLY_FILES,
@@ -330,6 +335,39 @@ def test_a_section_with_nothing_to_show_is_reported_not_found(tmp_path):
 def test_a_rendered_section_cannot_take_an_index_only_name():
     with pytest.raises(ValueError, match="taken"):
         BootstrapLoader(rendered_sections=[_section(lambda room: "x", name=STRATEGY)])
+
+
+def _feature_clause(name: str) -> ResolvedContextClause:
+    return ResolvedContextClause(
+        owner="tests:4418",
+        name=name,
+        priority=10,
+        body="text a feature contributes",
+        registration=SimpleNamespace(identity=("tests:4418", name)),
+    )
+
+
+@pytest.mark.parametrize("name", [STRATEGY, "bootstrap_strategy.yaml"])
+def test_no_feature_clause_can_take_the_files_name(name):
+    """Left the default list, STRATEGY.yaml stays a reserved audit name: a
+    feature's clause by that name would read, in the audit trail, as the
+    file's own text."""
+    with pytest.raises(FeatureContributionRuntimeError, match="reserved host audit name"):
+        ContextClauseRegistry().register_batch((_feature_clause(name),))
+
+
+def test_no_feature_clause_can_take_the_index_sections_name(tmp_path):
+    registry = ContextClauseRegistry()
+    ContextBuilder(
+        storage=None,
+        agent_data_path=str(tmp_path),
+        context_clause_registry=registry,
+        rendered_bootstrap_sections=[
+            _section(lambda room: "THE INDEX", name=DECISION_INDEX_SECTION)
+        ],
+    )
+    with pytest.raises(FeatureContributionRuntimeError, match="reserved host audit name"):
+        registry.register_batch((_feature_clause(DECISION_INDEX_SECTION),))
 
 
 # ---------------------------------------------------------------------------
