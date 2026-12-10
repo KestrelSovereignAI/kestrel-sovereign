@@ -94,7 +94,7 @@ def _runtime_adapter() -> tuple[CodexAdapter, _RuntimeFakeApp]:
     adapter = _stub_adapter()
     adapter._thread_locks = {}
     adapter.contribute_system_prompt = lambda model, instructions: instructions
-    adapter._effective_model_param = lambda model: None
+    adapter._effective_model_param = lambda model, catalog=None: None
     adapter._resolve_thread_cwd = lambda: "/tmp"
     adapter._ensure_codex_approval_bridge = lambda app: None
     app = _RuntimeFakeApp()

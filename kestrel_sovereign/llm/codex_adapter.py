@@ -121,6 +121,14 @@ ToolExecutor = Callable[
 
 
 @dataclass(frozen=True)
+class _CodexModelCatalog:
+    """One model/list response with its normalized model metadata."""
+
+    rows: List[Dict[str, Any]]
+    models: List[Dict[str, Any]]
+
+
+@dataclass(frozen=True)
 class _CodexTurnSettings:
     """One immutable model/config selection shared by both turn RPCs.
 
@@ -1025,6 +1033,7 @@ class CodexAdapter(LLMAdapter):
         # history for that session, same posture as OpenClaw's
         # ``dynamicToolsFingerprint`` reset).
         self._session_threads: Dict[str, Tuple[str, str]] = {}
+        self._thread_models: Dict[str, str] = {}
         # #1844: codex's TRUE server-side thread occupancy, keyed by
         # session_id. On openai:plan Kestrel sends only the incremental
         # turn while codex accumulates the full thread server-side, so the
@@ -1378,14 +1387,14 @@ class CodexAdapter(LLMAdapter):
         self,
         app: CodexAppServerClient,
         model: str,
+        catalog: Optional[_CodexModelCatalog] = None,
     ) -> _CodexTurnSettings:
         """Freeze the effective model, cwd, and effort for one turn.
 
         The app-server must already be started so ``config/read`` and
         ``model/list`` describe the same running process that will receive the
-        turn. ``_effective_model_param`` is deliberately called exactly once:
-        its disk-backed serveability cache can refresh while ``model/list`` is
-        in flight, but a single turn may never switch models at the later RPC.
+        turn. Use this turn's own model list even if another request publishes
+        a new catalog while config/read is in flight.
         """
         cwd = self._resolve_thread_cwd()
         config_snapshot = await app.request(
@@ -1441,15 +1450,18 @@ class CodexAdapter(LLMAdapter):
                 "Codex config model must be a string before starting a turn."
             )
 
-        model_param = self._effective_model_param(model) or self._codex_hinted_model()
-        selected_model = model_param or configured_model or self._codex_default_model()
+        model_param = (
+            self._effective_model_param(model, catalog) or self._codex_hinted_model(catalog)
+        )
+        selected_model = model_param or configured_model or self._codex_default_model(catalog)
         configured_effort = effective_config.get("model_reasoning_effort")
         reasoning_effort: Optional[str] = None
         if configured_effort is not None:
-            if not self._model_catalog_loaded:
-                await self._refresh_codex_models(app)
+            if catalog is None and not self._model_catalog_loaded:
+                catalog = await self._refresh_codex_models(app)
             capability = reasoning_capability_from_models(
-                self._live_model_rows, selected_model,
+                catalog.rows if catalog is not None else self._live_model_rows,
+                selected_model,
             )
             reasoning_effort = normalize_codex_reasoning_effort(
                 configured_effort,
@@ -1581,8 +1593,7 @@ class CodexAdapter(LLMAdapter):
                     session_id, cached_fp, fingerprint,
                 )
                 # Cached thread no longer matches; drop it.
-                self._session_threads.pop(session_id, None)
-                self._forget_thread_usage(session_id)
+                self.reset_thread(session_id)
             # cwd is already resolved (and locked into the fingerprint)
             # at the top of _ensure_thread — reuse it so the value sent
             # to thread/start matches the value in the fingerprint
@@ -1692,7 +1703,12 @@ class CodexAdapter(LLMAdapter):
             # ContextManager elastic budget track ground truth instead
             # of an empirical static guess that goes stale every time
             # OpenAI tunes the subscription tier.
-            self._record_discovered_route_cap_from_thread_start(m, result)
+            acknowledged_model = result.get("model")
+            if isinstance(acknowledged_model, str) and acknowledged_model:
+                self._thread_models[thread_id] = acknowledged_model
+            self._record_discovered_route_cap_from_thread_start(
+                m or self._thread_models.get(thread_id), result,
+            )
             if session_id:
                 self._session_threads[session_id] = (thread_id, fingerprint)
                 # Fresh thread → no accumulated server-side history yet; drop
@@ -1927,10 +1943,11 @@ class CodexAdapter(LLMAdapter):
         """
         if not session_id:
             return False
-        had = session_id in self._session_threads
-        self._session_threads.pop(session_id, None)
+        thread = self._session_threads.pop(session_id, None)
+        if thread is not None:
+            self._thread_models.pop(thread[0], None)
         self._forget_thread_usage(session_id)
-        return had
+        return thread is not None
 
     def get_thread_occupancy(
         self, session_id: Optional[str],
@@ -2854,7 +2871,7 @@ class CodexAdapter(LLMAdapter):
         app = self._app_server()
         raise_if_cancelled(cancel_token)
         await app.ensure_started()
-        await await_or_cancelled(self._refresh_codex_models(app), cancel_token)
+        catalog = await await_or_cancelled(self._refresh_codex_models(app), cancel_token)
         raise_if_cancelled(cancel_token)
         instructions, input_messages, turn_developer_instructions = (
             _extract_instructions_and_input(
@@ -2888,7 +2905,7 @@ class CodexAdapter(LLMAdapter):
                 "use openai:api or thread an executor through "
                 "generate_with_messages / stream_with_tool_detection."
             )
-        turn_settings = await self._resolve_codex_turn_settings(app, model)
+        turn_settings = await self._resolve_codex_turn_settings(app, model, catalog)
         instructions = self.contribute_system_prompt(
             turn_settings.selected_model or model, instructions,
         )
@@ -3067,7 +3084,10 @@ class CodexAdapter(LLMAdapter):
             final_text: Optional[str] = None
             # The ``turn/completed`` status: the turn's stop reason (#3552).
             turn_status: Optional[str] = None
-            answered_model = turn_settings.selected_model
+            answered_model = (
+                turn_settings.model or self._thread_models.get(thread_id)
+                or turn_settings.selected_model
+            )
             tool_calls: List[ToolCall] = []
             usage: Dict[str, Optional[int]] = {}
             seen_tool_ids: set = set()
@@ -3497,6 +3517,8 @@ class CodexAdapter(LLMAdapter):
                 try:
                     app.close_turn_sink(thread_id)
                 finally:
+                    if not session_id:
+                        self._thread_models.pop(thread_id, None)
                     lock.release()
             terminal_error = execution_terminal_error(
                 unwind_error, *inline_terminal_errors,
@@ -3613,8 +3635,7 @@ class CodexAdapter(LLMAdapter):
                 # empty-string id (treated as sessionless upstream)
                 # doesn't trigger a spurious pop attempt.
                 if session_id:
-                    self._session_threads.pop(session_id, None)
-                    self._forget_thread_usage(session_id)
+                    self.reset_thread(session_id)
                 wait_s = _codex_retry_wait_seconds()
                 logger.warning(
                     "codex idle-timeout under cap with zero events; "
@@ -3774,14 +3795,13 @@ class CodexAdapter(LLMAdapter):
         """Discover this account's current serveable models from app-server."""
         app = self._app_server()
         await app.ensure_started()
-        await self._refresh_codex_models(app)
-        return self._visible_codex_models()
+        return self._visible_codex_models(await self._refresh_codex_models(app))
 
-    def _visible_codex_models(self) -> List[ModelInfo]:
+    def _visible_codex_models(self, catalog: Optional[_CodexModelCatalog] = None) -> List[ModelInfo]:
         from .model_metadata import ModelCategory
 
         out: List[ModelInfo] = []
-        for entry in self._read_codex_models_cache():
+        for entry in catalog.models if catalog is not None else self._read_codex_models_cache():
             if not isinstance(entry, dict):
                 continue
             if entry.get("visibility") != "list":
@@ -3803,7 +3823,7 @@ class CodexAdapter(LLMAdapter):
             ))
         return out
 
-    async def _refresh_codex_models(self, app: CodexAppServerClient) -> None:
+    async def _refresh_codex_models(self, app: CodexAppServerClient) -> _CodexModelCatalog:
         rows = await read_codex_model_list(app)
         if not rows:
             raise CodexAppServerError("model/list returned no models for openai:plan")
@@ -3821,6 +3841,7 @@ class CodexAdapter(LLMAdapter):
         self._model_catalog = catalog
         self._live_model_rows = rows
         self._model_catalog_loaded = True
+        return _CodexModelCatalog(rows=rows, models=catalog)
 
     def _read_codex_models_cache(self) -> List[Dict[str, Any]]:
         """Current process's model snapshot (legacy accessor for callers)."""
@@ -3840,7 +3861,9 @@ class CodexAdapter(LLMAdapter):
             if isinstance(e, dict) and e.get("slug")
         }
 
-    def _effective_model_param(self, model: Optional[str]) -> Optional[str]:
+    def _effective_model_param(
+        self, model: Optional[str], catalog: Optional[_CodexModelCatalog] = None,
+    ) -> Optional[str]:
         """Final guard before a model reaches codex (the choke-point).
 
         Refuse an explicit model absent from the running process's catalog.
@@ -3848,29 +3871,32 @@ class CodexAdapter(LLMAdapter):
         m = self._model_param(model)
         if m is None:
             return None
-        serveable = self._codex_serveable_slugs()
-        if self._model_catalog_loaded and m not in serveable:
+        serveable = (
+            {entry["slug"] for entry in catalog.models} if catalog is not None
+            else self._codex_serveable_slugs()
+        )
+        if (catalog is not None or self._model_catalog_loaded) and m not in serveable:
             raise CodexAppServerError(
                 f"codex model {m!r} is not in this account's live openai:plan "
                 f"catalog {sorted(serveable)}; refusing a silent model change."
             )
         return m
 
-    def _codex_default_model(self) -> Optional[str]:
-        for row in self._live_model_rows:
+    def _codex_default_model(self, catalog: Optional[_CodexModelCatalog] = None) -> Optional[str]:
+        for row in catalog.rows if catalog is not None else self._live_model_rows:
             if row.get("isDefault") is True:
                 slug = row.get("model") or row.get("id")
                 if isinstance(slug, str) and slug:
                     return slug
         return None
 
-    def _codex_hinted_model(self) -> Optional[str]:
+    def _codex_hinted_model(self, catalog: Optional[_CodexModelCatalog] = None) -> Optional[str]:
         if not self._selection_hints:
             return None
         from .model_selection import _match_model_selection_hint
 
         match = _match_model_selection_hint(
-            self._visible_codex_models(), self._selection_hints,
+            self._visible_codex_models(catalog), self._selection_hints,
         )
         return match.id if match else None
 

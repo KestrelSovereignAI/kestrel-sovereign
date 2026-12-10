@@ -114,6 +114,29 @@ class TestOpenAIPlanListModels:
         assert methods.index("model/list") < methods.index("config/read")
 
     @pytest.mark.asyncio
+    async def test_concurrent_picker_cannot_replace_the_turn_catalog(self):
+        adapter = _adapter_with(_TEXT_TURN)
+        app = adapter._client
+        request = app.request
+        pick_new_model = False
+
+        async def competing_request(method, params=None, *, timeout=120):
+            nonlocal pick_new_model
+            if method == "config/read":
+                pick_new_model = True
+                assert [m.id for m in await adapter.list_models()] == ["gpt-6.2-sol"]
+            if method == "model/list" and pick_new_model:
+                return {"data": [{"model": "gpt-6.2-sol"}], "nextCursor": None}
+            return await request(method, params, timeout=timeout)
+
+        app.request = competing_request
+        result = await adapter.get_response(
+            client=None, model="gpt-5.5",
+            messages=[{"role": "user", "content": "hi"}],
+        )
+        assert result.model == "gpt-5.5"
+
+    @pytest.mark.asyncio
     async def test_stop_during_model_list_prevents_thread_start(self):
         import asyncio
 
@@ -1092,6 +1115,27 @@ class TestAdapterTextPath:
         assert [response.model for response in (first, second)] == ["gpt-5.4-mini", "gpt-5.6-sol"]
         assert [params.get("model") for params in starts] == ["gpt-5.4-mini", None]
         assert all(params["developerInstructions"].startswith("<persona_latch>") for params in starts)
+
+    @pytest.mark.asyncio
+    async def test_auto_reports_the_model_acknowledged_by_a_reused_thread(self):
+        adapter = _adapter_with(_TEXT_TURN)
+        app = adapter._client
+        original = app.request
+
+        async def acknowledge(method, params=None, *, timeout=120):
+            reply = await original(method, params, timeout=timeout)
+            if method == "thread/start":
+                reply["model"] = "gpt-5.5"
+            return reply
+
+        app.request = acknowledge
+        for _ in range(2):
+            response = await adapter.get_response(
+                client=None, model="auto", session_id="acknowledged-default",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+            assert response.model == "gpt-5.5"
+        assert [method for method, _ in app.requests].count("thread/start") == 1
 
     @pytest.mark.asyncio
     async def test_no_collaboration_mode_on_ordinary_turn(self):

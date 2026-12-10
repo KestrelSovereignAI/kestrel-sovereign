@@ -691,4 +691,4 @@ class TestFullTurnSettingsFreeze:
             for params in thread_starts
         )
         assert turn_params["effort"] == "xhigh"
-        assert cache_reads == [("gpt-5.6-sol", "gpt-5.5")]
+        assert cache_reads == []

@@ -143,7 +143,8 @@ class TestFeatureInventory:
             _parse_codex_features(output)
 
     @pytest.mark.asyncio
-    async def test_cancelled_inventory_kills_and_reaps_probe(self, monkeypatch):
+    @pytest.mark.parametrize("stop", ["cancel", "stdout-limit", "stderr-limit"])
+    async def test_feature_inventory_reaps_bounded_probe(self, monkeypatch, stop):
         from pathlib import Path
         import asyncio
 
@@ -154,10 +155,23 @@ class TestFeatureInventory:
                 self.released = asyncio.Event()
                 self.killed = False
                 self.communicate_calls = 0
+                self.stdout = self.stream("stdout")
+                self.stderr = self.stream("stderr")
+
+            def stream(self, name):
+                from types import SimpleNamespace
+
+                async def readexactly(size):
+                    self.started.set()
+                    if stop == f"{name}-limit":
+                        return b"x" * size
+                    await self.released.wait()
+                    raise asyncio.IncompleteReadError(b"", size)
+
+                return SimpleNamespace(readexactly=readexactly)
 
             async def communicate(self):
                 self.communicate_calls += 1
-                self.started.set()
                 await self.released.wait()
                 return b"shell_tool stable false\n", b""
 
@@ -176,11 +190,15 @@ class TestFeatureInventory:
         monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
         client = CodexAppServerClient(binary="unused-offline-codex")
         task = asyncio.create_task(client._read_codex_features())
-        await asyncio.wait_for(probe.started.wait(), 2)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert probe.killed and probe.communicate_calls == 2
+        if stop == "cancel":
+            await asyncio.wait_for(probe.started.wait(), 2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(CodexAppServerError, match="output limit"):
+                await asyncio.wait_for(task, 2)
+        assert probe.killed and probe.communicate_calls == 1
 
 
 class TestPlanAccount:
@@ -213,6 +231,38 @@ class TestPlanAccount:
             with pytest.raises(CodexChatGPTAccountRequired, match="signed-in ChatGPT"):
                 await client._handshake()
         assert calls == ["initialize", "account/read"]
+
+    @pytest.mark.asyncio
+    async def test_route_recovers_with_a_new_client_after_sign_in(self, monkeypatch):
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+        from kestrel_sovereign.llm.codex_app_server import CodexChatGPTAccountRequired
+
+        monkeypatch.setattr(
+            "kestrel_sovereign.llm.codex_app_server.resolve_codex_binary",
+            lambda: "/offline/codex",
+        )
+        signed_in = False
+
+        async def spawn(_client):
+            pass
+
+        async def handshake(_client, **kwargs):
+            if not signed_in:
+                raise CodexChatGPTAccountRequired("sign in")
+
+        monkeypatch.setattr(CodexAppServerClient, "_spawn", spawn)
+        monkeypatch.setattr(CodexAppServerClient, "_handshake", handshake)
+        adapter = CodexAdapter()
+        first = adapter._app_server()
+        with pytest.raises(CodexChatGPTAccountRequired):
+            await first.ensure_started()
+        signed_in = True
+        replacement = adapter._app_server()
+        try:
+            assert replacement is not first
+            await replacement.ensure_started()
+        finally:
+            await adapter.aclose()
 
 
 class TestDispatchLogic:
@@ -469,6 +519,27 @@ class TestServerRequestHandlerRegistration:
             release.set()
             await asyncio.gather(*tasks)
         assert c._sent[0]["error"]["code"] == -32601
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("thread_id", ["new-thread", None])
+    async def test_unknown_request_fails_thread_start_without_affecting_live_turn(self, thread_id):
+        import asyncio
+
+        c = self._client()
+        active = c.open_turn_sink("other-thread")
+        request = asyncio.create_task(c._request_unguarded("thread/start"))
+        await asyncio.sleep(0)
+        request_id = c._sent[0]["id"]
+        params = {"threadId": thread_id} if thread_id else {}
+        c._dispatch({"id": 31, "method": "unknown/startup", "params": params})
+        c._dispatch({"id": request_id, "result": {"thread": {"id": "new-thread"}}})
+        with pytest.raises(CodexAppServerError, match="unknown/startup"):
+            await asyncio.wait_for(request, 2)
+        await asyncio.gather(*tuple(c._server_request_tasks))
+        c._dispatch({"method": "turn/completed", "params": {"threadId": "other-thread"}})
+        events = [event async for event in c.iter_turn_events(active, thread_id="other-thread")]
+        assert [event["method"] for event in events] == ["turn/completed"]
+        assert c._sent[-1]["error"]["code"] == -32601
 
     @pytest.mark.asyncio
     async def test_handler_exception_becomes_error_response(self):

@@ -500,6 +500,18 @@ class ModelDiscoveryMixin:
         # use_cache selects catalog reuse, not permission to bypass an original
         # shared refresh's unresolved control or enter replacement discovery.
         shared_cache.snapshot()
+        discovery_routes = self._select_discovery_routes()
+        scoped_routes = {key for key, _ in self._route_specific_catalog_adapters()}
+        needs_openai_vendor_catalog = any(
+            vendor == "openai" and route.get("name") not in scoped_routes
+            for vendor, route in discovery_routes
+        )
+
+        def has_vendor_coverage(snapshot: ModelCatalogSnapshot) -> bool:
+            return not needs_openai_vendor_catalog or any(
+                model.provider == "openai" for model in snapshot.models or ()
+            )
+
         if use_cache:
             async def _return_cached(snapshot: ModelCatalogSnapshot) -> List[ModelInfo]:
                 logger.debug("Using shared model cache")
@@ -545,14 +557,14 @@ class ModelDiscoveryMixin:
                 # control, even when there are no availability amendments.
                 shared_cache.snapshot()
                 return self._filter_models(
-                    cached_models,
+                    self._models_for_configured_routes(cached_models),
                     featured_only=featured_only,
                     category=category,
                     providers=providers,
                 )
 
             cached = shared_cache.fresh_snapshot()
-            if cached is not None:
+            if cached is not None and has_vendor_coverage(cached):
                 return await _return_cached(cached)
 
             if (
@@ -560,7 +572,7 @@ class ModelDiscoveryMixin:
                 and await await_execution_work(self, lambda: shared_cache.wait_for_refresh())
             ):
                 cached = shared_cache.fresh_snapshot()
-                if cached is not None:
+                if cached is not None and has_vendor_coverage(cached):
                     return await _return_cached(cached)
 
             stale = shared_cache.get_any() if stale_while_revalidate else None
@@ -571,7 +583,7 @@ class ModelDiscoveryMixin:
                     lambda: self.discover_all_models(use_cache=False)
                 )
                 return self._filter_models(
-                    stale,
+                    self._models_for_configured_routes(stale),
                     featured_only=featured_only,
                     category=category,
                     providers=providers,
@@ -584,7 +596,6 @@ class ModelDiscoveryMixin:
         # Discovery runs PER VENDOR, not per route. A vendor may have multiple
         # routes (anthropic:api + anthropic:plan); they share the catalog, so
         # we pick the first route per vendor whose adapter can list models.
-        discovery_routes = self._select_discovery_routes()
         discovered_by_route: dict[str, list[ModelInfo]] = {}
         discovery_tasks = []
         # Opened before any vendor's discovery is scheduled, so every one runs
@@ -607,7 +618,7 @@ class ModelDiscoveryMixin:
                 if isinstance(result, BaseException):
                     logger.warning("%s: vendor discovery failed: %s", vendor, result)
                     self._note_discovery_outcome(vendor, result)
-                elif isinstance(result, list):
+                elif isinstance(result, list) and route_key not in scoped_routes:
                     all_models.extend(result)
 
         # Add configured provider models (from kestrel.toml [llm]) that weren't discovered
@@ -635,12 +646,16 @@ class ModelDiscoveryMixin:
         configured_featured: Dict[str, set] = {}
         if hasattr(self, 'providers') and isinstance(self.providers, list):
             for provider in self.providers:
+                if provider.get("name") in scoped_routes:
+                    continue
                 vendor = _vendor_of(provider)
                 model_id = provider.get('model')
                 if model_id and model_id != "auto" and vendor:
                     configured_featured.setdefault(vendor, set()).add(model_id)
         if hasattr(self, 'providers') and isinstance(self.providers, list):
             for provider in self.providers:
+                if provider.get("name") in scoped_routes:
+                    continue
                 provider_name = _vendor_of(provider)
                 model_id = provider.get('model')
                 if model_id and model_id != "auto" and model_id not in discovered_ids:
@@ -742,11 +757,24 @@ class ModelDiscoveryMixin:
         logger.info(f"Discovered {len(all_models)} models total")
 
         return self._filter_models(
-            all_models,
+            self._models_for_configured_routes(all_models),
             featured_only=featured_only,
             category=category,
             providers=providers
         )
+
+    def _models_for_configured_routes(self, vendor_models: list[ModelInfo]) -> list[ModelInfo]:
+        """Include the plan catalog in a plan-only service's local model list."""
+        catalogs = getattr(self, "_route_catalogs", None) or {}
+        if "openai:plan" not in catalogs or any(
+            route.get("vendor") == "openai" and route.get("name") != "openai:plan"
+            for route in getattr(self, "providers", ())
+        ):
+            return vendor_models
+        return [
+            *[model for model in vendor_models if model.provider != "openai"],
+            *catalogs["openai:plan"],
+        ]
 
     @staticmethod
     def _amend_catalog_failures(

@@ -95,6 +95,8 @@ CODEX_APP_SERVER_READ_CHUNK_BYTES = 64 * 1024
 
 # An explicit override wins; otherwise use the binary embedded in ChatGPT.app.
 _CODEX_BIN_ENV = "KESTREL_CODEX_APP_SERVER_BIN"
+_FEATURE_PROBE_OUTPUT_LIMIT = 1024 * 1024
+_MAX_DORMANT_PROTOCOL_REFUSALS = 128
 _CODEX_BUNDLE_PATH = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
 
 # Server→client approval/elicitation requests we answer deterministically
@@ -290,6 +292,9 @@ class CodexAppServerClient:
         self._stderr_task: Optional[asyncio.Task] = None
         self._next_id = 1
         self._pending: Dict[int, asyncio.Future] = {}
+        self._pending_thread_starts: dict[int, Optional[CodexProtocolRefusal]] = {}
+        self._thread_protocol_refusals: dict[str, CodexProtocolRefusal] = {}
+        self._unbound_protocol_refusal: Optional[CodexProtocolRefusal] = None
         # Notification sinks, keyed by threadId. Notifications carry
         # ``params.threadId`` and are routed only to the owning turn so
         # concurrent turns never cross-contaminate. Global events
@@ -367,6 +372,8 @@ class CodexAppServerClient:
                     self._require_connection_open()
                     await self._handshake(cancellation_token=cancellation_token)
                     self._require_connection_open()
+                    if self._unbound_protocol_refusal is not None:
+                        raise self._unbound_protocol_refusal
                     self._initialized = True
                 finally:
                     self._auth_cancellation_token = previous_token
@@ -383,7 +390,7 @@ class CodexAppServerClient:
             except BaseException as retirement_error:
                 raise execution_terminal_error(startup_error, retirement_error)
             self._startup_retryable = (
-                isinstance(startup_error, asyncio.CancelledError)
+                isinstance(startup_error, (asyncio.CancelledError, CodexChatGPTAccountRequired))
                 and not is_execution_control_error(startup_error)
                 and not self._explicitly_closed
             )
@@ -567,6 +574,8 @@ class CodexAppServerClient:
         # from an involuntary app-server exit without restarting
         # kestrel.
         self._closed_error = None
+        self._thread_protocol_refusals.clear()
+        self._unbound_protocol_refusal = None
         self._stderr_tail = []
         # The transport outlives individual occurrences. Per-turn handlers
         # rebind their captured turn; the reader must not inherit the first
@@ -589,18 +598,35 @@ class CodexAppServerClient:
                 stderr=asyncio.subprocess.PIPE,
                 env={**os.environ, "CODEX_HOME": probe_home},
             )
+            async def read_output(stream: asyncio.StreamReader) -> bytes:
+                try:
+                    await stream.readexactly(_FEATURE_PROBE_OUTPUT_LIMIT + 1)
+                except asyncio.IncompleteReadError as eof:
+                    return eof.partial
+                raise CodexAppServerError("codex features list exceeded its output limit")
+
+            readers = [asyncio.create_task(read_output(stream)) for stream in (proc.stdout, proc.stderr)]
             try:
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=20)
-            except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+                async with asyncio.timeout(20):
+                    stdout, stderr = await asyncio.gather(*readers)
+                    await proc.wait()
+            except BaseException as exc:
                 if proc.returncode is None:
-                    proc.kill()
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                for reader in readers:
+                    reader.cancel()
+                await asyncio.gather(*readers, return_exceptions=True)
+                # After kill, only already buffered pipe data remains.
                 await proc.communicate()
                 if isinstance(exc, asyncio.TimeoutError):
                     raise CodexAppServerError("codex features list timed out") from exc
                 raise
         except OSError as exc:
             raise CodexAppServerError(f"codex features list could not start: {exc}") from exc
-        if proc.returncode != 0 or len(stdout) > 1024 * 1024:
+        if proc.returncode != 0:
             raise CodexAppServerError(
                 "codex features list failed or exceeded its output limit: "
                 f"exit={proc.returncode}; stderr={stderr[:200]!r}"
@@ -971,7 +997,7 @@ class CodexAppServerClient:
 
     @property
     def replaceable_after_failed_startup(self) -> bool:
-        """Only cleanly retired, ordinarily cancelled startup may be replaced."""
+        """Replace a cleanly retired cancelled startup or sign-in refusal."""
         task = self._close_task
         return (
             self._startup_retryable
@@ -1249,8 +1275,16 @@ class CodexAppServerClient:
         if mid is not None and method is None:
             # Response to one of our requests.
             fut = self._pending.pop(mid, None)
+            is_thread_start = mid in self._pending_thread_starts
+            refusal = self._pending_thread_starts.pop(mid, None)
+            if is_thread_start and isinstance(msg.get("result"), dict):
+                thread = msg["result"].get("thread")
+                if isinstance(thread, dict) and isinstance(thread.get("id"), str):
+                    refusal = self._thread_protocol_refusals.pop(thread["id"], None) or refusal
             if fut and not fut.done():
-                if "error" in msg and msg["error"] is not None:
+                if refusal is not None:
+                    fut.set_exception(refusal)
+                elif "error" in msg and msg["error"] is not None:
                     err = msg["error"]
                     fut.set_exception(
                         CodexAppServerError(
@@ -1365,13 +1399,23 @@ class CodexAppServerClient:
             "failing openai:plan before any unreviewed action."
         )
         logger.error("codex protocol refusal: %s", error)
-        sinks = (
-            (self._turn_sinks.get(thread_id),) if thread_id is not None
-            else tuple(self._turn_sinks.values())
-        )
-        for sink in sinks:
+        if thread_id is not None:
+            self._thread_protocol_refusals[thread_id] = error
+            sink = self._turn_sinks.get(thread_id)
             if sink is not None:
                 sink.put_nowait({"__bridge_error__": error})
+            if len(self._thread_protocol_refusals) > _MAX_DORMANT_PROTOCOL_REFUSALS:
+                self._server_request_failure = error
+                self._fail_all(error)
+        elif self._pending_thread_starts:
+            for request_id in self._pending_thread_starts:
+                self._pending_thread_starts[request_id] = error
+        elif self._turn_sinks:
+            for key, sink in self._turn_sinks.items():
+                self._thread_protocol_refusals[key] = error
+                sink.put_nowait({"__bridge_error__": error})
+        else:
+            self._unbound_protocol_refusal = error
         return error
 
     async def _handle_server_request(
@@ -1690,12 +1734,21 @@ class CodexAppServerClient:
         if method in {"turn/start", "thread/start"}:
             from kestrel_sovereign.execution_custody import require_execution_work
             require_execution_work()
+            refusal = self._unbound_protocol_refusal
+            self._unbound_protocol_refusal = None
+            if method == "turn/start":
+                thread_id = (params or {}).get("threadId")
+                refusal = self._thread_protocol_refusals.pop(thread_id, None) or refusal
+            if refusal is not None:
+                raise refusal
         mid = self._next_id
         self._next_id += 1
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         self._pending[mid] = fut
-        self._send({"id": mid, "method": method, "params": params or {}})
+        if method == "thread/start":
+            self._pending_thread_starts[mid] = None
         try:
+            self._send({"id": mid, "method": method, "params": params or {}})
             return await asyncio.wait_for(
                 await_or_auth_cancelled(
                     fut,
@@ -1726,6 +1779,9 @@ class CodexAppServerClient:
             # agent-error formatter's job, not this layer's. See #1421.
             self._pending.pop(mid, None)
             raise
+        finally:
+            self._pending.pop(mid, None)
+            self._pending_thread_starts.pop(mid, None)
 
     def notify(self, method: str, params: Optional[dict] = None) -> None:
         self._send({"method": method, "params": params or {}})
@@ -1738,6 +1794,7 @@ class CodexAppServerClient:
 
     def close_turn_sink(self, key: Any) -> None:
         self._turn_sinks.pop(key, None)
+        self._thread_protocol_refusals.pop(key, None)
 
     # ------------------------------------------------------- diagnostics (#1410)
     def recent_stderr(self, n: int = 10) -> list[str]:

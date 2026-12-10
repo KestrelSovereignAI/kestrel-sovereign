@@ -321,6 +321,24 @@ class TestExplicitMandateValidation:
             svc.set_model_preference("gpt-5-mini", vendor="openai")
         assert svc.get_model_preference()["model"] == "gpt-5-mini"
 
+    @pytest.mark.asyncio
+    async def test_plan_pin_uses_adapter_snapshot_over_the_services_older_catalog(self):
+        from unittest.mock import AsyncMock
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
+        svc = _make_service()
+        adapter = CodexAdapter()
+        app = MagicMock(request=AsyncMock(return_value={"data": [{"model": "gpt-6.2-sol"}]}))
+        await adapter._refresh_codex_models(app)
+        plan = _route("openai:plan", "openai", "plan")
+        plan.update(adapter=adapter, model="auto")
+        svc.providers = [plan]
+        svc._route_catalogs = {"openai:plan": [_mk_model("old-plan", "openai")]}
+        svc.set_model_preference("gpt-6.2-sol", vendor="openai", route="plan")
+        assert svc.get_model_preference()["model"] == "gpt-6.2-sol"
+        with pytest.raises(ValueError, match="route's catalog"):
+            svc.set_model_preference("old-plan", vendor="openai", route="plan")
+
     def test_populated_route_catalog_rejects_even_when_vendor_cache_empty(self):
         """Regression (codex P2): a POPULATED route-scoped catalog that proves
         the model unservable must reject BEFORE the vendor-cache fallback —
@@ -353,7 +371,7 @@ class TestExplicitMandateValidation:
         # _route_catalogs intentionally NOT set on the instance.
         assert not hasattr(svc, "_route_catalogs")
 
-        codex_adapter = CodexAdapter.__new__(CodexAdapter)
+        codex_adapter = CodexAdapter()
         # Route-scoped catalog serves only gpt-5-codex; the broader vendor
         # catalog (below) additionally has gpt-5-pro, which must be rejected.
         codex_adapter.list_models = AsyncMock(
@@ -389,7 +407,7 @@ class TestExplicitMandateValidation:
         async def _run():
             svc = _make_service()
             assert not hasattr(svc, "_route_catalogs")
-            codex_adapter = CodexAdapter.__new__(CodexAdapter)
+            codex_adapter = CodexAdapter()
             codex_adapter.list_models = AsyncMock(
                 return_value=[_mk_model("gpt-5-codex", "openai")]
             )

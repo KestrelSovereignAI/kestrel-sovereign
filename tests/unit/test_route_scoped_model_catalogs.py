@@ -102,6 +102,40 @@ async def test_empty_route_catalog_does_not_leak_vendor_models():
     assert plan == []
 
 
+@pytest.mark.asyncio
+async def test_plan_only_discovery_cannot_seed_another_services_api_catalog(tmp_path, monkeypatch):
+    from kestrel_sovereign.llm import model_catalog
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from tests.utils.process_local_llm_service import process_local_service
+
+    monkeypatch.setattr(
+        model_catalog, "_catalog_service",
+        model_catalog.ModelCatalogService(cache_path=tmp_path / "models.json"),
+    )
+    plan_adapter = CodexAdapter()
+    plan_adapter.list_models = AsyncMock(return_value=[_chat("plan-only")])
+    plan = process_local_service([{
+        "name": "openai:plan", "vendor": "openai", "route": "plan",
+        "model": "auto", "adapter": plan_adapter, "client": None,
+    }])
+    plan.reconcile_embedding_capabilities = AsyncMock()
+    plan.reconcile_decision_capabilities = AsyncMock()
+    assert [model.id for model in await plan.discover_all_models(use_cache=False)] == ["plan-only"]
+    assert all(model.id != "plan-only" for model in get_shared_model_cache().get_any() or [])
+
+    api_adapter = MagicMock()
+    api_adapter.list_models = AsyncMock(return_value=[_chat("api-only")])
+    api = process_local_service([{
+        "name": "openai:api", "vendor": "openai", "route": "api",
+        "model": "auto", "adapter": api_adapter, "client": object(),
+    }])
+    api.reconcile_embedding_capabilities = AsyncMock()
+    api.reconcile_decision_capabilities = AsyncMock()
+    assert [model.id for model in await api.discover_models_for_route("openai", "api")] == ["api-only"]
+    api_adapter.list_models.assert_awaited_once()
+    assert api.providers[0]["model"] == "api-only"
+
+
 class TestUnderlyingProvider:
     def test_openrouter_populates_underlying_provider(self):
         m = ModelInfo(

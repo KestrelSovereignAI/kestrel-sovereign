@@ -2793,10 +2793,20 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         # First pass: route's own default, and route-scoped catalogs.
         scoped_missed = 0  # matched routes that are scoped, populated, and missed
         cold_plan_catalog = False
+        from .codex_adapter import CodexAdapter
+
         for provider in matching:
+            route_key = provider.get("name")
+            adapter = provider.get("adapter")
+            if isinstance(adapter, CodexAdapter):
+                live_slugs = adapter._codex_serveable_slugs()
+                if live_slugs:
+                    if model in live_slugs:
+                        return
+                    scoped_missed += 1
+                    continue
             if provider.get("model") == model:
                 return  # the route's own configured default is always serveable
-            route_key = provider.get("name")
             if route_key in route_catalogs:
                 scoped = route_catalogs[route_key]
                 if not scoped:
