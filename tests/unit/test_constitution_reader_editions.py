@@ -19,6 +19,7 @@ from kestrel_sovereign.features.constitution import ConstitutionFeature
 from scripts import build_docs_site, docs_okf, docs_verify, generate_feature_docs
 
 ROOT = Path(__file__).resolve().parents[2]
+LEGACY_INPUTS = ROOT / "tests/fixtures/archival/doctrine_reader_legacy"
 OLD = "docs/principles/KESTREL_CONSTITUTION.md"
 ARCHIVE = "doctrine/constitutions/v1/KESTREL_CONSTITUTION.md"
 RELEASE = "kestrel_sovereign/data/constitutions/v2/KESTREL_CONSTITUTION.md"
@@ -28,6 +29,8 @@ RELEASE_URL = f"https://github.com/KestrelSovereignAI/kestrel-sovereign/blob/con
 def _original_bytes(path):
     if path == OLD and (ROOT / ARCHIVE).is_file():
         path = ARCHIVE
+    elif path in ("AGENTS.md", "docs/TORTOISE_DOCTRINE.md"):
+        return (LEGACY_INPUTS / f"{Path(path).name}.snapshot").read_bytes()
     # This fixture reconstructs the recorded LF checkout. Real Git CRLF
     # receipt continuity is exercised separately in test_doctrine_reader_identity.
     return (ROOT / path).read_bytes().replace(b"\r\n", b"\n")
