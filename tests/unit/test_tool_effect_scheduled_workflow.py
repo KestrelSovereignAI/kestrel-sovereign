@@ -105,6 +105,57 @@ async def test_native_scheduled_workflow_admits_its_original_effect_before_dispa
         await runner.stop()
 
 
+async def test_unrelated_turn_tool_does_not_revoke_scheduled_effect(scheduled_case, monkeypatch):
+    case = scheduled_case
+    original_claim = case.owner.tool_effect_store.claim
+    turn_boundary_crossed = []
+
+    async def claim_across_turn_boundary(*args, **kwargs):
+        claim = await original_claim(*args, **kwargs)
+        case.owner.register_constitution_receipt_tool(canary='scheduled-race', signal_id='scheduled-race')
+        case.owner.clear_constitution_receipt_tool()
+        turn_boundary_crossed.append(True)
+        return claim
+
+    monkeypatch.setattr(case.owner.tool_effect_store, 'claim', claim_across_turn_boundary)
+    runner = SchedulerRunner(case.database, case.owner.did, case.scheduler._lookup_and_run_tool,
+        owner_id='owned-native-unrelated-turn-scheduler')
+    try:
+        await seed_occurrence(case, runner, 'scheduled_file_effect', {})
+        await tick_and_settle(runner)
+        assert turn_boundary_crossed, 'Scheduled producer never crossed the turn boundary'
+        assert case.witness.read_text() == 'one original scheduled effect'
+        assert len(case.observed) == 1
+        assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('RETURNED_OK',)
+    finally:
+        await runner.stop()
+
+
+async def test_executing_scheduled_tool_changed_after_claim_is_refused(scheduled_case, monkeypatch):
+    case = scheduled_case
+    original_claim = case.owner.tool_effect_store.claim
+    changed = []
+
+    async def claim_then_disable_selected_tool(*args, **kwargs):
+        claim = await original_claim(*args, **kwargs)
+        case.feature.disabled_skills.add('scheduled_file_effect')
+        changed.append(True)
+        return claim
+
+    monkeypatch.setattr(case.owner.tool_effect_store, 'claim', claim_then_disable_selected_tool)
+    runner = SchedulerRunner(case.database, case.owner.did, case.scheduler._lookup_and_run_tool,
+        owner_id='owned-native-selected-tool-scheduler')
+    try:
+        await seed_occurrence(case, runner, 'scheduled_file_effect', {})
+        await tick_and_settle(runner)
+        assert changed, 'Selected tool was not changed after its claim'
+        assert not case.witness.exists(), 'A changed scheduled tool executed'
+        assert not case.observed
+        assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+    finally:
+        await runner.stop()
+
+
 async def test_scheduled_redelivery_retains_its_identity_across_transport_principals(scheduled_case):
     from kestrel_sovereign.agent.invocation import invocation_scope, request_provenance
     from kestrel_sovereign.auth import CallerContext, caller_context_scope

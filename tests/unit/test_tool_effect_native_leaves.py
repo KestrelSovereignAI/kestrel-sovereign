@@ -282,10 +282,9 @@ async def test_actual_leaf_cannot_execute_before_claim_ack_or_repeat_after_root_
         await store.close()
 
 
-@pytest.mark.parametrize('withdrawal', ['provider-registration', 'registry-generation', 'provider-after-claim'])
+@pytest.mark.parametrize('withdrawal', ['provider-registration', 'provider-after-claim'])
 async def test_task_manager_cannot_execute_a_registration_withdrawn_during_approval(owner, tmp_path, monkeypatch, withdrawal):
     from kestrel_sovereign.a2a.scope import NativeRecipientScope
-    from kestrel_sovereign.agent.tool_allowlist import bump_registry_generation
     from tests.utils.native_a2a import manager_for
 
     witness = tmp_path / 'withdrawn-task-manager-effect'
@@ -318,8 +317,6 @@ async def test_task_manager_cannot_execute_a_registration_withdrawn_during_appro
         async def execute(self, value):
             if withdrawal == 'provider-registration':
                 manager.unregister_provider(feature.name)
-            elif withdrawal == 'registry-generation':
-                bump_registry_generation(owner)
             return HookOutput.allow()
 
     owner.hooks_manager.register(Withdraw())

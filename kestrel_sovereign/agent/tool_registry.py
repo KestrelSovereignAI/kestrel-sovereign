@@ -41,25 +41,37 @@ def _require_original_feature_registration(host, feature, *, registered):
         raise ResourceConflict("Original feature ownership or registration changed")
 
 
-def _capture_tool_feature_registration(host, tool, feature=None):
+def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=None):
     """Retain both the exposing Feature and a wrapper's actual bound Feature.
 
-    A plain mounted tool has no Feature. Feature-less registrations remain
-    governed by their existing owner batch and registry generation. A Feature
-    mounted only through a tool batch retains that batch as its registration;
-    a loaded Feature must also remain in its original host's feature map.
+    A plain mounted tool has no Feature, but its direct-tool entry and owner
+    batch still identify the selected registration. A loaded Feature must also
+    remain in its original host's feature map.
     """
+    direct_name = tool_name if tool_name is not None else (
+        getattr(tool, "name", None) if tool is not None else None
+    )
+    direct_tools = getattr(host, "_direct_tools", {})
+    direct_selected = direct_name is not None and direct_tools.get(direct_name) is tool
+    direct_owner = host._tool_to_feature.get(direct_name) if direct_selected else None
+    direct_batch = host._explored_features.get(direct_owner) if direct_selected else None
     attached = getattr(tool, "feature", None)
     originals = []
     for selected in (feature, attached):
         if selected is not None and not any(value is selected for value, _ in originals):
             registered = any(value is selected for value in getattr(host, "features", {}).values())
             originals.append((selected, registered))
-    if not originals:
+    if not originals and not direct_selected:
         return None
     originals = tuple(originals)
 
     def require_current():
+        if direct_selected and (
+            host._direct_tools.get(direct_name) is not tool
+            or host._tool_to_feature.get(direct_name) != direct_owner
+            or host._explored_features.get(direct_owner) is not direct_batch
+        ):
+            raise ResourceConflict("Original direct tool registration changed")
         for selected, registered in originals:
             _require_original_feature_registration(host, selected, registered=registered)
         if attached is not None and getattr(tool, "feature", None) is not attached:
@@ -695,7 +707,7 @@ class ToolRegistryMixin:
                     self, name, owner, registration, tool,
                     self._security_feature_name_for_tool(name),
                     validate_feature_registration=_capture_tool_feature_registration(
-                        self, tool, self._feature_for_tool_owner(owner)),
+                        self, tool, self._feature_for_tool_owner(owner), tool_name=name),
                     native_actions=actions, registration_id=registration_id,
                 ))
         return registered

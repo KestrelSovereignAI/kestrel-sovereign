@@ -1130,9 +1130,6 @@ async def _execute_feature_subagent(host, feature, dispatch, arguments, *,
     _record_tool_arguments(dispatch_meta, audit_args, execution)
 
     def validate():
-        from kestrel_sovereign.agent.tool_allowlist import registry_generation
-        if registry_generation(host) != selected_generation:
-            raise ResourceConflict("Original feature dispatcher registry changed")
         current = feature.execute_as_subagent
         same_dispatch = (current is dispatch or (
             type(current) is MethodType and type(dispatch) is MethodType
@@ -2325,7 +2322,7 @@ class OrchestratorEngineMixin:
 
         registration_validator = _capture_tool_feature_registration(self, found_tool,
             found_feature if found_feature is not None else self._feature_for_tool_owner(
-                self._tool_to_feature.get(tool_name)))
+                self._tool_to_feature.get(tool_name)), tool_name=tool_name)
 
         # --- PRE_TOOL_USE hook ---
         # The real HookManager threads input through the hook chain,
@@ -3755,7 +3752,7 @@ class OrchestratorEngineMixin:
 
         registration_validator = _capture_tool_feature_registration(self, tool,
             feature if feature is not None else self._feature_for_tool_owner(
-                self._tool_to_feature.get(tool_name)))
+                self._tool_to_feature.get(tool_name)), tool_name=tool_name)
 
         async def _failed(error_message, *, error_class, status="error"):
             if dispatch_meta is not None:

@@ -700,8 +700,6 @@ class TaskManager:
                 require_feature()
                 if handler.handle_task != selected_handler:
                     raise ResourceConflict('Task provider handler changed during admission')
-                if registry_generation(original_host) != selected_generation:
-                    raise ResourceConflict('Task provider generation changed during admission')
 
         execution_registration = (
             bind_tool_effect_registration(original_host, selected_generation, require_original_registration)
