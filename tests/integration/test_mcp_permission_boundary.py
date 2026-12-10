@@ -269,7 +269,7 @@ class MCPBoundary:
         return result
 
     async def registration_refused_with_witness(self, call):
-        with pytest.raises(ResourceConflict, match='Tool registration changed during effect admission'):
+        with pytest.raises(ResourceConflict, match='Original direct tool registration changed'):
             await call
         assert await self.witness() == []
         assert await self.agent.tool_effect_store.database.fetchall(
