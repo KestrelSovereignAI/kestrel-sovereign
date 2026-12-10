@@ -229,4 +229,5 @@ def decision_index_section(agent: Any) -> RenderedSection:
         name=DECISION_INDEX_SECTION,
         source=StrategicMemoryFeature.STRATEGY_FILENAME,
         render=render,
+        is_failure=lambda text: text.startswith("Decision index unavailable:"),
     )

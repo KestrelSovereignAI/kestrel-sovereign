@@ -96,6 +96,7 @@ class RenderedSection:
     name: str
     source: str
     render: Callable[[int], Optional[str]]
+    is_failure: Optional[Callable[[str], bool]] = None
 
 DEFAULT_MAX_BYTES_PER_FILE = 10_240      # 10 KB
 DEFAULT_MAX_TOTAL_BYTES = 51_200         # 50 KB
@@ -216,6 +217,7 @@ class BootstrapLoader:
         # supplying feature is disabled. Keep that distinct from a failed
         # render or an unreadable file for doctrine ratification.
         self._intentional_omissions: set[str] = set()
+        self._render_failures: set[str] = set()
         # Files left unread because they are an index-only file under
         # another name (a link made after the name was admitted).
         self._refused: set = set()
@@ -286,6 +288,7 @@ class BootstrapLoader:
         self._source_chars.clear()
         self._sections_skipped.clear()
         self._intentional_omissions.clear()
+        self._render_failures.clear()
         self._refused.clear()
         return self.load()
 
@@ -439,6 +442,12 @@ class BootstrapLoader:
         """Configured names refused before they could enter file_order."""
         return set(self._rejected_names)
 
+    @property
+    def render_failures(self) -> set[str]:
+        """Rendered sections whose diagnostic text reports a failed source."""
+        self.load()
+        return set(self._render_failures)
+
     # ------------------------------------------------------------------
     # Database persistence (bootstrap_config table)
     # ------------------------------------------------------------------
@@ -548,6 +557,7 @@ class BootstrapLoader:
         self._source_chars.clear()
         self._sections_skipped.clear()
         self._intentional_omissions.clear()
+        self._render_failures.clear()
         self._refused.clear()
 
         if not self._agent_data_path and not self._extra_paths:
@@ -605,6 +615,8 @@ class BootstrapLoader:
                         "cutting it"
                     )
                     continue
+                if section.is_failure is not None and section.is_failure(content):
+                    self._render_failures.add(filename)
                 source_path = self._find_file(section.source)
                 self._cache[filename] = content
                 self._resolved_paths[filename] = (

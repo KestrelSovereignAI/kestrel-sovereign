@@ -224,6 +224,7 @@ def compute_ratifiable_doctrine_bundle(
     configured_bootstrap_names: Optional[List[str]] = None,
     intentionally_omitted_bootstrap_names: Optional[set[str]] = None,
     rejected_bootstrap_names: Optional[set[str]] = None,
+    failed_rendered_bootstrap_names: Optional[set[str]] = None,
 ) -> DoctrineBundleSnapshot:
     """Measure a candidate only when all required inputs can enter prompts.
 
@@ -240,16 +241,41 @@ def compute_ratifiable_doctrine_bundle(
         raise DoctrineBundleError("Previously anchored doctrine file list is unreadable")
     previous_list = previously_anchored_files or []
     previously_anchored = set(previous_list)
-    prior_defaults_present = (
-        len(previous_list) >= len(DEFAULT_ANCHORED_PATHS)
-        and [Path(path).name for path in previous_list[:3]] == [
-            "KESTREL_CONSTITUTION.md", "TORTOISE_DOCTRINE.md", "AGENTS.md",
-        ]
-    )
-    prior_bootstrap = (
-        previous_list[len(DEFAULT_ANCHORED_PATHS):]
-        if prior_defaults_present else previous_list
-    )
+    # Receipt file order is defaults, configured extras, then bootstrap keys.
+    # Consume the defaults that actually contributed: older receipts may be
+    # partial, and a relative project root can record a checkout as AGENTS.md.
+    cursor = 0
+    previous_root = None
+    for default in DEFAULT_ANCHORED_PATHS:
+        if cursor >= len(previous_list):
+            break
+        recorded = Path(previous_list[cursor])
+        suffixes = [Path(default).parts]
+        if default == HISTORICAL_CONSTITUTION_MIRROR_PATH:
+            suffixes.append(Path(LEGACY_CONSTITUTION_MIRROR_PATH).parts)
+        matched_suffix = next(
+            (suffix for suffix in suffixes if recorded.parts[-len(suffix):] == suffix),
+            None,
+        )
+        if matched_suffix is None:
+            continue
+        cursor += 1
+        if default == "AGENTS.md":
+            previous_root = recorded.parent
+        elif previous_root is None and default == "docs/TORTOISE_DOCTRINE.md":
+            previous_root = recorded.parent.parent
+        elif previous_root is None and default == HISTORICAL_CONSTITUTION_MIRROR_PATH:
+            previous_root = recorded.parents[len(matched_suffix) - 1]
+    for extra in extra_paths or []:
+        if cursor >= len(previous_list):
+            break
+        rel = Path(extra)
+        expected = rel if rel.is_absolute() else (
+            previous_root / rel if previous_root is not None else None
+        )
+        if expected is not None and Path(previous_list[cursor]) == expected:
+            cursor += 1
+    prior_bootstrap = previous_list[cursor:]
     if (
         any(
             Path(recorded).parts[-4:]
@@ -264,14 +290,19 @@ def compute_ratifiable_doctrine_bundle(
             "the legacy mirror cannot replace it"
         )
     loaded_bootstrap = set(bootstrap_files)
+    failed_rendered = (failed_rendered_bootstrap_names or set()) & loaded_bootstrap
+    if failed_rendered:
+        raise DoctrineBundleError(
+            "Bootstrap section rendered a source failure: "
+            + ", ".join(sorted(failed_rendered))
+        )
     configured_bootstrap = (
         set(configured_bootstrap_names)
         if configured_bootstrap_names is not None else None
     )
     missing_bootstrap = [
         name for name in prior_bootstrap
-        if Path(name).parent == Path(".")
-        and name not in loaded_bootstrap
+        if name not in loaded_bootstrap
         and name not in (intentionally_omitted_bootstrap_names or set())
         and (
             configured_bootstrap is None
@@ -284,10 +315,6 @@ def compute_ratifiable_doctrine_bundle(
             "Previously anchored bootstrap input did not load: "
             + ", ".join(sorted(missing_bootstrap))
         )
-    previous_root = None
-    if prior_defaults_present:
-        previous_agents = Path(previous_list[len(DEFAULT_ANCHORED_PATHS) - 1])
-        previous_root = previous_agents.parent
     contents: List[Tuple[Path, bytes]] = []
     for position, path in enumerate(paths):
         try:
@@ -337,25 +364,37 @@ def compute_ratifiable_doctrine_bundle(
     return _hash_doctrine_contents(contents, bootstrap_files)
 
 
-def configured_bootstrap_names_for_reanchor(agent: Any) -> Optional[List[str]]:
-    """Return the runtime loader's configured names when it is available."""
+def _runtime_bootstrap_loader(agent: Any) -> Any | None:
+    """Accept the real loader, not a mock's invented attributes."""
+    from kestrel_sovereign.features.bootstrap.loader import BootstrapLoader
+
     builder = getattr(agent, "context_builder", None)
     loader = getattr(builder, "_bootstrap_loader", None)
+    return loader if isinstance(loader, BootstrapLoader) else None
+
+
+def configured_bootstrap_names_for_reanchor(agent: Any) -> Optional[List[str]]:
+    """Return the runtime loader's configured names when it is available."""
+    loader = _runtime_bootstrap_loader(agent)
     return loader.file_order if loader is not None else None
 
 
 def intentionally_omitted_bootstrap_names_for_reanchor(agent: Any) -> Optional[set[str]]:
     """Return deliberate empty rendered sections from the live loader."""
-    builder = getattr(agent, "context_builder", None)
-    loader = getattr(builder, "_bootstrap_loader", None)
+    loader = _runtime_bootstrap_loader(agent)
     return loader.intentional_omissions if loader is not None else None
 
 
 def rejected_bootstrap_names_for_reanchor(agent: Any) -> Optional[set[str]]:
     """Return names the loader refused before admitting them to its order."""
-    builder = getattr(agent, "context_builder", None)
-    loader = getattr(builder, "_bootstrap_loader", None)
+    loader = _runtime_bootstrap_loader(agent)
     return loader.rejected_names if loader is not None else None
+
+
+def failed_rendered_bootstrap_names_for_reanchor(agent: Any) -> Optional[set[str]]:
+    """Return cached rendered sections that contain source diagnostics."""
+    loader = _runtime_bootstrap_loader(agent)
+    return loader.render_failures if loader is not None else None
 
 
 def validate_doctrine_injection_names(paths: List[Path]) -> None:
@@ -732,6 +771,7 @@ async def reanchor_doctrine_bundle(
         configured_bootstrap_names=configured_bootstrap_names_for_reanchor(agent),
         intentionally_omitted_bootstrap_names=intentionally_omitted_bootstrap_names_for_reanchor(agent),
         rejected_bootstrap_names=rejected_bootstrap_names_for_reanchor(agent),
+        failed_rendered_bootstrap_names=failed_rendered_bootstrap_names_for_reanchor(agent),
     )
 
     if not snapshot.hash.startswith(expected_hash):

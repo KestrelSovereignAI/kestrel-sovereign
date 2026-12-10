@@ -597,26 +597,31 @@ make full-doctrine signals fail with `doctrine_bundle_drift` until the
 Sovereign ratifies the new bundle. `kestrel constitution reanchor` changes a
 different anchor and does not repair this condition.
 
-For each agent in a multi-agent home:
-
-Before changing the checkout, confirm the agent is in NORMAL privacy mode.
+Before changing the checkout, confirm each affected agent is in NORMAL privacy mode.
 EPHEMERAL, ISOLATED, and DEIDENTIFIED modes refuse the persistent ratification
 receipt; a preview in those modes does not mean the write is permitted. Use the
 existing privacy transition flow to return to NORMAL if appropriate, or defer
 the update. If the checkout was already updated while ratification is blocked,
-restore the prior checkout bytes, restart, and verify the original anchor.
+restore the prior checkout bytes, fully restart the serving host, and verify
+the original anchor.
 
-1. Take a recoverable database backup using the deployment's normal backup
-   procedure, update the checkout, and restart the agent.
-   Restarting loads the new bootstrap files and rendered sections before a
-   candidate hash is measured.
-2. In that agent's chat, authenticated as the Sovereign, send
+Take a recoverable database backup for every affected agent, update the
+checkout, then **fully restart the serving host process**. Python module
+changes, including the first deployment of `!reanchor-doctrine`, require a
+host process restart; `kestrel restart <name>` alone does not reload the code
+of an in-process multi-agent host and can start a separate standalone server.
+The host restart loads new bootstrap files and rendered sections before a
+candidate hash is measured.
+
+Then, for each agent in a multi-agent home:
+
+1. In that agent's chat, authenticated as the Sovereign, send
    `!reanchor-doctrine` with no argument. This recovery command works even
    when normal cognition is restricted. It reports whether the existing
    receipt still verifies, the literal candidate hash from the agent's loaded
    inputs, and contributing files without writing. A historical receipt may
    verify even when the literal candidate differs.
-3. Review the changed doctrine and bootstrap inputs. To authorize those exact
+2. Review the changed doctrine and bootstrap inputs. To authorize those exact
    bytes, send `!reanchor-doctrine <64-character candidate hash>` through the
    same Sovereign-authenticated route. A missing or unreadable checkout
    doctrine file, a missing previously anchored extra or bootstrap input,
@@ -624,7 +629,7 @@ restore the prior checkout bytes, restart, and verify the original anchor.
    missing existing anchor, a different hash, or a failed compare-and-swap
    refuses the write. Repair a failed bootstrap load and reload it before
    requesting a new candidate.
-4. Send `!reanchor-doctrine` again: anchored and candidate hashes must match.
+3. Send `!reanchor-doctrine` again: anchored and candidate hashes must match.
    Check the next full-doctrine signal for success and the host log for any
    new `doctrine_bundle_drift`. Repeat for every agent; one agent's receipt
    does not update another's.

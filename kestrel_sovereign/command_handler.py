@@ -546,7 +546,8 @@ class CommandHandler:
             PROP_BUNDLE_FILES, PROP_BUNDLE_HASH, compute_doctrine_bundle_for_receipt,
             compute_ratifiable_doctrine_bundle, configured_bootstrap_names_for_reanchor,
             intentionally_omitted_bootstrap_names_for_reanchor,
-            rejected_bootstrap_names_for_reanchor, reanchor_doctrine_bundle,
+            rejected_bootstrap_names_for_reanchor,
+            failed_rendered_bootstrap_names_for_reanchor, reanchor_doctrine_bundle,
             verify_doctrine_bundle,
         )
         from kestrel_sovereign.storage.db.interface import DatabaseError
@@ -576,6 +577,7 @@ class CommandHandler:
                 configured_bootstrap_names=configured_bootstrap_names_for_reanchor(self.agent),
                 intentionally_omitted_bootstrap_names=intentionally_omitted_bootstrap_names_for_reanchor(self.agent),
                 rejected_bootstrap_names=rejected_bootstrap_names_for_reanchor(self.agent),
+                failed_rendered_bootstrap_names=failed_rendered_bootstrap_names_for_reanchor(self.agent),
             )
             receipt_snapshot = compute_doctrine_bundle_for_receipt(
                 project_root=project_root, extra_paths=extra_paths,
@@ -617,7 +619,7 @@ class CommandHandler:
             else f"The anchor was updated from {old_hash} to {new_hash}"
         )
         try:
-            await verify_doctrine_bundle(
+            verified = await verify_doctrine_bundle(
                 self.agent,
                 project_root=project_root,
                 bootstrap_files=bootstrap_files,
@@ -630,6 +632,12 @@ class CommandHandler:
             return (
                 f"⚠️ {write_status}, but immediate "
                 f"verification failed: {exc}"
+            )
+        if verified.hash != new_hash:
+            return (
+                f"⚠️ {write_status}, but a newer doctrine receipt {verified.hash} "
+                "was verified before this command completed. Inspect the current "
+                "anchor and candidate again."
             )
         if old_hash == new_hash:
             return f"✅ Doctrine bundle already anchored at {new_hash}; no write needed."
