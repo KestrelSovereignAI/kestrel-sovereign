@@ -98,7 +98,23 @@ def _private_or_ambiguous(schema: dict) -> bool:
         or schema.get("writeOnly") is True
         or schema.get("format") == "password"
         or bool(
-            {"$ref", "allOf", "anyOf", "oneOf", "patternProperties"} & schema.keys()
+            {
+                "$ref",
+                "allOf",
+                "anyOf",
+                "oneOf",
+                "patternProperties",
+                "if",
+                "then",
+                "else",
+                "dependentSchemas",
+                "dependencies",
+            }
+            & schema.keys()
+        )
+        or (
+            (schema.get("type") == "object" or "properties" in schema)
+            and schema.get("additionalProperties") is not False
         )
         or any(
             _private_or_ambiguous(child)
@@ -114,6 +130,8 @@ def _private_or_ambiguous(schema: dict) -> bool:
 
 def _declares_value(schema: dict, value: object) -> bool:
     if isinstance(value, dict):
+        if schema.get("additionalProperties") is not False:
+            return False
         fields = schema.get("properties") or {}
         return all(
             isinstance(fields.get(key), dict) and _declares_value(fields[key], nested)
@@ -158,21 +176,29 @@ def _load_candidate(target, name: str):
         from kestrel_sovereign.features.isolated_runtime import ProxyFeature
 
         feature = ProxyFeature(target, runtime)
-    if feature.get_router() is not None:
-        raise PeerFeatureChangeRefused(
-            "This feature's web routes require loading at agent startup."
-        )
     return feature
 
 
 async def _load(target, name: str, current, actor: str) -> dict:
+    from kestrel_sovereign.kestrel_agent import FeatureRoutesRequireStartup
+
     if current is not None and getattr(current, "enabled", True):
         return {"status": "already_enabled"}
     feature = current if current is not None else _load_candidate(target, name)
-    await target._activate_feature_runtime(feature, notify_ready=False)
+    staged = False
+    try:
+        await target._activate_feature_runtime(
+            feature,
+            notify_ready=False,
+            allow_new_web_routes=current is not None,
+        )
+    except FeatureRoutesRequireStartup:
+        staged = True
     try:
         if target._feature_enablement_store is None:
-            return {"status": "persistence_unconfirmed"}
+            raise PeerFeatureChangeRefused(
+                "The target's feature enablement store is unavailable."
+            )
         await target.persist_feature_enablement("feature", name, "enabled", actor=actor)
     except Exception as error:
         if is_execution_control_error(error):
@@ -181,10 +207,15 @@ async def _load(target, name: str, current, actor: str) -> dict:
             "Could not confirm peer feature enablement persistence (%s)",
             type(error).__name__,
         )
+        if staged:
+            raise PeerFeatureChangeRefused(
+                "The feature needs a restart, but Kestrel could not confirm its startup enablement."
+            ) from None
         return {"status": "persistence_unconfirmed"}
     finally:
-        await target._notify_feature_runtime_ready(feature)
-    return {"status": "enabled"}
+        if not staged:
+            await target._notify_feature_runtime_ready(feature)
+    return {"status": "pending_restart" if staged else "enabled"}
 
 
 def inspect_peer_features(admin, agent_name: str, feature_name: str = "") -> ToolResult:
@@ -284,7 +315,7 @@ async def request_peer_feature_change(
         if not approved:
             decision = classify_denial(scope)
             return ToolResult.failed(
-                f"Feature change declined: {decision.description}."
+                f"Feature change {'declined' if decision.is_user_denial else 'not approved'}: {decision.description}."
             )
 
         async with AsyncExitStack() as stack:
@@ -353,6 +384,11 @@ async def request_peer_feature_change(
         return ToolResult.failed(detail)
 
     result.update(agent=routing_name, feature=feature_name)
+    if result["status"] == "pending_restart":
+        return ToolResult.ok(
+            f"{feature_name} will load on {routing_name} at its next restart.",
+            data=result,
+        )
     if result["status"] == "persistence_unconfirmed":
         return ToolResult.partial(
             confirmation=f"Loaded {feature_name} on {routing_name}.",

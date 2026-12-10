@@ -206,19 +206,19 @@ async def test_sovereign_approvals_reach_only_the_authorized_notification_stream
     agent = Agent()
     security = SimpleNamespace(agent=agent)
 
-    async def emit_approval(approval_id):
-        await SecurityFeature._emit_approval_request(
-            security,
-            ApprovalRequest(
-                id=approval_id,
-                feature_name="KestrelAdminFeature",
-                tool_name="kestrel_admin_configure_feature",
-                tool_args={"agent": "Nellie", "settings": {"limit": 8}},
-                created_at=datetime.now(UTC),
-                sovereign_once=True,
-                once_only=True,
-            ),
+    def approval(approval_id):
+        return ApprovalRequest(
+            id=approval_id,
+            feature_name="KestrelAdminFeature",
+            tool_name="kestrel_admin_configure_feature",
+            tool_args={"agent": "Nellie", "settings": {"limit": 8}},
+            created_at=datetime.now(UTC),
+            sovereign_once=True,
+            once_only=True,
         )
+
+    async def emit_approval(approval_id):
+        await SecurityFeature._emit_approval_request(security, approval(approval_id))
 
     async def subscribe(caller):
         response = await notifications_sse(
@@ -247,6 +247,14 @@ async def test_sovereign_approvals_reach_only_the_authorized_notification_stream
             assert "live-approval" in await anext(owner)
             assert "public_test_event" in await anext(ordinary)
             assert "public_test_event" in await anext(owner)
+
+            await SecurityFeature._emit_approval_withdrawn(
+                security, approval("live-approval"), "cancelled"
+            )
+            await agent.emit_event("public_test_event", {})
+            assert "approval_withdrawn" in await anext(owner)
+            assert "public_test_event" in await anext(owner)
+            assert "public_test_event" in await anext(ordinary)
 
             monkeypatch.setenv(
                 "KESTREL_API_KEY", "replacement-sovereign-notification-key"

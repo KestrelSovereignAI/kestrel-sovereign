@@ -51,23 +51,37 @@ class PeerFixtureFeature(Feature):
     config_schema = {"type": "object", "properties": {
         "limit": {"type": "integer", "minimum": 1},
         "mode": {"type": "string"},
+        "opaque_options": {"type": "object"},
         "credential": {"type": "string", "writeOnly": True},
     }}
     async def initialize(self):
         self.values = await self.load_persisted_config() or {
-            "limit": 2, "mode": "test-setting", "credential": "synthetic-value"
+            "limit": 2, "mode": "test-setting", "credential": "synthetic-value",
+            "opaque_options": {"prior": True},
         }
     async def get_config(self):
         return dict(self.values)
     async def set_config(self, config):
         self.values = dict(config)
         await self.persist_config(self.values)
+
+class RoutedPeerFixtureFeature(Feature):
+    tool_description = "A fixture that discovers its router during initialization."
+    async def initialize(self):
+        self.ready = True
+    def get_router(self):
+        if not getattr(self, "ready", False):
+            return None
+        from fastapi import APIRouter
+        return APIRouter()
 """)
     dist = home / "peer_fixture-0.1.dist-info"
     dist.mkdir()
     (dist / "METADATA").write_text("Name: peer-fixture\nVersion: 0.1\n")
     (dist / "entry_points.txt").write_text(
-        "[kestrel_sovereign.features]\nPeerFixtureFeature = peer_fixture:PeerFixtureFeature\n"
+        "[kestrel_sovereign.features]\n"
+        "PeerFixtureFeature = peer_fixture:PeerFixtureFeature\n"
+        "RoutedPeerFixtureFeature = peer_fixture:RoutedPeerFixtureFeature\n"
     )
 
     async def make_agents():
@@ -219,7 +233,12 @@ features = ["BootstrapFeature"]
             )
             cfg = fetch(config_url)
             assert (
-                cfg["config"] == {"limit": 8, "mode": "test-setting"}
+                cfg["config"]
+                == {
+                    "limit": 8,
+                    "mode": "test-setting",
+                    "opaque_options": {"prior": True},
+                }
                 and cfg["secrets_set"]["credential"]
             )
             assert "synthetic-value" not in config_result
@@ -227,11 +246,30 @@ features = ["BootstrapFeature"]
                 """!admin-configure-feature nellie PeerFixtureFeature '{"credential":"test"}'"""
             )
             assert "non-secret" in refused and wait_pending() is None, refused
+            refused = invoke(
+                """!admin-configure-feature nellie PeerFixtureFeature '{"opaque_options":{}}'"""
+            )
+            assert "non-secret" in refused and wait_pending() is None, refused
+            assert fetch(config_url)["config"]["opaque_options"] == {"prior": True}
+
+            future = pool.submit(
+                invoke,
+                "!admin-load-feature nellie RoutedPeerFixtureFeature",
+            )
+            decide(wait_until(wait_pending), True)
+            routed = future.result(timeout=10)
+            assert "will load on nellie at its next restart" in routed, routed
+            assert "RoutedPeerFixtureFeature" not in names("nellie")
 
     with running_host() as server:
         wait_until(lambda: fetch("/api/agents"))
+        assert "RoutedPeerFixtureFeature" in names("nellie")
         assert "PeerFixtureFeature" in names("nellie")
         assert "PeerFixtureFeature" not in names("emma")
         cfg = fetch(config_url)
-        assert cfg["config"] == {"limit": 8, "mode": "test-setting"}
+        assert cfg["config"] == {
+            "limit": 8,
+            "mode": "test-setting",
+            "opaque_options": {"prior": True},
+        }
         assert cfg["secrets_set"]["credential"]
