@@ -1844,6 +1844,15 @@ async def test_dispatcher_auto_anchors_doctrine_bundle_on_first_dispatch(
 async def test_dispatcher_refuses_live_doctrine_when_first_anchor_did_not_persist(
     tmp_path, template_path,
 ):
+    from kestrel_sovereign.signals import constitution_metrics
+
+    counter = constitution_metrics.DOCTRINE_BUNDLE_DRIFT_TOTAL
+    before = sum(
+        sample.value for sample in counter.collect()[0].samples
+        if sample.name.endswith("_total")
+        and sample.labels == {"source": "unanchored_cog"}
+    ) if counter is not None else None
+
     class _UnanchoredAgent(_AuditingAgent):
         async def ensure_doctrine_bundle_anchored(self):
             return None
@@ -1863,6 +1872,13 @@ async def test_dispatcher_refuses_live_doctrine_when_first_anchor_did_not_persis
         assert result.status == Status.DROPPED_VALIDATION
         assert "doctrine_bundle_not_anchored" in (result.error or "")
         assert agent.process_input_calls == []
+        if counter is not None:
+            after = sum(
+                sample.value for sample in counter.collect()[0].samples
+                if sample.name.endswith("_total")
+                and sample.labels == {"source": "unanchored_cog"}
+            )
+            assert after == before
     finally:
         await env.backend.close()
 

@@ -57,7 +57,6 @@ import hashlib
 import json
 import logging
 import os
-from os.path import abspath
 from collections import OrderedDict
 from dataclasses import dataclass
 from copy import deepcopy
@@ -247,7 +246,7 @@ def doctrine_input_roles(
     return {
         "anchored_files": checkout,
         "bootstrap_names": names,
-        "checkout_root": abspath(project_root),
+        "checkout_root": str(_absolute_doctrine_path(project_root)),
         "default_files": defaults,
         "extra_files": extras,
         "bootstrap_sources": [sources[name] for name in names],
@@ -291,10 +290,15 @@ def bootstrap_sources_for_agent(
 def _recorded_path_matches_expected(recorded: str, expected: Path) -> bool:
     """Match current absolute receipts and older cwd-relative receipts."""
     old = Path(recorded)
-    target = Path(abspath(expected))
+    target = _absolute_doctrine_path(expected)
     if old.is_absolute():
-        return Path(abspath(old)) == target
+        return old == target
     return target.parts[-len(old.parts):] == old.parts
+
+
+def _absolute_doctrine_path(path: Path) -> Path:
+    """Anchor relative paths to cwd without erasing symlink traversal."""
+    return path if path.is_absolute() else Path.cwd() / path
 
 
 def compute_ratifiable_doctrine_bundle(
@@ -727,13 +731,13 @@ def resolve_anchored_paths(
                 # Only absence identifies an older checkout. Keep an unreadable
                 # archive selected so the normal reader measures what is available.
                 logger.warning("Cannot inspect historical doctrine archive %s", path, exc_info=True)
-        paths.append(Path(abspath(path)))
+        paths.append(_absolute_doctrine_path(path))
     for rel in extra_paths or []:
         rel_path = Path(rel)
         if rel_path.is_absolute():
-            paths.append(Path(abspath(rel_path)))
+            paths.append(_absolute_doctrine_path(rel_path))
         else:
-            paths.append(Path(abspath(project_root / rel_path)))
+            paths.append(_absolute_doctrine_path(project_root / rel_path))
     return paths
 
 

@@ -306,13 +306,17 @@ class BootstrapLoader:
         """Get the content of a specific bootstrap file, or None."""
         return self.load().get(filename)
 
-    def set_effective_file(self, filename: str, content: Optional[str]) -> None:
+    def set_effective_file(
+        self, filename: str, content: Optional[str], *, source: Optional[str] = None,
+    ) -> None:
         """Replace a loaded value with an authoritative runtime resource."""
         cache = self.load()
         if content is None:
             cache.pop(filename, None)
+            self._resolved_paths.pop(filename, None)
         else:
             cache[filename] = content
+            self._resolved_paths[filename] = source or f"in-memory:{filename}"
             self._load_failures.discard(filename)
 
     def list_files(self) -> List[Dict[str, Any]]:

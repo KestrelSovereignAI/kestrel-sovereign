@@ -259,6 +259,33 @@ async def test_first_anchor_writes_snapshot(tmp_path):
     agent.storage.compare_and_swap_node.assert_awaited_once()
 
 
+def test_extra_symlink_parent_traversal_preserves_configured_source(tmp_path):
+    project = _make_project(tmp_path)
+    linked_parent = tmp_path / "elsewhere"
+    nested = linked_parent / "nested"
+    nested.mkdir(parents=True)
+    (project / "linked-dir").symlink_to(nested, target_is_directory=True)
+    (linked_parent / "EXTRA.md").write_text("Selected through symlink\n")
+    (project / "EXTRA.md").write_text("Wrong adjacent source\n")
+    selected = resolve_anchored_paths(
+        project_root=project, extra_paths=["linked-dir/../EXTRA.md"],
+    )
+    assert "linked-dir/../EXTRA.md" in str(selected[-1])
+    measured = compute_doctrine_bundle_hash(
+        anchored_files=selected, bootstrap_files=OrderedDict(),
+    )
+    expected = compute_doctrine_bundle_hash(
+        anchored_files=[*selected[:-1], linked_parent / "EXTRA.md"],
+        bootstrap_files=OrderedDict(),
+    )
+    adjacent = compute_doctrine_bundle_hash(
+        anchored_files=[*selected[:-1], project / "EXTRA.md"],
+        bootstrap_files=OrderedDict(),
+    )
+    assert measured.hash == expected.hash
+    assert measured.hash != adjacent.hash
+
+
 @pytest.mark.asyncio
 async def test_anchor_is_idempotent_when_hash_matches(tmp_path):
     project = _make_project(tmp_path)

@@ -368,7 +368,10 @@ class ContextBuilder:
             return False
         if resource is None or not getattr(resource, "content", None):
             return False
-        self._soul_content = resource.content
+        self._bootstrap_loader.set_effective_file(
+            "SOUL.md", resource.content,
+            source=f"agent-resource:{resource.resource_id}:v{resource.version}",
+        )
         return True
 
     async def retrieve_context(

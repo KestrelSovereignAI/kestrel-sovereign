@@ -7451,7 +7451,8 @@ class SignalDispatcher:
         route_owner_task = asyncio.current_task()
         setattr(signal, _REPLY_MESSAGE_ID_ATTR, None)
         if audit.drift_error is not None:
-            record_doctrine_bundle_drift(signal.source)
+            if audit.drift_error.startswith("doctrine_bundle_drift:"):
+                record_doctrine_bundle_drift(signal.source)
             return self._fail(
                 signal,
                 start,

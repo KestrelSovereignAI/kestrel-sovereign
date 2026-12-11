@@ -60,7 +60,7 @@ BUILTIN_COMMAND_SPECS = [
         "cmd": "!reanchor-doctrine",
         "handler": "_cmd_reanchor_doctrine",
         "description": "Inspect or ratify the currently loaded doctrine bundle",
-        "args": "[exact_candidate_hash]",
+        "args": "[exact_candidate_hash source_token]",
         "category": "Constitution",
     },
     {"cmd": "!safe-mode", "handler": "_cmd_safe_mode", "description": "Check or exit safe mode", "args": "[exit]", "category": "Constitution"},
@@ -406,6 +406,9 @@ class CommandHandler:
             "Constitution:",
             "  !verify-constitution      - Verify constitution integrity",
             "  !reanchor-constitution    - Re-anchor after legitimate update [sovereign]",
+            "  !reanchor-doctrine        - Preview doctrine candidate [sovereign]",
+            "  !reanchor-doctrine <exact_candidate_hash> <source_token>",
+            "                          - Ratify the previewed doctrine [sovereign]",
             "  !safe-mode [exit]         - Check or exit safe mode [sovereign for exit]",
             "",
             "Privacy:",
@@ -714,14 +717,21 @@ class CommandHandler:
                 extra_paths=current_extras,
                 bootstrap_sources=bootstrap_sources_for_agent(self.agent, current_bootstrap),
             )
-        except (OSError, ValueError, DoctrineBundleError) as exc:
+        except (OSError, ValueError, DoctrineBundleError, sqlite3.Error, DatabaseError) as exc:
+            from kestrel_sovereign.execution_custody import is_execution_control_error
+
+            if is_execution_control_error(exc):
+                raise
             return f"⚠️ {write_status}, but source verification failed: {exc}"
         if (
-            current_token != source_token
+            current_node.properties.get(PROP_BUNDLE_HASH) != new_hash
+            or current_node.properties.get(PROP_BUNDLE_FILES) != current_snapshot.files
+            or current_token != source_token
             or current_node.properties.get(PROP_BUNDLE_INPUT_ROLES) != candidate_roles
         ):
             return (
-                f"⚠️ {write_status}, but source paths changed before verification. "
+                f"⚠️ {write_status}, but the stored receipt or source paths "
+                "changed before verification. "
                 "Inspect the current anchor and candidate again."
             )
         if not wrote_receipt:

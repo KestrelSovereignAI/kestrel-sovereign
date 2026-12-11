@@ -510,7 +510,7 @@ async def test_reanchor_reports_source_change_after_write(tmp_path, monkeypatch)
             f"!reanchor-doctrine {candidate.hash} {token}",
             caller=CallerContext.sovereign(),
         )
-        assert "source paths changed before verification" in result
+        assert "stored receipt or source paths changed before verification" in result
         assert (await original_get(DID)).properties["doctrine_bundle_hash"] == candidate.hash
 
 
@@ -749,7 +749,9 @@ async def test_reanchor_accepts_canonical_soul_after_disk_seed_failure(tmp_path)
     data_dir = tmp_path / "agent-data"
     data_dir.mkdir()
     source = SimpleNamespace(get_current_agent_resource=AsyncMock(
-        return_value=SimpleNamespace(content="Canonical identity\n"),
+        return_value=SimpleNamespace(
+            content="Canonical identity\n", resource_id="test-soul", version=1,
+        ),
     ))
     builder = ContextBuilder(storage=source, agent_data_path=str(data_dir))
     async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
@@ -1615,7 +1617,10 @@ async def test_reanchor_refuses_reserved_name_even_if_extra_is_missing(tmp_path)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "scenario", ["read-error-after-write", "control-error-after-write", "drift-after-noop"],
+    "scenario", [
+        "read-error-after-write", "control-error-after-write", "drift-after-noop",
+        "read-error-final", "superseded-final",
+    ],
 )
 async def test_reanchor_reports_write_status_when_verification_fails(
     tmp_path, monkeypatch, scenario,
@@ -1630,7 +1635,10 @@ async def test_reanchor_reports_write_status_when_verification_fails(
         before = await anchor_doctrine_bundle(
             agent, project_root=root, bootstrap_files=OrderedDict(),
         )
-        if scenario in ("read-error-after-write", "control-error-after-write"):
+        if scenario in (
+            "read-error-after-write", "control-error-after-write",
+            "read-error-final", "superseded-final",
+        ):
             (root / "AGENTS.md").write_text("Updated guidance\n")
         candidate = compute_doctrine_bundle_hash(
             anchored_files=resolve_anchored_paths(project_root=root),
@@ -1650,7 +1658,15 @@ async def test_reanchor_reports_write_status_when_verification_fails(
                     raise QueryError("synthetic wrapped query failure") from ExecutionAuthorityError(
                         "execution authority revoked"
                     )
-                (root / "AGENTS.md").write_text("Changed after no-op\n")
+                if scenario == "drift-after-noop":
+                    (root / "AGENTS.md").write_text("Changed after no-op\n")
+            if reads == 4:
+                if scenario == "read-error-final":
+                    raise sqlite3.OperationalError("synthetic final read failed")
+                if scenario == "superseded-final":
+                    changed = await original_get_node(node_id)
+                    changed.properties["doctrine_bundle_hash"] = "f" * 64
+                    await storage.add_node(changed)
             return await original_get_node(node_id)
 
         monkeypatch.setattr(storage, "get_node", fail_verification)
@@ -1666,6 +1682,14 @@ async def test_reanchor_reports_write_status_when_verification_fails(
             f"!reanchor-doctrine {candidate.hash} {source_token}",
             caller=CallerContext.sovereign(),
         )
+        if scenario == "read-error-final":
+            assert "source verification failed" in result
+            assert "anchor was updated from" in result
+            return
+        if scenario == "superseded-final":
+            assert "stored receipt or source paths changed" in result
+            assert "anchor was updated from" in result
+            return
         assert "immediate verification failed" in result
         if scenario == "read-error-after-write":
             assert "anchor was updated from" in result
