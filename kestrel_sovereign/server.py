@@ -3699,9 +3699,7 @@ async def _lifespan_startup(app: FastAPI):
             manager = AgentManager(
                 base_data_dir=multi_agent_runtime_base,
                 execution_custody_factory=_standalone_runtime_execution_custody,
-                startup_config_path=(
-                    multi_agent_path if multi_agent_path.exists() else None
-                ),
+                startup_config_path=multi_agent_path,
                 startup_runtime_env=multi_agent_runtime_env,
                 mcp_oauth_host_policy=getattr(app.state, "mcp_oauth_policy", None),
             )

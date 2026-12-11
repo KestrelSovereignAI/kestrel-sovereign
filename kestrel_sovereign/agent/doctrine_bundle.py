@@ -441,12 +441,14 @@ async def ratifiable_bootstrap_snapshot(
     if canonical_soul is not None:
         content, source = canonical_soul
         durable_loader.set_effective_file("SOUL.md", content, source=source)
-    for name, section in loader._sections.items():
-        if (
-            name in first.file_order
-            and name in durable_loader.file_order
-            and section.ratification_ready is not None
-        ):
+    async def require_renderers_ready(candidate_loader: Any) -> None:
+        for name, section in loader._sections.items():
+            if (
+                name not in first.file_order
+                or name not in candidate_loader.file_order
+                or section.ratification_ready is None
+            ):
+                continue
             try:
                 ready = await section.ratification_ready()
             except ValueError as exc:
@@ -458,6 +460,8 @@ async def ratifiable_bootstrap_snapshot(
                     f"Rendered bootstrap state cannot be verified for restart: {name}; "
                     "restore its feature or disable the section durably before ratification"
                 )
+
+    await require_renderers_ready(durable_loader)
     try:
         refreshed_loader = await loader.loaded_from_durable_config()
     except (FeatureContributionRuntimeError, ValueError) as exc:
@@ -484,6 +488,7 @@ async def ratifiable_bootstrap_snapshot(
             "Durable bootstrap inputs changed during ratification; request a fresh preview"
         )
     durable_loader = refreshed_loader
+    await require_renderers_ready(durable_loader)
     for name, section in loader._sections.items():
         if (
             name in first.file_order
@@ -1654,10 +1659,35 @@ async def reanchor_doctrine_bundle(
         "file_count": len(snapshot.files),
         "source_changed": source_changed,
     }
-    result = await agent.storage.compare_and_swap_node(
-        agent.agent_id, expected_properties, agent_node,
-        capability=acquire_control_plane_capability(),
+    async def swap_receipt() -> NodeSwapResult:
+        return await agent.storage.compare_and_swap_node(
+            agent.agent_id, expected_properties, agent_node,
+            capability=acquire_control_plane_capability(),
+        )
+
+    canonical_getter = getattr(
+        getattr(getattr(agent, "context_builder", None), "storage", None),
+        "get_current_agent_resource", None,
     )
+    if live_bootstrap is not None and callable(canonical_getter):
+        # SOUL publication locks this same graph write set. Read its current
+        # version and swap the receipt in one transaction so another process
+        # cannot publish a new SOUL between those two operations.
+        stale_canonical: DoctrineBundleError | None = None
+        async with agent.storage.transaction(immediate=True):
+            await agent.storage.lock_nodes_for_update([
+                agent.agent_id, f"{agent.agent_id}#soul",
+            ])
+            try:
+                await require_canonical_soul_for_reanchor(agent, bootstrap_files)
+            except DoctrineBundleError as exc:
+                stale_canonical = exc
+            else:
+                result = await swap_receipt()
+        if stale_canonical is not None:
+            raise stale_canonical
+    else:
+        result = await swap_receipt()
     if result != NodeSwapResult.SWAPPED:
         raise DoctrineBundleError("Doctrine reanchor snapshot changed; retry from current identity")
     logger.warning(

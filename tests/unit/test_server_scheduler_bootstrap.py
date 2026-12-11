@@ -314,9 +314,11 @@ async def test_protocol_preflight_cancellation_closes_its_temporary_storage(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("roster_absent_at_startup", [False, True])
 async def test_lifespan_preflights_before_parallel_agent_initialization(
     monkeypatch,
     tmp_path,
+    roster_absent_at_startup,
 ) -> None:
     """Hold state exists before preflight, agent load, and the host runner."""
     from kestrel_sovereign import host_features as hf
@@ -344,6 +346,8 @@ async def test_lifespan_preflights_before_parallel_agent_initialization(
     )
     fake_config.host.port = 8888
     fake_config.save(config_path)
+    if roster_absent_at_startup:
+        config_path.unlink()
     effective_config = fake_config.model_copy(deep=True)
     effective_config.agents["RecoveredChild"] = ma_config.LocalAgentConfig(
         data_dir=tmp_path / "recovered-child",
@@ -466,6 +470,10 @@ async def test_lifespan_preflights_before_parallel_agent_initialization(
     def _manager_factory(**kwargs):
         assert "shared_postgres_backend" not in kwargs
         assert kwargs["base_data_dir"] == runtime_base
+        assert kwargs["startup_config_path"] == config_path
+        if roster_absent_at_startup:
+            # Model the explicit roster appearing after the host selected it.
+            fake_config.save(config_path)
         factory = kwargs["execution_custody_factory"]
         from kestrel_sovereign.execution_custody import ExecutionCustody, ProcessRuntimeExecutionFence
         original = factory("ColdRoot", "did:test:cold-root", cold_root_config)

@@ -770,6 +770,41 @@ async def test_budget_change_during_renderer_policy_read_refuses_ratification(tm
 
 
 @pytest.mark.asyncio
+async def test_renderer_disabled_during_final_reload_refuses_ratification(tmp_path):
+    from kestrel_sovereign.agent.doctrine_bundle import ratifiable_bootstrap_snapshot
+
+    enabled = {"value": True}
+    reads = 0
+
+    async def policy_read():
+        return enabled["value"]
+
+    loader = BootstrapLoader(
+        agent_data_path=str(tmp_path), file_order=["POLICY_INDEX"],
+        rendered_sections=[RenderedSection(
+            name="POLICY_INDEX", source="policy.txt",
+            render=lambda _room: "Current policy\n",
+            ratification_ready=policy_read,
+        )],
+    )
+    assert "POLICY_INDEX" in loader.load()
+    reload = loader.loaded_from_durable_config
+
+    async def reload_with_policy_change():
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            enabled["value"] = False
+        return await reload()
+
+    loader.loaded_from_durable_config = reload_with_policy_change
+    agent = SimpleNamespace(context_builder=_LoaderBuilder(loader))
+    with pytest.raises(DoctrineBundleError, match="cannot be verified for restart: POLICY_INDEX"):
+        await ratifiable_bootstrap_snapshot(agent)
+    assert reads == 2
+
+
+@pytest.mark.asyncio
 async def test_first_anchor_refuses_provenance_rejected_by_privacy_schema(tmp_path):
     root = tmp_path / "checkout"
     _checkout(root)
@@ -2024,6 +2059,62 @@ async def test_reanchor_accepts_canonical_soul_after_disk_seed_failure(tmp_path)
 
 
 @pytest.mark.asyncio
+async def test_reanchor_refuses_canonical_soul_changed_during_final_reload(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    canonical = {"value": SimpleNamespace(
+        content="Soul version one\n", resource_id="test-soul", version=1,
+    )}
+
+    async def current_resource():
+        return canonical["value"]
+
+    builder = ContextBuilder(
+        storage=SimpleNamespace(get_current_agent_resource=current_resource),
+        agent_data_path=str(data_dir),
+    )
+    assert await builder.load_canonical_soul_resource() is True
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Canonical agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = builder
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root,
+            bootstrap_files=OrderedDict(builder._bootstrap_files),
+        )
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root),
+            bootstrap_files=OrderedDict(builder._bootstrap_files),
+        )
+        reload = builder._bootstrap_loader.loaded_from_durable_config
+        reads = 0
+
+        async def reload_with_soul_update():
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                canonical["value"] = SimpleNamespace(
+                    content="Soul version two\n", resource_id="test-soul", version=2,
+                )
+            return await reload()
+
+        builder._bootstrap_loader.loaded_from_durable_config = reload_with_soul_update
+        with pytest.raises(DoctrineBundleError, match="not the canonical SOUL resource"):
+            await reanchor_doctrine_bundle(
+                agent, project_root=root,
+                bootstrap_files=OrderedDict(builder._bootstrap_files),
+                expected_hash=candidate.hash, authorization="test",
+            )
+        assert reads == 2
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
 async def test_reanchor_preserves_canonical_soul_position_after_seed_removal(tmp_path):
     root = tmp_path / "checkout"
     _checkout(root)
@@ -3195,6 +3286,64 @@ async def test_reanchor_reports_when_a_newer_receipt_wins_before_readback(tmp_pa
             assert "newer doctrine receipt" in result
             assert candidate_b.hash in result and newer_hash in result
             assert (await original_get_node(DID)).properties["doctrine_bundle_hash"] == newer_hash
+
+
+@pytest.mark.asyncio
+async def test_reanchor_reports_newer_receipt_written_during_final_bootstrap_check(
+    tmp_path, monkeypatch,
+):
+    from kestrel_sovereign.agent import doctrine_bundle as doctrine_module
+
+    root = tmp_path / "checkout"
+    _checkout(root)
+    db = str(tmp_path / "agent.db")
+    async with AsyncStorage(db, agent_id=DID) as first:
+        await first.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent", properties={},
+        ))
+        await anchor_doctrine_bundle(
+            _agent(first, root, OrderedDict()),
+            project_root=root, bootstrap_files=OrderedDict(),
+        )
+        (root / "AGENTS.md").write_text("Revision B\n")
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root),
+            bootstrap_files=OrderedDict(),
+        )
+        agent = _agent(first, root, OrderedDict())
+        token = await _preview_token(agent)
+        async with AsyncStorage(db, agent_id=DID) as second:
+            original_snapshot = doctrine_module.ratifiable_bootstrap_snapshot
+            calls = 0
+            newer_hash = None
+
+            async def concurrent_snapshot(target):
+                nonlocal calls, newer_hash
+                if target is agent:
+                    calls += 1
+                if target is agent and calls == 3:
+                    other_root = tmp_path / "next-checkout"
+                    _checkout(other_root)
+                    (other_root / "AGENTS.md").write_text("Revision C\n")
+                    newer_hash = compute_doctrine_bundle_hash(
+                        anchored_files=resolve_anchored_paths(project_root=other_root),
+                        bootstrap_files=OrderedDict(),
+                    ).hash
+                    await reanchor_doctrine_bundle(
+                        _agent(second, other_root, OrderedDict()),
+                        project_root=other_root, bootstrap_files=OrderedDict(),
+                        expected_hash=newer_hash, authorization="other process",
+                    )
+                return await original_snapshot(target)
+
+            monkeypatch.setattr(doctrine_module, "ratifiable_bootstrap_snapshot", concurrent_snapshot)
+            result = await CommandHandler(agent).handle(
+                f"!reanchor-doctrine {candidate.hash} {token}",
+                caller=CallerContext.sovereign(),
+            )
+            assert "stored receipt or source paths changed" in result
+            assert "Doctrine bundle re-anchored" not in result
+            assert (await first.get_node(DID)).properties["doctrine_bundle_hash"] == newer_hash
 
 
 @pytest.mark.asyncio
