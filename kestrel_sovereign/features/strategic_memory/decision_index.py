@@ -387,15 +387,16 @@ async def project_decisions(
     # behind — an edited decision changes its content-derived id, so the
     # pre-edit node would linger and recall_decisions would return a decision
     # absent from the canonical file.
-    report["removed"] = await _remove_orphans(
+    report["removed"], cleanup_failures = await _remove_orphans(
         graph_store, agent_id, expected_ids
     )
+    report["failed"] += cleanup_failures
     return report
 
 
 async def _remove_orphans(
     graph_store: Any, agent_id: str, keep: Set[str]
-) -> int:
+) -> tuple[int, int]:
     """Delete this agent's projected nodes that YAML no longer contains."""
     nodes: List[Any] = []
     try:
@@ -403,8 +404,9 @@ async def _remove_orphans(
             nodes.extend(await graph_store.get_nodes_by_type(node_type) or [])
     except Exception as e:  # noqa: BLE001
         logger.debug("decision reconcile could not list nodes: %s", e)
-        return 0
+        return 0, 1
     removed = 0
+    failed = 0
     for node in nodes:
         properties = node.properties or {}
         # Only this agent's rows, and only rows this projection created —
@@ -420,7 +422,8 @@ async def _remove_orphans(
             removed += 1
         except Exception as e:  # noqa: BLE001
             logger.debug("decision reconcile could not delete %s: %s", node.node_id, e)
-    return removed
+            failed += 1
+    return removed, failed
 
 
 def decision_entries(data: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:

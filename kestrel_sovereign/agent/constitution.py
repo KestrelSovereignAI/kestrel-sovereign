@@ -298,98 +298,47 @@ class ConstitutionMixin:
             return None
 
         from kestrel_sovereign.agent.doctrine_bundle import (
+            DoctrineBundleAnchorConflict,
             DoctrineBundleError,
-            PROP_BUNDLE_ANCHORED_AT,
-            PROP_BUNDLE_FILES,
             PROP_BUNDLE_HASH,
-            PROP_BUNDLE_INPUT_ROLES,
+            anchor_doctrine_bundle,
         )
 
         existing = agent_node.properties.get(PROP_BUNDLE_HASH)
         if existing:
             return existing
 
-        expected_properties = deepcopy(agent_node.properties)
+        initial_properties = deepcopy(agent_node.properties)
         live_hash = await self.compute_live_doctrine_bundle_hash()
         if not live_hash:
             return None
+        project_root = await self._resolve_project_root_for_doctrine()
+        if project_root is None:
+            return None
+        cb = getattr(self, "context_builder", None)
+        bootstrap = OrderedDict()
+        if cb is not None:
+            try:
+                bootstrap = OrderedDict(cb._bootstrap_files)
+            except Exception as control_error:
+                from kestrel_sovereign.execution_custody import is_execution_control_error
 
-        # The file list and input roles must describe the exact hash being
-        # anchored. A source can change between the two reads, so refuse an
-        # inconsistent first anchor instead of persisting misleading metadata.
+                if is_execution_control_error(control_error):
+                    raise
+                bootstrap = OrderedDict()
+
+        # The common writer checks the live hash before the compare-and-swap,
+        # so a changed source cannot anchor bytes other than those just verified.
         try:
-            from kestrel_sovereign.agent.doctrine_bundle import (
-                PROP_BUNDLE_ANCHORED_PATHS,
-                bootstrap_sources_for_agent,
-                compute_doctrine_bundle_hash,
-                doctrine_input_roles,
-                resolve_anchored_paths,
+            await anchor_doctrine_bundle(
+                self, project_root=project_root, bootstrap_files=bootstrap,
+                expected_live_hash=live_hash,
+                expected_identity_properties=initial_properties,
             )
-
-            project_root = await self._resolve_project_root_for_doctrine()
-            if project_root is None:
-                return None
-            extra_paths = (
-                agent_node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
-            )
-            paths = resolve_anchored_paths(
-                project_root=project_root, extra_paths=extra_paths
-            )
-            cb = getattr(self, "context_builder", None)
-            bootstrap = OrderedDict()
-            if cb is not None:
-                try:
-                    bootstrap = OrderedDict(cb._bootstrap_files)
-                except Exception as control_error:
-                    from kestrel_sovereign.execution_custody import (
-                        is_execution_control_error,
-                    )
-
-                    if is_execution_control_error(control_error):
-                        raise
-                    bootstrap = OrderedDict()
-            snapshot = compute_doctrine_bundle_hash(
-                anchored_files=paths, bootstrap_files=bootstrap
-            )
-        except Exception as control_error:
-            from kestrel_sovereign.execution_custody import is_execution_control_error
-
-            if is_execution_control_error(control_error):
-                raise
-            logging.exception(
-                "ensure_doctrine_bundle_anchored: file-list snapshot failed; "
-                "refusing incomplete anchor"
-            )
-            raise DoctrineBundleError(
-                "Doctrine first anchor could not snapshot its inputs"
-            ) from control_error
-
-        if snapshot.hash != live_hash:
-            logging.warning(
-                "ensure_doctrine_bundle_anchored: source changed between reads; refusing anchor"
-            )
-            raise DoctrineBundleError(
-                "Doctrine source changed during first anchor"
-            )
-        agent_node.properties[PROP_BUNDLE_HASH] = live_hash
-        agent_node.properties[PROP_BUNDLE_ANCHORED_AT] = datetime.now(
-            timezone.utc
-        ).isoformat()
-        agent_node.properties[PROP_BUNDLE_FILES] = list(snapshot.files)
-        agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(
-            snapshot, bootstrap, project_root=project_root,
-            extra_paths=extra_paths,
-            bootstrap_sources=bootstrap_sources_for_agent(self, bootstrap),
-        )
-
-        try:
-            from kestrel_sovereign.storage.async_graph_store import NodeSwapResult
-            result = await self.storage.compare_and_swap_node(
-                self.agent_id, expected_properties, agent_node,
-                capability=acquire_control_plane_capability(),
-            )
-            if result != NodeSwapResult.SWAPPED:
-                return None  # A newer receipt/metadata won; retry on a fresh snapshot.
+        except DoctrineBundleAnchorConflict:
+            return None  # A newer identity/receipt won; retry on a fresh snapshot.
+        except DoctrineBundleError:
+            raise
         except Exception as control_error:
             from kestrel_sovereign.execution_custody import is_execution_control_error
 
@@ -399,9 +348,7 @@ class ConstitutionMixin:
                 "ensure_doctrine_bundle_anchored: agent_node persist failed"
             )
             return None
-        logging.info(
-            f"Auto-anchored doctrine bundle: hash={live_hash[:16]}..."
-        )
+        logging.info("Auto-anchored doctrine bundle: hash=%s...", live_hash[:16])
         return live_hash
 
     async def get_anchored_doctrine_bundle_hash(self):

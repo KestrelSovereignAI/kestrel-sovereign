@@ -88,6 +88,10 @@ class DoctrineBundleError(Exception):
     """Base class for doctrine-bundle errors."""
 
 
+class DoctrineBundleAnchorConflict(DoctrineBundleError):
+    """The first anchor lost a compare-and-swap race."""
+
+
 class DoctrineBundleDriftError(DoctrineBundleError):
     """The freshly-computed bundle hash does not match the anchored hash.
 
@@ -1149,6 +1153,8 @@ async def anchor_doctrine_bundle(
     *,
     project_root: Path,
     bootstrap_files: OrderedDict[str, str],
+    expected_live_hash: Optional[str] = None,
+    expected_identity_properties: Optional[dict[str, Any]] = None,
 ) -> DoctrineBundleSnapshot:
     """Compute and anchor the doctrine bundle on the agent identity node.
 
@@ -1157,6 +1163,8 @@ async def anchor_doctrine_bundle(
     First-call (no prior anchor) writes the snapshot to
     ``agent_node.properties``. Hash CHANGE requires the explicit
     ``reanchor_doctrine_bundle`` ratification path.
+    The dispatcher may pass its earlier live hash and identity properties so
+    this writer refuses sources or identity state changed during first wake.
 
     Raises:
         DoctrineBundleError: if the hash already anchored differs from
@@ -1169,7 +1177,10 @@ async def anchor_doctrine_bundle(
         raise DoctrineBundleError(
             "Cannot anchor doctrine bundle: agent identity node not found"
         )
-    expected_properties = deepcopy(agent_node.properties)
+    expected_properties = deepcopy(
+        expected_identity_properties
+        if expected_identity_properties is not None else agent_node.properties
+    )
 
     extra_paths = agent_node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
     existing = agent_node.properties.get(PROP_BUNDLE_HASH)
@@ -1177,6 +1188,8 @@ async def anchor_doctrine_bundle(
         project_root=project_root, extra_paths=extra_paths,
         bootstrap_files=bootstrap_files, anchored_hash=existing,
     )
+    if expected_live_hash is not None and snapshot.hash != expected_live_hash:
+        raise DoctrineBundleError("Doctrine source changed during first anchor")
 
     if existing == snapshot.hash:
         # Matching bytes do not prove the historical source or symlink target.
@@ -1210,7 +1223,9 @@ async def anchor_doctrine_bundle(
         capability=acquire_control_plane_capability(),
     )
     if result != NodeSwapResult.SWAPPED:
-        raise DoctrineBundleError("Doctrine anchor snapshot changed; retry from current identity")
+        raise DoctrineBundleAnchorConflict(
+            "Doctrine anchor snapshot changed; retry from current identity"
+        )
     logger.info(
         f"Doctrine bundle anchored: hash={snapshot.hash[:16]}... "
         f"files={len(snapshot.files)} bytes={snapshot.total_bytes}"

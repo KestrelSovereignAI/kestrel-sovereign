@@ -15,6 +15,7 @@ write cannot leave a truncated STRATEGY.yaml.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import sys
@@ -41,6 +42,7 @@ from kestrel_sovereign.features.strategic_memory.ledger import (
     BLOCKERS_KEY,
     LEDGER_FILENAME,
 )
+from tests.unit.test_decision_index import _FakeGraph
 
 FEATURE_LOGGER = "kestrel_sovereign.features.strategic_memory.feature"
 
@@ -568,6 +570,60 @@ class TestFailedWritesLeaveTheOriginalIntact:
             rendered_sections=[decision_index_section(provider)],
         )
         assert "Caveat:" in loader.load()[DECISION_INDEX_SECTION]
+        agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
+
+        with pytest.raises(DoctrineBundleError, match="Rendered bootstrap source or projection is not current"):
+            await ratifiable_bootstrap_snapshot(agent)
+
+    @pytest.mark.asyncio
+    async def test_cancelled_projection_cannot_certify_new_strategy_version(self, tmp_path):
+        feature = await _feature(tmp_path, _BRIEF)
+        feature.agent.storage = SimpleNamespace(graph=_FakeGraph())
+        await feature._reindex_decisions()
+        previous_digest = feature._decision_projection_digest
+        with patch.object(
+            feature_module, "project_decisions", side_effect=asyncio.CancelledError()
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await feature.strategy_add_decision("new decision", "test")
+        assert feature._disk_digest != previous_digest
+        assert feature._decision_projection_digest == previous_digest
+        provider = SimpleNamespace(get_feature=lambda name: (
+            feature if name == "StrategicMemoryFeature"
+            else SimpleNamespace(enabled=True)
+        ))
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+        assert "source version not projected" in loader.load()[DECISION_INDEX_SECTION]
+        agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
+
+        with pytest.raises(DoctrineBundleError, match="Rendered bootstrap source or projection is not current"):
+            await ratifiable_bootstrap_snapshot(agent)
+
+    @pytest.mark.asyncio
+    async def test_empty_decision_list_with_failed_cleanup_refuses_ratification(self, tmp_path):
+        feature = await _feature(tmp_path, dict(_BRIEF, decisions=[]))
+        graph = _FakeGraph()
+
+        async def cannot_list(_node_type):
+            raise OSError("graph listing unavailable")
+
+        graph.get_nodes_by_type = cannot_list
+        feature.agent.storage = SimpleNamespace(graph=graph)
+        report = await feature._reindex_decisions()
+        assert report["failed"] == 1
+        assert feature._decision_projection_digest == feature._disk_digest
+        provider = SimpleNamespace(get_feature=lambda name: (
+            feature if name == "StrategicMemoryFeature"
+            else SimpleNamespace(enabled=True)
+        ))
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+        assert DECISION_INDEX_SECTION not in loader.load()
         agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
 
         with pytest.raises(DoctrineBundleError, match="Rendered bootstrap source or projection is not current"):

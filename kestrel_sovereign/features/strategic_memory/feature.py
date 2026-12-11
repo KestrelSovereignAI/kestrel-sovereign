@@ -457,6 +457,7 @@ class StrategicMemoryFeature(Feature):
         # could not be read at load: the decision index says when its ids may
         # not resolve, rather than print them as though they do (#4418).
         self._decision_projection: Optional[Dict[str, Any]] = None
+        self._decision_projection_digest: Optional[str] = None
         self._load_error: Optional[str] = None
 
     @property
@@ -1032,9 +1033,13 @@ class StrategicMemoryFeature(Feature):
             logger.warning(
                 "decision index skipped: agent exposes no agent_id/did/id"
             )
-            return {"projected": 0, "skipped": 0, "failed": 0,
-                    "skipped_reason": "no_agent_identity"}
+            report = {"projected": 0, "skipped": 0, "failed": 0,
+                      "skipped_reason": "no_agent_identity"}
+            self._decision_projection = report
+            self._decision_projection_digest = self._disk_digest
+            return report
         entries = decision_entries(self._data)
+        source_digest = self._disk_digest
         try:
             report = await project_decisions(
                 self._decision_graph_store(), agent_id, entries, changed=changed
@@ -1043,6 +1048,7 @@ class StrategicMemoryFeature(Feature):
             logger.warning("decision index projection failed: %s", e)
             report = {"projected": 0, "skipped": 0, "failed": len(entries)}
         self._decision_projection = report
+        self._decision_projection_digest = source_digest
         if report.get("failed") or report.get("skipped_reason"):
             logger.info("decision index: %s", report)
         return report
@@ -1288,7 +1294,8 @@ class StrategicMemoryFeature(Feature):
             )
         report = self._decision_projection or {"skipped_reason": "not_projected"}
         caveat = None
-        if report.get("failed") or report.get("skipped_reason"):
+        stale_projection = self._decision_projection_digest != self._disk_digest
+        if stale_projection or report.get("failed") or report.get("skipped_reason"):
             caveat = (
                 "Caveat: the last projection of these decisions into the graph "
                 f"did not complete ({report.get('failed', 0)} failed"
@@ -1297,6 +1304,7 @@ class StrategicMemoryFeature(Feature):
                     if report.get("skipped_reason")
                     else ""
                 )
+                + (", source version not projected" if stale_projection else "")
                 + "), so recall_get may not find some ids below; strategy_view "
                 "section=decisions lists every decision from the file."
             )
@@ -1320,10 +1328,11 @@ class StrategicMemoryFeature(Feature):
             return False
         if self._disk_digest is None:
             return raw is None
-        if decision_entries(self._data):
-            report = self._decision_projection or {"skipped_reason": "not_projected"}
-            if report.get("failed") or report.get("skipped_reason"):
-                return False
+        if self._decision_projection_digest != self._disk_digest:
+            return False
+        report = self._decision_projection or {"skipped_reason": "not_projected"}
+        if report.get("failed") or report.get("skipped_reason"):
+            return False
         return (
             raw is not None
             and _strategy_digest(raw) == self._disk_digest
