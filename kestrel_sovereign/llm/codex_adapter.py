@@ -1565,7 +1565,9 @@ class CodexAdapter(LLMAdapter):
             app,
             model,
         )
-        m = settings.model
+        # The transport's per-thread direct-tool catalog must match the model
+        # already selected from the live route, including when using auto.
+        m = settings.selected_model if dynamic_tools else settings.model
         # #1734 codex review: cwd + sandbox + approval_policy are
         # thread-scoped settings codex only consumes at thread/start,
         # so they MUST be in the fingerprint. Without that, a session

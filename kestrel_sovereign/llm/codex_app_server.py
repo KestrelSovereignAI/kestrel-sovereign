@@ -78,10 +78,8 @@ MIN_CODEX_APP_SERVER_VERSION = "0.171.0-alpha.13.2"
 
 # Kestrel is the tool host. Codex is only the inference transport. Read every
 # feature from the selected binary and disable all except these reviewed
-# inference transport capabilities. New names are disabled automatically.
+# inference-only capabilities. New names are disabled automatically.
 _CODEX_INFERENCE_FEATURE_ALLOWLIST = {
-    # The router needs this service even with native code_mode disabled.
-    "code_mode_host": "Routes client dynamic tool calls back to Kestrel.",
     "compaction_image_budget": "Limits images used by remote compaction.",
     "enable_request_compression": "Compresses upstream inference requests.",
     "reasoning_effort_override": "Selects remote reasoning effort.",
@@ -98,6 +96,7 @@ CODEX_APP_SERVER_READ_CHUNK_BYTES = 64 * 1024
 # An explicit override wins; otherwise use the binary embedded in ChatGPT.app.
 _CODEX_BIN_ENV = "KESTREL_CODEX_APP_SERVER_BIN"
 _FEATURE_PROBE_OUTPUT_LIMIT = 1024 * 1024
+_BUNDLED_MODELS_PROBE_OUTPUT_LIMIT = 4 * 1024 * 1024
 _FEATURE_PROBE_TIMEOUT_SECONDS = 20
 _MAX_DORMANT_PROTOCOL_REFUSALS = 128
 _CODEX_BUNDLE_PATH = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
@@ -316,10 +315,14 @@ def _extract_safe_user_config_defaults(toml_text: str) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
-class _CodexFeatureProbe(asyncio.SubprocessProtocol):
-    """Collect bounded output from the feature inventory subprocess."""
+class _CodexOfflineProbe(asyncio.SubprocessProtocol):
+    """Collect bounded output from a Codex metadata command."""
 
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(
+        self, loop: asyncio.AbstractEventLoop, command: str, output_limit: int,
+    ) -> None:
+        self.command = command
+        self.output_limit = output_limit
         self.output = {1: bytearray(), 2: bytearray()}
         self.complete: asyncio.Future[None] = loop.create_future()
         self.closed = asyncio.Event()
@@ -328,9 +331,9 @@ class _CodexFeatureProbe(asyncio.SubprocessProtocol):
         if self.complete.done():
             return
         output = self.output[fd]
-        if len(output) + len(data) > _FEATURE_PROBE_OUTPUT_LIMIT:
+        if len(output) + len(data) > self.output_limit:
             self.complete.set_exception(
-                CodexAppServerError("codex features list exceeded its output limit")
+                CodexAppServerError(f"{self.command} exceeded its output limit")
             )
         else:
             output.extend(data)
@@ -359,6 +362,7 @@ class CodexAppServerClient:
         self._require_chatgpt_account = require_chatgpt_account
         self._disabled_native_features: tuple[str, ...] = ()
         self._disabled_active_features: tuple[str, ...] = ()
+        self._direct_tool_catalog: tuple[tempfile.TemporaryDirectory[str], frozenset[str]] | None = None
         self._client_version = client_version
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._reader_task: Optional[asyncio.Task] = None
@@ -569,6 +573,9 @@ class CodexAppServerClient:
         self._disabled_active_features = tuple(
             name for name in disabled_features if feature_names[name] != "removed"
         )
+        if self._require_chatgpt_account:
+            self._release_direct_tool_catalog()
+            await self._prepare_direct_tool_catalog()
         # This fixed block is redundant with the process flags and the
         # per-thread config. The three layers deliberately fail closed if a
         # future refactor drops one. Web search is provider-native network IO.
@@ -666,17 +673,27 @@ class CodexAppServerClient:
 
     async def _read_codex_features(self) -> dict[str, str]:
         """Read the binary's feature registry before constructing launch flags."""
-        # The CLI loads configuration before listing features. A stale or
-        # partially written managed config must not prevent regenerating it.
-        with tempfile.TemporaryDirectory(prefix="kestrel-codex-features-") as probe_home:
-            return await self._read_codex_features_in_home(probe_home)
+        raw = await self._run_offline_probe(("features", "list"), _FEATURE_PROBE_OUTPUT_LIMIT)
+        try:
+            return _parse_codex_features(raw.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise CodexAppServerError("codex features list was not UTF-8") from exc
 
-    async def _read_codex_features_in_home(self, probe_home: str) -> dict[str, str]:
+    async def _run_offline_probe(self, arguments: tuple[str, ...], output_limit: int) -> bytes:
+        # Neither the managed config nor the user's account or plugins should
+        # influence the selected binary's built-in metadata.
+        with tempfile.TemporaryDirectory(prefix="kestrel-codex-probe-") as probe_home:
+            return await self._run_probe_in_home(arguments, output_limit, probe_home)
+
+    async def _run_probe_in_home(
+        self, arguments: tuple[str, ...], output_limit: int, probe_home: str,
+    ) -> bytes:
         loop = asyncio.get_running_loop()
-        probe = _CodexFeatureProbe(loop)
+        command = "codex " + " ".join(arguments)
+        probe = _CodexOfflineProbe(loop, command, output_limit)
         try:
             transport, _ = await loop.subprocess_exec(
-                lambda: probe, self._binary, "features", "list",
+                lambda: probe, self._binary, *arguments,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -686,23 +703,69 @@ class CodexAppServerClient:
                 async with asyncio.timeout(_FEATURE_PROBE_TIMEOUT_SECONDS):
                     await probe.complete
             except TimeoutError as exc:
-                raise CodexAppServerTransportError("codex features list timed out") from exc
+                raise CodexAppServerTransportError(f"{command} timed out") from exc
             finally:
                 # Close our pipe ends even when a wrapper's descendants
                 # inherited the other ends. The transport reaps the wrapper.
                 transport.close()
                 await probe.closed.wait()
         except OSError as exc:
-            raise CodexAppServerError(f"codex features list could not start: {exc}") from exc
+            raise CodexAppServerError(f"{command} could not start: {exc}") from exc
         if transport.get_returncode() != 0:
             raise CodexAppServerError(
-                "codex features list failed: "
+                f"{command} failed: "
                 f"exit={transport.get_returncode()}; stderr={bytes(probe.output[2][:200])!r}"
             )
+        return bytes(probe.output[1])
+
+    async def _prepare_direct_tool_catalog(self) -> None:
+        raw = await self._run_offline_probe(
+            ("debug", "models", "--bundled"), _BUNDLED_MODELS_PROBE_OUTPUT_LIMIT,
+        )
         try:
-            return _parse_codex_features(probe.output[1].decode("utf-8"))
-        except UnicodeDecodeError as exc:
-            raise CodexAppServerError("codex features list was not UTF-8") from exc
+            catalog = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CodexAppServerError("Codex bundled model catalog was not valid JSON") from exc
+        models = catalog.get("models") if isinstance(catalog, dict) else None
+        if not isinstance(models, list) or not models:
+            raise CodexAppServerError("Codex bundled model catalog contains no models")
+        slugs: set[str] = set()
+        for model in models:
+            slug = model.get("slug") if isinstance(model, dict) else None
+            if not isinstance(slug, str) or not slug or slug in slugs:
+                raise CodexAppServerError("Codex bundled model catalog contains an invalid or duplicate slug")
+            slugs.add(slug)
+            # Bundled model metadata takes precedence over Code Mode feature
+            # flags. Direct mode delivers callbacks without the native JS host.
+            model["tool_mode"] = "direct"
+        directory = tempfile.TemporaryDirectory(prefix="kestrel-codex-tool-catalog-")
+        try:
+            (Path(directory.name) / "models.json").write_text(json.dumps(catalog), encoding="utf-8")
+        except OSError as exc:
+            directory.cleanup()
+            raise CodexAppServerError("Cannot write the isolated Codex direct-tool catalog") from exc
+        self._direct_tool_catalog = directory, frozenset(slugs)
+
+    def _release_direct_tool_catalog(self) -> None:
+        if self._direct_tool_catalog is not None:
+            directory, _ = self._direct_tool_catalog
+            self._direct_tool_catalog = None
+            directory.cleanup()
+
+    def _with_direct_tool_catalog(self, params: dict) -> dict:
+        catalog = self._direct_tool_catalog
+        model = params.get("model")
+        if catalog is None or not isinstance(model, str) or model not in catalog[1]:
+            raise CodexAppServerError(
+                "No direct-tool metadata for the selected live openai:plan model in the "
+                "installed Codex binary. Choose a bundled model or update Codex."
+            )
+        directory, _ = catalog
+        config = {
+            **params.get("config", {}),
+            "model_catalog_json": str(Path(directory.name) / "models.json"),
+        }
+        return {**params, "config": config}
 
     async def _handshake(
         self,
@@ -1124,6 +1187,7 @@ class CodexAppServerClient:
             self._fail_all(error or self._protocol_retirement or CodexAppServerConnectionClosed("codex app-server closed"))
             self._initialized = False
             self._proc = None
+            self._release_direct_tool_catalog()
         if error is not None:
             raise error
 
@@ -1862,6 +1926,8 @@ class CodexAppServerClient:
             await self.ensure_started()
         if self._closed_error and method != "initialize":
             raise self._closed_error
+        if method == "thread/start" and self._require_chatgpt_account and params and params.get("dynamicTools"):
+            params = self._with_direct_tool_catalog(params)
         return await self._request_unguarded(method, params, timeout=timeout)
 
     async def _request_unguarded(

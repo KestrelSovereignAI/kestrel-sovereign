@@ -3,7 +3,9 @@
 Pure-logic tests run everywhere; the live test spawns the real
 ``codex app-server`` binary and is skipped when it (or auth) is absent.
 """
+import json
 import os
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -197,6 +199,34 @@ class TestFeatureInventory:
         client = CodexAppServerClient(binary=str(binary))
         with pytest.raises(CodexAppServerTransportError, match="features list timed out"):
             await client._read_codex_features()
+
+
+class TestDirectToolCatalog:
+    @pytest.mark.asyncio
+    async def test_known_model_uses_direct_tool_mode_and_preserves_metadata(self, tmp_path):
+        binary = tmp_path / "probe"
+        binary.write_text(
+            '#!/bin/sh\n[ "$*" = "debug models --bundled" ] || exit 2\n'
+            "printf '%s' '{\"models\":[{\"slug\":\"gpt-6.2-sol\",\"tool_mode\":\"code_mode_only\",\"context_window\":500000}]}'\n",
+            encoding="utf-8",
+        )
+        binary.chmod(0o755)
+        client = CodexAppServerClient(binary=str(binary), require_chatgpt_account=True)
+        await client._prepare_direct_tool_catalog()
+        try:
+            params = {"model": "gpt-6.2-sol", "config": {"features.code_mode_host": False}}
+            config = client._with_direct_tool_catalog(params)["config"]
+            catalog_path = Path(config["model_catalog_json"])
+            assert config["features.code_mode_host"] is False
+            assert "model_catalog_json" not in params["config"]
+            assert json.loads(catalog_path.read_text(encoding="utf-8")) == {"models": [
+                {"slug": "gpt-6.2-sol", "tool_mode": "direct", "context_window": 500000},
+            ]}
+            with pytest.raises(CodexAppServerError, match="No direct-tool metadata"):
+                client._with_direct_tool_catalog({"model": "unbundled-model"})
+        finally:
+            await client.aclose()
+        assert not catalog_path.exists()
 
 
 class TestPlanAccount:
@@ -1241,10 +1271,9 @@ class TestInvoluntaryExitRecovery:
         args = captured["args"]
         disabled = {value for flag, value in zip(args, args[1:]) if flag == "--disable"}
         native_features = {
-            "code_mode", "code_mode_only", "code_mode_host_grpc", "shell_tool", "brand_new_tool",
+            "code_mode", "code_mode_only", "code_mode_host", "code_mode_host_grpc", "shell_tool", "brand_new_tool",
         }
         assert native_features <= disabled
-        assert "code_mode_host" not in disabled
 
         managed_config = (
             runtime_home / ".kestrel" / "codex-home" / "config.toml"
@@ -1258,7 +1287,6 @@ class TestInvoluntaryExitRecovery:
         assert "[agents]\nenabled = false" in managed_config
         for feature in native_features:
             assert f'"{feature}" = false' in managed_config
-        assert '"code_mode_host" = false' not in managed_config
         assert '"guardianv2.thread_context" = false' in managed_config
         assert "guardianv2.thread_context" not in c._disabled_active_features
 
