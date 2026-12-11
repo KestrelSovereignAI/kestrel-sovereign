@@ -286,6 +286,28 @@ def test_extra_symlink_parent_traversal_preserves_configured_source(tmp_path):
     assert measured.hash != adjacent.hash
 
 
+def test_first_anchor_snapshot_keeps_target_read_before_symlink_change(tmp_path):
+    project = _make_project(tmp_path)
+    alias = project / "AGENTS.md"
+    first = project / "first.md"
+    second = project / "second.md"
+    first.write_text("First guidance\n")
+    second.write_text("Second guidance\n")
+    alias.unlink()
+    alias.symlink_to(first)
+    bootstrap = OrderedDict()
+    snapshot = compute_doctrine_bundle_hash(
+        anchored_files=resolve_anchored_paths(project_root=project),
+        bootstrap_files=bootstrap,
+    )
+    alias.unlink()
+    alias.symlink_to(second)
+    roles = doctrine_input_roles(
+        snapshot, bootstrap, project_root=project, extra_paths=[],
+    )
+    assert roles["source_targets"][-1] == str(first)
+
+
 @pytest.mark.asyncio
 async def test_anchor_is_idempotent_when_hash_matches(tmp_path):
     project = _make_project(tmp_path)

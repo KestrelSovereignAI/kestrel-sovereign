@@ -98,6 +98,7 @@ class RenderedSection:
     source: str
     render: Callable[[int], Optional[str]]
     is_failure: Optional[Callable[[str], bool]] = None
+    source_target: Optional[Callable[[], Optional[str]]] = None
 
 DEFAULT_MAX_BYTES_PER_FILE = 10_240      # 10 KB
 DEFAULT_MAX_TOTAL_BYTES = 51_200         # 50 KB
@@ -735,9 +736,12 @@ class BootstrapLoader:
                 self._resolved_paths[filename] = (
                     str(source_path) if source_path else section.source
                 )
-                self._resolved_targets[filename] = (
-                    realpath(source_path) if source_path else section.source
+                captured_target = (
+                    section.source_target()
+                    if section.source_target is not None
+                    else (realpath(source_path) if source_path else section.source)
                 )
+                self._resolved_targets[filename] = captured_target or f"unknown:{section.source}"
                 self._source_chars[filename] = len(content)
                 total_chars += len(content)
                 logger.info(

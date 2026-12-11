@@ -30,6 +30,7 @@ and sends that executor a work order instead of launching anything itself
 import asyncio
 import copy
 import logging
+from os.path import realpath
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone
 from enum import Enum
@@ -411,6 +412,7 @@ class StrategicMemoryFeature(Feature):
         super().__init__(agent)
         self._data: Dict[str, Any] = {}
         self._strategy_path: Optional[Path] = None
+        self._strategy_source_target: Optional[str] = None
         #: Digest of STRATEGY.yaml as this feature last loaded or wrote it;
         #: ``None`` while it has seen no file. A write goes ahead only while
         #: the file on disk still matches it (#2273).
@@ -478,6 +480,7 @@ class StrategicMemoryFeature(Feature):
                 self._strategy_path = Path(agent_data_dir) / self.STRATEGY_FILENAME
                 if self._strategy_path.exists():
                     raw = self._strategy_path.read_bytes()
+                    self._strategy_source_target = realpath(self._strategy_path)
                     if HAS_YAML:
                         self._data = _parse_strategy(raw, self._strategy_path)
                         self._disk_digest = _strategy_digest(raw)
@@ -1403,6 +1406,7 @@ class StrategicMemoryFeature(Feature):
             )
         self._data = data
         self._disk_digest = _strategy_digest(content.encode("utf-8"))
+        self._strategy_source_target = realpath(path)
         logger.info("Strategic memory saved")
         return _SaveOutcome(persisted=True)
 
@@ -1467,6 +1471,7 @@ class StrategicMemoryFeature(Feature):
             # rather than the stale copy the reload replaced.
             self._data = fresh
             self._disk_digest = digest
+            self._strategy_source_target = realpath(path)
         outcome.reloaded = True
         return outcome
 
@@ -1543,6 +1548,7 @@ class StrategicMemoryFeature(Feature):
             return _Reread.UNREADABLE
         self._data = fresh
         self._disk_digest = digest
+        self._strategy_source_target = realpath(path)
         return _Reread.REREAD
 
     def _persisted_result(

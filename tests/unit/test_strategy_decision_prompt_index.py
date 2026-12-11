@@ -1005,3 +1005,27 @@ async def test_a_booted_agents_prompt_carries_the_index_not_the_file(
             result = await save.recall_get(node_id, node_type="strategy_decision")
             assert result.status is ToolResultStatus.OK, (node_id, result.error)
             assert result.data["result"]["properties"]["text"] == full[node_id]
+
+
+@pytest.mark.asyncio
+async def test_rendered_index_keeps_source_of_cached_strategy(tmp_path):
+    _write_strategy(tmp_path, [_decision("Cached decision")])
+    alias = tmp_path / STRATEGY
+    first = tmp_path / "first.yaml"
+    second = tmp_path / "second.yaml"
+    alias.rename(first)
+    second.write_bytes(first.read_bytes())
+    alias.symlink_to(first)
+    async with governed_storage(str(tmp_path / "kestrel.db"), AGENT) as (storage, _raw):
+        agent = _agent(storage, tmp_path)
+        strategic, _save = await _features(agent)
+        assert strategic._strategy_source_target == str(first)
+        alias.unlink()
+        alias.symlink_to(second)
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path),
+            file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=(decision_index_section(agent),),
+        )
+        assert DECISION_INDEX_SECTION in loader.load()
+        assert loader._resolved_targets[DECISION_INDEX_SECTION] == str(first)

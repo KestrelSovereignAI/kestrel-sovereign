@@ -589,6 +589,40 @@ async def test_matching_legacy_receipt_does_not_invent_source_targets(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_legacy_bare_bootstrap_entry_cannot_be_reclassified_as_extra(
+    tmp_path, monkeypatch,
+):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    (root / "AGENTS.md").unlink()
+    monkeypatch.chdir(root)
+    bootstrap = OrderedDict([("TOOLS.md", "Original tools\n")])
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Ambiguous legacy", properties={},
+        ))
+        agent = _agent(storage, Path("."), bootstrap)
+        before = await anchor_doctrine_bundle(
+            agent, project_root=Path("."), bootstrap_files=bootstrap,
+        )
+        node = await storage.get_node(DID)
+        node.properties.pop("doctrine_bundle_input_roles")
+        node.properties["doctrine_bundle_files"] = [
+            str(Path(path).relative_to(root)) for path in before.files[:-1]
+        ] + ["TOOLS.md"]
+        node.properties["doctrine_anchored_paths"] = ["TOOLS.md"]
+        await storage.add_node(node)
+        (root / "AGENTS.md").write_text("New checkout guidance\n")
+        (root / "TOOLS.md").write_text("Original tools\n")
+        agent.context_builder._bootstrap_files = OrderedDict()
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "ambiguous bare checkout or bootstrap input" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
 async def test_reanchor_reports_source_change_after_write(tmp_path, monkeypatch):
     root = tmp_path / "checkout"
     _checkout(root)
@@ -721,11 +755,17 @@ async def test_reanchor_matches_relative_receipt_to_absolute_extra(tmp_path, mon
 
 
 @pytest.mark.asyncio
-async def test_reanchor_refuses_missing_extra_with_equivalent_path_spelling(tmp_path):
+@pytest.mark.parametrize("linked", [False, True])
+async def test_reanchor_refuses_missing_extra_with_equivalent_path_spelling(tmp_path, linked):
     root = tmp_path / "checkout"
     _checkout(root)
     extra = root / "EXTRA.md"
-    extra.write_text("Operator guidance\n")
+    if linked:
+        target = root / "target.md"
+        target.write_text("Operator guidance\n")
+        extra.symlink_to(target)
+    else:
+        extra.write_text("Operator guidance\n")
     async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
         await storage.add_node(GraphNode(
             node_id=DID, node_type="agent", label="Renamed path spelling",

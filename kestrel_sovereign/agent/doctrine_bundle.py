@@ -64,7 +64,7 @@ from dataclasses import field
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
-from os.path import realpath
+from os.path import normpath, realpath
 from typing import Any, List, Optional, Tuple
 
 from kestrel_sovereign.storage.privacy_wrapper import (
@@ -216,8 +216,9 @@ def compute_doctrine_bundle_hash(
         DoctrineBundleSnapshot with the hash, the ordered list of files
         that actually contributed, and total byte size.
     """
+    contents, targets = _read_anchored_files(anchored_files)
     return _hash_doctrine_contents(
-        _read_anchored_files(anchored_files), bootstrap_files
+        contents, bootstrap_files, source_targets=targets,
     )
 
 
@@ -244,8 +245,8 @@ def doctrine_input_roles(
             cursor += 1
     if cursor != len(checkout):
         raise DoctrineBundleError("Doctrine snapshot does not match resolved checkout inputs")
-    targets = snapshot.source_targets or [realpath(path) for path in checkout]
-    if len(targets) != len(checkout):
+    targets = snapshot.source_targets
+    if targets and len(targets) != len(checkout):
         raise DoctrineBundleError("Doctrine source targets do not match checkout inputs")
     sources = bootstrap_sources or {name: f"in-memory:{name}" for name in names}
     if set(sources) != set(names) or any(not sources[name] for name in names):
@@ -256,8 +257,8 @@ def doctrine_input_roles(
         "checkout_root": str(_absolute_doctrine_path(project_root)),
         "default_files": defaults,
         "extra_files": extras,
-        "source_targets": list(targets),
         "bootstrap_sources": [sources[name] for name in names],
+        **({"source_targets": list(targets)} if targets else {}),
     }
 
 
@@ -471,6 +472,11 @@ def compute_ratifiable_doctrine_bundle(
         if cursor >= len(checkout_list):
             break
         rel = Path(extra)
+        if previous_input_roles is None and len(Path(checkout_list[cursor]).parts) == 1:
+            raise DoctrineBundleError(
+                "Legacy doctrine receipt has an ambiguous bare checkout or "
+                "bootstrap input; establish provenance before ratification"
+            )
         expected = rel if rel.is_absolute() else (
             previous_root / rel if previous_root is not None else None
         )
@@ -562,6 +568,12 @@ def compute_ratifiable_doctrine_bundle(
                 target_offset = len(previous_input_roles["default_files"])
                 recorded_extra = any(
                     _recorded_path_matches_expected(recorded, expected_old)
+                    or normpath(str(_absolute_doctrine_path(expected_old))) == normpath(
+                        str(_absolute_doctrine_path(
+                            Path(recorded) if Path(recorded).is_absolute()
+                            else previous_root / recorded
+                        ))
+                    )
                     or realpath(expected_old) == (
                         prior_targets[target_offset + index]
                         if prior_targets is not None else realpath(
@@ -591,18 +603,10 @@ def compute_ratifiable_doctrine_bundle(
             raise DoctrineBundleError(
                 f"Doctrine file cannot be read: {path}: {exc}"
             ) from exc
-        target = realpath(path)
-        try:
-            target_stat = file_stat(target)
-        except OSError as exc:
+        target = _verified_doctrine_target(path, opened_identity)
+        if target is None:
             raise DoctrineBundleError(
-                f"Doctrine source target cannot be inspected: {path}: {exc}"
-            ) from exc
-        if opened_identity is None or opened_identity != (
-            target_stat.st_dev, target_stat.st_ino,
-        ):
-            raise DoctrineBundleError(
-                f"Doctrine source target changed while reading: {path}"
+                f"Doctrine source target could not be verified while reading: {path}"
             )
         if (
             position == 0
@@ -705,11 +709,15 @@ def validate_doctrine_injection_names(
             seen.add(name)
 
 
-def _read_anchored_files(paths: List[Path]) -> List[Tuple[Path, bytes]]:
-    contents = []
+def _read_anchored_files(
+    paths: List[Path],
+) -> Tuple[List[Tuple[Path, bytes]], List[str]]:
+    contents: List[Tuple[Path, bytes]] = []
+    targets: List[str] = []
+    targets_verified = True
     for path in paths:
         try:
-            content = path.read_bytes()
+            content, opened_identity = _read_doctrine_identity(path)
         except FileNotFoundError:
             logger.debug(f"Doctrine bundle: anchored file not found, skipping: {path}")
             continue
@@ -717,7 +725,12 @@ def _read_anchored_files(paths: List[Path]) -> List[Tuple[Path, bytes]]:
             logger.warning(f"Doctrine bundle: cannot read {path}: {e}")
             continue
         contents.append((path, content))
-    return contents
+        target = _verified_doctrine_target(path, opened_identity)
+        if target is not None:
+            targets.append(target)
+        else:
+            targets_verified = False
+    return contents, targets if targets_verified else []
 
 
 def _hash_doctrine_contents(
@@ -818,6 +831,20 @@ def _read_doctrine_identity(path: Path) -> Tuple[bytes, Optional[Tuple[int, int]
         return content, identity
 
 
+def _verified_doctrine_target(
+    path: Path, opened_identity: Optional[Tuple[int, int]],
+) -> Optional[str]:
+    """Return the target only when it still names the opened file."""
+    if opened_identity is None:
+        return None
+    target = realpath(path)
+    try:
+        info = file_stat(target)
+    except OSError:
+        return None
+    return target if opened_identity == (info.st_dev, info.st_ino) else None
+
+
 def compute_doctrine_bundle_for_receipt(
     *,
     project_root: Path,
@@ -850,6 +877,8 @@ def read_doctrine_bundle_for_receipt(
     """
     selections = []
     identity_available = True
+    literal_targets: List[str] = []
+    targets_verified = True
     for position, path in enumerate(paths):
         try:
             data, identity = _read_doctrine_identity(path)
@@ -862,8 +891,16 @@ def read_doctrine_bundle_for_receipt(
             continue
         selections.append((position, path, data, identity))
         identity_available = identity_available and identity is not None
+        target = _verified_doctrine_target(path, identity)
+        if target is not None:
+            literal_targets.append(target)
+        else:
+            targets_verified = False
     contents = [(path, data) for _, path, data, _ in selections]
-    literal = _hash_doctrine_contents(contents, bootstrap_files)
+    literal = _hash_doctrine_contents(
+        contents, bootstrap_files,
+        source_targets=literal_targets if targets_verified else [],
+    )
     if not anchored_hash or literal.hash == anchored_hash:
         return literal, contents
 

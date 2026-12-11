@@ -230,4 +230,8 @@ def decision_index_section(agent: Any) -> RenderedSection:
         source=StrategicMemoryFeature.STRATEGY_FILENAME,
         render=render,
         is_failure=lambda text: text.startswith("Decision index unavailable:"),
+        source_target=lambda: getattr(
+            agent.get_feature("StrategicMemoryFeature"),
+            "_strategy_source_target", None,
+        ),
     )
