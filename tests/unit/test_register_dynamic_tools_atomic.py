@@ -112,6 +112,28 @@ def _mount(agent, owner, tools, **kwargs):
     return bindings
 
 
+@pytest.mark.parametrize('changed', ['execute', 'func', 'contract'])
+def test_binding_rejects_in_place_tool_change(agent, changed):
+    tool = _Tool('selected')
+    tool.func = tool.execute
+    tool.input_schema = {'type': 'object', 'properties': {'query': {'type': 'string'}}}
+    binding, = _mount(agent, 'selected-owner', [tool])
+    assert binding.is_current
+
+    async def replacement(**arguments):
+        return {'success': True, 'result': arguments}
+
+    if changed == 'contract':
+        tool.input_schema['properties']['query']['type'] = 'integer'
+    else:
+        setattr(tool, changed, replacement)
+    _mount(agent, 'unrelated-owner', [_Tool('unrelated')])
+
+    assert agent._direct_tools[binding.name] is tool
+    with pytest.raises(ResourceConflict, match='registration expired'):
+        binding.require_current()
+
+
 @pytest.fixture
 def populated(agent):
     """A registry holding a pinned owner and a retained binding."""

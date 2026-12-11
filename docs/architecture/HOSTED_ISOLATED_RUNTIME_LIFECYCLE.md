@@ -171,7 +171,10 @@ by another replica while this process was idle reaches the new child.
 A child that advertises tools remains resident when Core cannot verify its
 launch revision. A verified child can retire and preserve its tool handles
 across an unchanged wake. A changed revision invalidates old selections before
-they can send a tool call to the replacement child.
+they can send a tool call to the replacement child. The revision covers existing
+Python bytecode and the directory from which a console script imports. Children
+with idle timeouts do not write new Python import caches, so a regular start
+does not change the measured installation.
 Configuration changes also wake an idle-retired child before staging so its
 negotiated transition validation and cleanup hooks cannot be bypassed. UI
 contributions parsed from the last successful initialize handshake remain

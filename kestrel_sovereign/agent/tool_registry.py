@@ -75,7 +75,7 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
                                        require_registered=False, for_binding=False,
                                        from_catalog=False, catalog_snapshots=None,
                                        catalog_resolver=None, permission_key=None,
-                                       confirm_catalog_selection=False):
+                                       confirm_catalog_selection=False, mounted_contract=None):
     """Retain the exposing Feature, mount owner, and wrapper's bound Feature.
 
     A plain mounted tool has no Feature, but its direct-tool entry and owner
@@ -116,6 +116,8 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
 
         return require_stable_selection
     originals = tuple(originals)
+    if direct_selected and mounted_contract is None:
+        mounted_contract = _tool_execution_contract(tool, concrete=True)
     require_catalog = (_capture_feature_catalog_tool(
         host, feature, tool, catalog_snapshots, catalog_resolver, confirm_catalog_selection)
         if from_catalog else None)
@@ -127,6 +129,7 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
             host._direct_tools.get(direct_name) is not tool
             or host._tool_to_feature.get(direct_name) != direct_owner
             or host._explored_features.get(direct_owner) is not direct_batch
+            or _tool_execution_contract(tool, concrete=True) != mounted_contract
         ):
             raise ResourceConflict("Original direct tool registration changed")
         if permission_key is not None and host._security_feature_name_for_tool(direct_name) != permission_key:
@@ -150,7 +153,7 @@ def _tool_implementation(tool, *, concrete):
     """Snapshot both the execution boundary and any separately bound delegate."""
     declared = getattr(tool, "func", None)
     return (
-        _callable_binding(tool.execute, tool, stable=concrete),
+        _callable_binding(getattr(tool, "execute", None), tool, stable=concrete),
         _callable_binding(declared, tool, stable=concrete) if declared is not None else None,
     )
 
@@ -280,6 +283,10 @@ def _tool_argument_contract(tool):
                             tool_argument_contract(tool)))
 
 
+def _tool_execution_contract(tool, *, concrete):
+    return _tool_implementation(tool, concrete=concrete), _tool_argument_contract(tool)
+
+
 def _mounted_tool_definition(schema, name):
     # A plugin may return the same cached definition on every read.
     definition = deepcopy(schema.to_openai_format())
@@ -302,7 +309,6 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalo
                                   confirm_catalog_selection):
     """Bind a catalog selection to its implementation and any mount of that tool."""
     name = tool.name
-    argument_contract = _tool_argument_contract(tool)
     feature_owners = (feature.name, feature.tool_name)
 
     def catalog_entry():
@@ -321,14 +327,13 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalo
     # implementations construct wrappers on demand, so compare their methods
     # while retaining the exact object for concrete catalogs.
     concrete = published is tool or (published is not None and second is published)
-    implementation = _tool_implementation(tool, concrete=concrete)
+    execution_contract = _tool_execution_contract(tool, concrete=concrete)
     wrapper_bindings = None if concrete else _wrapper_bindings(tool)
 
     def matches(candidate):
         return (candidate is not None and candidate.name == name
                 and (not concrete or candidate is tool)
-                and _tool_implementation(candidate, concrete=concrete) == implementation
-                and _tool_argument_contract(candidate) == argument_contract
+                and _tool_execution_contract(candidate, concrete=concrete) == execution_contract
                 and (wrapper_bindings is None or wrapper_bindings == _wrapper_bindings(candidate)))
 
     if confirm_catalog_selection and not matches(published):
@@ -922,8 +927,9 @@ class ToolRegistryMixin:
         omits it from model schemas. Exposure is not authorization. A synchronous
         ``on_registered(tool, binding)`` callback receives only tools retained
         after eviction, with their actual disambiguated names. Bindings expire
-        when this owner is registered again, unmounted, or evicted, even when
-        the same tool object is reused. Callbacks must not mutate the registry.
+        when this owner is registered again, unmounted, or evicted, or when
+        the tool's execution or argument contract changes in place. Callbacks
+        must not mutate the registry.
 
         A batch is mounted whole or not at all (#3923). If iterating ``tools``,
         reading a tool's ``name`` or ``schema``, or converting its schema
@@ -955,7 +961,8 @@ class ToolRegistryMixin:
             visible = getattr(schema, "model_visible", True) is not False
             claimed.add(name)
             actions = capture_native_actions(tool)
-            prepared.append((name, tool, tool_def, visible, actions))
+            contract = _tool_execution_contract(tool, concrete=True) if on_registered is not None else None
+            prepared.append((name, tool, tool_def, visible, actions, contract))
         previous = self._explored_features.get(owner)
         if feature is None:
             feature = _activating_mount_feature(self)
@@ -973,14 +980,14 @@ class ToolRegistryMixin:
         self._explored_features[owner] = registration
         if pin:
             self._pinned_features.add(owner)
-        for name, tool, tool_def, visible, _ in prepared:
+        for name, tool, tool_def, visible, _, _ in prepared:
             self._direct_tools[name] = tool
             if visible:
                 self._direct_tool_defs.append(tool_def)
             self._tool_to_feature[name] = owner
         bump_registry_generation(self)
         self._maybe_evict_direct_tools()
-        retained = [(name, tool, actions) for name, tool, _, _, actions in prepared
+        retained = [(name, tool, actions, contract) for name, tool, _, _, actions, contract in prepared
                     if self._direct_tools.get(name) is tool]
         registered = len(retained)
         logging.info(
@@ -988,14 +995,14 @@ class ToolRegistryMixin:
             f"tools for '{owner}'. Total: {len(self._direct_tools)}"
         )
         if on_registered is not None:
-            for name, tool, actions in retained:
+            for name, tool, actions, contract in retained:
                 permission_key = self._security_feature_name_for_tool(name, publishing_feature=feature)
                 on_registered(tool, _GovernedToolBinding(
                     self, name, owner, registration, tool,
                     permission_key,
                     validate_feature_registration=_capture_tool_feature_registration(
                         self, tool, tool_name=name,
-                        for_binding=True, permission_key=permission_key),
+                        for_binding=True, permission_key=permission_key, mounted_contract=contract),
                     native_actions=actions, registration_id=registration_id,
                 ))
         return registered

@@ -9217,6 +9217,7 @@ class ProxyFeature(Feature):
             self._published_catalog_context = replace(self._published_catalog_context,
                 config_digest=self._tool_catalog_config_digest(self._host_config))
         self._register_channel_bridge()
+        self._start_idle_monitor()
 
     async def _start_detached_client(
         self, config: Optional[Dict[str, Any]] = None
@@ -15051,6 +15052,10 @@ class ProxyFeature(Feature):
                 feature_distribution=self.runtime.distribution,
             ),
         }
+        if self._idle_timeout_seconds is not None:
+            # Keep the measured executable inventory stable across starts.
+            # An existing bytecode file can still be imported and is measured.
+            kwargs['env']['PYTHONDONTWRITEBYTECODE'] = '1'
         kwargs = {key: value for key, value in kwargs.items() if value is not None}
 
         try:
@@ -15627,12 +15632,10 @@ class ProxyFeature(Feature):
                     self._prepare_runtime_workspace()
                     self._venv_path, self._bin_path = self.resolve_runtime_paths()
                     if self._bin_path is None:
-                        catalog_context = self._published_catalog_context
-                        if not self._is_reclaimed_catalog(catalog_context):
-                            self._published_catalog_context = None
                         await self._ensure_venv_without_blocking_event_loop()
-                        if self._last_cache_hit is True:
-                            self._published_catalog_context = catalog_context
+                        if (self._last_cache_hit is not True
+                                and not self._is_reclaimed_catalog(self._published_catalog_context)):
+                            self._published_catalog_context = None
                     # A newly constructed child must read the current durable
                     # generation. Another replica may have changed config while
                     # this process was idle; the memoized prior child config is
@@ -15730,7 +15733,12 @@ class ProxyFeature(Feature):
     def _installed_service_revision(self, venv_path: Path, target: _IsolatedServiceTarget,
                                     executable: Path) -> bytes | None:
         """Read the files reachable from the venv without importing plugin code."""
-        venv = venv_path.resolve()
+        def realpath(path):
+            # strict realpath reports symlink loops as OSError on all of our
+            # supported Python versions.
+            return Path(os.path.realpath(path, strict=True))
+
+        venv = realpath(venv_path)
         interpreter_config = (venv / 'pyvenv.cfg').read_text(encoding='utf-8')
         system_site = [value.strip().lower() for key, _, value in
                        (line.partition('=') for line in interpreter_config.splitlines())
@@ -15751,14 +15759,14 @@ class ProxyFeature(Feature):
         distribution, = distributions
         if not distribution.read_text('RECORD'):
             return None
-        files = {file.locate().resolve() for file in distribution.files or () if file.suffix != '.pyc'}
+        files = {realpath(file.locate()) for file in distribution.files or ()}
         if not all(path.is_relative_to(venv) and path.is_file() for path in files):
             return None
 
         module = target.module
         if module is None:
             entries = distribution.entry_points.select(group='console_scripts', name=target.console_executable)
-            if len(entries) != 1 or executable.resolve() not in files:
+            if len(entries) != 1 or realpath(executable) not in files:
                 return None
             entry, = entries
             try:
@@ -15777,7 +15785,7 @@ class ProxyFeature(Feature):
                 parent_sources.append(initializer)
         package_source = package / leaf / '__init__.py'
         source = package_source if package_source.is_file() else package / f'{leaf}.py'
-        if not all(path.resolve() in files for path in (*parent_sources, source)):
+        if not all(realpath(path) in files for path in (*parent_sources, source)):
             return None
 
         def digest(path: Path) -> str:
@@ -15800,16 +15808,16 @@ class ProxyFeature(Feature):
                 if not isinstance(directory, dict) or directory.get('editable') is True:
                     return None
             installed_records.append((name, version, hashlib.sha256(record.encode()).hexdigest()))
-            files.update(file.locate().resolve() for file in installed.files or () if file.suffix != '.pyc')
+            files.update(realpath(file.locate()) for file in installed.files or ())
         for startup in site_packages.glob('*.pth'):
-            files.add(startup.resolve())
+            files.add(realpath(startup))
             for raw_line in startup.read_text(encoding='utf-8-sig').splitlines():
                 line = raw_line.strip()
                 if not line or line.startswith('#'):
                     continue
                 if startup.name == '_virtualenv.pth' and line == 'import _virtualenv':
-                    files.add((site_packages / '_virtualenv.py').resolve())
-                elif (site_packages / line).resolve() != site_packages.resolve():
+                    files.add(realpath(site_packages / '_virtualenv.py'))
+                elif realpath(site_packages / line) != site_packages:
                     # An extra import root or executable .pth directive can
                     # load code outside the installed distribution inventory.
                     return None
@@ -15817,20 +15825,27 @@ class ProxyFeature(Feature):
         def raise_walk_error(error: OSError) -> NoReturn:
             raise error
 
-        # Python can import files that aren't listed in a distribution's
-        # RECORD. Generated bytecode caches aren't part of the installation.
-        if site_packages.resolve() != site_packages:
-            return None
-        for directory, subdirectories, filenames in os.walk(site_packages, onerror=raise_walk_error):
-            if '__pycache__' in subdirectories:
-                subdirectories.remove('__pycache__')
-            root = Path(directory)
-            if any((root / name).is_symlink() for name in (*subdirectories, *filenames, '__pycache__')):
+        # Python can execute unrecorded source, extensions, and bytecode.
+        # A Python console script also imports from its own directory.
+        python = _venv_python(venv)
+        bin_dir = _venv_bin_dir(venv)
+        import_roots = (site_packages,) if target.is_callable else (site_packages, bin_dir)
+        for import_root in import_roots:
+            if realpath(import_root) != import_root:
                 return None
-            files.update(root / name for name in filenames)
+            for directory, subdirectories, filenames in os.walk(import_root, onerror=raise_walk_error):
+                root = Path(directory)
+                if any((root / name).is_symlink() for name in subdirectories):
+                    return None
+                for name in filenames:
+                    path = root / name
+                    if path.is_symlink():
+                        if root != bin_dir or not path.samefile(python):
+                            return None
+                    else:
+                        files.add(path)
         if not all(path.is_relative_to(venv) and path.is_file() for path in files):
             return None
-        python = _venv_python(venv)
         evidence = (target.raw, digest(executable), digest(python), interpreter_config, sorted(installed_records),
                     [(str(path.relative_to(venv)), digest(path)) for path in sorted(files)])
         return hashlib.sha256(json.dumps(evidence).encode()).digest()

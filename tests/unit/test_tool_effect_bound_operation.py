@@ -1219,7 +1219,18 @@ async def response_loss_dispatch(bound_operation, monkeypatch):
         await original(**arguments)
         raise failure
 
-    monkeypatch.setattr(binding.tool, 'execute', lose_response)
+    def mount_implementation(execute):
+        nonlocal binding
+        tool = binding.tool
+        mount_owner = binding.owner
+        owner.unregister_dynamic_tools(mount_owner)
+        monkeypatch.setattr(tool, 'execute', execute)
+        mounted = []
+        owner.register_dynamic_tools(mount_owner, [tool],
+            on_registered=lambda _tool, new_binding: mounted.append(new_binding))
+        binding, = mounted
+
+    mount_implementation(lose_response)
 
     @governed
     async def chat(agent, user_input, *, invocation_id=None):
@@ -1236,7 +1247,7 @@ async def response_loss_dispatch(bound_operation, monkeypatch):
                 session_id='unknown-native-audit', operation_id=intent)
         return await binding.invoke({'marker': 'once'}, session_id='unknown-native-audit', operation_id=intent)
 
-    return owner, binding, witness, failure, original, invoke
+    return owner, witness, failure, original, invoke, mount_implementation
 
 
 @pytest.mark.parametrize('lane', ['chat', 'named', 'bound'])
@@ -1244,7 +1255,7 @@ async def test_unknown_effect_keeps_one_required_dispatch_row_without_replay(res
     from kestrel_sdk.resources import ResourceOutcomeUnknown
     from kestrel_sovereign.execution_custody import execution_evidence_carriers
 
-    owner, _binding, witness, failure, _original, invoke = response_loss_dispatch
+    owner, witness, failure, _original, invoke, _mount_implementation = response_loss_dispatch
     with caller_context_scope(CallerContext.sovereign()):
         with pytest.raises(ResourceOutcomeUnknown) as caught:
             await invoke(lane)
@@ -1273,7 +1284,7 @@ async def test_dispatch_audit_failure_preserves_original_receipts_without_anothe
         ExecutionCommitOutcomeError, execution_commit_outcome, execution_evidence_carriers,
     )
 
-    owner, binding, witness, body_error, original, invoke = response_loss_dispatch
+    owner, witness, body_error, original, invoke, mount_implementation = response_loss_dispatch
     database = owner.tool_effect_store.database
     if failure_mode == 'refused':
         await database.execute("CREATE TRIGGER refuse_dispatch_audit BEFORE INSERT ON a2a_tool_dispatches BEGIN SELECT RAISE(ABORT, 'owned audit insertion refusal'); END")
@@ -1285,9 +1296,9 @@ async def test_dispatch_audit_failure_preserves_original_receipts_without_anothe
                 result = await original(**arguments)
                 return DeferredToolResult(result, publish=lambda: publications.append('published') or [])
 
-            monkeypatch.setattr(binding.tool, 'execute', completed_deferred)
+            mount_implementation(completed_deferred)
         else:
-            monkeypatch.setattr(binding.tool, 'execute', original)
+            mount_implementation(original)
     publications = []
     write = owner.observability_store.log_tool_dispatch
     audit_errors = []
@@ -1530,8 +1541,8 @@ async def test_original_required_audit_joins_before_repeated_cancellation_retire
     from kestrel_sdk.resources import ResourceOutcomeUnknown
     from kestrel_sovereign.execution_custody import execution_evidence_carriers
 
-    owner, binding, witness, _, original, invoke = response_loss_dispatch
-    monkeypatch.setattr(binding.tool, 'execute', original)
+    owner, witness, _, original, invoke, mount_implementation = response_loss_dispatch
+    mount_implementation(original)
     entered, release = asyncio.Event(), asyncio.Event()
     writes = []
     write = owner.observability_store.log_tool_dispatch
