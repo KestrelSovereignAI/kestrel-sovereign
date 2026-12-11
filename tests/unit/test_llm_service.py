@@ -315,6 +315,46 @@ async def test_generation_uses_the_budgeted_plan_model(llm_service, entrypoint, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("plan_accepts_images", [True, False])
+async def test_automatic_plan_vision_uses_live_model_modalities(llm_service, plan_accepts_images):
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
+    adapter = CodexAdapter()
+    adapter.get_response = AsyncMock(return_value=_finished(LLMResponse(content="seen")))
+    model = "live-plan-model"
+
+    async def request(method, _params, *, timeout):
+        if method == "model/list":
+            return {"data": [{"model": model, "isDefault": True,
+                "inputModalities": ["text", "image"] if plan_accepts_images else ["text"],
+            }]}
+        assert method == "config/read"
+        return {"config": {}}
+
+    adapter._client = SimpleNamespace(ensure_started=AsyncMock(), request=request, aclose=AsyncMock())
+    llm_service.providers = [{
+        **llm_service.providers[0], "name": "openai:plan", "route": "plan",
+        "model": "auto", "adapter": adapter, "client": None,
+        "capabilities": {"supports_vision": True},
+    }]
+    llm_service._track_model_usage = AsyncMock()
+    arguments = {
+        "messages": [{"role": "user", "content": "describe the image"}], "images": [b"test image"],
+        "model_override": "openai:plan/auto",
+    }
+    if not plan_accepts_images:
+        with pytest.raises(LLMServiceError, match="cannot transport this visual observation"):
+            await llm_service.generate_with_messages(**arguments)
+        adapter.get_response.assert_not_awaited()
+        return
+
+    assert await llm_service.generate_with_messages(**arguments) == "seen"
+    sent = adapter.get_response.await_args.kwargs
+    assert sent["model"] == model
+    assert any(part.get("type") == "image_url" for part in sent["messages"][-1]["content"])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("entrypoint", ["generate_with_messages", "get_response"])
 async def test_codex_refusal_does_not_replay_a_completed_inline_tool(llm_service, entrypoint):
     from kestrel_sovereign.llm.codex_app_server import CodexProtocolRefusal

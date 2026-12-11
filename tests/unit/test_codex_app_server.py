@@ -520,7 +520,9 @@ class TestServerRequestHandlerRegistration:
 
         monkeypatch.setattr("kestrel_sovereign.llm.codex_app_server._MAX_DORMANT_PROTOCOL_REFUSALS", 1)
         client = self._client()
-        client._proc = SimpleNamespace(stdout=object(), wait=AsyncMock(return_value=0))
+        client._proc = SimpleNamespace(
+            stdout=SimpleNamespace(read=AsyncMock(return_value=b"")), wait=AsyncMock(return_value=0),
+        )
         sink = client.open_turn_sink("active")
         entered, release = asyncio.Event(), asyncio.Event()
         finished = []
@@ -556,6 +558,39 @@ class TestServerRequestHandlerRegistration:
             await client.ensure_started()
         await client.aclose()
         assert client._proc is None
+
+    @pytest.mark.asyncio
+    async def test_protocol_refusal_drains_stdout_while_reaping_a_writing_process(self, monkeypatch):
+        import asyncio
+        import sys
+
+        monkeypatch.setattr("kestrel_sovereign.llm.codex_app_server._MAX_DORMANT_PROTOCOL_REFUSALS", 1)
+        script = """
+import json
+import sys
+for thread_id in ('first', 'overflow'):
+    print(json.dumps({'method': 'item/started', 'params': {
+        'threadId': thread_id, 'item': {'type': 'unreviewed'},
+    }}), flush=True)
+sys.stdout.buffer.write(b'x' * (512 * 1024))
+sys.stdout.buffer.flush()
+"""
+        process = await asyncio.create_subprocess_exec(sys.executable, "-c", script, stdout=asyncio.subprocess.PIPE)
+        client = self._client()
+        client._proc = process
+        reader = asyncio.create_task(client._read_loop())
+        try:
+            await asyncio.wait_for(asyncio.shield(reader), 4)
+        finally:
+            if process.returncode is None:
+                process.kill()
+            if not reader.done():
+                # Unblock teardown if the reader is still waiting on the
+                # filled pipe, including when this regression fails.
+                await process.stdout.read()
+                await asyncio.wait_for(reader, 4)
+        assert client._proc is None
+        assert process.returncode is not None
 
     @pytest.mark.asyncio
     async def test_unknown_request_is_latched_before_completion_and_audit(self, monkeypatch):

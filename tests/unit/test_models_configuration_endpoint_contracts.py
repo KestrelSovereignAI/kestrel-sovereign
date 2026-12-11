@@ -673,6 +673,25 @@ def test_set_model_endpoint_rechecks_a_vendor_wide_pin_known_only_to_plan():
         _restore_app(app, original)
 
 
+def test_auto_plan_pin_needs_no_live_account_for_a_no_op():
+    from kestrel_sovereign.llm.codex_app_server import CodexChatGPTAccountRequired
+    from tests.utils.process_local_llm_service import process_local_service
+
+    service = process_local_service([{"name": "openai:plan", "vendor": "openai", "route": "plan", "model": "auto"}])
+    service.discover_models_for_route = AsyncMock(side_effect=CodexChatGPTAccountRequired("signed out"))
+    service._mandate_preference = {"model": "previous-pin", "vendor": "openai", "route": "plan"}
+    app, original = _prepare_app(MagicMock(llm_service=service))
+    try:
+        with patch.dict("os.environ", {"KESTREL_API_KEY": "test-key"}):
+            with TestClient(app) as client:
+                response = client.post("/api/model/set", json={"model": "openai:plan/auto"}, headers=_api_headers())
+        assert response.status_code == 200
+        assert response.json()["full_model"] == "openai:plan/previous-pin"
+        service.discover_models_for_route.assert_not_awaited()
+    finally:
+        _restore_app(app, original)
+
+
 def test_embedding_settings_endpoints_round_trip_and_expose_dims():
     """#2263 — GET reports the resolved embedding state (incl. dim fields);
     POST sets/clears the embedding_route and echoes the updated settings."""

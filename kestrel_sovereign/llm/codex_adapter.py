@@ -3839,6 +3839,30 @@ class CodexAdapter(LLMAdapter):
             return []
         return self._visible_codex_models() if membership else []
 
+    async def prepare_image_model(self, model: str, cancel_token: Optional[CancelToken]) -> str:
+        """Resolve Plan's model before the caller checks vision or attaches images."""
+        app = self._app_server()
+        catalog = await self._load_live_codex_models(app, cancel_token)
+        try:
+            settings = await self._resolve_codex_turn_settings(app, model, catalog)
+            self._publish_codex_models(catalog)
+        except (Exception, asyncio.CancelledError):
+            self.invalidate_model_catalog()
+            raise
+        if not settings.selected_model:
+            raise CodexAppServerError("No live openai:plan model could be resolved for this image turn.")
+        return settings.selected_model
+
+    def current_model_supports_vision(self, model: str) -> bool:
+        if model not in (self.live_model_membership() or ()):
+            return False
+        return any(
+            (row.get("model") or row.get("id")) == model
+            and isinstance(row.get("inputModalities"), list)
+            and "image" in row["inputModalities"]
+            for row in self._live_model_rows
+        )
+
     def invalidate_model_catalog(self) -> None:
         """Discard the use of a snapshot whose discovery failed admission."""
         self._model_catalog_invalidated = True

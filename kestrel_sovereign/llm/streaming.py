@@ -92,6 +92,7 @@ from kestrel_sovereign.execution_custody import (
     is_tool_execution_terminal_error,
     ExecutionAuthorityError, bind_execution_custody_snapshot,
     current_execution_custody, require_execution_work,
+    require_native_execution_admission,
     bind_execution_cleanup, execution_work_stream, is_execution_control_error,
     execution_terminal_error,
     owned_execution_stream as _owned_stream,
@@ -794,7 +795,9 @@ class StreamingMixin:
         # A concrete vendor(:route) prefix on the override is what triggers
         # override-precedence in resolve_provider_routing.
         override_has_prefix = bool(
-            model_override and ("/" in model_override or ":" in model_override)
+            model_override and (
+                "/" in model_override or ":" in model_override or self._match_selector(available, model_override)
+            )
         )
 
         # --- 1. model_override branch (override precedence) ---
@@ -2133,6 +2136,20 @@ class StreamingMixin:
                 return bool(getattr(info, "supports_vision", False))
         return None
 
+    async def _prepare_image_model(
+        self, adapter, model, images, provider_name, path, *, force_local_only, cancel_token,
+    ) -> str:
+        if images and isinstance(adapter, CodexAdapter):
+            await require_native_execution_admission(self)
+            self._guard_stream_dispatch(provider_name, model, path=path, force_local_only=force_local_only)
+            return await adapter.prepare_image_model(model, cancel_token)
+        return model
+
+    def _route_model_supports_vision(self, adapter: Any, provider_name: str, model: str) -> Optional[bool]:
+        if isinstance(adapter, CodexAdapter):
+            return adapter.current_model_supports_vision(model)
+        return self._discovered_model_supports_vision(provider_name, model)
+
     def _turn_can_see_images(self, adapter: Any, provider_name: str, model: str) -> bool:
         """Whether this concrete provider+model can accept image input.
 
@@ -2140,7 +2157,7 @@ class StreamingMixin:
         fall back to the adapter-family capability (the conservative default
         for models discovery hasn't catalogued).
         """
-        model_vision = self._discovered_model_supports_vision(provider_name, model)
+        model_vision = self._route_model_supports_vision(adapter, provider_name, model)
         if model_vision is not None:
             return model_vision
         return self._adapter_supports_vision(adapter)
@@ -2359,6 +2376,10 @@ class StreamingMixin:
                 )
                 provider_name = provider["name"]
 
+                model = await self._prepare_image_model(
+                    adapter, model, images, provider_name, "stream_with_tool_detection",
+                    force_local_only=force_local_only, cancel_token=cancel_token,
+                )
                 logger.info(f"Attempting streaming with tools from {provider_name} with {model}")
 
                 # Fold this turn's eager images into the last user message in

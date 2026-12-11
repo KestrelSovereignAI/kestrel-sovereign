@@ -2659,6 +2659,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         self, model: str, vendor: Optional[str], route: Optional[str],
     ) -> None:
         """Authorize and refresh a pin which relies on Plan membership."""
+        if model == "auto":
+            return
         plan_routes = self._filter_providers_by_selector(self.providers, "openai:plan")
         if not plan_routes:
             return
@@ -3312,7 +3314,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             self._admit_call_override(model_override)
             left, separator, model_name = model_override.partition("/")
             override_selection = self._call_override_selection(model_override)
-            if separator or (override_selection and override_selection["route"]):
+            if separator or override_selection:
                 target_model = model_name or None
                 matching = self._filter_providers_by_selector(providers_to_use, left)
                 if matching:
@@ -6839,7 +6841,7 @@ No other text or formatting.
         image_mode = (capabilities or {}).get("vision_input_mode", adapter_mode)
         if (capabilities is not None and capabilities.get("supports_vision") is not True
                 or image_mode not in {"openai_image_url", "anthropic_content_block", "gemini_inline_data", "ollama_images"}
-                or self._discovered_model_supports_vision(provider_name, model) is not True
+                or self._route_model_supports_vision(adapter, provider_name, model) is not True
                 or not callable(getattr(adapter, "attach_images_to_last_user_message", None))):
             raise LLMServiceError("selected route cannot transport this visual observation")
         return self._apply_eager_vision(adapter, messages, images, provider_name, model)
@@ -7151,6 +7153,10 @@ No other text or formatting.
                 # on, instead of sending the literal "auto" to the route.
                 model = self._resolve_concrete_model(
                     target_model, provider, budgeted_plan_model=invocation_context.budgeted_plan_model,
+                )
+                model = await self._prepare_image_model(
+                    provider["adapter"], model, images, provider["name"], "generate_with_messages",
+                    force_local_only=force_local_only, cancel_token=cancel_token,
                 )
                 logger.info(f"Attempting provider: {provider['name']} with model: {model}")
                 response = await self._run_provider_attempt(

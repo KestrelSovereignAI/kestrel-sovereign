@@ -1217,6 +1217,11 @@ class CodexAppServerClient:
         if frame and not discarding_oversized_frame:
             yield bytes(frame)
 
+    @staticmethod
+    async def _discard_stdout(stdout: asyncio.StreamReader) -> None:
+        while await stdout.read(CODEX_APP_SERVER_READ_CHUNK_BYTES):
+            pass
+
     async def _read_loop(self) -> None:
         assert self._proc and self._proc.stdout
         proc = self._proc
@@ -1277,6 +1282,12 @@ class CodexAppServerClient:
             # No old default/turn handler may survive into a replacement
             # process. Keep restart fenced until physical request retirement.
             self._retiring = True
+            # The parser is finished, but the process can still fill its pipe
+            # while callbacks settle. Drain bytes without dispatching frames.
+            stdout_drain = (
+                asyncio.create_task(self._discard_stdout(proc.stdout))
+                if self._protocol_retirement else None
+            )
             request_error: BaseException | None = None
             try:
                 await self._join_server_requests()
@@ -1289,21 +1300,26 @@ class CodexAppServerClient:
             # normally vs crashed. Critical for diagnosing
             # CodexAppServerConnectionClosed reports (#1399).
             rc_value: Any = "?"
-            if proc is not None:
-                try:
-                    rc_value = await asyncio.wait_for(
-                        proc.wait(), timeout=1.0
-                    )
-                except asyncio.TimeoutError:
-                    # EOF is not proof the native process is retired. A peer
-                    # can close stdout while still owning a live stdin worker.
+            try:
+                if proc is not None:
                     try:
-                        proc.kill()
+                        rc_value = await asyncio.wait_for(proc.wait(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        # EOF can precede retirement of the native worker.
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                        rc_value = await proc.wait()
                     except ProcessLookupError:
-                        pass
-                    rc_value = await proc.wait()
-                except ProcessLookupError:
-                    rc_value = proc.returncode
+                        rc_value = proc.returncode
+            finally:
+                if stdout_drain is not None:
+                    if not stdout_drain.done():
+                        stdout_drain.cancel()
+                    drain_outcome = await await_owned_task(stdout_drain)
+                    if drain_outcome.error is not None and not isinstance(drain_outcome.error, asyncio.CancelledError):
+                        request_error = execution_terminal_error(request_error, drain_outcome.error)
             # Diagnostic tail goes to server logs only (#1412). Mirrors
             # the leak boundary established for the idle-timeout path in
             # #1410: ``CodexAppServerConnectionClosed`` propagates to

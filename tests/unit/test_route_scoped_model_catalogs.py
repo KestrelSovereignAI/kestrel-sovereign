@@ -299,7 +299,7 @@ async def test_disabled_service_does_not_prepare_a_plan_turn():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("override", [None, "openai:plan", "openai:plan/auto"])
+@pytest.mark.parametrize("override", [None, "openai", "openai:plan", "openai:plan/auto"])
 async def test_plan_auto_exposes_live_model_for_budgeting_without_pinning_it(tmp_path, monkeypatch, override):
     from kestrel_sovereign.agent.context_manager import ContextManager, ContextResult
     from kestrel_sovereign.agent import token_counter
