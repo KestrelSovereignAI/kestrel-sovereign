@@ -189,9 +189,9 @@ async def canonical_subagent(bound_operation, request):
 def mount_unrelated_direct_tool(host, feature, owner):
     from kestrel_sovereign.agent.tool_allowlist import registry_generation
 
-    direct_tools = tuple(host._direct_tools.values())
-    assert direct_tools, 'The unrelated mount needs an existing direct tool'
-    selected = direct_tools[0]
+    selected = host._direct_tools.get('owned_effect')
+    assert selected is not None, 'The unrelated mount needs its original direct tool'
+    assert host._tool_to_feature.get('owned_effect') == 'mcp:owned-operation'
     assert getattr(selected, 'feature', None) is not feature
     assert selected.name not in {feature.tool_name, *(tool.name for tool in feature.get_tools())}
     generation = registry_generation(host)
@@ -264,7 +264,7 @@ async def test_unrelated_mount_during_text_completion_keeps_canonical_dispatch(
 
 
 @pytest.mark.parametrize('lane', ['chat', 'named'])
-@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'foreign-owner'])
+@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'foreign-owner', 'reactivated'])
 async def test_canonical_subagent_revalidates_original_permission_registration(
     canonical_subagent, native_tool_effect_agent, lane, change,
 ):
@@ -287,6 +287,8 @@ async def test_canonical_subagent_revalidates_original_permission_registration(
                 feature.enabled = False
             elif change == 'foreign-owner':
                 feature.agent = foreign
+            elif change == 'reactivated':
+                feature._kestrel_activation_token = object()
             return HookOutput.allow()
 
     policy = ReplaceAfterPermission()
@@ -354,7 +356,7 @@ async def test_uncertain_canonical_leaf_retains_audit_checkpoint_and_replay_fenc
 
 
 @pytest.mark.parametrize('inline', [False, True], ids=['loop', 'owned-reader'])
-@pytest.mark.parametrize('change', ['feature', 'method', 'disabled'])
+@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'reactivated'])
 async def test_canonical_loop_keeps_the_original_registration_at_its_leaf(canonical_subagent, inline, change):
     host, feature, witness, model, _, _, invoke = canonical_subagent
     replacement = type(feature)(host)
@@ -365,6 +367,8 @@ async def test_canonical_loop_keeps_the_original_registration_at_its_leaf(canoni
             feature.execute_as_subagent = replacement.execute_as_subagent
         elif change == 'disabled':
             feature.enabled = False
+        elif change == 'reactivated':
+            feature._kestrel_activation_token = object()
     model.before_tool = change_before_leaf
     model.inline = inline
     await invoke('chat')
@@ -481,7 +485,7 @@ async def test_registration_refusal_stops_the_original_loop_without_continuation
 
 
 @pytest.mark.parametrize('lane', ['chat', 'named'])
-@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'foreign-owner'])
+@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'foreign-owner', 'reactivated'])
 async def test_text_only_completion_cannot_promote_a_withdrawn_original_feature(
     canonical_subagent, native_tool_effect_agent, lane, change,
 ):
@@ -497,6 +501,8 @@ async def test_text_only_completion_cannot_promote_a_withdrawn_original_feature(
             feature.enabled = False
         elif change == 'foreign-owner':
             feature.agent = foreign
+        elif change == 'reactivated':
+            feature._kestrel_activation_token = object()
     model.before_tool = withdraw_during_response
     model.text_only = True
     if lane == 'named':
