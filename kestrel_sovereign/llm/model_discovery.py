@@ -544,14 +544,22 @@ class ModelDiscoveryMixin:
         include_scoped_routes = (
             include_scoped_routes and not needs_openai_vendor_catalog
             and (providers is None or "openai" in providers)
-            and category in (None, ModelCategory.CHAT)
         )
+        fetch_scoped_routes = include_scoped_routes and category in (None, ModelCategory.CHAT)
+
+        def visible_models(vendor_models: list[ModelInfo]) -> list[ModelInfo]:
+            return self._filter_models(
+                self._models_for_configured_routes(vendor_models, include_scoped_routes),
+                featured_only=featured_only,
+                category=category,
+                providers=providers,
+            )
 
         if use_cache:
             async def _return_cached(snapshot: ModelCatalogSnapshot) -> List[ModelInfo]:
                 logger.debug("Using shared model cache")
                 cached_models = list(snapshot.models)
-                if include_scoped_routes:
+                if fetch_scoped_routes:
                     await self._build_route_catalogs(only_missing=True)
                 # Resolve THIS instance's ``model="auto"`` routes against the
                 # cached models before returning. A route registered after the
@@ -592,12 +600,7 @@ class ModelDiscoveryMixin:
                 # healthy earlier snapshot cannot outlive its newly known
                 # control, even when there are no availability amendments.
                 shared_cache.snapshot()
-                return self._filter_models(
-                    self._models_for_configured_routes(cached_models, include_scoped_routes),
-                    featured_only=featured_only,
-                    category=category,
-                    providers=providers,
-                )
+                return visible_models(cached_models)
 
             cached = shared_cache.fresh_snapshot()
             if cached is not None and self._has_vendor_coverage(shared_cache, cached, discovery_vendors):
@@ -617,19 +620,18 @@ class ModelDiscoveryMixin:
                 stale_snapshot = shared_cache.snapshot()
                 if stale_snapshot is not None and self._has_vendor_coverage(shared_cache, stale_snapshot, discovery_vendors):
                     self._resolve_auto_providers(stale)
-                # Scoped catalog RPCs stay on the requesting account's service.
-                # Explicit route requests and fresh chat listings can refresh them.
+                visible = visible_models(stale)
+                if fetch_scoped_routes and not visible:
+                    # A cold Plan-only list may have no eligible cached rows.
+                    # Resolve its catalog once before returning an empty picker.
+                    await self._build_route_catalogs(only_missing=True)
+                    visible = visible_models(stale)
                 shared_cache.refresh_in_background(
                     lambda: self.discover_all_models(
                         use_cache=False, include_scoped_routes=False,
                     )
                 )
-                return self._filter_models(
-                    self._models_for_configured_routes(stale, include_scoped_routes),
-                    featured_only=featured_only,
-                    category=category,
-                    providers=providers,
-                )
+                return visible
 
         logger.info("Discovering models per vendor...")
         all_models: List[ModelInfo] = []
@@ -731,7 +733,7 @@ class ModelDiscoveryMixin:
         register_discovered_limits(all_models)
 
         # Scoped model sets and outcomes belong to this service.
-        if include_scoped_routes:
+        if fetch_scoped_routes:
             await self._build_route_catalogs()
 
         # Auto-resolve providers with model="auto" to the first discovered chat model
@@ -799,12 +801,7 @@ class ModelDiscoveryMixin:
 
         logger.info(f"Discovered {len(all_models)} models total")
 
-        return self._filter_models(
-            self._models_for_configured_routes(all_models, include_scoped_routes),
-            featured_only=featured_only,
-            category=category,
-            providers=providers
-        )
+        return visible_models(all_models)
 
     def _models_for_configured_routes(
         self, vendor_models: list[ModelInfo], include_scoped_routes: bool,
