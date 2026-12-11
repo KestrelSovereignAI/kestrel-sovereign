@@ -17,6 +17,7 @@ Features:
 """
 
 import logging
+from os.path import realpath
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -207,6 +208,7 @@ class BootstrapLoader:
         self._cache: OrderedDict[str, str] = OrderedDict()
         # Track resolved paths for reporting
         self._resolved_paths: Dict[str, str] = {}
+        self._resolved_targets: Dict[str, str] = {}
         # Track files that were included in the prompt only partially.
         # Value is the number of source characters omitted after all
         # per-file and total-budget truncation has been applied.
@@ -287,6 +289,7 @@ class BootstrapLoader:
         self._loaded = False
         self._cache.clear()
         self._resolved_paths.clear()
+        self._resolved_targets.clear()
         self._truncated_chars.clear()
         self._source_chars.clear()
         self._sections_skipped.clear()
@@ -314,9 +317,11 @@ class BootstrapLoader:
         if content is None:
             cache.pop(filename, None)
             self._resolved_paths.pop(filename, None)
+            self._resolved_targets.pop(filename, None)
         else:
             cache[filename] = content
             self._resolved_paths[filename] = source or f"in-memory:{filename}"
+            self._resolved_targets[filename] = source or f"in-memory:{filename}"
             self._load_failures.discard(filename)
 
     def list_files(self) -> List[Dict[str, Any]]:
@@ -434,6 +439,7 @@ class BootstrapLoader:
         self._declared_file_order.remove(filename)
         self._cache.pop(filename, None)
         self._resolved_paths.pop(filename, None)
+        self._resolved_targets.pop(filename, None)
         self._truncated_chars.pop(filename, None)
         self._source_chars.pop(filename, None)
         self._sections_skipped.pop(filename, None)
@@ -657,6 +663,7 @@ class BootstrapLoader:
                 self._insert_in_declared_order(filename)
         self._cache.clear()
         self._resolved_paths.clear()
+        self._resolved_targets.clear()
         self._truncated_chars.clear()
         self._source_chars.clear()
         self._sections_skipped.clear()
@@ -728,6 +735,9 @@ class BootstrapLoader:
                 self._resolved_paths[filename] = (
                     str(source_path) if source_path else section.source
                 )
+                self._resolved_targets[filename] = (
+                    realpath(source_path) if source_path else section.source
+                )
                 self._source_chars[filename] = len(content)
                 total_chars += len(content)
                 logger.info(
@@ -788,6 +798,7 @@ class BootstrapLoader:
 
                 self._cache[filename] = content
                 self._resolved_paths[filename] = str(filepath)
+                self._resolved_targets[filename] = realpath(filepath)
                 self._source_chars[filename] = source_chars
                 truncated_chars = max(source_chars - len(content), 0)
                 if truncated_chars > 0:

@@ -468,6 +468,53 @@ async def test_reanchor_binds_bootstrap_source_path_to_confirmation(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_reanchor_binds_bootstrap_symlink_target_to_confirmation(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data = tmp_path / "agent-data"
+    data.mkdir()
+    first = tmp_path / "first.md"
+    second = tmp_path / "second.md"
+    first.write_text("Same tools\n")
+    second.write_bytes(first.read_bytes())
+    alias = data / "TOOLS.md"
+    alias.symlink_to(first)
+    loader = BootstrapLoader(agent_data_path=str(data), file_order=["TOOLS.md"])
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Linked bootstrap", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = _LoaderBuilder(loader)
+        await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(loader.load()),
+        )
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+        first_token = await _preview_token(agent)
+        alias.unlink()
+        alias.symlink_to(second)
+        loader.reload()
+        next_token = await _preview_token(agent)
+        assert next_token != first_token
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root),
+            bootstrap_files=OrderedDict(loader.load()),
+        )
+        stale = await CommandHandler(agent).handle(
+            f"!reanchor-doctrine {candidate.hash} {first_token}",
+            caller=CallerContext.sovereign(),
+        )
+        assert "source confirmation token does not match" in stale
+        accepted = await CommandHandler(agent).handle(
+            f"!reanchor-doctrine {candidate.hash} {next_token}",
+            caller=CallerContext.sovereign(),
+        )
+        assert "Doctrine bundle re-anchored" in accepted
+        roles = (await storage.get_node(DID)).properties["doctrine_bundle_input_roles"]
+        assert roles["bootstrap_sources"] == [f"{alias} -> {second}"]
+
+
+@pytest.mark.asyncio
 async def test_reanchor_binds_symlink_target_to_confirmation(tmp_path):
     root = tmp_path / "checkout"
     _checkout(root)
@@ -509,6 +556,36 @@ async def test_reanchor_binds_symlink_target_to_confirmation(tmp_path):
         assert "Doctrine bundle re-anchored" in accepted
         roles = (await storage.get_node(DID)).properties["doctrine_bundle_input_roles"]
         assert roles["source_targets"][-1] == str(second)
+
+
+@pytest.mark.asyncio
+async def test_matching_legacy_receipt_does_not_invent_source_targets(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    first = root / "first.md"
+    second = root / "second.md"
+    first.write_text("Same guidance\n")
+    second.write_bytes(first.read_bytes())
+    alias = root / "EXTRA.md"
+    alias.symlink_to(first)
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Legacy provenance",
+            properties={"doctrine_anchored_paths": ["EXTRA.md"]},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        node = await storage.get_node(DID)
+        node.properties.pop("doctrine_bundle_input_roles")
+        await storage.add_node(node)
+        alias.unlink()
+        alias.symlink_to(second)
+        assert (await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )).hash == before.hash
+        assert "doctrine_bundle_input_roles" not in (await storage.get_node(DID)).properties
 
 
 @pytest.mark.asyncio
@@ -634,6 +711,32 @@ async def test_reanchor_matches_relative_receipt_to_absolute_extra(tmp_path, mon
         old_roles["default_files"] = relative[:-1]
         old_roles["extra_files"] = relative[-1:]
         node.properties["doctrine_anchored_paths"] = [str(extra)]
+        await storage.add_node(node)
+        extra.unlink()
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "Previously anchored doctrine file is missing" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
+async def test_reanchor_refuses_missing_extra_with_equivalent_path_spelling(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    extra = root / "EXTRA.md"
+    extra.write_text("Operator guidance\n")
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Renamed path spelling",
+            properties={"doctrine_anchored_paths": ["EXTRA.md"]},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        node = await storage.get_node(DID)
+        node.properties["doctrine_anchored_paths"] = ["docs/../EXTRA.md"]
         await storage.add_node(node)
         extra.unlink()
         preview = await CommandHandler(agent).handle(

@@ -289,10 +289,13 @@ def bootstrap_sources_for_agent(
     """Describe where each effective cached bootstrap input came from."""
     loader = _runtime_bootstrap_loader(agent)
     resolved = loader._resolved_paths if loader is not None else {}
-    return {
-        name: str(resolved.get(name) or f"in-memory:{name}")
-        for name in bootstrap_files
-    }
+    targets = loader._resolved_targets if loader is not None else {}
+    sources: dict[str, str] = {}
+    for name in bootstrap_files:
+        path = str(resolved.get(name) or f"in-memory:{name}")
+        target = targets.get(name)
+        sources[name] = f"{path} -> {target}" if target and target != path else path
+    return sources
 
 
 def _recorded_path_matches_expected(recorded: str, expected: Path) -> bool:
@@ -555,9 +558,18 @@ def compute_ratifiable_doctrine_bundle(
             rel = Path((extra_paths or [])[position - len(DEFAULT_ANCHORED_PATHS)])
             if complete_roles:
                 expected_old = rel if rel.is_absolute() else previous_root / rel
+                prior_targets = previous_input_roles.get("source_targets")
+                target_offset = len(previous_input_roles["default_files"])
                 recorded_extra = any(
                     _recorded_path_matches_expected(recorded, expected_old)
-                    for recorded in recorded_checkout_extras
+                    or realpath(expected_old) == (
+                        prior_targets[target_offset + index]
+                        if prior_targets is not None else realpath(
+                            Path(recorded) if Path(recorded).is_absolute()
+                            else previous_root / recorded
+                        )
+                    )
+                    for index, recorded in enumerate(recorded_checkout_extras)
                 )
             elif previous_root_trusted and previous_root is not None and not rel.is_absolute():
                 recorded_extra = str(previous_root / rel) in recorded_checkout_extras
@@ -932,24 +944,8 @@ async def anchor_doctrine_bundle(
     )
 
     if existing == snapshot.hash:
-        # A verified old receipt can safely acquire the source-role metadata
-        # needed to disambiguate a relative checkout AGENTS.md on later drift.
-        if (
-            PROP_BUNDLE_INPUT_ROLES not in agent_node.properties
-            and agent_node.properties.get(PROP_BUNDLE_FILES) == snapshot.files
-            and "AGENTS.md" not in snapshot.files
-        ):
-            agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(
-                snapshot, bootstrap_files, project_root=project_root,
-                extra_paths=extra_paths,
-                bootstrap_sources=bootstrap_sources_for_agent(agent, bootstrap_files),
-            )
-            result = await agent.storage.compare_and_swap_node(
-                agent.agent_id, expected_properties, agent_node,
-                capability=acquire_control_plane_capability(),
-            )
-            if result != NodeSwapResult.SWAPPED:
-                raise DoctrineBundleError("Doctrine anchor snapshot changed; retry from current identity")
+        # Matching bytes do not prove the historical source or symlink target.
+        # Only explicit ratification may add provenance to a legacy receipt.
         logger.debug(f"Doctrine bundle already anchored: {snapshot.hash[:16]}...")
         return snapshot
 

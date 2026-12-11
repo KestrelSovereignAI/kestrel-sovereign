@@ -628,7 +628,8 @@ Then, for each agent in a multi-agent home:
    when normal cognition is restricted. It reports whether the existing
    receipt still verifies, the literal candidate hash from the agent's loaded
    inputs, the source confirmation token, contributing files, and the effective
-   bootstrap source paths and resolved checkout targets without writing.
+   bootstrap source paths and their resolved targets, plus resolved checkout
+   targets, without writing.
    A historical receipt may
    verify even when the literal candidate differs. If the replacement candidate
    is ineligible, the preview still reports whether the existing receipt verifies.
