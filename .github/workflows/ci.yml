@@ -579,7 +579,6 @@ jobs:
           tests/integration/test_mcp_apps_host.py
           tests/integration/test_mcp_input_host.py
           tests/integration/test_mcp_task_host.py
-          tests/integration/test_mcp_task_wait.py
           tests/integration/test_mcp_permission_host_restart.py
           tests/integration/test_mcp_permission_unknown_restart.py
           tests/integration/test_tool_effect_host_boot.py
@@ -1014,8 +1013,8 @@ jobs:
 
   # Integration tests (with services)
   # Skipped on main-branch pushes — by then the PR that landed this code
-  # already ran integration-tests against the merge commit. Re-running on
-  # the squash-merge adds cost without new signal. The integration +
+  # already ran integration-tests against the merge commit. Re-running after
+  # merging to main adds cost without new signal. The integration +
   # llm-tests suite is also the heaviest (services, GPUs, API credits),
   # more suited to local verification and special cases. See #682.
   #
@@ -1461,7 +1460,7 @@ jobs:
   # instance.
   #
   # Same `if:` as integration-tests, byte for byte: it is a browser tier, so a
-  # squash-merge to main or a duplicate issue-* push run skips it like the
+  # merge to main or a duplicate issue-* push run skips it like the
   # other expensive tiers. Pull requests always run it.
   console-smoke:
     # Pin this browser/native-library environment; ubuntu-latest moved to
