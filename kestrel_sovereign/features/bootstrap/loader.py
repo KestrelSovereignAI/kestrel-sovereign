@@ -197,6 +197,7 @@ class BootstrapLoader:
         self._rejected_names: set[str] = set()
         order = list(file_order or DEFAULT_BOOTSTRAP_FILES)
         order.extend(name for name in self._sections if name not in order)
+        self._initial_file_order = list(order)
         self._declared_file_order = list(order)
         self._file_order: List[str] = [
             filename for filename in order
@@ -479,6 +480,22 @@ class BootstrapLoader:
     def db_config_loaded(self) -> bool:
         """Whether the configured bootstrap-file query completed successfully."""
         return self._db_config_loaded
+
+    async def durable_file_order(self) -> Optional[List[str]]:
+        """Rebuild the order a new loader would obtain from durable config."""
+        restarted = BootstrapLoader(
+            agent_data_path=str(self._agent_data_path) if self._agent_data_path else None,
+            extra_paths=[str(path) for path in self._extra_paths],
+            max_chars_per_file=self._max_chars_per_file,
+            max_total_chars=self._max_total_chars,
+            file_order=self._initial_file_order,
+            db=self._db,
+            agent_id=self._agent_id,
+            audit_name_validator=self._audit_name_validator,
+            rendered_sections=tuple(self._sections.values()),
+        )
+        await restarted.load_db_config()
+        return restarted.file_order if restarted.db_config_loaded else None
 
     @property
     def render_failures(self) -> set[str]:

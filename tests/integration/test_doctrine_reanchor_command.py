@@ -13,6 +13,7 @@ from kestrel_sovereign.agent.doctrine_bundle import (
     DoctrineBundleDriftError,
     anchor_doctrine_bundle,
     compute_doctrine_bundle_hash,
+    compute_ratifiable_doctrine_bundle,
     reanchor_doctrine_bundle,
     resolve_anchored_paths,
     verify_doctrine_bundle,
@@ -623,6 +624,26 @@ async def test_legacy_bare_bootstrap_entry_cannot_be_reclassified_as_extra(
         assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
 
 
+@pytest.mark.parametrize("present", [False, True])
+def test_legacy_bootstrap_entry_does_not_block_unrelated_new_extra(tmp_path, present):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    bootstrap = OrderedDict([("SOUL.md", "Identity\n")])
+    before = compute_doctrine_bundle_hash(
+        anchored_files=resolve_anchored_paths(project_root=root),
+        bootstrap_files=bootstrap,
+    )
+    if present:
+        (root / "TEAM.md").write_text("New team guidance\n")
+
+    candidate = compute_ratifiable_doctrine_bundle(
+        project_root=root, extra_paths=["TEAM.md"],
+        bootstrap_files=bootstrap, previously_anchored_files=before.files,
+    )
+
+    assert (str(root / "TEAM.md") in candidate.files) is present
+
+
 @pytest.mark.asyncio
 async def test_reanchor_reports_source_change_after_write(tmp_path, monkeypatch):
     root = tmp_path / "checkout"
@@ -949,7 +970,7 @@ async def test_reanchor_refuses_default_bootstrap_removed_only_from_live_order(t
             "!reanchor-doctrine", caller=CallerContext.sovereign(),
         )
 
-        assert "Previously anchored bootstrap input did not load: TOOLS.md" in preview
+        assert "Live bootstrap order differs from restart-time configuration" in preview
         assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
         restarted = ContextBuilder(
             storage=storage, agent_data_path=str(data_dir),
@@ -957,6 +978,85 @@ async def test_reanchor_refuses_default_bootstrap_removed_only_from_live_order(t
         )
         await restarted.load_bootstrap_db_config()
         assert "TOOLS.md" in restarted._bootstrap_files
+
+
+@pytest.mark.asyncio
+async def test_reanchor_refuses_bootstrap_add_that_did_not_persist(tmp_path, monkeypatch):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    (data_dir / "NOTES.md").write_text("New notes\n")
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Failed bootstrap add", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        builder = ContextBuilder(
+            storage=storage, agent_data_path=str(data_dir),
+            db=storage.db, agent_id=DID,
+        )
+        await builder.load_bootstrap_db_config()
+        agent.context_builder = builder
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root,
+            bootstrap_files=OrderedDict(builder._bootstrap_files),
+        )
+        monkeypatch.setattr(
+            builder._bootstrap_loader, "save_db_entry",
+            AsyncMock(side_effect=OSError("database write refused")),
+        )
+        result = await BootstrapFeature(agent).bootstrap_add("NOTES.md")
+        assert result.data["db_persisted"] is False
+        assert "NOTES.md" in builder._bootstrap_files
+
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+
+        assert "Live bootstrap order differs from restart-time configuration" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
+async def test_writer_refuses_bootstrap_reload_after_identity_read(tmp_path, monkeypatch):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    tools = data_dir / "TOOLS.md"
+    tools.write_text("Original tools\n")
+    loader = BootstrapLoader(agent_data_path=str(data_dir), file_order=["TOOLS.md"])
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Racing bootstrap", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = _LoaderBuilder(loader)
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(loader.load()),
+        )
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+        preview_files = OrderedDict(loader.load())
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root),
+            bootstrap_files=preview_files,
+        )
+        original_get = storage.get_node
+
+        async def get_then_reload(node_id):
+            node = await original_get(node_id)
+            tools.write_text("Replacement tools\n")
+            loader.reload()
+            return node
+
+        monkeypatch.setattr(storage, "get_node", get_then_reload)
+        with pytest.raises(DoctrineBundleError, match="Bootstrap inputs changed after preview"):
+            await reanchor_doctrine_bundle(
+                agent, project_root=root, bootstrap_files=preview_files,
+                expected_hash=candidate.hash, authorization="test",
+            )
+        assert (await original_get(DID)).properties["doctrine_bundle_hash"] == before.hash
 
 
 @pytest.mark.asyncio

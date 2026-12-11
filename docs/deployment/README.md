@@ -640,6 +640,7 @@ Then, for each agent in a multi-agent home:
    preview, request a fresh token. A missing or unreadable checkout
    doctrine file, a missing previously anchored extra or bootstrap input,
    failed bootstrap configuration or canonical SOUL loading, invalid UTF-8,
+   a bootstrap order change that was not persisted for restart,
    a navigation page
    in the archived Constitution slot, a missing existing anchor or its prior
    contributing-file list, a different

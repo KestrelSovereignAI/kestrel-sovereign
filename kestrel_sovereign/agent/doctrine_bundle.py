@@ -56,7 +56,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 from collections import OrderedDict
 from dataclasses import dataclass
 from dataclasses import field
@@ -303,6 +302,98 @@ def bootstrap_sources_for_agent(
     return sources
 
 
+@dataclass(frozen=True)
+class RatifiableBootstrapSnapshot:
+    """One effective loader state after checking its restart-time order."""
+
+    files: OrderedDict[str, str]
+    sources: dict[str, str]
+    intentional_omissions: set[str]
+    rejected_names: set[str]
+    render_failures: set[str]
+    load_failures: set[str]
+    config_loaded: bool
+    canonical_soul_read_failed: bool
+    file_order: List[str]
+
+
+def _bootstrap_snapshot_now(agent: Any) -> RatifiableBootstrapSnapshot:
+    """Copy content, source evidence and failure state without an await gap."""
+    loader = _runtime_bootstrap_loader(agent)
+    files = OrderedDict(loader.load())
+    return RatifiableBootstrapSnapshot(
+        files=files,
+        sources=bootstrap_sources_for_agent(agent, files),
+        intentional_omissions=loader.intentional_omissions,
+        rejected_names=loader.rejected_names,
+        render_failures=loader.render_failures,
+        load_failures=loader.load_failures,
+        config_loaded=loader.db_config_loaded,
+        canonical_soul_read_failed=canonical_soul_read_failed_for_reanchor(agent),
+        file_order=loader.file_order,
+    )
+
+
+async def ratifiable_bootstrap_snapshot(
+    agent: Any,
+) -> Optional[RatifiableBootstrapSnapshot]:
+    """Read live inputs only when their order will survive a restart."""
+    loader = _runtime_bootstrap_loader(agent)
+    if loader is None:
+        return None
+    if not loader.db_config_loaded:
+        raise DoctrineBundleError("Bootstrap configuration did not load; ratification refused")
+    from kestrel_sovereign.features.contribution_runtime import (
+        FeatureContributionRuntimeError,
+    )
+
+    try:
+        durable_order = await loader.durable_file_order()
+    except FeatureContributionRuntimeError as exc:
+        raise DoctrineBundleError(
+            f"Durable bootstrap configuration is invalid: {exc}"
+        ) from exc
+    if durable_order is None:
+        raise DoctrineBundleError("Durable bootstrap configuration could not be read")
+    first = _bootstrap_snapshot_now(agent)
+    if first.file_order != durable_order and not (
+        first.rejected_names or first.load_failures or first.render_failures
+    ):
+        raise DoctrineBundleError(
+            "Live bootstrap order differs from restart-time configuration; "
+            "persist or undo the bootstrap change before ratification"
+        )
+    await require_canonical_soul_for_reanchor(agent, first.files)
+    if first != _bootstrap_snapshot_now(agent):
+        raise DoctrineBundleError(
+            "Bootstrap inputs changed while preparing ratification; request a fresh preview"
+        )
+    return first
+
+
+def ratification_loader_kwargs(
+    agent: Any, snapshot: Optional[RatifiableBootstrapSnapshot],
+) -> dict[str, Any]:
+    """Pass one captured loader state to candidate validation."""
+    if snapshot is None:
+        return {
+            "intentionally_omitted_bootstrap_names": intentionally_omitted_bootstrap_names_for_reanchor(agent),
+            "rejected_bootstrap_names": rejected_bootstrap_names_for_reanchor(agent),
+            "failed_rendered_bootstrap_names": failed_rendered_bootstrap_names_for_reanchor(agent),
+            "failed_bootstrap_names": failed_bootstrap_names_for_reanchor(agent),
+            "bootstrap_config_loaded": bootstrap_config_loaded_for_reanchor(agent),
+            "canonical_soul_read_failed": canonical_soul_read_failed_for_reanchor(agent),
+        }
+    return {
+        "intentionally_omitted_bootstrap_names": snapshot.intentional_omissions,
+        "rejected_bootstrap_names": snapshot.rejected_names,
+        "failed_rendered_bootstrap_names": snapshot.render_failures,
+        "failed_bootstrap_names": snapshot.load_failures,
+        "bootstrap_config_loaded": snapshot.config_loaded,
+        "canonical_soul_read_failed": snapshot.canonical_soul_read_failed,
+    }
+
+
 def _recorded_path_matches_expected(recorded: str, expected: Path) -> bool:
     """Match current absolute receipts and older cwd-relative receipts."""
     old = Path(recorded)
@@ -492,15 +583,20 @@ def compute_ratifiable_doctrine_bundle(
         if cursor >= len(checkout_list):
             break
         rel = Path(extra)
-        if previous_input_roles is None and len(Path(checkout_list[cursor]).parts) == 1:
+        recorded = Path(checkout_list[cursor])
+        expected = rel if rel.is_absolute() else (
+            previous_root / rel if previous_root is not None else None
+        )
+        if (
+            previous_input_roles is None
+            and len(recorded.parts) == 1
+            and matches_configured_extra(recorded, extra)
+        ):
             raise DoctrineBundleError(
                 "Legacy doctrine receipt has an ambiguous bare checkout or "
                 "bootstrap input; establish provenance before ratification"
             )
-        expected = rel if rel.is_absolute() else (
-            previous_root / rel if previous_root is not None else None
-        )
-        if expected is not None and Path(checkout_list[cursor]) == expected:
+        if expected is not None and recorded == expected:
             cursor += 1
     # Only a coherent full default prefix establishes the old checkout root.
     # Any one default-shaped path in a partial receipt may instead be an
@@ -1105,8 +1201,6 @@ async def reanchor_doctrine_bundle(
             "compute_doctrine_bundle_hash and pass the prefix you intend to bless."
         )
 
-    await require_canonical_soul_for_reanchor(agent, bootstrap_files)
-
     agent_node = await agent.storage.get_node(agent.agent_id)
     if agent_node is None:
         raise DoctrineBundleError(
@@ -1121,24 +1215,28 @@ async def reanchor_doctrine_bundle(
             "recover that receipt evidence before ratification"
         )
 
+    live_bootstrap = await ratifiable_bootstrap_snapshot(agent)
+    if live_bootstrap is not None:
+        if live_bootstrap.files != bootstrap_files:
+            raise DoctrineBundleError(
+                "Bootstrap inputs changed after preview; request a fresh candidate"
+            )
+    else:
+        await require_canonical_soul_for_reanchor(agent, bootstrap_files)
+
     extra_paths = agent_node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
     snapshot = compute_ratifiable_doctrine_bundle(
         project_root=project_root, extra_paths=extra_paths,
         bootstrap_files=bootstrap_files,
         previously_anchored_files=agent_node.properties.get(PROP_BUNDLE_FILES),
         previous_input_roles=agent_node.properties.get(PROP_BUNDLE_INPUT_ROLES),
-        intentionally_omitted_bootstrap_names=intentionally_omitted_bootstrap_names_for_reanchor(agent),
-        rejected_bootstrap_names=rejected_bootstrap_names_for_reanchor(agent),
-        failed_rendered_bootstrap_names=failed_rendered_bootstrap_names_for_reanchor(agent),
-        failed_bootstrap_names=failed_bootstrap_names_for_reanchor(agent),
-        bootstrap_config_loaded=bootstrap_config_loaded_for_reanchor(agent),
-        canonical_soul_read_failed=canonical_soul_read_failed_for_reanchor(agent),
+        **ratification_loader_kwargs(agent, live_bootstrap),
     )
 
     if expected_source_token is not None and expected_source_token != doctrine_candidate_source_token(
         snapshot, bootstrap_files, project_root=project_root,
         extra_paths=extra_paths,
-        bootstrap_sources=bootstrap_sources_for_agent(agent, bootstrap_files),
+        bootstrap_sources=(live_bootstrap.sources if live_bootstrap else bootstrap_sources_for_agent(agent, bootstrap_files)),
     ):
         raise DoctrineBundleError(
             "Doctrine source paths changed after preview; request a new candidate"
@@ -1154,7 +1252,7 @@ async def reanchor_doctrine_bundle(
     new_roles = doctrine_input_roles(
         snapshot, bootstrap_files, project_root=project_root,
         extra_paths=extra_paths,
-        bootstrap_sources=bootstrap_sources_for_agent(agent, bootstrap_files),
+        bootstrap_sources=(live_bootstrap.sources if live_bootstrap else bootstrap_sources_for_agent(agent, bootstrap_files)),
     )
     previous_roles = agent_node.properties.get(PROP_BUNDLE_INPUT_ROLES)
     source_changed = (

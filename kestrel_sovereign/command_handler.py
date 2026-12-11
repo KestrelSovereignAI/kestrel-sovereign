@@ -548,15 +548,11 @@ class CommandHandler:
             DoctrineBundleError, PROP_BUNDLE_ANCHORED_PATHS,
             PROP_BUNDLE_FILES, PROP_BUNDLE_HASH, PROP_BUNDLE_INPUT_ROLES, compute_doctrine_bundle_for_receipt,
             compute_ratifiable_doctrine_bundle,
-            intentionally_omitted_bootstrap_names_for_reanchor,
-            rejected_bootstrap_names_for_reanchor,
-            failed_rendered_bootstrap_names_for_reanchor,
-            failed_bootstrap_names_for_reanchor,
-            bootstrap_config_loaded_for_reanchor, reanchor_doctrine_bundle,
+            ratification_loader_kwargs, reanchor_doctrine_bundle,
             verify_doctrine_bundle, doctrine_input_roles,
             doctrine_candidate_source_token, bootstrap_sources_for_agent,
-            canonical_soul_read_failed_for_reanchor,
             require_canonical_soul_for_reanchor,
+            ratifiable_bootstrap_snapshot,
         )
         from kestrel_sovereign.storage.db.interface import DatabaseError
 
@@ -590,7 +586,11 @@ class CommandHandler:
             if len(parts) != 1:
                 return f"🚨 Doctrine re-anchor refused: current receipt could not be read: {exc}"
         try:
-            await require_canonical_soul_for_reanchor(self.agent, bootstrap_files)
+            live_bootstrap = await ratifiable_bootstrap_snapshot(self.agent)
+            if live_bootstrap is not None:
+                bootstrap_files = live_bootstrap.files
+            else:
+                await require_canonical_soul_for_reanchor(self.agent, bootstrap_files)
             if not isinstance(node.properties.get(PROP_BUNDLE_FILES), list):
                 raise DoctrineBundleError(
                     "Existing doctrine anchor has no contributing file list; "
@@ -601,12 +601,7 @@ class CommandHandler:
                 bootstrap_files=bootstrap_files,
                 previously_anchored_files=node.properties.get(PROP_BUNDLE_FILES),
                 previous_input_roles=node.properties.get(PROP_BUNDLE_INPUT_ROLES),
-                intentionally_omitted_bootstrap_names=intentionally_omitted_bootstrap_names_for_reanchor(self.agent),
-                rejected_bootstrap_names=rejected_bootstrap_names_for_reanchor(self.agent),
-                failed_rendered_bootstrap_names=failed_rendered_bootstrap_names_for_reanchor(self.agent),
-                failed_bootstrap_names=failed_bootstrap_names_for_reanchor(self.agent),
-                bootstrap_config_loaded=bootstrap_config_loaded_for_reanchor(self.agent),
-                canonical_soul_read_failed=canonical_soul_read_failed_for_reanchor(self.agent),
+                **ratification_loader_kwargs(self.agent, live_bootstrap),
             )
         except (OSError, ValueError, DoctrineBundleError) as exc:
             if len(parts) == 1:
@@ -620,12 +615,12 @@ class CommandHandler:
         source_token = doctrine_candidate_source_token(
             candidate, bootstrap_files, project_root=project_root,
             extra_paths=extra_paths,
-            bootstrap_sources=bootstrap_sources_for_agent(self.agent, bootstrap_files),
+            bootstrap_sources=(live_bootstrap.sources if live_bootstrap else bootstrap_sources_for_agent(self.agent, bootstrap_files)),
         )
         candidate_roles = doctrine_input_roles(
             candidate, bootstrap_files, project_root=project_root,
             extra_paths=extra_paths,
-            bootstrap_sources=bootstrap_sources_for_agent(self.agent, bootstrap_files),
+            bootstrap_sources=(live_bootstrap.sources if live_bootstrap else bootstrap_sources_for_agent(self.agent, bootstrap_files)),
         )
 
         if len(parts) == 1:
@@ -710,24 +705,23 @@ class CommandHandler:
             current_node = await self.agent.storage.get_node(self.agent.agent_id)
             if current_node is None:
                 raise DoctrineBundleError("Agent identity node disappeared")
-            current_bootstrap = OrderedDict(builder._bootstrap_files)
+            current_live = await ratifiable_bootstrap_snapshot(self.agent)
+            current_bootstrap = (
+                current_live.files if current_live is not None
+                else OrderedDict(builder._bootstrap_files)
+            )
             current_extras = current_node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
             current_snapshot = compute_ratifiable_doctrine_bundle(
                 project_root=project_root, extra_paths=current_extras,
                 bootstrap_files=current_bootstrap,
                 previously_anchored_files=current_node.properties.get(PROP_BUNDLE_FILES),
                 previous_input_roles=current_node.properties.get(PROP_BUNDLE_INPUT_ROLES),
-                intentionally_omitted_bootstrap_names=intentionally_omitted_bootstrap_names_for_reanchor(self.agent),
-                rejected_bootstrap_names=rejected_bootstrap_names_for_reanchor(self.agent),
-                failed_rendered_bootstrap_names=failed_rendered_bootstrap_names_for_reanchor(self.agent),
-                failed_bootstrap_names=failed_bootstrap_names_for_reanchor(self.agent),
-                bootstrap_config_loaded=bootstrap_config_loaded_for_reanchor(self.agent),
-                canonical_soul_read_failed=canonical_soul_read_failed_for_reanchor(self.agent),
+                **ratification_loader_kwargs(self.agent, current_live),
             )
             current_token = doctrine_candidate_source_token(
                 current_snapshot, current_bootstrap, project_root=project_root,
                 extra_paths=current_extras,
-                bootstrap_sources=bootstrap_sources_for_agent(self.agent, current_bootstrap),
+                bootstrap_sources=(current_live.sources if current_live else bootstrap_sources_for_agent(self.agent, current_bootstrap)),
             )
         except (OSError, ValueError, DoctrineBundleError, sqlite3.Error, DatabaseError) as exc:
             from kestrel_sovereign.execution_custody import is_execution_control_error
