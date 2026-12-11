@@ -45,6 +45,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import wraps
 from importlib import metadata as importlib_metadata
+from importlib.machinery import SOURCE_SUFFIXES
 from pathlib import Path
 from queue import Empty, Full, Queue
 from types import MappingProxyType, TracebackType
@@ -15738,6 +15739,15 @@ class ProxyFeature(Feature):
             # supported Python versions.
             return Path(os.path.realpath(path, strict=True))
 
+        def record_files(distribution):
+            try:
+                entries = distribution.files
+            except TypeError:
+                # importlib.metadata can raise on malformed CSV rows such as
+                # an empty RECORD line. A fingerprint is optional for launch.
+                return None
+            return {realpath(file.locate()) for file in entries or ()}
+
         venv = realpath(venv_path)
         interpreter_config = (venv / 'pyvenv.cfg').read_text(encoding='utf-8')
         system_site = [value.strip().lower() for key, _, value in
@@ -15759,8 +15769,8 @@ class ProxyFeature(Feature):
         distribution, = distributions
         if not distribution.read_text('RECORD'):
             return None
-        files = {realpath(file.locate()) for file in distribution.files or ()}
-        if not all(path.is_relative_to(venv) and path.is_file() for path in files):
+        files = record_files(distribution)
+        if not files or not all(path.is_relative_to(venv) and path.is_file() for path in files):
             return None
 
         module = target.module
@@ -15808,7 +15818,10 @@ class ProxyFeature(Feature):
                 if not isinstance(directory, dict) or directory.get('editable') is True:
                     return None
             installed_records.append((name, version, hashlib.sha256(record.encode()).hexdigest()))
-            files.update(realpath(file.locate()) for file in installed.files or ())
+            installed_files = record_files(installed)
+            if installed_files is None:
+                return None
+            files.update(installed_files)
         for startup in site_packages.glob('*.pth'):
             files.add(realpath(startup))
             for raw_line in startup.read_text(encoding='utf-8-sig').splitlines():
@@ -15846,8 +15859,13 @@ class ProxyFeature(Feature):
                         files.add(path)
         if not all(path.is_relative_to(venv) and path.is_file() for path in files):
             return None
-        evidence = (target.raw, digest(executable), digest(python), interpreter_config, sorted(installed_records),
-                    [(str(path.relative_to(venv)), digest(path)) for path in sorted(files)])
+        # A timestamp-marked cache can become usable or unusable when a
+        # matching source's timestamp changes without any change to its bytes.
+        has_bytecode = any(path.suffix == '.pyc' for path in files)
+        contents = [(str(path.relative_to(venv)), digest(path),
+                     int(path.stat().st_mtime) if has_bytecode and path.suffix in SOURCE_SUFFIXES else None)
+                    for path in sorted(files)]
+        evidence = (target.raw, digest(executable), digest(python), interpreter_config, sorted(installed_records), contents)
         return hashlib.sha256(json.dumps(evidence).encode()).digest()
 
     def _capture_tool_catalog_context(self, config: Dict[str, Any]) -> _ToolCatalogContext | None:

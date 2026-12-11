@@ -1610,7 +1610,7 @@ async def test_idle_wake_reloads_durable_config_changed_by_another_replica(
 @pytest.mark.asyncio
 @pytest.mark.parametrize('change', [
     'none', 'venv', 'implementation', 'launcher-import', 'unverified', 'broken-entry',
-    'foreign-interpreter', 'local-trampoline', 'foreign-trampoline', 'record-loop',
+    'foreign-interpreter', 'local-trampoline', 'foreign-trampoline', 'record-loop', 'blank-record',
 ])
 async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path, change):
     agent = Mock(did=_TEST_AGENT_DID, features={})
@@ -1638,6 +1638,10 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
                 record = site_packages / 'test_pkg-0.1.0.dist-info' / 'RECORD'
                 with record.open('a') as stream:
                     stream.write('loop,,\n')
+            elif change == 'blank-record':
+                record = site_packages / 'test_pkg-0.1.0.dist-info' / 'RECORD'
+                with record.open('a') as stream:
+                    stream.write('\n')
             elif change == 'foreign-interpreter':
                 launcher.write_text('#!/usr/bin/env python\nfrom test_pkg import main\nmain()\n')
             elif change in ('local-trampoline', 'foreign-trampoline'):
@@ -1658,7 +1662,8 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
             expected_activity_generation=feature._activity_generation,
             expected_last_used=feature._last_used_monotonic,
         )
-        if change in ('unverified', 'broken-entry', 'foreign-interpreter', 'foreign-trampoline', 'record-loop'):
+        if change in ('unverified', 'broken-entry', 'foreign-interpreter', 'foreign-trampoline',
+                      'record-loop', 'blank-record'):
             assert not retired
             assert (await original.execute(message='resident'))['success']
             assert feature.get_tools() == [original]
@@ -1684,7 +1689,7 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
 @pytest.mark.parametrize('change', [
     'none', 'namespace', 'source', 'delegate', 'dependency', 'missing',
     'editable', 'malformed', 'metadata-missing', 'system-site', 'startup-path',
-    'local-helper', 'bytecode', 'prepare-retry', 'reclaim', 'reclaim-changed',
+    'local-helper', 'bytecode', 'bytecode-timestamp', 'prepare-retry', 'reclaim', 'reclaim-changed',
 ])
 async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_path, change):
     import py_compile
@@ -1725,7 +1730,16 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
                 package_record = 'test_pkg/__init__.py,,\n'
             source.write_text('from .handler import main\n')
             source.with_name('handler.py').write_text(delegate)
-            (site_packages / 'local_helper.py').write_text('ADJUSTMENT = 0\n')
+            helper = site_packages / 'local_helper.py'
+            if change == 'bytecode-timestamp':
+                helper.write_text('ADJUSTMENT = 1\n')
+                previous = helper.stat()
+                py_compile.compile(str(helper), doraise=True,
+                    invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+                helper.write_text('ADJUSTMENT = 0\n')
+                os.utime(helper, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+            else:
+                helper.write_text('ADJUSTMENT = 0\n')
             dependency = site_packages / 'test_dependency-0.1.0.dist-info'
             dependency.mkdir()
             (site_packages / 'test_dependency.py').write_text('VALUE = 1\n')
@@ -1791,6 +1805,10 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
             py_compile.compile(str(helper), doraise=True,
                 invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
             helper.write_text('ADJUSTMENT = 0\n')
+        elif change == 'bytecode-timestamp':
+            helper = site_packages / 'local_helper.py'
+            previous = helper.stat()
+            os.utime(helper, ns=(previous.st_atime_ns, previous.st_mtime_ns + 2_000_000_000))
         elif change == 'editable':
             (dependency / 'direct_url.json').write_text('{"url":"file:///editable", "dir_info":{"editable":true}}')
         elif change == 'malformed':

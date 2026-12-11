@@ -117,6 +117,7 @@ class Boundary:
     queue: object
     requests: object
     feature: object
+    initial_handler: SimpleNamespace
     input_barrier: object = None
 
     @property
@@ -142,6 +143,7 @@ class Boundary:
 
 @pytest_asyncio.fixture
 async def apps_boundary(tmp_path, monkeypatch, native_tool_effect_agent, request):
+    from kestrel_feature_mcp import feature as mcp_feature
     from kestrel_feature_mcp.connection import bind_tool_caller
     from kestrel_feature_mcp.feature import MCPAgent
     from tests.integration.mcp_permission_peer import create_server
@@ -240,8 +242,26 @@ async def apps_boundary(tmp_path, monkeypatch, native_tool_effect_agent, request
         cleanup.push_async_callback(connection.close)
         caller = bind_tool_caller(connection, lambda: True, "owned-apps-peer",
                                   tool_names=[tool.name for tool in native_tools])
-        feature._mount_tools("mcp:owned-apps", "app",
-            [tool.model_dump(mode="json", by_alias=True) for tool in native_tools], caller)
+        initial_handler = SimpleNamespace(execute=None)
+        build_wrappers = mcp_feature.build_wrappers
+
+        def build_initial_probe(*args, **kwargs):
+            wrappers = build_wrappers(*args, **kwargs)
+            initial_tool = next(tool for tool in wrappers if tool.native_tool.name == 'open_marker')
+            native_execute = initial_tool.execute
+
+            async def execute(**arguments):
+                handler = initial_handler.execute or native_execute
+                return await handler(**arguments)
+
+            initial_tool.execute = execute
+            return wrappers
+
+        # Install the custody probe before publishing the wrapper and binding.
+        with monkeypatch.context() as patch:
+            patch.setattr(mcp_feature, 'build_wrappers', build_initial_probe)
+            feature._mount_tools("mcp:owned-apps", "app",
+                [tool.model_dump(mode="json", by_alias=True) for tool in native_tools], caller)
         tools = list(publications._batches["mcp:owned-apps"].tools)
         initial = next(item for item in tools if item.tool.native_tool.name == "open_marker")
         await permissions.set_permission("mcp:owned-apps", initial.binding.name, PermissionLevel.ALLOW)
@@ -269,7 +289,7 @@ async def apps_boundary(tmp_path, monkeypatch, native_tool_effect_agent, request
         client = await cleanup.enter_async_context(httpx2.AsyncClient(
             transport=httpx2.ASGITransport(app=app), base_url="https://host.apps.test"))
         yield Boundary(app, client, host, agent, publications, tools, witness, backend,
-                       permissions, queue, requests, feature, input_barrier)
+                       permissions, queue, requests, feature, initial_handler, input_barrier)
 
 
 async def test_initial_result_is_private_and_reopens_without_replaying_native_tool(apps_boundary):

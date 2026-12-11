@@ -167,10 +167,16 @@ def _callable_binding(execute, tool, *, stable):
         execute = execute.func
     function = getattr(execute, "__func__", execute)
     receiver = getattr(execute, "__self__", None)
-    stable = stable or (receiver is not None and receiver is not tool)
+    wrapper_class = type(tool)
+    stable = stable or (receiver is not None and receiver is not tool and receiver is not wrapper_class)
     implementation = (_BindingReference(function) if stable or not isinstance(function, FunctionType)
                       else freeze(_wrapper_method_fields(function, type(tool).__mro__)))
-    binding = _WRAPPER_SELF if not stable and receiver is tool else _BindingReference(receiver)
+    if not stable and receiver is tool:
+        binding = _WRAPPER_SELF
+    elif not stable and receiver is wrapper_class:
+        binding = _WRAPPER_CLASS
+    else:
+        binding = _BindingReference(receiver)
     return implementation, binding, applications
 
 
@@ -193,6 +199,7 @@ class _ContainerBinding:
 
 
 _WRAPPER_SELF = object()
+_WRAPPER_CLASS = object()
 
 
 def _freeze_binding(value, ancestors=frozenset(), *, retain_containers=False, wrapper=None):

@@ -396,6 +396,29 @@ async def test_advertised_registrations_share_catalog_reads(canonical_subagent, 
     assert len(reads) == 2
 
 
+async def test_recreated_catalog_keeps_class_bound_executor(canonical_subagent, monkeypatch):
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, _, _, _, invoke = canonical_subagent
+
+    def get_tools():
+        class CatalogTool:
+            name = 'native_leaf'
+            schema = ToolSchema(name, 'Write the original marker', ToolCategory.UTILITY,
+                parameters=[ToolParameter('marker', 'string', 'Marker', required=True)])
+
+            @classmethod
+            async def execute(cls, *, marker):
+                witness.write_text(f'{cls.name}: {marker}')
+                return {'success': True}
+
+        return [CatalogTool()]
+
+    monkeypatch.setattr(feature, 'get_tools', get_tools)
+    assert (await invoke('chat'))['success']
+    assert witness.read_text() == 'native_leaf: original'
+
+
 @pytest.mark.parametrize('lane', ['chat', 'named'])
 async def test_unrelated_mount_after_permission_keeps_canonical_dispatch(canonical_subagent, lane):
     host, feature, witness, model, _, _, invoke = canonical_subagent

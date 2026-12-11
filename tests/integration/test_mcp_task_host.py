@@ -200,7 +200,7 @@ async def test_task_maintenance_rejects_duplicate_authenticated_operations_acros
 @pytest.mark.parametrize('apps_boundary', [{'operator_input': 'form'}], indirect=True)
 @pytest.mark.parametrize('outcome', ['complete', 'error', 'task', 'refusal', 'unknown'])
 async def test_native_handler_custody_keeps_exact_args_and_retires_only_confirmed_owners(
-        task_boundary, monkeypatch, outcome):
+        task_boundary, outcome):
     b, host = task_boundary
     selected = initial(b)
     actual_native = types.CallToolResult(result_type='complete', content=[types.TextContent(type='text', text='actual-result')],
@@ -240,7 +240,7 @@ async def test_native_handler_custody_keeps_exact_args_and_retires_only_confirme
                 await round.settle_result(actual_native)
         return ToolResult.ok('Owned host component completed').to_dict()
 
-    monkeypatch.setattr(selected.tool, 'execute', handler)
+    b.initial_handler.execute = handler
     response = await invoke(b)
     assert response.status_code == (503 if outcome == 'unknown' else 200), response.text
     record, = await host.store.list_retained()
@@ -256,7 +256,7 @@ async def test_native_handler_custody_keeps_exact_args_and_retires_only_confirme
 
 @pytest.mark.parametrize('apps_boundary', [{'operator_input': 'form'}], indirect=True)
 @pytest.mark.parametrize('mismatch', ['tool', 'owner', 'registration', 'agent'])
-async def test_host_refuses_a_binding_different_from_the_actual_engine_selection(task_boundary, monkeypatch, mismatch):
+async def test_host_refuses_a_binding_different_from_the_actual_engine_selection(task_boundary, mismatch):
     b, host = task_boundary
     selected = initial(b)
     foreign = {'tool': object(), 'owner': 'unselected-owner', 'registration': object(), 'agent': object()}[mismatch]
@@ -270,7 +270,7 @@ async def test_host_refuses_a_binding_different_from_the_actual_engine_selection
         refused.append(True)
         return ToolResult.ok('Refused foreign binding').to_dict()
 
-    monkeypatch.setattr(selected.tool, 'execute', handler)
+    b.initial_handler.execute = handler
     assert (await invoke(b)).status_code == 200
     assert refused == [True]
     assert await host.store.list_retained() == () and not selected.binding.registration.task_holds
@@ -279,7 +279,7 @@ async def test_host_refuses_a_binding_different_from_the_actual_engine_selection
 @pytest.mark.parametrize('apps_boundary', [{'operator_input': 'form'}], indirect=True)
 @pytest.mark.parametrize('mismatch', ['locator-only', 'different-principal', 'withdrawn'])
 async def test_original_oauth_lease_is_required_before_governed_task_admission(
-        task_boundary, monkeypatch, mismatch):
+        task_boundary, mismatch):
     b, host = task_boundary
     selected = initial(b)
     lease = b.task_lease
@@ -296,7 +296,7 @@ async def test_original_oauth_lease_is_required_before_governed_task_admission(
         exercised.append(True)
         return ToolResult.ok('Refused unavailable lease').to_dict()
 
-    monkeypatch.setattr(selected.tool, 'execute', handler)
+    b.initial_handler.execute = handler
     response = await invoke(b, principal=principal)
     assert response.status_code == 200, response.text
     assert exercised == [True]
@@ -326,7 +326,7 @@ async def test_task_admission_rechecks_original_lease_across_native_awaits(task_
         exercised.append(True)
         return ToolResult.ok('Refused retired lease').to_dict()
 
-    monkeypatch.setattr(selected.tool, 'execute', handler)
+    b.initial_handler.execute = handler
     response = await invoke(b)
     assert response.status_code == 200, response.text
     assert exercised == [True]
@@ -336,7 +336,7 @@ async def test_task_admission_rechecks_original_lease_across_native_awaits(task_
 
 
 @pytest.mark.parametrize('apps_boundary', [{'operator_input': 'form'}], indirect=True)
-async def test_a_copied_child_cannot_dispatch_its_parents_task_round(task_boundary, monkeypatch):
+async def test_a_copied_child_cannot_dispatch_its_parents_task_round(task_boundary):
     b, host = task_boundary
     selected = initial(b)
     admitted = []
@@ -354,13 +354,13 @@ async def test_a_copied_child_cannot_dispatch_its_parents_task_round(task_bounda
         await round.refuse()
         return ToolResult.ok('Owned child probe').to_dict()
 
-    monkeypatch.setattr(selected.tool, 'execute', handler)
+    b.initial_handler.execute = handler
     assert (await invoke(b)).status_code == 200
     assert admitted == [False], 'A copied child reused the actual parent Task round'
 
 
 @pytest.mark.parametrize('apps_boundary', [{'operator_input': 'form'}], indirect=True)
-async def test_another_current_tool_cannot_be_substituted_for_the_actual_handler(task_boundary, monkeypatch):
+async def test_another_current_tool_cannot_be_substituted_for_the_actual_handler(task_boundary):
     b, host = task_boundary
     selected = initial(b)
     other = next(item for item in b.tools if item is not selected)
@@ -377,7 +377,7 @@ async def test_another_current_tool_cannot_be_substituted_for_the_actual_handler
             await round.refuse()
         return ToolResult.ok('Observed actual selection boundary').to_dict()
 
-    monkeypatch.setattr(selected.tool, 'execute', handler)
+    b.initial_handler.execute = handler
     assert (await invoke(b)).status_code == 200
     assert refused == [True], 'A different current mounted tool replaced the actual engine selection'
     assert await host.store.list_retained() == ()
@@ -419,7 +419,7 @@ async def test_lost_native_commit_ack_keeps_custody_and_the_original_error_until
         return ToolResult.ok('Must not confirm a lost native commit ACK').to_dict()
 
     monkeypatch.setattr(host.store.database, 'execute', observe)
-    monkeypatch.setattr(selected.tool, 'execute', handler)
+    b.initial_handler.execute = handler
     with lost_original_database_commit_ack(monkeypatch, host.store, accept_commit=accept) as originals:
         result, = await asyncio.gather(invoke(b), return_exceptions=True)
     assert len(originals) == 1
