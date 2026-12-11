@@ -608,6 +608,18 @@ class CommandHandler:
                 previous_input_roles=node.properties.get(PROP_BUNDLE_INPUT_ROLES),
                 **ratification_loader_kwargs(self.agent, live_bootstrap),
             )
+            effective_sources = (
+                live_bootstrap.sources if live_bootstrap
+                else bootstrap_sources_for_agent(self.agent, bootstrap_files)
+            )
+            candidate_roles = doctrine_input_roles(
+                candidate, bootstrap_files, project_root=project_root,
+                extra_paths=extra_paths, bootstrap_sources=effective_sources,
+            )
+            source_token = doctrine_candidate_source_token(
+                candidate, bootstrap_files, project_root=project_root,
+                extra_paths=extra_paths, bootstrap_sources=effective_sources,
+            )
         except (OSError, ValueError, DoctrineBundleError) as exc:
             if len(parts) == 1:
                 return (
@@ -616,17 +628,6 @@ class CommandHandler:
                     f"Literal candidate: unavailable ({exc}). Nothing was written."
                 )
             return f"🚨 Doctrine candidate could not be read: {exc}"
-
-        source_token = doctrine_candidate_source_token(
-            candidate, bootstrap_files, project_root=project_root,
-            extra_paths=extra_paths,
-            bootstrap_sources=(live_bootstrap.sources if live_bootstrap else bootstrap_sources_for_agent(self.agent, bootstrap_files)),
-        )
-        candidate_roles = doctrine_input_roles(
-            candidate, bootstrap_files, project_root=project_root,
-            extra_paths=extra_paths,
-            bootstrap_sources=(live_bootstrap.sources if live_bootstrap else bootstrap_sources_for_agent(self.agent, bootstrap_files)),
-        )
 
         if len(parts) == 1:
             return (

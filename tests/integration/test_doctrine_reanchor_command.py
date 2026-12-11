@@ -538,6 +538,61 @@ async def test_moved_checkout_matches_original_broken_symlink_target(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_legacy_alias_keeps_missing_target_required(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    target = root / "shared" / "TEAM.md"
+    target.parent.mkdir()
+    target.write_text("Team doctrine\n")
+    alias = root / "TEAM.md"
+    alias.symlink_to(target)
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Legacy symlink extra",
+            properties={"doctrine_anchored_paths": ["TEAM.md"]},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        node = await storage.get_node(DID)
+        node.properties.pop("doctrine_bundle_input_roles")
+        await storage.add_node(node)
+        target.unlink()
+        with pytest.raises(DoctrineBundleError, match="Previously anchored doctrine file is missing"):
+            compute_ratifiable_doctrine_bundle(
+                project_root=root, extra_paths=["shared/TEAM.md"],
+                bootstrap_files=OrderedDict(),
+                previously_anchored_files=before.files,
+                durably_configured_bootstrap_names=set(),
+            )
+
+
+@pytest.mark.asyncio
+async def test_preview_reports_invalid_source_provenance_with_receipt_status(tmp_path):
+    root = tmp_path / "checkout\nwith-newline"
+    _checkout(root)
+    old = compute_doctrine_bundle_hash(
+        anchored_files=resolve_anchored_paths(project_root=root),
+        bootstrap_files=OrderedDict(),
+    )
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Legacy receipt", properties={
+                "doctrine_bundle_hash": old.hash,
+                "doctrine_bundle_files": old.files,
+            },
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "Current receipt: verified" in preview
+        assert "Literal candidate: unavailable" in preview
+        assert "Doctrine input provenance is not valid" in preview
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("contents", [
     "[bootstrap\ninvalid",
     "bootstrap = 'invalid'",

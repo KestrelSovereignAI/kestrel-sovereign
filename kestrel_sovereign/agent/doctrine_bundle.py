@@ -778,7 +778,9 @@ def compute_ratifiable_doctrine_bundle(
                     )
                     or (
                         prior_targets is None
-                        and realpath(path) == realpath(old_extra_source(recorded))
+                        and matches_recorded_target(
+                            path, realpath(old_extra_source(recorded)),
+                        )
                     )
                     for index, recorded in enumerate(recorded_checkout_extras)
                 )
@@ -787,6 +789,9 @@ def compute_ratifiable_doctrine_bundle(
                     same_missing_leaf(path, moved_extra_source(recorded))
                     or same_missing_leaf(
                         path, old_extra_source(recorded),
+                    )
+                    or matches_recorded_target(
+                        path, realpath(old_extra_source(recorded)),
                     )
                     for recorded in checkout_list[len(DEFAULT_ANCHORED_PATHS):]
                 )

@@ -278,7 +278,11 @@ def load_section(section: str, *, strict: bool = False) -> Dict[str, Any]:
                         raise ValueError(
                             f"Invalid {section} section in {config_path}: expected a table"
                         )
-                    logger.warning("Invalid %s section in %s: expected a table", section, config_path)
+                    # Preserve the caller's existing policy validation. A
+                    # malformed nonempty payments value must not disappear
+                    # into a host-credential fallback.
+                    if result:
+                        return result
                     continue
                 if result:
                     return result
