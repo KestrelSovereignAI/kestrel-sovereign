@@ -92,7 +92,6 @@ from kestrel_sovereign.execution_custody import (
     is_tool_execution_terminal_error,
     ExecutionAuthorityError, bind_execution_custody_snapshot,
     current_execution_custody, require_execution_work,
-    require_native_execution_admission,
     bind_execution_cleanup, execution_work_stream, is_execution_control_error,
     execution_terminal_error,
     owned_execution_stream as _owned_stream,
@@ -1183,6 +1182,7 @@ class StreamingMixin:
         require_completion: bool = False,
         force_local_only: Optional[bool] = None,
         route: Optional[Mapping[str, Any]] = None,
+        eager_images: Optional[list[Union[str, bytes]]] = None,
     ) -> AsyncIterator[Union[str, ThinkingDelta, ToolCallStarted, LLMResponse]]:
         """The sole adapter streaming leaf and attempt-finalization boundary.
 
@@ -1232,6 +1232,8 @@ class StreamingMixin:
             common_kwargs["tool_executor"] = tool_executor
         if cancel_token is not None:
             common_kwargs["cancel_token"] = cancel_token
+        if eager_images:
+            common_kwargs["eager_images"] = eager_images
 
         usage_sink: Dict[str, Any] = {}
         use_usage_stream = self._adapter_has_usage_stream(adapter)
@@ -2136,20 +2138,6 @@ class StreamingMixin:
                 return bool(getattr(info, "supports_vision", False))
         return None
 
-    async def _prepare_image_model(
-        self, adapter, model, images, provider_name, path, *, force_local_only, cancel_token,
-    ) -> str:
-        if images and isinstance(adapter, CodexAdapter):
-            await require_native_execution_admission(self)
-            self._guard_stream_dispatch(provider_name, model, path=path, force_local_only=force_local_only)
-            return await adapter.prepare_image_model(model, cancel_token)
-        return model
-
-    def _route_model_supports_vision(self, adapter: Any, provider_name: str, model: str) -> Optional[bool]:
-        if isinstance(adapter, CodexAdapter):
-            return adapter.current_model_supports_vision(model)
-        return self._discovered_model_supports_vision(provider_name, model)
-
     def _turn_can_see_images(self, adapter: Any, provider_name: str, model: str) -> bool:
         """Whether this concrete provider+model can accept image input.
 
@@ -2157,7 +2145,7 @@ class StreamingMixin:
         fall back to the adapter-family capability (the conservative default
         for models discovery hasn't catalogued).
         """
-        model_vision = self._route_model_supports_vision(adapter, provider_name, model)
+        model_vision = self._discovered_model_supports_vision(provider_name, model)
         if model_vision is not None:
             return model_vision
         return self._adapter_supports_vision(adapter)
@@ -2376,17 +2364,14 @@ class StreamingMixin:
                 )
                 provider_name = provider["name"]
 
-                model = await self._prepare_image_model(
-                    adapter, model, images, provider_name, "stream_with_tool_detection",
-                    force_local_only=force_local_only, cancel_token=cancel_token,
-                )
                 logger.info(f"Attempting streaming with tools from {provider_name} with {model}")
 
                 # Fold this turn's eager images into the last user message in
                 # the resolved provider's native format BEFORE either dispatch
                 # branch, so the non-streaming fallback (e.g. Gemini, which has
                 # no get_streaming_response_with_tools) sees them too (#1662).
-                adapter_messages = self._apply_eager_vision(
+                codex_images = images if isinstance(adapter, CodexAdapter) else None
+                adapter_messages = messages if codex_images else self._apply_eager_vision(
                     adapter, messages, images, provider_name, model
                 )
 
@@ -2417,6 +2402,7 @@ class StreamingMixin:
                         require_completion=True,
                         force_local_only=force_local_only,
                         route=provider,
+                        eager_images=codex_images,
                     )) as forwarded_stream:
                         async for item in forwarded_stream:
                             route_emitted = True
@@ -2437,6 +2423,7 @@ class StreamingMixin:
                                 session_id=session_id,
                                 keep_trailing_system=keep_trailing_system,
                                 cancel_token=cancel_token,
+                                **({"eager_images": codex_images} if codex_images else {}),
                             ),
                             provider_name=provider_name,
                             model=model,
@@ -2473,6 +2460,7 @@ class StreamingMixin:
                             require_completion=True,
                             force_local_only=force_local_only,
                             route=provider,
+                            eager_images=codex_images,
                         )) as forwarded_stream:
                             async for chunk in forwarded_stream:
                                 route_emitted = True

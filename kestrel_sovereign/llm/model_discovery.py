@@ -2022,9 +2022,8 @@ class ModelDiscoveryMixin:
         ALWAYS entered (even with an empty catalog) so it never falls back to
         the vendor's shared discovery — that fallback would *resolve* the route
         to an API-only model codex rejects (e.g. ``gpt-5.5-pro``). An empty
-        catalog instead leaves ``auto`` unresolved, so the adapter sends no
-        model and codex uses its own serveable subscription default (e.g. on a
-        fresh install before ``models_cache.json`` exists).
+        catalog instead leaves ``auto`` unresolved until the adapter can read
+        the signed-in account's live catalog.
         """
         catalogs: dict[str, list[ModelInfo]] = {}
         for route_key, adapter in self._route_specific_catalog_adapters():
@@ -2057,15 +2056,17 @@ class ModelDiscoveryMixin:
             adapter.invalidate_model_catalog()
             if is_execution_control_error(exc) or execution_cleanup_debts(exc):
                 raise
-            failures = getattr(self, "_route_discovery_failures", None)
-            if failures is None:
-                failures = self._route_discovery_failures = {}
-            failures[route_key] = f"{type(exc).__name__}: {exc}"[:300]
+            adapter.model_catalog_failure = f"{type(exc).__name__}: {exc}"[:300]
             raise
-        failures = getattr(self, "_route_discovery_failures", None)
-        if failures is not None:
-            failures.pop(route_key, None)
         return models
+
+    @property
+    def route_discovery_failures(self) -> dict[str, str]:
+        return {
+            route_key: failure
+            for route_key, adapter in self._route_specific_catalog_adapters()
+            if (failure := adapter.model_catalog_failure) is not None
+        }
 
     def _ensure_route_catalogs_sync(self) -> None:
         """Synchronously ensure ``self._route_catalogs`` is populated.

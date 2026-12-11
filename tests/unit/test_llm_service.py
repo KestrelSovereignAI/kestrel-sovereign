@@ -341,22 +341,26 @@ async def test_openai_vendor_override_uses_each_routes_default_during_fallback(l
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("plan_accepts_images", [True, False])
-async def test_automatic_plan_vision_uses_live_model_modalities(llm_service, plan_accepts_images):
-    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_automatic_plan_vision_uses_live_model_modalities(llm_service, plan_accepts_images, streaming):
+    from tests.unit.test_codex_adapter import _TEXT_TURN, _adapter_with
+    from tests.unit.test_eager_vision import _PNG
 
-    adapter = CodexAdapter()
-    adapter.get_response = AsyncMock(return_value=_finished(LLMResponse(content="seen")))
+    adapter = _adapter_with(_TEXT_TURN)
+    app = adapter._client
+    app.aclose = AsyncMock()
+    original_request = app.request
     model = "live-plan-model"
 
-    async def request(method, _params, *, timeout):
+    async def request(method, params=None, *, timeout):
         if method == "model/list":
+            app.requests.append((method, params))
             return {"data": [{"model": model, "isDefault": True,
                 "inputModalities": ["text", "image"] if plan_accepts_images else ["text"],
             }]}
-        assert method == "config/read"
-        return {"config": {}}
+        return await original_request(method, params, timeout=timeout)
 
-    adapter._client = SimpleNamespace(ensure_started=AsyncMock(), request=request, aclose=AsyncMock())
+    app.request = request
     llm_service.providers = [{
         **llm_service.providers[0], "name": "openai:plan", "route": "plan",
         "model": "auto", "adapter": adapter, "client": None,
@@ -364,19 +368,116 @@ async def test_automatic_plan_vision_uses_live_model_modalities(llm_service, pla
     }]
     llm_service._track_model_usage = AsyncMock()
     arguments = {
-        "messages": [{"role": "user", "content": "describe the image"}], "images": [b"test image"],
+        "messages": [{"role": "user", "content": "describe the image"}], "images": [_PNG],
         "model_override": "openai:plan/auto",
     }
-    if not plan_accepts_images:
+    if streaming:
+        replies = [item async for item in llm_service.stream_with_tool_detection(**arguments)]
+        response = replies[-1]
+    elif plan_accepts_images:
+        response = await llm_service.generate_with_messages(**arguments, tools=[])
+    else:
         with pytest.raises(LLMServiceError, match="cannot transport this visual observation"):
             await llm_service.generate_with_messages(**arguments)
-        adapter.get_response.assert_not_awaited()
+        assert all(method != "turn/start" for method, _ in app.requests)
         return
 
-    assert await llm_service.generate_with_messages(**arguments) == "seen"
-    sent = adapter.get_response.await_args.kwargs
-    assert sent["model"] == model
-    assert any(part.get("type") == "image_url" for part in sent["messages"][-1]["content"])
+    assert sum(method == "model/list" for method, _ in app.requests) == 1
+    assert response.content == "Hello"
+    assert response.model == model
+    thread = next(params for method, params in app.requests if method == "thread/start")
+    assert thread["model"] == model
+    turn = next(params for method, params in app.requests if method == "turn/start")
+    assert turn["model"] == model
+    assert any(part["type"] == "localImage" for part in turn["input"]) is plan_accepts_images
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_plan_image_catalog_timeout_is_a_route_attempt(llm_service, streaming):
+    from kestrel_sovereign.agent.orchestrator_engine import LLMCallWatchdog
+    from kestrel_sovereign.llm.call_progress import AttemptInactivityTimeout
+    from tests.unit.test_codex_adapter import _adapter_with
+
+    adapter = _adapter_with([])
+    app = adapter._client
+    app.aclose = AsyncMock()
+
+    async def request(method, _params=None, *, timeout):
+        assert method == "model/list"
+        await asyncio.Event().wait()
+
+    app.request = request
+    llm_service.providers = [{
+        **llm_service.providers[0], "name": "openai:plan", "route": "plan",
+        "model": "auto", "adapter": adapter, "client": None,
+        "capabilities": {"supports_vision": True},
+    }]
+    arguments = {
+        "messages": [{"role": "user", "content": "describe the image"}], "images": [b"image"],
+        "model_override": "openai:plan/auto",
+    }
+    watchdog = LLMCallWatchdog(1, attempt_timeout=lambda _route: 0.05)
+    if streaming:
+        with pytest.raises(LLMStreamingError) as raised:
+            async for _ in watchdog.watch(llm_service.stream_with_tool_detection(**arguments)):
+                pytest.fail("metadata has not completed")
+        cause = raised.value.underlying
+    else:
+        with pytest.raises(LLMServiceError) as raised:
+            await watchdog.call(llm_service.generate_with_messages(**arguments))
+        cause = raised.value.__cause__
+    assert isinstance(cause, AttemptInactivityTimeout)
+    assert cause.provider == "openai:plan"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("override,model", [(None, "remote-model"), ("bare-model", "bare-model")])
+async def test_private_lease_sets_budget_without_plan_discovery(llm_service, override, model):
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
+    llm_service.providers = [{
+        **llm_service.providers[0], "name": "openai:plan", "route": "plan",
+        "model": "auto", "adapter": CodexAdapter(), "client": None,
+    }]
+    llm_service._remote_lease = _ready_remote_lease()
+    llm_service.discover_models_for_route = AsyncMock()
+
+    assert await llm_service.prepare_turn_context_model(override) == (f"remote_gpu/{model}", None)
+    llm_service.discover_models_for_route.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_verified_plan_turn_clears_earlier_discovery_health_failure(llm_service):
+    from kestrel_sovereign.features.health.checks import check_model_discovery
+    from tests.unit.test_codex_adapter import _TEXT_TURN, _adapter_with
+
+    adapter = _adapter_with(_TEXT_TURN)
+    app = adapter._client
+    app.aclose = AsyncMock()
+    original_request = app.request
+    blocked = True
+
+    async def request(method, params=None, *, timeout):
+        if method == "model/list" and blocked:
+            raise RuntimeError("catalog temporarily unavailable")
+        return await original_request(method, params, timeout=timeout)
+
+    app.request = request
+    llm_service.providers = [{
+        **llm_service.providers[0], "name": "openai:plan", "route": "plan",
+        "model": "gpt-5.5", "adapter": adapter, "client": None,
+    }]
+    agent = SimpleNamespace(llm_service=llm_service)
+    with pytest.raises(RuntimeError, match="catalog temporarily unavailable"):
+        await llm_service.discover_models_for_route("openai", "plan")
+    assert (await check_model_discovery(agent))["details"]["failed_routes"]["openai:plan"]["error"] == "RuntimeError"
+
+    blocked = False
+    assert await llm_service.generate_with_messages(
+        messages=[{"role": "user", "content": "hello"}], model_override="openai:plan/gpt-5.5",
+    ) == "Hello"
+    assert (await check_model_discovery(agent))["status"] == "pass"
 
 
 @pytest.mark.asyncio

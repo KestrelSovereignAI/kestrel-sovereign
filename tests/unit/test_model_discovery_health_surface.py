@@ -138,7 +138,7 @@ class TestModelDiscoveryCheck:
     @pytest.mark.asyncio
     async def test_plan_failure_is_scoped_to_its_agent_and_keeps_the_api_catalog_healthy(self):
         agent = _agent(pinned_vendor="openai", providers=[{"name": "openai:plan", "vendor": "openai"}])
-        agent.llm_service._route_discovery_failures = {"openai:plan": "CodexChatGPTAccountRequired: private provider text"}
+        agent.llm_service.route_discovery_failures = {"openai:plan": "CodexChatGPTAccountRequired: private provider text"}
         get_shared_model_cache().set([], outcomes={"openai": VendorDiscoveryOutcome.ok()})
 
         plan = await check_model_discovery(agent)

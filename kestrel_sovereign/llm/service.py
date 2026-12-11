@@ -2898,8 +2898,6 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             live_ids = adapter.live_model_membership()
             if live_ids is not None:
                 return live_ids
-            if route_key in (getattr(self, "_route_discovery_failures", None) or {}):
-                return set()
             return {model.id for model in catalogs.get(route_key, ())}
         if route_key in catalogs:
             return {model.id for model in catalogs[route_key]}
@@ -3145,6 +3143,10 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
 
         if self.disabled or self._effective_force_local_only(False):
             return None, None
+        lease = self._selected_remote_lease(force_local_only=False, model_override=model_override)
+        if lease is not None:
+            model = self._scrub_auto(model_override) or lease.model
+            return f"{REMOTE_ROUTE_NAME}/{model}", None
         selected = self._resolve_model_selector(model_override)
         concrete_override = selected["model"] not in (None, "", "auto")
         if concrete_override and selected["provider"] not in (None, "openai", "openai:plan"):
@@ -5487,13 +5489,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
 
         if isinstance(provider.get("adapter"), CodexAdapter):
             return budgeted_plan_model or "auto"
-        # Route-scoped routes (e.g. codex/openai:plan) own their serveable
-        # catalog and must NEVER fall back to the vendor discovery cache —
-        # that cache can hold API-only models the route can't serve (e.g.
-        # gpt-5.5-pro). When such a route is still "auto" (its own catalog
-        # didn't resolve a concrete model, e.g. before codex's models_cache
-        # exists), pass "auto" through so the adapter sends no model and the
-        # substrate uses its own serveable default, rather than a vendor model.
+        # Other route-scoped adapters resolve "auto" from their own catalog.
+        # The shared vendor cache can hold models that the route cannot serve.
         # Ensure route catalogs exist first — on a fresh cache-less startup
         # discovery may not have populated them yet, and this fallback can run
         # before discovery. _ensure_route_catalogs_sync registers route-specific
@@ -5546,7 +5543,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         discovery_failures = snapshot.discovery_failures if snapshot else {}
         route_name = provider.get("name")
         if route_name == "openai:plan":
-            failure = (getattr(self, "_route_discovery_failures", None) or {}).get(route_name)
+            failure = self.route_discovery_failures.get(route_name)
         else:
             failure = discovery_failures.get(provider.get("vendor"))
         return ModelNotAvailableForRoute(
@@ -6839,12 +6836,18 @@ No other text or formatting.
         """
         if not images:
             return messages
+        from .codex_adapter import CodexAdapter
+
         adapter_mode = getattr(adapter.provider_capabilities(), "vision_input_mode", "unknown")
         image_mode = (capabilities or {}).get("vision_input_mode", adapter_mode)
         if (capabilities is not None and capabilities.get("supports_vision") is not True
                 or image_mode not in {"openai_image_url", "anthropic_content_block", "gemini_inline_data", "ollama_images"}
-                or self._route_model_supports_vision(adapter, provider_name, model) is not True
                 or not callable(getattr(adapter, "attach_images_to_last_user_message", None))):
+            raise LLMServiceError("selected route cannot transport this visual observation")
+        if isinstance(adapter, CodexAdapter):
+            # Plan validates the resolved model and attaches images inside its attempt.
+            return messages
+        if self._discovered_model_supports_vision(provider_name, model) is not True:
             raise LLMServiceError("selected route cannot transport this visual observation")
         return self._apply_eager_vision(adapter, messages, images, provider_name, model)
 
@@ -6952,6 +6955,8 @@ No other text or formatting.
         # #2674 finding 3: content-redaction rides the frozen context; blank the
         # span's output.value under an enforcing audit (input.value was already
         # blanked when the span opened).
+        from .codex_adapter import CodexAdapter
+
         _redact = invocation_context.redact_content
         async with self._remote_route_attempt(
             force_local_only=force_local_only,
@@ -7160,17 +7165,20 @@ No other text or formatting.
                 model = self._resolve_concrete_model(
                     target_model, provider, budgeted_plan_model=invocation_context.budgeted_plan_model,
                 )
-                model = await self._prepare_image_model(
-                    provider["adapter"], model, images, provider["name"], "generate_with_messages",
-                    force_local_only=force_local_only, cancel_token=cancel_token,
+                adapter = provider["adapter"]
+                image_options = (
+                    {"eager_images": images, "require_images": True}
+                    if images and isinstance(adapter, CodexAdapter) else {}
+                )
+                adapter_messages = self._required_image_messages(
+                    adapter, messages, images, provider["name"], model, provider.get("capabilities"),
                 )
                 logger.info(f"Attempting provider: {provider['name']} with model: {model}")
                 response = await self._run_provider_attempt(
-                    provider["adapter"].get_response(
+                    adapter.get_response(
                         client=provider["client"],
                         model=model,
-                        messages=self._required_image_messages(provider["adapter"], messages, images, provider["name"], model,
-                            provider.get("capabilities")),
+                        messages=adapter_messages,
                         tools=tools,
                         response_format=response_format,
                         extra_body=provider_cache_body(provider),
@@ -7178,6 +7186,7 @@ No other text or formatting.
                         keep_trailing_system=keep_trailing_system,
                         tool_executor=tool_executor,
                         cancel_token=cancel_token,
+                        **image_options,
                         **({"request_options": request_options} if request_options is not None else {}),
                     ),
                     provider["name"],

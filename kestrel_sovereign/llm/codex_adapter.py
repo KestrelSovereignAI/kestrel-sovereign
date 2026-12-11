@@ -47,7 +47,7 @@ import random
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -78,6 +78,7 @@ from kestrel_sovereign._async_ownership import await_owned_task
 from kestrel_sovereign.execution_custody import (
     execution_terminal_error,
     owned_execution_stream,
+    require_native_execution_admission,
 )
 
 from .completion_protocol import decode_tool_arguments
@@ -1024,6 +1025,7 @@ class CodexAdapter(LLMAdapter):
         self._model_catalog_loaded = False
         self._model_catalog_invalidated = False
         self._model_catalog_published_at = 0.0
+        self.model_catalog_failure: Optional[str] = None
         self._configured_codex_model: Optional[str] = None
         self._codex_config_known = False
         # session_id → (thread_id, fingerprint). The fingerprint guards
@@ -2866,21 +2868,20 @@ class CodexAdapter(LLMAdapter):
         tool_executor: Optional[ToolExecutor],
         cancel_token: Optional[CancelToken] = None,
         keep_trailing_system: bool = False,
+        eager_images: Optional[list[Union[str, bytes]]] = None,
+        require_images: bool = False,
     ) -> AsyncIterator[dict]:
         """Drive one turn; yield normalized events:
 
         ``{"text": str}`` | ``{"thinking": str}`` |
         ``{"tool_call": ToolCall}`` | ``{"final": (text, [ToolCall], usage)}``
         """
+        if eager_images:
+            await require_native_execution_admission(self)
         app = self._app_server()
         raise_if_cancelled(cancel_token)
         catalog = await self._load_live_codex_models(app, cancel_token)
         raise_if_cancelled(cancel_token)
-        instructions, input_messages, turn_developer_instructions = (
-            _extract_instructions_and_input(
-                messages, keep_trailing_system=keep_trailing_system,
-            )
-        )
         # Sanctioned subscription model + tools requires a hook-enforcing
         # executor (the app-server runs an inline tool loop). Without
         # one, the model would request tools and we'd have no safe way
@@ -2908,8 +2909,38 @@ class CodexAdapter(LLMAdapter):
                 "use openai:api or thread an executor through "
                 "generate_with_messages / stream_with_tool_detection."
             )
-        turn_settings = await self._resolve_codex_turn_settings(app, model, catalog)
-        self._publish_codex_models(catalog)
+        try:
+            turn_settings = await self._resolve_codex_turn_settings(app, model, catalog)
+            self._publish_codex_models(catalog)
+        except (Exception, asyncio.CancelledError):
+            self.invalidate_model_catalog()
+            raise
+        if eager_images:
+            selected = turn_settings.selected_model
+            if not selected:
+                raise CodexAppServerError("No live openai:plan model could be resolved for this image turn.")
+            # Send the same model whose catalog entry authorizes the image.
+            turn_settings = replace(turn_settings, model=selected)
+            supports_images = any(
+                (row.get("model") or row.get("id")) == selected
+                and isinstance(row.get("inputModalities"), list)
+                and "image" in row["inputModalities"]
+                for row in catalog.rows
+            )
+            if supports_images:
+                messages = self.attach_images_to_last_user_message(messages, eager_images)
+            elif require_images:
+                raise CodexAppServerError("selected route cannot transport this visual observation")
+            else:
+                logger.warning(
+                    "Eager vision: openai:plan/%s is not vision-capable; skipped %d image attachment(s)",
+                    selected, len(eager_images),
+                )
+        instructions, input_messages, turn_developer_instructions = (
+            _extract_instructions_and_input(
+                messages, keep_trailing_system=keep_trailing_system,
+            )
+        )
         instructions = self.contribute_system_prompt(
             turn_settings.selected_model or model, instructions,
         )
@@ -3564,6 +3595,8 @@ class CodexAdapter(LLMAdapter):
         tool_executor: Optional[ToolExecutor],
         cancel_token: Optional[CancelToken] = None,
         keep_trailing_system: bool = False,
+        eager_images: Optional[list[Union[str, bytes]]] = None,
+        require_images: bool = False,
     ) -> AsyncIterator[dict]:
         """One-shot retry around :meth:`_run_turn` for the narrow case
         of a transient codex/ChatGPT-Plus idle stall.
@@ -3604,6 +3637,9 @@ class CodexAdapter(LLMAdapter):
         """
         from kestrel_sovereign.execution_custody import require_execution_work
         require_execution_work()
+        image_options = (
+            {"eager_images": eager_images, "require_images": require_images} if eager_images else {}
+        )
         if tools:
             # See docstring: tool-bearing turns are outside the safe
             # retry envelope today. Delegate straight through.
@@ -3617,6 +3653,7 @@ class CodexAdapter(LLMAdapter):
                 model, messages, tools, session_id, tool_executor,
                 cancel_token=cancel_token,
                 keep_trailing_system=keep_trailing_system,
+                **image_options,
             )) as _owned_forwarder_3397:
                 async for ev in _owned_forwarder_3397:
                     yield ev
@@ -3631,6 +3668,7 @@ class CodexAdapter(LLMAdapter):
                     model, messages, None, session_id, None,
                     cancel_token=cancel_token,
                     keep_trailing_system=keep_trailing_system,
+                    **image_options,
                 )) as _owned_forwarder_3410:
                     async for ev in _owned_forwarder_3410:
                         events_yielded += 1
@@ -3704,6 +3742,11 @@ class CodexAdapter(LLMAdapter):
         tool_executor = kwargs.get("tool_executor")
         cancel_token = kwargs.get("cancel_token")
         keep_trailing_system = bool(kwargs.get("keep_trailing_system"))
+        eager_images = kwargs.get("eager_images")
+        image_options = (
+            {"eager_images": eager_images, "require_images": bool(kwargs.get("require_images"))}
+            if eager_images else {}
+        )
         content: Optional[str] = None
         tool_calls: Optional[List[ToolCall]] = None
         usage: Dict[str, Optional[int]] = {}
@@ -3715,6 +3758,7 @@ class CodexAdapter(LLMAdapter):
             model, messages, tools, session_id, tool_executor,
             cancel_token=cancel_token,
             keep_trailing_system=keep_trailing_system,
+            **image_options,
         )) as _owned_forwarder_3492:
             async for ev in _owned_forwarder_3492:
                 # Every turn event is the app-server still answering (#3552).
@@ -3783,6 +3827,7 @@ class CodexAdapter(LLMAdapter):
         tool_executor = kwargs.get("tool_executor")
         cancel_token = kwargs.get("cancel_token")
         keep_trailing_system = bool(kwargs.get("keep_trailing_system"))
+        eager_images = kwargs.get("eager_images")
         idx = 0
         # This is the canonical usage-bearing stream for both tool and plain
         # callers.  The retry helper already bypasses retries when ``tools`` is
@@ -3792,6 +3837,7 @@ class CodexAdapter(LLMAdapter):
             model, messages, tools, session_id, tool_executor,
             cancel_token=cancel_token,
             keep_trailing_system=keep_trailing_system,
+            **({"eager_images": eager_images} if eager_images else {}),
         )) as _owned_forwarder_3570:
             async for ev in _owned_forwarder_3570:
                 if "text" in ev:
@@ -3838,30 +3884,6 @@ class CodexAdapter(LLMAdapter):
         if max_age is not None and time.monotonic() - self._model_catalog_published_at >= max_age:
             return []
         return self._visible_codex_models() if membership else []
-
-    async def prepare_image_model(self, model: str, cancel_token: Optional[CancelToken]) -> str:
-        """Resolve Plan's model before the caller checks vision or attaches images."""
-        app = self._app_server()
-        catalog = await self._load_live_codex_models(app, cancel_token)
-        try:
-            settings = await self._resolve_codex_turn_settings(app, model, catalog)
-            self._publish_codex_models(catalog)
-        except (Exception, asyncio.CancelledError):
-            self.invalidate_model_catalog()
-            raise
-        if not settings.selected_model:
-            raise CodexAppServerError("No live openai:plan model could be resolved for this image turn.")
-        return settings.selected_model
-
-    def current_model_supports_vision(self, model: str) -> bool:
-        if model not in (self.live_model_membership() or ()):
-            return False
-        return any(
-            (row.get("model") or row.get("id")) == model
-            and isinstance(row.get("inputModalities"), list)
-            and "image" in row["inputModalities"]
-            for row in self._live_model_rows
-        )
 
     def invalidate_model_catalog(self) -> None:
         """Discard the use of a snapshot whose discovery failed admission."""
@@ -3934,6 +3956,7 @@ class CodexAdapter(LLMAdapter):
         self._model_catalog_loaded = True
         self._model_catalog_invalidated = False
         self._model_catalog_published_at = time.monotonic()
+        self.model_catalog_failure = None
 
     def _read_codex_models_cache(self) -> List[Dict[str, Any]]:
         """Current process's model snapshot (legacy accessor for callers)."""

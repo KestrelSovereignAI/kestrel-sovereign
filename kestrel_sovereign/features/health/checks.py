@@ -2426,7 +2426,7 @@ async def check_model_discovery(agent) -> Dict[str, Any]:
 
     snapshot = get_shared_model_cache().snapshot()
     failures = snapshot.discovery_failures if snapshot is not None else {}
-    scoped = getattr(llm_service, "_route_discovery_failures", None)
+    scoped = getattr(llm_service, "route_discovery_failures", None)
     failed_routes = {
         route: {"status": "failed", "error": _discovery_failure_class(error)}
         for route, error in scoped.items()
