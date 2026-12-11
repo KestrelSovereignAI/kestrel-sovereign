@@ -446,6 +446,30 @@ async def test_heartbeat_bootstrap_does_not_shadow_checkout_extra(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_hash_only_constitution_extra_does_not_shadow_bootstrap(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    extra = root / "special" / "KESTREL_CONSTITUTION.md"
+    extra.parent.mkdir()
+    extra.write_text("Extra archive\n")
+    bootstrap = OrderedDict([("KESTREL_CONSTITUTION.md", "Bootstrap archive\n")])
+    candidate = compute_ratifiable_doctrine_bundle(
+        project_root=root, extra_paths=["special/KESTREL_CONSTITUTION.md"],
+        bootstrap_files=bootstrap,
+    )
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Unanchored agent",
+            properties={"doctrine_anchored_paths": ["special/KESTREL_CONSTITUTION.md"]},
+        ))
+        agent = _agent(storage, root, bootstrap)
+        anchored = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=bootstrap,
+        )
+        assert anchored.hash == candidate.hash
+
+
+@pytest.mark.asyncio
 async def test_moved_checkout_retains_missing_symlink_target_extra(tmp_path):
     old_root = tmp_path / "old-checkout"
     _checkout(old_root)
@@ -480,9 +504,46 @@ async def test_moved_checkout_retains_missing_symlink_target_extra(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_moved_checkout_matches_original_broken_symlink_target(tmp_path):
+    old_root = tmp_path / "old-checkout"
+    _checkout(old_root)
+    target = old_root / "targets" / "TEAM.md"
+    target.parent.mkdir()
+    target.write_text("Team doctrine\n")
+    alias = old_root / "alias" / "TEAM.md"
+    alias.parent.mkdir()
+    alias.symlink_to(target)
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Symlink extra",
+            properties={"doctrine_anchored_paths": ["alias/TEAM.md"]},
+        ))
+        agent = _agent(storage, old_root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=old_root, bootstrap_files=OrderedDict(),
+        )
+        roles = (await storage.get_node(DID)).properties["doctrine_bundle_input_roles"]
+        new_root = tmp_path / "new-checkout"
+        old_root.rename(new_root)
+        replacement = new_root / "replacement" / "TEAM.md"
+        replacement.parent.mkdir()
+        replacement.symlink_to(target)
+        with pytest.raises(DoctrineBundleError, match="Previously anchored doctrine file is missing"):
+            compute_ratifiable_doctrine_bundle(
+                project_root=new_root, extra_paths=["replacement/TEAM.md"],
+                bootstrap_files=OrderedDict(),
+                previously_anchored_files=before.files,
+                previous_input_roles=roles,
+            )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("contents", [
     "[bootstrap\ninvalid",
     "bootstrap = 'invalid'",
+    "bootstrap = false",
+    "bootstrap = 0",
+    "bootstrap = []",
     "[bootstrap]\nmax_total_chars = 'invalid'",
 ])
 async def test_invalid_bootstrap_budget_config_refuses_ratification(
@@ -505,6 +566,61 @@ async def test_invalid_bootstrap_budget_config_refuses_ratification(
     agent = SimpleNamespace(context_builder=_LoaderBuilder(loader))
     with pytest.raises(DoctrineBundleError, match="Durable bootstrap configuration is invalid"):
         await ratifiable_bootstrap_snapshot(agent)
+
+
+@pytest.mark.asyncio
+async def test_budget_change_during_canonical_lookup_refuses_ratification(tmp_path, monkeypatch):
+    from kestrel_sovereign import config
+    from kestrel_sovereign.agent.doctrine_bundle import ratifiable_bootstrap_snapshot
+
+    limits = {"max_chars_per_file": 500, "max_total_chars": 1000}
+    monkeypatch.setattr(
+        config, "load_section",
+        lambda section, *, strict=False: limits if section == "bootstrap" else {},
+    )
+    data = tmp_path / "agent-data"
+    data.mkdir()
+    (data / "TOOLS.md").write_text("T" * 400)
+    loader = BootstrapLoader(
+        agent_data_path=str(data), file_order=["TOOLS.md"],
+        max_chars_per_file=500, max_total_chars=1000,
+        budget_resolver=configured_bootstrap_budgets,
+    )
+    assert len(loader.load()["TOOLS.md"]) == 400
+
+    async def lookup():
+        limits["max_chars_per_file"] = 100
+        return None
+
+    agent = SimpleNamespace(context_builder=SimpleNamespace(
+        _bootstrap_loader=loader,
+        storage=SimpleNamespace(get_current_agent_resource=lookup),
+    ))
+    with pytest.raises(DoctrineBundleError, match="Loaded bootstrap inputs differ from a fresh durable load"):
+        await ratifiable_bootstrap_snapshot(agent)
+
+
+@pytest.mark.asyncio
+async def test_first_anchor_refuses_provenance_rejected_by_privacy_schema(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data = tmp_path / "agent-data"
+    data.mkdir()
+    target = data / "guidance\r.md"
+    target.write_text("Tool guidance\n")
+    (data / "TOOLS.md").symlink_to(target)
+    loader = BootstrapLoader(agent_data_path=str(data), file_order=["TOOLS.md"])
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Unanchored agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = _LoaderBuilder(loader)
+        with pytest.raises(DoctrineBundleError, match="provenance is not valid"):
+            await anchor_doctrine_bundle(
+                agent, project_root=root, bootstrap_files=OrderedDict(loader.load()),
+            )
+        assert "doctrine_bundle_hash" not in (await storage.get_node(DID)).properties
 
 
 @pytest.mark.asyncio

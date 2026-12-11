@@ -273,7 +273,7 @@ def load_section(section: str, *, strict: bool = False) -> Dict[str, Any]:
                 with open(config_path, 'r', encoding='utf-8') as f:
                     data = toml.load(f)
                 result = data.get(section, {})
-                if result and not isinstance(result, dict):
+                if section in data and not isinstance(result, dict):
                     if strict:
                         raise ValueError(
                             f"Invalid {section} section in {config_path}: expected a table"

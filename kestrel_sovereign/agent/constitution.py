@@ -427,6 +427,7 @@ class ConstitutionMixin:
         for audit but the model would never see the doctrine content.
         """
         from kestrel_sovereign.agent.doctrine_bundle import (
+            NON_INJECTED_ANCHORED_DOCTRINE_NAMES,
             read_doctrine_bundle_for_receipt, validate_doctrine_injection_names,
         )
 
@@ -446,7 +447,7 @@ class ConstitutionMixin:
         # The bundle HASH still includes the constitution file (for
         # drift-detection completeness via `compute_doctrine_bundle_hash`);
         # only the prompt-injection set excludes it.
-        skip_names = {"KESTREL_CONSTITUTION.md"}
+        skip_names = NON_INJECTED_ANCHORED_DOCTRINE_NAMES
 
         validate_doctrine_injection_names(anchored_paths)
 

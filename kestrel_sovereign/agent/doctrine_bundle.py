@@ -69,6 +69,7 @@ from typing import Any, List, Optional, Tuple
 from kestrel_sovereign.storage.privacy_wrapper import (
     _resolve_durable_persistence_gate,
     acquire_control_plane_capability,
+    is_valid_doctrine_input_roles,
     optional_durable_persistence_gate,
 )
 from kestrel_sovereign.storage.async_graph_store import NodeSwapResult
@@ -166,6 +167,7 @@ DEFAULT_ANCHORED_PATHS: List[str] = [
     "docs/TORTOISE_DOCTRINE.md",
     "AGENTS.md",
 ]
+NON_INJECTED_ANCHORED_DOCTRINE_NAMES = frozenset({"KESTREL_CONSTITUTION.md"})
 
 
 @dataclass(frozen=True)
@@ -261,7 +263,7 @@ def doctrine_input_roles(
     sources = bootstrap_sources or {name: f"in-memory:{name}" for name in names}
     if set(sources) != set(names) or any(not sources[name] for name in names):
         raise DoctrineBundleError("Doctrine bootstrap sources do not match loaded inputs")
-    return {
+    roles = {
         "anchored_files": checkout,
         "bootstrap_names": names,
         "checkout_root": str(_absolute_doctrine_path(project_root)),
@@ -270,6 +272,11 @@ def doctrine_input_roles(
         "bootstrap_sources": [sources[name] for name in names],
         **({"source_targets": list(targets)} if targets else {}),
     }
+    if not is_valid_doctrine_input_roles(roles):
+        raise DoctrineBundleError(
+            "Doctrine input provenance is not valid for durable identity storage"
+        )
+    return roles
 
 
 def doctrine_candidate_source_token(
@@ -362,6 +369,8 @@ async def ratifiable_bootstrap_snapshot(
         FeatureContributionRuntimeError,
     )
 
+    first = _bootstrap_snapshot_now(agent)
+    canonical_soul = await require_canonical_soul_for_reanchor(agent, first.files)
     try:
         durable_loader = await loader.loaded_from_durable_config()
     except (FeatureContributionRuntimeError, ValueError) as exc:
@@ -370,7 +379,6 @@ async def ratifiable_bootstrap_snapshot(
         ) from exc
     if durable_loader is None:
         raise DoctrineBundleError("Durable bootstrap configuration could not be read")
-    first = _bootstrap_snapshot_now(agent)
     if first.file_order != durable_loader.file_order and not (
         first.rejected_names or first.load_failures or first.render_failures
     ):
@@ -378,10 +386,6 @@ async def ratifiable_bootstrap_snapshot(
             "Live bootstrap order differs from restart-time configuration; "
             "persist or undo the bootstrap change before ratification"
         )
-    canonical_soul = await require_canonical_soul_for_reanchor(agent, first.files)
-    # The canonical resource lookup yields. Re-read the durable checkout after
-    # that gap so an edit made during the lookup cannot hide in both caches.
-    durable_loader.reload()
     if canonical_soul is not None:
         content, source = canonical_soul
         durable_loader.set_effective_file("SOUL.md", content, source=source)
@@ -610,6 +614,13 @@ def compute_ratifiable_doctrine_bundle(
             return previous_root / old
         return old
 
+    def matches_recorded_target(path: Path, recorded: str) -> bool:
+        """Match both the original target and its moved-checkout equivalent."""
+        for target in (Path(recorded), moved_extra_source(recorded)):
+            if same_missing_leaf(path, target) or realpath(path) == realpath(target):
+                return True
+        return False
+
     for default in DEFAULT_ANCHORED_PATHS:
         if cursor >= len(checkout_list):
             break
@@ -761,14 +772,8 @@ def compute_ratifiable_doctrine_bundle(
                     )
                     or (
                         prior_targets is not None
-                        and (
-                            same_missing_leaf(
-                                path,
-                                moved_extra_source(prior_targets[target_offset + index]),
-                            )
-                            or realpath(path) == str(moved_extra_source(
-                                prior_targets[target_offset + index]
-                            ))
+                        and matches_recorded_target(
+                            path, prior_targets[target_offset + index],
                         )
                     )
                     or (
@@ -950,7 +955,10 @@ def validate_doctrine_injection_names(
         validate_anchored_doctrine_names,
     )
 
-    names = [path.name for path in paths if path.name != "KESTREL_CONSTITUTION.md"]
+    names = [
+        path.name for path in paths
+        if path.name not in NON_INJECTED_ANCHORED_DOCTRINE_NAMES
+    ]
     validate_anchored_doctrine_names(names)
     if require_unique:
         seen: set[str] = set()
@@ -976,6 +984,7 @@ def reject_shadowed_bootstrap_extras(
     shadowed = {
         path.name for path in paths[len(DEFAULT_ANCHORED_PATHS):]
         if str(path) in contributing
+        and path.name not in NON_INJECTED_ANCHORED_DOCTRINE_NAMES
     } & {
         name for name in bootstrap_files
         if legacy_bootstrap_audit_name(name) is not None

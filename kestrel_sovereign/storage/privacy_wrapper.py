@@ -1737,7 +1737,7 @@ def _is_path_list_or_none(value: Any) -> bool:
     )
 
 
-def _is_doctrine_input_roles(value: Any) -> bool:
+def is_valid_doctrine_input_roles(value: Any) -> bool:
     if not isinstance(value, dict):
         return False
     legacy_keys = {"anchored_files", "bootstrap_names"}
@@ -1923,7 +1923,7 @@ _STRUCTURAL_NODE_SHAPES: Dict[str, _StructuralNodeShape] = {
             "constitution_reanchor_history": _is_governance_receipt,
             "doctrine_bundle_hash": _is_hex_hash_or_none,
             "doctrine_bundle_files": _is_path_list_or_none,
-            "doctrine_bundle_input_roles": _is_doctrine_input_roles,
+            "doctrine_bundle_input_roles": is_valid_doctrine_input_roles,
             "doctrine_bundle_anchored_at": _is_iso_timestamp_or_none,
             "doctrine_bundle_reanchor": _is_governance_receipt,
             "doctrine_bundle_reanchor_history": _is_governance_receipt,
