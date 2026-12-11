@@ -105,7 +105,8 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
                 return require_committed_selection
             registered = required or pending or any(
                 value is selected for value in getattr(host, "features", {}).values())
-            activation_token = getattr(selected, "_kestrel_activation_token", None)
+            activation_token = (direct_batch.feature_activation if selected is mounted_feature
+                                else getattr(selected, "_kestrel_activation_token", None))
             originals.append((selected, registered, activation_token))
     if not originals and not direct_selected:
         def require_stable_selection():
@@ -139,55 +140,35 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
     return require_current
 
 
-def _tool_implementation(tool):
+def _tool_implementation(tool, *, concrete):
     """Snapshot the callable and the objects bound to a catalog wrapper."""
     declared = getattr(tool, "func", None)
     execute = tool.execute if declared is None else declared
+
+    def bound_value(value):
+        # Concrete callables keep their live state. For recreated wrappers,
+        # equivalent metadata may be allocated anew on every catalog read.
+        if (concrete or declared is not None) and type(value) in (dict, list, tuple):
+            return _BindingReference(value)
+        return _freeze_binding(value)
+
+    def bindings(args, kwargs):
+        return (tuple(bound_value(value) for value in args),
+                {key: bound_value(value) for key, value in kwargs.items()})
+
     applications = []
     while isinstance(execute, partial):
-        applications.append((execute.args, dict(execute.keywords or {})))
+        applications.append(bindings(execute.args, execute.keywords or {}))
         execute = execute.func
     function = getattr(execute, "__func__", execute)
     if not isinstance(function, FunctionType):
-        return execute, (), (), {}, applications
+        return _BindingReference(execute), (), (), applications
     captures = tuple(cell.cell_contents for cell in function.__closure__ or ())
     if declared is not None:
         captures = (getattr(execute, "__self__", None), *captures)
     identity = function if declared is not None else function.__code__
-    return (identity, captures, function.__defaults__ or (),
-            dict(function.__kwdefaults__ or {}), applications)
-
-
-def _same_bound_value(first, second):
-    if first is second:
-        return True
-    if type(first) is type(second) and type(first) in (str, bytes, bool, int, float):
-        return first == second
-    if isinstance(first, ToolSchema) and isinstance(second, ToolSchema):
-        return first.to_openai_format() == second.to_openai_format()
-    return (isinstance(first, MethodType) and isinstance(second, MethodType)
-            and first.__self__ is second.__self__ and first.__func__ is second.__func__)
-
-
-def _same_named_bindings(first, second):
-    return first.keys() == second.keys() and all(_same_bound_value(value, second[key])
-        for key, value in first.items())
-
-
-def _same_tool_implementation(original, tool):
-    function, captures, defaults, named_defaults, applications = original
-    current, current_captures, current_defaults, current_named, current_apps = _tool_implementation(tool)
-
-    def same_positional(first, second):
-        return len(first) == len(second) and all(_same_bound_value(a, b) for a, b in zip(first, second))
-
-    return (function is current
-            and same_positional(captures, current_captures)
-            and same_positional(defaults, current_defaults)
-            and _same_named_bindings(named_defaults, current_named)
-            and len(applications) == len(current_apps)
-            and all(same_positional(args, other_args) and _same_named_bindings(kwargs, other_kwargs)
-                for (args, kwargs), (other_args, other_kwargs) in zip(applications, current_apps)))
+    return (_BindingReference(identity), tuple(bound_value(value) for value in captures),
+            bindings(function.__defaults__ or (), function.__kwdefaults__ or {}), applications)
 
 
 @dataclass(eq=False, frozen=True, repr=False)
@@ -249,10 +230,11 @@ def _wrapper_bindings(tool):
 
 
 def _tool_argument_contract(tool):
+    from kestrel_sovereign.agent.direct_tool_arguments import tool_argument_contract
+
     schema = getattr(tool, "schema", None)
-    input_schema = getattr(tool, "input_schema", None)
-    return (_freeze_binding(schema) if isinstance(schema, ToolSchema) else None,
-            _freeze_binding(input_schema) if isinstance(input_schema, dict) else None)
+    return _freeze_binding((schema if isinstance(schema, ToolSchema) else None,
+                            tool_argument_contract(tool)))
 
 
 def _feature_catalog_snapshots(feature):
@@ -269,7 +251,6 @@ def _feature_catalog_snapshots(feature):
 def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalog_resolver):
     """Bind a catalog selection to its implementation and any mount of that tool."""
     name = tool.name
-    implementation = _tool_implementation(tool)
     argument_contract = _tool_argument_contract(tool)
     feature_owners = (feature.name, feature.tool_name)
 
@@ -289,6 +270,7 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalo
     # implementations construct wrappers on demand, so compare their methods
     # while retaining the exact object for concrete catalogs.
     concrete = published is tool or (published is not None and second is published)
+    implementation = _tool_implementation(tool, concrete=concrete)
     wrapper_bindings = (_wrapper_bindings(tool)
         if not concrete and getattr(tool, "func", None) is None else None)
 
@@ -310,7 +292,7 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalo
         current = catalog_entry()
         same_tool = (published is not None and current is not None and current.name == name
                      and (not concrete or current is tool)
-                     and _same_tool_implementation(implementation, current)
+                     and _tool_implementation(current, concrete=concrete) == implementation
                      and _tool_argument_contract(current) == argument_contract
                      and (wrapper_bindings is None or wrapper_bindings == _wrapper_bindings(current)))
         if not same_tool or mounts() != original_mounts:
@@ -358,6 +340,7 @@ class _OwnerRegistration:
     owner: str
     registration_id: str
     feature: Any | None = None
+    feature_activation: object | None = None
     task_holds: set = field(default_factory=set)
 
 
@@ -831,17 +814,14 @@ class ToolRegistryMixin:
         )
 
     def _feature_for_tool_owner(self, owner):
-        """Resolve the registered Feature behind its exact mount owner."""
+        """Resolve the published Feature matching the tool's permission owner."""
         if owner is None:
             return None
-        for features in (getattr(self, "_activating_tool_features", {}), getattr(self, "features", {})):
-            for feature in features.values():
-                if getattr(feature, "tool_name", None) == owner:
-                    return feature
-            if owner in features:
-                return features[owner]
-        registration = getattr(self, "_explored_features", {}).get(owner)
-        return registration.feature if isinstance(registration, _OwnerRegistration) else None
+        features = getattr(self, "features", {})
+        for feature in features.values():
+            if getattr(feature, "tool_name", None) == owner:
+                return feature
+        return features.get(owner)
 
     def register_dynamic_tools(
         self, owner: str, tools, *, pin: bool = False,
@@ -933,7 +913,8 @@ class ToolRegistryMixin:
             feature = _activating_mount_feature(self)
         if feature is None:
             feature = self._feature_for_tool_owner(owner)
-        registration = _OwnerRegistration(owner, registration_id, feature=feature)
+        registration = _OwnerRegistration(owner, registration_id, feature=feature,
+            feature_activation=getattr(feature, "_kestrel_activation_token", None))
         self._explored_features[owner] = registration
         if pin:
             self._pinned_features.add(owner)
@@ -988,6 +969,18 @@ class ToolRegistryMixin:
         if to_remove or was_mounted:
             bump_registry_generation(self)
         return len(to_remove)
+
+    def _unregister_feature_tool_mounts(self, feature, canonical_owner):
+        """Retire exact lifecycle mounts and return their formerly mounted names."""
+        owners = {owner for owner, batch in self._explored_features.items()
+                  if isinstance(batch, _OwnerRegistration) and batch.feature is feature}
+        canonical = self._explored_features.get(canonical_owner)
+        if not isinstance(canonical, _OwnerRegistration) or canonical.feature is None:
+            owners.add(canonical_owner)
+        removed = {name for name, owner in self._tool_to_feature.items() if owner in owners}
+        for owner in owners:
+            self.unregister_dynamic_tools(owner)
+        return removed
 
     def _register_explored_feature_tools(self, feature) -> None:
         """Register a feature's individual tools for direct calling.

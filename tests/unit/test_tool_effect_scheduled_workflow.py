@@ -43,7 +43,7 @@ async def scheduled_case(owner, tmp_path):
             pass
 
         @tool(name='scheduled_file_effect', description='Write the original scheduled marker')
-        async def scheduled_file_effect(self) -> dict:
+        async def scheduled_file_effect(self, marker: str | None = None) -> dict:
             execution = get_current_scheduler_execution()
             assert execution is not None and execution.agent_id == owner.did
             observed.append(execution.idempotency_key)
@@ -226,6 +226,63 @@ async def test_scheduled_isolated_tool_republished_after_claim_is_refused(
             assert catalog == [replacement]
         else:
             assert original.input_schema == replacement.input_schema
+        assert not case.witness.exists()
+        assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+    finally:
+        await runner.stop()
+
+
+@pytest.mark.parametrize('contract', ['inputSchema', 'nullable'])
+async def test_scheduled_tool_argument_contract_changed_after_claim_is_refused(
+    scheduled_case, monkeypatch, contract,
+):
+    from kestrel_sdk.tools import ToolCategory, ToolSchema
+
+    case = scheduled_case
+    name = 'scheduled_file_effect'
+    if contract == 'inputSchema':
+        class ProxyTool:
+            schema = ToolSchema(name, 'Call an open schema proxy', ToolCategory.UTILITY)
+            inputSchema = {'type': 'object', 'additionalProperties': True}
+
+            async def execute(self, **arguments):
+                case.witness.write_text(str(arguments))
+                return {'success': True}
+
+        selected = ProxyTool()
+        selected.name = name
+
+        def change_contract():
+            selected.inputSchema['additionalProperties'] = False
+
+        arguments = {'marker': 'allowed by the original schema'}
+    else:
+        selected, = case.feature.get_tools()
+        parameter, = selected.func._tool_schema['parameters']
+        assert parameter.nullable
+
+        def change_contract():
+            parameter.nullable = False
+
+        arguments = {'marker': None}
+
+    monkeypatch.setattr(case.feature, 'get_tools', lambda: [selected])
+    claim = case.owner.tool_effect_store.claim
+    changes = []
+
+    async def claim_then_change_contract(*args, **kwargs):
+        receipt = await claim(*args, **kwargs)
+        change_contract()
+        changes.append(True)
+        return receipt
+
+    monkeypatch.setattr(case.owner.tool_effect_store, 'claim', claim_then_change_contract)
+    runner = SchedulerRunner(case.database, case.owner.did, case.scheduler._lookup_and_run_tool,
+        owner_id='owned-changed-contract-scheduler')
+    try:
+        await seed_occurrence(case, runner, name, arguments)
+        await tick_and_settle(runner)
+        assert changes
         assert not case.witness.exists()
         assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
     finally:

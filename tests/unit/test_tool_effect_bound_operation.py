@@ -563,6 +563,74 @@ async def test_plain_tool_promoted_during_activation_cannot_use_pending_selectio
     assert witness.read_text() == 'committed\n'
 
 
+async def test_aliased_mount_retains_its_permission_key_and_retires_on_disable(bound_operation):
+    from kestrel_sovereign.features.base import Feature
+
+    owner, original, _ = bound_operation
+    assert owner.unregister_dynamic_tools(original.owner) == 1
+    alias = 'separate-feature-permissions'
+    bindings = []
+
+    class MountFeature(Feature):
+        tool_description = 'Mount an operation under its own permission key'
+
+        async def initialize(self):
+            pass
+
+        async def on_enable(self):
+            assert owner.register_dynamic_tools(alias, [original.tool],
+                on_registered=lambda _tool, binding: bindings.append(binding)) == 1
+
+    feature = MountFeature(owner)
+    await owner._activate_feature_runtime(feature)
+    initial, = bindings
+    assert initial.is_current
+    assert initial.security_feature == alias
+    assert owner._security_feature_name_for_tool(initial.name) == alias
+
+    await owner._unregister_feature_runtime(feature, unload=False)
+    assert not initial.is_current
+    assert initial.name not in owner._direct_tools
+
+    await owner._activate_feature_runtime(feature)
+    _, reenabled = bindings
+    assert not initial.is_current
+    assert reenabled.is_current
+    assert reenabled.name == initial.name
+    assert reenabled.security_feature == alias
+
+
+async def test_existing_mount_cannot_be_selected_under_a_new_activation(bound_operation):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
+    from kestrel_sovereign.features.base import Feature
+
+    owner, original, _ = bound_operation
+    assert owner.unregister_dynamic_tools(original.owner) == 1
+
+    class MountFeature(Feature):
+        tool_description = 'Keep the operation mount scoped to its activation'
+
+        async def initialize(self):
+            pass
+
+    feature = MountFeature(owner)
+    await owner._activate_feature_runtime(feature)
+    bindings = []
+    assert owner.register_dynamic_tools('separate-one-time-mount', [original.tool], feature=feature,
+        on_registered=lambda _tool, binding: bindings.append(binding)) == 1
+    name = bindings[0].name
+    _capture_tool_feature_registration(owner, original.tool, tool_name=name)()
+
+    # Isolate the registration check from teardown removing the old mount.
+    with owner._publishing_feature_tools(feature):
+        assert feature._kestrel_activation_pending
+    assert owner._direct_tools[name] is original.tool
+    validate = _capture_tool_feature_registration(owner, original.tool, tool_name=name)
+    with pytest.raises(ResourceConflict, match='Original feature ownership or registration changed'):
+        validate()
+
+
 async def test_named_feature_tool_replaced_after_claim_cannot_execute(bound_operation, monkeypatch):
     from kestrel_sdk.resources import ResourceConflict
     from kestrel_sovereign.features.base import Feature

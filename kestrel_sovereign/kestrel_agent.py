@@ -7359,9 +7359,6 @@ class KestrelAgent(
 
         feature._kestrel_activation_pending = True
         feature._kestrel_activation_token = object()
-        activating = self.__dict__.setdefault('_activating_tool_features', {})
-        name = feature.name
-        activating[name] = feature
         committed = False
         try:
             with _activation_tool_mount_scope(self, feature):
@@ -7372,8 +7369,6 @@ class KestrelAgent(
                 feature._kestrel_activation_pending = False
             else:
                 feature._kestrel_activation_token = object()
-            if activating.get(name) is feature:
-                del activating[name]
 
     async def _register_feature(
         self,
@@ -7943,13 +7938,7 @@ class KestrelAgent(
 
         # Dynamic tools + hidden-tool bookkeeping (independent of the above).
         try:
-            # Capture the owned tool names before unregister mutates the maps;
-            # _tool_context_hidden_tools is reconciled against them below.
-            to_remove = [
-                name for name, owner in self._tool_to_feature.items()
-                if owner == feature_tool_name
-            ]
-            self.unregister_dynamic_tools(feature_tool_name)
+            to_remove = self._unregister_feature_tool_mounts(feature, feature_tool_name)
             if isinstance(getattr(self, "_tool_context_hidden_features", None), set):
                 self._tool_context_hidden_features.discard(feature_tool_name)
                 self._tool_context_hidden_features.discard(feature_key)

@@ -61,14 +61,17 @@ async def concrete_feature(native_tool_effect_agent, tmp_path, request):
                         return await original_feature.concrete_effect()
 
                 return [CatalogTool()]
+            metadata = {'values': [1, 'two']} if tool_style == 'metadata' else None
             class PlainTool:
                 name = 'concrete_effect'
                 schema = ToolSchema(name, 'Use the original feature host', ToolCategory.UTILITY)
                 async def execute(self):
+                    if metadata is not None:
+                        assert metadata['values'] == [1, 'two']
                     return await original_feature.concrete_effect()
             wrapper = PlainTool()
             if tool_style == 'metadata':
-                wrapper.metadata = {'values': [1, 'two']}
+                wrapper.metadata = metadata
             return [wrapper]
 
     feature = ConcreteFeature(host)
