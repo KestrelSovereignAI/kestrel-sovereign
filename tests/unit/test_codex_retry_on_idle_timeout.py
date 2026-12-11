@@ -348,7 +348,7 @@ async def test_queued_same_session_turn_re_resolves_after_idle_timeout():
     ensure_results = []
 
     async def ensure_thread(
-        app, session_id, model, instructions, tools, *, resolved_settings=None
+        app, session_id, model, instructions, tools, *, resolved_settings=None, runtime=None
     ):
         cached = adapter._session_threads.get(session_id)
         if cached:
@@ -479,7 +479,7 @@ async def test_empty_session_id_completes_without_thread_re_resolution():
     ensure_calls = 0
 
     async def ensure_thread(
-        app, session_id, model, instructions, tools, *, resolved_settings=None
+        app, session_id, model, instructions, tools, *, resolved_settings=None, runtime=None
     ):
         nonlocal ensure_calls
         ensure_calls += 1
