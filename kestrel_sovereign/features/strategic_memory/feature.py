@@ -1308,6 +1308,24 @@ class StrategicMemoryFeature(Feature):
             caveat=caveat,
         )
 
+    def decision_index_source_matches_loaded(self) -> bool:
+        """Check the canonical strategy bytes without changing the live index."""
+        if (
+            self._strategy_path is None
+            or self._disk_digest is None
+            or self._strategy_unsaved_changes
+        ):
+            return False
+        try:
+            raw, target = _read_strategy_source(self._strategy_path)
+        except OSError:
+            return False
+        return (
+            raw is not None
+            and _strategy_digest(raw) == self._disk_digest
+            and target == self._strategy_source_target
+        )
+
     async def recent_decisions(self, earliest: date) -> RecentDecisions:
         """Decisions dated ``earliest`` or later, read from STRATEGY.yaml now.
 

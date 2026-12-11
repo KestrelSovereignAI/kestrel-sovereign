@@ -642,7 +642,8 @@ Then, for each agent in a multi-agent home:
    bootstrap input,
    failed bootstrap configuration or canonical SOUL loading, invalid UTF-8,
    a bootstrap order change that was not persisted for restart, or cached
-   bootstrap text that differs from a fresh durable load,
+   bootstrap text that differs from a fresh durable load, or a decision index
+   whose canonical `STRATEGY.yaml` changed after loading,
    a navigation page
    in the archived Constitution slot, a missing existing anchor or its prior
    contributing-file list, a different

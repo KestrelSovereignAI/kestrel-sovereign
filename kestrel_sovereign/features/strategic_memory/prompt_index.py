@@ -246,4 +246,7 @@ def decision_index_section(agent: Any) -> RenderedSection:
             agent.get_feature("StrategicMemoryFeature"),
             "_strategy_source_target", None,
         ),
+        source_matches_loaded=lambda: agent.get_feature(
+            "StrategicMemoryFeature"
+        ).decision_index_source_matches_loaded(),
     )

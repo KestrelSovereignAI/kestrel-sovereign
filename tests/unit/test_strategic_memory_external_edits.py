@@ -33,6 +33,10 @@ from kestrel_sovereign.features.strategic_memory.prompt_index import (
     DECISION_INDEX_SECTION,
     decision_index_section,
 )
+from kestrel_sovereign.agent.doctrine_bundle import (
+    DoctrineBundleError,
+    ratifiable_bootstrap_snapshot,
+)
 from kestrel_sovereign.features.strategic_memory.ledger import (
     BLOCKERS_KEY,
     LEDGER_FILENAME,
@@ -523,6 +527,29 @@ class TestRefusedWritesLeaveTheFileUntouched:
 
 
 class TestFailedWritesLeaveTheOriginalIntact:
+    @pytest.mark.asyncio
+    async def test_external_strategy_edit_refuses_cached_decision_index_ratification(self, tmp_path):
+        feature = await _feature(tmp_path, _BRIEF)
+        provider = SimpleNamespace(get_feature=lambda name: (
+            feature if name == "StrategicMemoryFeature"
+            else SimpleNamespace(enabled=True)
+        ))
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+        assert DECISION_INDEX_SECTION in loader.load()
+        assert feature.decision_index_source_matches_loaded() is True
+        _edit_on_disk(tmp_path, lambda data: data["decisions"].append({
+            "date": "2026-07-02", "session": "2", "decision": "new external decision",
+            "rationale": "manual edit", "impact": "",
+        }))
+        assert feature.decision_index_source_matches_loaded() is False
+        agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
+
+        with pytest.raises(DoctrineBundleError, match="Rendered bootstrap source changed"):
+            await ratifiable_bootstrap_snapshot(agent)
+
     @pytest.mark.asyncio
     async def test_unsaved_decision_index_is_ineligible_for_ratification(self, tmp_path):
         feature = await _feature(tmp_path, _BRIEF)

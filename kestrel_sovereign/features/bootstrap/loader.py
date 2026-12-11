@@ -92,7 +92,8 @@ class RenderedSection:
     section, so a renderer owns its own budget and says itself what it left
     out; and it reports a section the budget or a failed render left out as
     skipped, never as absent. ``source`` is the file it is rendered from,
-    reported as its path.
+    reported as its path. ``source_matches_loaded`` lets ratification confirm
+    a renderer's source is still the version held by the running feature.
     """
 
     name: str
@@ -101,6 +102,7 @@ class RenderedSection:
     is_failure: Optional[Callable[[str], bool]] = None
     source_path: Optional[Callable[[], Optional[str]]] = None
     source_target: Optional[Callable[[], Optional[str]]] = None
+    source_matches_loaded: Optional[Callable[[], bool]] = None
 
 DEFAULT_MAX_BYTES_PER_FILE = 10_240      # 10 KB
 DEFAULT_MAX_TOTAL_BYTES = 51_200         # 50 KB

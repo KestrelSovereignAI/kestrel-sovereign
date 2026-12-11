@@ -372,17 +372,40 @@ async def ratifiable_bootstrap_snapshot(
             "Live bootstrap order differs from restart-time configuration; "
             "persist or undo the bootstrap change before ratification"
         )
-    await require_canonical_soul_for_reanchor(agent, first.files)
+    canonical_soul = await require_canonical_soul_for_reanchor(agent, first.files)
+    if canonical_soul is not None:
+        content, source = canonical_soul
+        durable_loader.set_effective_file("SOUL.md", content, source=source)
+    for name in first.files:
+        section = loader._sections.get(name)
+        if (
+            name not in first.render_failures
+            and name not in first.load_failures
+            and section is not None
+            and section.source_matches_loaded is not None
+        ):
+            if not section.source_matches_loaded():
+                raise DoctrineBundleError(
+                    f"Rendered bootstrap source changed after loading: {name}; "
+                    "reload its source before ratification"
+                )
+    fresh_rejected = durable_loader.rejected_names - first.rejected_names
+    if fresh_rejected:
+        raise DoctrineBundleError(
+            "Fresh bootstrap load rejected a configured input: "
+            + ", ".join(sorted(fresh_rejected))
+        )
+    fresh_failed = (
+        durable_loader.load_failures | durable_loader.render_failures
+    ) - (first.load_failures | first.render_failures)
+    if fresh_failed:
+        raise DoctrineBundleError(
+            "Fresh bootstrap load failed for a configured input: "
+            + ", ".join(sorted(fresh_failed))
+        )
     durable_files = OrderedDict(durable_loader.load())
     durable_sources = _bootstrap_sources_for_loader(durable_loader, durable_files)
-    live_files = first.files.copy()
-    live_sources = first.sources.copy()
-    if live_sources.get("SOUL.md", "").startswith("agent-resource:"):
-        live_files.pop("SOUL.md", None)
-        live_sources.pop("SOUL.md", None)
-        durable_files.pop("SOUL.md", None)
-        durable_sources.pop("SOUL.md", None)
-    if live_files != durable_files or live_sources != durable_sources:
+    if first.files != durable_files or first.sources != durable_sources:
         raise DoctrineBundleError(
             "Loaded bootstrap inputs differ from a fresh durable load; "
             "reload or repair the bootstrap sources before ratification"
@@ -622,7 +645,14 @@ def compute_ratifiable_doctrine_bundle(
                 "Legacy doctrine receipt has an ambiguous bare checkout or "
                 "bootstrap input; establish provenance before ratification"
             )
-        if expected is not None and recorded == expected:
+        if expected is not None and (
+            recorded == expected
+            or same_missing_leaf(expected, recorded)
+            or (
+                previous_root is not None
+                and same_missing_leaf(expected, moved_extra_source(str(recorded)))
+            )
+        ):
             cursor += 1
     # Only a coherent full default prefix establishes the old checkout root.
     # Any one default-shaped path in a partial receipt may instead be an
@@ -720,8 +750,16 @@ def compute_ratifiable_doctrine_bundle(
                     )
                     for index, recorded in enumerate(recorded_checkout_extras)
                 )
-            elif previous_root_trusted and previous_root is not None and not rel.is_absolute():
-                recorded_extra = str(previous_root / rel) in recorded_checkout_extras
+            elif previous_root_trusted and previous_root is not None:
+                recorded_extra = any(
+                    same_missing_leaf(path, moved_extra_source(recorded))
+                    or same_missing_leaf(
+                        path,
+                        Path(recorded) if Path(recorded).is_absolute()
+                        else previous_root / recorded,
+                    )
+                    for recorded in checkout_list[len(DEFAULT_ANCHORED_PATHS):]
+                )
             else:
                 recorded_extra = any(
                     matches_configured_extra(Path(recorded), str(rel))
@@ -821,7 +859,7 @@ def canonical_soul_read_failed_for_reanchor(agent: Any) -> bool:
 
 async def require_canonical_soul_for_reanchor(
     agent: Any, bootstrap_files: OrderedDict[str, str],
-) -> None:
+) -> Optional[tuple[str, str]]:
     """Refuse a session-only SOUL when boot serves a canonical resource."""
     builder = getattr(agent, "context_builder", None)
     loader = _runtime_bootstrap_loader(agent)
@@ -848,6 +886,7 @@ async def require_canonical_soul_for_reanchor(
             "Loaded SOUL.md is not the canonical SOUL resource; load the "
             "canonical resource before ratification"
         )
+    return resource.content, expected_source
 
 
 def validate_doctrine_injection_names(

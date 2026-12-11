@@ -645,6 +645,45 @@ def test_legacy_bootstrap_entry_does_not_block_unrelated_new_extra(tmp_path, pre
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("moved_checkout", [False, True])
+async def test_reanchor_refuses_missing_legacy_extra_with_equivalent_path(
+    tmp_path, moved_checkout,
+):
+    old_root = tmp_path / "old-checkout"
+    _checkout(old_root)
+    extra = old_root / "EXTRA.md"
+    extra.write_text("Previously anchored extra\n")
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Legacy extra", properties={
+                "doctrine_anchored_paths": ["EXTRA.md"],
+            },
+        ))
+        agent = _agent(storage, old_root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=old_root, bootstrap_files=OrderedDict(),
+        )
+        node = await storage.get_node(DID)
+        node.properties.pop("doctrine_bundle_input_roles")
+        extra.unlink()
+        if moved_checkout:
+            new_root = tmp_path / "new-checkout"
+            _checkout(new_root)
+            node.properties["doctrine_anchored_paths"] = [str(new_root / "EXTRA.md")]
+            agent._resolve_project_root_for_doctrine = AsyncMock(return_value=new_root)
+        else:
+            node.properties["doctrine_anchored_paths"] = ["docs/../EXTRA.md"]
+        await storage.add_node(node)
+
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+
+        assert "Previously anchored doctrine file is missing" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
 async def test_reanchor_reports_source_change_after_write(tmp_path, monkeypatch):
     root = tmp_path / "checkout"
     _checkout(root)
@@ -1096,6 +1135,32 @@ async def test_reanchor_refuses_cached_file_deleted_after_preview(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_reanchor_refuses_new_unreadable_optional_bootstrap_file(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    loader = BootstrapLoader(agent_data_path=str(data_dir))
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Unreadable bootstrap", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = _LoaderBuilder(loader)
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(loader.load()),
+        )
+        (data_dir / "TOOLS.md").write_bytes(b"\xff\xfe")
+
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+
+        assert "Fresh bootstrap load failed for a configured input: TOOLS.md" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
 async def test_reanchor_allows_persisted_custom_bootstrap_removal(tmp_path):
     root = tmp_path / "checkout"
     _checkout(root)
@@ -1308,6 +1373,44 @@ async def test_reanchor_accepts_canonical_soul_after_disk_seed_failure(tmp_path)
 
 
 @pytest.mark.asyncio
+async def test_reanchor_preserves_canonical_soul_position_after_seed_removal(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    seed = data_dir / "SOUL.md"
+    seed.write_text("Disk seed\n")
+    (data_dir / "IDENTITY.md").write_text("Other identity\n")
+    source = SimpleNamespace(get_current_agent_resource=AsyncMock(
+        return_value=SimpleNamespace(
+            content="Canonical identity\n", resource_id="test-soul", version=1,
+        ),
+    ))
+    builder = ContextBuilder(storage=source, agent_data_path=str(data_dir))
+    assert await builder.load_canonical_soul_resource() is True
+    assert list(builder._bootstrap_files).index("SOUL.md") < list(builder._bootstrap_files).index("IDENTITY.md")
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Canonical order", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = builder
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root,
+            bootstrap_files=OrderedDict(builder._bootstrap_files),
+        )
+        seed.unlink()
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+
+        assert "Loaded bootstrap inputs differ from a fresh durable load" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
 async def test_reanchor_refuses_disk_seed_after_canonical_soul_read_failure(tmp_path):
     root = tmp_path / "checkout"
     _checkout(root)
@@ -1430,6 +1533,7 @@ async def test_reanchor_refuses_new_index_only_bootstrap_alias(tmp_path, restart
         assert (
             "Configured bootstrap input was rejected: TOOLS.md" in preview
             or "Configured bootstrap input failed to load: TOOLS.md" in preview
+            or "Fresh bootstrap load rejected a configured input: TOOLS.md" in preview
         )
         assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
 
