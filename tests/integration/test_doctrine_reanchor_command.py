@@ -1060,6 +1060,63 @@ async def test_reanchor_refuses_disk_seed_after_canonical_soul_read_failure(tmp_
 
 
 @pytest.mark.asyncio
+async def test_reanchor_refuses_session_only_soul_after_context_reload(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    soul = data_dir / "SOUL.md"
+    soul.write_text("Disk seed\n")
+    source = SimpleNamespace(get_current_agent_resource=AsyncMock(
+        return_value=SimpleNamespace(
+            content="Canonical identity\n", resource_id="test-soul", version=2,
+        ),
+    ))
+    builder = ContextBuilder(storage=source, agent_data_path=str(data_dir))
+    assert await builder.load_canonical_soul_resource() is True
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Canonical agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = builder
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root,
+            bootstrap_files=OrderedDict(builder._bootstrap_files),
+        )
+        soul.write_text("Temporary session identity\n")
+        builder.reload_bootstrap_files()
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root),
+            bootstrap_files=OrderedDict(builder._bootstrap_files),
+        )
+
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "Loaded SOUL.md is not the canonical SOUL resource" in preview
+        with pytest.raises(DoctrineBundleError, match="not the canonical SOUL"):
+            await reanchor_doctrine_bundle(
+                agent, project_root=root,
+                bootstrap_files=OrderedDict(builder._bootstrap_files),
+                expected_hash=candidate.hash, authorization="test",
+            )
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+        assert await builder.load_canonical_soul_resource() is True
+        canonical_candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root),
+            bootstrap_files=OrderedDict(builder._bootstrap_files),
+        )
+        accepted = await CommandHandler(agent).handle(
+            f"!reanchor-doctrine {canonical_candidate.hash} {await _preview_token(agent)}",
+            caller=CallerContext.sovereign(),
+        )
+        assert "Doctrine bundle re-anchored" in accepted
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("restart", [False, True])
 async def test_reanchor_refuses_new_index_only_bootstrap_alias(tmp_path, restart):
     root = tmp_path / "checkout"

@@ -791,7 +791,9 @@ class BootstrapLoader:
                     raise OSError(
                         f"Bootstrap source changed while reading: {filepath}"
                     )
-                raw_content = raw.decode("utf-8")
+                # Path.read_text used universal newlines. Preserve those
+                # exact prompt bytes and budgets when moving to descriptor reads.
+                raw_content = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
                 source_chars = len(raw_content)
                 content = raw_content
                 if not content.strip():

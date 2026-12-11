@@ -70,6 +70,7 @@ from kestrel_sovereign.storage.privacy_wrapper import (
     acquire_control_plane_capability,
 )
 from kestrel_sovereign.storage.async_graph_store import NodeSwapResult
+from kestrel_sovereign.execution_custody import is_execution_control_error
 from kestrel_sovereign.source_identity import (
     read_file_identity as _read_doctrine_identity,
     verified_source_target as _verified_doctrine_target,
@@ -706,6 +707,37 @@ def canonical_soul_read_failed_for_reanchor(agent: Any) -> bool:
     return getattr(builder, "_canonical_soul_read_failed", False) is True
 
 
+async def require_canonical_soul_for_reanchor(
+    agent: Any, bootstrap_files: OrderedDict[str, str],
+) -> None:
+    """Refuse a session-only SOUL when boot serves a canonical resource."""
+    builder = getattr(agent, "context_builder", None)
+    loader = _runtime_bootstrap_loader(agent)
+    getter = getattr(getattr(builder, "storage", None), "get_current_agent_resource", None)
+    if loader is None or getter is None:
+        return
+    try:
+        resource = await getter()
+    except Exception as exc:
+        if is_execution_control_error(exc):
+            raise
+        raise DoctrineBundleError(
+            f"Canonical SOUL resource could not be read: {exc}"
+        ) from exc
+    if resource is None or not getattr(resource, "content", None):
+        return
+    expected_source = f"agent-resource:{resource.resource_id}:v{resource.version}"
+    actual_source = bootstrap_sources_for_agent(agent, bootstrap_files).get("SOUL.md")
+    if (
+        bootstrap_files.get("SOUL.md") != resource.content
+        or actual_source != expected_source
+    ):
+        raise DoctrineBundleError(
+            "Loaded SOUL.md is not the canonical SOUL resource; load the "
+            "canonical resource before ratification"
+        )
+
+
 def validate_doctrine_injection_names(
     paths: List[Path], *, require_unique: bool = False,
 ) -> None:
@@ -1088,6 +1120,8 @@ async def reanchor_doctrine_bundle(
             "expected_hash required (min 8 hex characters); compute via "
             "compute_doctrine_bundle_hash and pass the prefix you intend to bless."
         )
+
+    await require_canonical_soul_for_reanchor(agent, bootstrap_files)
 
     agent_node = await agent.storage.get_node(agent.agent_id)
     if agent_node is None:

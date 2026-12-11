@@ -1056,3 +1056,29 @@ async def test_rendered_index_reports_cached_path_when_fallback_file_appears(tmp
         assert loader._resolved_paths[DECISION_INDEX_SECTION] == str(used)
         assert loader._resolved_paths[DECISION_INDEX_SECTION] != str(fallback)
         assert loader._resolved_targets[DECISION_INDEX_SECTION] == str(used)
+
+
+@pytest.mark.asyncio
+async def test_strategy_read_refuses_retargeted_source(tmp_path, monkeypatch):
+    first = tmp_path / "first.yaml"
+    second = tmp_path / "second.yaml"
+    first.write_text("vision: original\n")
+    second.write_text("vision: replacement\n")
+    alias = tmp_path / STRATEGY
+    alias.symlink_to(first)
+    original_read = strategic_feature_module.read_file_identity
+
+    def read_then_retarget(path):
+        raw, identity = original_read(path)
+        if path == alias:
+            alias.unlink()
+            alias.symlink_to(second)
+        return raw, identity
+
+    monkeypatch.setattr(strategic_feature_module, "read_file_identity", read_then_retarget)
+    feature = StrategicMemoryFeature(SimpleNamespace(agent_data_dir=str(tmp_path)))
+
+    await feature.initialize()
+
+    assert "source changed while reading" in feature._load_error
+    assert feature._strategy_source_target is None

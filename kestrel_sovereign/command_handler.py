@@ -556,6 +556,7 @@ class CommandHandler:
             verify_doctrine_bundle, doctrine_input_roles,
             doctrine_candidate_source_token, bootstrap_sources_for_agent,
             canonical_soul_read_failed_for_reanchor,
+            require_canonical_soul_for_reanchor,
         )
         from kestrel_sovereign.storage.db.interface import DatabaseError
 
@@ -569,6 +570,10 @@ class CommandHandler:
         if builder is None:
             return "🚨 Doctrine re-anchor refused: bootstrap context is unavailable."
         bootstrap_files = OrderedDict(builder._bootstrap_files)
+        try:
+            await require_canonical_soul_for_reanchor(self.agent, bootstrap_files)
+        except DoctrineBundleError as exc:
+            return f"🚨 Doctrine re-anchor refused: {exc}"
         node = await self.agent.storage.get_node(self.agent.agent_id)
         if node is None:
             return "🚨 Doctrine re-anchor refused: agent identity node is missing."

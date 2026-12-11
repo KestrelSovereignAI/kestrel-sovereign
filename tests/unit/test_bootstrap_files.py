@@ -93,6 +93,14 @@ class TestBootstrapFileLoading:
         assert "TOOLS.md" not in loader.load()
         assert loader.load_failures == {"TOOLS.md"}
 
+    def test_descriptor_read_keeps_universal_newlines(self, tmp_agent_dir):
+        (tmp_agent_dir / "TOOLS.md").write_bytes(b"one\r\ntwo\rthree\n")
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_agent_dir), file_order=["TOOLS.md"],
+        )
+
+        assert loader.load()["TOOLS.md"] == "one\ntwo\nthree\n"
+
     def test_loads_multiple_files(self, mock_storage, tmp_agent_dir):
         """Multiple bootstrap files loaded in defined order."""
         (tmp_agent_dir / "AGENTS.md").write_text("Agent instructions here")

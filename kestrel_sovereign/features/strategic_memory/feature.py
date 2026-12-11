@@ -30,7 +30,6 @@ and sends that executor a work order instead of launching anything itself
 import asyncio
 import copy
 import logging
-from os.path import realpath
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone
 from enum import Enum
@@ -47,6 +46,7 @@ from kestrel_sovereign.features.base import Feature, tool
 from kestrel_sovereign.logging_config import exception_log_summary, exception_frames
 from kestrel_sovereign.features.enum_coerce import normalize_choice as _normalize_choice
 from kestrel_sovereign.features.storage_access import hides_persisted_user_content
+from kestrel_sovereign.source_identity import read_file_identity, verified_source_target
 
 from .atomic_file import (
     file_digest as _strategy_digest,
@@ -142,6 +142,18 @@ class _WorkOrderWakeFailure:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _read_strategy_source(path: Path) -> tuple[Optional[bytes], Optional[str]]:
+    """Read strategy bytes with the target that still names those bytes."""
+    try:
+        raw, identity = read_file_identity(path)
+    except FileNotFoundError:
+        return None, None
+    target = verified_source_target(path, identity)
+    if target is None:
+        raise OSError(f"Strategy source changed while reading: {path}")
+    return raw, target
 
 
 # Synonyms LLMs reach for on the strategic-memory enums. severity's canonical
@@ -479,8 +491,10 @@ class StrategicMemoryFeature(Feature):
             if agent_data_dir:
                 self._strategy_path = Path(agent_data_dir) / self.STRATEGY_FILENAME
                 if self._strategy_path.exists():
-                    raw = self._strategy_path.read_bytes()
-                    self._strategy_source_target = realpath(self._strategy_path)
+                    raw, source_target = _read_strategy_source(self._strategy_path)
+                    if raw is None:
+                        raise OSError(f"Strategy source disappeared: {self._strategy_path}")
+                    self._strategy_source_target = source_target
                     if HAS_YAML:
                         self._data = _parse_strategy(raw, self._strategy_path)
                         self._disk_digest = _strategy_digest(raw)
@@ -1397,7 +1411,7 @@ class StrategicMemoryFeature(Feature):
                 sort_keys=False,
                 width=100,
             )
-            _replace_atomically(path, content)
+            written_target = _replace_atomically(path, content)
         except (OSError, UnicodeError, yaml.YAMLError) as e:
             logger.error(f"Failed to save strategic memory: {e}")
             return _SaveOutcome(
@@ -1406,7 +1420,7 @@ class StrategicMemoryFeature(Feature):
             )
         self._data = data
         self._disk_digest = _strategy_digest(content.encode("utf-8"))
-        self._strategy_source_target = realpath(path)
+        self._strategy_source_target = str(written_target)
         logger.info("Strategic memory saved")
         return _SaveOutcome(persisted=True)
 
@@ -1430,7 +1444,7 @@ class StrategicMemoryFeature(Feature):
         path = self._strategy_path
         previous = self._disk_digest
         try:
-            raw = _read_strategy_bytes(path)
+            raw, source_target = _read_strategy_source(path)
             if raw is None:
                 raise _StrategyFileConflict(
                     f"{path} was removed after it was loaded, and recreating "
@@ -1471,7 +1485,7 @@ class StrategicMemoryFeature(Feature):
             # rather than the stale copy the reload replaced.
             self._data = fresh
             self._disk_digest = digest
-            self._strategy_source_target = realpath(path)
+            self._strategy_source_target = source_target
         outcome.reloaded = True
         return outcome
 
@@ -1528,7 +1542,7 @@ class StrategicMemoryFeature(Feature):
         if path is None or not HAS_YAML:
             return _Reread.UNREADABLE
         try:
-            raw = _read_strategy_bytes(path)
+            raw, source_target = _read_strategy_source(path)
             if raw is None:
                 logger.warning(
                     "%s was removed after it was loaded; keeping the copy read "
@@ -1538,6 +1552,7 @@ class StrategicMemoryFeature(Feature):
                 return _Reread.UNREADABLE
             digest = _strategy_digest(raw)
             if digest == self._disk_digest:
+                self._strategy_source_target = source_target
                 return _Reread.UNCHANGED
             fresh = _parse_strategy(raw, path)
         except OSError as e:
@@ -1548,7 +1563,7 @@ class StrategicMemoryFeature(Feature):
             return _Reread.UNREADABLE
         self._data = fresh
         self._disk_digest = digest
-        self._strategy_source_target = realpath(path)
+        self._strategy_source_target = source_target
         return _Reread.REREAD
 
     def _persisted_result(

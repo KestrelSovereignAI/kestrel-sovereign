@@ -922,7 +922,7 @@ class TestSupersessionThroughTheGraphPath:
             # The digest check runs before the replace: the file is still the
             # one this feature read.
             atomic_writes.append((path, file_digest(path.read_bytes())))
-            replace(path, content)
+            return replace(path, content)
 
         monkeypatch.setattr(strategic_module, "_replace_atomically", spy)
         caplog.set_level("WARNING")

@@ -31,7 +31,9 @@ def verified_source_target(
         return None
     target = os.path.realpath(path)
     try:
-        info = os.stat(target)
+        info = os.stat(path)
     except OSError:
         return None
-    return target if opened_identity == (info.st_dev, info.st_ino) else None
+    if opened_identity != (info.st_dev, info.st_ino):
+        return None
+    return target if os.path.realpath(path) == target else None

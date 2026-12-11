@@ -68,6 +68,30 @@ def _strategy(tmp_path: Path) -> Path:
     return tmp_path / "STRATEGY.yaml"
 
 
+@pytest.mark.asyncio
+async def test_atomic_write_reports_target_even_if_alias_moves(tmp_path):
+    first = tmp_path / "first.yaml"
+    second = tmp_path / "second.yaml"
+    first.write_text(yaml.dump(_BRIEF))
+    second.write_text(yaml.dump(_BRIEF))
+    alias = _strategy(tmp_path)
+    alias.symlink_to(first)
+    feature = await _feature(tmp_path)
+    original_write = feature_module._replace_atomically
+
+    def write_then_retarget(path, content):
+        written_target = original_write(path, content)
+        alias.unlink()
+        alias.symlink_to(second)
+        return written_target
+
+    with patch.object(feature_module, "_replace_atomically", write_then_retarget):
+        result = await feature.strategy_add_decision(decision="new", rationale="test")
+
+    assert result.status is ToolResultStatus.OK
+    assert feature._strategy_source_target == str(first)
+
+
 def _edit_on_disk(tmp_path: Path, edit) -> None:
     """Change STRATEGY.yaml the way an operator does: outside the feature."""
     path = _strategy(tmp_path)
@@ -448,21 +472,21 @@ class TestRefusedWritesLeaveTheFileUntouched:
         """
         feature = await _feature(tmp_path, _BRIEF)
         _edit_on_disk(tmp_path, lambda d: d.update({"first": "edit"}))
-        real_read = feature_module._read_strategy_bytes
+        real_read = feature_module._read_strategy_source
         reads = []
 
         def read_with_a_racing_edit(path):
+            result = real_read(path)
             reads.append(path)
-            if len(reads) == 3:  # the write's own check, after the re-read
-                _edit_on_disk(tmp_path, lambda d: d.update({"second": "edit"}))
-            return real_read(path)
+            # The second edit lands after the descriptor-based re-read, before
+            # the write checks that digest against the file now on disk.
+            _edit_on_disk(tmp_path, lambda d: d.update({"second": "edit"}))
+            return result
 
-        with patch.object(
-            feature_module, "_read_strategy_bytes", read_with_a_racing_edit
-        ):
+        with patch.object(feature_module, "_read_strategy_source", read_with_a_racing_edit):
             result = await feature.strategy_add_decision(decision="d", rationale="r")
 
-        assert len(reads) == 3
+        assert len(reads) == 1
         assert result.status is ToolResultStatus.ERROR
         assert result.data["conflict"] is True
         assert "in-memory copy" not in result.error
