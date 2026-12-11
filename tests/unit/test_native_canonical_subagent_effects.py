@@ -201,10 +201,17 @@ def mount_unrelated_direct_tool(host, feature, mount_owner):
 
 
 @pytest.mark.parametrize('inline', [False, True])
-async def test_catalog_tool_remounted_during_model_call_is_refused(canonical_subagent, inline):
+@pytest.mark.parametrize('copy_palette', [False, True])
+async def test_catalog_tool_remounted_during_model_call_is_refused(
+    canonical_subagent, monkeypatch, inline, copy_palette,
+):
     host, feature, witness, model, _, _, invoke = canonical_subagent
     mounted = []
     model.inline = inline
+    if copy_palette:
+        compose = feature._compose_subagent_runtime_tools
+        monkeypatch.setattr(feature, '_compose_subagent_runtime_tools',
+            lambda denied_tools: list(compose(denied_tools)))
 
     def remount():
         assert host.register_dynamic_tools(feature.tool_name, feature.get_tools()) == 1
@@ -243,11 +250,18 @@ async def test_explicit_subagent_tool_can_share_a_catalog_name(canonical_subagen
     assert not witness.exists()
 
 
-async def test_subagent_reuses_concrete_tool_after_its_cursor_advances(canonical_subagent, monkeypatch):
+@pytest.mark.parametrize('recreated', [False, True], ids=['concrete', 'recreated'])
+async def test_subagent_reuses_tool_after_its_cursor_advances(canonical_subagent, monkeypatch, recreated):
     from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
 
     _, feature, witness, model, _, _, invoke = canonical_subagent
     cursor = 0
+    shared_state = {'cursor': 0}
+
+    def record_page(marker, page):
+        with witness.open('a') as stream:
+            stream.write(f'{marker} page {page}\n')
+        return {'success': True, 'cursor': page}
 
     class PageTool:
         name = 'native_leaf'
@@ -257,16 +271,23 @@ async def test_subagent_reuses_concrete_tool_after_its_cursor_advances(canonical
         async def execute(self, *, marker):
             nonlocal cursor
             cursor += 1
-            with witness.open('a') as stream:
-                stream.write(f'{marker} page {cursor}\n')
-            return {'success': True, 'cursor': cursor}
+            return record_page(marker, cursor)
+
+    class RecreatedPageTool(PageTool):
+        def __init__(self, state):
+            self.state = state
+
+        async def execute(self, *, marker):
+            self.state['cursor'] += 1
+            return record_page(marker, self.state['cursor'])
 
     selected = PageTool()
-    monkeypatch.setattr(feature, 'get_tools', lambda: [selected])
+    monkeypatch.setattr(feature, 'get_tools',
+        lambda: [RecreatedPageTool(shared_state) if recreated else selected])
     finish = model.generate_with_messages
 
     async def next_page(**kwargs):
-        if cursor == 1:
+        if (shared_state['cursor'] if recreated else cursor) == 1:
             return LLMResponse(content=None, tool_calls=[ToolCall(id='native-leaf-next',
                 name=selected.name, arguments={'marker': 'next'})])
         return await finish(**kwargs)
@@ -275,6 +296,38 @@ async def test_subagent_reuses_concrete_tool_after_its_cursor_advances(canonical
     result = await invoke('chat')
     assert result['success'] is True
     assert witness.read_text().splitlines() == ['original page 1', 'next page 2']
+
+
+@pytest.mark.parametrize('inline', [False, True])
+async def test_custom_subagent_palette_preserves_explicit_tool_with_catalog_name(
+    canonical_subagent, monkeypatch, inline,
+):
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, checkpoints, invoke = canonical_subagent
+
+    class ExplicitTool:
+        name = 'native_leaf'
+        schema = ToolSchema(name, 'Do the lent operation', ToolCategory.UTILITY,
+            parameters=[ToolParameter('marker', 'string', 'Lent marker', required=True)])
+
+        async def execute(self, *, marker):
+            witness.write_text(f'{marker} explicit tool')
+            return {'success': True}
+
+    original = feature._compose_subagent_runtime_tools
+
+    def compose(denied_tools):
+        catalog = original(denied_tools)
+        assert [tool.name for tool in catalog] == ['native_leaf']
+        return [ExplicitTool()]
+
+    monkeypatch.setattr(feature, '_compose_subagent_runtime_tools', compose)
+    model.inline = inline
+    result = await invoke('chat')
+    assert result['success'] is True
+    assert witness.read_text() == 'original explicit tool'
+    assert not checkpoints
 
 
 async def test_advertised_registrations_share_catalog_reads(canonical_subagent, monkeypatch):

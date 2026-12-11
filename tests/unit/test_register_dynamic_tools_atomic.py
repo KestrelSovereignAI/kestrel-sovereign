@@ -7,9 +7,11 @@ though the replacement never mounted.
 """
 
 from copy import deepcopy
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from kestrel_sdk.resources import ResourceConflict
 from kestrel_sdk.tools.base import ToolCategory, ToolParameter, ToolSchema
 
 from kestrel_sovereign.agent.tool_allowlist import registry_generation
@@ -178,6 +180,25 @@ def test_rejected_replacement_leaves_a_cached_definition_alone(populated):
     assert "view_update" not in agent._direct_tools
     assert not [name for name in advertised if "view_update" in name]
     _assert_no_orphans(agent)
+
+
+def test_live_mount_owner_cannot_change_feature(agent):
+    first = SimpleNamespace(name='First', tool_name='first', agent=agent, enabled=True)
+    second = SimpleNamespace(name='Second', tool_name='second', agent=agent, enabled=True)
+    agent.features.update({first.name: first, second.name: second})
+    alias = 'shared-alias'
+    original, = _mount(agent, alias, [_Tool('first_tool')], feature=first)
+    before = _snapshot(agent)
+
+    with pytest.raises(ResourceConflict, match='different feature activation'):
+        _mount(agent, alias, [_Tool('second_tool')], feature=second)
+    assert _snapshot(agent) == before
+    assert original.is_current
+
+    assert agent.unregister_dynamic_tools(alias) == 1
+    replacement, = _mount(agent, alias, [_Tool('second_tool')], feature=second)
+    assert replacement.is_current
+    assert not original.is_current
 
 
 def test_a_shared_cached_definition_keeps_each_owners_name(agent):

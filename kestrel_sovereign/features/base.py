@@ -109,6 +109,9 @@ SUBAGENT_CONTEXT_FRACTION = 0.85
 _flattened_outcome_unknown: ContextVar[list[ResourceOutcomeUnknown] | None] = (
     ContextVar("kestrel_flattened_outcome_unknown", default=None)
 )
+_subagent_catalog_selection: ContextVar[tuple[object, list[Any]] | None] = ContextVar(
+    "kestrel_subagent_catalog_selection", default=None,
+)
 
 
 @contextlib.contextmanager
@@ -1911,8 +1914,7 @@ class Feature(_SdkFeature):
             # own tools minus anything security denied, plus the framework's
             # lent context-retrieval tools. The advertised schemas, the prompt
             # and the loop's executable map all derive from THIS list.
-            available_tools = self._compose_subagent_runtime_tools(denied_tools)
-            catalog_registrations = self._capture_subagent_catalog_registrations(host, available_tools)
+            available_tools, catalog_registrations = self._select_subagent_runtime_tools(host, denied_tools)
             if denied_tools:
                 logger.info(
                     f"Feature {self.name}: stripped {len(denied_tools)} denied tools, "
@@ -2638,10 +2640,28 @@ class Feature(_SdkFeature):
           lent) would omit tools it was.
 
         Deriving all three from this one list is what keeps them from drifting
-        again.
+        again. Overrides can preserve catalog ownership by taking those tools
+        from this base method when composing their runtime palettes.
         """
         denied = set(denied_tools or ())
-        return [t for t in self.get_tools() if t.name not in denied]
+        tools = [tool for tool in self.get_tools() if tool.name not in denied]
+        selection = _subagent_catalog_selection.get()
+        if selection is not None and selection[0] is self:
+            selection[1].extend(tools)
+        return tools
+
+    def _select_subagent_runtime_tools(self, host, denied_tools):
+        """Keep the exact catalog handles that survive palette composition."""
+        from_catalog = []
+        token = _subagent_catalog_selection.set((self, from_catalog))
+        try:
+            palette = self._compose_subagent_runtime_tools(denied_tools)
+        finally:
+            _subagent_catalog_selection.reset(token)
+        catalog_ids = {id(tool) for tool in from_catalog}
+        effective_tools = {tool.name: tool for tool in palette}
+        catalog_tools = [tool for tool in effective_tools.values() if id(tool) in catalog_ids]
+        return palette, self._capture_subagent_catalog_registrations(host, catalog_tools)
 
     def _capture_subagent_catalog_registrations(self, host, tools):
         """Capture advertised catalog registrations before calling the model."""
@@ -2649,10 +2669,12 @@ class Feature(_SdkFeature):
             _capture_tool_feature_registration, _feature_catalog_snapshots,
         )
 
+        if not tools:
+            return {}
         snapshots = _feature_catalog_snapshots(self)
         return {tool.name: _capture_tool_feature_registration(host, tool, self, from_catalog=True,
                     catalog_snapshots=snapshots)
-                for tool in tools if tool.name in snapshots[0]}
+                for tool in tools}
 
     def _get_subagent_prompt(
         self,

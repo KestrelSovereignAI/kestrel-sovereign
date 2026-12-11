@@ -153,7 +153,7 @@ def _tool_implementation(tool, *, concrete):
         # equivalent metadata may be allocated anew on every catalog read.
         if stable_callable and type(value) in (dict, list, tuple):
             return _BindingReference(value)
-        return _freeze_binding(value)
+        return _freeze_binding(value, retain_containers=True)
 
     def bindings(args, kwargs):
         return (tuple(bound_value(value) for value in args),
@@ -180,7 +180,17 @@ class _BindingReference:
         return isinstance(other, _BindingReference) and self.value is other.value
 
 
-def _freeze_binding(value, ancestors=frozenset()):
+@dataclass(eq=False, frozen=True, repr=False)
+class _ContainerBinding:
+    value: object
+    snapshot: tuple
+
+    def __eq__(self, other):
+        return (isinstance(other, _ContainerBinding)
+                and (self.value is other.value or self.snapshot == other.snapshot))
+
+
+def _freeze_binding(value, ancestors=frozenset(), *, retain_containers=False):
     """Retain opaque targets by identity and copy ordinary metadata by value."""
     kind = type(value)
     if kind in (str, bytes, bool, int, float, type(None)):
@@ -191,13 +201,18 @@ def _freeze_binding(value, ancestors=frozenset()):
         return _freeze_binding(value.to_openai_format(), ancestors)
     if id(value) in ancestors:
         return _BindingReference(value)
+    seen = ancestors | {id(value)}
+
+    def freeze(item):
+        return _freeze_binding(item, seen, retain_containers=retain_containers)
+
     if kind is dict and all(type(key) is str for key in value):
-        seen = ancestors | {id(value)}
-        return dict, {key: _freeze_binding(item, seen) for key, item in value.items()}
-    if kind in (list, tuple):
-        seen = ancestors | {id(value)}
-        return kind, tuple(_freeze_binding(item, seen) for item in value)
-    return _BindingReference(value)
+        snapshot = dict, {key: freeze(item) for key, item in value.items()}
+    elif kind in (list, tuple):
+        snapshot = kind, tuple(freeze(item) for item in value)
+    else:
+        return _BindingReference(value)
+    return _ContainerBinding(value, snapshot) if retain_containers else snapshot
 
 
 def _wrapper_method_captures(method, wrapper_classes):
@@ -213,13 +228,14 @@ def _wrapper_method_captures(method, wrapper_classes):
 
 def _wrapper_bindings(tool):
     """Capture bound class and instance values of a recreated plain wrapper."""
-    bindings = {name: _freeze_binding(value) for name, value in getattr(tool, "__dict__", {}).items()}
+    freeze = partial(_freeze_binding, retain_containers=True)
+    bindings = {name: freeze(value) for name, value in getattr(tool, "__dict__", {}).items()}
 
     def method_binding(method, cls, name):
         if isinstance(method, FunctionType) and method.__qualname__ == f"{cls.__qualname__}.{name}":
             captures = _wrapper_method_captures(method, (cls,))
-            return _freeze_binding((method.__code__, captures, method.__defaults__, method.__kwdefaults__))
-        return _freeze_binding(method)
+            return freeze((method.__code__, captures, method.__defaults__, method.__kwdefaults__))
+        return freeze(method)
 
     for depth, cls in enumerate(type(tool).__mro__):
         bindings[depth] = (cls.__module__, cls.__qualname__)
@@ -228,7 +244,7 @@ def _wrapper_bindings(tool):
                 continue
             if isinstance(member, MemberDescriptorType):
                 try:
-                    bindings[depth, name] = _freeze_binding(member.__get__(tool, type(tool)))
+                    bindings[depth, name] = freeze(member.__get__(tool, type(tool)))
                 except AttributeError:
                     continue
             elif isinstance(member, (staticmethod, classmethod)):
@@ -866,6 +882,7 @@ class ToolRegistryMixin:
         uniformly. ``pin=True`` exempts the owner from LRU eviction.
         A host promotion passes its ``feature`` so the batch retains its
         owner even before activation publishes the feature in the host map.
+        An owner key with live tools stays with its original feature activation.
 
         ``schema.model_visible=False`` keeps a tool mounted and governed but
         omits it from model schemas. Exposure is not authorization. A synchronous
@@ -917,16 +934,21 @@ class ToolRegistryMixin:
             claimed.add(name)
             actions = capture_native_actions(tool)
             prepared.append((name, tool, tool_def, visible, actions))
-        # Commit, with nothing that can raise in between. The epoch insert goes
-        # first because it is the first to hash ``owner`` (an unhashable owner
-        # is the one failure left), and a dict insert that fails changes nothing.
-        registration_id = uuid4().hex
+        previous = self._explored_features.get(owner)
         if feature is None:
             feature = _activating_mount_feature(self)
         if feature is None:
             feature = self._feature_for_tool_owner(owner)
-        registration = _OwnerRegistration(owner, registration_id, feature=feature,
-            feature_activation=getattr(feature, "_kestrel_activation_token", None))
+        if feature is None and isinstance(previous, _OwnerRegistration):
+            feature = previous.feature
+        activation = getattr(feature, "_kestrel_activation_token", None)
+        if (isinstance(previous, _OwnerRegistration)
+                and (previous.feature is not feature or previous.feature_activation is not activation)
+                and owner in self._tool_to_feature.values()):
+            raise ResourceConflict("Tool mount owner already belongs to a different feature activation")
+        # Commit after validating the whole batch and its lifecycle owner.
+        registration_id = uuid4().hex
+        registration = _OwnerRegistration(owner, registration_id, feature=feature, feature_activation=activation)
         self._explored_features[owner] = registration
         if pin:
             self._pinned_features.add(owner)

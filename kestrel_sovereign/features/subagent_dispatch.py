@@ -53,6 +53,7 @@ _DISPATCH_METHODS: tuple[str, ...] = (
     "_execute_subagent_tool",
     "_get_subagent_prompt",
     "_compose_subagent_runtime_tools",
+    "_select_subagent_runtime_tools",
     "_capture_subagent_catalog_registrations",
     "_subagent_context_budget",
     "_subagent_context_overflow",
