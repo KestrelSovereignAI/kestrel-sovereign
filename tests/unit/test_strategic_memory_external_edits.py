@@ -534,6 +534,7 @@ class TestFailedWritesLeaveTheOriginalIntact:
     ):
         brief = _BRIEF if had_decisions_at_boot else dict(_BRIEF, decisions=[])
         feature = await _feature(tmp_path, brief)
+        feature._decision_projection = {"failed": 0}
         provider = SimpleNamespace(get_feature=lambda name: (
             feature if name == "StrategicMemoryFeature"
             else SimpleNamespace(enabled=True)
@@ -551,7 +552,25 @@ class TestFailedWritesLeaveTheOriginalIntact:
         assert feature.decision_index_source_matches_loaded() is False
         agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
 
-        with pytest.raises(DoctrineBundleError, match="Rendered bootstrap source changed"):
+        with pytest.raises(DoctrineBundleError, match="Rendered bootstrap source or projection is not current"):
+            await ratifiable_bootstrap_snapshot(agent)
+
+    @pytest.mark.asyncio
+    async def test_incomplete_decision_projection_refuses_ratification(self, tmp_path):
+        feature = await _feature(tmp_path, _BRIEF)
+        feature._decision_projection = {"failed": 1}
+        provider = SimpleNamespace(get_feature=lambda name: (
+            feature if name == "StrategicMemoryFeature"
+            else SimpleNamespace(enabled=True)
+        ))
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+        assert "Caveat:" in loader.load()[DECISION_INDEX_SECTION]
+        agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
+
+        with pytest.raises(DoctrineBundleError, match="Rendered bootstrap source or projection is not current"):
             await ratifiable_bootstrap_snapshot(agent)
 
     @pytest.mark.asyncio

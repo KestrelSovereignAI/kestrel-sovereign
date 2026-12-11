@@ -378,15 +378,17 @@ async def ratifiable_bootstrap_snapshot(
         durable_loader.set_effective_file("SOUL.md", content, source=source)
     for name, section in loader._sections.items():
         if (
-            name not in first.render_failures
+            name in first.file_order
+            and name in durable_loader.file_order
+            and name not in first.render_failures
             and name not in first.load_failures
             and section is not None
             and section.source_matches_loaded is not None
         ):
             if not section.source_matches_loaded():
                 raise DoctrineBundleError(
-                    f"Rendered bootstrap source changed after loading: {name}; "
-                    "reload its source before ratification"
+                    f"Rendered bootstrap source or projection is not current: {name}; "
+                    "repair and reload it before ratification"
                 )
     fresh_rejected = durable_loader.rejected_names - first.rejected_names
     if fresh_rejected:
@@ -1192,11 +1194,14 @@ async def anchor_doctrine_bundle(
 
     agent_node.properties[PROP_BUNDLE_HASH] = snapshot.hash
     agent_node.properties[PROP_BUNDLE_FILES] = list(snapshot.files)
-    agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(
-        snapshot, bootstrap_files, project_root=project_root,
-        extra_paths=extra_paths,
-        bootstrap_sources=bootstrap_sources_for_agent(agent, bootstrap_files),
-    )
+    from kestrel_sovereign.features.storage_access import hides_persisted_user_content
+
+    if not hides_persisted_user_content(agent):
+        agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(
+            snapshot, bootstrap_files, project_root=project_root,
+            extra_paths=extra_paths,
+            bootstrap_sources=bootstrap_sources_for_agent(agent, bootstrap_files),
+        )
     agent_node.properties[PROP_BUNDLE_ANCHORED_AT] = datetime.now(
         timezone.utc
     ).isoformat()

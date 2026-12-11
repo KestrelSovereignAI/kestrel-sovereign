@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -27,8 +28,10 @@ from kestrel_sovereign.agent.doctrine_bundle import (
     PROP_BUNDLE_ANCHORED_AT,
     PROP_BUNDLE_FILES,
     PROP_BUNDLE_HASH,
+    PROP_BUNDLE_INPUT_ROLES,
     anchor_doctrine_bundle,
 )
+from kestrel_sovereign.features.bootstrap.loader import BootstrapLoader
 from kestrel_sovereign.privacy import PrivacyMode
 from kestrel_sovereign.storage import AsyncStorage
 from kestrel_sovereign.storage.async_graph_store import GraphNode
@@ -102,6 +105,38 @@ async def test_doctrine_anchor_persists_in_volatile_mode(tmp_path, mode):
         assert stored.properties.get(PROP_BUNDLE_HASH) == snapshot.hash
         assert stored.properties.get(PROP_BUNDLE_FILES) == list(snapshot.files)
         assert stored.properties.get(PROP_BUNDLE_ANCHORED_AT)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [
+    PrivacyMode.EPHEMERAL, PrivacyMode.ISOLATED, PrivacyMode.DEIDENTIFIED,
+])
+async def test_volatile_first_anchor_omits_new_source_provenance(tmp_path, mode):
+    project = _make_project(tmp_path / "project")
+    data = tmp_path / "agent-data"
+    data.mkdir()
+    target = data / "private-tools.md"
+    target.write_text("Private local tools\n")
+    (data / "TOOLS.md").symlink_to(target)
+    loader = BootstrapLoader(agent_data_path=str(data))
+
+    async with AsyncStorage(str(tmp_path / "kestrel.db"), agent_id=AGENT_ID) as raw:
+        await raw.add_node(GraphNode(
+            node_id=AGENT_ID, node_type="agent", label="Kestrel",
+            properties={"constitution_hash": "b" * 64},
+        ))
+        agent = _Agent(PrivacyEnforcingStorage(raw, mode))
+        agent.context_builder = SimpleNamespace(_bootstrap_loader=loader)
+
+        snapshot = await anchor_doctrine_bundle(
+            agent, project_root=project,
+            bootstrap_files=OrderedDict(loader.load()),
+        )
+
+        stored = await raw.get_node(AGENT_ID)
+        assert stored.properties[PROP_BUNDLE_HASH] == snapshot.hash
+        assert PROP_BUNDLE_INPUT_ROLES not in stored.properties
+        assert str(target) not in str(stored.properties)
 
 
 @pytest.mark.asyncio

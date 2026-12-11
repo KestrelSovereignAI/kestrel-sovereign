@@ -1320,6 +1320,10 @@ class StrategicMemoryFeature(Feature):
             return False
         if self._disk_digest is None:
             return raw is None
+        if decision_entries(self._data):
+            report = self._decision_projection or {"skipped_reason": "not_projected"}
+            if report.get("failed") or report.get("skipped_reason"):
+                return False
         return (
             raw is not None
             and _strategy_digest(raw) == self._disk_digest

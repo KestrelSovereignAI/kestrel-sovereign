@@ -109,10 +109,11 @@ from kestrel_sovereign.features.bootstrap.loader import (
     DEFAULT_BOOTSTRAP_FILES as BOOTSTRAP_FILE_ORDER,  # noqa: F401
 )
 from kestrel_sovereign.features.bootstrap.loader import (
-    DEFAULT_MAX_CHARS_PER_FILE,
-    DEFAULT_MAX_TOTAL_CHARS,
+    DEFAULT_MAX_CHARS_PER_FILE,  # noqa: F401 - compatibility re-export
+    DEFAULT_MAX_TOTAL_CHARS,  # noqa: F401 - compatibility re-export
     BootstrapLoader,
     RenderedSection,
+    configured_bootstrap_budgets,
 )
 from kestrel_sovereign.features.bootstrap.loader import (
     truncate_content as truncate_bootstrap_content,  # noqa: F401
@@ -184,21 +185,7 @@ class ContextBuilder:
         # snapshot during a turn never invokes a feature getter or renderer.
         self._context_clause_registry = context_clause_registry
 
-        # Load bootstrap config from kestrel.toml
-        max_chars_per_file = DEFAULT_MAX_CHARS_PER_FILE
-        max_total_chars = DEFAULT_MAX_TOTAL_CHARS
-        try:
-            from kestrel_sovereign.config import load_section
-            bootstrap_cfg = load_section("bootstrap")
-            if bootstrap_cfg:
-                max_chars_per_file = bootstrap_cfg.get(
-                    "max_chars_per_file", DEFAULT_MAX_CHARS_PER_FILE
-                )
-                max_total_chars = bootstrap_cfg.get(
-                    "max_total_chars", DEFAULT_MAX_TOTAL_CHARS
-                )
-        except Exception:
-            pass  # Use defaults
+        max_chars_per_file, max_total_chars = configured_bootstrap_budgets()
 
         # Create the BootstrapLoader -- single source of truth for file loading.
         # When a db handle + agent_id are supplied the loader can persist and
@@ -214,6 +201,7 @@ class ContextBuilder:
             agent_id=agent_id,
             audit_name_validator=self._validate_bootstrap_audit_names,
             rendered_sections=rendered_bootstrap_sections,
+            budget_resolver=configured_bootstrap_budgets,
         )
         self._canonical_soul_read_failed = False
 

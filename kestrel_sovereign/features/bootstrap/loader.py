@@ -109,6 +109,22 @@ DEFAULT_MAX_TOTAL_BYTES = 51_200         # 50 KB
 DEFAULT_MAX_CHARS_PER_FILE = 20_000      # Backward compat with context_builder
 DEFAULT_MAX_TOTAL_CHARS = 150_000        # Backward compat with context_builder
 
+
+def configured_bootstrap_budgets() -> tuple[int, int]:
+    """Read the character limits that a new ContextBuilder will use."""
+    max_per_file = DEFAULT_MAX_CHARS_PER_FILE
+    max_total = DEFAULT_MAX_TOTAL_CHARS
+    try:
+        from kestrel_sovereign.config import load_section
+
+        config = load_section("bootstrap")
+        if config:
+            max_per_file = config.get("max_chars_per_file", max_per_file)
+            max_total = config.get("max_total_chars", max_total)
+    except Exception:
+        pass  # Preserve ContextBuilder's boot-time default policy.
+    return max_per_file, max_total
+
 # Minimum remaining budget to bother truncating into (otherwise skip the file)
 _MIN_USEFUL_CHARS = 100
 
@@ -184,6 +200,7 @@ class BootstrapLoader:
         agent_id: Optional[str] = None,
         audit_name_validator: Optional[Callable[[Iterable[str]], object]] = None,
         rendered_sections: Sequence[RenderedSection] = (),
+        budget_resolver: Optional[Callable[[], tuple[int, int]]] = None,
     ):
         self._agent_data_path = Path(agent_data_path) if agent_data_path else None
         self._extra_paths: List[Path] = [
@@ -191,6 +208,7 @@ class BootstrapLoader:
         ]
         self._max_chars_per_file = max_chars_per_file
         self._max_total_chars = max_total_chars
+        self._budget_resolver = budget_resolver
         self._sections: Dict[str, RenderedSection] = {}
         for section in rendered_sections:
             if section.name in self._sections or section.name in INDEX_ONLY_FILES:
@@ -485,16 +503,22 @@ class BootstrapLoader:
 
     async def loaded_from_durable_config(self) -> Optional["BootstrapLoader"]:
         """Rebuild and load the bootstrap context a new process would see."""
+        max_per_file, max_total = (
+            self._budget_resolver()
+            if self._budget_resolver is not None
+            else (self._max_chars_per_file, self._max_total_chars)
+        )
         restarted = BootstrapLoader(
             agent_data_path=str(self._agent_data_path) if self._agent_data_path else None,
             extra_paths=[str(path) for path in self._extra_paths],
-            max_chars_per_file=self._max_chars_per_file,
-            max_total_chars=self._max_total_chars,
+            max_chars_per_file=max_per_file,
+            max_total_chars=max_total,
             file_order=self._initial_file_order,
             db=self._db,
             agent_id=self._agent_id,
             audit_name_validator=self._audit_name_validator,
             rendered_sections=tuple(self._sections.values()),
+            budget_resolver=self._budget_resolver,
         )
         await restarted.load_db_config()
         if not restarted.db_config_loaded:

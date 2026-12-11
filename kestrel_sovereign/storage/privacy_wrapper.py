@@ -1969,6 +1969,7 @@ _STRUCTURAL_NODE_SHAPES: Dict[str, _StructuralNodeShape] = {
             "constitution_reanchor_history",
             "doctrine_bundle_reanchor",
             "doctrine_bundle_reanchor_history",
+            "doctrine_bundle_input_roles",
         }),
         # label = the agent's own name, or ``f"Agent {did}"`` — identity.
     ),

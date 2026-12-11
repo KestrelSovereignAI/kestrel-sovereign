@@ -1216,6 +1216,85 @@ async def test_reanchor_allows_persisted_custom_bootstrap_removal(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_reanchor_refuses_changed_restart_bootstrap_budget(tmp_path, monkeypatch):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    (data_dir / "TOOLS.md").write_text("T" * 1800)
+    limits = {"max_chars_per_file": 2000, "max_total_chars": 5000}
+    monkeypatch.setattr(
+        "kestrel_sovereign.config.load_section",
+        lambda section: limits if section == "bootstrap" else {},
+    )
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Budget change", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        builder = ContextBuilder(
+            storage=storage, agent_data_path=str(data_dir),
+            db=storage.db, agent_id=DID,
+        )
+        await builder.load_bootstrap_db_config()
+        agent.context_builder = builder
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root,
+            bootstrap_files=OrderedDict(builder._bootstrap_files),
+        )
+        limits["max_chars_per_file"] = 1200
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+
+        assert "Loaded bootstrap inputs differ from a fresh durable load" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
+async def test_reanchor_skips_durably_disabled_renderer_source_check(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Disabled renderer", properties={},
+        ))
+        loader = BootstrapLoader(
+            agent_data_path=str(data_dir), db=storage.db, agent_id=DID,
+            rendered_sections=[RenderedSection(
+                name="STRATEGY_DECISION_INDEX", source="STRATEGY.yaml",
+                render=lambda _room: "Decision index\n",
+                source_matches_loaded=lambda: False,
+            )],
+        )
+        await loader.save_db_entry("STRATEGY_DECISION_INDEX", enabled=False)
+        await loader.load_db_config()
+        assert "STRATEGY_DECISION_INDEX" not in loader.file_order
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = _LoaderBuilder(loader)
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(loader.load()),
+        )
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root),
+            bootstrap_files=OrderedDict(loader.load()),
+        )
+
+        result = await CommandHandler(agent).handle(
+            f"!reanchor-doctrine {candidate.hash} {await _preview_token(agent)}",
+            caller=CallerContext.sovereign(),
+        )
+
+        assert "Doctrine bundle re-anchored" in result
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] != before.hash
+
+
+@pytest.mark.asyncio
 async def test_reanchor_migrates_legacy_raw_strategy_to_rendered_index(tmp_path):
     root = tmp_path / "checkout"
     _checkout(root)
