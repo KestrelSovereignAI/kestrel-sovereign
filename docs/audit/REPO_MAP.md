@@ -2984,7 +2984,7 @@ Repo entry points and standard project files.
 - **tests/integration/test_codex_original_inline_retirement.py** — Actual bridge Tasks/stdio/PG keep accepted tools inside original turn close.
   - `async def test_original_inline_tool_and_checkpoint_retire_before_thread_release(native_pg, monkeypatch, tmp_path, mode, …)`
 - **tests/integration/test_codex_real.py** — Integration tests: CodexAdapter against the real ``codex app-server``.
-  - `async def test_single_turn_text_real()`; `async def test_session_reuses_thread_real()`; `async def test_streaming_text_real()`; `async def test_vision_call_gpt55_real(tmp_path, monkeypatch)`; `async def test_tool_call_round_trip_real()`; `async def test_provider_native_file_write_is_blocked_real(tmp_path, monkeypatch)`
+  - `async def test_single_turn_text_real()`; `async def test_session_reuses_thread_real()`; `async def test_streaming_text_real()`; `async def test_vision_call_gpt55_real(tmp_path, monkeypatch)`; `async def test_tool_call_round_trip_real(tmp_path, monkeypatch)`; `async def test_provider_native_file_write_is_blocked_real(tmp_path, monkeypatch)`
 - **tests/integration/test_cognition_late_source_retention.py** — Every existing cognition debt writer shares sources, not finite withdrawals.
   - `async def test_late_cognition_writer_retains_only_native_source_and_exact_original(native_pg, monkeypatch, writer, source_cancel)`
 - **tests/integration/test_cognition_terminal_original_admission.py** — Original PG receipt survives admission refusal of exact-token cleanup.
@@ -4628,7 +4628,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_codex_adapter_turn_failure_honesty.py** — Codex adapter must raise on upstream turn failures (#1438).
   - `async def test_standalone_error_event_with_no_retry_raises()`; `async def test_turn_completed_with_failed_status_raises()`
 - **tests/unit/test_codex_app_server.py** — Tests for the codex app-server JSON-RPC client.
-  - `class TestVersionGate`; `class TestIsolatedConfigBoundary`; `class TestBinaryResolution`; `class TestFeatureInventory`; `class TestPlanAccount`; `class TestDispatchLogic`; `class TestServerRequestHandlerRegistration`; `class TestTurnIteration`; `…`
+  - `class TestVersionGate`; `class TestIsolatedConfigBoundary`; `class TestBinaryResolution`; `class TestFeatureInventory`; `class TestDirectToolCatalog`; `class TestPlanAccount`; `class TestDispatchLogic`; `class TestServerRequestHandlerRegistration`; `…`
 - **tests/unit/test_codex_app_server_cancel.py** — Cancellation cleanup for the codex app-server client (#1421).
   - `async def test_request_unguarded_drops_pending_on_cancel()`; `async def test_request_unguarded_preserves_cancellation_for_asyncio_timeout()`; `async def test_request_unguarded_timeout_still_raises_typed_error()`; `async def test_request_unguarded_normal_response_unaffected()`; `async def test_auth_token_firing_during_handshake_raises_typed_cancel()`; `async def test_auth_token_firing_during_token_refresh_raises_typed_cancel(tmp_path, monkeypatch)`
 - **tests/unit/test_codex_app_server_streamreader_limit.py** — Codex app-server stdout framing stays bounded without line-reader failure.
