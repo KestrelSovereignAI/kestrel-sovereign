@@ -897,6 +897,76 @@ class TestTemporaryImageRetirement:
 
 class TestAdapterTextPath:
     @pytest.mark.asyncio
+    async def test_plan_tool_turn_rebuilds_when_process_restarts_during_admission(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        from kestrel_sovereign.llm.codex_app_server import CodexAppServerClient
+
+        adapter = CodexAdapter()
+        app = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
+        adapter._client = app
+        app._runtime_home = SimpleNamespace(name="first", cleanup=lambda: None)
+        original_request = app.request
+        transport = _FakeAppServer(_TEXT_TURN)
+        restart_on_turn = False
+        restarting = False
+        sent = []
+
+        async def request(method, params=None, **kwargs):
+            nonlocal restarting
+            restarting = restart_on_turn and method == "turn/start"
+            return await original_request(method, params, **kwargs)
+
+        async def ensure_started():
+            nonlocal restart_on_turn, restarting
+            if restarting:
+                app._runtime_home.name = "second"
+                restart_on_turn = restarting = False
+
+        async def rpc(method, params, *, timeout):
+            sent.append((app.thread_runtime, method, params))
+            result = await transport.request(method, params, timeout=timeout)
+            if method == "thread/start":
+                if app.thread_runtime == "second":
+                    result["thread"]["id"] = "thr-2"
+                result["thread"]["environments"] = []
+                result.update(model="gpt-5.5", modelProvider="openai")
+            return result
+
+        monkeypatch.setattr(app, "request", request)
+        monkeypatch.setattr(app, "ensure_started", ensure_started)
+        monkeypatch.setattr(app, "_request_unguarded", rpc)
+        monkeypatch.setattr(app, "_direct_tool_catalog_file", lambda _model: tmp_path / "catalog.json")
+        monkeypatch.setattr(app, "iter_turn_events", transport.iter_turn_events)
+
+        async def execute(_name, _args):
+            pytest.fail("The test transport does not issue a tool call")
+
+        options = {
+            "client": None, "model": "gpt-5.5", "session_id": "restart-session", "tool_executor": execute,
+            "tools": [{"type": "function", "function": {
+                "name": "receipt", "description": "Read a receipt", "parameters": {"type": "object"},
+            }}],
+        }
+        try:
+            first = {"role": "user", "content": "Original context"}
+            await adapter.get_response(messages=[first], **options)
+            restart_on_turn = True
+            response = await adapter.get_response(messages=[
+                first, {"role": "assistant", "content": "Hello"}, {"role": "user", "content": "Continue"},
+            ], **options)
+        finally:
+            await adapter.aclose()
+
+        assert response.content == "Hello"
+        turns = [(runtime, params) for runtime, method, params in sent if method == "turn/start"]
+        assert [(runtime, params["threadId"]) for runtime, params in turns] == [
+            ("first", "thr-1"), ("second", "thr-2"),
+        ]
+        assert "Original context" in turns[-1][1]["input"][0]["text"]
+        assert turns[-1][1]["environments"] == []
+
+    @pytest.mark.asyncio
     async def test_get_response_text_and_usage(self):
         a = _adapter_with(_TEXT_TURN)
         r = await a.get_response(

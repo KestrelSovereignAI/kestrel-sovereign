@@ -288,6 +288,26 @@ class TestDirectToolCatalog:
 
 
 class TestPlanAccount:
+    def test_refresh_commit_uses_codex_lock_and_compares_under_it(self, tmp_path):
+        from kestrel_sovereign.private_storage import exclusive_private_file_lock
+
+        auth = tmp_path / "auth.json"
+        original = json.dumps({"tokens": {"account_id": "first"}})
+        newer_login = json.dumps({"tokens": {"account_id": "second"}})
+        updated = {"tokens": {"account_id": "first", "refresh_token": "rotated-fixture"}}
+        auth.write_text(original, encoding="utf-8")
+        with exclusive_private_file_lock(tmp_path / "auth.lock"):
+            with pytest.raises(OSError):
+                CodexAppServerClient._commit_chatgpt_refresh(auth, original, updated)
+            assert auth.read_text(encoding="utf-8") == original
+            auth.write_text(newer_login, encoding="utf-8")
+
+        assert not CodexAppServerClient._commit_chatgpt_refresh(auth, original, updated)
+        assert auth.read_text(encoding="utf-8") == newer_login
+        auth.write_text(original, encoding="utf-8")
+        assert CodexAppServerClient._commit_chatgpt_refresh(auth, original, updated)
+        assert json.loads(auth.read_text(encoding="utf-8")) == updated
+
     @pytest.mark.asyncio
     async def test_refresh_refuses_credentials_for_a_different_workspace(self, tmp_path, monkeypatch):
         import httpx

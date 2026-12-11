@@ -62,6 +62,7 @@ from kestrel_sovereign.execution_custody import (
     is_scope_local_execution_control,
     owned_native_http_client,
 )
+from kestrel_sovereign.private_storage import lock_file_descriptor
 
 from .cancellation import (
     AuthCancellationToken,
@@ -192,6 +193,10 @@ class CodexAppServerConnectionClosed(CodexAppServerTransportError):
     as a transport error: the connection died, which is what the
     fallback escalation rule cares about.
     """
+
+
+class CodexAppServerRuntimeChanged(CodexAppServerTransportError):
+    """The request was refused before submission to a different process."""
 
 
 class CodexToolReplyDeliveryError(ResourceOutcomeUnknown):
@@ -889,7 +894,7 @@ class CodexAppServerClient:
         if not auth_path.exists():
             return None
         try:
-            original_auth = auth_path.read_text()
+            original_auth = auth_path.read_text(encoding="utf-8")
             data = json.loads(original_auth)
         except (OSError, ValueError):
             return None
@@ -971,23 +976,17 @@ class CodexAppServerClient:
             # A cancellation-resistant HTTP/transport close can finish after
             # shutdown began. It must not publish rotated credentials then.
             self._require_connection_open()
-            if auth_path.read_text() != original_auth:
+            if not self._commit_chatgpt_refresh(auth_path, original_auth, data):
                 return None
-            auth_path.write_text(json.dumps(data))
         except OSError as e:
             if is_execution_control_error(e):
                 raise
             logger.warning(
-                "codex token refresh: wrote new token in-memory but "
-                "failed to persist to %s: %s — next host restart will "
-                "still see the expired token.", auth_path, e,
+                "codex token refresh could not commit to the selected credential generation: %s", e,
             )
-        # Return the in-memory refreshed state directly. Re-reading
-        # auth.json here would replay the OLD token whenever
-        # persistence failed (read-only mount, permissions, etc.),
-        # causing codex to 401 again immediately. Derive the chatgpt
-        # plan type from the new id_token claims using the same logic
-        # as ``_load_chatgpt_login_params``. Codex review #1394 P2.
+            return None
+        # Derive the plan type from the refreshed id_token claims using
+        # the same fields as ``_load_chatgpt_login_params``.
         plan_type: Optional[str] = None
         if new_id_token:
             try:
@@ -1015,6 +1014,28 @@ class CodexAppServerClient:
         if plan_type:
             out["chatgptPlanType"] = plan_type
         return out
+
+    @staticmethod
+    def _commit_chatgpt_refresh(auth_path: Path, original_auth: str, updated_auth: dict) -> bool:
+        # Codex serializes file-backed credential updates on this same lock.
+        # Keep the network exchange outside the lock and the compare and
+        # replacement inside it. Contention must not block the app-server reader.
+        with auth_path.with_name("auth.lock").open("a+b") as lock:
+            lock_file_descriptor(lock.fileno(), blocking=False)
+            target = auth_path.resolve(strict=True)
+            if target.read_text(encoding="utf-8") != original_auth:
+                return False
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as replacement:
+                temporary = Path(replacement.name)
+                try:
+                    json.dump(updated_auth, replacement)
+                    replacement.flush()
+                    os.fsync(replacement.fileno())
+                    replacement.close()
+                    temporary.replace(target)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            return True
 
     def _require_connection_open(self) -> None:
         failure = getattr(self, "_server_request_failure", None) or self._protocol_retirement
@@ -1886,11 +1907,16 @@ class CodexAppServerClient:
         proc.stdin.write((json.dumps(obj) + "\n").encode())
 
     async def request(
-        self, method: str, params: Optional[dict] = None, *, timeout: float = 120
+        self, method: str, params: Optional[dict] = None, *, timeout: float = 120,
+        expected_runtime: str | None = None,
     ) -> Any:
         await_started = method != "initialize"
         if await_started:
             await self.ensure_started()
+        # After this check an eligible thread/turn request reaches _send
+        # without yielding. A respawn during ensure_started cannot inherit it.
+        if expected_runtime is not None and self.thread_runtime != expected_runtime:
+            raise CodexAppServerRuntimeChanged("Codex process restarted before request admission")
         if self._closed_error and method != "initialize":
             raise self._closed_error
         if self._require_chatgpt_account and method == "model/list":

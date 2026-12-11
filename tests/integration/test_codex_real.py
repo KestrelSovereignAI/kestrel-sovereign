@@ -240,43 +240,41 @@ async def test_tool_call_round_trip_real(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda _: tmp_path))
     adapter = CodexAdapter()
     seen_calls = []
-    receipt = uuid4().hex
+    receipts = [uuid4().hex, uuid4().hex]
 
     async def fake_executor(name: str, args: dict):
         seen_calls.append((name, args))
-        if name == "get_secret_word":
-            return {"success": True, "result": receipt}
-        return {"success": False, "error": f"unknown tool {name}"}
+        if name == "get_secret_word" and len(seen_calls) <= len(receipts):
+            return {"success": True, "result": receipts[len(seen_calls) - 1]}
+        return {"success": False, "error": "Unexpected tool call"}
 
+    messages = [{"role": "system", "content": (
+        "When the user asks for the secret, call get_secret_word() once. "
+        "Reply with only the word returned by the latest call."
+    )}]
+    tools = [{"type": "function", "function": {
+        "name": "get_secret_word", "description": "Return the secret word.",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    }}]
+    thread_ids = []
     try:
-        resp = await adapter.get_response(
-            client=None, model="gpt-6.2-sol",
-            messages=[
-                {"role": "system",
-                 "content": "When the user asks for the secret, call get_secret_word(). Reply with only the tool's returned word."},
-                {"role": "user",
-                 "content": "Call get_secret_word and tell me only the word it returned."},
-            ],
-            tools=[{
-                "type": "function",
-                "function": {
-                    "name": "get_secret_word",
-                    "description": "Return the secret word.",
-                    "parameters": {"type": "object", "properties": {}, "required": []},
-                },
-            }],
-            session_id="it-tool",
-            tool_executor=fake_executor,
-        )
+        for receipt in receipts:
+            messages.append({"role": "user", "content": "Call get_secret_word now and return only its new result."})
+            response = await adapter.get_response(
+                client=None, model="gpt-6.2-sol", messages=messages, tools=tools,
+                session_id="it-tool", tool_executor=fake_executor,
+            )
+            assert receipt in (response.content or "")
+            messages.append({"role": "assistant", "content": response.content})
+            thread_id, _ = adapter._session_threads["it-tool"]
+            thread_ids.append(thread_id)
+            result = await adapter._app_server().request("thread/read", {"threadId": thread_id})
+            assert result["thread"]["environments"] == []
     finally:
         await adapter.aclose()
 
-    print(
-        f"\ntool round-trip: calls={seen_calls} content={resp.content!r}",
-        file=sys.stderr,
-    )
-    assert seen_calls == [("get_secret_word", {})]
-    assert receipt in (resp.content or "")
+    assert seen_calls == [("get_secret_word", {}), ("get_secret_word", {})]
+    assert thread_ids[0] == thread_ids[1]
 
 
 @pytest.mark.asyncio
