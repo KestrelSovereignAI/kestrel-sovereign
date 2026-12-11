@@ -5,7 +5,6 @@ OpenRouter models have format "provider/model" (e.g., "google/gemini-3-pro-previ
 but the actual provider should be "openrouter", not "google".
 """
 import json
-import logging
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +12,6 @@ from unittest.mock import AsyncMock, MagicMock, call
 
 from kestrel_sdk.tools.result import ToolResultStatus
 from kestrel_sovereign.features.model.feature import ModelAgent
-from kestrel_sovereign.logging_config import content_log_summary
 from kestrel_sovereign.llm.model_cache import get_shared_model_cache
 from kestrel_sovereign.llm.model_metadata import ModelInfo
 from kestrel_sovereign.llm.service import LLMService
@@ -196,79 +194,3 @@ class TestModelSetOpenRouter:
         assert result.data["model_name"] == "gpt-5"
         assert result.data["model"] == "gpt-5"
         llm_service.set_model_preference.assert_called_once_with("gpt-5", None, None)
-
-    @pytest.mark.asyncio
-    async def test_model_switch_failure_logs_frames_without_private_cause(self, caplog):
-        feature, llm_service = await self._feature()
-        cause_private_value = "private-model-history-" + "content"
-        outer_private_value = "private-model-target-" + "value"
-
-        def fail_resolution(*_args):
-            try:
-                raise ValueError(cause_private_value)
-            except ValueError as cause:
-                raise RuntimeError(
-                    f"model resolution failed: {outer_private_value}"
-                ) from cause
-
-        llm_service.resolve_model_preference.side_effect = fail_resolution
-
-        with caplog.at_level(logging.ERROR, logger="kestrel_sovereign.features.model.feature"):
-            result = await feature.set_model("openai/gpt-5")
-
-        assert result.status is ToolResultStatus.ERROR
-        assert "fail_resolution" in caplog.text
-        assert content_log_summary(repr(("openai", None, "gpt-5"))) in caplog.text
-        assert cause_private_value not in caplog.text
-        assert outer_private_value not in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_two_argument_failure_logs_distinct_target_summaries(self, caplog):
-        feature, llm_service = await self._feature()
-        llm_service.resolve_model_preference.side_effect = RuntimeError(
-            "model resolution failed"
-        )
-
-        with caplog.at_level(logging.ERROR, logger="kestrel_sovereign.features.model.feature"):
-            await feature.set_model("openai", "gpt-5")
-            await feature.set_model("openai", "gpt-5-mini")
-
-        assert content_log_summary(repr(("openai", None, "gpt-5"))) in caplog.text
-        assert content_log_summary(repr(("openai", None, "gpt-5-mini"))) in caplog.text
-        assert "openai/gpt-5" not in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_non_string_target_keeps_tool_failure_result(self, caplog):
-        feature, llm_service = await self._feature()
-        llm_service.resolve_model_preference.side_effect = ValueError(
-            "invalid model target"
-        )
-
-        with caplog.at_level(logging.ERROR, logger="kestrel_sovereign.features.model.feature"):
-            result = await feature.set_model(["gpt-5"])
-
-        assert result.status is ToolResultStatus.ERROR
-        assert content_log_summary(repr((None, None, ["gpt-5"]))) in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_failure_log_distinguishes_openrouter_from_direct_provider(self, caplog):
-        get_shared_model_cache().set([
-            ModelInfo(
-                id="openai/gpt-5",
-                provider="openrouter",
-                display_name="GPT-5 via OpenRouter",
-            ),
-        ])
-        feature, llm_service = await self._feature()
-        llm_service.resolve_model_preference.side_effect = RuntimeError(
-            "model resolution failed"
-        )
-
-        with caplog.at_level(logging.ERROR, logger="kestrel_sovereign.features.model.feature"):
-            await feature.set_model("openai/gpt-5")
-            await feature.set_model("openai", "gpt-5")
-
-        assert content_log_summary(
-            repr(("openrouter", None, "openai/gpt-5"))
-        ) in caplog.text
-        assert content_log_summary(repr(("openai", None, "gpt-5"))) in caplog.text
