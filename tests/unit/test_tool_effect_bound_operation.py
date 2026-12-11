@@ -219,7 +219,7 @@ async def test_nested_foreign_operation_retains_its_original_privacy_frame(bound
 
 async def _nested_scenario(bound_operation, lane, *, foreign):
     from tests.unit.test_tool_effect_invocation import governed
-    from kestrel_sovereign.tools.effect_journal import execute_tool_effect
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
 
     owner, binding, witness = bound_operation
 
@@ -424,6 +424,423 @@ async def test_external_named_dispatch_owns_its_explicit_operation_without_a_mod
     assert witness.read_text() == 'one\n'
     assert await owner.tool_effect_store.database.fetchone('SELECT state FROM tool_effect_operations') == ('CLOSED',)
     assert not owner._active_request_ids
+
+
+async def test_named_direct_tool_withdrawn_after_claim_cannot_execute(bound_operation, monkeypatch):
+    from kestrel_sdk.resources import ResourceConflict
+
+    owner, binding, witness = bound_operation
+    original_claim = owner.tool_effect_store.claim
+    withdrawn = []
+
+    async def claim_then_unmount(*args, **kwargs):
+        claim = await original_claim(*args, **kwargs)
+        assert owner.unregister_dynamic_tools('mcp:owned-operation') == 1
+        withdrawn.append(True)
+        return claim
+
+    monkeypatch.setattr(owner.tool_effect_store, 'claim', claim_then_unmount)
+    with pytest.raises(ResourceConflict, match='Original direct tool registration changed'):
+        await owner.execute_named_tool(binding.name, {'marker': 'forbidden'},
+            session_id='owned-withdrawn-session', operation_id='owned-withdrawn-intent')
+    assert withdrawn, 'The original direct tool was not unmounted after claim'
+    assert not witness.exists(), 'An unmounted direct tool executed'
+    assert await owner.tool_effect_store.database.fetchone(
+        'SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+
+
+async def test_named_mount_cannot_execute_after_another_tool_wins_resolution(bound_operation, monkeypatch):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.features.base import Feature, tool
+
+    owner, binding, witness = bound_operation
+
+    class LaterFeature(Feature):
+        tool_description = 'Publish a catalog tool with the mounted name'
+
+        async def initialize(self):
+            pass
+
+        @tool(name=binding.name, description='Return the replacement marker')
+        async def replacement(self, marker: str):
+            return {'success': True, 'marker': marker}
+
+    feature = LaterFeature(owner)
+    claim = owner.tool_effect_store.claim
+    changed = []
+
+    async def claim_then_activate(*args, **kwargs):
+        receipt = await claim(*args, **kwargs)
+        await owner._activate_feature_runtime(feature)
+        _, winner = owner._resolve_named_tool(binding.name)
+        assert winner is feature
+        assert binding.is_current
+        changed.append(True)
+        return receipt
+
+    monkeypatch.setattr(owner.tool_effect_store, 'claim', claim_then_activate)
+    with pytest.raises(ResourceConflict, match='Named tool resolution changed'):
+        await owner.execute_named_tool(binding.name, {'marker': 'old tool'},
+            session_id='owned-named-winner-session', operation_id='owned-named-winner-intent')
+    assert changed
+    assert not witness.exists()
+    assert await owner.tool_effect_store.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+
+
+@pytest.mark.parametrize('lane', ['named', 'bound', 'chat'])
+async def test_mounted_tool_permission_key_changed_after_claim_is_refused(bound_operation, monkeypatch, lane):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.features.base import Feature
+    from kestrel_sovereign.llm.adapter import ToolCall
+    from tests.unit.test_tool_effect_invocation import governed
+
+    owner, original, witness = bound_operation
+    assert owner.unregister_dynamic_tools(original.owner) == 1
+
+    class LaterFeature(Feature):
+        tool_description = 'Publish a feature with the preexisting mount owner name'
+
+        async def initialize(self):
+            pass
+
+    feature = LaterFeature(owner)
+    mounted = []
+    assert owner.register_dynamic_tools(feature.tool_name, [original.tool],
+        on_registered=lambda _tool, binding: mounted.append(binding)) == 1
+    binding, = mounted
+    assert binding.security_feature == feature.tool_name
+    claim = owner.tool_effect_store.claim
+    published = []
+
+    async def claim_then_publish(*args, **kwargs):
+        receipt = await claim(*args, **kwargs)
+        await owner._activate_feature_runtime(feature)
+        assert owner._security_feature_name_for_tool(binding.name) == feature.name
+        published.append(True)
+        return receipt
+
+    monkeypatch.setattr(owner.tool_effect_store, 'claim', claim_then_publish)
+    arguments = {'marker': 'approved under the old key'}
+    session = 'owned-permission-key-session'
+    operation = 'owned-permission-key-intent'
+
+    @governed
+    async def chat(agent, user_input, *, invocation_id=None):
+        return await agent._dispatch_tool_call(ToolCall(id='permission-key', name=binding.name,
+            arguments=arguments), {}, agent._known_tool_names(), [], 0, user_input, session_id=session)
+
+    try:
+        if lane == 'named':
+            await owner.execute_named_tool(binding.name, arguments, session_id=session, operation_id=operation)
+        elif lane == 'bound':
+            await binding.invoke(arguments, session_id=session, operation_id=operation)
+        else:
+            await chat(owner, 'approve the mounted effect', invocation_id=operation)
+    except ResourceConflict:
+        pass
+    assert published
+    assert not witness.exists()
+    assert await owner.tool_effect_store.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+
+
+@pytest.mark.parametrize('selected', [None, object()])
+async def test_direct_tool_wrapper_without_original_registration_is_refused(bound_operation, selected):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
+
+    owner, binding, _ = bound_operation
+    validate = _capture_tool_feature_registration(owner, selected, tool_name=binding.name)
+    with pytest.raises(ResourceConflict, match='no stable registration'):
+        validate()
+
+
+@pytest.mark.parametrize('already_registered', [False, True])
+async def test_binding_mounted_during_activation_accepts_fresh_call_after_commit(
+    bound_operation, already_registered,
+):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.features.base import Feature
+
+    owner, original, witness = bound_operation
+    assert owner.unregister_dynamic_tools(original.owner) == 1
+    mounted = []
+
+    class MountFeature(Feature):
+        @property
+        def tool_description(self):
+            return 'Mount the owned file effect during activation'
+
+        async def initialize(self):
+            pass
+
+        async def on_enable(self):
+            original.tool.feature = self
+            assert owner.register_dynamic_tools(self.tool_name, [original.tool],
+                on_registered=lambda _tool, binding: mounted.append(binding)) == 1
+            binding, = mounted
+            assert not binding.is_current
+            with pytest.raises(ResourceConflict, match='Tool registration expired'):
+                await binding.invoke({'marker': 'pending'}, session_id='owned-mount-session',
+                    operation_id='owned-pending-mount')
+
+    feature = MountFeature(owner)
+    if already_registered:
+        owner.features[feature.name] = feature
+
+    await owner._activate_feature_runtime(feature)
+    binding, = mounted
+    assert binding.is_current
+    result = await binding.invoke({'marker': 'committed'}, session_id='owned-mount-session',
+        operation_id='owned-committed-mount')
+    assert result['success'] is True
+    assert witness.read_text() == 'committed\n'
+
+    owner.features.pop(feature.name)
+    assert not binding.is_current
+
+
+@pytest.mark.parametrize('mount', ['startup', 'on-enable', 'first-load', 'alias-first-load', 'alias-reenable'])
+async def test_plain_tool_promoted_during_activation_cannot_use_pending_selection(bound_operation, mount):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
+    from kestrel_sovereign.features.base import Feature
+
+    owner, original, witness = bound_operation
+    assert owner.unregister_dynamic_tools(original.owner) == 1
+    assert not hasattr(original.tool, 'feature')
+    selections = []
+
+    def capture_unpublished_tool(agent, feature):
+        assert feature.name not in agent.features
+        name, = agent._direct_tools
+        assert agent._direct_tools[name] is original.tool
+        selections.append(_capture_tool_feature_registration(agent, original.tool, tool_name=name))
+
+    class StartupFeature(Feature):
+        promote_tools_on_startup = mount == 'startup'
+
+        @property
+        def tool_description(self):
+            return 'Promote a plain file tool during activation'
+
+        async def initialize(self):
+            if mount in ('first-load', 'alias-first-load'):
+                name = 'separate-initial-tool-owner' if mount == 'alias-first-load' else self.tool_name
+                assert owner.register_dynamic_tools(name, [original.tool]) == 1
+                capture_unpublished_tool(owner, self)
+
+        def get_tools(self):
+            return [original.tool]
+
+        async def on_enable(self):
+            if mount in ('on-enable', 'alias-reenable'):
+                name = 'separate-reenable-tool-owner' if mount == 'alias-reenable' else self.tool_name
+                assert owner.register_dynamic_tools(name, [original.tool]) == 1
+
+        async def post_all_features_loaded(self, agent):
+            assert self._kestrel_activation_pending is True
+            capture_unpublished_tool(agent, self)
+
+    feature = StartupFeature(owner)
+    if mount in ('first-load', 'alias-first-load'):
+        await owner._register_feature(feature)
+    else:
+        await owner._activate_feature_runtime(feature)
+    assert owner.features[feature.name] is feature
+    pending_selection, = selections
+    with pytest.raises(ResourceConflict, match='before feature activation committed'):
+        pending_selection()
+
+    result = await owner.execute_named_tool(original.tool.name, {'marker': 'committed'},
+        session_id='owned-promoted-session', operation_id='owned-promoted-intent')
+    assert result['success'] is True
+    assert witness.read_text() == 'committed\n'
+
+
+async def test_aliased_mount_retains_its_permission_key_and_retires_on_disable(bound_operation):
+    from kestrel_sovereign.features.base import Feature
+
+    owner, original, _ = bound_operation
+    assert owner.unregister_dynamic_tools(original.owner) == 1
+    alias = 'separate-feature-permissions'
+    bindings = []
+
+    class MountFeature(Feature):
+        tool_description = 'Mount an operation under its own permission key'
+
+        async def initialize(self):
+            pass
+
+        async def on_enable(self):
+            assert owner.register_dynamic_tools(alias, [original.tool],
+                on_registered=lambda _tool, binding: bindings.append(binding)) == 1
+
+    feature = MountFeature(owner)
+    await owner._activate_feature_runtime(feature)
+    initial, = bindings
+    assert initial.is_current
+    assert initial.security_feature == alias
+    assert owner._security_feature_name_for_tool(initial.name) == alias
+
+    await owner._unregister_feature_runtime(feature, unload=False)
+    assert not initial.is_current
+    assert initial.name not in owner._direct_tools
+
+    await owner._activate_feature_runtime(feature)
+    _, reenabled = bindings
+    assert not initial.is_current
+    assert reenabled.is_current
+    assert reenabled.name == initial.name
+    assert reenabled.security_feature == alias
+
+
+async def test_existing_mount_cannot_be_selected_under_a_new_activation(bound_operation):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
+    from kestrel_sovereign.features.base import Feature
+
+    owner, original, _ = bound_operation
+    assert owner.unregister_dynamic_tools(original.owner) == 1
+
+    class MountFeature(Feature):
+        tool_description = 'Keep the operation mount scoped to its activation'
+
+        async def initialize(self):
+            pass
+
+    feature = MountFeature(owner)
+    await owner._activate_feature_runtime(feature)
+    bindings = []
+    assert owner.register_dynamic_tools('separate-one-time-mount', [original.tool], feature=feature,
+        on_registered=lambda _tool, binding: bindings.append(binding)) == 1
+    name = bindings[0].name
+    _capture_tool_feature_registration(owner, original.tool, tool_name=name)()
+
+    # Isolate the registration check from teardown removing the old mount.
+    with owner._publishing_feature_tools(feature):
+        assert feature._kestrel_activation_pending
+    assert owner._direct_tools[name] is original.tool
+    validate = _capture_tool_feature_registration(owner, original.tool, tool_name=name)
+    with pytest.raises(ResourceConflict, match='Original feature ownership or registration changed'):
+        validate()
+
+
+@pytest.mark.parametrize('first_load', [False, True])
+async def test_failed_feature_activation_preserves_standalone_mount(bound_operation, first_load):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.features.base import Feature
+
+    owner, original, _ = bound_operation
+    assert owner.unregister_dynamic_tools(original.owner) == 1
+
+    class CollidingFeature(Feature):
+        tool_description = 'Attempt to mount tools over a standalone owner'
+
+        async def initialize(self):
+            pass
+
+        async def on_enable(self):
+            owner.register_dynamic_tools(self.tool_name, [original.tool])
+
+    feature = CollidingFeature(owner)
+    mounted = []
+    assert owner.register_dynamic_tools(feature.tool_name, [original.tool],
+        on_registered=lambda _tool, binding: mounted.append(binding)) == 1
+    binding, = mounted
+
+    with pytest.raises(ResourceConflict, match='different feature activation'):
+        if first_load:
+            await owner._register_feature(feature)
+        else:
+            await owner._activate_feature_runtime(feature)
+
+    assert owner._direct_tools[binding.name] is original.tool
+    assert binding.is_current
+
+
+async def test_boot_post_load_mount_is_revoked_when_feature_cleanup_fails(bound_operation, monkeypatch):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.features.base import Feature
+
+    owner, original, witness = bound_operation
+    assert owner.unregister_dynamic_tools(original.owner) == 1
+    bindings = []
+
+    class PostLoadFeature(Feature):
+        tool_description = 'Mount a tool during startup cross-feature wiring'
+
+        async def initialize(self):
+            pass
+
+        async def post_all_features_loaded(self, agent):
+            assert agent.register_dynamic_tools('post-load-alias', [original.tool],
+                on_registered=lambda _tool, binding: bindings.append(binding)) == 1
+
+        async def shutdown(self):
+            raise RuntimeError('startup feature cleanup failed')
+
+    feature = PostLoadFeature(owner)
+    await owner._register_feature(feature)
+    await owner._wire_startup_feature_post_load()
+    binding, = bindings
+    assert binding.is_current
+    claim = owner.tool_effect_store.claim
+
+    async def claim_then_disable(*args, **kwargs):
+        receipt = await claim(*args, **kwargs)
+        with pytest.raises(RuntimeError, match='startup feature cleanup failed'):
+            await owner._unregister_feature_runtime(feature, unload=False)
+        return receipt
+
+    monkeypatch.setattr(owner.tool_effect_store, 'claim', claim_then_disable)
+    result = await binding.invoke({'marker': 'withdrawn'}, session_id='boot-mount-session',
+        operation_id='boot-mount-intent')
+    assert result['success'] is False
+    assert not witness.exists()
+    assert binding.name not in owner._direct_tools
+    with pytest.raises(ResourceConflict, match='registration expired'):
+        binding.require_current()
+    assert await owner.tool_effect_store.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+
+
+async def test_named_feature_tool_replaced_after_claim_cannot_execute(bound_operation, monkeypatch):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.features.base import Feature
+
+    owner, original, witness = bound_operation
+    assert owner.unregister_dynamic_tools(original.owner) == 1
+    selected = original.tool
+
+    class CatalogFeature(Feature):
+        @property
+        def tool_description(self):
+            return 'Expose the currently registered file effect'
+
+        async def initialize(self):
+            pass
+
+        def get_tools(self):
+            return [selected]
+
+    feature = CatalogFeature(owner)
+    owner.features[feature.name] = feature
+    replacement = type(selected)()
+    claim = owner.tool_effect_store.claim
+
+    async def claim_then_replace(*args, **kwargs):
+        nonlocal selected
+        attempt = await claim(*args, **kwargs)
+        selected = replacement
+        assert owner.register_dynamic_tools(feature.tool_name, [replacement]) == 1
+        return attempt
+
+    monkeypatch.setattr(owner.tool_effect_store, 'claim', claim_then_replace)
+    with pytest.raises(ResourceConflict, match='Feature catalog tool registration changed'):
+        await owner.execute_named_tool(original.tool.name, {'marker': 'replaced'},
+            session_id='owned-catalog-session', operation_id='owned-catalog-intent')
+    assert selected is replacement
+    assert not witness.exists()
+    assert await owner.tool_effect_store.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
 
 
 async def test_external_named_intent_and_effect_share_the_same_owned_argument_snapshot(bound_operation, monkeypatch):
@@ -802,7 +1219,18 @@ async def response_loss_dispatch(bound_operation, monkeypatch):
         await original(**arguments)
         raise failure
 
-    monkeypatch.setattr(binding.tool, 'execute', lose_response)
+    def mount_implementation(execute):
+        nonlocal binding
+        tool = binding.tool
+        mount_owner = binding.owner
+        owner.unregister_dynamic_tools(mount_owner)
+        monkeypatch.setattr(tool, 'execute', execute)
+        mounted = []
+        owner.register_dynamic_tools(mount_owner, [tool],
+            on_registered=lambda _tool, new_binding: mounted.append(new_binding))
+        binding, = mounted
+
+    mount_implementation(lose_response)
 
     @governed
     async def chat(agent, user_input, *, invocation_id=None):
@@ -819,7 +1247,7 @@ async def response_loss_dispatch(bound_operation, monkeypatch):
                 session_id='unknown-native-audit', operation_id=intent)
         return await binding.invoke({'marker': 'once'}, session_id='unknown-native-audit', operation_id=intent)
 
-    return owner, binding, witness, failure, original, invoke
+    return owner, witness, failure, original, invoke, mount_implementation
 
 
 @pytest.mark.parametrize('lane', ['chat', 'named', 'bound'])
@@ -827,7 +1255,7 @@ async def test_unknown_effect_keeps_one_required_dispatch_row_without_replay(res
     from kestrel_sdk.resources import ResourceOutcomeUnknown
     from kestrel_sovereign.execution_custody import execution_evidence_carriers
 
-    owner, _binding, witness, failure, _original, invoke = response_loss_dispatch
+    owner, witness, failure, _original, invoke, _mount_implementation = response_loss_dispatch
     with caller_context_scope(CallerContext.sovereign()):
         with pytest.raises(ResourceOutcomeUnknown) as caught:
             await invoke(lane)
@@ -856,7 +1284,7 @@ async def test_dispatch_audit_failure_preserves_original_receipts_without_anothe
         ExecutionCommitOutcomeError, execution_commit_outcome, execution_evidence_carriers,
     )
 
-    owner, binding, witness, body_error, original, invoke = response_loss_dispatch
+    owner, witness, body_error, original, invoke, mount_implementation = response_loss_dispatch
     database = owner.tool_effect_store.database
     if failure_mode == 'refused':
         await database.execute("CREATE TRIGGER refuse_dispatch_audit BEFORE INSERT ON a2a_tool_dispatches BEGIN SELECT RAISE(ABORT, 'owned audit insertion refusal'); END")
@@ -868,9 +1296,9 @@ async def test_dispatch_audit_failure_preserves_original_receipts_without_anothe
                 result = await original(**arguments)
                 return DeferredToolResult(result, publish=lambda: publications.append('published') or [])
 
-            monkeypatch.setattr(binding.tool, 'execute', completed_deferred)
+            mount_implementation(completed_deferred)
         else:
-            monkeypatch.setattr(binding.tool, 'execute', original)
+            mount_implementation(original)
     publications = []
     write = owner.observability_store.log_tool_dispatch
     audit_errors = []
@@ -972,8 +1400,16 @@ async def test_custom_feature_dispatch_cannot_repeat_an_unconfirmed_file_effect(
         'SELECT state FROM tool_effect_claims') == ('UNCONFIRMED',)
 
 
+async def test_custom_feature_subagent_requires_host_registration_at_selection(custom_feature_dispatch):
+    owner, feature, witness, _original, invoke = custom_feature_dispatch
+    owner.features.pop(feature.name)
+    result = await invoke('chat')
+    assert result['success'] is False
+    assert not witness.exists()
+
+
 @pytest.mark.parametrize('lane', ['chat', 'named'])
-@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'foreign-owner', 'registry'])
+@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'toggle', 'foreign-owner'])
 async def test_custom_feature_revalidates_its_original_registration_after_permission(
     custom_feature_dispatch, native_tool_effect_agent, lane, change,
 ):
@@ -997,9 +1433,9 @@ async def test_custom_feature_revalidates_its_original_registration_after_permis
                 feature.execute_as_subagent = replacement.execute_as_subagent
             elif change == 'disabled':
                 feature.enabled = False
-            elif change == 'registry':
-                assert owner.register_dynamic_tools('owned-permission-generation',
-                    list(owner._direct_tools.values())[:1]) == 1
+            elif change == 'toggle':
+                await owner._unregister_feature_runtime(feature, unload=False)
+                await owner._activate_feature_runtime(feature)
             else:
                 feature.agent = foreign
             return HookOutput.allow()
@@ -1016,6 +1452,36 @@ async def test_custom_feature_revalidates_its_original_registration_after_permis
     assert not witness.exists(), 'A replaced or foreign feature entered its physical effect'
     assert await owner.tool_effect_store.database.fetchone(
         'SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+
+
+@pytest.mark.parametrize('lane', ['chat', 'named'])
+async def test_custom_feature_survives_unrelated_tool_mount_during_permission(
+    custom_feature_dispatch, lane,
+):
+    from kestrel_sdk.hooks.base import Hook, HookEvent, HookOutput
+    from kestrel_sdk.resources import ResourceOutcomeUnknown
+
+    owner, _feature, witness, _original, invoke = custom_feature_dispatch
+
+    class MountUnrelatedTool(Hook):
+        def __init__(self):
+            super().__init__('unrelated-custom-feature-approval', [HookEvent.PRE_SUBAGENT_CALL])
+            self.calls = 0
+
+        async def execute(self, value):
+            self.calls += 1
+            assert owner.register_dynamic_tools('owned-permission-unrelated',
+                list(owner._direct_tools.values())[:1]) == 1
+            return HookOutput.allow()
+
+    hook = MountUnrelatedTool()
+    owner.hooks_manager.register(hook)
+    with pytest.raises(ResourceOutcomeUnknown):
+        await invoke(lane)
+    assert hook.calls == 1, 'Permission hook never mounted the unrelated tool'
+    assert witness.read_text().splitlines() == ['once']
+    assert await owner.tool_effect_store.database.fetchone(
+        'SELECT state FROM tool_effect_claims') == ('UNCONFIRMED',)
 
 
 @pytest.mark.parametrize('lane', ['chat', 'named', 'bound'])
@@ -1075,8 +1541,8 @@ async def test_original_required_audit_joins_before_repeated_cancellation_retire
     from kestrel_sdk.resources import ResourceOutcomeUnknown
     from kestrel_sovereign.execution_custody import execution_evidence_carriers
 
-    owner, binding, witness, _, original, invoke = response_loss_dispatch
-    monkeypatch.setattr(binding.tool, 'execute', original)
+    owner, witness, _, original, invoke, mount_implementation = response_loss_dispatch
+    mount_implementation(original)
     entered, release = asyncio.Event(), asyncio.Event()
     writes = []
     write = owner.observability_store.log_tool_dispatch
@@ -1120,7 +1586,8 @@ async def test_original_required_audit_joins_before_repeated_cancellation_retire
 async def test_explicit_nested_intent_cannot_replace_original_uncertainty_fence(bound_operation, route, uncertain):
     from kestrel_sdk.resources import ResourceOutcomeUnknown
     from kestrel_sovereign.execution_custody import execution_evidence_carriers
-    from kestrel_sovereign.tools.effect_journal import bind_tool_effect_turn, current_tool_effect_turn, execute_tool_effect
+    from kestrel_sovereign.tools.effect_journal import bind_tool_effect_turn, current_tool_effect_turn
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     from tests.unit.test_tool_effect_execution import admit
     from tests.unit.test_tool_effect_invocation import governed
     host, binding, witness = bound_operation
@@ -1188,7 +1655,8 @@ async def test_explicit_nested_intent_cannot_replace_original_uncertainty_fence(
 async def test_nested_admitted_input_retains_one_original_live_uncertainty_fence(bound_operation, uncertain):
     from kestrel_sdk.resources import ResourceOutcomeUnknown
     from kestrel_sovereign.execution_custody import execution_evidence_carriers
-    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn, execute_tool_effect
+    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     from tests.unit.test_tool_effect_invocation import governed
     host, _binding, witness = bound_operation
     original, seen = ResourceOutcomeUnknown('nested original effect reply unavailable'), {}
@@ -1256,7 +1724,8 @@ async def test_fresh_intent_requires_original_parent_native_membership(bound_ope
 async def test_nested_claim_free_terminal_publishes_original_input_uncertainty(bound_operation, uncertain):
     from kestrel_sdk.resources import ResourceConflict, ResourceOutcomeUnknown
     from kestrel_sovereign.execution_custody import execution_evidence_carriers
-    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn, execute_tool_effect
+    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     from tests.unit.test_tool_effect_invocation import governed
     host, _binding, witness = bound_operation
     original = (ResourceOutcomeUnknown if uncertain else ResourceConflict)('original claim-free nested terminal')
@@ -1315,7 +1784,8 @@ async def test_nested_close_commit_uncertainty_fences_original_parent(bound_oper
     import aiosqlite
     from kestrel_sovereign.execution_custody import execution_commit_outcome, execution_evidence_carriers
     from kestrel_sovereign.tools.effect_invocation import ToolEffectOperation, journal_tool_operation
-    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn, execute_tool_effect
+    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     from tests.unit.test_native_completion_observations import sqlite_commit_ack_loss
     from tests.unit.test_tool_effect_invocation import governed
     host, _binding, witness = bound_operation
@@ -1366,7 +1836,8 @@ async def test_nested_terminal_fences_parent_before_native_retirement(bound_oper
     from kestrel_sovereign._async_ownership import await_owned_task, create_owned_task
     from kestrel_sovereign.execution_custody import execution_evidence_carriers
     from kestrel_sovereign.tools.effect_invocation import ToolEffectOperation, journal_tool_operation
-    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn, execute_tool_effect
+    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     from tests.unit.test_native_completion_observations import write_required_denial_audit
     from tests.unit.test_tool_effect_invocation import governed
     host, _binding, witness = bound_operation
@@ -1434,7 +1905,7 @@ async def test_copied_request_generation_cannot_detach_original_journal(bound_op
     from kestrel_sovereign.agent.invocation import invocation_scope
     from kestrel_sovereign.execution_custody import ExecutionAuthorityError
     from kestrel_sovereign.tools.effect_invocation import journal_async_invocation
-    from kestrel_sovereign.tools.effect_journal import execute_tool_effect
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     from tests.unit.test_tool_effect_invocation import governed
     host, _binding, witness = bound_operation
     copied_id = 'copied-generation-without-original-input-task'
@@ -1503,7 +1974,7 @@ async def test_root_terminal_commit_loss_cannot_replay_after_database_restart(
     import aiosqlite
     from kestrel_sovereign.execution_custody import execution_commit_outcome, execution_evidence_carriers
     from kestrel_sovereign.storage.db import SQLiteBackend
-    from kestrel_sovereign.tools.effect_journal import execute_tool_effect
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     from tests.unit.test_native_completion_observations import sqlite_commit_ack_loss
     from tests.unit.test_tool_effect_invocation import governed
 

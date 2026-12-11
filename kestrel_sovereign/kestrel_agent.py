@@ -4290,24 +4290,7 @@ class KestrelAgent(
             stage="agent readiness",
         )
 
-        # Notify all features that discovery is complete (cross-feature wiring)
-        for feature in self.features.values():
-            try:
-                await feature.post_all_features_loaded(self)
-            except Exception as exc:
-                if is_execution_control_error(exc):
-                    raise
-                from kestrel_sovereign.multi_agent.config import MANDATORY_FEATURES
-
-                if type(feature).__name__ in MANDATORY_FEATURES:
-                    raise MandatoryFeatureReadinessError(
-                        type(feature).__name__,
-                        "post-load wiring",
-                        "could not finish cross-feature wiring",
-                    ) from exc
-                raise
-        self._post_all_features_loaded_complete = True
-        logging.info("post_all_features_loaded called for all features")
+        await self._wire_startup_feature_post_load()
 
         # Feature references resolved lazily via properties
         logging.info("Feature references available via lazy properties")
@@ -7352,6 +7335,44 @@ class KestrelAgent(
             raise
         return True
 
+    async def _wire_startup_feature_post_load(self):
+        """Finish cross-feature wiring after startup discovery completes."""
+        from kestrel_sovereign.multi_agent.config import MANDATORY_FEATURES
+
+        for feature in self.features.values():
+            try:
+                with self._publishing_feature_tools(feature, new_activation=False):
+                    await feature.post_all_features_loaded(self)
+            except Exception as exc:
+                if not is_execution_control_error(exc) and type(feature).__name__ in MANDATORY_FEATURES:
+                    raise MandatoryFeatureReadinessError(
+                        type(feature).__name__,
+                        "post-load wiring",
+                        "could not finish cross-feature wiring",
+                    ) from exc
+                raise
+        self._post_all_features_loaded_complete = True
+        logging.info("post_all_features_loaded called for all features")
+
+    @contextlib.contextmanager
+    def _publishing_feature_tools(self, feature, *, new_activation=True):
+        """Keep the feature's registrations pending until its runtime wiring commits."""
+        from kestrel_sovereign.agent.tool_registry import _activation_tool_mount_scope
+
+        feature._kestrel_activation_pending = True
+        if new_activation or not hasattr(feature, '_kestrel_activation_token'):
+            feature._kestrel_activation_token = object()
+        committed = False
+        try:
+            with _activation_tool_mount_scope(self, feature):
+                yield
+            committed = True
+        finally:
+            if committed:
+                feature._kestrel_activation_pending = False
+            else:
+                feature._kestrel_activation_token = object()
+
     async def _register_feature(
         self,
         feature: Feature,
@@ -7359,6 +7380,11 @@ class KestrelAgent(
         prepared_contributions=None,
     ):
         """Register a feature with A2A TaskManager for unified command routing."""
+        with self._publishing_feature_tools(feature):
+            await self._register_initial_feature_runtime(feature,
+                prepared_contributions=prepared_contributions)
+
+    async def _register_initial_feature_runtime(self, feature: Feature, *, prepared_contributions):
         from kestrel_sovereign.multi_agent.config import MANDATORY_FEATURES
 
         feature_class_name = type(feature).__name__
@@ -7520,10 +7546,8 @@ class KestrelAgent(
         re-enable share this producer, and _unregister_feature_runtime removes
         the same provider registration.
         """
-        command_prefixes = {}
-        for tool in feature.get_tools():
-            if tool.schema.command_prefix:
-                command_prefixes[tool.schema.command_prefix] = tool.name
+        tools = feature.get_tools()
+        for tool in tools:
             logging.info(
                 f"Registered tool '{tool.name}' from feature '{feature.name}'"
             )
@@ -7534,7 +7558,7 @@ class KestrelAgent(
                 provider_id=feature.name,
                 skills=skills,
                 handler=feature,
-                command_prefixes=command_prefixes,
+                command_prefixes=KestrelAgent._feature_command_prefixes(tools),
             )
             logging.info(
                 "Registered task provider '%s' with %d native skills",
@@ -7544,6 +7568,23 @@ class KestrelAgent(
             # Wire task_manager into features that need it
             if hasattr(feature, 'set_task_manager'):
                 feature.set_task_manager(self.task_manager)
+
+    @staticmethod
+    def _feature_command_prefixes(tools) -> dict[str, str]:
+        return {
+            tool.schema.command_prefix: tool.name
+            for tool in tools
+            if tool.schema.command_prefix
+        }
+
+    def _prepare_feature_a2a_refresh(self, feature: "Feature") -> Callable[[], None] | None:
+        manager = getattr(self, "task_manager", None)
+        if manager is None:
+            return None
+        return manager._prepare_provider_refresh(
+            feature.name, feature, feature.get_agent_skills(),
+            self._feature_command_prefixes(feature.get_tools()),
+        )
 
     def _promote_startup_feature_tools(self) -> None:
         """Promote direct tools for features that opt into startup exposure.
@@ -7557,8 +7598,7 @@ class KestrelAgent(
         """
         for feature in self.features.values():
             if getattr(feature, "promote_tools_on_startup", False):
-                self._register_explored_feature_tools(feature)
-                self._pinned_features.add(feature.tool_name)
+                self._promote_feature_tools(feature)
 
     async def _activate_feature_runtime(
         self,
@@ -7606,6 +7646,15 @@ class KestrelAgent(
         :meth:`_register_feature` (which additionally handles first-load
         discovery and the mandatory-feature readiness contract).
         """
+        with self._publishing_feature_tools(feature):
+            await self._wire_reactivated_feature_runtime(feature,
+                prepared_contributions=prepared_contributions, allow_new_web_routes=allow_new_web_routes)
+        if notify_ready:
+            await self._notify_feature_runtime_ready(feature)
+
+    async def _wire_reactivated_feature_runtime(
+        self, feature: "Feature", *, prepared_contributions, allow_new_web_routes: bool,
+    ) -> None:
         require_feature_lifecycle_integrity(self)
         if prepared_contributions is None:
             try:
@@ -7653,8 +7702,7 @@ class KestrelAgent(
             await feature.on_enable()
             self._wire_feature_a2a(feature)
             if getattr(feature, "promote_tools_on_startup", False):
-                self._register_explored_feature_tools(feature)
-                self._pinned_features.add(feature.tool_name)
+                self._promote_feature_tools(feature)
             await feature.post_all_features_loaded(self)
             if not allow_new_web_routes and feature.get_router() is not None:
                 # The router may appear during initialization or live wiring.
@@ -7665,6 +7713,9 @@ class KestrelAgent(
             bump_registry_generation(self)
             self._cached_features_prompt = self._build_features_prompt_section()
         except (Exception, asyncio.CancelledError, BaseExceptionGroup) as activation_error:
+            # Revoke every capture made during a commit that did not finish.
+            feature._kestrel_activation_pending = True
+            feature._kestrel_activation_token = object()
             # Atomic activation: undo whatever partially registered so a failed
             # enable can't strand hooks / sources / tools. Soft teardown keeps
             # the instance loaded (re-enable-able). If exact-inverse drift makes
@@ -7715,9 +7766,6 @@ class KestrelAgent(
                 # Retain withdrawal without exposing third-party cleanup text.
                 raise execution_observation_error(activation_error, *withdrawals) from None
             raise
-
-        if notify_ready:
-            await self._notify_feature_runtime_ready(feature)
 
     async def _notify_feature_runtime_ready(self, feature: "Feature") -> None:
         """Notify one already-committed runtime feature that the agent is ready.
@@ -7813,6 +7861,10 @@ class KestrelAgent(
             What the teardown reported: ``RELEASED``, or the outcome
             ``feature.shutdown()`` returned when that was not ``RELEASED``.
         """
+        # Revoke pending selections before the first awaited teardown step.
+        # initialize() may set enabled=True during a later reactivation.
+        feature._kestrel_activation_pending = True
+        feature._kestrel_activation_token = object()
         feature_key = next(
             (key for key, value in self.features.items() if value is feature),
             getattr(feature, "name", None),
@@ -7902,13 +7954,7 @@ class KestrelAgent(
 
         # Dynamic tools + hidden-tool bookkeeping (independent of the above).
         try:
-            # Capture the owned tool names before unregister mutates the maps;
-            # _tool_context_hidden_tools is reconciled against them below.
-            to_remove = [
-                name for name, owner in self._tool_to_feature.items()
-                if owner == feature_tool_name
-            ]
-            self.unregister_dynamic_tools(feature_tool_name)
+            to_remove = self._unregister_feature_tool_mounts(feature, feature_tool_name)
             if isinstance(getattr(self, "_tool_context_hidden_features", None), set):
                 self._tool_context_hidden_features.discard(feature_tool_name)
                 self._tool_context_hidden_features.discard(feature_key)

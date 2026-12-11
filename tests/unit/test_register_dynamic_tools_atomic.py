@@ -7,9 +7,11 @@ though the replacement never mounted.
 """
 
 from copy import deepcopy
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from kestrel_sdk.resources import ResourceConflict
 from kestrel_sdk.tools.base import ToolCategory, ToolParameter, ToolSchema
 
 from kestrel_sovereign.agent.tool_allowlist import registry_generation
@@ -110,6 +112,33 @@ def _mount(agent, owner, tools, **kwargs):
     return bindings
 
 
+@pytest.mark.parametrize('changed', ['execute', 'func', 'contract', 'advertised-contract'])
+def test_binding_rejects_in_place_tool_change(agent, changed):
+    tool = _Tool('selected')
+    tool.func = tool.execute
+    tool.input_schema = {'type': 'object', 'properties': {'query': {'type': 'string'}}}
+    definition = tool.schema.to_openai_format()
+    if changed == 'advertised-contract':
+        tool.schema = SimpleNamespace(to_openai_format=lambda: definition)
+    binding, = _mount(agent, 'selected-owner', [tool])
+    assert binding.is_current
+
+    async def replacement(**arguments):
+        return {'success': True, 'result': arguments}
+
+    if changed == 'contract':
+        tool.input_schema['properties']['query']['type'] = 'integer'
+    elif changed == 'advertised-contract':
+        definition['function']['parameters']['properties']['query']['type'] = 'integer'
+    else:
+        setattr(tool, changed, replacement)
+    _mount(agent, 'unrelated-owner', [_Tool('unrelated')])
+
+    assert agent._direct_tools[binding.name] is tool
+    with pytest.raises(ResourceConflict, match='registration expired'):
+        binding.require_current()
+
+
 @pytest.fixture
 def populated(agent):
     """A registry holding a pinned owner and a retained binding."""
@@ -178,6 +207,53 @@ def test_rejected_replacement_leaves_a_cached_definition_alone(populated):
     assert "view_update" not in agent._direct_tools
     assert not [name for name in advertised if "view_update" in name]
     _assert_no_orphans(agent)
+
+
+def test_live_mount_owner_cannot_change_feature(agent):
+    first = SimpleNamespace(name='First', tool_name='first', agent=agent, enabled=True)
+    second = SimpleNamespace(name='Second', tool_name='second', agent=agent, enabled=True)
+    agent.features.update({first.name: first, second.name: second})
+    alias = 'shared-alias'
+    original, = _mount(agent, alias, [_Tool('first_tool')], feature=first)
+    before = _snapshot(agent)
+
+    with pytest.raises(ResourceConflict, match='different feature activation'):
+        _mount(agent, alias, [_Tool('second_tool')], feature=second)
+    assert _snapshot(agent) == before
+    assert original.is_current
+
+    assert agent.unregister_dynamic_tools(alias) == 1
+    replacement, = _mount(agent, alias, [_Tool('second_tool')], feature=second)
+    assert replacement.is_current
+    assert not original.is_current
+
+
+def test_standalone_mount_can_add_tools_after_a_feature_publishes_its_owner_key(agent):
+    later = SimpleNamespace(name='Later', tool_name='later', agent=agent, enabled=True)
+    original, = _mount(agent, later.tool_name, [_Tool('first_tool')])
+    agent.features[later.name] = later
+
+    added, = _mount(agent, later.tool_name, [_Tool('second_tool')])
+    assert added.is_current
+    assert not original.is_current
+    assert agent._direct_tools[original.name] is original.tool
+    assert agent._explored_features[later.tool_name].feature is None
+    later.enabled = False
+    added.require_current()
+
+
+def test_startup_promotion_pins_only_its_own_batch(agent):
+    feature = SimpleNamespace(name='Promoted', tool_name='promoted', agent=agent, enabled=True,
+        promote_tools_on_startup=True, get_tools=lambda: [_Tool('feature_owned')])
+    _mount(agent, feature.tool_name, [_Tool('standalone')])
+    agent.features[feature.name] = feature
+    agent._promote_startup_feature_tools()
+    assert feature.tool_name not in agent._pinned_features
+
+    assert agent.unregister_dynamic_tools(feature.tool_name) == 1
+    agent._promote_startup_feature_tools()
+    assert feature.tool_name in agent._pinned_features
+    assert agent._explored_features[feature.tool_name].feature is feature
 
 
 def test_a_shared_cached_definition_keeps_each_owners_name(agent):

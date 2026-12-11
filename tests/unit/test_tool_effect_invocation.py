@@ -19,9 +19,9 @@ from kestrel_sovereign.tools.effect_invocation import (
     journal_async_generator_invocation, journal_async_invocation,
 )
 from kestrel_sovereign.tools.effect_journal import (
-    ToolEffectOutcomeUnconfirmed, current_tool_effect_turn, execute_tool_effect,
+    ToolEffectOutcomeUnconfirmed, current_tool_effect_turn,
 )
-from tests.unit.test_tool_effect_execution import owner as owner
+from tests.unit.test_tool_effect_execution import owner as owner, execute_tool_effect
 
 
 pytestmark = pytest.mark.timeout(30)

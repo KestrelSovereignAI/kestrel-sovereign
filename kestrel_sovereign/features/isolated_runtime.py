@@ -40,11 +40,13 @@ import weakref
 from concurrent.futures import Executor, Future
 from contextlib import ExitStack, asynccontextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from csv import Error as CSVError
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import wraps
 from importlib import metadata as importlib_metadata
+from importlib.machinery import SOURCE_SUFFIXES
 from pathlib import Path
 from queue import Empty, Full, Queue
 from types import MappingProxyType, TracebackType
@@ -68,6 +70,7 @@ from kestrel_sdk.isolated_feature import (
     validate_host_ingress_payload,
 )
 from kestrel_sdk.tools.base import AgentTool, ToolCategory, ToolParameter, ToolSchema
+from kestrel_sdk.resources import ResourceConflict
 
 from kestrel_sovereign._async_ownership import (
     OwnedTaskAdmission,
@@ -287,12 +290,12 @@ def _hosted_provisioning_timeout_seconds() -> float:
     return value
 
 
-class _TelemetryObserverSubmissionError(RuntimeError):
-    """The bounded observer infrastructure could not admit a callback."""
+class _AdvisoryExecutorSubmissionError(RuntimeError):
+    """The bounded advisory executor could not admit work."""
 
 
 class _BoundedDaemonExecutor(Executor):
-    """Small daemon pool reserved for advisory host callbacks.
+    """Small daemon pool for advisory work.
 
     Standard ``ThreadPoolExecutor`` workers are non-daemon and can let a
     hostile synchronous observer acquire interpreter-exit ownership. These
@@ -302,8 +305,10 @@ class _BoundedDaemonExecutor(Executor):
 
     _STOP = object()
 
-    def __init__(self, *, max_workers: int, queue_capacity: int) -> None:
+    def __init__(self, *, max_workers: int, queue_capacity: int,
+                 thread_name: str = 'kestrel-telemetry-observer') -> None:
         self._max_workers = max_workers
+        self._thread_name = thread_name
         self._work: Queue[object] = Queue(maxsize=queue_capacity)
         self._threads: list[threading.Thread] = []
         self._lock = threading.Lock()
@@ -318,7 +323,7 @@ class _BoundedDaemonExecutor(Executor):
                 for index in range(self._max_workers):
                     thread = threading.Thread(
                         target=self._worker,
-                        name=f"kestrel-telemetry-observer-{index}",
+                        name=f"{self._thread_name}-{index}",
                         daemon=True,
                     )
                     thread.start()
@@ -390,16 +395,16 @@ class _BoundedDaemonExecutor(Executor):
             self._start_workers()
         except BaseException as exc:  # noqa: BLE001 - Future owns startup outcome
             future.set_exception(
-                _TelemetryObserverSubmissionError(
-                    f"telemetry observer executor could not start: {exc}"
+                _AdvisoryExecutorSubmissionError(
+                    f"{self._thread_name} executor could not start: {exc}"
                 )
             )
             return future
         with self._lock:
             if self._shutdown:
                 future.set_exception(
-                    _TelemetryObserverSubmissionError(
-                        "telemetry observer executor stopped"
+                    _AdvisoryExecutorSubmissionError(
+                        f"{self._thread_name} executor stopped"
                     )
                 )
                 return future
@@ -408,8 +413,8 @@ class _BoundedDaemonExecutor(Executor):
                 self._work.put_nowait((future, fn, args, kwargs))
             except Full:
                 future.set_exception(
-                    _TelemetryObserverSubmissionError(
-                        "telemetry observer executor saturated"
+                    _AdvisoryExecutorSubmissionError(
+                        f"{self._thread_name} executor saturated"
                     )
                 )
         return future
@@ -474,7 +479,7 @@ class _AgentTelemetryObserverAdmission:
             if active is not None and not active.done():
                 refused: Future[Any] = Future()
                 refused.set_exception(
-                    _TelemetryObserverSubmissionError(
+                    _AdvisoryExecutorSubmissionError(
                         "telemetry observer agent submission already active"
                     )
                 )
@@ -495,6 +500,11 @@ _TELEMETRY_OBSERVER_EXECUTOR = _BoundedDaemonExecutor(
     max_workers=4,
     queue_capacity=8,
 )
+_TOOL_CATALOG_SCAN_EXECUTOR = _BoundedDaemonExecutor(
+    max_workers=4, queue_capacity=8, thread_name='kestrel-tool-catalog',
+)
+_TOOL_CATALOG_SCAN_TIMEOUT = 2.0
+_TOOL_CATALOG_DIGEST_CHUNK_BYTES = 256 * 1024
 
 
 def _measure_directory_tree_bytes(
@@ -1761,12 +1771,14 @@ class _TrafficGate:
     unrelated calls when no transition is taking place.
     """
 
-    def __init__(self, *, before_reset: Callable[[], None] | None = None) -> None:
+    def __init__(self, *, before_reset: Callable[[], None] | None = None,
+                 can_reopen: Callable[[], bool] | None = None) -> None:
         self._condition = asyncio.Condition()
         self._closed = False
         self._sealed = False
         self._active = 0
         self._before_reset = before_reset
+        self._can_reopen = can_reopen
 
     @property
     def closed(self) -> bool:
@@ -1842,7 +1854,7 @@ class _TrafficGate:
             # A terminal proxy may only be reset by an explicit successful
             # initialize.  Cleanup for a cancelled transition must never turn
             # a quarantine/shutdown into an accidental reopen.
-            if not self._sealed:
+            if not self._sealed and (self._can_reopen is None or self._can_reopen()):
                 self._closed = False
                 self._condition.notify_all()
 
@@ -1856,6 +1868,8 @@ class _TrafficGate:
             # condition and the stale initializer then reopens traffic.
             if self._before_reset is not None:
                 self._before_reset()
+            if self._can_reopen is not None and not self._can_reopen():
+                return
             self._sealed = False
             self._closed = False
             self._condition.notify_all()
@@ -1925,7 +1939,7 @@ _HOST_INGRESS_UNKNOWN_NAME = "unknown-name"
 _HOST_INGRESS_TERMINAL = "terminal"
 _HOST_INGRESS_CANCELLED = "cancelled"
 _HOST_INGRESS_CONTROL = "execution-control"
-
+_HOST_INGRESS_REGISTRATION_CHANGED = "tool-registration-changed"
 # A valid JSON tree whose encoded form fits the SDK's 64 KiB wire limit can
 # contain at most this many nodes: a flat list of one-character JSON scalars
 # is the densest possible tree (one byte per scalar plus one separator per
@@ -1934,6 +1948,10 @@ _HOST_INGRESS_CONTROL = "execution-control"
 # nesting limits below; this is solely a traversal/allocation safety fence.
 _HOST_INGRESS_SNAPSHOT_NODE_BUDGET = MAX_HOST_INGRESS_PAYLOAD_BYTES // 2
 _HOST_INGRESS_SNAPSHOT_DEPTH_BUDGET = 32
+
+
+class _IsolatedToolRegistrationConflict(ResourceConflict):
+    """A host-side registration refusal before any service tool RPC."""
 
 
 @dataclass(frozen=True)
@@ -2012,6 +2030,7 @@ class _HostIngressAdmission:
     dispatch_expiry: Callable[[], _HostIngressOutcome] | None = field(default=None, repr=False)
     dispatch_expired: bool = False
     provider_rpc_started: bool = False
+    tool_registration_refused: bool = False
     physical_client_retired: asyncio.Future | None = field(default=None, repr=False)
     scheduled_tool: bool = False
 
@@ -2635,6 +2654,8 @@ def _deliver_host_ingress_outcome(
         raise HostIngressUnknownNameError("host ingress name is not available")
     if outcome.status == _HOST_INGRESS_TERMINAL:
         raise HostIngressError("host ingress is unavailable")
+    if outcome.status == _HOST_INGRESS_REGISTRATION_CHANGED:
+        raise _IsolatedToolRegistrationConflict("Isolated tool registration changed before dispatch")
     if outcome.status == _HOST_INGRESS_CANCELLED:
         raise asyncio.CancelledError()
     raise HostIngressError("host ingress failed")
@@ -6217,6 +6238,31 @@ def _console_script_path(venv_path: Path, service: str) -> Path:
     return _venv_bin_dir(venv_path) / executable
 
 
+def _console_launcher_venv(executable: Path) -> Path | None:
+    """Prove the launcher invokes the interpreter of its own installed venv."""
+    venv = executable.parent.parent
+    if executable.parent != _venv_bin_dir(venv) or not (venv / 'pyvenv.cfg').is_file():
+        return None
+    python = _venv_python(venv)
+    with executable.open('rb') as stream:
+        shebang = stream.readline(4096)
+        if shebang == b'#!/bin/sh\n':
+            # uv emits this trampoline when a direct shebang would overflow
+            # the platform's limit. Require its exact exec and quoting.
+            interpreter = os.fsencode(python)
+            exec_line = b"'''exec' '" + interpreter + b"' \"$0\" \"$@\"\n"
+            if (b"'" not in interpreter and stream.readline(4096) == exec_line
+                    and stream.readline(4096) == b"' '''\n" and python.is_file()):
+                return venv
+            return None
+    if not shebang.startswith(b'#!'):
+        return None
+    interpreter = Path(os.fsdecode(shebang[2:].strip()))
+    if interpreter.is_absolute() and interpreter.parent == python.parent and interpreter.samefile(python):
+        return venv
+    return None
+
+
 # Interpreter-behavior env vars that would let the HOST Python installation
 # shadow the isolated venv's packages, defeating the isolation the runtime
 # exists for (F023). Standalone feature config/secrets ride through the general
@@ -7160,6 +7206,18 @@ def _maybe_await(value: Any) -> Awaitable[Any]:
     return _wrapped()
 
 
+@dataclass(frozen=True, slots=True)
+class _ToolCatalogContext:
+    config_digest: bytes
+    environment_digest: bytes
+    venv_path: Path
+    bin_path: Path | None
+    executable_identity: tuple[int, int, int, int, int]
+    venv_identity: tuple[int, int]
+    service_revision: bytes
+    reclaim_generation: int
+
+
 class IsolatedFeatureTool(AgentTool):
     """Tool wrapper that forwards execution to an isolated feature service."""
 
@@ -7222,7 +7280,7 @@ class IsolatedFeatureTool(AgentTool):
         return _ServiceInputToolSchema(**fields, input_schema=input_schema)
 
     async def execute(self, **kwargs) -> Dict[str, Any]:
-        return await self._feature.call_isolated_tool(self.name, kwargs)
+        return await self._feature.call_isolated_tool(self.name, kwargs, selected_tool=self)
 
 
 class ProxyFeature(Feature):
@@ -7402,7 +7460,11 @@ class ProxyFeature(Feature):
             self._service_target = _validated_isolated_service_target(
                 self.runtime.service
             )
-        self._traffic_gate = _TrafficGate(before_reset=self._assert_child_start_allowed)
+        self._restart_inventory_pending = False
+        self._traffic_gate = _TrafficGate(
+            before_reset=self._assert_child_start_allowed,
+            can_reopen=lambda: not self._restart_inventory_pending,
+        )
         agent_attributes = getattr(agent, "__dict__", {})
         default_idle_timeout: float | None = (
             agent_attributes.get("isolated_runtime_idle_timeout_seconds")
@@ -7456,6 +7518,8 @@ class ProxyFeature(Feature):
                 )
         self._idle_monitor_task: asyncio.Task[None] | None = None
         self._idle_retired = False
+        self._published_catalog_context: _ToolCatalogContext | None = None
+        self._client_catalog_environment: tuple[Any, bytes] | None = None
         self._activity_generation = 0
         self._last_used_monotonic: float | None = None
         self._last_used_at: datetime | None = None
@@ -8066,7 +8130,7 @@ class ProxyFeature(Feature):
                             # Future that no worker can reach. Classify this as
                             # Core observer-capacity unavailability rather than
                             # blaming callback code which never ran.
-                            raise _TelemetryObserverSubmissionError(
+                            raise _AdvisoryExecutorSubmissionError(
                                 "telemetry observer worker unavailable before "
                                 "the delivery deadline"
                             ) from exc
@@ -8103,7 +8167,7 @@ class ProxyFeature(Feature):
                 infrastructure_unavailable = False
                 try:
                     completed.result()
-                except _TelemetryObserverSubmissionError:
+                except _AdvisoryExecutorSubmissionError:
                     failed = True
                     infrastructure_unavailable = True
                     if not self._telemetry_observer_warning_emitted:
@@ -8926,6 +8990,7 @@ class ProxyFeature(Feature):
         self._terminal_lifecycle_latched = True
         self._stopping = True
         self._idle_retired = False
+        self._published_catalog_context = None
         self._idle_ui_contributions = None
         self._idle_resume_event.set()
         for task in tuple(self._event_ack_tasks):
@@ -9049,6 +9114,7 @@ class ProxyFeature(Feature):
         config: Optional[Dict[str, Any]] = None,
         *,
         register_channel_bridge: bool = True,
+        preserve_tool_handles: bool = False,
     ) -> None:
         """Build + start the isolated client from its effective config, then
         wire event handling, tools, and the channel bridge.
@@ -9061,12 +9127,27 @@ class ProxyFeature(Feature):
         """
         self._assert_child_start_allowed()
         effective_config = self._host_config if config is None else config
-        client, tools = await self._start_detached_client(effective_config)
+        child_environment = self._child_launch_environment(self._feature_runtime_dir())
+        config_digest, environment_digest = b'', b''
+        if self._idle_timeout_seconds is not None:
+            config_digest = self._tool_catalog_mapping_digest(effective_config)
+            environment_digest = self._tool_catalog_mapping_digest(child_environment)
+        catalog_context = await self._capture_tool_catalog_context_owned(config_digest, environment_digest)
+        previous_tools = self._tools
+        previous_catalog_context = self._published_catalog_context
+        previous_ui_contributions = self._idle_ui_contributions
+        client, tools = await self._start_detached_client(effective_config, child_environment=child_environment)
         # A terminal cleanup can latch while a detached start awaits.  Do not
         # publish that child behind a sealed gate; retire it before reporting
         # the terminal lifecycle boundary to the caller.
         try:
+            if catalog_context is not None:
+                started_context = await self._capture_tool_catalog_context_owned(config_digest, environment_digest)
+                if catalog_context != started_context:
+                    catalog_context = None
             self._assert_child_start_allowed()
+            if preserve_tool_handles:
+                self._reuse_unchanged_catalog_tools(tools, catalog_context)
         except BaseException as error:
             try:
                 await self._retire_detached_client(client)
@@ -9078,18 +9159,14 @@ class ProxyFeature(Feature):
             tools,
             register_channel_bridge=register_channel_bridge,
             channel_config=effective_config,
+            environment_digest=environment_digest,
         )
-        # Publishing a new generation is the construction boundary for
-        # initialize, reload, replacement recovery, and idle wake. An in-place
-        # health restart reuses the existing facade and re-arms separately.
-        self._idle_retired = False
-        self._idle_resume_event.set()
-        # A replacement publication is the recovery boundary for an idle
-        # monitor that terminated unexpectedly in the prior generation. The
-        # helper is idempotent while the existing monitor remains live.
-        self._start_idle_monitor()
         try:
             await self._register_event_handler(client)
+            # Publish mounts only after event registration succeeds. Once they
+            # are visible, a refresh may evict another owner's live binding.
+            self._assert_child_start_allowed()
+            self._publish_tool_inventory(tools)
         except BaseException as exc:
             # A client whose event registration failed must not remain
             # reachable through host tools while its caller unwinds.  Shutdown
@@ -9098,6 +9175,10 @@ class ProxyFeature(Feature):
             # it from publication owns this additional retirement attempt.
             unpublished_client = self._unpublish_client(client)
             if unpublished_client is client:
+                if self._idle_retired:
+                    self._tools = previous_tools
+                    self._published_catalog_context = previous_catalog_context
+                    self._idle_ui_contributions = previous_ui_contributions
                 await self._retire_detached_client(unpublished_client)
             if isinstance(
                 exc,
@@ -9119,11 +9200,33 @@ class ProxyFeature(Feature):
                     "prepared."
                 ) from exc
             raise
-        # Registration is an awaited post-publication operation.  Shutdown may
-        # have latched while it was in flight and be waiting for this lifecycle
-        # owner to release ``_reload_lock``.  Do not let that terminal cycle
-        # reset admission, start supervision, or report initialization success.
+        self._published_catalog_context = catalog_context
+        self._restart_inventory_pending = False
+        self._idle_retired = False
+        self._idle_resume_event.set()
+        # A replacement re-arms a monitor that ended in the prior generation.
+        self._start_idle_monitor()
+
+    def _publish_tool_inventory(self, tools: List[AgentTool]) -> None:
+        from kestrel_sovereign.agent.tool_registry import ToolRegistryMixin
+
+        previous = self._tools
+        self._tools = tools
+        try:
+            prepare = getattr(type(self.agent), "_prepare_feature_a2a_refresh", None)
+            publish_skills = prepare(self.agent, self) if prepare is not None else None
+            if isinstance(self.agent, ToolRegistryMixin):
+                self.agent._refresh_promoted_feature_tools(self, tools)
+            if publish_skills is not None:
+                publish_skills()
+        except BaseException:
+            self._tools = previous
+            raise
+
+    async def _read_client_tool_inventory(self, client) -> List[AgentTool]:
+        advertised = await _maybe_await(client.list_tools())
         self._assert_child_start_allowed()
+        return [IsolatedFeatureTool(self, metadata) for metadata in advertised]
 
     async def _refresh_published_client_inventory(self) -> None:
         """Republish tools and channel capability after a live apply.
@@ -9138,16 +9241,27 @@ class ProxyFeature(Feature):
         client = self._client
         if client is None:
             raise RuntimeError("isolated feature client is unavailable after live config apply")
-        advertised_tools = await _maybe_await(client.list_tools())
-        refreshed_tools = [IsolatedFeatureTool(self, meta) for meta in advertised_tools]
+        refreshed_tools = await self._read_client_tool_inventory(client)
+        context = self._published_catalog_context
+        if context is not None:
+            context = replace(context, config_digest=self._tool_catalog_mapping_digest(self._host_config))
+        self._publish_refreshed_client_inventory(client, refreshed_tools, context)
+
+    def _publish_refreshed_client_inventory(self, client, tools: List[AgentTool],
+                                            context: _ToolCatalogContext | None, *,
+                                            preserve_registered_channel: bool = False) -> None:
         if self._client is not client:
             raise RuntimeError("isolated feature client changed during inventory refresh")
+        self._publish_tool_inventory(tools)
         self._unregister_channel_bridge()
-        self._tools = refreshed_tools
-        self._register_channel_bridge()
+        self._published_catalog_context = context
+        self._register_channel_bridge(preserve_registered=preserve_registered_channel)
+        self._restart_inventory_pending = False
+        self._start_idle_monitor()
 
     async def _start_detached_client(
-        self, config: Optional[Dict[str, Any]] = None
+        self, config: Optional[Dict[str, Any]] = None, *,
+        child_environment: Dict[str, str] | None = None,
     ) -> tuple[Any, List[AgentTool]]:
         """Start a child without making it reachable through this proxy.
 
@@ -9158,7 +9272,7 @@ class ProxyFeature(Feature):
 
         child_config = self._host_config if config is None else config
         try:
-            client = self._build_client(config=child_config)
+            client = self._build_client(config=child_config, child_environment=child_environment)
         except (
             IsolatedRuntimeNamespaceError,
             IsolatedRuntimeConfigurationError,
@@ -9176,13 +9290,9 @@ class ProxyFeature(Feature):
             await _maybe_await(client.start())
             self._assert_child_start_allowed()
             self._capture_process_identity(client)
-            advertised_tools = await _maybe_await(client.list_tools())
-            self._assert_child_start_allowed()
             # Inside the guard: a refused schema (IsolatedToolSchemaError)
             # must retire this child, which nothing else would reach.
-            tools: List[AgentTool] = [
-                IsolatedFeatureTool(self, meta) for meta in advertised_tools
-            ]
+            tools = await self._read_client_tool_inventory(client)
             self._last_cold_start_seconds = asyncio.get_running_loop().time() - started
         except BaseException as exc:
             try:
@@ -9220,6 +9330,7 @@ class ProxyFeature(Feature):
         *,
         register_channel_bridge: bool,
         channel_config: Dict[str, Any],
+        environment_digest: bytes,
     ) -> None:
         """Atomically make a started child available to host traffic.
 
@@ -9231,6 +9342,7 @@ class ProxyFeature(Feature):
 
         self._assert_child_start_allowed()
         self._client = client
+        self._client_catalog_environment = (client, environment_digest) if environment_digest else None
         self._tools = tools
         self._idle_ui_contributions = self._ui_contributions_from_capabilities(
             self._client_capabilities()
@@ -9252,7 +9364,9 @@ class ProxyFeature(Feature):
         self._unregister_channel_bridge()
         client = self._client
         self._client = None
+        self._client_catalog_environment = None
         self._tools = []
+        self._published_catalog_context = None
         return client
 
     async def _retire_detached_client(self, client: Any) -> bool:
@@ -13175,7 +13289,7 @@ class ProxyFeature(Feature):
         )
 
     def _register_channel_bridge(
-        self, config: Optional[Dict[str, Any]] = None
+        self, config: Optional[Dict[str, Any]] = None, *, preserve_registered: bool = False,
     ) -> None:
         """If the service advertises a channel capability, register a forwarding
         ``ChannelAdapter`` so the generic channels API works against this
@@ -13205,6 +13319,10 @@ class ProxyFeature(Feature):
             )
             return
 
+        if preserve_registered:
+            get_adapter = getattr(registry, 'get', None)
+            if not callable(get_adapter) or get_adapter(str(channel_type)) is not None:
+                return
         adapter = ProxyChannelAdapter(
             self,
             channel_type=str(channel_type),
@@ -13280,11 +13398,16 @@ class ProxyFeature(Feature):
         )
 
     @_detached_host_ingress_control()
-    async def call_isolated_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    async def call_isolated_tool(self, name: str, args: Dict[str, Any], *,
+                                 selected_tool: IsolatedFeatureTool | None = None) -> Dict[str, Any]:
         from kestrel_sovereign.execution_custody import bind_execution_runtime
         from kestrel_sovereign.features.hosted_telegram_dispatch import (
             is_hosted_send, start_dispatch, wait_dispatch,
         )
+        from kestrel_sovereign.tools.effect_journal import capture_tool_registration_validator
+
+        validate_registration = (capture_tool_registration_validator(self.agent, selected_tool)
+                                 if selected_tool is not None else None)
         if isinstance(name, str):
             # Flatten accepted string subclasses with the base operation,
             # not an overridable __str__/__eq__ that could hide the actual
@@ -13292,24 +13415,41 @@ class ProxyFeature(Feature):
             name = str.__str__(name)
         if is_hosted_send(self, name):
             with ExitStack() as runtime_stack:
-                owner = start_dispatch(self, name, args, runtime_stack=runtime_stack)
-                self = name = args = runtime_stack = None
+                owner = start_dispatch(self, name, args, runtime_stack=runtime_stack,
+                    selected_tool=selected_tool, validate_registration=validate_registration)
+                self = name = args = runtime_stack = selected_tool = validate_registration = None
                 outcome, cancellation = await wait_dispatch(owner)
                 scheduled = owner[1].scheduled_tool
                 owner = None
-                if outcome.status not in {_HOST_INGRESS_SUCCESS, _HOST_INGRESS_CANCELLED, _HOST_INGRESS_CONTROL}:
+                if outcome.status not in {_HOST_INGRESS_SUCCESS, _HOST_INGRESS_CANCELLED,
+                                          _HOST_INGRESS_CONTROL, _HOST_INGRESS_REGISTRATION_CHANGED}:
                     if scheduled:
                         raise SchedulerExecutionContextUnavailable("scheduled hosted Telegram dispatch is unavailable")
                     return {"status": "error", "error": "hosted Telegram dispatch is unavailable",
                             "tool": "telegram_send", "success": False}
                 return _deliver_host_ingress_outcome(outcome, cancellation)
         with bind_execution_runtime(self.agent):
-            return await self._call_isolated_tool_owned(name, args)
+            return await self._call_isolated_tool_owned(name, args, selected_tool=selected_tool,
+                                                        validate_registration=validate_registration)
 
-    async def _call_isolated_tool_owned(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    async def _call_isolated_tool_owned(self, name: str, args: Dict[str, Any], *,
+                                        selected_tool: IsolatedFeatureTool | None = None,
+                                        validate_registration: Callable[[], None] | None = None) -> Dict[str, Any]:
         context = _scheduled_tool_execution_context()
         requested_at = asyncio.get_running_loop().time()
         experienced_wake = False
+
+        def require_selected_registration():
+            try:
+                if validate_registration is not None:
+                    validate_registration()
+                if selected_tool is not None and not any(tool is selected_tool for tool in self._tools):
+                    raise ResourceConflict("Isolated tool registration changed before dispatch")
+            except ResourceConflict:
+                from kestrel_sovereign.features.hosted_telegram_dispatch import record_registration_refusal
+                record_registration_refusal(self)
+                raise
+
         # The gate keeps a selected client alive through the complete RPC.  It
         # is shared (not a reload mutex), so unrelated calls remain concurrent
         # whenever no config transition is active.
@@ -13322,6 +13462,7 @@ class ProxyFeature(Feature):
                     if self._client is None and self._idle_retired:
                         wake_idle = True
                     else:
+                        require_selected_registration()
                         # This preflight belongs *inside* admission. Otherwise a
                         # terminal shutdown with no published client would leak a
                         # scheduler-specific error instead of the stable fail-closed
@@ -13338,7 +13479,7 @@ class ProxyFeature(Feature):
                         self._record_runtime_activity()
                         try:
                             result = await self._call_isolated_tool_admitted(
-                                name, args, context
+                                name, args, context, require_selected_registration=require_selected_registration,
                             )
                         finally:
                             self._record_runtime_activity()
@@ -13463,6 +13604,8 @@ class ProxyFeature(Feature):
         name: str,
         args: Dict[str, Any],
         context: Any | None,
+        *,
+        require_selected_registration: Callable[[], None] | None = None,
     ) -> Dict[str, Any]:
         """Dispatch one tool after :meth:`call_isolated_tool` admitted traffic."""
 
@@ -13484,7 +13627,8 @@ class ProxyFeature(Feature):
                 raise RuntimeError("isolated feature client is unavailable")
             from kestrel_sovereign.features.hosted_telegram_dispatch import is_hosted_send, dispatch_admitted
             if is_hosted_send(self, name):
-                result = await dispatch_admitted(self, args, context)
+                result = await dispatch_admitted(self, args, context,
+                                                 require_selected_registration=require_selected_registration)
             elif context is None:
                 # Preserve the existing wire format for chat/API/legacy calls.
                 result = await _maybe_await(self._client.call_tool(name, args))
@@ -13518,7 +13662,7 @@ class ProxyFeature(Feature):
                 "result": result,
                 "tool": name,
             }
-        except (SchedulerExecutionContextUnavailable, SchedulerAuthorityRevoked):
+        except (SchedulerExecutionContextUnavailable, SchedulerAuthorityRevoked, _IsolatedToolRegistrationConflict):
             raise
         except Exception as exc:  # noqa: BLE001
             from kestrel_sovereign.execution_custody import is_execution_control_error
@@ -14891,7 +15035,20 @@ class ProxyFeature(Feature):
         if completed.returncode != 0:
             raise subprocess.CalledProcessError(completed.returncode, completed.argv)
 
-    def _build_client(self, config: Optional[Dict[str, Any]] = None) -> Any:
+    def _child_launch_environment(self, runtime_dir: Path) -> Dict[str, str]:
+        hosted = self._runtime_is_hosted()
+        environment = _isolated_child_env(
+            self._venv_path, runtime_dir=runtime_dir if hosted else None, hosted=hosted,
+            feature_name=self.name, feature_distribution=self.runtime.distribution,
+        )
+        if self._idle_timeout_seconds is not None:
+            # Keep the measured executable inventory stable across starts.
+            # An existing bytecode file can still be imported and is measured.
+            environment['PYTHONDONTWRITEBYTECODE'] = '1'
+        return environment
+
+    def _build_client(self, config: Optional[Dict[str, Any]] = None, *,
+                      child_environment: Dict[str, str] | None = None) -> Any:
         self._assert_child_start_allowed()
         factory = self._client_factory
         if factory is None:
@@ -14944,13 +15101,8 @@ class ProxyFeature(Feature):
             "config": child_config,
             # Launch env with interpreter-shadowing vars stripped (F023) so the
             # host PYTHONPATH/VIRTUAL_ENV can't defeat the venv isolation.
-            "env": _isolated_child_env(
-                self._venv_path,
-                runtime_dir=runtime_dir if hosted else None,
-                hosted=hosted,
-                feature_name=self.name,
-                feature_distribution=self.runtime.distribution,
-            ),
+            "env": (self._child_launch_environment(runtime_dir)
+                    if child_environment is None else child_environment),
         }
         kwargs = {key: value for key, value in kwargs.items() if value is not None}
 
@@ -15147,6 +15299,10 @@ class ProxyFeature(Feature):
     def _start_idle_monitor(self) -> None:
         if self._idle_timeout_seconds is None:
             return
+        if not self._can_retire_tool_catalog():
+            logger.info("Hosted isolated runtime %s remains resident because its tool revision could not be verified",
+                        self.name)
+            return
         if self._owns_inbound_producer():
             if self._inbound_producer_role_is_ambiguous():
                 logger.warning(
@@ -15287,6 +15443,8 @@ class ProxyFeature(Feature):
                                 self.name,
                             )
                             return
+                        if not self._can_retire_tool_catalog():
+                            return
                         if self._owns_inbound_producer():
                             logger.warning(
                                 "Hosted isolated runtime %s stopped idle monitoring "
@@ -15326,7 +15484,7 @@ class ProxyFeature(Feature):
         async with self._reload_lock:
             if self._stopping or self._idle_retired or self._client is None:
                 return False
-            if self._owns_inbound_producer():
+            if not self._can_retire_tool_catalog() or self._owns_inbound_producer():
                 return False
             self._reloading = True
             reopened = False
@@ -15346,6 +15504,7 @@ class ProxyFeature(Feature):
                     return False
                 client = self._client
                 self._client = None
+                self._client_catalog_environment = None
                 retired = await self._retire_detached_client(client)
                 if not retired:
                     self._latch_terminal_lifecycle()
@@ -15523,6 +15682,9 @@ class ProxyFeature(Feature):
                     self._venv_path, self._bin_path = self.resolve_runtime_paths()
                     if self._bin_path is None:
                         await self._ensure_venv_without_blocking_event_loop()
+                        if (self._last_cache_hit is not True
+                                and not self._is_reclaimed_catalog(self._published_catalog_context)):
+                            self._published_catalog_context = None
                     # A newly constructed child must read the current durable
                     # generation. Another replica may have changed config while
                     # this process was idle; the memoized prior child config is
@@ -15532,7 +15694,7 @@ class ProxyFeature(Feature):
                     await self._ensure_host_config_loaded()
                     if self._is_telegram_runtime():
                         await self._resolve_hosted_telegram_startup_attestation()
-                    await self._connect_client()
+                    await self._connect_client(preserve_tool_handles=True)
                     self._assert_child_start_allowed()
                     self._reload_gen += 1
                     self._idle_wake_count += 1
@@ -15586,6 +15748,282 @@ class ProxyFeature(Feature):
                 refresh_environment=refresh_environment_after_wake,
             )
 
+    @staticmethod
+    def _tool_catalog_mapping_digest(mapping: Dict[str, Any]) -> bytes:
+        return hashlib.sha256(json.dumps(mapping, sort_keys=True).encode()).digest()
+
+    @staticmethod
+    def _tool_catalog_file_identity(path: Path) -> tuple[int, int, int, int, int]:
+        info = path.stat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def _can_retire_tool_catalog(self) -> bool:
+        """Retire a tool publisher only when an unchanged wake can keep its handles."""
+        return not self._tools or self._published_catalog_context is not None
+
+    def _is_reclaimed_catalog(self, context: _ToolCatalogContext | None) -> bool:
+        return (context is not None and self._runtime_venv_is_core_managed()
+                and self._workspace_reclaim_generation > context.reclaim_generation)
+
+    def _can_reuse_tool_catalog(self, current: _ToolCatalogContext | None) -> bool:
+        original = self._published_catalog_context
+        if current is None or original is None:
+            return False
+        if current == original:
+            return True
+        if not self._is_reclaimed_catalog(original):
+            return False
+        # Core reclaimed this workspace. The replacement may use new inodes
+        # only when the installed service and its launch contract are identical.
+        return current == replace(original, venv_identity=current.venv_identity,
+                                   executable_identity=current.executable_identity,
+                                   reclaim_generation=current.reclaim_generation)
+
+    def _reuse_unchanged_catalog_tools(self, tools: List[AgentTool], context: _ToolCatalogContext | None) -> None:
+        if not self._can_reuse_tool_catalog(context):
+            return
+        existing = {tool.name: tool for tool in self._tools if isinstance(tool, IsolatedFeatureTool)}
+        for index, tool in enumerate(tools):
+            original = existing.get(tool.name)
+            if (original is not None and isinstance(tool, IsolatedFeatureTool)
+                    and original._metadata == tool._metadata
+                    and json.dumps(original.input_schema, sort_keys=True)
+                    == json.dumps(tool.input_schema, sort_keys=True)):
+                tools[index] = original
+
+    def _installed_service_revision(self, venv_path: Path, target: _IsolatedServiceTarget,
+                                    executable: Path, deadline: float) -> bytes | None:
+        """Read the files reachable from the venv without importing plugin code."""
+        def require_scan_time():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Tool catalog revision scan expired')
+
+        def realpath(path):
+            # strict realpath reports symlink loops as OSError on all of our
+            # supported Python versions.
+            require_scan_time()
+            return Path(os.path.realpath(path, strict=True))
+
+        def record_files(distribution):
+            try:
+                entries = distribution.files
+            except (CSVError, TypeError):
+                # Malformed RECORD rows cannot establish a launch revision.
+                return None
+            return {realpath(file.locate()) for file in entries or ()}
+
+        venv = realpath(venv_path)
+        interpreter_config = (venv / 'pyvenv.cfg').read_text(encoding='utf-8')
+        settings = {}
+        for line in interpreter_config.splitlines():
+            key, separator, value = line.partition('=')
+            if separator:
+                settings.setdefault(key.strip().lower(), []).append(value.strip())
+        if [value.lower() for value in settings.get('include-system-site-packages', ())] != ['false']:
+            return None
+        roots = ([venv / 'Lib' / 'site-packages'] if os.name == 'nt'
+                 else list(venv.glob('lib/python*/site-packages')))
+        if len(roots) != 1:
+            return None
+        site_packages, = roots
+        if (site_packages / 'sitecustomize').exists() or any(site_packages.glob('sitecustomize.*')):
+            return None
+        distributions = tuple(importlib_metadata.Distribution.discover(
+            name=self.runtime.distribution, path=[str(site_packages)]))
+        if len(distributions) != 1:
+            return None
+        distribution, = distributions
+        if not distribution.read_text('RECORD'):
+            return None
+        files = record_files(distribution)
+        if not files or not all(path.is_relative_to(venv) and path.is_file() for path in files):
+            return None
+
+        module = target.module
+        if module is None:
+            try:
+                entries = distribution.entry_points.select(group='console_scripts', name=target.console_executable)
+            except (TypeError, ValueError):
+                return None
+            if len(entries) != 1 or realpath(executable) not in files:
+                return None
+            entry, = entries
+            try:
+                module = _validated_isolated_service_target(entry.value).module
+            except IsolatedRuntimeConfigurationError:
+                return None
+            if module is None:
+                return None
+        package = site_packages
+        parent_sources = []
+        parents, _, leaf = module.rpartition('.')
+        for name in parents.split('.') if parents else ():
+            package /= name
+            initializer = package / '__init__.py'
+            if initializer.is_file():
+                parent_sources.append(initializer)
+        package_source = package / leaf / '__init__.py'
+        source = package_source if package_source.is_file() else package / f'{leaf}.py'
+        if not all(realpath(path) in files for path in (*parent_sources, source)):
+            return None
+
+        def digest(path: Path) -> str:
+            require_scan_time()
+            checksum = hashlib.sha256()
+            with path.open('rb') as stream:
+                for chunk in iter(lambda: stream.read(_TOOL_CATALOG_DIGEST_CHUNK_BYTES), b''):
+                    require_scan_time()
+                    checksum.update(chunk)
+            return checksum.hexdigest()
+
+        installed_records = []
+        for installed in importlib_metadata.Distribution.discover(path=[str(site_packages)]):
+            record = installed.read_text('RECORD')
+            name = installed.metadata.get('Name')
+            version = installed.metadata.get('Version')
+            if not record or not name or not version:
+                return None
+            direct_url = installed.read_text('direct_url.json')
+            if direct_url is not None:
+                url_metadata = json.loads(direct_url)
+                if not isinstance(url_metadata, dict):
+                    return None
+                directory = url_metadata.get('dir_info', {})
+                if not isinstance(directory, dict) or directory.get('editable') is True:
+                    return None
+            installed_records.append((name, version, hashlib.sha256(record.encode()).hexdigest()))
+            installed_files = record_files(installed)
+            if installed_files is None:
+                return None
+            files.update(installed_files)
+        for startup in site_packages.glob('*.pth'):
+            files.add(realpath(startup))
+            for raw_line in startup.read_text(encoding='utf-8-sig').splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                if startup.name == '_virtualenv.pth' and line == 'import _virtualenv':
+                    files.add(realpath(site_packages / '_virtualenv.py'))
+                elif realpath(site_packages / line) != site_packages:
+                    # An extra import root or executable .pth directive can
+                    # load code outside the installed distribution inventory.
+                    return None
+
+        def raise_walk_error(error: OSError) -> NoReturn:
+            raise error
+
+        home = settings.get('home', ())
+        if len(home) != 1 or not Path(home[0]).is_absolute():
+            return None
+        python_home = realpath(home[0])
+        base = python_home if os.name == 'nt' else python_home.parent
+        library_dirs = [base / name for name in ('lib', 'lib64') if (base / name).is_dir()]
+        runtime_roots = ([base / 'Lib'] if os.name == 'nt' else
+                         [directory / site_packages.parent.name for directory in library_dirs])
+        standard_libraries = [path for path in runtime_roots if (path / 'os.py').is_file()
+                              and (path / 'importlib' / '__init__.py').is_file()]
+        if len(standard_libraries) != 1:
+            return None
+        standard_library, = standard_libraries
+        if realpath(standard_library) != standard_library:
+            return None
+        base_files = set()
+        for directory, subdirectories, filenames in os.walk(standard_library, onerror=raise_walk_error):
+            require_scan_time()
+            root = Path(directory)
+            if root == standard_library:
+                # These import directories were excluded by pyvenv.cfg above.
+                subdirectories[:] = [name for name in subdirectories
+                                     if name not in ('site-packages', 'dist-packages')]
+            if any((root / name).is_symlink() for name in subdirectories):
+                return None
+            base_files.update(root / name for name in filenames)
+        for directory in (base, python_home, *library_dirs):
+            for pattern in ('libpython*', 'python*.dll', 'python*.zip', 'Python', '*-linux-gnu/libpython*'):
+                base_files.update(path for path in directory.glob(pattern) if path.is_file())
+        # These files are outside the reclaimable venv and retain their inode
+        # and change time through a managed rebuild.
+        base_revision = [(str(path), str(realpath(path)), self._tool_catalog_file_identity(path))
+                         for path in sorted(base_files) if path.is_file()]
+
+        # Python can execute unrecorded source, extensions, and bytecode.
+        # A Python console script also imports from its own directory.
+        python = _venv_python(venv)
+        bin_dir = _venv_bin_dir(venv)
+        import_roots = (site_packages,) if target.is_callable else (site_packages, bin_dir)
+        for import_root in import_roots:
+            if realpath(import_root) != import_root:
+                return None
+            for directory, subdirectories, filenames in os.walk(import_root, onerror=raise_walk_error):
+                require_scan_time()
+                root = Path(directory)
+                if any((root / name).is_symlink() for name in subdirectories):
+                    return None
+                for name in filenames:
+                    path = root / name
+                    if path.is_symlink():
+                        if root != bin_dir or not path.samefile(python):
+                            return None
+                    else:
+                        files.add(path)
+        if not all(path.is_relative_to(venv) and path.is_file() for path in files):
+            return None
+        # A timestamp-marked cache can become usable or unusable when a
+        # matching source's timestamp changes without any change to its bytes.
+        has_bytecode = any(path.suffix == '.pyc' for path in files)
+        contents = [(str(path.relative_to(venv)), digest(path),
+                     int(path.stat().st_mtime) if has_bytecode and path.suffix in SOURCE_SUFFIXES else None)
+                    for path in sorted(files)]
+        evidence = (target.raw, digest(executable), digest(python), interpreter_config,
+                    base_revision, sorted(installed_records), contents)
+        return hashlib.sha256(json.dumps(evidence).encode()).digest()
+
+    def _capture_tool_catalog_context(self, config_digest: bytes, environment_digest: bytes,
+                                      deadline: float) -> _ToolCatalogContext | None:
+        try:
+            executable = Path(self._service_command()[0])
+            if self._bin_path is None:
+                venv_path = self._venv_path
+                target = self._required_service_target()
+            else:
+                venv_path = _console_launcher_venv(executable)
+                name = executable.stem if os.name == 'nt' and executable.suffix.casefold() == '.exe' else executable.name
+                target = _IsolatedServiceTarget(name, console_executable=name)
+            if venv_path is None:
+                return None
+            if (self._bin_path is None and not target.is_callable
+                    and _console_launcher_venv(executable) != venv_path):
+                return None
+            venv = venv_path.stat()
+            venv_identity = venv.st_dev, venv.st_ino
+            service_revision = self._installed_service_revision(venv_path, target, executable, deadline)
+            if service_revision is None:
+                return None
+            executable_identity = self._tool_catalog_file_identity(executable)
+        except (OSError, ValueError):
+            return None
+        return _ToolCatalogContext(config_digest, environment_digest, venv_path,
+                                   self._bin_path, executable_identity, venv_identity,
+                                   service_revision, self._workspace_reclaim_generation)
+
+    async def _capture_tool_catalog_context_owned(self, config_digest: bytes,
+                                                  environment_digest: bytes) -> _ToolCatalogContext | None:
+        require_execution_work(self.agent)
+        if self._idle_timeout_seconds is None:
+            return None
+        timeout = _TOOL_CATALOG_SCAN_TIMEOUT
+        # This optional scan is read-only. A slow filesystem can keep a daemon
+        # worker busy without retaining the reload lock or blocking shutdown.
+        pending = _TOOL_CATALOG_SCAN_EXECUTOR.submit(
+            self._capture_tool_catalog_context, config_digest, environment_digest, time.monotonic() + timeout,
+        )
+        try:
+            context = await asyncio.wait_for(asyncio.wrap_future(pending), timeout=timeout)
+        except (TimeoutError, _AdvisoryExecutorSubmissionError):
+            context = None
+        require_execution_work(self.agent)
+        return context
+
     async def _supervise(self) -> None:
         terminal_unwind = False
         try:
@@ -15608,38 +16046,38 @@ class ProxyFeature(Feature):
                 # the client while this (now-stale) probe is in flight, we must not
                 # then "restart" the freshly launched client.
                 gen = self._reload_gen
-                try:
-                    client = self._client
-                    if client is None:
-                        raise RuntimeError(
-                            "isolated feature client is unavailable during health probe"
+                client = self._client
+                if not self._restart_inventory_pending:
+                    try:
+                        if client is None:
+                            raise RuntimeError(
+                                "isolated feature client is unavailable during health probe"
+                            )
+                        health = await _await_owned_health_probe(
+                            client.health(),
+                            name=f"isolated-health-probe:{self.name}",
+                            on_started=self._own_health_probe_task,
+                            on_late_task=self._retain_terminal_health_probe_task,
                         )
-                    health = await _await_owned_health_probe(
-                        client.health(),
-                        name=f"isolated-health-probe:{self.name}",
-                        on_started=self._own_health_probe_task,
-                        on_late_task=self._retain_terminal_health_probe_task,
-                    )
-                    require_execution_work(self.agent)
-                    healthy = self._is_healthy_response(health)
-                    if healthy:
-                        backoff = 1.0
-                        continue
-                except asyncio.TimeoutError as error:
-                    if is_execution_control_error(error):
-                        raise
-                    logger.warning(
-                        "Isolated feature %s health probe exceeded %ss — treating as "
-                        "wedged and restarting",
-                        self.name,
-                        _HEALTH_PROBE_TIMEOUT,
-                    )
-                except Exception as error:  # noqa: BLE001 - facade details stay private
-                    if is_execution_control_error(error):
-                        raise
-                    logger.warning(
-                        "Isolated feature %s health check failed", self.name
-                    )
+                        require_execution_work(self.agent)
+                        if self._is_healthy_response(health):
+                            backoff = 1.0
+                            continue
+                    except asyncio.TimeoutError as error:
+                        if is_execution_control_error(error):
+                            raise
+                        logger.warning(
+                            "Isolated feature %s health probe exceeded %ss — treating as "
+                            "wedged and restarting",
+                            self.name,
+                            _HEALTH_PROBE_TIMEOUT,
+                        )
+                    except Exception as error:  # noqa: BLE001 - facade details stay private
+                        if is_execution_control_error(error):
+                            raise
+                        logger.warning(
+                            "Isolated feature %s health check failed", self.name
+                        )
 
                 if self._has_running_terminal_health_probe_task():
                     # A stale probe still owns the old facade.  Restarting or
@@ -15673,6 +16111,7 @@ class ProxyFeature(Feature):
                         # terminal before we wait for gate drain.  Normal
                         # reload/config transitions deliberately retain the
                         # drain-before-retire order above.
+                        self._restart_inventory_pending = True
                         await self._close_traffic_gate_admission()
                         client = self._client
                         if client is None:
@@ -15775,14 +16214,31 @@ class ProxyFeature(Feature):
                         # client which has since become terminal or stale.
                         if not self._supervisor_owns_client_restart(client, gen):
                             break
+                        inventory_pending = False
+
+                        async def restart_and_read_inventory():
+                            nonlocal inventory_pending
+                            await _maybe_await(client.start())
+                            inventory_pending = True
+                            return await self._read_client_tool_inventory(client)
+
                         try:
+                            launch = self._client_catalog_environment
+                            revision = None
+                            if launch is not None and launch[0] is client:
+                                config_digest = self._tool_catalog_mapping_digest(self._host_config)
+                                environment_digest = launch[1]
+                                revision = await self._capture_tool_catalog_context_owned(
+                                    config_digest, environment_digest)
+                            if not self._supervisor_owns_client_restart(client, gen):
+                                break
                             # A fresh start can spawn another subprocess before
                             # it reports failure, so the prior exact-stop
                             # completion may no longer prove terminal safety.
                             self._forget_terminal_stop_completion(client)
                             started = asyncio.get_running_loop().time()
-                            await _await_owned_facade_lifecycle_operation(
-                                client.start(),
+                            tools = await _await_owned_facade_lifecycle_operation(
+                                restart_and_read_inventory(),
                                 name=f"isolated-supervisor-start:{self.name}",
                                 on_timeout=lambda client=client: self._fence_terminal_retirement_timeout(
                                     client
@@ -15791,6 +16247,16 @@ class ProxyFeature(Feature):
                                     task, client
                                 ),
                             )
+                            if revision is not None:
+                                started_revision = await self._capture_tool_catalog_context_owned(
+                                    config_digest, environment_digest)
+                                if started_revision != revision:
+                                    revision = None
+                            self._assert_child_start_allowed()
+                            self._reuse_unchanged_catalog_tools(tools, revision)
+                            self._publish_refreshed_client_inventory(
+                                client, tools, revision, preserve_registered_channel=True)
+                            inventory_pending = False
                             require_execution_work(self.agent)
                             self._capture_process_identity(client)
                             self._last_cold_start_seconds = (
@@ -15798,12 +16264,6 @@ class ProxyFeature(Feature):
                             )
                             self._health_restart_count += 1
                             self._reload_gen += 1
-                            # A fatal monitor failure clears its task reference
-                            # in ``finally``. Health recovery restarts this same
-                            # facade in place, so it must explicitly restore
-                            # retirement monitoring without waiting for a new
-                            # client publication.
-                            self._start_idle_monitor()
                             self._schedule_runtime_telemetry(force=True)
                             backoff = 1.0
                         except _FacadeLifecycleOperationTimedOut:
@@ -15831,6 +16291,14 @@ class ProxyFeature(Feature):
                             logger.warning(
                                 "Isolated feature %s restart failed", self.name
                             )
+                            if inventory_pending:
+                                if not isinstance(error, (OSError, ProtocolError)):
+                                    terminal_unwind = True
+                                    self._latch_terminal_lifecycle()
+                                    break
+                                # The next iteration stops and drains this exact
+                                # child. Other lifecycle paths cannot open
+                                # traffic while the inventory remains pending.
                             backoff = min(backoff * 2, 30.0)
                     except asyncio.CancelledError:
                         # This must happen before the gate finalizer.  Without

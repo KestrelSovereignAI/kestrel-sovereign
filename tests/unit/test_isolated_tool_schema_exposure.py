@@ -54,7 +54,7 @@ TOOL_NAME = "record_put"
 class _Service:
     """The ``ProxyFeature`` surface an ``IsolatedFeatureTool`` forwards to."""
 
-    async def call_isolated_tool(self, name, args):
+    async def call_isolated_tool(self, name, args, *, selected_tool=None):
         return {"success": True}
 
 

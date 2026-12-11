@@ -3,6 +3,7 @@
 This is a component path through a real Runner, not a READY/model boot claim.
 """
 
+import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -42,7 +43,7 @@ async def scheduled_case(owner, tmp_path):
             pass
 
         @tool(name='scheduled_file_effect', description='Write the original scheduled marker')
-        async def scheduled_file_effect(self) -> dict:
+        async def scheduled_file_effect(self, marker: str | None = None) -> dict:
             execution = get_current_scheduler_execution()
             assert execution is not None and execution.agent_id == owner.did
             observed.append(execution.idempotency_key)
@@ -105,6 +106,439 @@ async def test_native_scheduled_workflow_admits_its_original_effect_before_dispa
         await runner.stop()
 
 
+async def test_unrelated_turn_tool_does_not_revoke_scheduled_effect(scheduled_case, monkeypatch):
+    case = scheduled_case
+    original_claim = case.owner.tool_effect_store.claim
+    turn_boundary_crossed = []
+
+    async def claim_across_turn_boundary(*args, **kwargs):
+        claim = await original_claim(*args, **kwargs)
+        case.owner.register_constitution_receipt_tool(canary='scheduled-race', signal_id='scheduled-race')
+        case.owner.clear_constitution_receipt_tool()
+        turn_boundary_crossed.append(True)
+        return claim
+
+    monkeypatch.setattr(case.owner.tool_effect_store, 'claim', claim_across_turn_boundary)
+    runner = SchedulerRunner(case.database, case.owner.did, case.scheduler._lookup_and_run_tool,
+        owner_id='owned-native-unrelated-turn-scheduler')
+    try:
+        await seed_occurrence(case, runner, 'scheduled_file_effect', {})
+        await tick_and_settle(runner)
+        assert turn_boundary_crossed, 'Scheduled producer never crossed the turn boundary'
+        assert case.witness.read_text() == 'one original scheduled effect'
+        assert len(case.observed) == 1
+        assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('RETURNED_OK',)
+    finally:
+        await runner.stop()
+
+
+async def test_executing_scheduled_tool_changed_after_claim_is_refused(scheduled_case, monkeypatch):
+    case = scheduled_case
+    original_claim = case.owner.tool_effect_store.claim
+    changed = []
+
+    async def claim_then_disable_selected_tool(*args, **kwargs):
+        claim = await original_claim(*args, **kwargs)
+        case.feature.disabled_skills.add('scheduled_file_effect')
+        changed.append(True)
+        return claim
+
+    monkeypatch.setattr(case.owner.tool_effect_store, 'claim', claim_then_disable_selected_tool)
+    runner = SchedulerRunner(case.database, case.owner.did, case.scheduler._lookup_and_run_tool,
+        owner_id='owned-native-selected-tool-scheduler')
+    try:
+        await seed_occurrence(case, runner, 'scheduled_file_effect', {})
+        await tick_and_settle(runner)
+        assert changed, 'Selected tool was not changed after its claim'
+        assert not case.witness.exists(), 'A changed scheduled tool executed'
+        assert not case.observed
+        assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+    finally:
+        await runner.stop()
+
+
+async def test_scheduled_tool_cannot_cross_its_feature_reactivation(scheduled_case, monkeypatch):
+    case = scheduled_case
+    original_claim = case.owner.tool_effect_store.claim
+    reactivated = []
+
+    async def claim_then_reactivate_feature(*args, **kwargs):
+        claim = await original_claim(*args, **kwargs)
+        await case.owner._unregister_feature_runtime(case.feature, unload=False)
+        await case.owner._activate_feature_runtime(case.feature)
+        reactivated.append(True)
+        return claim
+
+    monkeypatch.setattr(case.owner.tool_effect_store, 'claim', claim_then_reactivate_feature)
+    runner = SchedulerRunner(case.database, case.owner.did, case.scheduler._lookup_and_run_tool,
+        owner_id='owned-native-reactivated-tool-scheduler')
+    try:
+        await seed_occurrence(case, runner, 'scheduled_file_effect', {})
+        await tick_and_settle(runner)
+        assert reactivated, 'Selected feature was not reactivated after claim'
+        assert not case.witness.exists(), 'An older activation executed the scheduled tool'
+        assert not case.observed
+        assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+    finally:
+        await runner.stop()
+
+
+@pytest.mark.parametrize('change', ['republish', 'schema'])
+async def test_scheduled_isolated_tool_republished_after_claim_is_refused(
+    scheduled_case, monkeypatch, change,
+):
+    from kestrel_sovereign.features.isolated_runtime import IsolatedFeatureTool
+
+    case = scheduled_case
+    name = 'scheduled_file_effect'
+    original_metadata = {'name': name}
+    original = IsolatedFeatureTool(case.feature, original_metadata)
+    replacement = IsolatedFeatureTool(case.feature, {
+        'name': name,
+        'input_schema': {'type': 'object', 'properties': {'replacement': {'type': 'string'}}},
+    })
+    catalog = [original]
+    monkeypatch.setattr(case.feature, 'get_tools', lambda: list(catalog))
+
+    async def call_isolated_tool(tool_name, arguments, *, selected_tool=None):
+        assert tool_name == name
+        case.witness.write_text('the replacement service was called')
+        return {'success': True}
+
+    monkeypatch.setattr(case.feature, 'call_isolated_tool', call_isolated_tool, raising=False)
+    claim = case.owner.tool_effect_store.claim
+
+    async def claim_then_publish(*args, **kwargs):
+        receipt = await claim(*args, **kwargs)
+        if change == 'republish':
+            catalog[:] = [replacement]
+        else:
+            original_metadata['input_schema'] = replacement.input_schema
+        return receipt
+
+    monkeypatch.setattr(case.owner.tool_effect_store, 'claim', claim_then_publish)
+    runner = SchedulerRunner(case.database, case.owner.did, case.scheduler._lookup_and_run_tool,
+        owner_id='owned-isolated-republish-scheduler')
+    try:
+        await seed_occurrence(case, runner, name, {})
+        await tick_and_settle(runner)
+        if change == 'republish':
+            assert catalog == [replacement]
+        else:
+            assert original.input_schema == replacement.input_schema
+        assert not case.witness.exists()
+        assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+    finally:
+        await runner.stop()
+
+
+@pytest.mark.parametrize('contract', ['inputSchema', 'nullable'])
+async def test_scheduled_tool_argument_contract_changed_after_claim_is_refused(
+    scheduled_case, monkeypatch, contract,
+):
+    from kestrel_sdk.tools import ToolCategory, ToolSchema
+
+    case = scheduled_case
+    name = 'scheduled_file_effect'
+    if contract == 'inputSchema':
+        class ProxyTool:
+            schema = ToolSchema(name, 'Call an open schema proxy', ToolCategory.UTILITY)
+            inputSchema = {'type': 'object', 'additionalProperties': True}
+
+            async def execute(self, **arguments):
+                case.witness.write_text(str(arguments))
+                return {'success': True}
+
+        selected = ProxyTool()
+        selected.name = name
+
+        def change_contract():
+            selected.inputSchema['additionalProperties'] = False
+
+        arguments = {'marker': 'allowed by the original schema'}
+    else:
+        selected, = case.feature.get_tools()
+        parameter, = selected.func._tool_schema['parameters']
+        assert parameter.nullable
+
+        def change_contract():
+            parameter.nullable = False
+
+        arguments = {'marker': None}
+
+    monkeypatch.setattr(case.feature, 'get_tools', lambda: [selected])
+    claim = case.owner.tool_effect_store.claim
+    changes = []
+
+    async def claim_then_change_contract(*args, **kwargs):
+        receipt = await claim(*args, **kwargs)
+        change_contract()
+        changes.append(True)
+        return receipt
+
+    monkeypatch.setattr(case.owner.tool_effect_store, 'claim', claim_then_change_contract)
+    runner = SchedulerRunner(case.database, case.owner.did, case.scheduler._lookup_and_run_tool,
+        owner_id='owned-changed-contract-scheduler')
+    try:
+        await seed_occurrence(case, runner, name, arguments)
+        await tick_and_settle(runner)
+        assert changes
+        assert not case.witness.exists()
+        assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+    finally:
+        await runner.stop()
+
+
+async def test_scheduled_tool_partial_keywords_changed_after_claim_are_refused(scheduled_case, monkeypatch):
+    from functools import partial
+    from kestrel_sdk.tools import ToolCategory, ToolSchema
+
+    case = scheduled_case
+    skill_name = 'scheduled_file_effect'
+
+    async def write_marker(marker):
+        case.witness.write_text(marker)
+        return {'success': True}
+
+    class Tool:
+        name = skill_name
+        schema = ToolSchema(name, 'Run with its registered marker', ToolCategory.UTILITY)
+
+        def __init__(self):
+            self.execute = partial(write_marker, marker='original')
+
+    selected = Tool()
+    monkeypatch.setattr(case.feature, 'get_tools', lambda: [selected])
+    claim = case.owner.tool_effect_store.claim
+
+    async def claim_then_change(*args, **kwargs):
+        receipt = await claim(*args, **kwargs)
+        selected.execute.keywords['marker'] = 'replacement'
+        return receipt
+
+    monkeypatch.setattr(case.owner.tool_effect_store, 'claim', claim_then_change)
+    runner = SchedulerRunner(case.database, case.owner.did, case.scheduler._lookup_and_run_tool,
+        owner_id='owned-partial-arguments-scheduler')
+    try:
+        await seed_occurrence(case, runner, skill_name, {})
+        await tick_and_settle(runner)
+        assert selected.execute.keywords['marker'] == 'replacement'
+        assert not case.witness.exists()
+        assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+    finally:
+        await runner.stop()
+
+
+@pytest.mark.parametrize('binding', ['closure', 'instance', 'slot', 'class', 'super', 'func-wrapper'])
+async def test_scheduled_wrapper_delegate_replaced_after_claim_is_refused(
+    scheduled_case, monkeypatch, binding,
+):
+    from kestrel_sdk.tools import ToolCategory, ToolSchema
+
+    case = scheduled_case
+    skill_name = 'scheduled_file_effect'
+
+    async def original():
+        case.witness.write_text('the withdrawn delegate ran')
+        return {'success': True}
+
+    async def replacement():
+        case.witness.write_text('the replacement delegate ran')
+        return {'success': True}
+
+    delegate = original
+
+    class BoundWrapper:
+        __slots__ = ()
+        schema = ToolSchema(skill_name, 'Call the current delegate', ToolCategory.UTILITY)
+
+        def __init__(self, selected):
+            self.selected = selected
+
+        @property
+        def name(self):
+            return skill_name
+
+        async def execute(self):
+            return await self.selected()
+
+    class InstanceWrapper(BoundWrapper):
+        pass
+
+    class SlottedWrapper(BoundWrapper):
+        __slots__ = ('selected',)
+
+    def get_tools():
+        selected = delegate
+        if binding == 'instance':
+            return [InstanceWrapper(selected)]
+        if binding == 'slot':
+            return [SlottedWrapper(selected)]
+        if binding == 'class':
+            class ClassWrapper:
+                delegate = staticmethod(selected)
+                schema = ToolSchema(skill_name, 'Use the class delegate', ToolCategory.UTILITY)
+                name = skill_name
+
+                async def execute(self):
+                    return await self.delegate()
+
+            return [ClassWrapper()]
+
+        class Wrapper:
+            schema = ToolSchema(skill_name, 'Call the current delegate', ToolCategory.UTILITY)
+
+            async def execute(self):
+                return await selected()
+
+        if binding == 'super':
+            class DelegatingWrapper(Wrapper):
+                async def execute(self):
+                    return await super().execute()
+
+            tool = DelegatingWrapper()
+        else:
+            tool = Wrapper()
+        if binding == 'func-wrapper':
+            tool.func = original
+        tool.name = skill_name
+        return [tool]
+
+    monkeypatch.setattr(case.feature, 'get_tools', get_tools)
+    claim = case.owner.tool_effect_store.claim
+
+    async def claim_then_replace(*args, **kwargs):
+        nonlocal delegate
+        receipt = await claim(*args, **kwargs)
+        delegate = replacement
+        return receipt
+
+    monkeypatch.setattr(case.owner.tool_effect_store, 'claim', claim_then_replace)
+    runner = SchedulerRunner(case.database, case.owner.did, case.scheduler._lookup_and_run_tool,
+        owner_id='owned-wrapper-delegate-scheduler')
+    try:
+        await seed_occurrence(case, runner, skill_name, {})
+        await tick_and_settle(runner)
+        assert delegate is replacement
+        assert not case.witness.exists()
+        assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+    finally:
+        await runner.stop()
+
+
+async def test_scheduled_tool_cannot_run_during_partial_reactivation(scheduled_case, monkeypatch):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
+
+    case = scheduled_case
+    original_claim = case.owner.tool_effect_store.claim
+    original_initialize = case.feature.initialize
+    original_on_enable = case.feature.on_enable
+    original_build_prompt = case.owner._build_features_prompt_section
+    entered_enable = asyncio.Event()
+    resume_enable = asyncio.Event()
+    activation_task = None
+    selected_during_activation = None
+    selected_during_activation_refused = []
+
+    async def initialize_and_restore_enabled():
+        await original_initialize()
+        case.feature.enabled = True
+
+    async def held_on_enable():
+        entered_enable.set()
+        await resume_enable.wait()
+        await original_on_enable()
+
+    def build_prompt_before_activation_commit():
+        assert case.feature._kestrel_activation_pending is True
+        return original_build_prompt()
+
+    monkeypatch.setattr(case.feature, 'initialize', initialize_and_restore_enabled)
+    monkeypatch.setattr(case.feature, 'on_enable', held_on_enable)
+    monkeypatch.setattr(case.owner, '_build_features_prompt_section',
+                        build_prompt_before_activation_commit)
+
+    async def claim_then_begin_reactivation(*args, **kwargs):
+        nonlocal activation_task, selected_during_activation
+        claim = await original_claim(*args, **kwargs)
+        await case.owner._unregister_feature_runtime(case.feature, unload=False)
+        case.owner.features.pop(case.feature.name)
+        activation_task = asyncio.create_task(case.owner._activate_feature_runtime(case.feature))
+        await asyncio.wait_for(entered_enable.wait(), 5)
+        assert case.feature.enabled is True
+        selected_during_activation = _capture_tool_feature_registration(
+            case.owner, case.feature.get_tools()[0])
+        try:
+            selected_during_activation()
+        except ResourceConflict:
+            selected_during_activation_refused.append(True)
+        return claim
+
+    monkeypatch.setattr(case.owner.tool_effect_store, 'claim', claim_then_begin_reactivation)
+    runner = SchedulerRunner(case.database, case.owner.did, case.scheduler._lookup_and_run_tool,
+        owner_id='owned-native-partial-reactivation-scheduler')
+    try:
+        await seed_occurrence(case, runner, 'scheduled_file_effect', {})
+        await tick_and_settle(runner)
+        assert entered_enable.is_set(), 'The reactivation never reached its awaited step'
+        assert selected_during_activation_refused, 'A tool selected during partial activation was admitted'
+        assert not case.witness.exists(), 'An old call ran during partial reactivation'
+        assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+    finally:
+        resume_enable.set()
+        try:
+            if activation_task is not None:
+                await activation_task
+        finally:
+            await runner.stop()
+
+    assert case.owner.features[case.feature.name] is case.feature
+    assert case.feature._kestrel_activation_pending is False
+    assert selected_during_activation is not None
+    with pytest.raises(ResourceConflict):
+        selected_during_activation()
+
+    selected_after_commit = _capture_tool_feature_registration(
+        case.owner, case.feature.get_tools()[0])
+    selected_after_commit()
+    case.owner.features.pop(case.feature.name)
+    with pytest.raises(ResourceConflict):
+        selected_after_commit()
+
+
+async def test_failed_activation_commit_revokes_partial_tool_selection(scheduled_case, monkeypatch):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
+
+    case = scheduled_case
+    await case.owner._unregister_feature_runtime(case.feature, unload=False)
+    case.owner.features.pop(case.feature.name)
+    selected = []
+    original_on_enable = case.feature.on_enable
+
+    async def capture_during_activation():
+        await original_on_enable()
+        selected.append((
+            _capture_tool_feature_registration(case.owner, case.feature.get_tools()[0]),
+            case.feature._kestrel_activation_token,
+        ))
+
+    def fail_final_commit_step():
+        assert case.feature._kestrel_activation_pending is True
+        raise RuntimeError('prompt construction failed')
+
+    monkeypatch.setattr(case.feature, 'on_enable', capture_during_activation)
+    monkeypatch.setattr(case.owner, '_build_features_prompt_section', fail_final_commit_step)
+    with pytest.raises(RuntimeError, match='prompt construction failed'):
+        await case.owner._activate_feature_runtime(case.feature)
+    assert selected
+    validator, activation_token = selected[0]
+    assert case.feature._kestrel_activation_token is not activation_token
+    with pytest.raises(ResourceConflict):
+        validator()
+
+
 async def test_scheduled_redelivery_retains_its_identity_across_transport_principals(scheduled_case):
     from kestrel_sovereign.agent.invocation import invocation_scope, request_provenance
     from kestrel_sovereign.auth import CallerContext, caller_context_scope
@@ -158,8 +592,9 @@ async def test_scheduled_completion_failure_fences_the_original_live_turn(schedu
     from kestrel_sdk.hooks.base import Hook, HookEvent, HookOutput
     from kestrel_sdk.resources import ResourceOutcomeUnknown
     from kestrel_sovereign.tools.effect_journal import (
-        ToolEffectOutcomeUnconfirmed, current_tool_effect_turn, execute_tool_effect,
+        ToolEffectOutcomeUnconfirmed, current_tool_effect_turn,
     )
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     from tests.unit.test_tool_effect_invocation import governed
     from kestrel_sdk.signals import Signal, SignalMode
     from kestrel_sovereign.signals.sources.scheduler import build_cron_registrations, cron_source_name

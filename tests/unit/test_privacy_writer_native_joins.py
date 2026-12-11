@@ -629,7 +629,8 @@ async def test_queued_token_writer_cannot_run_after_its_policy_span_retires(tmp_
 @pytest.mark.parametrize('dispatch', ['same-task', 'child'])
 async def test_token_writer_does_not_gain_original_effect_admission(owner, tmp_path, dispatch):
     from kestrel_sovereign.execution_custody import ExecutionAuthorityError
-    from kestrel_sovereign.tools.effect_journal import bind_tool_effect_turn, execute_tool_effect
+    from kestrel_sovereign.tools.effect_journal import bind_tool_effect_turn
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     from tests.unit.test_tool_effect_execution import admit
 
     lock = owner._get_privacy_transition_lock()
@@ -723,7 +724,7 @@ async def test_nested_native_privacy_transition_does_not_join_its_waiting_ancest
 
     async def parent():
         from kestrel_sovereign._async_ownership import owned_native_wait
-        from kestrel_sovereign.tools.effect_journal import execute_tool_effect
+        from tests.unit.test_tool_effect_execution import execute_tool_effect
 
         async def operation():
             task = lock.capture_native_work_factory()(child)
@@ -807,7 +808,7 @@ async def test_ordinary_token_writer_cannot_promote_itself_to_an_original_root(o
 async def test_shared_gate_upgrade_is_refused_during_native_wait(owner, tmp_path, producer):
     import contextvars
     from kestrel_sovereign._async_ownership import OwnedCallbackScope
-    from kestrel_sovereign.tools.effect_journal import execute_tool_effect
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     from tests.unit.test_tool_effect_invocation import governed
 
     lock = owner._get_privacy_transition_lock()

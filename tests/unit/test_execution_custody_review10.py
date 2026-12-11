@@ -97,6 +97,11 @@ def runtime_owner():
     owner._execution_custody = ExecutionCustody(Authority())
     owner._runtime_publication_ready = asyncio.Event()
     owner._background_tasks = set()
+    owner._explored_features = {}
+    owner._direct_tools = {}
+    owner._tool_to_feature = {}
+    owner._direct_tool_defs = []
+    owner._pinned_features = set()
     return owner
 
 

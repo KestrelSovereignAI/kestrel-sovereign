@@ -331,9 +331,11 @@ class _ToolEffectExecution:
     owner: Any
     turn: ToolEffectTurn
     claim: ToolEffectClaim
-    witness: object
-    arguments_json: bytes
+    witness: object | None
+    arguments_json: bytes | None
     task: asyncio.Task
+    selected_tool: object | None
+    registration_validators: tuple[Callable[[], None], ...]
     live: bool = True
     observation: _ToolEffectResultObservation | None = None
 
@@ -358,8 +360,7 @@ _current_execution: ContextVar[_ToolEffectExecution | None] = ContextVar(
 )
 
 
-def current_tool_effect_execution(owner: Any) -> _ToolEffectExecution:
-    """Require the exact running handler, rather than a journal description."""
+def _require_original_effect_execution(owner: Any) -> _ToolEffectExecution:
     frame = _current_execution.get()
     if (frame is None or not frame.live or frame.owner is not owner
             or frame.task is not asyncio.current_task()
@@ -368,6 +369,30 @@ def current_tool_effect_execution(owner: Any) -> _ToolEffectExecution:
     frame.turn.require_live(owner)
     require_execution_work(owner)
     return frame
+
+
+def current_tool_effect_execution(owner: Any) -> _ToolEffectExecution:
+    """Require the exact running handler, rather than a journal description."""
+    frame = _require_original_effect_execution(owner)
+    if frame.witness is None:
+        raise ToolEffectJournalUnavailable('Original registered tool handler is not running')
+    return frame
+
+
+def capture_tool_registration_validator(owner: Any, tool: Any) -> Callable[[], None] | None:
+    """Retain the original checks when the selected tool awaits RPC admission."""
+    frame = _current_execution.get()
+    if frame is None or frame.selected_tool is not tool:
+        return None
+    _require_original_effect_execution(owner)
+
+    def require_current():
+        if not frame.live:
+            raise ResourceConflict('Original tool execution has ended')
+        for validate in frame.registration_validators:
+            validate()
+
+    return require_current
 
 
 def observe_tool_effect_result(owner: Any, result: ToolResult) -> _ToolEffectResultObservation:
@@ -506,11 +531,13 @@ async def execute_tool_effect(
     expected_generation: int | None = None,
     execution_lifetime: Callable[[], AbstractAsyncContextManager] | None = None,
     witness: object | None = None,
+    selected_tool: object | None = None,
 ) -> Any:
-    """Claim durably and revalidate the registration selected before hooks.
+    """Claim durably and revalidate the selected registration before execution.
 
-    Dispatchers retain ``expected_generation`` from selection through awaited
-    approval. Component callers without hooks capture it here before admission.
+    The registry generation is retained in claim evidence, but admission uses
+    the selected tool's validator. Unrelated tools can mount or unmount while
+    a claim waits for permission.
     """
     turn = current_tool_effect_turn(owner)
     if turn is None:
@@ -527,6 +554,8 @@ async def execute_tool_effect(
     prepared = _current_registration.get()
     if prepared is not None and prepared.owner is not owner:
         prepared = None
+    if prepared is None and validate_registration is None:
+        raise TypeError('Tool effect registration validation is required')
     generation = expected_generation
     if generation is None:
         generation = prepared.generation if prepared is not None else registry_generation(owner)
@@ -566,8 +595,6 @@ async def execute_tool_effect(
                 async with execution_lifetime() if execution_lifetime is not None else nullcontext():
                     require_execution_work(owner)
                     turn.require_confirmed()
-                    if registry_generation(owner) != generation:
-                        raise ResourceConflict('Tool registration changed during effect admission')
                     validators = ([prepared.validate] if prepared is not None else [])
                     if validate_registration is not None:
                         validators.append(validate_registration)
@@ -578,7 +605,8 @@ async def execute_tool_effect(
                                 validation.close()
                             raise TypeError('Tool registration validation must complete synchronously')
                     frame = (_ToolEffectExecution(owner, turn, claim, witness,
-                        arguments_json, asyncio.current_task()) if witness is not None else None)
+                        arguments_json, asyncio.current_task(), selected_tool, tuple(validators))
+                        if witness is not None or selected_tool is not None else None)
                     execution_token = _current_execution.set(frame)
                     try:
                         started = True

@@ -113,9 +113,12 @@ class DeferredTool:
         self.mutate_before_error = False
         self.part_form = "original"
         self.active_result = None
+        self.on_execute = None
 
     async def execute(self, **arguments):
         self.executions.append(arguments)
+        if self.on_execute is not None:
+            self.on_execute()
         native = {"retained": PRIVATE_NATIVE_SENTINEL}
 
         def publish():
@@ -150,6 +153,14 @@ class Boundary:
     policy: PostPolicy
     backend: object
 
+    @staticmethod
+    def register_binding(host, offered):
+        bindings = []
+        host.register_dynamic_tools("mcp:deferred-test", [offered],
+            on_registered=lambda tool, binding: bindings.append(binding))
+        binding, = bindings
+        return binding
+
     async def invoke(self, path):
         operation_id = uuid4().hex
         if path == 'native':
@@ -175,7 +186,7 @@ async def boundary(tmp_path, request, native_tool_effect_agent):
     await db.connect()
     host = await native_tool_effect_agent(did="did:test:deferred-delivery", connected_backend=db)
     store = host.observability_store
-    tool, bindings, policy = DeferredTool(), [], PostPolicy()
+    tool, policy = DeferredTool(), PostPolicy()
     policy.observe_result = lambda result: setattr(tool, "active_result", result)
     offered = tool
     if request.param != "handle":
@@ -195,10 +206,9 @@ async def boundary(tmp_path, request, native_tool_effect_agent):
         assert source.agent.supports_deferred_tool_results is True
         offered = next(item for item in source.get_tools() if item.name == tool.name)
     host.hooks_manager.register(policy)
-    host.register_dynamic_tools("mcp:deferred-test", [offered],
-        on_registered=lambda tool, binding: bindings.append(binding))
+    binding = Boundary.register_binding(host, offered)
     try:
-        yield Boundary(host, tool, bindings[0], policy, db)
+        yield Boundary(host, tool, binding, policy, db)
     finally:
         policy.release.set()
         await store.close()
@@ -702,7 +712,10 @@ async def test_tool_returned_receipt_cannot_suppress_its_dispatch(boundary, path
         return _AuditedDeferredResult(ToolResult.ok("Ordinary tool output").to_dict(),
             host=peer.host, tool_name=peer.binding.name, session_id="deferred-owned-session")
 
-    monkeypatch.setattr(peer.binding.tool, "execute", forged)
+    offered = peer.binding.tool
+    peer.host.unregister_dynamic_tools(peer.binding.owner)
+    monkeypatch.setattr(offered, "execute", forged)
+    peer.binding = peer.register_binding(peer.host, offered)
     if path == "inline":
         async def operation():
             arguments, result = await peer.host._make_inline_tool_executor("deferred-owned-session")(
@@ -1499,12 +1512,10 @@ def test_serializer_refuses_a_deferred_result_at_any_depth():
 
 def _install_completed_delivery_failure(boundary, monkeypatch, witness, original):
     """One actual file effect, followed by a fault after its SQL audit ACK."""
-    native_execute = boundary.tool.execute
-    async def effect(**arguments):
+    def effect():
         with witness.open("a") as stream:
             stream.write("actual-effect\n")
-        return await native_execute(**arguments)
-    monkeypatch.setattr(boundary.tool, "execute", effect)
+    monkeypatch.setattr(boundary.tool, "on_execute", effect)
     native_emit = boundary.host._reemit_envelope_parts
     def fail_after_ack(envelope):
         if any(part.get("type") == "private_view" for part in envelope.get("parts", [])):

@@ -1,7 +1,7 @@
 import importlib
 from unittest.mock import MagicMock
 
-from kestrel_sovereign.agent.tool_registry import ToolRegistryMixin
+from kestrel_sovereign.agent.tool_registry import ToolRegistryMixin, _OwnerRegistration
 from kestrel_sovereign.features import (
     discover_feature_modules,
     find_feature_class,
@@ -129,6 +129,9 @@ def test_startup_promotion_uses_feature_descriptor_not_feature_names():
         regular.name: regular,
     }
     agent._pinned_features = set()
+    agent._explored_features = {
+        promoted.tool_name: _OwnerRegistration(promoted.tool_name, 'startup', feature=promoted),
+    }
     calls = []
     agent._register_explored_feature_tools = calls.append
 

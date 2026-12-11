@@ -468,8 +468,10 @@ Local `TaskManager.execute_skill(sync=False)` returns the accepted native Task
 while its feature worker runs. Its dispatch claim is durable before scheduling;
 the originating journal turn joins that exact worker before finalization. A
 copied context cannot authorize another task to enter a closing turn. Both the
-original provider registration and registry generation remain checked at the
-actual leaf. A withdrawn provider settles its task as FAILED without dispatch.
+original provider registration and handler identity remain checked at the
+actual leaf. The registry generation is retained as claim evidence; unrelated
+tool mounts do not revoke the provider. A withdrawn provider settles its task
+as FAILED without dispatch.
 Native network A2A task and signal lifecycles retain their existing owners.
 
 A local A2A skill whose execution met a `ResourceOutcomeUnknown` marks its

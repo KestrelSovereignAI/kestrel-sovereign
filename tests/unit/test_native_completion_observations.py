@@ -398,7 +398,8 @@ async def test_original_prebody_commit_failure_fences_live_effects(owner, monkey
     from kestrel_sovereign.agent.orchestrator_engine import _run_tool_execution
     from kestrel_sovereign.agent.tool_registry import _ToolExecution
     from kestrel_sovereign.execution_custody import current_execution_custody, execution_commit_outcome
-    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn, execute_tool_effect
+    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
 
     database = owner.tool_effect_store.database
     connection = database.backend._connection
@@ -570,7 +571,7 @@ async def test_original_source_graph_survives_cancelled_writer_restoration(mode,
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ['unknown', 'committed'])
 async def test_original_journal_error_does_not_absorb_close_observer_withdrawal(owner, kind, tmp_path):
-    from kestrel_sovereign.tools.effect_journal import execute_tool_effect
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     entered, release, body_failed = asyncio.Event(), asyncio.Event(), asyncio.Event()
     original, cause = native_failure(kind)
     marker = 'observer withdrew while original journal closed'
@@ -1199,7 +1200,8 @@ async def test_original_owned_handoff_preserves_every_source_graph(tmp_path, kin
 async def test_completed_original_native_control_fences_live_effect_before_root_close(owner, monkeypatch, tmp_path, kind):
     import aiosqlite
     import contextvars
-    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn, execute_tool_effect
+    from kestrel_sovereign.tools.effect_journal import current_tool_effect_turn
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
     database = owner.tool_effect_store.database
     original, lost, lose_ack = sqlite_commit_ack_loss(database.backend._connection,
         'a2a_tool_dispatches', after=True)

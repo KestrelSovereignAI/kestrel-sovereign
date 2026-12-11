@@ -18,6 +18,7 @@ import types
 import weakref
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from importlib import metadata as importlib_metadata
 from pathlib import Path
@@ -379,6 +380,51 @@ def _idle_test_runtime() -> InstalledFeatureRuntime:
     )
 
 
+def _write_revision_test_venv(venv):
+    python = isolated_runtime._venv_python(venv)
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.write_text('isolated interpreter')
+    python.chmod(0o700)
+    major, minor = sys.version_info[:2]
+    base = venv.parent.parent / 'test-python-base'
+    home = base if os.name == 'nt' else base / 'bin'
+    home.mkdir(parents=True, exist_ok=True)
+    stdlib = base / ('Lib' if os.name == 'nt' else f'lib/python{major}.{minor}')
+    if not stdlib.exists():
+        (stdlib / 'importlib').mkdir(parents=True)
+        (stdlib / 'importlib' / '__init__.py').write_text('')
+        (stdlib / 'os.py').write_text('')
+        (stdlib / 'runtime_helper.py').write_text('VALUE = 1\n')
+    (venv / 'pyvenv.cfg').write_text(f'home = {home}\ninclude-system-site-packages = false\n')
+    site_packages = (venv / 'Lib' / 'site-packages' if os.name == 'nt'
+                     else venv / 'lib' / f'python{major}.{minor}' / 'site-packages')
+    return python, site_packages, stdlib
+
+
+def _write_console_service(venv, *, verified=True):
+    python, site_packages, _ = _write_revision_test_venv(venv)
+    executable = isolated_runtime._console_script_path(venv, 'test_service')
+    executable.write_text(f'#!{python}\nfrom test_pkg import main\nmain()\n')
+    executable.chmod(0o700)
+    distribution = site_packages / 'test_pkg-0.1.0.dist-info'
+    distribution.mkdir(parents=True)
+    (distribution / 'METADATA').write_text('Name: test-pkg\nVersion: 0.1.0\n')
+    entry_points = '[console_scripts]\ntest_service = test_pkg:main\n' if verified else ''
+    (distribution / 'entry_points.txt').write_text(entry_points)
+    (site_packages / 'test_pkg.py').write_text('def main():\n    return 1\n')
+    launcher = Path(os.path.relpath(executable, site_packages)).as_posix()
+    (distribution / 'RECORD').write_text(
+        f'{launcher},,\ntest_pkg.py,,\ntest_pkg-0.1.0.dist-info/METADATA,,\n'
+        'test_pkg-0.1.0.dist-info/entry_points.txt,,\ntest_pkg-0.1.0.dist-info/RECORD,,\n'
+    )
+    return executable, site_packages
+
+
+def _verified_test_service_bin(tmp_path):
+    executable, _ = _write_console_service(tmp_path / 'service-venv')
+    return str(executable)
+
+
 def _configure_idle_lifecycle(agent, tmp_path, **kwargs) -> None:
     # A real Agent publisher returns an actual owned Task. Auto-created Mock
     # attributes are not native publication acknowledgments.
@@ -400,9 +446,65 @@ def _configure_idle_lifecycle(agent, tmp_path, **kwargs) -> None:
 
 
 @pytest.mark.asyncio
-async def test_idle_retirement_cold_starts_exactly_one_new_generation(
-    monkeypatch, tmp_path
+async def test_initialization_skips_catalog_fingerprinting_when_idle_retirement_is_disabled(
+    monkeypatch, tmp_path,
 ):
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / 'agent' / 'kestrel_prime.db')
+    monkeypatch.setenv('KESTREL_FEATURE_TESTFEATURE_BIN', '/bin/test-service')
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
+    fingerprint = Mock()
+    monkeypatch.setattr(feature, '_capture_tool_catalog_context', fingerprint)
+    try:
+        await feature.initialize()
+        assert feature._idle_timeout_seconds is None
+        fingerprint.assert_not_called()
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_slow_catalog_scan_does_not_delay_service_startup(monkeypatch, tmp_path):
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / 'agent' / 'kestrel_prime.db')
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    monkeypatch.setenv('KESTREL_FEATURE_TESTFEATURE_BIN', _verified_test_service_bin(tmp_path))
+    monkeypatch.setattr(isolated_runtime, '_TOOL_CATALOG_SCAN_TIMEOUT', 0.05, raising=False)
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
+    entered, release = threading.Event(), threading.Event()
+    original = feature._capture_tool_catalog_context
+
+    def blocked_scan(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(feature, '_capture_tool_catalog_context', blocked_scan)
+    starting = asyncio.create_task(feature.initialize())
+    try:
+        done, _ = await asyncio.wait({starting}, timeout=1)
+        assert entered.is_set()
+        assert starting in done
+        await starting
+        assert feature.get_tools()
+        assert feature._idle_monitor_task is None
+    finally:
+        release.set()
+        try:
+            await starting
+        finally:
+            await feature.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('catalog_change', [
+    None, 'closed', 'default-type', 'binary-idle', 'binary-live', 'bin-source', 'opaque-bin',
+])
+async def test_idle_retirement_cold_starts_exactly_one_new_generation(
+    monkeypatch, tmp_path, catalog_change,
+):
+    from kestrel_sdk.resources import ResourceConflict
+
     agent = Mock(did=_TEST_AGENT_DID)
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     agent.features = {}
@@ -413,16 +515,41 @@ async def test_idle_retirement_cold_starts_exactly_one_new_generation(
         idle_timeout_seconds=3600,
         telemetry_observer=snapshots.append,
     )
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    binary, site_packages = _write_console_service(tmp_path / 'bin-env')
+    if catalog_change == 'opaque-bin':
+        binary = tmp_path / 'external-launcher'
+        binary.write_text('#!/bin/sh\nexit 0\n')
+        binary.chmod(0o700)
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", str(binary))
     clients = []
 
+    class WakeClient(FakeIsolatedClient):
+        async def list_tools(self):
+            tools = await super().list_tools()
+            schema = tools[0]['input_schema']
+            if catalog_change == 'closed' and self is not clients[0]:
+                schema['additionalProperties'] = False
+            if catalog_change == 'default-type':
+                schema['properties']['mode'] = {'default': True if self is clients[0] else 1}
+            return tools
+
     def client_factory(**kwargs):
-        client = FakeIsolatedClient(**kwargs)
+        client = WakeClient(**kwargs)
         clients.append(client)
         return client
 
+    def replace_binary():
+        replacement = tmp_path / 'replacement-service'
+        replacement.write_text('replacement service')
+        replacement.chmod(0o700)
+        replacement.replace(binary)
+
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=client_factory)
     await feature.initialize()
+    assert (feature._published_catalog_context is not None) is (catalog_change != 'opaque-bin')
+    original_tool, = feature.get_tools()
+    if catalog_change == 'binary-live':
+        replace_binary()
     assert feature._last_used_monotonic is not None
     feature._last_used_monotonic -= 7200
 
@@ -430,19 +557,43 @@ async def test_idle_retirement_cold_starts_exactly_one_new_generation(
         expected_activity_generation=feature._activity_generation,
         expected_last_used=feature._last_used_monotonic,
     )
+    if catalog_change == 'opaque-bin':
+        assert not retired
+        assert feature._idle_monitor_task is None
+        assert (await original_tool.execute(message='resident'))['success']
+        assert clients[0].calls == [('ping', {'message': 'resident'})]
+        assert len(clients) == 1
+        await feature.shutdown()
+        return
 
     assert retired is True
     assert clients[0].stopped is True
     assert feature.runtime_telemetry_snapshot().state == "idle"
     assert [tool.name for tool in feature.get_tools()] == ["ping"]
+    if catalog_change == 'binary-idle':
+        replace_binary()
+    elif catalog_change == 'bin-source':
+        (site_packages / 'test_pkg.py').write_text('def main():\n    return 2\n')
 
-    results = await asyncio.gather(
-        feature.call_isolated_tool("ping", {"message": "first"}),
-        feature.call_isolated_tool("ping", {"message": "second"}),
-    )
+    if catalog_change == 'bin-source':
+        with pytest.raises(ResourceConflict, match='Isolated tool registration changed'):
+            await original_tool.execute(message='stale approval')
+        assert clients[-1].calls == []
+    if catalog_change is None:
+        results = await asyncio.gather(
+            original_tool.execute(message='first'),
+            original_tool.execute(message='second'),
+        )
+    else:
+        results = await asyncio.gather(
+            feature.call_isolated_tool("ping", {"message": "first"}),
+            feature.call_isolated_tool("ping", {"message": "second"}),
+        )
 
     assert len(clients) == 2
     assert all(result["success"] is True for result in results)
+    current_tool, = feature.get_tools()
+    assert (current_tool is original_tool) is (catalog_change is None)
     snapshot = feature.runtime_telemetry_snapshot()
     assert snapshot.state == "running"
     assert snapshot.restart_count == 0
@@ -478,7 +629,7 @@ async def test_idle_deadline_loses_to_already_admitted_tool(monkeypatch, tmp_pat
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     agent.features = {}
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=BlockingClient)
     await feature.initialize()
     assert feature._last_used_monotonic is not None
@@ -521,7 +672,7 @@ async def test_idle_retirement_refuses_work_admitted_before_monitor_baseline(
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=BlockingClient)
     await feature.initialize()
 
@@ -565,7 +716,7 @@ async def test_idle_stop_failure_seals_and_retains_exact_client_for_retry(
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     agent.features = {}
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     client = RetryStopClient()
     feature = ProxyFeature(
         agent, _idle_test_runtime(), client_factory=lambda **_kwargs: client
@@ -613,7 +764,7 @@ async def test_idle_monitor_reports_terminal_retirement_failure_not_producer(
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=0.01)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     client = RetryStopClient()
     feature = ProxyFeature(
         agent, _idle_test_runtime(), client_factory=lambda **_kwargs: client
@@ -649,7 +800,7 @@ async def test_shutdown_latch_beats_queued_idle_retirement(monkeypatch, tmp_path
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     agent.features = {}
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     client = FakeIsolatedClient()
     feature = ProxyFeature(
         agent, _idle_test_runtime(), client_factory=lambda **_kwargs: client
@@ -690,7 +841,7 @@ async def test_idle_monitor_emits_retirement_without_clock_polling(monkeypatch, 
     _configure_idle_lifecycle(
         agent, tmp_path, idle_timeout_seconds=0.01, telemetry_observer=observe
     )
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     client = FakeIsolatedClient()
     feature = ProxyFeature(
         agent, _idle_test_runtime(), client_factory=lambda **_kwargs: client
@@ -770,7 +921,7 @@ async def test_reinitialize_after_idle_retirement_restores_live_supervision(
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     agent.features = {}
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     clients = []
 
     def client_factory(**kwargs):
@@ -833,7 +984,7 @@ async def test_transient_idle_wake_failure_reopens_for_later_retry(monkeypatch, 
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     agent.features = {}
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     clients = []
 
     def client_factory(**kwargs):
@@ -876,7 +1027,7 @@ async def test_post_publication_wake_failure_reparks_idle_supervisor(
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     await feature.initialize()
     feature._last_used_monotonic -= 7200
@@ -916,7 +1067,7 @@ async def test_idle_set_config_wakes_and_runs_negotiated_validation(monkeypatch,
     agent.storage = _CASStorage()
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     clients = []
 
     def client_factory(**kwargs):
@@ -956,7 +1107,7 @@ async def test_idle_unstartable_child_allows_durable_config_repair(monkeypatch, 
     agent.storage = _CASStorage()
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     clients = []
 
     def client_factory(**kwargs):
@@ -1005,7 +1156,7 @@ async def test_terminal_latch_during_idle_wake_routes_config_to_repair(
     agent.storage = _CASStorage()
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     clients = []
 
     def client_factory(**kwargs):
@@ -1046,7 +1197,7 @@ async def test_successful_recovery_clears_stale_nonterminal_uncertainty(
     agent.storage = _CASStorage()
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     await feature.initialize()
     # Model the sticky marker left after a non-terminal facade timeout whose
@@ -1078,7 +1229,7 @@ async def test_reclaim_and_telemetry_share_live_retirement_evidence(
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     await feature.initialize()
     feature._last_used_monotonic -= 7200
@@ -1281,7 +1432,7 @@ async def test_idle_ui_manifest_retains_last_published_contribution(monkeypatch,
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=UIClient)
     static_dir = (
         feature._feature_runtime_dir()
@@ -1332,7 +1483,7 @@ async def test_post_connect_wake_telemetry_failure_never_marks_live_child_idle(
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     clients = []
 
     def client_factory(**kwargs):
@@ -1382,7 +1533,7 @@ async def test_idle_wake_preparation_failures_use_stable_tool_envelope(
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     await feature.initialize()
     feature._last_used_monotonic -= 7200
@@ -1422,8 +1573,7 @@ async def test_idle_wake_recreates_missing_core_managed_venv(monkeypatch, tmp_pa
         nonlocal provision_calls
         provision_calls += 1
         assert feature._venv_path is not None
-        (feature._venv_path / "bin").mkdir(parents=True, exist_ok=True)
-        (feature._venv_path / "bin" / "python").write_text("managed")
+        _write_console_service(feature._venv_path)
         feature._last_cache_hit = False
 
     monkeypatch.setattr(feature, "_ensure_venv_without_blocking_event_loop", provision)
@@ -1441,23 +1591,35 @@ async def test_idle_wake_recreates_missing_core_managed_venv(monkeypatch, tmp_pa
 
     assert result["success"] is True
     assert provision_calls == 2
-    assert (original_venv / "bin" / "python").read_text() == "managed"
+    assert isolated_runtime._venv_python(original_venv).is_file()
     await feature.shutdown()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('retry', [False, True])
+@pytest.mark.parametrize('typed', [False, True])
 async def test_idle_wake_reloads_durable_config_changed_by_another_replica(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, retry, typed,
 ):
+    from kestrel_sdk.resources import ResourceConflict
+
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
-    durable_config = {"api_token": "old-token"}
+    binary, _ = _write_console_service(tmp_path / 'bin-env')
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", str(binary))
+    old_value, new_value = (True, 1) if typed else ("old-setting", "new-setting")
+    durable_config = {"setting": old_value}
     clients = []
 
+    class WakeClient(FakeIsolatedClient):
+        async def start(self):
+            if retry and len(clients) == 2:
+                raise RuntimeError('first wake did not start')
+            await super().start()
+
     def client_factory(**kwargs):
-        client = FakeIsolatedClient(**kwargs)
+        client = WakeClient(**kwargs)
         clients.append(client)
         return client
 
@@ -1468,19 +1630,494 @@ async def test_idle_wake_reloads_durable_config_changed_by_another_replica(
 
     monkeypatch.setattr(feature, "_load_host_config", load_host_config)
     await feature.initialize()
-    assert clients[0].kwargs["config"] == {"api_token": "old-token"}
+    original_tool, = feature.get_tools()
+    assert clients[0].kwargs["config"] == {"setting": old_value}
     feature._last_used_monotonic -= 7200
     assert await feature._retire_idle_generation(
         expected_activity_generation=feature._activity_generation,
         expected_last_used=feature._last_used_monotonic,
     )
 
-    durable_config["api_token"] = "new-token"
-    assert (await feature.call_isolated_tool("ping", {"message": "wake"}))["success"]
+    durable_config["setting"] = new_value
+    if retry:
+        assert not (await feature.call_isolated_tool('ping', {'message': 'retry'}))['success']
+        assert feature._idle_retired
+    with pytest.raises(ResourceConflict, match='Isolated tool registration changed'):
+        await original_tool.execute(message='stale approval')
 
-    assert len(clients) == 2
-    assert clients[1].kwargs["config"] == {"api_token": "new-token"}
+    assert len(clients) == (3 if retry else 2)
+    applied = clients[-1].kwargs["config"]["setting"]
+    assert type(applied) is type(new_value) and applied == new_value
+    current_tool, = feature.get_tools()
+    assert current_tool is not original_tool
+    assert clients[-1].calls == []
+    assert (await current_tool.execute(message='fresh approval'))['success']
     await feature.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', [
+    'none', 'venv', 'implementation', 'launcher-import', 'unverified', 'broken-entry',
+    'foreign-interpreter', 'local-trampoline', 'foreign-trampoline', 'record-loop', 'blank-record',
+    'invalid-csv', 'entry-syntax',
+])
+async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path, change):
+    from csv import field_size_limit
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / 'agent' / 'kestrel_prime.db')
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    monkeypatch.delenv('KESTREL_FEATURE_TESTFEATURE_BIN', raising=False)
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
+
+    async def provision():
+        venv = feature._venv_path
+        executable = isolated_runtime._console_script_path(venv, 'test_service')
+        if not executable.exists():
+            launcher, site_packages = _write_console_service(venv, verified=change != 'unverified')
+            if change in ('broken-entry', 'entry-syntax'):
+                entry_file = site_packages / 'test_pkg-0.1.0.dist-info' / 'entry_points.txt'
+                entry = 'test_service = [invalid]' if change == 'broken-entry' else 'unparseable'
+                entry_file.write_text(f'[console_scripts]\n{entry}\n')
+            elif change == 'record-loop':
+                asset = site_packages / 'loop'
+                try:
+                    asset.symlink_to(asset.name)
+                except OSError as exc:
+                    if os.name == 'nt' and exc.winerror == 1314:
+                        pytest.skip('Creating a symlink requires Windows developer mode')
+                    raise
+                record = site_packages / 'test_pkg-0.1.0.dist-info' / 'RECORD'
+                with record.open('a') as stream:
+                    stream.write('loop,,\n')
+            elif change in ('blank-record', 'invalid-csv'):
+                record = site_packages / 'test_pkg-0.1.0.dist-info' / 'RECORD'
+                with record.open('a') as stream:
+                    row = '' if change == 'blank-record' else 'x' * (field_size_limit() + 1) + ',,'
+                    stream.write(row + '\n')
+            elif change == 'foreign-interpreter':
+                launcher.write_text('#!/usr/bin/env python\nfrom test_pkg import main\nmain()\n')
+            elif change in ('local-trampoline', 'foreign-trampoline'):
+                interpreter = isolated_runtime._venv_python(venv)
+                if change == 'foreign-trampoline':
+                    interpreter = tmp_path / 'other' / 'python'
+                launcher.write_text(
+                    f"#!/bin/sh\n'''exec' '{interpreter}' \"$0\" \"$@\"\n' '''\n"
+                    'from test_pkg import main\nmain()\n')
+        feature._last_cache_hit = True
+
+    monkeypatch.setattr(feature, '_ensure_venv_without_blocking_event_loop', provision)
+    await feature.initialize()
+    try:
+        original, = feature.get_tools()
+        feature._last_used_monotonic -= 7200
+        retired = await feature._retire_idle_generation(
+            expected_activity_generation=feature._activity_generation,
+            expected_last_used=feature._last_used_monotonic,
+        )
+        if change in ('unverified', 'broken-entry', 'foreign-interpreter', 'foreign-trampoline',
+                      'record-loop', 'blank-record', 'invalid-csv', 'entry-syntax'):
+            assert not retired
+            assert (await original.execute(message='resident'))['success']
+            assert feature.get_tools() == [original]
+            return
+        assert retired
+        if change == 'venv':
+            feature._venv_path.rename(tmp_path / 'retired-venv')
+            await provision()
+        elif change == 'implementation':
+            source, = feature._venv_path.glob('**/site-packages/test_pkg.py')
+            source.write_text('def main():\n    return 2\n')
+        elif change == 'launcher-import':
+            launcher = isolated_runtime._console_script_path(feature._venv_path, 'test_service')
+            launcher.with_name('test_pkg.py').write_text('def main():\n    return 3\n')
+        await feature._wake_idle_runtime()
+        current, = feature.get_tools()
+        assert (current is original) is (change in ('none', 'local-trampoline'))
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', [
+    'none', 'namespace', 'source', 'delegate', 'dependency', 'missing',
+    'editable', 'malformed', 'metadata-missing', 'system-site', 'startup-path',
+    'local-helper', 'bytecode', 'bytecode-timestamp', 'environment', 'base-python',
+    'prepare-retry', 'reclaim', 'reclaim-changed',
+])
+async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_path, change):
+    import py_compile
+
+    from kestrel_sdk.resources import ResourceConflict
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / 'agent' / 'kestrel_prime.db')
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    monkeypatch.delenv('KESTREL_FEATURE_TESTFEATURE_BIN', raising=False)
+    if change == 'environment':
+        monkeypatch.setenv('TZ', 'UTC')
+    runtime = replace(_idle_test_runtime(), service='test_pkg.service:main')
+    feature = ProxyFeature(agent, runtime, client_factory=FakeIsolatedClient)
+    delegate = ('from test_dependency import VALUE\nfrom local_helper import ADJUSTMENT\n'
+                '\ndef main():\n    return VALUE + ADJUSTMENT\n')
+    fail_preparation = False
+    base_stdlib = None
+
+    async def provision():
+        nonlocal base_stdlib
+        if fail_preparation:
+            raise IsolatedRuntimePreparationError('transient provisioning failure')
+        venv = feature._venv_path
+        python = isolated_runtime._venv_python(venv)
+        exists = python.exists()
+        if not exists:
+            _, site_packages, base_stdlib = _write_revision_test_venv(venv)
+            source = site_packages / 'test_pkg' / 'service.py'
+            source.parent.mkdir(parents=True)
+            package_record = ''
+            if change != 'namespace':
+                source.with_name('__init__.py').touch()
+                package_record = 'test_pkg/__init__.py,,\n'
+            source.write_text('from .handler import main\n')
+            source.with_name('handler.py').write_text(delegate)
+            helper = site_packages / 'local_helper.py'
+            if change == 'bytecode-timestamp':
+                helper.write_text('ADJUSTMENT = 1\n')
+                previous = helper.stat()
+                py_compile.compile(str(helper), doraise=True,
+                    invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+                helper.write_text('ADJUSTMENT = 0\n')
+                os.utime(helper, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+            else:
+                helper.write_text('ADJUSTMENT = 0\n')
+            dependency = site_packages / 'test_dependency-0.1.0.dist-info'
+            dependency.mkdir()
+            (site_packages / 'test_dependency.py').write_text('VALUE = 1\n')
+            (dependency / 'METADATA').write_text('Name: test-dependency\nVersion: 0.1.0\n')
+            (dependency / 'RECORD').write_text('test_dependency.py,,\n'
+                'test_dependency-0.1.0.dist-info/METADATA,,\ntest_dependency-0.1.0.dist-info/RECORD,,\n')
+            metadata = site_packages / 'test_pkg-0.1.0.dist-info'
+            metadata.mkdir()
+            (metadata / 'METADATA').write_text('Name: test-pkg\nVersion: 0.1.0\n')
+            (metadata / 'RECORD').write_text(
+                f'{package_record}test_pkg/service.py,,\ntest_pkg/handler.py,,\n'
+                'test_pkg-0.1.0.dist-info/METADATA,,\ntest_pkg-0.1.0.dist-info/RECORD,,\n'
+            )
+        feature._last_cache_hit = exists
+
+    monkeypatch.setattr(feature, '_ensure_venv_without_blocking_event_loop', provision)
+    await feature.initialize()
+    try:
+        original, = feature.get_tools()
+        feature._last_used_monotonic -= 7200
+        assert await feature._retire_idle_generation(
+            expected_activity_generation=feature._activity_generation,
+            expected_last_used=feature._last_used_monotonic,
+        )
+        if change == 'prepare-retry':
+            fail_preparation = True
+            with pytest.raises(IsolatedRuntimePreparationError, match='could not be prepared after idle retirement'):
+                await feature._wake_idle_runtime()
+            fail_preparation = False
+            assert (await original.execute(message='retry'))['success']
+            assert feature.get_tools() == [original]
+            return
+        if change in ('reclaim', 'reclaim-changed'):
+            await feature.reclaim_idle_workspace()
+            if change == 'reclaim-changed':
+                delegate = 'def main():\n    return 2\n'
+                with pytest.raises(ResourceConflict, match='Isolated tool registration changed'):
+                    await original.execute(message='pending tool')
+                assert feature._client.calls == []
+            else:
+                assert (await original.execute(message='pending tool'))['success']
+                assert feature.get_tools() == [original]
+                assert feature._client.calls == [('ping', {'message': 'pending tool'})]
+            return
+        source, = feature._venv_path.glob('**/site-packages/test_pkg/service.py')
+        site_packages = source.parent.parent
+        dependency = site_packages / 'test_dependency-0.1.0.dist-info'
+        if change == 'source':
+            source.write_text('def main():\n    return 200\n')
+        elif change == 'delegate':
+            source.with_name('handler.py').write_text('def main():\n    return 300\n')
+        elif change == 'dependency':
+            source.parent.parent.joinpath('test_dependency.py').write_text('VALUE = 2\n')
+        elif change == 'system-site':
+            (feature._venv_path / 'pyvenv.cfg').write_text('include-system-site-packages = true\n')
+        elif change == 'startup-path':
+            (site_packages / 'external.pth').write_text(f'{tmp_path / "external"}\n')
+        elif change == 'local-helper':
+            (site_packages / 'local_helper.py').write_text('ADJUSTMENT = 1\n')
+        elif change == 'bytecode':
+            helper = site_packages / 'local_helper.py'
+            helper.write_text('ADJUSTMENT = 1\n')
+            py_compile.compile(str(helper), doraise=True,
+                invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+            helper.write_text('ADJUSTMENT = 0\n')
+        elif change == 'bytecode-timestamp':
+            helper = site_packages / 'local_helper.py'
+            previous = helper.stat()
+            os.utime(helper, ns=(previous.st_atime_ns, previous.st_mtime_ns + 2_000_000_000))
+        elif change == 'environment':
+            assert feature._client is None
+            monkeypatch.setenv('TZ', 'America/Denver')
+        elif change == 'base-python':
+            (base_stdlib / 'runtime_helper.py').write_text('VALUE = 2\n')
+        elif change == 'editable':
+            (dependency / 'direct_url.json').write_text('{"url":"file:///editable", "dir_info":{"editable":true}}')
+        elif change == 'malformed':
+            (dependency / 'RECORD').write_bytes(b'\xff')
+        elif change == 'metadata-missing':
+            (dependency / 'METADATA').write_text('Version: 0.1.0\n')
+        elif change == 'missing':
+            source.unlink()
+        await feature._wake_idle_runtime()
+        if change == 'environment':
+            assert feature._client.kwargs['env']['TZ'] == 'America/Denver'
+        current, = feature.get_tools()
+        assert (current is original) is (change in ('none', 'namespace'))
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['added', 'event-failure', 'order', 'replaced', 'manual-subset'])
+async def test_idle_catalog_change_respects_the_original_mount(
+    native_tool_effect_agent, monkeypatch, tmp_path, change,
+):
+    from kestrel_sdk.tools.base import ToolCategory, ToolSchema
+    from kestrel_sovereign.auth import CallerContext, caller_context_scope
+    from tests.utils.native_tool_effects import drive_native
+
+    agent = await native_tool_effect_agent(did=_TEST_AGENT_DID)
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    binary, _ = _write_console_service(tmp_path / 'bin-env')
+    monkeypatch.setenv('KESTREL_FEATURE_TESTFEATURE_BIN', str(binary))
+    agent.MAX_DIRECT_TOOLS = 2
+    unrelated = SimpleNamespace(name='unrelated',
+        schema=ToolSchema('unrelated', 'Unrelated mount', ToolCategory.UTILITY), execute=AsyncMock())
+    agent.register_dynamic_tools('unrelated-owner', [unrelated])
+    clients = []
+
+    class ExpandedClient(FakeIsolatedClient):
+        async def list_tools(self):
+            tools = await super().list_tools()
+            if change in ('order', 'manual-subset') or self is not clients[0]:
+                tools.append({**tools[0], 'name': 'added'})
+            if change == 'order' and self is not clients[0]:
+                tools.reverse()
+            if change == 'replaced' and self is not clients[0]:
+                tools[0]['description'] = 'Changed mounted tool'
+            return tools
+
+        def on_event(self, handler):
+            if change == 'event-failure' and self is not clients[0]:
+                raise RuntimeError('Event registration failed')
+            super().on_event(handler)
+
+    def create_client(**kwargs):
+        client = ExpandedClient(**kwargs)
+        clients.append(client)
+        return client
+
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=create_client)
+    agent.features[feature.name] = feature
+    await feature.initialize()
+    try:
+        bindings = []
+        def remember_binding(_, binding):
+            bindings.append(binding)
+
+        if change == 'added':
+            register = agent.register_dynamic_tools
+
+            def register_for_promotion(owner, tools, **kwargs):
+                return register(owner, tools, on_registered=remember_binding, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(agent, 'register_dynamic_tools', register_for_promotion)
+                agent._promote_feature_tools(feature)
+        else:
+            published = feature.get_tools()
+            selected = published[:1] if change == 'manual-subset' else published
+            agent.register_dynamic_tools(feature.tool_name, selected, feature=feature, pin=True,
+                on_registered=remember_binding)
+        original = bindings[0]
+        feature._last_used_monotonic -= 7200
+        assert await feature._retire_idle_generation(
+            expected_activity_generation=feature._activity_generation,
+            expected_last_used=feature._last_used_monotonic,
+        )
+        if change == 'event-failure':
+            result = await feature.call_isolated_tool('ping', {'message': 'wake'})
+            assert result['success'] is False
+            assert original.is_current
+            assert agent._direct_tools['unrelated'] is unrelated
+            assert 'added' not in agent._direct_tools
+            assert feature.get_tools() == [original.tool]
+        else:
+            with caller_context_scope(CallerContext.sovereign()):
+                result = await drive_native(agent, lambda: original.invoke({'message': 'wake'},
+                    session_id='isolated-wake-session', operation_id='isolated-wake-operation'))
+            if change in ('added', 'order', 'manual-subset'):
+                assert result['success'] is True
+                assert original.is_current
+                assert clients[-1].calls == [('ping', {'message': 'wake'})]
+                if change == 'added':
+                    assert set(agent._direct_tools) == {'ping', 'added'}
+                if change == 'manual-subset':
+                    assert {tool.name for tool in feature.get_tools()} == {'ping', 'added'}
+                    assert set(agent._direct_tools) == {'unrelated', 'ping'}
+                return
+            assert result['success'] is False
+            assert 'registration changed' in result['error'] or 'registration expired' in result['error']
+            assert not original.is_current
+            assert agent._direct_tools['ping'] is not original.tool
+        assert clients[-1].calls == []
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('lane', ['named', 'a2a'])
+async def test_catalog_selection_is_revalidated_after_isolated_traffic_wait(
+    native_tool_effect_agent, monkeypatch, tmp_path, lane,
+):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.a2a.scope import NativeRecipientScope
+    from kestrel_sovereign.auth import CallerContext, caller_context_scope
+    from tests.utils.native_a2a import manager_for
+    from tests.utils.native_tool_effects import drive_native
+
+    agent = await native_tool_effect_agent(did=_TEST_AGENT_DID)
+    _configure_idle_lifecycle(agent, tmp_path)
+    monkeypatch.setenv('KESTREL_FEATURE_TESTFEATURE_BIN', '/bin/test-service')
+    client = FakeIsolatedClient()
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=lambda **_kwargs: client)
+    agent.features[feature.name] = feature
+    await feature.initialize()
+    manager = None
+    running = None
+    try:
+        if lane == 'a2a':
+            manager = manager_for(agent.tool_effect_store.backend,
+                NativeRecipientScope(agent.did), owns_backend=False)
+            await manager.initialize()
+            manager.register_provider(feature.name, feature.get_agent_skills(), feature)
+
+        entered = asyncio.Event()
+        call = feature.call_isolated_tool
+
+        async def observe(*args, **kwargs):
+            entered.set()
+            return await call(*args, **kwargs)
+
+        monkeypatch.setattr(feature, 'call_isolated_tool', observe)
+        await feature._close_traffic_gate()
+
+        async def invoke():
+            if manager is not None:
+                return await manager.execute_skill(feature.name, 'ping', {'message': 'pending'})
+            return await agent.execute_named_tool('ping', {'message': 'pending'},
+                session_id='isolated-catalog-session', operation_id='isolated-catalog-operation')
+
+        with caller_context_scope(CallerContext.sovereign()):
+            running = asyncio.create_task(drive_native(agent, invoke))
+            await asyncio.wait_for(entered.wait(), 3)
+            agent.features.pop(feature.name)
+            await feature._reopen_traffic_gate()
+            try:
+                await asyncio.wait_for(running, 3)
+            except ResourceConflict:
+                pass
+        assert client.calls == []
+    finally:
+        if running is not None and not running.done():
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+        if manager is not None:
+            await manager.close()
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('update', ['reload', 'live-apply', 'empty-reload'])
+@pytest.mark.parametrize('alias', [False, True])
+async def test_isolated_catalog_update_republishes_promoted_mount(
+    native_tool_effect_agent, monkeypatch, tmp_path, update, alias,
+):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sdk.tools.base import ToolCategory, ToolSchema
+
+    agent = await native_tool_effect_agent(did=_TEST_AGENT_DID)
+    _configure_idle_lifecycle(agent, tmp_path)
+    monkeypatch.setenv('KESTREL_FEATURE_TESTFEATURE_BIN', '/bin/test-service')
+    clients = []
+    changed = False
+
+    class ReloadClient(FakeIsolatedClient):
+        async def list_tools(self):
+            tools = await super().list_tools()
+            if changed:
+                if update == 'empty-reload':
+                    return []
+                tools[0]['description'] = 'Updated isolated tool'
+            return tools
+
+    def create_client(**kwargs):
+        client = ReloadClient(**kwargs)
+        clients.append(client)
+        return client
+
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=create_client)
+    agent.features[feature.name] = feature
+    await feature.initialize()
+    try:
+        original, = feature.get_tools()
+        unrelated = SimpleNamespace(name='ping',
+            schema=ToolSchema('ping', 'Unrelated mount', ToolCategory.UTILITY), execute=AsyncMock())
+        bindings = []
+        owner = 'alias-owner' if alias else feature.tool_name
+        agent.register_dynamic_tools(owner, [original, unrelated], pin=True,
+            feature=None if alias else feature,
+            on_registered=lambda _, binding: bindings.append(binding))
+        original_binding, unrelated_binding = bindings
+        assert agent._direct_tools['ping'] is original
+        permission = agent._security_feature_name_for_tool('ping')
+
+        changed = True
+        if update in ('reload', 'empty-reload'):
+            await feature.reload()
+        else:
+            async with feature._reload_lock:
+                await feature._close_traffic_gate()
+                try:
+                    await feature._refresh_published_client_inventory()
+                finally:
+                    await feature._reopen_traffic_gate()
+        assert not original_binding.is_current
+        assert unrelated_binding.is_current
+        assert agent._direct_tools[unrelated_binding.name] is unrelated
+        if update == 'empty-reload':
+            assert feature.get_tools() == []
+            assert 'ping' not in agent._direct_tools
+            assert 'ping' not in {entry['function']['name'] for entry in agent._direct_tool_defs}
+            return
+        current, = feature.get_tools()
+        assert current is not original
+        assert agent._direct_tools['ping'] is current
+        assert owner in agent._pinned_features
+        assert agent._security_feature_name_for_tool('ping') == permission
+        advertised, = [entry['function'] for entry in agent._direct_tool_defs
+                       if entry['function']['name'] == 'ping']
+        assert advertised['description'] == 'Updated isolated tool'
+        with pytest.raises(ResourceConflict, match='Isolated tool registration changed'):
+            await original.execute(message='old approval')
+        assert (await current.execute(message='fresh approval'))['success']
+        assert clients[-1].calls == [('ping', {'message': 'fresh approval'})]
+    finally:
+        await feature.shutdown()
 
 
 @pytest.mark.asyncio
@@ -1493,7 +2130,7 @@ async def test_idle_disk_telemetry_never_holds_reload_lock(monkeypatch, tmp_path
         idle_timeout_seconds=3600,
         telemetry_observer=lambda _snapshot: None,
     )
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     await feature.initialize()
     refresh_started = asyncio.Event()
@@ -1535,7 +2172,7 @@ async def test_slow_observer_coalesces_idle_cleanup_snapshot(monkeypatch, tmp_pa
         telemetry_observer=observe,
     )
     monkeypatch.setattr(isolated_runtime, "_TELEMETRY_OBSERVER_TIMEOUT", 0.01)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     await feature.initialize()
     await asyncio.wait_for(running_started.wait(), timeout=1)
@@ -1609,7 +2246,7 @@ async def test_saturated_observer_executor_retries_forced_idle_snapshot(
         idle_timeout_seconds=3600,
         telemetry_observer=snapshots.append,
     )
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     await feature.initialize()
     for _ in range(200):
@@ -1665,7 +2302,7 @@ async def test_forced_idle_snapshot_retries_after_builder_failure(monkeypatch, t
     )
     monkeypatch.setattr(isolated_runtime, "_TELEMETRY_RETRY_BASE_SECONDS", 0.01)
     monkeypatch.setattr(isolated_runtime, "_TELEMETRY_RETRY_MAX_SECONDS", 0.02)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     await feature.initialize()
     for _ in range(100):
@@ -1865,7 +2502,7 @@ async def test_inflight_sync_emit_coalesces_idle_cleanup_snapshot(monkeypatch, t
         idle_timeout_seconds=3600,
         telemetry_observer=snapshots.append,
     )
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     await feature.initialize()
     for _ in range(100):
@@ -2210,7 +2847,7 @@ async def test_queued_observer_future_becomes_terminal_at_delivery_deadline(
         idle_timeout_seconds=3600,
         telemetry_observer=snapshots.append,
     )
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     await feature.initialize()
     for _ in range(300):
@@ -2294,7 +2931,7 @@ async def test_idle_workspace_reclaim_serializes_racing_wake(monkeypatch, tmp_pa
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     clients = []
 
     def client_factory(**kwargs):
@@ -2358,7 +2995,7 @@ async def test_cancelled_idle_reclaim_keeps_wake_serialized(monkeypatch, tmp_pat
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     await feature.initialize()
     runtime_dir = feature._feature_runtime_dir()
@@ -2404,7 +3041,7 @@ async def test_failed_final_reclaim_rmdir_republishes_durable_repair_intent(
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     await feature.initialize()
     runtime_dir = feature._feature_runtime_dir()
@@ -2546,7 +3183,7 @@ async def test_failed_idle_reclaim_preserves_durable_reprovision_intent(
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     runtime = InstalledFeatureRuntime(
         class_name="TestFeature",
         entry_point="test_pkg.feature:TestFeature",
@@ -2631,7 +3268,7 @@ async def test_reclaim_fences_coalesced_disk_refresh_and_preserves_bin_accountin
         idle_timeout_seconds=3600,
         telemetry_observer=snapshots.append,
     )
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     await feature.initialize()
     for _ in range(100):
@@ -2693,7 +3330,7 @@ async def test_caller_cancellation_during_idle_wake_does_not_seal_feature(
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     agent.features = {}
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     clients = []
 
     def client_factory(**kwargs):
@@ -2747,7 +3384,7 @@ async def test_monitor_ordering_never_closes_gate_over_admitted_work(
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     agent.features = {}
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=BlockingClient)
     await feature.initialize()
     feature._last_used_monotonic -= 7200
@@ -2776,7 +3413,7 @@ async def test_first_inbound_event_fences_idle_retirement_before_detached_route(
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     client = FakeIsolatedClient()
     feature = ProxyFeature(
         agent,
@@ -2829,7 +3466,7 @@ async def test_idle_retirement_refuses_registered_inbound_channel(
     )
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     client = TelegramChannelClient()
     feature = ProxyFeature(
         agent, _idle_test_runtime(), client_factory=lambda **_kwargs: client
@@ -2853,7 +3490,7 @@ async def test_idle_monitor_retries_after_one_retirement_error(monkeypatch, tmp_
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     agent.features = {}
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=0.01)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     await feature.initialize()
     survived = asyncio.Event()
@@ -2886,7 +3523,7 @@ async def test_replacement_publication_rearms_monitor_after_baseexception(
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=0.01)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     original_retire = feature._retire_idle_generation
 
@@ -3195,7 +3832,7 @@ async def test_idle_supervisor_waits_for_wake_event_instead_of_polling(
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     await feature.initialize()
     feature._last_used_monotonic -= 7200
@@ -3301,7 +3938,7 @@ async def test_refused_idle_monitor_has_bounded_retry_rate(monkeypatch, tmp_path
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     agent.features = {}
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=0.01)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     attempts = 0
 
@@ -3334,7 +3971,7 @@ async def test_idle_monitor_uses_agent_background_task_registry(monkeypatch, tmp
 
     agent._track_background_task = track
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
 
     await feature.initialize()
@@ -3354,7 +3991,7 @@ async def test_incomplete_advertised_channel_remains_resident(monkeypatch, tmp_p
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     client = InboundOnlyClient()
     feature = ProxyFeature(
         agent, _idle_test_runtime(), client_factory=lambda **_kwargs: client
@@ -3384,7 +4021,7 @@ async def test_unproven_legacy_inbound_producer_fails_resident_before_first_even
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     client = MetadataPoorProducer()
     feature = ProxyFeature(
         agent, _idle_test_runtime(), client_factory=lambda **_kwargs: client
@@ -3418,7 +4055,7 @@ async def test_named_idle_override_explicitly_allows_ambiguous_utility_feature(
         tmp_path,
         idle_timeouts={"TestFeature": 3600},
     )
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     client = MetadataPoorUtility()
     feature = ProxyFeature(
         agent, _idle_test_runtime(), client_factory=lambda **_kwargs: client
@@ -3451,7 +4088,7 @@ async def test_named_idle_override_cannot_retire_declared_inbound_producer(
         tmp_path,
         idle_timeouts={"TestFeature": 3600},
     )
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     client = DeclaredProducer()
     feature = ProxyFeature(
         agent, _idle_test_runtime(), client_factory=lambda **_kwargs: client
@@ -3482,7 +4119,7 @@ async def test_observed_legacy_inbound_producer_latches_resident(monkeypatch, tm
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     client = MetadataPoorProducer()
     feature = ProxyFeature(
         agent, _idle_test_runtime(), client_factory=lambda **_kwargs: client
@@ -3770,7 +4407,7 @@ async def test_cancelled_rate_limited_observer_retries_coalesced_idle_snapshot(
     monkeypatch.setattr(isolated_runtime, "_TELEMETRY_OBSERVER_TIMEOUT", 0.01)
     monkeypatch.setattr(isolated_runtime, "_TELEMETRY_RETRY_BASE_SECONDS", 0.01)
     monkeypatch.setattr(isolated_runtime, "_TELEMETRY_RETRY_MAX_SECONDS", 0.02)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     await feature.initialize()
     for _ in range(100):
@@ -3871,7 +4508,7 @@ async def test_disk_refresh_failure_still_emits_forced_idle_snapshot(
         idle_timeout_seconds=3600,
         telemetry_observer=snapshots.append,
     )
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     await feature.initialize()
     for _ in range(100):
@@ -14598,6 +15235,42 @@ async def test_live_apply_republishes_config_dependent_tool_and_channel_inventor
 
 
 @pytest.mark.asyncio
+async def test_live_apply_starts_idle_monitor_when_last_unverified_tool_disappears(monkeypatch, tmp_path):
+    class InventoryClient(FakeIsolatedClient):
+        supports_config_transition = True
+        expose_tools = True
+
+        async def list_tools(self):
+            return await super().list_tools() if self.expose_tools else []
+
+        async def prepare_config_transition(self, config):
+            self.expose_tools = config['expose_tools']
+            return ConfigTransitionResult.applied()
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / 'agent' / 'kestrel_prime.db')
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    binary, _ = _write_console_service(tmp_path / 'bin-env', verified=False)
+    monkeypatch.setenv('KESTREL_FEATURE_TESTFEATURE_BIN', str(binary))
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=InventoryClient)
+    try:
+        await feature.persist_config({'expose_tools': True})
+        await feature.initialize()
+        client = feature._client
+        assert feature.get_tools()
+        assert feature._idle_monitor_task is None
+
+        await feature.set_config({'expose_tools': False})
+
+        assert feature._client is client
+        assert feature.get_tools() == []
+        assert feature._idle_monitor_task is not None
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_persistent_transition_requires_compare_and_swap_before_hook(monkeypatch, tmp_path):
     """An upsert-only storage surface fails before an SDK hook can run."""
 
@@ -22069,6 +22742,175 @@ async def test_health_parent_cancellation_payload_wins_same_turn_as_child(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('scenario', [
+    'changed', 'previously-unverified', 'displaced-channel', 'inventory-retry',
+    'inventory-retry-config', 'start-retry-config',
+])
+async def test_health_restart_refreshes_tools_and_revision_before_reopening(monkeypatch, tmp_path, scenario):
+    from kestrel_sdk.resources import ResourceConflict
+    from tests.utils.async_waits import wait_until
+
+    unstable = asyncio.Event()
+    failed_restart = asyncio.Event()
+    stopped_generations = []
+    retry_inventory = scenario in ('inventory-retry', 'inventory-retry-config')
+    retry_start = scenario == 'start-retry-config'
+
+    class RestartClient(FakeIsolatedClient):
+        starts = 0
+
+        async def start(self):
+            self.starts += 1
+            await super().start()
+            if retry_start and self.starts == 2:
+                failed_restart.set()
+                raise ConnectionError('One failed isolated start')
+
+        async def health(self):
+            if unstable.is_set():
+                unstable.clear()
+                return False
+            return True
+
+        async def stop(self):
+            stopped_generations.append(self.starts)
+            await super().stop()
+
+        async def list_tools(self):
+            if retry_inventory and self.starts == 2:
+                failed_restart.set()
+                raise ConnectionError('One unavailable tool inventory')
+            tools = await super().list_tools()
+            if self.starts > 1:
+                tools[0]['description'] = 'Replacement tool'
+            return tools
+
+        @property
+        def capabilities(self):
+            if scenario == 'displaced-channel':
+                return {'channel': {'channel_type': 'telegram', 'send_tool': 'ping'}}
+            return super().capabilities
+
+    channels = FakeChannelFeature()
+    agent = Mock(did=_TEST_AGENT_DID, features={'ChannelFeature': channels})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / 'agent' / 'kestrel_prime.db')
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    executable, site_packages = _write_console_service(tmp_path / 'bin-env')
+    monkeypatch.setenv('KESTREL_FEATURE_TESTFEATURE_BIN', str(executable))
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=RestartClient)
+    try:
+        with monkeypatch.context() as patch:
+            if scenario == 'previously-unverified':
+                patch.setattr(feature, '_capture_tool_catalog_context', Mock(return_value=None))
+            await feature.initialize()
+        original, = feature.get_tools()
+        context = feature._published_catalog_context
+        if scenario == 'previously-unverified':
+            assert context is None
+        else:
+            assert context is not None
+        if scenario == 'displaced-channel':
+            assert channels.registry.get('telegram') is feature._channel_adapter
+            owner = SimpleNamespace(channel_type='telegram')
+            channels.registry.register(owner)
+        (site_packages / 'test_pkg.py').write_text('def main():\n    return 2\n')
+        unstable.set()
+        if retry_inventory or retry_start:
+            await asyncio.wait_for(failed_restart.wait(), timeout=5)
+            assert feature._traffic_gate.closed
+        if scenario in ('inventory-retry-config', 'start-retry-config'):
+            previous = feature._client
+            generation = feature._reload_gen
+            await feature.set_config(await feature.get_config())
+            assert feature._client is previous
+            assert feature._reload_gen > generation
+            assert feature._traffic_gate.closed
+            await feature._finalize_external_ingress_transition(None)
+            assert feature._traffic_gate.closed
+        await wait_until(lambda: feature._health_restart_count == 1 and not feature._traffic_gate.closed,
+                         timeout=10, message='Health restart did not reopen traffic')
+
+        replacement, = feature.get_tools()
+        assert replacement is not original
+        assert feature._published_catalog_context is not None
+        if context is not None:
+            assert feature._published_catalog_context.service_revision != context.service_revision
+        if scenario == 'displaced-channel':
+            assert channels.registry.get('telegram') is owner
+        if retry_inventory or retry_start:
+            assert stopped_generations == [1, 2]
+            assert feature._client.starts == 3
+        with pytest.raises(ResourceConflict, match='Isolated tool registration changed'):
+            await original.execute(message='stale')
+        assert (await replacement.execute(message='current'))['success']
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_health_restart_republishes_a2a_skill_and_command_inventory(
+    native_tool_effect_agent, monkeypatch, tmp_path,
+):
+    from kestrel_sovereign.a2a.scope import NativeRecipientScope
+    from tests.utils.async_waits import wait_until
+    from tests.utils.native_a2a import manager_for
+
+    unhealthy = asyncio.Event()
+
+    class ChangingClient(FakeIsolatedClient):
+        starts = 0
+
+        async def start(self):
+            self.starts += 1
+            await super().start()
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+        async def list_tools(self):
+            tools = await super().list_tools()
+            retained = {**tools[0], 'name': 'retained', 'command_prefix': '!retained'}
+            if self.starts > 1:
+                tools[0] = {**tools[0], 'name': 'fresh_ping', 'command_prefix': '!fresh'}
+            return [*tools, retained]
+
+    agent = await native_tool_effect_agent(did=_TEST_AGENT_DID)
+    manager = manager_for(agent.tool_effect_store.backend, NativeRecipientScope(agent.did), owns_backend=False)
+    await manager.initialize()
+    agent.task_manager = manager
+    agent._runtime_publication_ready.set()
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    monkeypatch.setenv('KESTREL_FEATURE_TESTFEATURE_BIN', _verified_test_service_bin(tmp_path))
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=ChangingClient)
+    agent.features[feature.name] = feature
+    try:
+        await feature.initialize()
+        agent._wire_feature_a2a(feature)
+        provider = manager._providers[feature.name]
+        assert manager.get_agent_for_skill('ping') == feature.name
+        assert manager.get_agent_for_command('!ping') == (feature.name, 'ping')
+        unhealthy.set()
+        await wait_until(lambda: feature._health_restart_count == 1 and not feature._traffic_gate.closed,
+                         timeout=6, message='Health restart did not publish the new inventory')
+
+        assert manager._providers[feature.name] is provider
+        assert manager.get_agent_for_skill('ping') is None
+        assert manager.get_agent_for_skill('fresh_ping') == feature.name
+        assert manager.get_agent_for_command('!ping') is None
+        assert manager.get_agent_for_command('!fresh') == (feature.name, 'fresh_ping')
+        assert {skill.id for skill in manager.get_provider_skills()[feature.name]} == {'fresh_ping', 'retained'}
+        assert set(manager.get_commands()) == {'!fresh', '!retained'}
+    finally:
+        await feature.shutdown()
+        agent.task_manager = None
+        await manager.close()
+
+
+@pytest.mark.asyncio
 async def test_supervisor_restarts_after_child_cancelled_health_probe(monkeypatch, tmp_path):
     """A child cancellation follows normal health recovery rather than terminal unwind."""
 
@@ -22135,6 +22977,7 @@ async def test_supervisor_restarts_after_child_cancelled_health_probe(monkeypatc
 @pytest.mark.asyncio
 async def test_supervisor_logs_neutral_health_and_restart_failures(monkeypatch, tmp_path, caplog):
     """Compatible facade failures never put tenant exception text in logs."""
+    from tests.utils.async_waits import wait_until
 
     health_attempted = asyncio.Event()
     restart_attempted = asyncio.Event()
@@ -22167,8 +23010,9 @@ async def test_supervisor_logs_neutral_health_and_restart_failures(monkeypatch, 
     try:
         await asyncio.wait_for(health_attempted.wait(), timeout=1)
         await asyncio.wait_for(restart_attempted.wait(), timeout=1)
+        await wait_until(lambda: "restart failed" in caplog.text,
+                         timeout=1, message='Supervisor did not log the settled restart failure')
         assert "health check failed" in caplog.text
-        assert "restart failed" in caplog.text
         assert secret not in caplog.text
     finally:
         feature._stopping = True

@@ -59,7 +59,16 @@ def is_hosted_send(proxy: Any, name: Any) -> bool:
     )
 
 
-def start_dispatch(proxy: Any, name: Any, arguments: Any, *, runtime_stack):
+def record_registration_refusal(proxy):
+    """Record a refusal from Core's own traffic admission check."""
+    admission = _active_dispatch.get()
+    if (admission is not None and admission.proxy is proxy
+            and admission.admission.task is asyncio.current_task()):
+        admission.tool_registration_refused = True
+
+
+def start_dispatch(proxy: Any, name: Any, arguments: Any, *, runtime_stack, selected_tool=None,
+                   validate_registration=None):
     """Snapshot and admit ONE original owner before publishing its task."""
     from kestrel_sovereign.features import isolated_runtime as runtime
     from kestrel_sovereign.features.scheduler.runner import (
@@ -108,7 +117,8 @@ def start_dispatch(proxy: Any, name: Any, arguments: Any, *, runtime_stack):
 
     async def execute():
         async def dispatch(_label, payload):
-            return await proxy._call_isolated_tool_owned("telegram_send", payload)
+            return await proxy._call_isolated_tool_owned("telegram_send", payload,
+                selected_tool=selected_tool, validate_registration=validate_registration)
 
         token = _active_dispatch.set(admission)
         try:
@@ -118,6 +128,9 @@ def start_dispatch(proxy: Any, name: Any, arguments: Any, *, runtime_stack):
             )
         finally:
             _active_dispatch.reset(token)
+        if (admission.tool_registration_refused and not admission.provider_rpc_started
+                and slot.outcome.status == runtime._HOST_INGRESS_GENERIC_FAILURE):
+            slot.outcome = runtime._HostIngressOutcome(runtime._HOST_INGRESS_REGISTRATION_CHANGED)
 
     if request is None:
         proxy._host_ingress_admissions.discard(admission)
@@ -228,7 +241,7 @@ def _binding_payload(proxy, selected, destination):
     }
 
 
-async def dispatch_admitted(proxy, arguments, context):
+async def dispatch_admitted(proxy, arguments, context, *, require_selected_registration=None):
     """Prepare and send inside the SAME existing traffic admission and owner."""
     from kestrel_sovereign.features import isolated_runtime as runtime
 
@@ -253,6 +266,8 @@ async def dispatch_admitted(proxy, arguments, context):
         async with authority as selected:
             try:
                 admission.require_work(proxy.agent)
+                if require_selected_registration is not None:
+                    require_selected_registration()
                 if type(selected) is not HostedTelegramOutbound:
                     raise TypeError("invalid hosted Telegram outbound authority")
                 payload = _binding_payload(proxy, selected, arguments["to"])
@@ -286,6 +301,8 @@ async def dispatch_admitted(proxy, arguments, context):
                         execution = get_current_scheduler_execution()
                         if execution is None or execution.id != context.invocation_id:
                             raise runtime.SchedulerExecutionContextUnavailable("scheduled hosted dispatch authority changed")
+                    if require_selected_registration is not None:
+                        require_selected_registration()
                     admission.provider_rpc_started = True
                     response = (
                         await client.call_tool("telegram_send", dict(arguments)) if context is None
@@ -317,6 +334,9 @@ async def dispatch_admitted(proxy, arguments, context):
             failure = final
     if failure is not None:
         result = None
+        if (admission is not None and admission.tool_registration_refused
+                and not admission.provider_rpc_started and failure.status == runtime._HOST_INGRESS_GENERIC_FAILURE):
+            failure = runtime._HostIngressOutcome(runtime._HOST_INGRESS_REGISTRATION_CHANGED)
     # Drop host/child/request-bearing references before detached projection.
     proxy = arguments = context = client = authority = factory = selected = payload = response = activated = admission = None
     if failure is not None:
