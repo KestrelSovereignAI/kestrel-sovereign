@@ -253,15 +253,17 @@ async def test_explicit_subagent_tool_can_share_a_catalog_name(canonical_subagen
     assert not witness.exists()
 
 
-@pytest.mark.parametrize('recreated', [False, True], ids=['concrete', 'recreated'])
-async def test_subagent_reuses_tool_after_its_cursor_advances(canonical_subagent, monkeypatch, recreated):
+@pytest.mark.parametrize('kind', ['concrete', 'recreated-shared', 'recreated-local'])
+async def test_subagent_reuses_tool_after_its_cursor_advances(canonical_subagent, monkeypatch, kind):
     from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
 
     _, feature, witness, model, _, _, invoke = canonical_subagent
     cursor = 0
     shared_state = {'cursor': 0}
+    pages = []
 
     def record_page(marker, page):
+        pages.append(page)
         with witness.open('a') as stream:
             stream.write(f'{marker} page {page}\n')
         return {'success': True, 'cursor': page}
@@ -284,13 +286,22 @@ async def test_subagent_reuses_tool_after_its_cursor_advances(canonical_subagent
             self.state['cursor'] += 1
             return record_page(marker, self.state['cursor'])
 
+    class LocalPageTool(PageTool):
+        def __init__(self):
+            self.cursor = 0
+
+        async def execute(self, *, marker):
+            self.cursor += 1
+            return record_page(marker, self.cursor)
+
     selected = PageTool()
-    monkeypatch.setattr(feature, 'get_tools',
-        lambda: [RecreatedPageTool(shared_state) if recreated else selected])
+    factory = {'concrete': lambda: selected, 'recreated-shared': lambda: RecreatedPageTool(shared_state),
+               'recreated-local': LocalPageTool}[kind]
+    monkeypatch.setattr(feature, 'get_tools', lambda: [factory()])
     finish = model.generate_with_messages
 
     async def next_page(**kwargs):
-        if (shared_state['cursor'] if recreated else cursor) == 1:
+        if pages == [1]:
             return LLMResponse(content=None, tool_calls=[ToolCall(id='native-leaf-next',
                 name=selected.name, arguments={'marker': 'next'})])
         return await finish(**kwargs)

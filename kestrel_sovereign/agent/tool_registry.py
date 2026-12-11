@@ -249,7 +249,7 @@ def _wrapper_method_fields(method, wrapper_classes, ancestors=frozenset()):
     return method.__code__, tuple(captures), method.__defaults__, method.__kwdefaults__
 
 
-def _wrapper_bindings(tool):
+def _wrapper_bindings(tool, *, include_execution_state=True):
     """Capture bound class and instance values of a recreated plain wrapper."""
     # A rebuilt wrapper can allocate its own lock without changing the
     # delegate that runs under that lock.
@@ -260,7 +260,7 @@ def _wrapper_bindings(tool):
 
     callables = {"execute", "func"}
     bindings = {name: freeze(value) for name, value in getattr(tool, "__dict__", {}).items()
-                if name not in callables}
+                if name not in callables and (include_execution_state or callable(value))}
 
     def method_binding(method, cls, name):
         if isinstance(method, FunctionType) and method.__qualname__ == f"{cls.__qualname__}.{name}":
@@ -275,15 +275,17 @@ def _wrapper_bindings(tool):
                 continue
             if isinstance(member, MemberDescriptorType):
                 try:
-                    bindings[depth, name] = freeze(member.__get__(tool, type(tool)))
+                    value = member.__get__(tool, type(tool))
                 except AttributeError:
                     continue
+                if include_execution_state or callable(value):
+                    bindings[depth, name] = freeze(value)
             elif isinstance(member, (staticmethod, classmethod)):
                 bindings[depth, name] = type(member), method_binding(member.__func__, cls, name)
             elif isinstance(member, property):
                 bindings[depth, name] = property, tuple(method_binding(method, cls, name)
                     for method in (member.fget, member.fset, member.fdel))
-            else:
+            elif include_execution_state or callable(member):
                 bindings[depth, name] = method_binding(member, cls, name)
     return bindings
 
@@ -344,12 +346,19 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalo
     concrete = published is tool or (published is not None and second is published)
     execution_contract = _tool_execution_contract(tool, concrete=concrete)
     wrapper_bindings = None if concrete else _wrapper_bindings(tool)
+    retained_bindings = None if concrete else _wrapper_bindings(tool, include_execution_state=False)
 
     def matches(candidate):
-        return (candidate is not None and candidate.name == name
-                and (not concrete or candidate is tool)
-                and _tool_execution_contract(candidate, concrete=concrete) == execution_contract
-                and (wrapper_bindings is None or wrapper_bindings == _wrapper_bindings(candidate)))
+        if (candidate is None or candidate.name != name or (concrete and candidate is not tool)
+                or _tool_execution_contract(candidate, concrete=concrete) != execution_contract):
+            return False
+        if concrete:
+            return True
+        if candidate is tool:
+            # Keep checking the retained wrapper's delegates and schema after
+            # it starts using its own state, such as a pagination cursor.
+            return _wrapper_bindings(candidate, include_execution_state=False) == retained_bindings
+        return _wrapper_bindings(candidate) == wrapper_bindings
 
     if confirm_catalog_selection and not matches(published):
         return None

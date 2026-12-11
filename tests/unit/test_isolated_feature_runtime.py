@@ -22742,7 +22742,9 @@ async def test_health_parent_cancellation_payload_wins_same_turn_as_child(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('scenario', ['changed', 'previously-unverified', 'displaced-channel', 'inventory-retry'])
+@pytest.mark.parametrize('scenario', [
+    'changed', 'previously-unverified', 'displaced-channel', 'inventory-retry', 'inventory-retry-config',
+])
 async def test_health_restart_refreshes_tools_and_revision_before_reopening(monkeypatch, tmp_path, scenario):
     from kestrel_sdk.resources import ResourceConflict
     from tests.utils.async_waits import wait_until
@@ -22750,6 +22752,7 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
     unstable = asyncio.Event()
     failed_inventory = asyncio.Event()
     stopped_generations = []
+    retry_inventory = scenario in ('inventory-retry', 'inventory-retry-config')
 
     class RestartClient(FakeIsolatedClient):
         starts = 0
@@ -22769,7 +22772,7 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
             await super().stop()
 
         async def list_tools(self):
-            if scenario == 'inventory-retry' and self.starts == 2:
+            if retry_inventory and self.starts == 2:
                 failed_inventory.set()
                 raise ConnectionError('One unavailable tool inventory')
             tools = await super().list_tools()
@@ -22785,6 +22788,7 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
 
     channels = FakeChannelFeature()
     agent = Mock(did=_TEST_AGENT_DID, features={'ChannelFeature': channels})
+    agent.storage = _CASStorage()
     agent.storage_path = str(tmp_path / 'agent' / 'kestrel_prime.db')
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
     executable, site_packages = _write_console_service(tmp_path / 'bin-env')
@@ -22807,8 +22811,15 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
             channels.registry.register(owner)
         (site_packages / 'test_pkg.py').write_text('def main():\n    return 2\n')
         unstable.set()
-        if scenario == 'inventory-retry':
+        if retry_inventory:
             await asyncio.wait_for(failed_inventory.wait(), timeout=5)
+            assert feature._traffic_gate.closed
+        if scenario == 'inventory-retry-config':
+            previous = feature._client
+            generation = feature._reload_gen
+            await feature.set_config(await feature.get_config())
+            assert feature._client is previous
+            assert feature._reload_gen > generation
             assert feature._traffic_gate.closed
         await wait_until(lambda: feature._health_restart_count == 1 and not feature._traffic_gate.closed,
                          timeout=10, message='Health restart did not reopen traffic')
@@ -22820,7 +22831,7 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
             assert feature._published_catalog_context.service_revision != context.service_revision
         if scenario == 'displaced-channel':
             assert channels.registry.get('telegram') is owner
-        if scenario == 'inventory-retry':
+        if retry_inventory:
             assert stopped_generations == [1, 2]
             assert feature._client.starts == 3
         with pytest.raises(ResourceConflict, match='Isolated tool registration changed'):

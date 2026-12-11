@@ -16007,7 +16007,7 @@ class ProxyFeature(Feature):
 
     async def _supervise(self) -> None:
         terminal_unwind = False
-        inventory_retry: tuple[Any, int] | None = None
+        inventory_retry: tuple[Any, List[AgentTool]] | None = None
         try:
             backoff = 1.0
             while not self._stopping:
@@ -16030,7 +16030,7 @@ class ProxyFeature(Feature):
                 gen = self._reload_gen
                 client = self._client
                 if inventory_retry is not None and (
-                    inventory_retry[0] is not client or inventory_retry[1] != gen
+                    inventory_retry[0] is not client or inventory_retry[1] is not self._tools
                 ):
                     inventory_retry = None
                 if inventory_retry is None:
@@ -16286,7 +16286,9 @@ class ProxyFeature(Feature):
                                 # child under the existing recovery fences. A
                                 # successful health probe cannot validate its
                                 # unpublished inventory in the meantime.
-                                inventory_retry = (client, gen)
+                                # A no-op config write can advance the reload
+                                # generation without publishing an inventory.
+                                inventory_retry = (client, self._tools)
                             backoff = min(backoff * 2, 30.0)
                     except asyncio.CancelledError:
                         # This must happen before the gate finalizer.  Without
