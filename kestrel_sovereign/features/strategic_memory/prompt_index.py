@@ -230,11 +230,17 @@ def decision_index_section(agent: Any) -> RenderedSection:
         path = getattr(strategic, "_strategy_path", None)
         return str(path) if path is not None else None
 
+    def source_failed(text: str) -> bool:
+        strategic = agent.get_feature("StrategicMemoryFeature")
+        return text.startswith("Decision index unavailable:") or bool(
+            getattr(strategic, "_strategy_unsaved_changes", False)
+        )
+
     return RenderedSection(
         name=DECISION_INDEX_SECTION,
         source=StrategicMemoryFeature.STRATEGY_FILENAME,
         render=render,
-        is_failure=lambda text: text.startswith("Decision index unavailable:"),
+        is_failure=source_failed,
         source_path=source_path,
         source_target=lambda: getattr(
             agent.get_feature("StrategicMemoryFeature"),

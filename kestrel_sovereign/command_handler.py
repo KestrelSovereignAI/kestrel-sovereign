@@ -547,7 +547,7 @@ class CommandHandler:
         from kestrel_sovereign.agent.doctrine_bundle import (
             DoctrineBundleError, PROP_BUNDLE_ANCHORED_PATHS,
             PROP_BUNDLE_FILES, PROP_BUNDLE_HASH, PROP_BUNDLE_INPUT_ROLES, compute_doctrine_bundle_for_receipt,
-            compute_ratifiable_doctrine_bundle, configured_bootstrap_names_for_reanchor,
+            compute_ratifiable_doctrine_bundle,
             intentionally_omitted_bootstrap_names_for_reanchor,
             rejected_bootstrap_names_for_reanchor,
             failed_rendered_bootstrap_names_for_reanchor,
@@ -570,10 +570,6 @@ class CommandHandler:
         if builder is None:
             return "🚨 Doctrine re-anchor refused: bootstrap context is unavailable."
         bootstrap_files = OrderedDict(builder._bootstrap_files)
-        try:
-            await require_canonical_soul_for_reanchor(self.agent, bootstrap_files)
-        except DoctrineBundleError as exc:
-            return f"🚨 Doctrine re-anchor refused: {exc}"
         node = await self.agent.storage.get_node(self.agent.agent_id)
         if node is None:
             return "🚨 Doctrine re-anchor refused: agent identity node is missing."
@@ -594,6 +590,7 @@ class CommandHandler:
             if len(parts) != 1:
                 return f"🚨 Doctrine re-anchor refused: current receipt could not be read: {exc}"
         try:
+            await require_canonical_soul_for_reanchor(self.agent, bootstrap_files)
             if not isinstance(node.properties.get(PROP_BUNDLE_FILES), list):
                 raise DoctrineBundleError(
                     "Existing doctrine anchor has no contributing file list; "
@@ -604,7 +601,6 @@ class CommandHandler:
                 bootstrap_files=bootstrap_files,
                 previously_anchored_files=node.properties.get(PROP_BUNDLE_FILES),
                 previous_input_roles=node.properties.get(PROP_BUNDLE_INPUT_ROLES),
-                configured_bootstrap_names=configured_bootstrap_names_for_reanchor(self.agent),
                 intentionally_omitted_bootstrap_names=intentionally_omitted_bootstrap_names_for_reanchor(self.agent),
                 rejected_bootstrap_names=rejected_bootstrap_names_for_reanchor(self.agent),
                 failed_rendered_bootstrap_names=failed_rendered_bootstrap_names_for_reanchor(self.agent),
@@ -721,7 +717,6 @@ class CommandHandler:
                 bootstrap_files=current_bootstrap,
                 previously_anchored_files=current_node.properties.get(PROP_BUNDLE_FILES),
                 previous_input_roles=current_node.properties.get(PROP_BUNDLE_INPUT_ROLES),
-                configured_bootstrap_names=configured_bootstrap_names_for_reanchor(self.agent),
                 intentionally_omitted_bootstrap_names=intentionally_omitted_bootstrap_names_for_reanchor(self.agent),
                 rejected_bootstrap_names=rejected_bootstrap_names_for_reanchor(self.agent),
                 failed_rendered_bootstrap_names=failed_rendered_bootstrap_names_for_reanchor(self.agent),

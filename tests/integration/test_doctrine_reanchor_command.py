@@ -23,6 +23,7 @@ from kestrel_sovereign.auth import CallerContext
 from kestrel_sovereign.command_handler import CommandHandler
 from kestrel_sovereign.execution_custody import ExecutionAuthorityError
 from kestrel_sovereign.features.bootstrap.loader import BootstrapLoader, RenderedSection
+from kestrel_sovereign.features.bootstrap.feature import BootstrapFeature
 from kestrel_sovereign.features.strategic_memory.prompt_index import decision_index_section
 from kestrel_sovereign.storage import AsyncStorage
 from kestrel_sovereign.storage.async_graph_store import GraphNode
@@ -919,6 +920,46 @@ async def test_reanchor_refuses_previously_anchored_bootstrap_after_failed_reloa
 
 
 @pytest.mark.asyncio
+async def test_reanchor_refuses_default_bootstrap_removed_only_from_live_order(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    (data_dir / "TOOLS.md").write_text("Normal boot tools\n")
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Bootstrap removal", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        builder = ContextBuilder(
+            storage=storage, agent_data_path=str(data_dir),
+            db=storage.db, agent_id=DID,
+        )
+        await builder.load_bootstrap_db_config()
+        agent.context_builder = builder
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root,
+            bootstrap_files=OrderedDict(builder._bootstrap_files),
+        )
+        assert "TOOLS.md" in builder._bootstrap_files
+        await BootstrapFeature(agent).bootstrap_remove("TOOLS.md")
+        assert "TOOLS.md" not in builder._bootstrap_files
+
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+
+        assert "Previously anchored bootstrap input did not load: TOOLS.md" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+        restarted = ContextBuilder(
+            storage=storage, agent_data_path=str(data_dir),
+            db=storage.db, agent_id=DID,
+        )
+        await restarted.load_bootstrap_db_config()
+        assert "TOOLS.md" in restarted._bootstrap_files
+
+
+@pytest.mark.asyncio
 async def test_reanchor_refuses_new_configured_bootstrap_that_failed_to_load(tmp_path):
     root = tmp_path / "checkout"
     _checkout(root)
@@ -1056,6 +1097,8 @@ async def test_reanchor_refuses_disk_seed_after_canonical_soul_read_failure(tmp_
             "!reanchor-doctrine", caller=CallerContext.sovereign(),
         )
         assert "Canonical SOUL resource could not be read" in preview
+        assert "Current receipt: drifted" in preview
+        assert "Literal candidate: unavailable" in preview
         assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
 
 
@@ -1096,6 +1139,8 @@ async def test_reanchor_refuses_session_only_soul_after_context_reload(tmp_path)
             "!reanchor-doctrine", caller=CallerContext.sovereign(),
         )
         assert "Loaded SOUL.md is not the canonical SOUL resource" in preview
+        assert "Current receipt: drifted" in preview
+        assert "Literal candidate: unavailable" in preview
         with pytest.raises(DoctrineBundleError, match="not the canonical SOUL"):
             await reanchor_doctrine_bundle(
                 agent, project_root=root,

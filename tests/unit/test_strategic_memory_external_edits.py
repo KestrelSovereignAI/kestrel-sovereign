@@ -19,6 +19,7 @@ import logging
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -27,6 +28,11 @@ from kestrel_sdk.tools.result import ToolResultStatus
 
 from kestrel_sovereign.features.strategic_memory import StrategicMemoryFeature
 from kestrel_sovereign.features.strategic_memory import feature as feature_module
+from kestrel_sovereign.features.bootstrap.loader import BootstrapLoader
+from kestrel_sovereign.features.strategic_memory.prompt_index import (
+    DECISION_INDEX_SECTION,
+    decision_index_section,
+)
 from kestrel_sovereign.features.strategic_memory.ledger import (
     BLOCKERS_KEY,
     LEDGER_FILENAME,
@@ -517,6 +523,32 @@ class TestRefusedWritesLeaveTheFileUntouched:
 
 
 class TestFailedWritesLeaveTheOriginalIntact:
+    @pytest.mark.asyncio
+    async def test_unsaved_decision_index_is_ineligible_for_ratification(self, tmp_path):
+        feature = await _feature(tmp_path, _BRIEF)
+        with patch.object(os, "replace", side_effect=OSError("device busy")):
+            result = await feature.strategy_add_decision(
+                decision="unsaved", rationale="test",
+            )
+        assert result.status is ToolResultStatus.PARTIAL
+        assert feature._strategy_unsaved_changes is True
+        provider = SimpleNamespace(get_feature=lambda name: (
+            feature if name == "StrategicMemoryFeature"
+            else SimpleNamespace(enabled=True)
+        ))
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+
+        assert "unsaved" in loader.load()[DECISION_INDEX_SECTION]
+        assert loader.render_failures == {DECISION_INDEX_SECTION}
+
+        feature._reread_strategy()
+        assert feature._strategy_unsaved_changes is False
+        assert "unsaved" not in loader.reload()[DECISION_INDEX_SECTION]
+        assert loader.render_failures == set()
+
     @pytest.mark.asyncio
     async def test_a_write_that_fails_part_way_leaves_the_original(self, tmp_path):
         feature = await _feature(tmp_path, _BRIEF)

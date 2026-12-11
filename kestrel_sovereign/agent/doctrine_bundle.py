@@ -324,7 +324,6 @@ def compute_ratifiable_doctrine_bundle(
     bootstrap_files: OrderedDict[str, str],
     previously_anchored_files: Optional[List[str]] = None,
     previous_input_roles: Optional[dict[str, Any]] = None,
-    configured_bootstrap_names: Optional[List[str]] = None,
     intentionally_omitted_bootstrap_names: Optional[set[str]] = None,
     rejected_bootstrap_names: Optional[set[str]] = None,
     failed_rendered_bootstrap_names: Optional[set[str]] = None,
@@ -543,19 +542,10 @@ def compute_ratifiable_doctrine_bundle(
             "Bootstrap section rendered a source failure: "
             + ", ".join(sorted(failed_rendered))
         )
-    configured_bootstrap = (
-        set(configured_bootstrap_names)
-        if configured_bootstrap_names is not None else None
-    )
     missing_bootstrap = [
         name for name in prior_bootstrap
         if name not in loaded_bootstrap
         and name not in (intentionally_omitted_bootstrap_names or set())
-        and (
-            configured_bootstrap is None
-            or name in configured_bootstrap
-            or name in (rejected_bootstrap_names or set())
-        )
     ]
     if missing_bootstrap:
         raise DoctrineBundleError(
@@ -663,12 +653,6 @@ def _runtime_bootstrap_loader(agent: Any) -> Any | None:
     builder = getattr(agent, "context_builder", None)
     loader = getattr(builder, "_bootstrap_loader", None)
     return loader if isinstance(loader, BootstrapLoader) else None
-
-
-def configured_bootstrap_names_for_reanchor(agent: Any) -> Optional[List[str]]:
-    """Return the runtime loader's configured names when it is available."""
-    loader = _runtime_bootstrap_loader(agent)
-    return loader.file_order if loader is not None else None
 
 
 def intentionally_omitted_bootstrap_names_for_reanchor(agent: Any) -> Optional[set[str]]:
@@ -1143,7 +1127,6 @@ async def reanchor_doctrine_bundle(
         bootstrap_files=bootstrap_files,
         previously_anchored_files=agent_node.properties.get(PROP_BUNDLE_FILES),
         previous_input_roles=agent_node.properties.get(PROP_BUNDLE_INPUT_ROLES),
-        configured_bootstrap_names=configured_bootstrap_names_for_reanchor(agent),
         intentionally_omitted_bootstrap_names=intentionally_omitted_bootstrap_names_for_reanchor(agent),
         rejected_bootstrap_names=rejected_bootstrap_names_for_reanchor(agent),
         failed_rendered_bootstrap_names=failed_rendered_bootstrap_names_for_reanchor(agent),

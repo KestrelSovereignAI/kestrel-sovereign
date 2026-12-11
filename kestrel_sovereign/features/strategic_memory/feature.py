@@ -425,6 +425,7 @@ class StrategicMemoryFeature(Feature):
         self._data: Dict[str, Any] = {}
         self._strategy_path: Optional[Path] = None
         self._strategy_source_target: Optional[str] = None
+        self._strategy_unsaved_changes = False
         #: Digest of STRATEGY.yaml as this feature last loaded or wrote it;
         #: ``None`` while it has seen no file. A write goes ahead only while
         #: the file on disk still matches it (#2273).
@@ -1154,9 +1155,11 @@ class StrategicMemoryFeature(Feature):
                     ),
                 )
             data_before = copy.deepcopy(self._data)
+            unsaved_before = self._strategy_unsaved_changes
             outcome = self._apply_and_save(mark, reapply=False)
             if not outcome.persisted:
                 self._data = data_before
+                self._strategy_unsaved_changes = unsaved_before
                 error = outcome.error or "STRATEGY.yaml was not written."
                 reread = False
                 if outcome.refused:
@@ -1421,6 +1424,7 @@ class StrategicMemoryFeature(Feature):
         self._data = data
         self._disk_digest = _strategy_digest(content.encode("utf-8"))
         self._strategy_source_target = str(written_target)
+        self._strategy_unsaved_changes = False
         logger.info("Strategic memory saved")
         return _SaveOutcome(persisted=True)
 
@@ -1524,6 +1528,8 @@ class StrategicMemoryFeature(Feature):
             and HAS_YAML
         ):
             outcome = self._reload_and_reapply(mutation)
+        if not outcome.persisted and not outcome.refused and not outcome.no_path:
+            self._strategy_unsaved_changes = True
         return outcome
 
     def _reread_strategy(self) -> _Reread:
@@ -1551,7 +1557,7 @@ class StrategicMemoryFeature(Feature):
                 )
                 return _Reread.UNREADABLE
             digest = _strategy_digest(raw)
-            if digest == self._disk_digest:
+            if digest == self._disk_digest and not self._strategy_unsaved_changes:
                 self._strategy_source_target = source_target
                 return _Reread.UNCHANGED
             fresh = _parse_strategy(raw, path)
@@ -1564,6 +1570,7 @@ class StrategicMemoryFeature(Feature):
         self._data = fresh
         self._disk_digest = digest
         self._strategy_source_target = source_target
+        self._strategy_unsaved_changes = False
         return _Reread.REREAD
 
     def _persisted_result(
