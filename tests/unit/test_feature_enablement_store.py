@@ -76,6 +76,7 @@ class _UnionAgent:
         self._deltas = deltas
         self.did = None
         self.storage = None
+        self._feature_enablement_store = SimpleNamespace()
 
     async def get_enablement_deltas(self, kind=None):
         return self._deltas
@@ -126,6 +127,67 @@ async def test_strict_restart_policy_refuses_failed_delta_read(monkeypatch):
     monkeypatch.setattr(agent, "get_enablement_deltas", unavailable)
 
     with pytest.raises(ValueError, match="Cannot read disabled feature deltas"):
+        await agent._restart_feature_policy(strict=True)
+
+
+@pytest.mark.asyncio
+async def test_strict_restart_policy_reads_current_profile():
+    agent = _UnionAgent({"SaveFeature", "StrategicMemoryFeature"}, [])
+    agent._restart_feature_profile_resolver = lambda: {"StrategicMemoryFeature"}
+
+    allowed, _disabled = await agent._restart_feature_policy(strict=True)
+
+    assert allowed == {"StrategicMemoryFeature"}
+    assert agent._allowed_features == {"SaveFeature", "StrategicMemoryFeature"}
+
+
+def test_current_agent_profile_reloads_roster(tmp_path):
+    from kestrel_sovereign.multi_agent.agent_manager import AgentManager
+    from kestrel_sovereign.multi_agent.config import MultiAgentConfig
+
+    roster_path = tmp_path / "multi_agent.toml"
+    roster_path.write_text(
+        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
+        'features = ["StrategicMemoryFeature", "SaveFeature"]\n',
+    )
+    manager = SimpleNamespace(
+        _startup_config_path=roster_path,
+        _load_startup_config=lambda path: MultiAgentConfig.from_file(path),
+    )
+    assert AgentManager._current_agent_feature_profile(manager, "Emma") == {
+        "StrategicMemoryFeature", "SaveFeature",
+    }
+
+    roster_path.write_text(
+        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
+        'features = ["StrategicMemoryFeature"]\n',
+    )
+    assert AgentManager._current_agent_feature_profile(manager, "Emma") == {
+        "StrategicMemoryFeature",
+    }
+
+
+@pytest.mark.asyncio
+async def test_strict_restart_policy_refuses_missing_enablement_store():
+    agent = _UnionAgent(None, [])
+    agent._feature_enablement_store = None
+
+    with pytest.raises(ValueError, match="Feature enablement store is unavailable"):
+        await agent._restart_feature_policy(strict=True)
+
+
+@pytest.mark.asyncio
+async def test_strict_restart_policy_propagates_execution_authority_loss(monkeypatch):
+    from kestrel_sovereign.execution_custody import ExecutionAuthorityError
+
+    agent = _UnionAgent(None, [])
+
+    async def lost_authority(_kind):
+        raise ExecutionAuthorityError("execution authority lost")
+
+    monkeypatch.setattr(agent, "get_enablement_deltas", lost_authority)
+
+    with pytest.raises(ExecutionAuthorityError, match="execution authority lost"):
         await agent._restart_feature_policy(strict=True)
 
 

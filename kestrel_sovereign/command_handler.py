@@ -551,6 +551,7 @@ class CommandHandler:
             ratification_loader_kwargs, reanchor_doctrine_bundle,
             verify_doctrine_bundle, doctrine_input_roles,
             doctrine_candidate_source_token, bootstrap_sources_for_agent,
+            bootstrap_source_pairs_for_agent,
             require_canonical_soul_for_reanchor,
             ratifiable_bootstrap_snapshot,
         )
@@ -619,6 +620,10 @@ class CommandHandler:
             source_token = doctrine_candidate_source_token(
                 candidate, bootstrap_files, project_root=project_root,
                 extra_paths=extra_paths, bootstrap_sources=effective_sources,
+                bootstrap_source_pairs=(
+                    live_bootstrap.source_pairs if live_bootstrap
+                    else bootstrap_source_pairs_for_agent(self.agent, bootstrap_files)
+                ),
             )
         except (OSError, ValueError, DoctrineBundleError) as exc:
             if len(parts) == 1:
@@ -733,6 +738,10 @@ class CommandHandler:
                 current_snapshot, current_bootstrap, project_root=project_root,
                 extra_paths=current_extras,
                 bootstrap_sources=(current_live.sources if current_live else bootstrap_sources_for_agent(self.agent, current_bootstrap)),
+                bootstrap_source_pairs=(
+                    current_live.source_pairs if current_live
+                    else bootstrap_source_pairs_for_agent(self.agent, current_bootstrap)
+                ),
             )
         except (OSError, ValueError, DoctrineBundleError, sqlite3.Error, DatabaseError) as exc:
             if is_execution_control_error(exc):

@@ -1551,6 +1551,7 @@ class KestrelAgent(
             did, storage_path
         )
         self._allowed_features = allowed_features
+        self._restart_feature_profile_resolver = None
         self._sync_enabled = _resolve_sync_enabled(sync_enabled)
         # Optional injected payer-policy + host db for multi-tenant embedding
         # (#1649). When set, they override the standalone kestrel.toml /
@@ -6582,7 +6583,22 @@ class KestrelAgent(
         self, *, strict: bool = False,
     ) -> tuple[Optional[set], set]:
         """Resolve the durable feature policy for boot and doctrine checks."""
-        effective_features = await self._effective_allowed_features(strict=strict)
+        bootstrap = self._allowed_features
+        if strict:
+            resolver = getattr(self, "_restart_feature_profile_resolver", None)
+            if resolver is not None:
+                try:
+                    bootstrap = resolver()
+                except (OSError, ValueError) as exc:
+                    raise ValueError(f"Cannot read current agent feature profile: {exc}") from exc
+            if (
+                hasattr(self, "_feature_enablement_store")
+                and self._feature_enablement_store is None
+            ):
+                raise ValueError("Feature enablement store is unavailable")
+        effective_features = await self._effective_allowed_features(
+            strict=strict, bootstrap_features=bootstrap,
+        )
         # A spawned child's durable mandate is a ceiling on every boot path.
         if self.did and self.storage is not None:
             durable_mandate = self._persisted_spawn_mandate
@@ -6603,7 +6619,9 @@ class KestrelAgent(
             disabled |= get_disabled_features(strict=True)
         return effective_features, disabled
 
-    async def _effective_allowed_features(self, *, strict: bool = False) -> Optional[set]:
+    async def _effective_allowed_features(
+        self, *, strict: bool = False, bootstrap_features: Optional[set] | object = ...,
+    ) -> Optional[set]:
         """Bootstrap allowlist unioned with agent-driven enablement deltas.
 
         ``self._allowed_features`` is the operator's bootstrap set from
@@ -6613,7 +6631,10 @@ class KestrelAgent(
         never be disabled by a delta. With no deltas the result equals the
         bootstrap set, so behavior is unchanged for agents that don't self-manage.
         """
-        bootstrap = self._allowed_features
+        bootstrap = (
+            self._allowed_features
+            if bootstrap_features is ... else bootstrap_features
+        )
         if bootstrap is None:
             # No allowlist filter in effect; enablement deltas need an explicit
             # bootstrap set to layer onto, so they are a no-op here.
@@ -6651,6 +6672,8 @@ class KestrelAgent(
         try:
             deltas = await self.get_enablement_deltas("feature")
         except Exception as e:  # noqa: BLE001 - never block init on this
+            if is_execution_control_error(e):
+                raise
             if strict:
                 raise ValueError(f"Cannot read disabled feature deltas: {e}") from e
             logging.warning("Could not read disabled feature deltas: %s", e)

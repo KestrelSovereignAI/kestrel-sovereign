@@ -286,8 +286,19 @@ def doctrine_candidate_source_token(
     project_root: Path,
     extra_paths: Optional[List[str]],
     bootstrap_sources: Optional[dict[str, str]] = None,
+    bootstrap_source_pairs: Optional[dict[str, tuple[str, Optional[str]]]] = None,
 ) -> str:
     """Bind a candidate hash to the exact paths shown in its preview."""
+    source_pairs = (
+        bootstrap_source_pairs
+        if bootstrap_source_pairs is not None
+        else {
+            name: ((bootstrap_sources or {}).get(name, f"in-memory:{name}"), None)
+            for name in bootstrap_files
+        }
+    )
+    if set(source_pairs) != set(bootstrap_files):
+        raise DoctrineBundleError("Bootstrap source pairs do not match loaded inputs")
     payload = {
         "hash": snapshot.hash,
         "files": snapshot.files,
@@ -296,6 +307,7 @@ def doctrine_candidate_source_token(
             extra_paths=extra_paths, bootstrap_sources=bootstrap_sources,
         ),
         "configured_extras": list(extra_paths or []),
+        "bootstrap_source_pairs": [[name, *source_pairs[name]] for name in bootstrap_files],
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -309,16 +321,37 @@ def bootstrap_sources_for_agent(
     return _bootstrap_sources_for_loader(loader, bootstrap_files)
 
 
+def bootstrap_source_pairs_for_agent(
+    agent: Any, bootstrap_files: OrderedDict[str, str],
+) -> dict[str, tuple[str, Optional[str]]]:
+    """Capture paths and targets as separate values for token hashing."""
+    return _bootstrap_source_pairs_for_loader(
+        _runtime_bootstrap_loader(agent), bootstrap_files,
+    )
+
+
+def _bootstrap_source_pairs_for_loader(
+    loader: Any, bootstrap_files: OrderedDict[str, str],
+) -> dict[str, tuple[str, Optional[str]]]:
+    resolved = loader._resolved_paths if loader is not None else {}
+    targets = loader._resolved_targets if loader is not None else {}
+    return {
+        name: (
+            str(resolved.get(name) or f"in-memory:{name}"),
+            str(targets[name]) if name in targets else None,
+        )
+        for name in bootstrap_files
+    }
+
+
 def _bootstrap_sources_for_loader(
     loader: Any, bootstrap_files: OrderedDict[str, str],
 ) -> dict[str, str]:
     """Describe the source paths and targets captured by a loader."""
-    resolved = loader._resolved_paths if loader is not None else {}
-    targets = loader._resolved_targets if loader is not None else {}
     sources: dict[str, str] = {}
-    for name in bootstrap_files:
-        path = str(resolved.get(name) or f"in-memory:{name}")
-        target = targets.get(name)
+    for name, (path, target) in _bootstrap_source_pairs_for_loader(
+        loader, bootstrap_files,
+    ).items():
         sources[name] = f"{path} -> {target}" if target and target != path else path
     return sources
 
@@ -329,6 +362,7 @@ class RatifiableBootstrapSnapshot:
 
     files: OrderedDict[str, str]
     sources: dict[str, str]
+    source_pairs: dict[str, tuple[str, Optional[str]]]
     intentional_omissions: set[str]
     rejected_names: set[str]
     render_failures: set[str]
@@ -346,6 +380,7 @@ def _bootstrap_snapshot_now(agent: Any) -> RatifiableBootstrapSnapshot:
     return RatifiableBootstrapSnapshot(
         files=files,
         sources=bootstrap_sources_for_agent(agent, files),
+        source_pairs=bootstrap_source_pairs_for_agent(agent, files),
         intentional_omissions=loader.intentional_omissions,
         rejected_names=loader.rejected_names,
         render_failures=loader.render_failures,
@@ -435,7 +470,12 @@ async def ratifiable_bootstrap_snapshot(
         )
     durable_files = OrderedDict(durable_loader.load())
     durable_sources = _bootstrap_sources_for_loader(durable_loader, durable_files)
-    if first.files != durable_files or first.sources != durable_sources:
+    durable_pairs = _bootstrap_source_pairs_for_loader(durable_loader, durable_files)
+    if (
+        first.files != durable_files
+        or first.sources != durable_sources
+        or first.source_pairs != durable_pairs
+    ):
         raise DoctrineBundleError(
             "Loaded bootstrap inputs differ from a fresh durable load; "
             "reload or repair the bootstrap sources before ratification"
@@ -1490,6 +1530,10 @@ async def reanchor_doctrine_bundle(
         snapshot, bootstrap_files, project_root=project_root,
         extra_paths=extra_paths,
         bootstrap_sources=(live_bootstrap.sources if live_bootstrap else bootstrap_sources_for_agent(agent, bootstrap_files)),
+        bootstrap_source_pairs=(
+            live_bootstrap.source_pairs if live_bootstrap
+            else bootstrap_source_pairs_for_agent(agent, bootstrap_files)
+        ),
     ):
         raise DoctrineBundleError(
             "Doctrine source paths changed after preview; request a new candidate"

@@ -955,6 +955,31 @@ async def test_reanchor_binds_bootstrap_source_path_to_confirmation(tmp_path):
         assert roles["bootstrap_sources"] == [str(second)]
 
 
+def test_source_token_separates_bootstrap_path_and_target(tmp_path):
+    from kestrel_sovereign.agent.doctrine_bundle import doctrine_candidate_source_token
+
+    root = tmp_path / "checkout"
+    _checkout(root)
+    bootstrap = OrderedDict([("TOOLS.md", "Same guidance\n")])
+    snapshot = compute_doctrine_bundle_hash(
+        anchored_files=resolve_anchored_paths(project_root=root),
+        bootstrap_files=bootstrap,
+    )
+    display_source = {"TOOLS.md": "a -> b -> c"}
+    first = doctrine_candidate_source_token(
+        snapshot, bootstrap, project_root=root, extra_paths=[],
+        bootstrap_sources=display_source,
+        bootstrap_source_pairs={"TOOLS.md": ("a -> b", "c")},
+    )
+    second = doctrine_candidate_source_token(
+        snapshot, bootstrap, project_root=root, extra_paths=[],
+        bootstrap_sources=display_source,
+        bootstrap_source_pairs={"TOOLS.md": ("a", "b -> c")},
+    )
+
+    assert first != second
+
+
 @pytest.mark.asyncio
 async def test_reanchor_binds_bootstrap_symlink_target_to_confirmation(tmp_path):
     root = tmp_path / "checkout"
