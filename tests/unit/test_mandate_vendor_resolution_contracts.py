@@ -392,6 +392,24 @@ class TestExplicitMandateValidation:
         assert adapter.list_models.await_count == (0 if api_serves_model else 1)
 
     @pytest.mark.asyncio
+    async def test_vendor_pin_with_a_cold_api_catalog_does_not_require_plan_sign_in(self):
+        from unittest.mock import AsyncMock
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+        from kestrel_sovereign.llm.codex_app_server import CodexChatGPTAccountRequired
+
+        svc = _make_service()
+        adapter = CodexAdapter()
+        adapter.list_models = AsyncMock(side_effect=CodexChatGPTAccountRequired("Plan signed out"))
+        plan = _route("openai:plan", "openai", "plan", model="auto")
+        plan["adapter"] = adapter
+        svc.providers = [plan, _route("openai:api", "openai", "api", model="auto")]
+        with patch("kestrel_sovereign.llm.model_cache.get_shared_model_cache", return_value=_cached([])):
+            await svc.prepare_plan_pin("api-model", "openai", None)
+            svc.set_model_preference("api-model", vendor="openai")
+        assert svc.get_model_preference() == {"vendor": "openai", "route": None, "model": "api-model"}
+        adapter.list_models.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_warm_vendor_cache_does_not_block_live_plan_selection(self):
         from unittest.mock import AsyncMock
 

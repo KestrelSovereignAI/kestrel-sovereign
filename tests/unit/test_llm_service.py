@@ -389,6 +389,18 @@ def test_plan_route_override_uses_normalized_selector_for_authorization(llm_serv
     assert routing.meta.explicit_selection is True
     assert "openai" in routing.meta.authorized_vendors
 
+def test_local_model_tag_is_not_a_cloud_vendor_route_override(llm_service):
+    api = {**llm_service.providers[0], "name": "mistral:api", "vendor": "mistral"}
+    local = {**api, "name": "ollama:local", "vendor": "ollama", "route": "local",
+             "model": "mistral:latest", "is_local": True}
+    llm_service.providers = [api, local]
+    llm_service.config["route_priority"] = ["ollama:local"]
+
+    routing = llm_service.resolve_provider_routing(model_override="mistral:latest")
+    assert local in routing.providers
+    assert routing.target_model == "mistral:latest"
+    assert routing.meta.authorized_vendors == {"ollama"}
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("plan_accepts_images", [True, False])
@@ -529,6 +541,79 @@ async def test_verified_plan_turn_clears_earlier_discovery_health_failure(llm_se
         messages=[{"role": "user", "content": "hello"}], model_override="openai:plan/gpt-5.5",
     ) == "Hello"
     assert (await check_model_discovery(agent))["status"] == "pass"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused", [False, True])
+async def test_failed_codex_turn_start_does_not_replay_a_completed_tool(llm_service, refused):
+    from kestrel_sovereign.llm.codex_app_server import (
+        CodexAppServerClient, CodexAppServerError, CodexNativeItemRefusal,
+    )
+    from kestrel_sovereign.llm.generation_gate import UnfinishedAfterInlineToolsError
+    from tests.unit.test_codex_adapter import _adapter_with
+
+    adapter = _adapter_with([])
+    handshake_peer = adapter._client
+    app = CodexAppServerClient(binary="/test/codex")
+    adapter._client = app
+    app._initialized = True
+    app.aclose = AsyncMock()
+    app._record_default_decline = AsyncMock()
+    reply_delivered = asyncio.Event()
+    start_error = CodexAppServerError("turn/start RPC failed")
+
+    def send(message):
+        if message.get("id") == 71:
+            assert message["result"]["success"] is True
+            reply_delivered.set()
+
+    async def request(method, params=None, *, timeout=120):
+        if method != "turn/start":
+            return await handshake_peer.request(method, params, timeout=timeout)
+        app._dispatch({"id": 71, "method": "item/tool/call", "params": {
+            "threadId": "thr-1", "callId": "effect-1", "tool": "effect", "arguments": {},
+        }})
+        async with asyncio.timeout(5):
+            await reply_delivered.wait()
+        if refused:
+            app._dispatch({"method": "item/started", "params": {
+                "threadId": "thr-1", "item": {"type": "futureExecutor"},
+            }})
+        raise start_error
+
+    app._send = send
+    app.request = request
+    llm_service.providers[0].update(
+        name="openai:plan", route="plan", model="auto", adapter=adapter, client=None,
+    )
+    llm_service.config["route_priority"] = ["openai:plan", "anthropic:api"]
+    llm_service.config["allow_paid_fallback"] = True
+    llm_service._track_model_usage = AsyncMock()
+    fallback = llm_service.providers[1]["adapter"].get_response
+    executor = AsyncMock(return_value={"success": True, "result": "effect done"})
+    tools = [{"type": "function", "function": {
+        "name": "effect", "description": "Run the test effect",
+        "parameters": {"type": "object", "properties": {}},
+    }}]
+
+    with pytest.raises(UnfinishedAfterInlineToolsError) as raised:
+        await llm_service.generate_with_messages(
+            messages=[{"role": "user", "content": "go"}], tools=tools, tool_executor=executor,
+            session_id="test-session",
+        )
+    causes = tuple(_explicit_control_chain(raised.value))
+    assert start_error in causes
+    assert any(isinstance(cause, CodexNativeItemRefusal) for cause in causes) is refused
+    assert [call["id"] for call in raised.value.executed_tool_calls] == ["effect-1"]
+    assert "test-session" not in adapter._session_threads
+    executor.assert_awaited_once_with("effect", {})
+    fallback.assert_not_awaited()
+    if refused:
+        app._record_default_decline.assert_awaited_once_with(
+            "codex/unreviewedItem", {}, reason="unknown_native_item",
+        )
+    else:
+        app._record_default_decline.assert_not_awaited()
 
 
 @pytest.mark.asyncio

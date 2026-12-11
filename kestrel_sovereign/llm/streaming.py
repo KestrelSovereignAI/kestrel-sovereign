@@ -799,6 +799,9 @@ class StreamingMixin:
                 "/" in model_override or ":" in model_override or self._match_selector(available, model_override)
             )
         )
+        override_parser = getattr(type(self), "_call_override_selection", None)
+        if callable(override_parser):
+            override_has_prefix = override_parser(self, model_override) is not None
 
         # --- 1. model_override branch (override precedence) ---
         if override_has_prefix:

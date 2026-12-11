@@ -1974,6 +1974,10 @@ class CodexAppServerClient:
         self._release_thread_start(key)
         return q
 
+    def turn_protocol_refusal(self, thread_id: Optional[str]) -> Optional[CodexProtocolRefusal]:
+        """Read the reader's refusal without consuming events or closing the sink."""
+        return self._thread_protocol_refusals.get(thread_id) or self._protocol_retirement
+
     def close_turn_sink(self, key: Any) -> None:
         self._release_thread_start(key)
         self._turn_sinks.pop(key, None)
@@ -2160,7 +2164,7 @@ class CodexAppServerClient:
                 raise self._closed_error or CodexAppServerConnectionClosed(
                     "codex app-server closed mid-turn"
                 )
-            bridge_error = self._thread_protocol_refusals.get(thread_id) or msg.get("__bridge_error__")
+            bridge_error = self.turn_protocol_refusal(thread_id) or msg.get("__bridge_error__")
             if bridge_error is not None:
                 raise bridge_error
             yield msg

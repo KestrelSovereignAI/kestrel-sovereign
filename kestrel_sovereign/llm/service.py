@@ -2209,7 +2209,17 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         self, model_override: Optional[str]
     ) -> Optional[Dict[str, Optional[str]]]:
         """The provider ``model_override`` selects on this host, if any."""
-        return call_override_selection(model_override, self._known_vendors())
+        selection = call_override_selection(model_override, self._known_vendors())
+        if selection and selection["route"] not in (None, "plan") and "/" not in model_override:
+            selector = model_override.strip()
+            providers = getattr(self, "providers", ())
+            if not self._filter_providers_by_selector(providers, selector) and any(
+                provider.get("is_local") and provider.get("model") == selector
+                for provider in providers
+            ):
+                # A configured local model tag can share a cloud vendor prefix.
+                return None
+        return selection
 
     def _admit_call_selection(
         self,
@@ -2683,11 +2693,19 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             ]
             if sibling_routes:
                 from .model_cache import get_shared_model_cache
+                from .model_metadata import ModelCategory
 
-                if any(candidate.get("model") == model for candidate in sibling_routes) or any(
-                    row.provider == "openai" and row.id == model
+                api_models = {
+                    row.id
                     for row in get_shared_model_cache().get_any() or ()
-                ):
+                    if row.provider == "openai" and row.category == ModelCategory.CHAT
+                }
+                if any(candidate.get("model") == model for candidate in sibling_routes) or model in api_models:
+                    return
+                if not api_models and model not in (self._scoped_catalog_model_ids(plan) or ()):
+                    # With a cold vendor catalog this selector does not establish
+                    # that the pin depends on Plan. Its vendor validation can
+                    # defer to dispatch, as it does for other cold vendors.
                     return
         self.resolve_model_preference(model, "openai", "plan", validate=False)
         await self.discover_models_for_route("openai", "plan")

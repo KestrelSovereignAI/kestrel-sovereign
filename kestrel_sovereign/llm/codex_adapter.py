@@ -77,6 +77,7 @@ from kestrel_sovereign.tools.execution_outcome import _HostToolFailure
 from kestrel_sovereign._async_ownership import await_owned_task
 from kestrel_sovereign.execution_custody import (
     execution_terminal_error,
+    is_tool_execution_terminal_error,
     owned_execution_stream,
     require_native_execution_admission,
 )
@@ -3470,6 +3471,7 @@ class CodexAdapter(LLMAdapter):
             raise
         finally:
             unwind_error = sys.exception()
+            refusal = unwind_error if isinstance(unwind_error, CodexProtocolRefusal) else None
             callback_scope.close()
             inline_terminal_errors.extend(_cleanup_app_server_data_images(
                 temp_image_paths, retirement_owner=image_retirement_owner,
@@ -3490,11 +3492,6 @@ class CodexAdapter(LLMAdapter):
             )
             checkpoint_error = None
             try:
-                if isinstance(unwind_error, CodexNativeItemRefusal):
-                    try:
-                        await unwind_error.audit(app)
-                    except BaseException as audit_error:
-                        inline_terminal_errors.append(audit_error)
                 # These handlers already have physical reader-owned Tasks.
                 # Retiring them must not depend on admitting another collector
                 # Task, or an allocator refusal releases the mutex underneath
@@ -3512,6 +3509,24 @@ class CodexAdapter(LLMAdapter):
                             inline_terminal_errors.append(outcome.cancellation)
                             if pending_cleanup_cancellation is None:
                                 pending_cleanup_cancellation = outcome.cancellation
+                # A failed turn/start may never have consumed the reader's
+                # refusal notification. Recover the latch before closing the
+                # sink, once all accepted tool effects have settled.
+                if refusal is None and not turn_ended and isinstance(app, CodexAppServerClient):
+                    refusal = app.turn_protocol_refusal(thread_id)
+                failed_start_after_tool = (
+                    turn_start_response is None and bool(executed_log)
+                    and isinstance(unwind_error, CodexAppServerError)
+                    and not is_tool_execution_terminal_error(unwind_error)
+                )
+                if session_id and not turn_ended and (refusal is not None or failed_start_after_tool):
+                    self.reset_thread(session_id)
+                if refusal is not None:
+                    if isinstance(refusal, CodexNativeItemRefusal):
+                        try:
+                            await refusal.audit(app)
+                        except BaseException as audit_error:
+                            inline_terminal_errors.append(audit_error)
                 if pending_cleanup_cancellation is not None and executed_log:
                     checkpoint = getattr(
                         tool_executor,
@@ -3538,7 +3553,7 @@ class CodexAdapter(LLMAdapter):
                 from kestrel_sovereign.tools.effect_journal import tool_input_suspension
                 if not turn_ended and (
                     tool_input_suspension(unwind_error) is not None
-                    or isinstance(unwind_error, CodexProtocolRefusal)
+                    or refusal is not None
                 ):
                     # Original callbacks have physically settled and admission
                     # is closed. Stop remote inference through its native RPC,
@@ -3548,7 +3563,7 @@ class CodexAdapter(LLMAdapter):
                     turn_id = started_turn.get('id') if isinstance(started_turn, dict) else None
                     if not isinstance(turn_id, str) or not turn_id.strip():
                         inline_terminal_errors.append(CodexAppServerError(
-                            'Codex input suspension has no original turn id for interruption'))
+                            'Codex has no original turn id for interruption'))
                     else:
                         from kestrel_sovereign._async_ownership import await_owned_operation
                         interrupted = await await_owned_operation(
@@ -3570,18 +3585,22 @@ class CodexAdapter(LLMAdapter):
                     if not session_id:
                         self._thread_models.pop(thread_id, None)
                     lock.release()
-            if isinstance(unwind_error, CodexProtocolRefusal) and executed_log:
+            failure = refusal or unwind_error
+            if failure is not None and executed_log and (refusal is not None or failed_start_after_tool):
                 # Capture after joining the original callback owners. A tool
                 # that was already running at refusal can finish during cleanup.
-                failure = UnfinishedAfterInlineToolsError(
-                    "openai:plan", unwind_error, executed_tool_calls=executed_log,
+                unfinished = UnfinishedAfterInlineToolsError(
+                    "openai:plan", failure, executed_tool_calls=executed_log,
                 )
-                failure.__cause__ = unwind_error
-                unwind_error = failure
+                unfinished.__cause__ = failure
+                failure = unfinished
             terminal_error = execution_terminal_error(
-                unwind_error, *inline_terminal_errors,
+                failure, unwind_error if refusal is not None and refusal is not unwind_error else None,
+                *inline_terminal_errors,
                 pending_cleanup_cancellation, checkpoint_error,
-                retain_originals=True, isolate_control_originals=True,
+                retain_originals=True,
+                prefer_cancellation=isinstance(unwind_error, asyncio.CancelledError),
+                isolate_control_originals=True,
             )
             if terminal_error is not None:
                 raise terminal_error
