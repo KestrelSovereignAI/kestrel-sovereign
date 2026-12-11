@@ -18,6 +18,7 @@ import types
 import weakref
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from importlib import metadata as importlib_metadata
 from pathlib import Path
@@ -1572,6 +1573,55 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
         await feature._wake_idle_runtime()
         current, = feature.get_tools()
         assert (current is original) is not replace_venv
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['none', 'source', 'missing'])
+async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_path, change):
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / 'agent' / 'kestrel_prime.db')
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    monkeypatch.delenv('KESTREL_FEATURE_TESTFEATURE_BIN', raising=False)
+    runtime = replace(_idle_test_runtime(), service='test_pkg.service:main')
+    feature = ProxyFeature(agent, runtime, client_factory=FakeIsolatedClient)
+
+    async def provision():
+        venv = feature._venv_path
+        python = isolated_runtime._venv_python(venv)
+        python.parent.mkdir(parents=True, exist_ok=True)
+        if not python.exists():
+            python.write_text('isolated interpreter')
+            python.chmod(0o700)
+            if os.name == 'nt':
+                site_packages = venv / 'Lib' / 'site-packages'
+            else:
+                major, minor = sys.version_info[:2]
+                site_packages = venv / 'lib' / f'python{major}.{minor}' / 'site-packages'
+            source = site_packages / 'test_pkg' / 'service.py'
+            source.parent.mkdir(parents=True)
+            source.with_name('__init__.py').touch()
+            source.write_text('def main():\n    return 1\n')
+        feature._last_cache_hit = True
+
+    monkeypatch.setattr(feature, '_ensure_venv_without_blocking_event_loop', provision)
+    await feature.initialize()
+    try:
+        original, = feature.get_tools()
+        feature._last_used_monotonic -= 7200
+        assert await feature._retire_idle_generation(
+            expected_activity_generation=feature._activity_generation,
+            expected_last_used=feature._last_used_monotonic,
+        )
+        source, = feature._venv_path.glob('**/site-packages/test_pkg/service.py')
+        if change == 'source':
+            source.write_text('def main():\n    return 200\n')
+        elif change == 'missing':
+            source.unlink()
+        await feature._wake_idle_runtime()
+        current, = feature.get_tools()
+        assert (current is original) is (change == 'none')
     finally:
         await feature.shutdown()
 

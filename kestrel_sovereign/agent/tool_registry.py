@@ -15,7 +15,7 @@ from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from functools import partial
 from types import FunctionType, MemberDescriptorType, MethodType
 from typing import Any, Callable, Collection, Dict, List
@@ -24,6 +24,7 @@ from uuid import uuid4
 from kestrel_sdk.resources import ResourceConflict, ResourceOutcomeUnknown
 
 from kestrel_sdk.tools import GovernedToolBinding, NativeAction, NativeActionContext, ToolSchema
+from kestrel_sdk.tools.base import ToolParameter
 from kestrel_sovereign.tools.native_action import capture_native_actions, snapshot_action_context
 
 from kestrel_sovereign.agent.tool_allowlist import (
@@ -206,6 +207,10 @@ def _freeze_binding(value, ancestors=frozenset(), *, retain_containers=False, wr
     if id(value) in ancestors:
         return _BindingReference(value)
     seen = ancestors | {id(value)}
+
+    if kind is ToolParameter:
+        return kind, tuple(_freeze_binding(getattr(value, field.name), seen)
+                           for field in fields(ToolParameter))
 
     def freeze(item):
         return _freeze_binding(item, seen, retain_containers=retain_containers, wrapper=wrapper)
@@ -915,8 +920,8 @@ class ToolRegistryMixin:
         ``on_registered`` propagates with the batch still mounted: the later
         callbacks are not called, and :meth:`unregister_dynamic_tools` retires
         the whole batch.
-        ``replace_existing`` retires the previous tools at commit. Their names
-        are available to the replacement batch during preparation.
+        ``replace_existing`` retires the previous tools at commit. A tool
+        present under the same unique intrinsic name keeps its mounted name.
 
         Permissions: a tool not present in the security permission store
         resolves to ``PermissionLevel.ASK`` (the safe default — never a silent
@@ -928,22 +933,30 @@ class ToolRegistryMixin:
         if on_registered is not None and not callable(on_registered):
             raise TypeError("on_registered must be callable")
         safe_owner = re.sub(r"\W+", "_", str(owner))
-        occupied = self._direct_tools
-        if replace_existing:
-            occupied = {name for name in occupied if self._tool_to_feature.get(name) != owner}
         # Prepare the whole batch without touching the registry: iterating
         # ``tools``, a tool's ``name``/``schema`` and its schema conversion are
         # plugin code, and any of it can raise.
+        offered = [(tool.name, tool) for tool in list(tools)]
+        surviving_names = {}
+        if replace_existing:
+            previous_names = [(tool.name, mounted_name)
+                              for mounted_name, tool in self._direct_tools.items()
+                              if self._tool_to_feature.get(mounted_name) == owner]
+            previously_offered = Counter(name for name, _ in previous_names)
+            newly_offered = Counter(name for name, _ in offered)
+            surviving_names = {name: mounted_name for name, mounted_name in previous_names
+                               if previously_offered[name] == newly_offered[name] == 1}
         prepared = []
         claimed: set[str] = set()
-        for tool in list(tools):
-            name = tool.name
-            if name in occupied or name in claimed:
-                name = f"{safe_owner}__{name}"
-            # Bound to the provider name cap AND guarantee uniqueness — covers
-            # long MCP owner/tool identifiers and the case where two owners
-            # sanitise to the same prefix and expose a colliding tool name.
-            name = self._bounded_unique_tool_name(name, claimed, occupied=occupied)
+        for intrinsic_name, tool in offered:
+            name = surviving_names.get(intrinsic_name)
+            if name is None:
+                name = intrinsic_name
+                if name in self._direct_tools or name in claimed:
+                    name = f"{safe_owner}__{name}"
+                # Keep every existing name reserved during preflight so a new
+                # tool cannot take a surviving tool's alias or permission key.
+                name = self._bounded_unique_tool_name(name, claimed)
             schema = tool.schema
             # A copy: a schema may hand back the dict it caches, which can
             # already be advertised (this tool remounted, or mounted by another

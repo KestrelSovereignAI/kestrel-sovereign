@@ -8,7 +8,7 @@ import pytest_asyncio
 from kestrel_sdk.features.base import Feature as SDKFeature
 from kestrel_sdk.hooks.base import Hook, HookEvent, HookOutput
 from kestrel_sdk.resources import ResourceConflict
-from kestrel_sdk.tools.base import AgentTool, ToolSchema, ToolCategory
+from kestrel_sdk.tools.base import AgentTool, ToolCategory, ToolParameter, ToolSchema
 from kestrel_sovereign.auth import CallerContext, caller_context_scope
 from kestrel_sovereign.features.base import Feature, tool
 from kestrel_sovereign.llm.adapter import ToolCall
@@ -99,7 +99,10 @@ async def concrete_feature(native_tool_effect_agent, tmp_path, request):
                     return await original_feature.concrete_effect()
             wrapper = PlainTool()
             if tool_style == 'metadata':
-                wrapper.metadata = metadata
+                wrapper.metadata = {
+                    **metadata,
+                    'parameters': [ToolParameter('query', 'string', 'Query', nullable=True)],
+                }
             if tool_style == 'instance-execute':
                 wrapper.owner = original_feature
 

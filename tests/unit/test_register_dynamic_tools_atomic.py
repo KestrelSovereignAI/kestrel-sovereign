@@ -289,6 +289,23 @@ def test_names_are_reserved_within_one_batch(agent):
     _assert_no_orphans(agent)
 
 
+def test_refresh_preserves_the_names_of_surviving_tools(agent):
+    _mount(agent, 'first', [_Tool('lookup')])
+    original, removed = _mount(agent, 'probe', [_Tool('lookup'), _Tool('remove')])
+    agent.unregister_dynamic_tools('first')
+
+    new_tool, surviving = _mount(agent, 'probe', [_Tool('probe__lookup'), _Tool('lookup')],
+        replace_existing=True)
+
+    assert surviving.name == original.name == 'probe__lookup'
+    assert new_tool.name != surviving.name
+    assert surviving.is_current
+    assert not original.is_current
+    assert not removed.is_current
+    assert 'remove' not in agent._direct_tools
+    _assert_no_orphans(agent)
+
+
 def test_callback_failure_propagates_after_a_committed_registration(agent):
     delivered = []
 

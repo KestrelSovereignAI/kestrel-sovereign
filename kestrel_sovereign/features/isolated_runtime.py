@@ -7172,6 +7172,7 @@ class _ToolCatalogContext:
     bin_path: Path | None
     executable_identity: tuple[int, int, int, int, int]
     venv_identity: tuple[int, int] | None
+    service_sources: tuple[tuple[Path, tuple[int, int, int, int, int]], ...] = ()
 
 
 class IsolatedFeatureTool(AgentTool):
@@ -15646,21 +15647,52 @@ class ProxyFeature(Feature):
     def _tool_catalog_config_digest(config: Dict[str, Any]) -> bytes:
         return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).digest()
 
+    @staticmethod
+    def _tool_catalog_file_identity(path: Path) -> tuple[int, int, int, int, int]:
+        info = path.stat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def _installed_callable_sources(self, module: str) -> tuple[Path, ...]:
+        """Identify an ordinary venv source module without importing plugin code."""
+        venv = self._venv_path.resolve()
+        roots = ([venv / 'Lib' / 'site-packages'] if os.name == 'nt'
+                 else list(venv.glob('lib/python*/site-packages')))
+        if len(roots) != 1:
+            return ()
+        package = roots[0]
+        parent_sources = []
+        parents, _, leaf = module.rpartition('.')
+        for name in parents.split('.') if parents else ():
+            package /= name
+            parent_sources.append(package / '__init__.py')
+        package_source = package / leaf / '__init__.py'
+        source = package_source if package_source.is_file() else package / f'{leaf}.py'
+        paths = tuple(path.resolve() for path in (*parent_sources, source))
+        if not all(path.is_relative_to(venv) and path.is_file() for path in paths):
+            return ()
+        return paths
+
     def _capture_tool_catalog_context(self, config: Dict[str, Any]) -> _ToolCatalogContext | None:
         venv_identity = None
+        service_sources = ()
         try:
             if self._bin_path is None:
                 if self._venv_path is None:
                     return None
                 venv = self._venv_path.stat()
                 venv_identity = venv.st_dev, venv.st_ino
-            executable = Path(self._service_command()[0]).stat()
+                module = self._required_service_target().module
+                if module is not None:
+                    sources = self._installed_callable_sources(module)
+                    if not sources:
+                        return None
+                    service_sources = tuple((path, self._tool_catalog_file_identity(path))
+                                            for path in sources)
+            executable_identity = self._tool_catalog_file_identity(Path(self._service_command()[0]))
         except OSError:
             return None
-        executable_identity = (executable.st_dev, executable.st_ino, executable.st_size,
-                               executable.st_mtime_ns, executable.st_ctime_ns)
         return _ToolCatalogContext(self._tool_catalog_config_digest(config), self._venv_path,
-                                   self._bin_path, executable_identity, venv_identity)
+                                   self._bin_path, executable_identity, venv_identity, service_sources)
 
     async def _supervise(self) -> None:
         terminal_unwind = False
