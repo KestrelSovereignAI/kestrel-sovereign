@@ -320,6 +320,7 @@ class ConstitutionMixin:
         try:
             from kestrel_sovereign.agent.doctrine_bundle import (
                 PROP_BUNDLE_ANCHORED_PATHS,
+                bootstrap_sources_for_agent,
                 compute_doctrine_bundle_hash,
                 doctrine_input_roles,
                 resolve_anchored_paths,
@@ -378,6 +379,7 @@ class ConstitutionMixin:
         agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(
             snapshot, bootstrap, project_root=project_root,
             extra_paths=extra_paths,
+            bootstrap_sources=bootstrap_sources_for_agent(self, bootstrap),
         )
 
         try:

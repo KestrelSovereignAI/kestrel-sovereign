@@ -1742,7 +1742,8 @@ def _is_doctrine_input_roles(value: Any) -> bool:
         return False
     legacy_keys = {"anchored_files", "bootstrap_names"}
     complete_keys = legacy_keys | {"checkout_root", "default_files", "extra_files"}
-    if set(value) not in (legacy_keys, complete_keys):
+    sourced_keys = complete_keys | {"bootstrap_sources"}
+    if set(value) not in (legacy_keys, complete_keys, sourced_keys):
         return False
     if not all(
             isinstance(value[key], list)
@@ -1765,6 +1766,12 @@ def _is_doctrine_input_roles(value: Any) -> bool:
             for key in ("default_files", "extra_files")
         )
         and value["default_files"] + value["extra_files"] == value["anchored_files"]
+        and (set(value) != sourced_keys or (
+            isinstance(value["bootstrap_sources"], list)
+            and _is_path_list_or_none(value["bootstrap_sources"])
+            and all("\r" not in item for item in value["bootstrap_sources"])
+            and len(value["bootstrap_sources"]) == len(value["bootstrap_names"])
+        ))
     )
 
 

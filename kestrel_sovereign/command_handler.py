@@ -551,7 +551,7 @@ class CommandHandler:
             failed_bootstrap_names_for_reanchor,
             bootstrap_config_loaded_for_reanchor, reanchor_doctrine_bundle,
             verify_doctrine_bundle, doctrine_input_roles,
-            doctrine_candidate_source_token,
+            doctrine_candidate_source_token, bootstrap_sources_for_agent,
         )
         from kestrel_sovereign.storage.db.interface import DatabaseError
 
@@ -614,10 +614,12 @@ class CommandHandler:
         source_token = doctrine_candidate_source_token(
             candidate, bootstrap_files, project_root=project_root,
             extra_paths=extra_paths,
+            bootstrap_sources=bootstrap_sources_for_agent(self.agent, bootstrap_files),
         )
         candidate_roles = doctrine_input_roles(
             candidate, bootstrap_files, project_root=project_root,
             extra_paths=extra_paths,
+            bootstrap_sources=bootstrap_sources_for_agent(self.agent, bootstrap_files),
         )
 
         if len(parts) == 1:
@@ -626,6 +628,11 @@ class CommandHandler:
                 f"Current receipt: {receipt_status}\n"
                 f"Literal candidate from this agent's loaded inputs: {candidate.hash}\n"
                 f"Files: {', '.join(candidate.files) or '(none)'}\n"
+                "Bootstrap sources: "
+                + (", ".join(f"{name}={path}" for name, path in zip(
+                    candidate_roles["bootstrap_names"],
+                    candidate_roles["bootstrap_sources"],
+                )) or "(none)") + "\n"
                 f"Source confirmation token: {source_token}\n"
                 "To ratify, send !reanchor-doctrine followed by the exact "
                 "64-character candidate hash and source confirmation token."
@@ -639,26 +646,12 @@ class CommandHandler:
                 f"🚨 Doctrine re-anchor refused: candidate is {candidate.hash}, "
                 "not the supplied hash. Nothing was written."
             )
-        previous_roles = node.properties.get(PROP_BUNDLE_INPUT_ROLES)
-        checkout_source_changed = (
-            isinstance(previous_roles, dict)
-            and all(key in previous_roles for key in (
-                "checkout_root", "default_files", "extra_files",
-            ))
-            and any(candidate_roles[key] != previous_roles[key] for key in (
-                "checkout_root", "default_files", "extra_files",
-            ))
-        )
-        if len(parts) < 3 and (
-            checkout_source_changed
-            or (candidate.hash == anchored_hash
-                and candidate.files != node.properties.get(PROP_BUNDLE_FILES))
-        ):
+        if len(parts) != 3:
             return (
-                "🚨 Doctrine source paths or roles changed; provide the source "
-                "confirmation token from a fresh preview. Nothing was written."
+                "🚨 Doctrine re-anchor refused: provide the source confirmation "
+                "token from a fresh preview. Nothing was written."
             )
-        if len(parts) == 3 and (
+        if (
             re.fullmatch(r"[0-9a-f]{64}", parts[2]) is None
             or parts[2] != source_token
         ):
@@ -705,6 +698,31 @@ class CommandHandler:
                 f"⚠️ {write_status}, but a newer doctrine receipt {verified.hash} "
                 "was verified before this command completed. Inspect the current "
                 "anchor and candidate again."
+            )
+        try:
+            current_node = await self.agent.storage.get_node(self.agent.agent_id)
+            if current_node is None:
+                raise DoctrineBundleError("Agent identity node disappeared")
+            current_bootstrap = OrderedDict(builder._bootstrap_files)
+            current_extras = current_node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
+            current_snapshot = compute_doctrine_bundle_for_receipt(
+                project_root=project_root, extra_paths=current_extras,
+                bootstrap_files=current_bootstrap, anchored_hash=new_hash,
+            )
+            current_token = doctrine_candidate_source_token(
+                current_snapshot, current_bootstrap, project_root=project_root,
+                extra_paths=current_extras,
+                bootstrap_sources=bootstrap_sources_for_agent(self.agent, current_bootstrap),
+            )
+        except (OSError, ValueError, DoctrineBundleError) as exc:
+            return f"⚠️ {write_status}, but source verification failed: {exc}"
+        if (
+            current_token != source_token
+            or current_node.properties.get(PROP_BUNDLE_INPUT_ROLES) != candidate_roles
+        ):
+            return (
+                f"⚠️ {write_status}, but source paths changed before verification. "
+                "Inspect the current anchor and candidate again."
             )
         if not wrote_receipt:
             return f"✅ Doctrine bundle already anchored at {new_hash}; no write needed."

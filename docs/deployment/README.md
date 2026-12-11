@@ -627,7 +627,8 @@ Then, for each agent in a multi-agent home:
    `!reanchor-doctrine` with no argument. This recovery command works even
    when normal cognition is restricted. It reports whether the existing
    receipt still verifies, the literal candidate hash from the agent's loaded
-   inputs, the source confirmation token, and contributing files without writing.
+   inputs, the source confirmation token, contributing files, and the effective
+   bootstrap source paths without writing.
    A historical receipt may
    verify even when the literal candidate differs. If the replacement candidate
    is ineligible, the preview still reports whether the existing receipt verifies.
@@ -644,8 +645,9 @@ Then, for each agent in a multi-agent home:
    bootstrap load and reload it before requesting a new candidate.
    Two contributing doctrine files with the same prompt-injection basename
    also refuse ratification; rename or remove the conflicting extra. A moved
-   extra with the same basename and bytes can keep the same hash, but the
-   command still writes the newly authorized source paths into the receipt.
+   extra or bootstrap input with the same basename and bytes can keep the
+   same hash, but the command still writes the newly authorized source paths
+   into the receipt.
 3. Send `!reanchor-doctrine` again: anchored and candidate hashes must match.
    Check the next full-doctrine signal for success and the host log for any
    new `doctrine_bundle_drift`. Repeat for every agent; one agent's receipt
