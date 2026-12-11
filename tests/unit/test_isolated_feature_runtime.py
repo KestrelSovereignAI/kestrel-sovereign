@@ -1684,9 +1684,9 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('event_failure', [False, True])
+@pytest.mark.parametrize('change', ['added', 'event-failure', 'order'])
 async def test_idle_catalog_change_respects_the_original_mount(
-    native_tool_effect_agent, monkeypatch, tmp_path, event_failure,
+    native_tool_effect_agent, monkeypatch, tmp_path, change,
 ):
     from kestrel_sdk.tools.base import ToolCategory, ToolSchema
     from kestrel_sovereign.auth import CallerContext, caller_context_scope
@@ -1707,16 +1707,19 @@ async def test_idle_catalog_change_respects_the_original_mount(
     class ExpandedClient(FakeIsolatedClient):
         async def list_tools(self):
             tools = await super().list_tools()
-            return [*tools, {**tools[0], 'name': 'added'}]
+            if change == 'order' or self is not clients[0]:
+                tools.append({**tools[0], 'name': 'added'})
+            if change == 'order' and self is not clients[0]:
+                tools.reverse()
+            return tools
 
         def on_event(self, handler):
-            if event_failure:
+            if change == 'event-failure' and self is not clients[0]:
                 raise RuntimeError('Event registration failed')
             super().on_event(handler)
 
     def create_client(**kwargs):
-        cls = ExpandedClient if clients else FakeIsolatedClient
-        client = cls(**kwargs)
+        client = ExpandedClient(**kwargs)
         clients.append(client)
         return client
 
@@ -1727,13 +1730,13 @@ async def test_idle_catalog_change_respects_the_original_mount(
         bindings = []
         agent.register_dynamic_tools(feature.tool_name, feature.get_tools(), feature=feature, pin=True,
             on_registered=lambda _, binding: bindings.append(binding))
-        original, = bindings
+        original = bindings[0]
         feature._last_used_monotonic -= 7200
         assert await feature._retire_idle_generation(
             expected_activity_generation=feature._activity_generation,
             expected_last_used=feature._last_used_monotonic,
         )
-        if event_failure:
+        if change == 'event-failure':
             result = await feature.call_isolated_tool('ping', {'message': 'wake'})
             assert result['success'] is False
             assert original.is_current
@@ -1744,6 +1747,11 @@ async def test_idle_catalog_change_respects_the_original_mount(
             with caller_context_scope(CallerContext.sovereign()):
                 result = await drive_native(agent, lambda: original.invoke({'message': 'wake'},
                     session_id='isolated-wake-session', operation_id='isolated-wake-operation'))
+            if change == 'order':
+                assert result['success'] is True
+                assert original.is_current
+                assert clients[-1].calls == [('ping', {'message': 'wake'})]
+                return
             assert result['success'] is False
             assert 'Tool registration expired' in result['error']
             assert not original.is_current

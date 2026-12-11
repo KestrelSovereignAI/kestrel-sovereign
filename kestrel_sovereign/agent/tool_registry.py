@@ -1107,8 +1107,7 @@ class ToolRegistryMixin:
                     aliases[name] = (old, new, definition)
 
         desired = [*tools, *unrelated]
-        if canonical and (len(mounted) != len(desired)
-                          or any(old is not new for old, new in zip(mounted, desired))):
+        if canonical and Counter(map(id, mounted)) != Counter(map(id, desired)):
             self.register_dynamic_tools(owner, desired, feature=feature,
                 pin=owner in self._pinned_features, replace_existing=True)
 
