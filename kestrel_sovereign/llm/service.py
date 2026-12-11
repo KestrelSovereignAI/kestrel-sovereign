@@ -3141,6 +3141,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         self, model_override: Optional[str],
     ) -> tuple[Optional[str], Optional[str]]:
         """Return the budget model and any automatic Plan model it commits to."""
+        from .codex_adapter import CodexAdapter
+
         if self.disabled or self._effective_force_local_only(False):
             return None, None
         selected = self._resolve_model_selector(model_override)
@@ -3157,7 +3159,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             if routing.meta.explicit_selection
             or not self._skip_unconfigured_route(provider, routing.meta.authorized_vendors)
         ), None)
-        if primary is None or primary.get("name") != "openai:plan":
+        if primary is None or primary.get("name") != "openai:plan" or not isinstance(primary.get("adapter"), CodexAdapter):
             return (selected["selector"], None) if concrete_override else (None, None)
         if routing.target_model not in (None, "", "auto"):
             return f"openai:plan/{routing.target_model}", None
@@ -7070,6 +7072,10 @@ No other text or formatting.
             resolved = self._resolve_model_selector(target_selector, providers=providers)
             target_provider = resolved.get("provider")
             target_model = resolved.get("model")
+            override_selection = self._call_override_selection(model_override)
+            if override_selection and override_selection["model"] is None:
+                # A route-only override leaves every candidate's default intact.
+                target_model = None
             if target_provider:
                 matched = self._filter_providers_by_selector(providers, target_provider)
                 if matched:

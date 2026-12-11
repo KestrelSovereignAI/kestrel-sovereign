@@ -315,6 +315,31 @@ async def test_generation_uses_the_budgeted_plan_model(llm_service, entrypoint, 
 
 
 @pytest.mark.asyncio
+async def test_openai_vendor_override_uses_each_routes_default_during_fallback(llm_service):
+    from tests.unit.test_codex_adapter import _TEXT_TURN, _adapter_with
+
+    api = llm_service.providers[0]
+    api["adapter"].get_response.side_effect = LLMServiceError("API route unavailable")
+    plan = _adapter_with(_TEXT_TURN)
+    app = plan._client
+    app.aclose = AsyncMock()
+    llm_service.providers = [api, {
+        **api, "name": "openai:plan", "route": "plan", "model": "auto", "adapter": plan, "client": None,
+    }]
+    llm_service.config["route_priority"] = ["openai:api", "openai:plan"]
+    llm_service._track_model_usage = AsyncMock()
+
+    response = await llm_service.generate_with_messages(
+        messages=[{"role": "user", "content": "hello"}], model_override="openai",
+    )
+
+    assert response == "Hello"
+    assert api["adapter"].get_response.await_args.kwargs["model"] == api["model"]
+    start = next(params for method, params in app.requests if method == "turn/start")
+    assert start.get("model") != api["model"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("plan_accepts_images", [True, False])
 async def test_automatic_plan_vision_uses_live_model_modalities(llm_service, plan_accepts_images):
     from kestrel_sovereign.llm.codex_adapter import CodexAdapter

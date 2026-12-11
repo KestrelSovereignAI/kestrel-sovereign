@@ -135,6 +135,23 @@ class TestModelDiscoveryCheck:
         assert result["status"] == "fail"
         assert derive_overall_status([result]) == "degraded"
 
+    @pytest.mark.asyncio
+    async def test_plan_failure_is_scoped_to_its_agent_and_keeps_the_api_catalog_healthy(self):
+        agent = _agent(pinned_vendor="openai", providers=[{"name": "openai:plan", "vendor": "openai"}])
+        agent.llm_service._route_discovery_failures = {"openai:plan": "CodexChatGPTAccountRequired: private provider text"}
+        get_shared_model_cache().set([], outcomes={"openai": VendorDiscoveryOutcome.ok()})
+
+        plan = await check_model_discovery(agent)
+        assert plan["status"] == "fail"
+        assert plan["details"]["failed_vendors"] == {}
+        assert plan["details"]["failed_routes"] == {
+            "openai:plan": {"status": "failed", "error": "CodexChatGPTAccountRequired"},
+        }
+        assert "private provider text" not in str(plan)
+
+        api_agent = _agent(providers=[{"name": "openai:api", "vendor": "openai"}])
+        assert (await check_model_discovery(api_agent))["status"] == "pass"
+
 
 class TestLlmServiceSurfacesDroppedMandate:
     @pytest.mark.asyncio

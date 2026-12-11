@@ -284,6 +284,21 @@ async def test_bare_plan_model_override_uses_route_qualified_budget():
 
 
 @pytest.mark.asyncio
+async def test_automatic_openai_route_uses_its_configured_adapter():
+    from kestrel_sovereign.llm.openai_adapter import OpenAIAdapter
+    from tests.utils.process_local_llm_service import process_local_service
+
+    service = process_local_service([{
+        "name": "openai:plan", "vendor": "openai", "route": "plan", "model": "auto",
+        "adapter": MagicMock(spec=OpenAIAdapter),
+    }])
+    service.discover_models_for_route = AsyncMock()
+
+    assert await service.prepare_turn_context_model(None) == (None, None)
+    service.discover_models_for_route.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_disabled_service_does_not_prepare_a_plan_turn():
     from kestrel_sovereign.llm.codex_adapter import CodexAdapter
     from tests.utils.process_local_llm_service import process_local_service
