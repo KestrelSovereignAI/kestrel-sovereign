@@ -14,6 +14,7 @@ import time
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import partial
 from types import FunctionType, MethodType
 from typing import Any, Callable, Collection, Dict, List
 from uuid import uuid4
@@ -115,19 +116,24 @@ def _tool_implementation(tool):
     """Snapshot the callable and the objects bound to a catalog wrapper."""
     declared = getattr(tool, "func", None)
     execute = tool.execute if declared is None else declared
+    applications = []
+    while isinstance(execute, partial):
+        applications.append((execute.args, dict(execute.keywords or {})))
+        execute = execute.func
     function = getattr(execute, "__func__", execute)
     if not isinstance(function, FunctionType):
-        return execute, (), (), {}
+        return execute, (), (), {}, applications
     captures = tuple(cell.cell_contents for cell in function.__closure__ or ())
     if declared is not None:
         captures = (getattr(execute, "__self__", None), *captures)
     identity = function if declared is not None else function.__code__
-    return identity, captures, function.__defaults__ or (), dict(function.__kwdefaults__ or {})
+    return (identity, captures, function.__defaults__ or (),
+            dict(function.__kwdefaults__ or {}), applications)
 
 
 def _same_tool_implementation(original, tool):
-    function, captures, defaults, named_defaults = original
-    current, current_captures, current_defaults, current_named = _tool_implementation(tool)
+    function, captures, defaults, named_defaults, applications = original
+    current, current_captures, current_defaults, current_named, current_apps = _tool_implementation(tool)
 
     def same_value(first, second):
         return first is second or (
@@ -135,13 +141,20 @@ def _same_tool_implementation(original, tool):
             and first.__self__ is second.__self__ and first.__func__ is second.__func__
         )
 
+    def same_positional(first, second):
+        return len(first) == len(second) and all(same_value(a, b) for a, b in zip(first, second))
+
+    def same_named(first, second):
+        return first.keys() == second.keys() and all(same_value(value, second[key])
+            for key, value in first.items())
+
     return (function is current
-            and len(captures) == len(current_captures)
-            and all(same_value(a, b) for a, b in zip(captures, current_captures))
-            and len(defaults) == len(current_defaults)
-            and all(same_value(a, b) for a, b in zip(defaults, current_defaults))
-            and named_defaults.keys() == current_named.keys()
-            and all(same_value(value, current_named[key]) for key, value in named_defaults.items()))
+            and same_positional(captures, current_captures)
+            and same_positional(defaults, current_defaults)
+            and same_named(named_defaults, current_named)
+            and len(applications) == len(current_apps)
+            and all(same_positional(args, other_args) and same_named(kwargs, other_kwargs)
+                for (args, kwargs), (other_args, other_kwargs) in zip(applications, current_apps)))
 
 
 def _capture_feature_catalog_tool(host, feature, tool):

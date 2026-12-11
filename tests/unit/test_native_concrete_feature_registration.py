@@ -1,6 +1,7 @@
 """Every concrete Feature route retains its original admitted owner and registration."""
 
 from types import SimpleNamespace
+from functools import partialmethod
 
 import pytest
 import pytest_asyncio
@@ -16,7 +17,7 @@ from tests.utils.native_tool_effects import drive_native
 pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(30)]
 
 
-@pytest_asyncio.fixture(params=[(Feature, 'decorated'), (Feature, 'plain'), (SDKFeature, 'decorated'), (SDKFeature, 'plain')], ids=['core-decorated', 'core-plain', 'sdk-decorated', 'sdk-plain'])
+@pytest_asyncio.fixture(params=[(Feature, 'decorated'), (Feature, 'plain'), (SDKFeature, 'decorated'), (SDKFeature, 'plain'), (Feature, 'partial')], ids=['core-decorated', 'core-plain', 'sdk-decorated', 'sdk-plain', 'core-partial'])
 async def concrete_feature(native_tool_effect_agent, tmp_path, request):
     host = await native_tool_effect_agent(did='did:test:concrete-original')
     foreign = await native_tool_effect_agent(did=host.did)
@@ -40,6 +41,17 @@ async def concrete_feature(native_tool_effect_agent, tmp_path, request):
             if tool_style == 'decorated':
                 return super().get_tools()
             original_feature = self
+            if tool_style == 'partial':
+                class PartialTool:
+                    name = 'concrete_effect'
+                    schema = ToolSchema(name, 'Use a bound partial method', ToolCategory.UTILITY)
+
+                    async def _call(self, feature):
+                        return await feature.concrete_effect()
+
+                    execute = partialmethod(_call, original_feature)
+
+                return [PartialTool()]
             class PlainTool:
                 name = 'concrete_effect'
                 schema = ToolSchema(name, 'Use the original feature host', ToolCategory.UTILITY)
@@ -186,7 +198,9 @@ async def test_original_catalog_tool_does_not_run_after_same_feature_remount(
                     p.feature.name, original.name, {}, sync=lane == 'a2a')
             if lane == 'subagent':
                 return await p.feature._execute_subagent_tool(tool_name=original.name,
-                    args={}, tools_by_name={original.name: original}, session_id='catalog-session')
+                    args={}, tools_by_name={original.name: original}, session_id='catalog-session',
+                    _catalog_registrations=p.feature._capture_subagent_catalog_registrations(
+                        p.host, [original]))
             return await p.host._dispatch_tool_call(
                 ToolCall(id='catalog-call', name=original.name, arguments={}), {},
                 p.host._known_tool_names(), [], 0, 'dispatch the catalog tool', session_id='catalog-session')

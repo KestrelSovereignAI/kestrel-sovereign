@@ -200,6 +200,49 @@ def mount_unrelated_direct_tool(host, feature, mount_owner):
     assert mount_owner in host._explored_features
 
 
+@pytest.mark.parametrize('inline', [False, True])
+async def test_catalog_tool_remounted_during_model_call_is_refused(canonical_subagent, inline):
+    host, feature, witness, model, _, _, invoke = canonical_subagent
+    mounted = []
+    model.inline = inline
+
+    def remount():
+        assert host.register_dynamic_tools(feature.tool_name, feature.get_tools()) == 1
+        mounted.append(True)
+
+    model.before_tool = remount
+    try:
+        await invoke('chat')
+    except ResourceConflict:
+        pass
+    assert mounted
+    assert not witness.exists()
+
+
+async def test_explicit_subagent_tool_can_share_a_catalog_name(canonical_subagent):
+    from kestrel_sdk.tools import ToolCategory, ToolSchema
+    from tests.utils.native_tool_effects import drive_native
+
+    host, feature, witness, _, _, _, _ = canonical_subagent
+    calls = []
+
+    class ExplicitTool:
+        name = 'native_leaf'
+        schema = ToolSchema(name, 'Call the explicit runtime tool', ToolCategory.UTILITY)
+
+        async def execute(self):
+            calls.append(True)
+            return {'success': True}
+
+    async def operation():
+        executor = feature._make_feature_inline_tool_executor(runtime_tools=[ExplicitTool()])
+        await executor(ExplicitTool.name, {})
+
+    await drive_native(host, operation)
+    assert calls == [True]
+    assert not witness.exists()
+
+
 @pytest.mark.parametrize('lane', ['chat', 'named'])
 async def test_unrelated_mount_after_permission_keeps_canonical_dispatch(canonical_subagent, lane):
     host, feature, witness, model, _, _, invoke = canonical_subagent
