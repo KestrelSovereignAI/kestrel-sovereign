@@ -1,0 +1,37 @@
+"""Read file bytes and verify the path still identifies their source."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Optional, Tuple
+
+
+FileIdentity = Tuple[int, int]
+
+
+def read_file_identity(path: Path) -> tuple[bytes, Optional[FileIdentity]]:
+    """Read bytes and identity from the same opened file descriptor."""
+    with path.open("rb") as handle:
+        content = handle.read()
+        try:
+            info = os.fstat(handle.fileno())
+        except (OSError, ValueError):
+            return content, None
+        device = getattr(info, "st_dev", None)
+        inode = getattr(info, "st_ino", None)
+        return content, (device, inode) if device and inode else None
+
+
+def verified_source_target(
+    path: Path, opened_identity: Optional[FileIdentity],
+) -> Optional[str]:
+    """Return the resolved target only while it names the opened file."""
+    if opened_identity is None:
+        return None
+    target = os.path.realpath(path)
+    try:
+        info = os.stat(target)
+    except OSError:
+        return None
+    return target if opened_identity == (info.st_dev, info.st_ino) else None

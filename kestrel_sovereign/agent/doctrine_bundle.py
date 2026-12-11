@@ -57,20 +57,23 @@ import hashlib
 import json
 import logging
 import os
-from os import stat as file_stat
 from collections import OrderedDict
 from dataclasses import dataclass
 from dataclasses import field
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
-from os.path import normpath, realpath
+from os.path import realpath
 from typing import Any, List, Optional, Tuple
 
 from kestrel_sovereign.storage.privacy_wrapper import (
     acquire_control_plane_capability,
 )
 from kestrel_sovereign.storage.async_graph_store import NodeSwapResult
+from kestrel_sovereign.source_identity import (
+    read_file_identity as _read_doctrine_identity,
+    verified_source_target as _verified_doctrine_target,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -430,6 +433,23 @@ def compute_ratifiable_doctrine_bundle(
             )
         return recorded.parts[-len(rel.parts):] == rel.parts
 
+    def same_missing_leaf(left: Path, right: Path) -> bool:
+        """Compare logical paths while preserving symlink traversal in parents."""
+        return left == right or (
+            left.parent.resolve(strict=False) / left.name
+            == right.parent.resolve(strict=False) / right.name
+        )
+
+    def moved_extra_source(recorded: str) -> Path:
+        """Rebase a recorded checkout source after the checkout root moves."""
+        old = Path(recorded)
+        old = old if old.is_absolute() else previous_root / old
+        try:
+            relative = old.relative_to(previous_root)
+        except ValueError:
+            return old
+        return _absolute_doctrine_path(project_root) / relative
+
     for default in DEFAULT_ANCHORED_PATHS:
         if cursor >= len(checkout_list):
             break
@@ -563,18 +583,16 @@ def compute_ratifiable_doctrine_bundle(
                 ) from exc
             rel = Path((extra_paths or [])[position - len(DEFAULT_ANCHORED_PATHS)])
             if complete_roles:
-                expected_old = rel if rel.is_absolute() else previous_root / rel
                 prior_targets = previous_input_roles.get("source_targets")
                 target_offset = len(previous_input_roles["default_files"])
                 recorded_extra = any(
-                    _recorded_path_matches_expected(recorded, expected_old)
-                    or normpath(str(_absolute_doctrine_path(expected_old))) == normpath(
-                        str(_absolute_doctrine_path(
-                            Path(recorded) if Path(recorded).is_absolute()
-                            else previous_root / recorded
-                        ))
+                    same_missing_leaf(path, moved_extra_source(recorded))
+                    or same_missing_leaf(
+                        path,
+                        Path(recorded) if Path(recorded).is_absolute()
+                        else previous_root / recorded,
                     )
-                    or realpath(expected_old) == (
+                    or realpath(path) == (
                         prior_targets[target_offset + index]
                         if prior_targets is not None else realpath(
                             Path(recorded) if Path(recorded).is_absolute()
@@ -814,35 +832,6 @@ def resolve_anchored_paths(
         else:
             paths.append(_absolute_doctrine_path(project_root / rel_path))
     return paths
-
-
-def _read_doctrine_identity(path: Path) -> Tuple[bytes, Optional[Tuple[int, int]]]:
-    """Read content and identity from one opened object, following aliases."""
-    with path.open("rb") as handle:
-        content = handle.read()
-        try:
-            info = os.fstat(handle.fileno())
-        except (OSError, ValueError):
-            # The literal contribution survives unavailable identity evidence.
-            return content, None
-        device = getattr(info, "st_dev", None)
-        inode = getattr(info, "st_ino", None)
-        identity = (device, inode) if device and inode else None
-        return content, identity
-
-
-def _verified_doctrine_target(
-    path: Path, opened_identity: Optional[Tuple[int, int]],
-) -> Optional[str]:
-    """Return the target only when it still names the opened file."""
-    if opened_identity is None:
-        return None
-    target = realpath(path)
-    try:
-        info = file_stat(target)
-    except OSError:
-        return None
-    return target if opened_identity == (info.st_dev, info.st_ino) else None
 
 
 def compute_doctrine_bundle_for_receipt(

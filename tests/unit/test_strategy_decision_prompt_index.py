@@ -1029,3 +1029,30 @@ async def test_rendered_index_keeps_source_of_cached_strategy(tmp_path):
         )
         assert DECISION_INDEX_SECTION in loader.load()
         assert loader._resolved_targets[DECISION_INDEX_SECTION] == str(first)
+
+
+@pytest.mark.asyncio
+async def test_rendered_index_reports_cached_path_when_fallback_file_appears(tmp_path):
+    data = tmp_path / "data"
+    defaults = tmp_path / "defaults"
+    data.mkdir()
+    defaults.mkdir()
+    used = _write_strategy(data, [_decision("Cached decision")])
+    fallback = _write_strategy(defaults, [_decision("Unrelated decision")])
+    async with governed_storage(str(tmp_path / "kestrel.db"), AGENT) as (storage, _raw):
+        agent = _agent(storage, data)
+        await _features(agent)
+        used.rename(data / "archived.yaml")
+        loader = BootstrapLoader(
+            agent_data_path=str(data), extra_paths=[str(defaults)],
+            file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=(decision_index_section(agent),),
+        )
+
+        content = loader.load()[DECISION_INDEX_SECTION]
+
+        assert "Cached decision" in content
+        assert "Unrelated decision" not in content
+        assert loader._resolved_paths[DECISION_INDEX_SECTION] == str(used)
+        assert loader._resolved_paths[DECISION_INDEX_SECTION] != str(fallback)
+        assert loader._resolved_targets[DECISION_INDEX_SECTION] == str(used)

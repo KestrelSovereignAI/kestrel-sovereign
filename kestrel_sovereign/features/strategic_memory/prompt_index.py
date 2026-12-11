@@ -225,11 +225,17 @@ def decision_index_section(agent: Any) -> RenderedSection:
             return None
         return strategic.decision_index(max_chars)
 
+    def source_path() -> Optional[str]:
+        strategic = agent.get_feature("StrategicMemoryFeature")
+        path = getattr(strategic, "_strategy_path", None)
+        return str(path) if path is not None else None
+
     return RenderedSection(
         name=DECISION_INDEX_SECTION,
         source=StrategicMemoryFeature.STRATEGY_FILENAME,
         render=render,
         is_failure=lambda text: text.startswith("Decision index unavailable:"),
+        source_path=source_path,
         source_target=lambda: getattr(
             agent.get_feature("StrategicMemoryFeature"),
             "_strategy_source_target", None,

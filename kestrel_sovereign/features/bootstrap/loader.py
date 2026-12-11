@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
 from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.source_identity import read_file_identity, verified_source_target
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,7 @@ class RenderedSection:
     source: str
     render: Callable[[int], Optional[str]]
     is_failure: Optional[Callable[[str], bool]] = None
+    source_path: Optional[Callable[[], Optional[str]]] = None
     source_target: Optional[Callable[[], Optional[str]]] = None
 
 DEFAULT_MAX_BYTES_PER_FILE = 10_240      # 10 KB
@@ -731,7 +733,11 @@ class BootstrapLoader:
                         "cutting it"
                     )
                     continue
-                source_path = self._find_file(section.source)
+                source_path = (
+                    section.source_path()
+                    if section.source_path is not None
+                    else self._find_file(section.source)
+                )
                 self._cache[filename] = content
                 self._resolved_paths[filename] = (
                     str(source_path) if source_path else section.source
@@ -779,7 +785,13 @@ class BootstrapLoader:
                         ", ".join(sorted(INDEX_ONLY_FILES)),
                     )
                     continue
-                raw_content = filepath.read_text(encoding="utf-8")
+                raw, opened_identity = read_file_identity(filepath)
+                source_target = verified_source_target(filepath, opened_identity)
+                if source_target is None:
+                    raise OSError(
+                        f"Bootstrap source changed while reading: {filepath}"
+                    )
+                raw_content = raw.decode("utf-8")
                 source_chars = len(raw_content)
                 content = raw_content
                 if not content.strip():
@@ -802,7 +814,7 @@ class BootstrapLoader:
 
                 self._cache[filename] = content
                 self._resolved_paths[filename] = str(filepath)
-                self._resolved_targets[filename] = realpath(filepath)
+                self._resolved_targets[filename] = source_target
                 self._source_chars[filename] = source_chars
                 truncated_chars = max(source_chars - len(content), 0)
                 if truncated_chars > 0:

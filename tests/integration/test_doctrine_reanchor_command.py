@@ -787,6 +787,65 @@ async def test_reanchor_refuses_missing_extra_with_equivalent_path_spelling(tmp_
 
 
 @pytest.mark.asyncio
+async def test_moved_checkout_keeps_absolute_extra_required(tmp_path):
+    old_root = tmp_path / "old"
+    new_root = tmp_path / "new"
+    _checkout(old_root)
+    _checkout(new_root)
+    old_extra = old_root / "EXTRA.md"
+    old_extra.write_text("Operator guidance\n")
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Moved absolute extra",
+            properties={"doctrine_anchored_paths": [str(old_extra)]},
+        ))
+        agent = _agent(storage, new_root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=old_root, bootstrap_files=OrderedDict(),
+        )
+        node = await storage.get_node(DID)
+        node.properties["doctrine_anchored_paths"] = [str(new_root / "EXTRA.md")]
+        await storage.add_node(node)
+
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+
+        assert "Previously anchored doctrine file is missing" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
+async def test_missing_optional_extra_respects_symlink_parent_traversal(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    outside = tmp_path / "outside"
+    (outside / "nested").mkdir(parents=True)
+    (outside / "EXTRA.md").write_text("Loaded guidance\n")
+    (root / "linked-dir").symlink_to(outside / "nested", target_is_directory=True)
+    extras = ["linked-dir/../EXTRA.md", "EXTRA.md"]
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Traversed extra",
+            properties={"doctrine_anchored_paths": extras},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        assert str(root / extras[0]) in before.files
+        assert str(root / extras[1]) not in before.files
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+
+        assert "Source confirmation token: " in preview
+        assert "Previously anchored doctrine file is missing" not in preview
+
+
+@pytest.mark.asyncio
 async def test_reanchor_with_relative_checkout_directory_records_absolute_sources(
     tmp_path, monkeypatch,
 ):
