@@ -3959,6 +3959,7 @@
         ".github/workflows/clean-install.yml",
         ".github/workflows/deploy.yml",
         ".github/workflows/weekly-analysis.yml",
+        "AGENTS.md",
         "deploy_config.toml",
         "kestrel_sovereign/server.py",
         "server.py"
@@ -5005,6 +5006,18 @@
       "render": "public",
       "status": "proposed",
       "title": "Core 0.66.20",
+      "type": "Release Note"
+    },
+    {
+      "existing_code_refs": [],
+      "findings": [],
+      "missing_code_refs": [],
+      "missing_links": [],
+      "path": "docs/releases/v0.66.21.md",
+      "privacy": "public",
+      "render": "public",
+      "status": "proposed",
+      "title": "Core 0.66.21",
       "type": "Release Note"
     },
     {

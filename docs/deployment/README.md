@@ -588,6 +588,91 @@ when missing, but never its parent, so a root on an unmounted volume is refused
 rather than recreated on the boot disk. Kestrel never deletes a copy: which
 ones to keep is the Sovereign's decision.
 
+### Updating checkout doctrine for an existing agent
+
+The source-checkout doctrine bundle includes the root `AGENTS.md`, the
+archived first-edition Constitution, the Tortoise Doctrine, and the agent's
+loaded bootstrap sections. A checkout update that changes one of these can
+make full-doctrine signals fail with `doctrine_bundle_drift` until the
+Sovereign ratifies the new bundle. `kestrel constitution reanchor` changes a
+different anchor and does not repair this condition.
+
+Before changing the checkout, confirm each affected agent is in NORMAL privacy mode.
+EPHEMERAL, ISOLATED, and DEIDENTIFIED modes refuse the persistent ratification
+receipt; a preview in those modes does not mean the write is permitted. Use the
+existing privacy transition flow to return to NORMAL if appropriate, or defer
+the update. If the checkout was already updated while ratification is blocked,
+restore the prior checkout bytes, fully restart the serving host, and verify
+the original anchor.
+
+Take a recoverable database backup for every affected agent, update the
+checkout, then **fully restart the serving host process**. Python module
+changes, including the first deployment of `!reanchor-doctrine`, require a
+host process restart; `kestrel restart <name>` alone does not reload the code
+of an in-process multi-agent host and can start a separate standalone server.
+The host restart loads new bootstrap files and rendered sections before a
+candidate hash is measured.
+
+New doctrine receipts record the checkout root and which files were defaults,
+extras, or bootstrap inputs. Older receipts can be ambiguous when they lack
+that source metadata, especially when `AGENTS.md` is a bare relative name.
+The command refuses to ratify an ambiguous missing input;
+an operator must establish the original source from backups or audit evidence
+and migrate the receipt metadata before retrying. A matching hash alone does
+not establish that source.
+
+Then, for each agent in a multi-agent home:
+
+1. In that agent's chat, authenticated as the Sovereign, send
+   `!reanchor-doctrine` with no argument. This recovery command works even
+   when normal cognition is restricted. It reports whether the existing
+   receipt still verifies, the literal candidate hash from the agent's loaded
+   inputs, the source confirmation token, contributing files, and the effective
+   bootstrap source paths and their resolved targets, plus resolved checkout
+   targets, without writing.
+   A historical receipt may
+   verify even when the literal candidate differs. If the replacement candidate
+   is ineligible, the preview still reports whether the existing receipt verifies.
+2. Review the changed doctrine and bootstrap inputs. To authorize those exact
+   bytes and source paths, send
+   `!reanchor-doctrine <64-character candidate hash> <source confirmation token>`
+   through the same Sovereign-authenticated route. If paths change after the
+   preview, request a fresh token. A missing or unreadable checkout
+   doctrine file, a missing previously anchored extra or still-configured
+   bootstrap input,
+   failed bootstrap configuration or canonical SOUL loading, invalid UTF-8,
+   a bootstrap order change that was not persisted for restart, or cached
+   bootstrap text that differs from a fresh durable load, or a decision index
+   whose canonical `STRATEGY.yaml` changed after loading or whose projection
+   did not complete,
+   or a `SOUL.md` disk seed still awaiting canonical promotion,
+   a navigation page
+   in the archived Constitution slot, a missing existing anchor or its prior
+   contributing-file list, a different
+   hash, or a failed compare-and-swap refuses the write. Repair a failed
+   bootstrap load and reload it before requesting a new candidate. A custom
+   bootstrap input intentionally removed from persistent configuration may
+   leave the receipt after its absence is confirmed by a fresh load.
+   Two contributing doctrine files with the same prompt-injection basename,
+   or a checkout extra that shadows a loaded bootstrap file, also refuse
+   ratification; rename or remove the conflicting extra. A moved
+   extra or bootstrap input with the same basename and bytes can keep the
+   same hash, but the command still writes the newly authorized source paths
+   into the receipt.
+3. Send `!reanchor-doctrine` again: anchored and candidate hashes must match.
+   Check the next full-doctrine signal for success and the host log for any
+   new `doctrine_bundle_drift`. Repeat for every agent; one agent's receipt
+   does not update another's.
+
+The ratification records the previous and new hashes plus authorization on
+the agent identity node, preserving each superseded anchor's file list and
+timestamp alongside its receipt in history.
+If verification after a write fails, the command
+reports that the anchor changed but does not claim success. Restore the
+intended checkout bytes and inspect a new candidate before any further
+ratification. The command uses the running agent's bootstrap cache, including
+rendered sections, rather than guessing those inputs from an offline shell.
+
 ## Typical dev deploy flow
 
 ```bash

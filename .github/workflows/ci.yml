@@ -512,6 +512,27 @@ jobs:
       - name: Verify live Phoenix UI assets through the host proxy
         run: uv run --no-sync python -m pytest tests/integration/test_phoenix_runtime.py -q
 
+  kestrel-admin-chat:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    needs: lint-and-imports
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          enable-cache: true
+      - name: Install Core and the admin feature
+        run: |
+          uv sync --python 3.14 --locked
+          uv pip install --no-deps 'kestrel-feature-kestrel-admin @ git+https://github.com/KestrelSovereignAI/kestrel-feature-kestrel-admin.git@fd9232f1b57d763f89e5559d18562d411312fac3'
+          uv run --no-sync python -c 'from kestrel_feature_kestrel_admin.feature import KestrelAdminFeature'
+      - name: Exercise chat approval and persistence on a two-agent host
+        run: uv run --no-sync pytest -q tests/integration/test_peer_feature_administration.py tests/unit/test_sse_approval_events.py --timeout=120
+
   mcp-permission-seam:
     runs-on: ubuntu-latest
     env:
@@ -558,6 +579,7 @@ jobs:
           tests/integration/test_mcp_apps_host.py
           tests/integration/test_mcp_input_host.py
           tests/integration/test_mcp_task_host.py
+          tests/integration/test_mcp_task_wait.py
           tests/integration/test_mcp_permission_host_restart.py
           tests/integration/test_mcp_permission_unknown_restart.py
           tests/integration/test_tool_effect_host_boot.py
@@ -992,8 +1014,8 @@ jobs:
 
   # Integration tests (with services)
   # Skipped on main-branch pushes — by then the PR that landed this code
-  # already ran integration-tests against the merge commit. Re-running on
-  # the squash-merge adds cost without new signal. The integration +
+  # already ran integration-tests against the merge commit. Re-running after
+  # merging to main adds cost without new signal. The integration +
   # llm-tests suite is also the heaviest (services, GPUs, API credits),
   # more suited to local verification and special cases. See #682.
   #
@@ -1439,7 +1461,7 @@ jobs:
   # instance.
   #
   # Same `if:` as integration-tests, byte for byte: it is a browser tier, so a
-  # squash-merge to main or a duplicate issue-* push run skips it like the
+  # merge to main or a duplicate issue-* push run skips it like the
   # other expensive tiers. Pull requests always run it.
   console-smoke:
     # Pin this browser/native-library environment; ubuntu-latest moved to

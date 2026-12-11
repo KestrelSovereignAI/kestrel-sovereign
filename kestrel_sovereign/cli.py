@@ -943,7 +943,7 @@ async def _holds_conversation_history(db_path, dsn) -> bool:
 
 
 async def _run_auth_login(args) -> int:
-    """Run an interactive provider login flow with SIGINT cancellation."""
+    """Verify the ChatGPT login used by the Plan route, with SIGINT cancellation."""
     route = (args.route or "").strip().lower()
     if route != "openai:plan":
         print(
@@ -959,6 +959,7 @@ async def _run_auth_login(args) -> int:
     from kestrel_sovereign.llm.codex_app_server import (
         CodexAppServerCancelled,
         CodexAppServerClient,
+        CodexChatGPTAccountRequired,
     )
 
     token = AuthCancellationToken()
@@ -977,12 +978,15 @@ async def _run_auth_login(args) -> int:
             old_handler = signal.getsignal(signal.SIGINT)
             signal.signal(signal.SIGINT, lambda _signum, _frame: _cancel_login())
 
-        client = CodexAppServerClient()
+        client = CodexAppServerClient(require_chatgpt_account=True)
         try:
             await client.ensure_started(cancellation_token=token)
         except CodexAppServerCancelled:
             print(f"{route} login cancelled.")
             return 130
+        except CodexChatGPTAccountRequired as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         finally:
             await client.aclose()
     finally:

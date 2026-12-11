@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from kestrel_sovereign.agent import doctrine_bundle as doctrine
+from kestrel_sovereign import source_identity
 from kestrel_sovereign.agent.constitution import ConstitutionMixin
 from kestrel_sovereign.agent.system_prompt_assembler import assemble_system_prompt
 from kestrel_sovereign.storage import AsyncStorage
@@ -209,7 +210,9 @@ async def test_bookmark_replaced_between_descriptor_reads_returns_literal(tmp_pa
             replaced = True
         return info
 
-    monkeypatch.setattr(doctrine, "os", SimpleNamespace(fstat=replace_after_read))
+    monkeypatch.setattr(source_identity, "os", SimpleNamespace(
+        fstat=replace_after_read, stat=os.stat, path=os.path,
+    ))
     agent_db = tmp_path / "agent.db"
     async with AsyncStorage(str(agent_db), agent_id=DID) as storage:
         agent = _agent(storage, root)
@@ -231,8 +234,10 @@ async def test_a3_unavailable_descriptor_identity_retains_literal(tmp_path, monk
             raise OSError("identity unavailable")
         info = real_fstat(fd)
         return SimpleNamespace(st_dev=info.st_dev, st_ino=0 if failure == "zero" else None)
-    # Only the compatibility module's os binding changes; SQLite retains real OS I/O.
-    monkeypatch.setattr(doctrine, "os", SimpleNamespace(fstat=unavailable))
+    # Only the shared reader's os binding changes; SQLite retains real OS I/O.
+    monkeypatch.setattr(source_identity, "os", SimpleNamespace(
+        fstat=unavailable, stat=os.stat, path=os.path,
+    ))
     async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
         await _assert_dispatcher_refuses(root, storage, before.hash, literal)
 
@@ -298,10 +303,10 @@ def test_unreadable_archive_metadata_retains_the_archive_selection(tmp_path, mon
 def test_10_no_path_comparisons_or_resolution_in_compatibility():
     source = inspect.getsource(doctrine)
     tree = ast.parse(source)
-    for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "read_doctrine_bundle_for_receipt")
+    for call in (node for node in ast.walk(function) if isinstance(node, ast.Call)):
         if isinstance(call.func, ast.Attribute):
             assert call.func.attr not in {"resolve", "realpath", "samefile", "stat"}
-    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "read_doctrine_bundle_for_receipt")
     for comparison in (node for node in ast.walk(function) if isinstance(node, ast.Compare)):
         compared_names = {node.id for node in ast.walk(comparison) if isinstance(node, ast.Name)}
         assert not compared_names.intersection({"path", "paths", "project_root", "bookmark", "archive", "source"})

@@ -9,6 +9,8 @@ This test file would have caught the bug where:
   !model-set google/gemini-3-pro-preview
 incorrectly set vendor="google" instead of vendor="openrouter".
 """
+from contextlib import asynccontextmanager
+
 import pytest
 from unittest.mock import MagicMock, AsyncMock
 
@@ -65,14 +67,22 @@ def _make_parent_agent():
     parent = MagicMock()
     parent.storage = mock_storage
     parent.context_builder = _make_ctx_builder_stub()
+    parent.features = {}
     return parent
 
 
+@asynccontextmanager
+async def _mandate_change():
+    yield
+
+
 def _make_llm_service_stub():
-    """Provide the async plan-pin boundary used by direct OpenAI routes."""
+    """Give every model-routing fixture the same synchronous and async contracts."""
     service = MagicMock()
-    service.prepare_plan_pin = AsyncMock()
     service.set_model_preference = MagicMock()
+    service.get_current_mandate = MagicMock(return_value={"preference": {}})
+    service.mandate_change = _mandate_change
+    service.prepare_plan_pin = AsyncMock(return_value=None)
     return service
 
 
@@ -83,7 +93,6 @@ class TestModelSetRouting:
     def mock_llm_service(self):
         """Create a mock LLMService with vendor/route-shaped providers."""
         service = _make_llm_service_stub()
-        service.get_current_mandate = MagicMock(return_value={"preference": {}})
         # Composite names under the new schema.
         service.providers = [
             {"name": "openai:api", "vendor": "openai", "route": "api"},
@@ -109,6 +118,7 @@ class TestModelSetRouting:
         result = await model_agent.set_model("google/gemini-3-pro-preview")
 
         assert result.status is ToolResultStatus.OK
+        mock_llm_service.prepare_plan_pin.assert_not_awaited()
         mock_llm_service.set_model_preference.assert_called_once()
         model_name, vendor, route = mock_llm_service.set_model_preference.call_args[0]
 
@@ -156,6 +166,9 @@ class TestModelSetRouting:
         result = await model_agent.set_model("openai/gpt-5")
 
         assert result.status is ToolResultStatus.OK
+        mock_llm_service.prepare_plan_pin.assert_awaited_once_with(
+            "gpt-5", "openai", None
+        )
         model_name, vendor, route = mock_llm_service.set_model_preference.call_args[0]
 
         # This IS a direct vendor format

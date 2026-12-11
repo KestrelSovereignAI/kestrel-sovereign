@@ -8,6 +8,13 @@ import pytest
 from scripts import docs_okf, docs_verify
 
 
+def test_merge_subject_pr_number_precedes_branch_issue_number():
+    assert docs_verify.parse_pr_number(
+        "Merge pull request #4438 from owner/fix/#271"
+    ) == 4438
+    assert docs_verify.parse_pr_number("docs: update guide (#271)") == 271
+
+
 def test_report_links_wrap_space_containing_targets():
     assert (
         docs_verify.report_link_for(

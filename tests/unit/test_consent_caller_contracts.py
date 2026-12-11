@@ -76,6 +76,7 @@ class TestModelConsentCaller:
 
         model_agent = ModelAgent(agent=parent_agent)
         model_agent.llm_service = MagicMock()
+        model_agent.llm_service.prepare_plan_pin = AsyncMock()
         model_agent.llm_service.get_model_preference = MagicMock(
             return_value={"vendor": "openai", "model": "gpt-5", "route": None}
         )
@@ -108,6 +109,7 @@ class TestModelConsentCaller:
 
         model_agent = ModelAgent(agent=parent_agent)
         model_agent.llm_service = MagicMock()
+        model_agent.llm_service.prepare_plan_pin = AsyncMock()
         model_agent.llm_service.get_model_preference = MagicMock(
             return_value={"vendor": "openai", "model": "gpt-5", "route": None}
         )

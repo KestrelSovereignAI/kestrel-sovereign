@@ -39,6 +39,10 @@ RECOVERY_COMMAND_POLICY: Final[Mapping[str, RecoveryCommandRule]] = MappingProxy
             requires_sovereign=True,
             allowed_in_safe_mode=True,
         ),
+        "!reanchor-doctrine": RecoveryCommandRule(
+            requires_sovereign=True,
+            allowed_in_safe_mode=True,
+        ),
         "!get-privacy-mode": RecoveryCommandRule(),
         "!privacy-status": RecoveryCommandRule(),
         "!bootstrap-status": RecoveryCommandRule(),

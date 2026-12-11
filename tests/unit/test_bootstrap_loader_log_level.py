@@ -101,10 +101,14 @@ class TestMissingOptionalFilesAreDebugNotWarning:
         soul_path = agent_dir / "SOUL.md"
         soul_path.write_text("real content")
 
-        def boom(*_args, **_kwargs):
-            raise OSError("disk error")
+        original_open = Path.open
 
-        monkeypatch.setattr(Path, "read_text", boom)
+        def unreadable(path, *args, **kwargs):
+            if path == soul_path:
+                raise OSError("disk error")
+            return original_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", unreadable)
 
         loader = BootstrapLoader(agent_data_path=str(agent_dir))
         with caplog.at_level(logging.WARNING, logger=loader.__module__):

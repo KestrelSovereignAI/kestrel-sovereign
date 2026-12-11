@@ -217,7 +217,8 @@ async def _with_one_deadline(call, *silent, deadline: float = DEADLINE):
 
 
 def _failures() -> Dict[str, str]:
-    return get_shared_model_cache().snapshot().discovery_failures
+    snapshot = get_shared_model_cache().snapshot()
+    return snapshot.discovery_failures if snapshot is not None else {}
 
 
 def _deadline_warnings(caplog) -> List[str]:
@@ -233,6 +234,44 @@ def _deadline_warnings(caplog) -> List[str]:
 # --------------------------------------------------------------------------
 # Each step overruns on its own, as that vendor's failure
 # --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_api_sibling", [False, True])
+async def test_silent_plan_catalog_gets_one_discovery_deadline(with_api_sibling):
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
+    plan = _Vendor("openai", silent=(CHAT,))
+    adapter = CodexAdapter()
+    adapter.list_models = plan.list_models
+    api = _Vendor("openai")
+    service = _service(api) if with_api_sibling else _service()
+    plan_route = _route(plan)
+    plan_route.update(name="openai:plan", route="plan", adapter=adapter, capabilities={})
+    service.providers.append(plan_route)
+    service.reconcile_embedding_capabilities = AsyncMock()
+    service.reconcile_decision_capabilities = AsyncMock()
+
+    if with_api_sibling:
+        models = await service.discover_all_models(use_cache=False)
+        assert plan.calls[CHAT] == 0
+
+        async def list_plan():
+            with pytest.raises(DiscoveryStepTimeout):
+                await service.discover_models_for_route("openai", "plan")
+
+        _, elapsed = await _with_one_deadline(list_plan(), plan)
+    else:
+        models, elapsed = await _with_one_deadline(
+            service.discover_all_models(use_cache=False), plan
+        )
+
+    assert elapsed == pytest.approx(DEADLINE)
+    assert plan.calls[CHAT] == plan.cancelled[CHAT] == 1
+    assert service._route_catalogs == {"openai:plan": []}
+    assert [model.id for model in models] == (["openai-chat"] if with_api_sibling else [])
+    assert "openai" not in _failures()
+    assert "openai:plan" in service.route_discovery_failures["openai:plan"]
 
 
 @pytest.mark.asyncio

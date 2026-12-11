@@ -1470,6 +1470,7 @@ class AgentManager:
         base_data_dir: Optional[Path] = None,
         *,
         startup_config_path: Optional[Path] = None,
+        startup_roster_source_path: Optional[Path] = None,
         startup_runtime_env: Optional[Mapping[str, str]] = None,
         startup_roster_enabled: bool = True,
         hosted_telegram_route_attestation_resolver_factory: Optional[
@@ -1513,6 +1514,12 @@ class AgentManager:
             else self._base_data_dir / "multi_agent.toml"
         )
         configured_roster = Path(configured_roster).expanduser()
+        self._startup_active_roster_source_path = configured_roster.absolute()
+        source_roster = (
+            startup_roster_source_path
+            if startup_roster_source_path is not None else configured_roster
+        )
+        self._startup_roster_source_path = Path(source_roster).expanduser().absolute()
         self._startup_config_path = (
             configured_roster.resolve()
             if startup_roster_enabled and configured_roster.is_file()
@@ -1865,6 +1872,31 @@ class AgentManager:
             runtime_env=self._startup_runtime_env,
             runtime_base=self._base_data_dir,
         )
+
+    def _current_agent_feature_profile(
+        self, name: str, fallback_features: Optional[set[str]] = None,
+    ) -> Optional[set[str]]:
+        """Read the roster profile that the next hosted startup will use."""
+        path = self._startup_roster_source_path
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            if path == self._startup_active_roster_source_path:
+                if self._startup_config_path is None:
+                    return fallback_features
+                raise ValueError("Startup roster disappeared after this host began") from None
+            path = self._startup_active_roster_source_path
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                if self._startup_config_path is None:
+                    return fallback_features
+                raise ValueError("Startup roster disappeared after this host began") from None
+        roster = self._load_startup_config(path)
+        config = roster.agents.get(name)
+        if not isinstance(config, LocalAgentConfig):
+            raise ValueError(f"Agent {name!r} is not a local entry in the startup roster")
+        return set(config.features) if config.features is not None else None
 
     def _isolated_runtime_scope(self, agent_did: str) -> tuple[Path, str]:
         """Return this host's canonical mutable runtime scope for one agent.
@@ -3164,6 +3196,13 @@ class AgentManager:
                     semantic_maintenance_allow_prior_verified_snapshot=(
                         semantic_maintenance_allow_prior_verified_snapshot
                     ),
+                )
+
+            if self._startup_roster_enabled:
+                agent._restart_feature_profile_resolver = (
+                    lambda agent_name=name, fallback=allowed_features: (
+                        self._current_agent_feature_profile(agent_name, fallback)
+                    )
                 )
 
             # Ready hooks may invoke cognition during initialize(), while the

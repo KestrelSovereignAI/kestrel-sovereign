@@ -13,12 +13,15 @@ import pytest
 from kestrel_sovereign.agent.constitution import ConstitutionMixin
 from kestrel_sovereign.agent.doctrine_bundle import (
     DoctrineBundleDriftError, anchor_doctrine_bundle, compute_doctrine_bundle_hash,
-    resolve_anchored_paths, verify_doctrine_bundle,
+    compute_doctrine_bundle_for_receipt, resolve_anchored_paths, verify_doctrine_bundle,
 )
+from kestrel_sovereign.auth import CallerContext
+from kestrel_sovereign.command_handler import CommandHandler
 from kestrel_sovereign.features.constitution import ConstitutionFeature
 from scripts import build_docs_site, docs_okf, docs_verify, generate_feature_docs
 
 ROOT = Path(__file__).resolve().parents[2]
+LEGACY_INPUTS = ROOT / "tests/fixtures/archival/doctrine_reader_legacy"
 OLD = "docs/principles/KESTREL_CONSTITUTION.md"
 ARCHIVE = "doctrine/constitutions/v1/KESTREL_CONSTITUTION.md"
 RELEASE = "kestrel_sovereign/data/constitutions/v2/KESTREL_CONSTITUTION.md"
@@ -28,6 +31,10 @@ RELEASE_URL = f"https://github.com/KestrelSovereignAI/kestrel-sovereign/blob/con
 def _original_bytes(path):
     if path == OLD and (ROOT / ARCHIVE).is_file():
         path = ARCHIVE
+    elif path in ("AGENTS.md", "docs/TORTOISE_DOCTRINE.md"):
+        return (LEGACY_INPUTS / f"{Path(path).name}.snapshot").read_bytes().replace(
+            b"\r\n", b"\n"
+        )
     # This fixture reconstructs the recorded LF checkout. Real Git CRLF
     # receipt continuity is exercised separately in test_doctrine_reader_identity.
     return (ROOT / path).read_bytes().replace(b"\r\n", b"\n")
@@ -129,6 +136,38 @@ def test_legacy_custom_checkout_and_explicit_old_path_remain_literal(tmp_path):
     _write(tmp_path, OLD, b"Changed operator input")
     assert _snapshot(tmp_path, [OLD]).hash != before.hash
     assert (tmp_path / ARCHIVE).read_bytes() == custom
+
+
+@pytest.mark.asyncio
+async def test_reanchor_preview_labels_verified_historical_receipt_separately(tmp_path):
+    for path in (OLD, "docs/TORTOISE_DOCTRINE.md", "AGENTS.md"):
+        _write(tmp_path, path, _original_bytes(path))
+    prior = _snapshot(tmp_path, [OLD])
+    _write(tmp_path, ARCHIVE, (tmp_path / OLD).read_bytes())
+    _write(tmp_path, OLD, (ROOT / OLD).read_bytes())
+    bootstrap = OrderedDict([("SOUL.md", "A local personality.\n")])
+    assert compute_doctrine_bundle_for_receipt(
+        project_root=tmp_path, extra_paths=[OLD],
+        bootstrap_files=bootstrap, anchored_hash=prior.hash,
+    ).hash == prior.hash
+    literal = _snapshot(tmp_path, [OLD])
+    assert literal.hash != prior.hash
+    node = SimpleNamespace(properties={
+        "doctrine_bundle_hash": prior.hash,
+        "doctrine_bundle_files": prior.files,
+        "doctrine_anchored_paths": [OLD],
+    })
+    agent = SimpleNamespace(
+        agent_id="did:test:historical-preview",
+        storage=SimpleNamespace(get_node=AsyncMock(return_value=node)),
+        _resolve_project_root_for_doctrine=AsyncMock(return_value=tmp_path),
+        context_builder=SimpleNamespace(_bootstrap_files=bootstrap),
+    )
+    preview = await CommandHandler(agent).handle(
+        "!reanchor-doctrine", caller=CallerContext.sovereign(),
+    )
+    assert "Current receipt: verified" in preview
+    assert f"Literal candidate from this agent's loaded inputs: {literal.hash}" in preview
 
 
 def test_installed_bundle_without_docs_retains_missing_doc_behavior(tmp_path):

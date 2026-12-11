@@ -1478,6 +1478,7 @@ class StreamingMixin:
         # Snapshot tool schemas before planning so dry/live accounting and the
         # eventual provider payload use identical registry bytes.
         feature_tools = self._build_all_tools()
+        effective_model = model_override or await self.check_solvency()
         context_result = await self.context_manager.build_context(
             query=user_input,
             constitution=constitution,
@@ -1489,6 +1490,8 @@ class StreamingMixin:
             reflection_guidance=reflection_guidance,
             system_prompt_addendum=system_prompt_addendum,
             tools=feature_tools,
+            prepare_turn_model=not force_local_only,
+            model_override=effective_model,
             # Span attribution only (#2940) — same as the non-streaming path.
             session_id=session_id,
         )
@@ -1575,11 +1578,6 @@ class StreamingMixin:
                     system_prompt = f"{prefix}\n{system_prompt}"
             except Exception:
                 pass
-
-        # Determine model
-        effective_model = model_override
-        if not effective_model:
-            effective_model = await self.check_solvency()
 
         # ``feature_tools`` was captured before context planning.
 
@@ -1668,6 +1666,9 @@ class StreamingMixin:
         resolved_context = resolve_turn_invocation_context(
             self.llm_service, invocation_context, session_id
         )
+        budgeted_plan_model = getattr(context_result, "budgeted_plan_model", None)
+        if isinstance(resolved_context, LLMInvocationContext) and isinstance(budgeted_plan_model, str):
+            resolved_context = replace(resolved_context, budgeted_plan_model=budgeted_plan_model)
 
         # #2674 finding 2: ``audit_hook_snapshot`` was captured at the TOP of
         # this method — BEFORE USER_PROMPT_SUBMIT — so a USER_PROMPT hook that

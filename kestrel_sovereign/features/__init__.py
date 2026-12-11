@@ -266,7 +266,7 @@ def _reject_duplicate_feature_entry_points(feature_eps) -> None:
         )
 
 
-def get_disabled_features() -> Set[str]:
+def get_disabled_features(*, strict: bool = False) -> Set[str]:
     """
     Get the set of disabled feature names from environment and kestrel.toml.
 
@@ -293,17 +293,25 @@ def get_disabled_features() -> Set[str]:
         # package's site-packages parent.
         from kestrel_sovereign.paths import project_dir as _resolve_project_dir
         toml_path = _resolve_project_dir() / "kestrel.toml"
-        if toml_path.exists():
+        if strict:
             try:
-                import tomllib
-            except ImportError:
-                import tomli as tomllib
-            with open(toml_path, "rb") as f:
-                data = tomllib.load(f)
-            toml_disabled = data.get("features", {}).get("disabled", [])
-            if isinstance(toml_disabled, list):
-                disabled.update(toml_disabled)
-    except Exception:
+                toml_path.lstat()
+            except FileNotFoundError:
+                return disabled
+        elif not toml_path.exists():
+            return disabled
+        try:
+            import tomllib
+        except ImportError:
+            import tomli as tomllib
+        with open(toml_path, "rb") as f:
+            data = tomllib.load(f)
+        toml_disabled = data.get("features", {}).get("disabled", [])
+        if isinstance(toml_disabled, list):
+            disabled.update(toml_disabled)
+    except Exception as exc:
+        if strict:
+            raise ValueError(f"Cannot read host feature disables: {exc}") from exc
         pass  # Don't break feature loading if toml parsing fails
 
     return disabled
@@ -810,6 +818,12 @@ def resolve_feature_canonical_name(name: str) -> Optional[str]:
     return None
 
 
+def agent_profile_includes_feature(agent, feature_name: str) -> bool:
+    """Check the configured profile, before runtime enablement or mandate filtering."""
+    profile = getattr(agent, "_allowed_features", None)
+    return profile is not None and feature_name in profile
+
+
 def discover_features(agent, allowed_features: Optional[Set[str]] = None) -> List[Feature]:
     """
     Discover and instantiate Feature classes from local directory and entry_points.
@@ -822,8 +836,9 @@ def discover_features(agent, allowed_features: Optional[Set[str]] = None) -> Lis
         agent: The KestrelAgent instance to pass to feature constructors
         allowed_features: If provided, only load features whose class name
             is in this set. Mandatory features (from MANDATORY_FEATURES) are
-            always loaded regardless. If None, all features are loaded
-            (backward-compatible default).
+            always loaded regardless. If None, load all features except those
+            that declare ``requires_explicit_agent_profile`` and are not in
+            the agent's configured profile.
 
     Returns:
         List of instantiated Feature objects
@@ -871,6 +886,12 @@ def discover_features(agent, allowed_features: Optional[Set[str]] = None) -> Lis
         class_name = feature_class.__name__
 
         if not _feature_allowed(class_name):
+            return
+
+        if (
+            getattr(feature_class, "requires_explicit_agent_profile", False)
+            and not agent_profile_includes_feature(agent, class_name)
+        ):
             return
 
         # External (SDK-base) features lack the runtime-coupled subagent-dispatch

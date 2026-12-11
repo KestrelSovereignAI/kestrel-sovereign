@@ -152,7 +152,7 @@ from kestrel_sovereign.logging_config import (
     session_id_var,
     setup_logging,
 )
-from kestrel_sovereign.multi_agent.config import resolve_multi_agent_path
+from kestrel_sovereign.multi_agent.config import host_registry_path, resolve_multi_agent_path
 from kestrel_sovereign.paths import (
     AGENT_DB_PATH_ENV,
     runtime_path_env,
@@ -3689,8 +3689,12 @@ async def _lifespan_startup(app: FastAPI):
 
             multi_agent_runtime_base = Path.cwd()
             multi_agent_runtime_env = os.environ
+            active_roster_path = host_registry_path(
+                multi_agent_runtime_env, multi_agent_runtime_base,
+                selected_path=multi_agent_path,
+            )
             config = MultiAgentConfig.load(
-                str(multi_agent_path) if multi_agent_path.exists() else None,
+                active_roster_path,
                 auto_discover_fallback=True,
                 runtime_env=multi_agent_runtime_env,
                 runtime_base=multi_agent_runtime_base,
@@ -3699,9 +3703,8 @@ async def _lifespan_startup(app: FastAPI):
             manager = AgentManager(
                 base_data_dir=multi_agent_runtime_base,
                 execution_custody_factory=_standalone_runtime_execution_custody,
-                startup_config_path=(
-                    multi_agent_path if multi_agent_path.exists() else None
-                ),
+                startup_config_path=active_roster_path,
+                startup_roster_source_path=multi_agent_path,
                 startup_runtime_env=multi_agent_runtime_env,
                 mcp_oauth_host_policy=getattr(app.state, "mcp_oauth_policy", None),
             )
@@ -3732,7 +3735,7 @@ async def _lifespan_startup(app: FastAPI):
             # write — their agents re-discover from agent_data/ on boot.
             app.state.multi_agent_config = config
             app.state.multi_agent_config_path = (
-                multi_agent_path if multi_agent_path.exists() else None
+                active_roster_path if active_roster_path.exists() else None
             )
             # Endpoint roster reloads must validate against the same live
             # environment and project base as startup. Reconstructing the

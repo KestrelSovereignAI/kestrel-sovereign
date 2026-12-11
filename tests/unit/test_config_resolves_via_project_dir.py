@@ -20,6 +20,7 @@ These tests cover the two angles:
 
 from __future__ import annotations
 
+from pathlib import Path
 import pytest
 
 from kestrel_sovereign import paths
@@ -50,6 +51,28 @@ def test_load_section_returns_empty_when_no_kestrel_toml(tmp_path, monkeypatch):
     monkeypatch.delenv("KESTREL_DB_PATH", raising=False)
 
     assert load_section("llm") == {}
+
+
+def test_strict_load_section_refuses_inaccessible_agent_config(tmp_path, monkeypatch):
+    from kestrel_sovereign import config
+
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir()
+    monkeypatch.setenv("KESTREL_DB_PATH", str(agent_dir))
+    monkeypatch.setattr(config, "_project_root_for_config", lambda: tmp_path)
+    (tmp_path / "kestrel.toml").write_text("[bootstrap]\nmax_total_chars = 1000\n")
+    agent_config = agent_dir / "kestrel.toml"
+    original_lstat = Path.lstat
+
+    def blocked_lstat(path, *args, **kwargs):
+        if path == agent_config:
+            raise PermissionError("agent config cannot be traversed")
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", blocked_lstat)
+
+    with pytest.raises(ValueError, match="Cannot inspect"):
+        load_section("bootstrap", strict=True)
 
 
 def test_load_section_walks_up_from_cwd_to_find_marker(tmp_path, monkeypatch):

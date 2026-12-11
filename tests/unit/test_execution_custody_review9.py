@@ -410,7 +410,7 @@ async def test_actual_supervisor_fences_loss_and_joins_child(monkeypatch, tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_sync_catalog_worker_retains_original_ambient_admission():
+async def test_live_catalog_build_uses_original_ambient_admission():
     from kestrel_sovereign.execution_custody import (
         bind_execution_custody, current_execution_custody,
     )
@@ -426,7 +426,9 @@ async def test_sync_catalog_worker_retains_original_ambient_admission():
     service._route_specific_catalog_adapters = lambda: iter([("synthetic", Adapter())])
     with bind_execution_custody(Authority()) as original:
         service._ensure_route_catalogs_sync()
-    assert calls == [original], "worker dropped the original caller admission"
+        assert calls == [], "sync route setup performed live discovery"
+        await service._build_route_catalogs()
+    assert calls == [original], "async discovery dropped the original caller admission"
     assert service._route_catalogs == {"synthetic": []}
 
 

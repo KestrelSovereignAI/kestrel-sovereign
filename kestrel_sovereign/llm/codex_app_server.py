@@ -38,7 +38,7 @@ import json
 import logging
 import os
 import re
-import shutil
+import tempfile
 import tomllib
 from pathlib import Path
 from functools import wraps
@@ -74,35 +74,17 @@ logger = logging.getLogger(__name__)
 # Security floor for the native-tool isolation flags below. Older builds may
 # expose provider-native shell/MCP/browser surfaces that bypass Kestrel's
 # dynamic-tool dispatcher, hooks, approval queue, and audit log (#1965).
-MIN_CODEX_APP_SERVER_VERSION = "0.145.0-alpha.0"
-# New Codex minor releases can add native item/tool types. Refuse an unreviewed
-# protocol line until Kestrel updates its allow/deny inventory (#1965).
-MAX_CODEX_APP_SERVER_VERSION_EXCLUSIVE = "0.146.0-alpha.0"
+MIN_CODEX_APP_SERVER_VERSION = "0.171.0-alpha.13.2"
 
-# Kestrel is the tool host. Codex is only the inference transport. Every
-# provider-native surface that can execute locally, load third-party code, or
-# discover an ambient host integration is disabled at process launch. These
-# names are stable in the 0.145+ feature registry guarded by the floor above.
-_CODEX_DISABLED_NATIVE_FEATURES = (
-    "apps",
-    "browser_use",
-    "browser_use_external",
-    "browser_use_full_cdp_access",
-    "code_mode",
-    "code_mode_host",
-    "computer_use",
-    "hooks",
-    "in_app_browser",
-    "multi_agent",
-    "plugins",
-    "remote_plugin",
-    "shell_snapshot",
-    "shell_tool",
-    "skill_mcp_dependency_install",
-    "tool_suggest",
-    "unified_exec",
-    "workspace_dependencies",
-)
+# Kestrel is the tool host. Codex is only the inference transport. Read every
+# feature from the selected binary and disable all except these reviewed
+# inference-only capabilities. New names are disabled automatically.
+_CODEX_INFERENCE_FEATURE_ALLOWLIST = {
+    "compaction_image_budget": "Limits images used by remote compaction.",
+    "enable_request_compression": "Compresses upstream inference requests.",
+    "reasoning_effort_override": "Selects remote reasoning effort.",
+    "unified_image_budget": "Limits images sent for remote inference.",
+}
 
 # Codex app-server frames are newline-delimited JSON, but a completed item can
 # include a full reasoning snapshot.  Keep an explicit ceiling so a malformed
@@ -111,17 +93,12 @@ _CODEX_DISABLED_NATIVE_FEATURES = (
 CODEX_APP_SERVER_MAX_FRAME_BYTES = 64 * 1024 * 1024
 CODEX_APP_SERVER_READ_CHUNK_BYTES = 64 * 1024
 
-# Resolution order for the binary. It ships inside a desktop app bundle
-# and is deliberately NOT on PATH (reference: codex-cli-path), which is
-# why ``which codex`` misleads. An explicit env override wins. The
-# standalone Codex.app was absorbed into ChatGPT.app (mid-2026), which
-# carries the binary at the same Resources-relative location — probe the
-# current bundle first, then the legacy one for unmigrated machines.
+# An explicit override wins; otherwise use the binary embedded in ChatGPT.app.
 _CODEX_BIN_ENV = "KESTREL_CODEX_APP_SERVER_BIN"
-_CODEX_BUNDLE_PATHS = (
-    "/Applications/ChatGPT.app/Contents/Resources/codex",
-    "/Applications/Codex.app/Contents/Resources/codex",
-)
+_FEATURE_PROBE_OUTPUT_LIMIT = 1024 * 1024
+_FEATURE_PROBE_TIMEOUT_SECONDS = 20
+_MAX_DORMANT_PROTOCOL_REFUSALS = 128
+_CODEX_BUNDLE_PATH = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
 
 # Server→client approval/elicitation requests we answer deterministically
 # so a turn can complete (mirrors kestrel-claw's
@@ -149,6 +126,52 @@ class CodexAppServerError(RuntimeError):
     (which fallback should handle as usual) should check
     :class:`CodexAppServerTransportError` instead.
     """
+
+
+class CodexProtocolRefusal(CodexAppServerError):
+    """A provider event or request crossed the reviewed protocol boundary."""
+
+
+_ALLOWED_CODEX_ITEM_TYPES = frozenset({
+    "userMessage", "agentMessage", "reasoning", "plan", "functionCallOutput",
+    "contextCompaction", "dynamicToolCall",
+})
+
+
+class CodexNativeItemRefusal(CodexProtocolRefusal):
+    def __init__(self, item_type: object) -> None:
+        label = item_type[:128] if isinstance(item_type, str) else None
+        super().__init__(
+            f"Codex emitted unreviewed provider-native item {label!r}; "
+            "failing openai:plan because its effects did not enter Kestrel's dispatcher."
+        )
+
+    async def audit(self, app: CodexAppServerClient) -> None:
+        await app._record_default_decline(
+            "codex/unreviewedItem", {}, reason="unknown_native_item",
+        )
+
+
+def codex_item_refusal(item: object) -> Optional[CodexNativeItemRefusal]:
+    item_type = item.get("type") if isinstance(item, dict) else None
+    if isinstance(item_type, str) and item_type in _ALLOWED_CODEX_ITEM_TYPES:
+        return None
+    return CodexNativeItemRefusal(item_type)
+
+
+def codex_turn_items_refusal(turn: object) -> Optional[CodexNativeItemRefusal]:
+    items = turn.get("items", []) if isinstance(turn, dict) else []
+    if not isinstance(items, list):
+        return CodexNativeItemRefusal(None)
+    for item in items:
+        refusal = codex_item_refusal(item)
+        if refusal is not None:
+            return refusal
+    return None
+
+
+class CodexChatGPTAccountRequired(CodexAppServerError):
+    """The app-server is not signed in with a ChatGPT account."""
 
 
 class CodexAppServerTransportError(CodexAppServerError):
@@ -190,36 +213,30 @@ def resolve_codex_binary() -> str:
     """Return the path to the codex binary or raise with a fix hint."""
     override = os.environ.get(_CODEX_BIN_ENV)
     if override:
-        if not Path(override).exists():
+        if not Path(override).is_file():
             raise CodexAppServerError(
-                f"{_CODEX_BIN_ENV}={override!r} does not exist."
+                f"{_CODEX_BIN_ENV}={override!r} does not exist or is not a file."
             )
         return override
-    for bundle_path in _CODEX_BUNDLE_PATHS:
-        if Path(bundle_path).exists():
-            return bundle_path
-    found = shutil.which("codex")
-    if found:
-        return found
+    if Path(_CODEX_BUNDLE_PATH).is_file():
+        return _CODEX_BUNDLE_PATH
     raise CodexAppServerError(
-        "codex binary not found. Install the ChatGPT app (or the legacy "
-        f"Codex app/CLI), or set {_CODEX_BIN_ENV} to its path. (It ships "
-        "inside ChatGPT.app and is intentionally off PATH.)"
+        "codex binary not found in ChatGPT.app at "
+        f"{_CODEX_BUNDLE_PATH}; install ChatGPT.app or set {_CODEX_BIN_ENV}."
     )
 
 
 def _version_tuple(v: str) -> tuple:
-    """``0.131.0-alpha.9`` → comparable key.
-
-    Numeric (major, minor, patch) dominates; a prerelease/build suffix
-    ranks *below* the same numeric with no suffix (``-1`` sentinel),
-    matching kestrel-claw's ``parseVersionForComparison``.
-    """
-    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(.*)$", v.strip())
+    """Comparable semantic version, including numeric prerelease components."""
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?", v.strip())
     if not m:
-        return (0, 0, 0, 0)
+        raise ValueError(f"invalid codex version: {v!r}")
     major, minor, patch, suffix = m.groups()
-    return (int(major), int(minor), int(patch), 0 if not suffix else -1)
+    prerelease = tuple(
+        (0, int(part)) if part.isdigit() else (1, part)
+        for part in suffix.split(".")
+    ) if suffix else ()
+    return (int(major), int(minor), int(patch), bool(not suffix), prerelease)
 
 
 def _parse_user_agent_version(user_agent: str) -> Optional[str]:
@@ -232,7 +249,7 @@ def _parse_user_agent_version(user_agent: str) -> Optional[str]:
 
 
 def _validated_codex_version(user_agent: str) -> str:
-    """Return a version inside Kestrel's reviewed security window.
+    """Return a version at or above Kestrel's verified feature-flag floor.
 
     An unidentified build cannot prove that the native-tool disable flags and
     protocol item inventory have the semantics this boundary relies on.
@@ -244,17 +261,34 @@ def _validated_codex_version(user_agent: str) -> str:
             "to start without a verifiable native-tool security boundary."
         )
     version = _version_tuple(detected)
-    if (
-        version < _version_tuple(MIN_CODEX_APP_SERVER_VERSION)
-        or version >= _version_tuple(MAX_CODEX_APP_SERVER_VERSION_EXCLUSIVE)
-    ):
+    if version < _version_tuple(MIN_CODEX_APP_SERVER_VERSION):
         raise CodexAppServerError(
-            "codex app-server version outside Kestrel's reviewed security "
-            f"window [{MIN_CODEX_APP_SERVER_VERSION}, "
-            f"{MAX_CODEX_APP_SERVER_VERSION_EXCLUSIVE}); detected "
-            f"{detected}. Update Kestrel or install a reviewed Codex build."
+            "codex app-server version below Kestrel's verified feature-flag "
+            f"floor {MIN_CODEX_APP_SERVER_VERSION}; detected {detected}."
         )
     return detected
+
+
+def _parse_codex_features(output: str) -> dict[str, str]:
+    """Inventory every feature the selected binary knows, or fail closed."""
+    names: dict[str, str] = {}
+    for line in output.splitlines():
+        match = re.fullmatch(
+            r"([A-Za-z_][A-Za-z_0-9.]*)\s+"
+            r"(stable|experimental|under development|deprecated|removed)\s+"
+            r"(true|false)", line.strip(),
+        )
+        if match is None or match.group(1) in names:
+            raise CodexAppServerError(
+                "codex features list returned an unparseable or duplicate feature; "
+                "refusing the native-tool boundary."
+            )
+        names[match.group(1)] = match.group(2)
+    if not names:
+        raise CodexAppServerError(
+            "codex features list returned no features; refusing the native-tool boundary."
+        )
+    return names
 
 
 def _extract_safe_user_config_defaults(toml_text: str) -> str:
@@ -280,17 +314,61 @@ def _extract_safe_user_config_defaults(toml_text: str) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
+class _CodexFeatureProbe(asyncio.SubprocessProtocol):
+    """Collect bounded output from the feature inventory subprocess."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.output = {1: bytearray(), 2: bytearray()}
+        self.complete: asyncio.Future[None] = loop.create_future()
+        self.closed = asyncio.Event()
+
+    def pipe_data_received(self, fd: int, data: bytes) -> None:
+        if self.complete.done():
+            return
+        output = self.output[fd]
+        if len(output) + len(data) > _FEATURE_PROBE_OUTPUT_LIMIT:
+            self.complete.set_exception(
+                CodexAppServerError("codex features list exceeded its output limit")
+            )
+        else:
+            output.extend(data)
+
+    def pipe_connection_lost(self, fd: int, exc: Exception | None) -> None:
+        if exc is not None and not self.complete.done():
+            self.complete.set_exception(exc)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        if not self.complete.done():
+            if exc is None:
+                self.complete.set_result(None)
+            else:
+                self.complete.set_exception(exc)
+        self.closed.set()
+
+
 class CodexAppServerClient:
     """One managed ``codex app-server`` process + JSON-RPC multiplexer."""
 
-    def __init__(self, binary: Optional[str] = None, *, client_version: str = "0.1.0"):
+    def __init__(
+        self, binary: Optional[str] = None, *, client_version: str = "0.1.0",
+        require_chatgpt_account: bool = False,
+    ):
         self._binary = binary or resolve_codex_binary()
+        self._require_chatgpt_account = require_chatgpt_account
+        self._disabled_native_features: tuple[str, ...] = ()
+        self._disabled_active_features: tuple[str, ...] = ()
         self._client_version = client_version
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._reader_task: Optional[asyncio.Task] = None
         self._stderr_task: Optional[asyncio.Task] = None
         self._next_id = 1
         self._pending: Dict[int, asyncio.Future] = {}
+        self._pending_thread_starts: dict[int, Optional[CodexProtocolRefusal]] = {}
+        self._thread_start_owners: dict[int, asyncio.Task] = {}
+        self._unclaimed_thread_starts: dict[str, tuple[asyncio.Task, Callable]] = {}
+        self._pending_turn_starts: dict[int, Optional[str]] = {}
+        self._thread_protocol_refusals: dict[str, CodexProtocolRefusal] = {}
+        self._unbound_protocol_refusal: Optional[CodexProtocolRefusal] = None
         # Notification sinks, keyed by threadId. Notifications carry
         # ``params.threadId`` and are routed only to the owning turn so
         # concurrent turns never cross-contaminate. Global events
@@ -336,6 +414,7 @@ class CodexAppServerClient:
         # only tasks registered with a turn's dynamic-tool handler.
         self._server_request_tasks: dict[asyncio.Task, Callable] = {}
         self._server_request_failure: BaseException | None = None
+        self._protocol_retirement: Optional[CodexProtocolRefusal] = None
         self._closing = False
         self._retiring = False
         self._close_task: asyncio.Task | None = None
@@ -368,6 +447,8 @@ class CodexAppServerClient:
                     self._require_connection_open()
                     await self._handshake(cancellation_token=cancellation_token)
                     self._require_connection_open()
+                    if self._unbound_protocol_refusal is not None:
+                        raise self._unbound_protocol_refusal
                     self._initialized = True
                 finally:
                     self._auth_cancellation_token = previous_token
@@ -384,7 +465,9 @@ class CodexAppServerClient:
             except BaseException as retirement_error:
                 raise execution_terminal_error(startup_error, retirement_error)
             self._startup_retryable = (
-                isinstance(startup_error, asyncio.CancelledError)
+                isinstance(startup_error, (
+                    asyncio.CancelledError, CodexChatGPTAccountRequired, CodexAppServerTransportError,
+                ))
                 and not is_execution_control_error(startup_error)
                 and not self._explicitly_closed
             )
@@ -475,18 +558,27 @@ class CodexAppServerClient:
         # review #1394 P2.
         cwd_escaped = cwd_for_codex.replace("\\", "\\\\").replace('"', '\\"')
         bridged_config = kestrel_codex_home / "config.toml"
+        feature_names = await self._read_codex_features()
+        disabled_features = tuple(sorted(
+            feature_names.keys() - _CODEX_INFERENCE_FEATURE_ALLOWLIST.keys(),
+            key=lambda name: (-name.count("."), name),
+        ))
+        self._disabled_native_features = disabled_features
+        self._disabled_active_features = tuple(
+            name for name in disabled_features if feature_names[name] != "removed"
+        )
         # This fixed block is redundant with the process flags and the
         # per-thread config. The three layers deliberately fail closed if a
-        # future refactor drops one. ``tools_view_image`` is a top-level
-        # native filesystem reader; web search is provider-native network IO.
+        # future refactor drops one. Web search is provider-native network IO.
         native_boundary_block = (
             'web_search = "disabled"\n'
-            'tools_view_image = false\n\n'
+            '\n'
             '[features]\n'
             + "".join(
-                f'{feature} = false\n'
-                for feature in _CODEX_DISABLED_NATIVE_FEATURES
+                f'{json.dumps(feature)} = false\n'
+                for feature in disabled_features
             )
+            + '\n[agents]\nenabled = false\n'
         )
         trusted_block = (
             f'\n[projects."{cwd_escaped}"]\n'
@@ -523,7 +615,7 @@ class CodexAppServerClient:
         # ``auth-bridge.ts``. Codex review #1394 P2.
         usable_oauth_login = self._load_chatgpt_login_params() is not None
         spawn_env = {**os.environ, "CODEX_HOME": str(kestrel_codex_home)}
-        if usable_oauth_login:
+        if usable_oauth_login or self._require_chatgpt_account:
             spawn_env.pop("OPENAI_API_KEY", None)
             spawn_env.pop("CODEX_API_KEY", None)
         try:
@@ -539,7 +631,7 @@ class CodexAppServerClient:
             # parsed, while a peer still cannot grow the asyncio buffer
             # without bound. See #1438 and #2711.
             codex_args = [self._binary]
-            for feature in _CODEX_DISABLED_NATIVE_FEATURES:
+            for feature in disabled_features:
                 codex_args.extend(("--disable", feature))
             codex_args.extend(("app-server", "--listen", "stdio://"))
             self._proc = await asyncio.create_subprocess_exec(
@@ -559,12 +651,56 @@ class CodexAppServerClient:
         # from an involuntary app-server exit without restarting
         # kestrel.
         self._closed_error = None
+        for thread_id in tuple(self._unclaimed_thread_starts):
+            self._release_thread_start(thread_id)
+        self._thread_protocol_refusals.clear()
+        self._unbound_protocol_refusal = None
         self._stderr_tail = []
         # The transport outlives individual occurrences. Per-turn handlers
         # rebind their captured turn; the reader must not inherit the first
         # occurrence's eventually retired authority/caller/lock contexts.
         self._reader_task = asyncio.create_task(self._read_loop(), context=contextvars.Context())
         self._stderr_task = asyncio.create_task(self._drain_stderr(), context=contextvars.Context())
+
+    async def _read_codex_features(self) -> dict[str, str]:
+        """Read the binary's feature registry before constructing launch flags."""
+        # The CLI loads configuration before listing features. A stale or
+        # partially written managed config must not prevent regenerating it.
+        with tempfile.TemporaryDirectory(prefix="kestrel-codex-features-") as probe_home:
+            return await self._read_codex_features_in_home(probe_home)
+
+    async def _read_codex_features_in_home(self, probe_home: str) -> dict[str, str]:
+        loop = asyncio.get_running_loop()
+        probe = _CodexFeatureProbe(loop)
+        try:
+            transport, _ = await loop.subprocess_exec(
+                lambda: probe, self._binary, "features", "list",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env={**os.environ, "CODEX_HOME": probe_home},
+            )
+            try:
+                async with asyncio.timeout(_FEATURE_PROBE_TIMEOUT_SECONDS):
+                    await probe.complete
+            except TimeoutError as exc:
+                raise CodexAppServerTransportError("codex features list timed out") from exc
+            finally:
+                # Close our pipe ends even when a wrapper's descendants
+                # inherited the other ends. The transport reaps the wrapper.
+                transport.close()
+                await probe.closed.wait()
+        except OSError as exc:
+            raise CodexAppServerError(f"codex features list could not start: {exc}") from exc
+        if transport.get_returncode() != 0:
+            raise CodexAppServerError(
+                "codex features list failed: "
+                f"exit={transport.get_returncode()}; stderr={bytes(probe.output[2][:200])!r}"
+            )
+        try:
+            return _parse_codex_features(probe.output[1].decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise CodexAppServerError("codex features list was not UTF-8") from exc
 
     async def _handshake(
         self,
@@ -612,6 +748,17 @@ class CodexAppServerClient:
                 logger.warning(
                     "codex account/login/start failed (continuing — auth "
                     "may still resolve from auth.json): %s", e,
+                )
+        if self._require_chatgpt_account:
+            reply = await self._request_unguarded(
+                "account/read", {"refreshToken": False}, timeout=15,
+                cancellation_token=cancellation_token,
+            )
+            account = reply.get("account") if isinstance(reply, dict) else None
+            if not isinstance(account, dict) or account.get("type") != "chatgpt":
+                raise CodexChatGPTAccountRequired(
+                    "openai:plan requires a signed-in ChatGPT account. "
+                    "Sign in to Codex with ChatGPT and retry."
                 )
 
     def _load_chatgpt_login_params(self) -> Optional[dict]:
@@ -853,7 +1000,7 @@ class CodexAppServerClient:
         return out
 
     def _require_connection_open(self) -> None:
-        failure = getattr(self, "_server_request_failure", None)
+        failure = getattr(self, "_server_request_failure", None) or self._protocol_retirement
         if failure is not None:
             raise failure
         if getattr(self, "_closing", False) or getattr(self, "_retiring", False):
@@ -896,9 +1043,10 @@ class CodexAppServerClient:
 
     async def _join_server_requests(self) -> None:
         requests = tuple(self._server_request_tasks.items())
-        for task, _ in requests:
-            if not task.done():
-                task.cancel()
+        if not self._protocol_retirement:
+            for task, _ in requests:
+                if not task.done():
+                    task.cancel()
         for task, completion in requests:
             outcome = await await_owned_task(task)
             # Cancellation before the original Task's first step cannot run
@@ -916,7 +1064,7 @@ class CodexAppServerClient:
 
     @property
     def replaceable_after_failed_startup(self) -> bool:
-        """Only cleanly retired, ordinarily cancelled startup may be replaced."""
+        """Replace a cleanly retired startup after cancellation or a recoverable failure."""
         task = self._close_task
         return (
             self._startup_retryable
@@ -971,7 +1119,7 @@ class CodexAppServerClient:
                         or is_execution_control_error(outcome.error)
                     ):
                         error = execution_terminal_error(error, outcome.error)
-            self._fail_all(error or CodexAppServerConnectionClosed("codex app-server closed"))
+            self._fail_all(error or self._protocol_retirement or CodexAppServerConnectionClosed("codex app-server closed"))
             self._initialized = False
             self._proc = None
         if error is not None:
@@ -1069,6 +1217,11 @@ class CodexAppServerClient:
         if frame and not discarding_oversized_frame:
             yield bytes(frame)
 
+    @staticmethod
+    async def _discard_stdout(stdout: asyncio.StreamReader) -> None:
+        while await stdout.read(CODEX_APP_SERVER_READ_CHUNK_BYTES):
+            pass
+
     async def _read_loop(self) -> None:
         assert self._proc and self._proc.stdout
         proc = self._proc
@@ -1085,6 +1238,8 @@ class CodexAppServerClient:
                     logger.warning("codex app-server: non-JSON line: %s", line[:200])
                     continue
                 self._dispatch(msg)
+                if self._protocol_retirement:
+                    break
         except asyncio.CancelledError as exc:
             if is_execution_control_error(exc):
                 self._retain_request_failure(exc)
@@ -1127,6 +1282,12 @@ class CodexAppServerClient:
             # No old default/turn handler may survive into a replacement
             # process. Keep restart fenced until physical request retirement.
             self._retiring = True
+            # The parser is finished, but the process can still fill its pipe
+            # while callbacks settle. Drain bytes without dispatching frames.
+            stdout_drain = (
+                asyncio.create_task(self._discard_stdout(proc.stdout))
+                if self._protocol_retirement else None
+            )
             request_error: BaseException | None = None
             try:
                 await self._join_server_requests()
@@ -1139,21 +1300,26 @@ class CodexAppServerClient:
             # normally vs crashed. Critical for diagnosing
             # CodexAppServerConnectionClosed reports (#1399).
             rc_value: Any = "?"
-            if proc is not None:
-                try:
-                    rc_value = await asyncio.wait_for(
-                        proc.wait(), timeout=1.0
-                    )
-                except asyncio.TimeoutError:
-                    # EOF is not proof the native process is retired. A peer
-                    # can close stdout while still owning a live stdin worker.
+            try:
+                if proc is not None:
                     try:
-                        proc.kill()
+                        rc_value = await asyncio.wait_for(proc.wait(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        # EOF can precede retirement of the native worker.
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                        rc_value = await proc.wait()
                     except ProcessLookupError:
-                        pass
-                    rc_value = await proc.wait()
-                except ProcessLookupError:
-                    rc_value = proc.returncode
+                        rc_value = proc.returncode
+            finally:
+                if stdout_drain is not None:
+                    if not stdout_drain.done():
+                        stdout_drain.cancel()
+                    drain_outcome = await await_owned_task(stdout_drain)
+                    if drain_outcome.error is not None and not isinstance(drain_outcome.error, asyncio.CancelledError):
+                        request_error = execution_terminal_error(request_error, drain_outcome.error)
             # Diagnostic tail goes to server logs only (#1412). Mirrors
             # the leak boundary established for the idle-timeout path in
             # #1410: ``CodexAppServerConnectionClosed`` propagates to
@@ -1169,7 +1335,7 @@ class CodexAppServerClient:
                     rc_value, tail,
                 )
             self._fail_all(
-                request_error or CodexAppServerConnectionClosed(
+                request_error or self._protocol_retirement or CodexAppServerConnectionClosed(
                     f"codex app-server exited (rc={rc_value})"
                 )
             )
@@ -1194,8 +1360,29 @@ class CodexAppServerClient:
         if mid is not None and method is None:
             # Response to one of our requests.
             fut = self._pending.pop(mid, None)
+            result = msg.get("result")
+            if mid in self._pending_turn_starts:
+                owner = self._pending_turn_starts.pop(mid)
+                if isinstance(result, dict):
+                    turn_refusal = codex_turn_items_refusal(result.get("turn"))
+                    if turn_refusal is not None:
+                        # Preserve the reply's turn ID for interruption while
+                        # immediately fencing tool callbacks in the reader.
+                        self._latch_protocol_refusal(turn_refusal, owner)
+            is_thread_start = mid in self._pending_thread_starts
+            refusal = self._pending_thread_starts.pop(mid, None)
+            owner = self._thread_start_owners.pop(mid, None)
+            if is_thread_start and isinstance(result, dict):
+                thread = result.get("thread")
+                if isinstance(thread, dict) and isinstance(thread.get("id"), str):
+                    thread_id = thread["id"]
+                    refusal = self._thread_protocol_refusals.pop(thread_id, None) or refusal
+                    if refusal is None and owner is not None and fut and not fut.done():
+                        refusal = self._retain_thread_start(thread_id, owner)
             if fut and not fut.done():
-                if "error" in msg and msg["error"] is not None:
+                if refusal is not None:
+                    fut.set_exception(refusal)
+                elif "error" in msg and msg["error"] is not None:
                     err = msg["error"]
                     fut.set_exception(
                         CodexAppServerError(
@@ -1204,13 +1391,14 @@ class CodexAppServerClient:
                         )
                     )
                 else:
-                    fut.set_result(msg.get("result"))
+                    fut.set_result(result)
             return
         if mid is not None and method is not None:
             if (
                 getattr(self, "_closing", False)
                 or getattr(self, "_retiring", False)
                 or getattr(self, "_server_request_failure", None) is not None
+                or self._protocol_retirement is not None
             ):
                 return
             # Server→client request. Dispatch in a task so the read loop
@@ -1221,6 +1409,19 @@ class CodexAppServerClient:
             handler = self._server_request_handlers.get((method, tid))
             if handler is None:
                 handler = self._server_request_handlers.get((method, None))
+            refusal = None
+            if method == "item/tool/call":
+                refusal = self._tool_callback_refusal(tid)
+                if refusal is not None:
+                    handler = None
+            if (
+                handler is None
+                and method not in _DEFAULT_APPROVAL_REPLIES
+                and method not in ("account/chatgptAuthTokens/refresh", "item/tool/call")
+            ):
+                # Publish before the reader dispatches any following
+                # turn/completed frame. The request task owns the audit and reply.
+                refusal = self._publish_protocol_refusal(method, tid)
             callback_scope = getattr(handler, "_codex_native_callback_scope", None)
             active_tasks = getattr(handler, "_codex_active_tasks", None)
             caller_scopes = getattr(handler, "_codex_caller_scopes", ())
@@ -1255,7 +1456,8 @@ class CodexAppServerClient:
                 if opening is not None:
                     raise opening
                 await self._handle_server_request(mid, method, params,
-                    selected_handler=handler, handler_selected=True)
+                    selected_handler=handler, handler_selected=True,
+                    protocol_refusal=refusal)
 
             try:
                 if callback_scope is not None:
@@ -1285,6 +1487,14 @@ class CodexAppServerClient:
         # act on).
         params = msg.get("params") or {}
         tid = params.get("threadId")
+        refusal = None
+        if method in {"item/started", "item/completed"}:
+            refusal = codex_item_refusal(params.get("item"))
+        elif method in {"turn/started", "turn/completed", "turn/failed"}:
+            refusal = codex_turn_items_refusal(params.get("turn"))
+        if refusal is not None:
+            self._latch_protocol_refusal(refusal, tid)
+            return
         if tid is not None:
             q = self._turn_sinks.get(tid)
             if q is not None:
@@ -1293,6 +1503,59 @@ class CodexAppServerClient:
         else:
             for q in list(self._turn_sinks.values()):
                 q.put_nowait(msg)
+
+    def _publish_protocol_refusal(self, method: str, thread_id: Optional[str]) -> CodexProtocolRefusal:
+        error = CodexProtocolRefusal(
+            f"codex app-server requested unsupported server method {str(method)[:128]!r}; "
+            "failing openai:plan before any unreviewed action."
+        )
+        self._latch_protocol_refusal(error, thread_id)
+        return error
+
+    def _latch_protocol_refusal(
+        self, error: CodexProtocolRefusal, thread_id: Optional[str],
+    ) -> None:
+        if self._server_request_failure is not None or self._protocol_retirement is not None:
+            return
+        logger.error("codex protocol refusal: %s", error)
+        if thread_id is not None:
+            if (
+                thread_id not in self._turn_sinks
+                and thread_id not in self._thread_protocol_refusals
+                and sum(key not in self._turn_sinks for key in self._thread_protocol_refusals)
+                >= _MAX_DORMANT_PROTOCOL_REFUSALS
+            ):
+                self._refuse_connection("Codex exceeded the dormant protocol-refusal limit.")
+                return
+            self._thread_protocol_refusals[thread_id] = error
+            sink = self._turn_sinks.get(thread_id)
+            if sink is not None:
+                sink.put_nowait({"__bridge_error__": error})
+        else:
+            if not (self._pending_thread_starts or self._unclaimed_thread_starts or self._turn_sinks):
+                self._unbound_protocol_refusal = error
+            for request_id in self._pending_thread_starts:
+                self._pending_thread_starts[request_id] = error
+            for thread_id in self._unclaimed_thread_starts:
+                self._thread_protocol_refusals[thread_id] = error
+            for key, sink in self._turn_sinks.items():
+                self._thread_protocol_refusals[key] = error
+                sink.put_nowait({"__bridge_error__": error})
+
+    def _refuse_connection(self, message: str) -> CodexProtocolRefusal:
+        """Fence admission while already-started, governed callbacks settle."""
+        refusal = CodexProtocolRefusal(message)
+        self._protocol_retirement = refusal
+        self._fail_all(refusal)
+        return refusal
+
+    def _tool_callback_refusal(self, thread_id: Optional[str]) -> Optional[CodexProtocolRefusal]:
+        if self._server_request_failure is not None or self._protocol_retirement is not None:
+            return CodexProtocolRefusal("Codex connection refused further tool callbacks.")
+        refusal = self._thread_protocol_refusals.get(thread_id) or self._unbound_protocol_refusal
+        if thread_id is None and refusal is None:
+            return next(iter(self._thread_protocol_refusals.values()), None)
+        return refusal
 
     async def _handle_server_request(
         self,
@@ -1303,6 +1566,7 @@ class CodexAppServerClient:
         cancellation_token: Optional[AuthCancellationToken] = None,
         selected_handler: Optional[ServerRequestHandler] = None,
         handler_selected: bool = False,
+        protocol_refusal: Optional[CodexProtocolRefusal] = None,
     ) -> None:
         tid = (params or {}).get("threadId")
         if cancellation_token is None:
@@ -1324,6 +1588,12 @@ class CodexAppServerClient:
                 handler = self._server_request_handlers.get((method, tid))
                 if handler is None:
                     handler = self._server_request_handlers.get((method, None))
+            if method == "item/tool/call":
+                # The reader may have latched a refusal while this callback
+                # was queued. Admission ends immediately before handler entry.
+                protocol_refusal = protocol_refusal or self._tool_callback_refusal(tid)
+                if protocol_refusal is not None:
+                    handler = None
             if handler is not None:
                 result = await handler(params)
             elif method == "account/chatgptAuthTokens/refresh":
@@ -1390,14 +1660,24 @@ class CodexAppServerClient:
                 # No bridge registered (e.g. text-only turn). Reply with
                 # an explicit failure rather than silently saying ok.
                 result = {
-                    "contentItems": [{
-                        "type": "inputText",
-                        "text": "Kestrel did not register an item/tool/call handler for this turn.",
-                    }],
+                    "contentItems": [{"type": "inputText", "text": (
+                        str(protocol_refusal) if protocol_refusal is not None
+                        else "Kestrel did not register an item/tool/call handler for this turn."
+                    )}],
                     "success": False,
                 }
             else:
-                result = {}
+                error = protocol_refusal or self._publish_protocol_refusal(method, tid)
+                try:
+                    self._send({
+                        "id": mid,
+                        "error": {"code": -32601, "message": str(error)},
+                    })
+                finally:
+                    await self._record_default_decline(
+                        "codex/unsupportedServerRequest", {}, reason="unknown_server_request"
+                    )
+                return
             reply_ready = True
             self._send({"id": mid, "result": result})
         except CodexAppServerCancelled:
@@ -1460,7 +1740,7 @@ class CodexAppServerClient:
         self._audit_agent = agent
 
     async def _record_default_decline(
-        self, method: str, params: Dict[str, Any],
+        self, method: str, params: Dict[str, Any], *, reason: str = "auto_default",
     ) -> None:
         """Persist an auto-default decline as a typed event for the
         attached agent's next-turn operational state block. No-op
@@ -1497,7 +1777,7 @@ class CodexAppServerClient:
                 agent_id=str(agent_id),
                 request=method,
                 tool=method.rsplit("/", 1)[0],
-                reason="auto_default",
+                reason=reason,
             )
         except Exception as exc:  # noqa: BLE001
             if is_execution_control_error(exc):
@@ -1599,12 +1879,29 @@ class CodexAppServerClient:
         if method in {"turn/start", "thread/start"}:
             from kestrel_sovereign.execution_custody import require_execution_work
             require_execution_work()
+            refusal = self._unbound_protocol_refusal
+            self._unbound_protocol_refusal = None
+            if method == "turn/start":
+                thread_id = (params or {}).get("threadId")
+                refusal = self._thread_protocol_refusals.get(thread_id) or refusal
+                if refusal is not None and isinstance(thread_id, str):
+                    self._thread_protocol_refusals[thread_id] = refusal
+            if refusal is not None:
+                if method == "thread/start" and isinstance(refusal, CodexNativeItemRefusal):
+                    await refusal.audit(self)
+                raise refusal
         mid = self._next_id
         self._next_id += 1
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         self._pending[mid] = fut
-        self._send({"id": mid, "method": method, "params": params or {}})
+        if method == "thread/start":
+            self._pending_thread_starts[mid] = None
+            if (owner := asyncio.current_task()) is not None:
+                self._thread_start_owners[mid] = owner
+        elif method == "turn/start":
+            self._pending_turn_starts[mid] = (params or {}).get("threadId")
         try:
+            self._send({"id": mid, "method": method, "params": params or {}})
             return await asyncio.wait_for(
                 await_or_auth_cancelled(
                     fut,
@@ -1613,6 +1910,10 @@ class CodexAppServerClient:
                 ),
                 timeout=timeout,
             )
+        except CodexNativeItemRefusal as exc:
+            if method == "thread/start":
+                await exc.audit(self)
+            raise
         except CodexAppServerCancelled:
             self._pending.pop(mid, None)
             raise
@@ -1635,18 +1936,52 @@ class CodexAppServerClient:
             # agent-error formatter's job, not this layer's. See #1421.
             self._pending.pop(mid, None)
             raise
+        finally:
+            self._pending.pop(mid, None)
+            self._pending_thread_starts.pop(mid, None)
+            self._thread_start_owners.pop(mid, None)
+            self._pending_turn_starts.pop(mid, None)
 
     def notify(self, method: str, params: Optional[dict] = None) -> None:
         self._send({"method": method, "params": params or {}})
 
     # ------------------------------------------------------- turn event streaming
+    def _retain_thread_start(self, thread_id: str, owner: asyncio.Task) -> Optional[CodexProtocolRefusal]:
+        self._release_thread_start(thread_id)
+        if len(self._unclaimed_thread_starts) >= _MAX_DORMANT_PROTOCOL_REFUSALS:
+            return self._refuse_connection("Codex exceeded the unclaimed thread-start limit.")
+
+        def abandon(_finished: asyncio.Task) -> None:
+            # Validation, cancellation, or lock withdrawal may stop this
+            # owner before it registers a sink.
+            if self._unclaimed_thread_starts.get(thread_id) == (owner, abandon):
+                self._unclaimed_thread_starts.pop(thread_id)
+                self._thread_protocol_refusals.pop(thread_id, None)
+
+        self._unclaimed_thread_starts[thread_id] = (owner, abandon)
+        owner.add_done_callback(abandon, context=contextvars.Context())
+        return None
+
+    def _release_thread_start(self, thread_id: str) -> None:
+        start = self._unclaimed_thread_starts.pop(thread_id, None)
+        if start is not None:
+            owner, abandon = start
+            owner.remove_done_callback(abandon)
+
     def open_turn_sink(self, key: Any) -> "asyncio.Queue[dict]":
         q: "asyncio.Queue[dict]" = asyncio.Queue()
         self._turn_sinks[key] = q
+        self._release_thread_start(key)
         return q
 
+    def turn_protocol_refusal(self, thread_id: Optional[str]) -> Optional[CodexProtocolRefusal]:
+        """Read the reader's refusal without consuming events or closing the sink."""
+        return self._thread_protocol_refusals.get(thread_id) or self._protocol_retirement
+
     def close_turn_sink(self, key: Any) -> None:
+        self._release_thread_start(key)
         self._turn_sinks.pop(key, None)
+        self._thread_protocol_refusals.pop(key, None)
 
     # ------------------------------------------------------- diagnostics (#1410)
     def recent_stderr(self, n: int = 10) -> list[str]:
@@ -1829,7 +2164,7 @@ class CodexAppServerClient:
                 raise self._closed_error or CodexAppServerConnectionClosed(
                     "codex app-server closed mid-turn"
                 )
-            bridge_error = msg.get("__bridge_error__")
+            bridge_error = self.turn_protocol_refusal(thread_id) or msg.get("__bridge_error__")
             if bridge_error is not None:
                 raise bridge_error
             yield msg

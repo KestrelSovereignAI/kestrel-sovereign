@@ -46,6 +46,7 @@ from kestrel_sovereign.features.base import Feature, tool
 from kestrel_sovereign.logging_config import exception_log_summary, exception_frames
 from kestrel_sovereign.features.enum_coerce import normalize_choice as _normalize_choice
 from kestrel_sovereign.features.storage_access import hides_persisted_user_content
+from kestrel_sovereign.source_identity import read_file_identity, verified_source_target
 
 from .atomic_file import (
     file_digest as _strategy_digest,
@@ -141,6 +142,18 @@ class _WorkOrderWakeFailure:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _read_strategy_source(path: Path) -> tuple[Optional[bytes], Optional[str]]:
+    """Read strategy bytes with the target that still names those bytes."""
+    try:
+        raw, identity = read_file_identity(path)
+    except FileNotFoundError:
+        return None, None
+    target = verified_source_target(path, identity)
+    if target is None:
+        raise OSError(f"Strategy source changed while reading: {path}")
+    return raw, target
 
 
 # Synonyms LLMs reach for on the strategic-memory enums. severity's canonical
@@ -411,6 +424,8 @@ class StrategicMemoryFeature(Feature):
         super().__init__(agent)
         self._data: Dict[str, Any] = {}
         self._strategy_path: Optional[Path] = None
+        self._strategy_source_target: Optional[str] = None
+        self._strategy_unsaved_changes = False
         #: Digest of STRATEGY.yaml as this feature last loaded or wrote it;
         #: ``None`` while it has seen no file. A write goes ahead only while
         #: the file on disk still matches it (#2273).
@@ -442,6 +457,7 @@ class StrategicMemoryFeature(Feature):
         # could not be read at load: the decision index says when its ids may
         # not resolve, rather than print them as though they do (#4418).
         self._decision_projection: Optional[Dict[str, Any]] = None
+        self._decision_projection_digest: Optional[str] = None
         self._load_error: Optional[str] = None
 
     @property
@@ -477,7 +493,10 @@ class StrategicMemoryFeature(Feature):
             if agent_data_dir:
                 self._strategy_path = Path(agent_data_dir) / self.STRATEGY_FILENAME
                 if self._strategy_path.exists():
-                    raw = self._strategy_path.read_bytes()
+                    raw, source_target = _read_strategy_source(self._strategy_path)
+                    if raw is None:
+                        raise OSError(f"Strategy source disappeared: {self._strategy_path}")
+                    self._strategy_source_target = source_target
                     if HAS_YAML:
                         self._data = _parse_strategy(raw, self._strategy_path)
                         self._disk_digest = _strategy_digest(raw)
@@ -1014,17 +1033,23 @@ class StrategicMemoryFeature(Feature):
             logger.warning(
                 "decision index skipped: agent exposes no agent_id/did/id"
             )
-            return {"projected": 0, "skipped": 0, "failed": 0,
-                    "skipped_reason": "no_agent_identity"}
+            report = {"projected": 0, "skipped": 0, "failed": 0,
+                      "skipped_reason": "no_agent_identity"}
+            self._decision_projection = report
+            self._decision_projection_digest = self._disk_digest
+            return report
         entries = decision_entries(self._data)
+        source_digest = self._disk_digest
         try:
             report = await project_decisions(
                 self._decision_graph_store(), agent_id, entries, changed=changed
             )
         except Exception as e:  # noqa: BLE001 - the index is best-effort
             logger.warning("decision index projection failed: %s", e)
-            report = {"projected": 0, "skipped": 0, "failed": len(entries)}
+            # Even an empty decision list must reconcile stale graph nodes.
+            report = {"projected": 0, "skipped": 0, "failed": max(1, len(entries))}
         self._decision_projection = report
+        self._decision_projection_digest = source_digest
         if report.get("failed") or report.get("skipped_reason"):
             logger.info("decision index: %s", report)
         return report
@@ -1137,9 +1162,11 @@ class StrategicMemoryFeature(Feature):
                     ),
                 )
             data_before = copy.deepcopy(self._data)
+            unsaved_before = self._strategy_unsaved_changes
             outcome = self._apply_and_save(mark, reapply=False)
             if not outcome.persisted:
                 self._data = data_before
+                self._strategy_unsaved_changes = unsaved_before
                 error = outcome.error or "STRATEGY.yaml was not written."
                 reread = False
                 if outcome.refused:
@@ -1268,7 +1295,8 @@ class StrategicMemoryFeature(Feature):
             )
         report = self._decision_projection or {"skipped_reason": "not_projected"}
         caveat = None
-        if report.get("failed") or report.get("skipped_reason"):
+        stale_projection = self._decision_projection_digest != self._disk_digest
+        if stale_projection or report.get("failed") or report.get("skipped_reason"):
             caveat = (
                 "Caveat: the last projection of these decisions into the graph "
                 f"did not complete ({report.get('failed', 0)} failed"
@@ -1277,6 +1305,7 @@ class StrategicMemoryFeature(Feature):
                     if report.get("skipped_reason")
                     else ""
                 )
+                + (", source version not projected" if stale_projection else "")
                 + "), so recall_get may not find some ids below; strategy_view "
                 "section=decisions lists every decision from the file."
             )
@@ -1286,6 +1315,29 @@ class StrategicMemoryFeature(Feature):
             max_chars=min(max_chars, config.max_chars),
             excerpt_chars=config.excerpt_chars,
             caveat=caveat,
+        )
+
+    def decision_index_source_matches_loaded(self) -> bool:
+        """Check the canonical strategy bytes without changing the live index."""
+        if self._strategy_path is None:
+            return True
+        if self._strategy_unsaved_changes:
+            return False
+        try:
+            raw, target = _read_strategy_source(self._strategy_path)
+        except OSError:
+            return False
+        if self._disk_digest is None:
+            return raw is None
+        if self._decision_projection_digest != self._disk_digest:
+            return False
+        report = self._decision_projection or {"skipped_reason": "not_projected"}
+        if report.get("failed") or report.get("skipped_reason"):
+            return False
+        return (
+            raw is not None
+            and _strategy_digest(raw) == self._disk_digest
+            and target == self._strategy_source_target
         )
 
     async def recent_decisions(self, earliest: date) -> RecentDecisions:
@@ -1394,7 +1446,7 @@ class StrategicMemoryFeature(Feature):
                 sort_keys=False,
                 width=100,
             )
-            _replace_atomically(path, content)
+            written_target = _replace_atomically(path, content)
         except (OSError, UnicodeError, yaml.YAMLError) as e:
             logger.error(f"Failed to save strategic memory: {e}")
             return _SaveOutcome(
@@ -1403,6 +1455,8 @@ class StrategicMemoryFeature(Feature):
             )
         self._data = data
         self._disk_digest = _strategy_digest(content.encode("utf-8"))
+        self._strategy_source_target = str(written_target)
+        self._strategy_unsaved_changes = False
         logger.info("Strategic memory saved")
         return _SaveOutcome(persisted=True)
 
@@ -1426,7 +1480,7 @@ class StrategicMemoryFeature(Feature):
         path = self._strategy_path
         previous = self._disk_digest
         try:
-            raw = _read_strategy_bytes(path)
+            raw, source_target = _read_strategy_source(path)
             if raw is None:
                 raise _StrategyFileConflict(
                     f"{path} was removed after it was loaded, and recreating "
@@ -1467,6 +1521,7 @@ class StrategicMemoryFeature(Feature):
             # rather than the stale copy the reload replaced.
             self._data = fresh
             self._disk_digest = digest
+            self._strategy_source_target = source_target
         outcome.reloaded = True
         return outcome
 
@@ -1505,6 +1560,8 @@ class StrategicMemoryFeature(Feature):
             and HAS_YAML
         ):
             outcome = self._reload_and_reapply(mutation)
+        if not outcome.persisted and not outcome.refused and not outcome.no_path:
+            self._strategy_unsaved_changes = True
         return outcome
 
     def _reread_strategy(self) -> _Reread:
@@ -1523,7 +1580,7 @@ class StrategicMemoryFeature(Feature):
         if path is None or not HAS_YAML:
             return _Reread.UNREADABLE
         try:
-            raw = _read_strategy_bytes(path)
+            raw, source_target = _read_strategy_source(path)
             if raw is None:
                 logger.warning(
                     "%s was removed after it was loaded; keeping the copy read "
@@ -1532,7 +1589,8 @@ class StrategicMemoryFeature(Feature):
                 )
                 return _Reread.UNREADABLE
             digest = _strategy_digest(raw)
-            if digest == self._disk_digest:
+            if digest == self._disk_digest and not self._strategy_unsaved_changes:
+                self._strategy_source_target = source_target
                 return _Reread.UNCHANGED
             fresh = _parse_strategy(raw, path)
         except OSError as e:
@@ -1543,6 +1601,8 @@ class StrategicMemoryFeature(Feature):
             return _Reread.UNREADABLE
         self._data = fresh
         self._disk_digest = digest
+        self._strategy_source_target = source_target
+        self._strategy_unsaved_changes = False
         return _Reread.REREAD
 
     def _persisted_result(

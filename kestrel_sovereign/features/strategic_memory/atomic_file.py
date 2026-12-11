@@ -34,7 +34,7 @@ def read_file_bytes(path: Path) -> Optional[bytes]:
         return None
 
 
-def replace_atomically(path: Path, content: str) -> None:
+def replace_atomically(path: Path, content: str) -> Path:
     """Write ``content`` to ``path`` so it holds the old text or the new, never part.
 
     Staged in a sibling file, fsynced, and moved over the target with
@@ -67,6 +67,7 @@ def replace_atomically(path: Path, content: str) -> None:
         if mode is not None:
             os.chmod(staging, mode)
         os.replace(staging, target)
+        return target
     except BaseException:
         try:
             staging.unlink(missing_ok=True)
