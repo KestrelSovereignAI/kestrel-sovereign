@@ -2640,8 +2640,7 @@ class Feature(_SdkFeature):
           lent) would omit tools it was.
 
         Deriving all three from this one list is what keeps them from drifting
-        again. Overrides can preserve catalog ownership by taking those tools
-        from this base method when composing their runtime palettes.
+        again.
         """
         denied = set(denied_tools or ())
         tools = [tool for tool in self.get_tools() if tool.name not in denied]
@@ -2658,12 +2657,12 @@ class Feature(_SdkFeature):
             palette = self._compose_subagent_runtime_tools(denied_tools)
         finally:
             _subagent_catalog_selection.reset(token)
-        catalog_ids = {id(tool) for tool in from_catalog}
         effective_tools = {tool.name: tool for tool in palette}
-        catalog_tools = [tool for tool in effective_tools.values() if id(tool) in catalog_ids]
-        return palette, self._capture_subagent_catalog_registrations(host, catalog_tools)
+        registrations = self._capture_subagent_catalog_registrations(host, list(effective_tools.values()),
+            catalog_ids={id(tool) for tool in from_catalog})
+        return palette, registrations
 
-    def _capture_subagent_catalog_registrations(self, host, tools):
+    def _capture_subagent_catalog_registrations(self, host, tools, *, catalog_ids=None):
         """Capture advertised catalog registrations before calling the model."""
         from kestrel_sovereign.agent.tool_registry import (
             _capture_tool_feature_registration, _feature_catalog_snapshots,
@@ -2672,9 +2671,16 @@ class Feature(_SdkFeature):
         if not tools:
             return {}
         snapshots = _feature_catalog_snapshots(self)
-        return {tool.name: _capture_tool_feature_registration(host, tool, self, from_catalog=True,
-                    catalog_snapshots=snapshots)
-                for tool in tools}
+        registrations = {}
+        for tool in tools:
+            confirm_selection = catalog_ids is not None and id(tool) not in catalog_ids
+            if confirm_selection and tool.name not in snapshots[0]:
+                continue
+            registration = _capture_tool_feature_registration(host, tool, self, from_catalog=True,
+                catalog_snapshots=snapshots, confirm_catalog_selection=confirm_selection)
+            if registration is not None:
+                registrations[tool.name] = registration
+        return registrations
 
     def _get_subagent_prompt(
         self,

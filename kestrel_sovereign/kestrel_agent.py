@@ -4290,24 +4290,7 @@ class KestrelAgent(
             stage="agent readiness",
         )
 
-        # Notify all features that discovery is complete (cross-feature wiring)
-        for feature in self.features.values():
-            try:
-                await feature.post_all_features_loaded(self)
-            except Exception as exc:
-                if is_execution_control_error(exc):
-                    raise
-                from kestrel_sovereign.multi_agent.config import MANDATORY_FEATURES
-
-                if type(feature).__name__ in MANDATORY_FEATURES:
-                    raise MandatoryFeatureReadinessError(
-                        type(feature).__name__,
-                        "post-load wiring",
-                        "could not finish cross-feature wiring",
-                    ) from exc
-                raise
-        self._post_all_features_loaded_complete = True
-        logging.info("post_all_features_loaded called for all features")
+        await self._wire_startup_feature_post_load()
 
         # Feature references resolved lazily via properties
         logging.info("Feature references available via lazy properties")
@@ -7352,13 +7335,33 @@ class KestrelAgent(
             raise
         return True
 
+    async def _wire_startup_feature_post_load(self):
+        """Finish cross-feature wiring after startup discovery completes."""
+        from kestrel_sovereign.multi_agent.config import MANDATORY_FEATURES
+
+        for feature in self.features.values():
+            try:
+                with self._publishing_feature_tools(feature, new_activation=False):
+                    await feature.post_all_features_loaded(self)
+            except Exception as exc:
+                if not is_execution_control_error(exc) and type(feature).__name__ in MANDATORY_FEATURES:
+                    raise MandatoryFeatureReadinessError(
+                        type(feature).__name__,
+                        "post-load wiring",
+                        "could not finish cross-feature wiring",
+                    ) from exc
+                raise
+        self._post_all_features_loaded_complete = True
+        logging.info("post_all_features_loaded called for all features")
+
     @contextlib.contextmanager
-    def _publishing_feature_tools(self, feature):
+    def _publishing_feature_tools(self, feature, *, new_activation=True):
         """Keep the feature's registrations pending until its runtime wiring commits."""
         from kestrel_sovereign.agent.tool_registry import _activation_tool_mount_scope
 
         feature._kestrel_activation_pending = True
-        feature._kestrel_activation_token = object()
+        if new_activation or not hasattr(feature, '_kestrel_activation_token'):
+            feature._kestrel_activation_token = object()
         committed = False
         try:
             with _activation_tool_mount_scope(self, feature):

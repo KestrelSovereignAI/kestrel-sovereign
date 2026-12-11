@@ -720,6 +720,51 @@ async def test_failed_feature_activation_preserves_standalone_mount(bound_operat
     assert binding.is_current
 
 
+async def test_boot_post_load_mount_is_revoked_when_feature_cleanup_fails(bound_operation, monkeypatch):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.features.base import Feature
+
+    owner, original, witness = bound_operation
+    assert owner.unregister_dynamic_tools(original.owner) == 1
+    bindings = []
+
+    class PostLoadFeature(Feature):
+        tool_description = 'Mount a tool during startup cross-feature wiring'
+
+        async def initialize(self):
+            pass
+
+        async def post_all_features_loaded(self, agent):
+            assert agent.register_dynamic_tools('post-load-alias', [original.tool],
+                on_registered=lambda _tool, binding: bindings.append(binding)) == 1
+
+        async def shutdown(self):
+            raise RuntimeError('startup feature cleanup failed')
+
+    feature = PostLoadFeature(owner)
+    await owner._register_feature(feature)
+    await owner._wire_startup_feature_post_load()
+    binding, = bindings
+    assert binding.is_current
+    claim = owner.tool_effect_store.claim
+
+    async def claim_then_disable(*args, **kwargs):
+        receipt = await claim(*args, **kwargs)
+        with pytest.raises(RuntimeError, match='startup feature cleanup failed'):
+            await owner._unregister_feature_runtime(feature, unload=False)
+        return receipt
+
+    monkeypatch.setattr(owner.tool_effect_store, 'claim', claim_then_disable)
+    result = await binding.invoke({'marker': 'withdrawn'}, session_id='boot-mount-session',
+        operation_id='boot-mount-intent')
+    assert result['success'] is False
+    assert not witness.exists()
+    assert binding.name not in owner._direct_tools
+    with pytest.raises(ResourceConflict, match='registration expired'):
+        binding.require_current()
+    assert await owner.tool_effect_store.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+
+
 async def test_named_feature_tool_replaced_after_claim_cannot_execute(bound_operation, monkeypatch):
     from kestrel_sdk.resources import ResourceConflict
     from kestrel_sovereign.features.base import Feature

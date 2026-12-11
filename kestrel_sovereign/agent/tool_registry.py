@@ -73,7 +73,8 @@ def _require_original_feature_registration(host, feature, *, registered, activat
 def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=None,
                                        require_registered=False, for_binding=False,
                                        from_catalog=False, catalog_snapshots=None,
-                                       catalog_resolver=None, permission_key=None):
+                                       catalog_resolver=None, permission_key=None,
+                                       confirm_catalog_selection=False):
     """Retain the exposing Feature, mount owner, and wrapper's bound Feature.
 
     A plain mounted tool has no Feature, but its direct-tool entry and owner
@@ -115,8 +116,10 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
         return require_stable_selection
     originals = tuple(originals)
     require_catalog = (_capture_feature_catalog_tool(
-        host, feature, tool, catalog_snapshots, catalog_resolver)
+        host, feature, tool, catalog_snapshots, catalog_resolver, confirm_catalog_selection)
         if from_catalog else None)
+    if confirm_catalog_selection and require_catalog is None:
+        return None
 
     def require_current():
         if direct_selected and (
@@ -281,7 +284,8 @@ def _feature_catalog_snapshots(feature):
     return read(), read()
 
 
-def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalog_resolver):
+def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalog_resolver,
+                                  confirm_catalog_selection):
     """Bind a catalog selection to its implementation and any mount of that tool."""
     name = tool.name
     argument_contract = _tool_argument_contract(tool)
@@ -306,6 +310,16 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalo
     implementation = _tool_implementation(tool, concrete=concrete)
     wrapper_bindings = None if concrete else _wrapper_bindings(tool)
 
+    def matches(candidate):
+        return (candidate is not None and candidate.name == name
+                and (not concrete or candidate is tool)
+                and _tool_implementation(candidate, concrete=concrete) == implementation
+                and _tool_argument_contract(candidate) == argument_contract
+                and (wrapper_bindings is None or wrapper_bindings == _wrapper_bindings(candidate)))
+
+    if confirm_catalog_selection and not matches(published):
+        return None
+
     def mounts():
         matching = []
         for direct_name, mounted in getattr(host, "_direct_tools", {}).items():
@@ -321,13 +335,7 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalo
     original_mounts = mounts()
 
     def require_current():
-        current = catalog_entry()
-        same_tool = (published is not None and current is not None and current.name == name
-                     and (not concrete or current is tool)
-                     and _tool_implementation(current, concrete=concrete) == implementation
-                     and _tool_argument_contract(current) == argument_contract
-                     and (wrapper_bindings is None or wrapper_bindings == _wrapper_bindings(current)))
-        if not same_tool or mounts() != original_mounts:
+        if published is None or not matches(catalog_entry()) or mounts() != original_mounts:
             raise ResourceConflict("Feature catalog tool registration changed before execution")
 
     return require_current

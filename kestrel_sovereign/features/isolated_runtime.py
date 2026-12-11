@@ -40,7 +40,7 @@ import weakref
 from concurrent.futures import Executor, Future
 from contextlib import ExitStack, asynccontextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import wraps
@@ -7160,6 +7160,14 @@ def _maybe_await(value: Any) -> Awaitable[Any]:
     return _wrapped()
 
 
+@dataclass(frozen=True, slots=True)
+class _ToolCatalogContext:
+    config_digest: bytes
+    venv_path: Path | None
+    bin_path: Path | None
+    executable_identity: tuple[int, int, int, int, int] | None
+
+
 class IsolatedFeatureTool(AgentTool):
     """Tool wrapper that forwards execution to an isolated feature service."""
 
@@ -7456,7 +7464,7 @@ class ProxyFeature(Feature):
                 )
         self._idle_monitor_task: asyncio.Task[None] | None = None
         self._idle_retired = False
-        self._idle_catalog_context: tuple[bytes, Path | None, Path | None] | None = None
+        self._published_catalog_context: _ToolCatalogContext | None = None
         self._activity_generation = 0
         self._last_used_monotonic: float | None = None
         self._last_used_at: datetime | None = None
@@ -8927,7 +8935,7 @@ class ProxyFeature(Feature):
         self._terminal_lifecycle_latched = True
         self._stopping = True
         self._idle_retired = False
-        self._idle_catalog_context = None
+        self._published_catalog_context = None
         self._idle_ui_contributions = None
         self._idle_resume_event.set()
         for task in tuple(self._event_ack_tasks):
@@ -9064,6 +9072,7 @@ class ProxyFeature(Feature):
         """
         self._assert_child_start_allowed()
         effective_config = self._host_config if config is None else config
+        catalog_context = self._capture_tool_catalog_context(effective_config)
         client, tools = await self._start_detached_client(effective_config)
         # A terminal cleanup can latch while a detached start awaits.  Do not
         # publish that child behind a sealed gate; retire it before reporting
@@ -9076,7 +9085,10 @@ class ProxyFeature(Feature):
             except BaseException as cleanup_error:
                 raise execution_terminal_error(error, cleanup_error)
             raise
-        if preserve_tool_handles:
+        if catalog_context != self._capture_tool_catalog_context(effective_config):
+            catalog_context = None
+        if (preserve_tool_handles and catalog_context is not None
+                and catalog_context == self._published_catalog_context):
             existing = {tool.name: tool for tool in self._tools if isinstance(tool, IsolatedFeatureTool)}
             for index, tool in enumerate(tools):
                 original = existing.get(tool.name)
@@ -9091,6 +9103,7 @@ class ProxyFeature(Feature):
             register_channel_bridge=register_channel_bridge,
             channel_config=effective_config,
         )
+        self._published_catalog_context = catalog_context
         # Publishing a new generation is the construction boundary for
         # initialize, reload, replacement recovery, and idle wake. An in-place
         # health restart reuses the existing facade and re-arms separately.
@@ -9156,6 +9169,9 @@ class ProxyFeature(Feature):
             raise RuntimeError("isolated feature client changed during inventory refresh")
         self._unregister_channel_bridge()
         self._tools = refreshed_tools
+        if self._published_catalog_context is not None:
+            self._published_catalog_context = replace(self._published_catalog_context,
+                config_digest=self._tool_catalog_config_digest(self._host_config))
         self._register_channel_bridge()
 
     async def _start_detached_client(
@@ -9244,7 +9260,6 @@ class ProxyFeature(Feature):
         self._assert_child_start_allowed()
         self._client = client
         self._tools = tools
-        self._idle_catalog_context = None
         self._idle_ui_contributions = self._ui_contributions_from_capabilities(
             self._client_capabilities()
         )
@@ -9266,6 +9281,7 @@ class ProxyFeature(Feature):
         client = self._client
         self._client = None
         self._tools = []
+        self._published_catalog_context = None
         return client
 
     async def _retire_detached_client(self, client: Any) -> bool:
@@ -15357,7 +15373,6 @@ class ProxyFeature(Feature):
                     await self._reopen_traffic_gate()
                     reopened = True
                     return False
-                catalog_context = self._tool_catalog_context()
                 client = self._client
                 self._client = None
                 retired = await self._retire_detached_client(client)
@@ -15373,7 +15388,6 @@ class ProxyFeature(Feature):
                         lifecycle_lock_held=True,
                     )
                     return False
-                self._idle_catalog_context = catalog_context
                 self._idle_retired = True
                 self._idle_resume_event.clear()
                 self._terminal_cleanup_uncertain = False
@@ -15537,11 +15551,11 @@ class ProxyFeature(Feature):
                     self._prepare_runtime_workspace()
                     self._venv_path, self._bin_path = self.resolve_runtime_paths()
                     if self._bin_path is None:
-                        catalog_context = self._idle_catalog_context
-                        self._idle_catalog_context = None
+                        catalog_context = self._published_catalog_context
+                        self._published_catalog_context = None
                         await self._ensure_venv_without_blocking_event_loop()
                         if self._last_cache_hit is True:
-                            self._idle_catalog_context = catalog_context
+                            self._published_catalog_context = catalog_context
                     # A newly constructed child must read the current durable
                     # generation. Another replica may have changed config while
                     # this process was idle; the memoized prior child config is
@@ -15551,9 +15565,7 @@ class ProxyFeature(Feature):
                     await self._ensure_host_config_loaded()
                     if self._is_telegram_runtime():
                         await self._resolve_hosted_telegram_startup_attestation()
-                    await self._connect_client(
-                        preserve_tool_handles=self._tool_catalog_context() == self._idle_catalog_context,
-                    )
+                    await self._connect_client(preserve_tool_handles=True)
                     self._assert_child_start_allowed()
                     self._reload_gen += 1
                     self._idle_wake_count += 1
@@ -15607,9 +15619,21 @@ class ProxyFeature(Feature):
                 refresh_environment=refresh_environment_after_wake,
             )
 
-    def _tool_catalog_context(self) -> tuple[bytes, Path | None, Path | None]:
-        config = json.dumps(self._host_config, sort_keys=True).encode()
-        return hashlib.sha256(config).digest(), self._venv_path, self._bin_path
+    @staticmethod
+    def _tool_catalog_config_digest(config: Dict[str, Any]) -> bytes:
+        return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).digest()
+
+    def _capture_tool_catalog_context(self, config: Dict[str, Any]) -> _ToolCatalogContext | None:
+        executable_identity = None
+        if self._bin_path is not None:
+            try:
+                metadata = self._bin_path.stat()
+            except OSError:
+                return None
+            executable_identity = (metadata.st_dev, metadata.st_ino, metadata.st_size,
+                                   metadata.st_mtime_ns, metadata.st_ctime_ns)
+        return _ToolCatalogContext(self._tool_catalog_config_digest(config), self._venv_path,
+                                   self._bin_path, executable_identity)
 
     async def _supervise(self) -> None:
         terminal_unwind = False

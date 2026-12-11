@@ -400,7 +400,7 @@ def _configure_idle_lifecycle(agent, tmp_path, **kwargs) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('catalog_change', [None, 'closed', 'default-type'])
+@pytest.mark.parametrize('catalog_change', [None, 'closed', 'default-type', 'binary-idle', 'binary-live'])
 async def test_idle_retirement_cold_starts_exactly_one_new_generation(
     monkeypatch, tmp_path, catalog_change,
 ):
@@ -414,7 +414,10 @@ async def test_idle_retirement_cold_starts_exactly_one_new_generation(
         idle_timeout_seconds=3600,
         telemetry_observer=snapshots.append,
     )
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    binary = tmp_path / 'test-service'
+    binary.write_text('original service')
+    binary.chmod(0o700)
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", str(binary))
     clients = []
 
     class WakeClient(FakeIsolatedClient):
@@ -432,9 +435,17 @@ async def test_idle_retirement_cold_starts_exactly_one_new_generation(
         clients.append(client)
         return client
 
+    def replace_binary():
+        replacement = tmp_path / 'replacement-service'
+        replacement.write_text('replacement service')
+        replacement.chmod(0o700)
+        replacement.replace(binary)
+
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=client_factory)
     await feature.initialize()
     original_tool, = feature.get_tools()
+    if catalog_change == 'binary-live':
+        replace_binary()
     assert feature._last_used_monotonic is not None
     feature._last_used_monotonic -= 7200
 
@@ -447,6 +458,8 @@ async def test_idle_retirement_cold_starts_exactly_one_new_generation(
     assert clients[0].stopped is True
     assert feature.runtime_telemetry_snapshot().state == "idle"
     assert [tool.name for tool in feature.get_tools()] == ["ping"]
+    if catalog_change == 'binary-idle':
+        replace_binary()
 
     results = await asyncio.gather(
         feature.call_isolated_tool("ping", {"message": "first"}),
@@ -1468,7 +1481,10 @@ async def test_idle_wake_reloads_durable_config_changed_by_another_replica(
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    binary = tmp_path / 'test-service'
+    binary.write_text('original service')
+    binary.chmod(0o700)
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", str(binary))
     old_value, new_value = (True, 1) if typed else ("old-setting", "new-setting")
     durable_config = {"setting": old_value}
     clients = []

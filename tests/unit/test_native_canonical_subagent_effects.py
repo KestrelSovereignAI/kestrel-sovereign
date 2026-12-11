@@ -201,17 +201,20 @@ def mount_unrelated_direct_tool(host, feature, mount_owner):
 
 
 @pytest.mark.parametrize('inline', [False, True])
-@pytest.mark.parametrize('copy_palette', [False, True])
+@pytest.mark.parametrize('palette', ['default', 'copy', 'direct'])
 async def test_catalog_tool_remounted_during_model_call_is_refused(
-    canonical_subagent, monkeypatch, inline, copy_palette,
+    canonical_subagent, monkeypatch, inline, palette,
 ):
     host, feature, witness, model, _, _, invoke = canonical_subagent
     mounted = []
     model.inline = inline
-    if copy_palette:
+    if palette == 'copy':
         compose = feature._compose_subagent_runtime_tools
         monkeypatch.setattr(feature, '_compose_subagent_runtime_tools',
             lambda denied_tools: list(compose(denied_tools)))
+    if palette == 'direct':
+        monkeypatch.setattr(feature, '_compose_subagent_runtime_tools',
+            lambda denied_tools: [tool for tool in feature.get_tools() if tool.name not in (denied_tools or ())])
 
     def remount():
         assert host.register_dynamic_tools(feature.tool_name, feature.get_tools()) == 1
