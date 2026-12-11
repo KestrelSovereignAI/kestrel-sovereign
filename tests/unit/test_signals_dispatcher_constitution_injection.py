@@ -34,6 +34,7 @@ from kestrel_sdk.signals import (
     Status,
     Trust,
 )
+from kestrel_sovereign.agent.constitution import ConstitutionMixin
 from kestrel_sovereign.signals import (
     OrderedLockManager,
     SignalDispatcher,
@@ -1837,6 +1838,132 @@ async def test_dispatcher_auto_anchors_doctrine_bundle_on_first_dispatch(
     # is the live (post-anchor) hash.
     assert rows == [("bundle_to_anchor",)]
     await env.backend.close()
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_refuses_live_doctrine_when_first_anchor_did_not_persist(
+    tmp_path, template_path,
+):
+    from kestrel_sovereign.signals import constitution_metrics
+
+    counter = constitution_metrics.DOCTRINE_BUNDLE_DRIFT_TOTAL
+    before = sum(
+        sample.value for sample in counter.collect()[0].samples
+        if sample.name.endswith("_total")
+        and sample.labels == {"source": "unanchored_cog"}
+    ) if counter is not None else None
+
+    class _UnanchoredAgent(_AuditingAgent):
+        async def ensure_doctrine_bundle_anchored(self):
+            return None
+
+    agent = _UnanchoredAgent(
+        constitution_hash="con_abc",
+        anchored_bundle_hash=None,
+        live_bundle_hash="live_bundle_without_anchor",
+    )
+    env = await _make_dispatcher(tmp_path, agent)
+    try:
+        env.registry.register(_cognition_reg(
+            template_path, name="unanchored_cog", constitution_injection="full",
+        ))
+        result = await env.dispatcher.dispatch_signal(_signal("unanchored_cog"))
+        await _drain(env)
+        assert result.status == Status.DROPPED_VALIDATION
+        assert "doctrine_bundle_not_anchored" in (result.error or "")
+        assert agent.process_input_calls == []
+        if counter is not None:
+            after = sum(
+                sample.value for sample in counter.collect()[0].samples
+                if sample.name.endswith("_total")
+                and sample.labels == {"source": "unanchored_cog"}
+            )
+            assert after == before
+    finally:
+        await env.backend.close()
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_keeps_observation_failure_distinct_from_missing_anchor(
+    tmp_path, template_path,
+):
+    class _UnreadableAnchorAgent(_AuditingAgent):
+        async def ensure_doctrine_bundle_anchored(self):
+            return None
+
+        async def get_anchored_doctrine_bundle_hash(self):
+            raise OSError("governance observation unavailable")
+
+    agent = _UnreadableAnchorAgent(
+        constitution_hash="con_abc",
+        anchored_bundle_hash=None,
+        live_bundle_hash="live_bundle",
+    )
+    env = await _make_dispatcher(tmp_path, agent)
+    try:
+        env.registry.register(_cognition_reg(
+            template_path, name="unreadable_anchor_cog", constitution_injection="full",
+        ))
+        result = await env.dispatcher.dispatch_signal(
+            _signal("unreadable_anchor_cog")
+        )
+        await _drain(env)
+        assert result.status == Status.OK
+        assert len(agent.process_input_calls) == 1
+    finally:
+        await env.backend.close()
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_uses_real_anchor_hook_when_identity_read_fails(
+    tmp_path, template_path,
+):
+    """A transient storage read error must not masquerade as no anchor."""
+    class _FlakyStorage:
+        def __init__(self):
+            self.calls = 0
+            self.node = SimpleNamespace(properties={
+                "doctrine_bundle_hash": "persisted_bundle",
+            })
+
+        async def get_node(self, agent_id):
+            self.calls += 1
+            if self.calls <= 2:
+                raise OSError("temporary identity read failure")
+            return self.node
+
+    class _RealAnchorAgent(ConstitutionMixin, _AuditingAgent):
+        def __init__(self):
+            super().__init__(live_bundle_hash="persisted_bundle")
+            self.agent_id = self.did
+            self.storage = _FlakyStorage()
+
+        def get_constitution_hash(self):
+            return "constitution_hash"
+
+        async def _get_governing_constitution(self):
+            return "ARTICLE STUB — test constitution"
+
+        async def compute_live_doctrine_bundle_hash(self):
+            return self._live
+
+    agent = _RealAnchorAgent()
+    env = await _make_dispatcher(tmp_path, agent)
+    try:
+        env.registry.register(_cognition_reg(
+            template_path, name="real_anchor_read_error",
+            constitution_injection="full",
+        ))
+        result = await env.dispatcher.dispatch_signal(
+            _signal("real_anchor_read_error")
+        )
+        await _drain(env)
+        assert agent.storage.node.properties["doctrine_bundle_hash"] == "persisted_bundle"
+        assert agent.storage.calls >= 2
+        assert result.status == Status.OK
+        assert len(agent.process_input_calls) == 1
+    finally:
+        await env.backend.close()
 
 
 @pytest.mark.asyncio

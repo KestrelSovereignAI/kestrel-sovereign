@@ -3959,6 +3959,7 @@
         ".github/workflows/clean-install.yml",
         ".github/workflows/deploy.yml",
         ".github/workflows/weekly-analysis.yml",
+        "AGENTS.md",
         "deploy_config.toml",
         "kestrel_sovereign/server.py",
         "server.py"
