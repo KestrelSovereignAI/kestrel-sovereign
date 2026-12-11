@@ -251,7 +251,7 @@ def decision_index_section(agent: Any) -> RenderedSection:
             return all(_active(agent.get_feature(name)) for name in (
                 "StrategicMemoryFeature", "SaveFeature",
             ))
-        allowed, disabled = await policy()
+        allowed, disabled = await policy(strict=True)
         for name in ("StrategicMemoryFeature", "SaveFeature"):
             expected = (allowed is None or name in allowed) and name not in disabled
             if _active(agent.get_feature(name)) != expected:

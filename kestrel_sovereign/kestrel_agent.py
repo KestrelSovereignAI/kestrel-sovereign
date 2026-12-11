@@ -6578,9 +6578,11 @@ class KestrelAgent(
             )
 
 
-    async def _restart_feature_policy(self) -> tuple[Optional[set], set]:
+    async def _restart_feature_policy(
+        self, *, strict: bool = False,
+    ) -> tuple[Optional[set], set]:
         """Resolve the durable feature policy for boot and doctrine checks."""
-        effective_features = await self._effective_allowed_features()
+        effective_features = await self._effective_allowed_features(strict=strict)
         # A spawned child's durable mandate is a ceiling on every boot path.
         if self.did and self.storage is not None:
             durable_mandate = self._persisted_spawn_mandate
@@ -6595,9 +6597,13 @@ class KestrelAgent(
                     else set(effective_features) & ceiling
                 )
         # Disabled deltas apply even without an operator allowlist.
-        return effective_features, await self._disabled_feature_names()
+        disabled = await self._disabled_feature_names(strict=strict)
+        if strict:
+            from kestrel_sovereign.features import get_disabled_features
+            disabled |= get_disabled_features(strict=True)
+        return effective_features, disabled
 
-    async def _effective_allowed_features(self) -> Optional[set]:
+    async def _effective_allowed_features(self, *, strict: bool = False) -> Optional[set]:
         """Bootstrap allowlist unioned with agent-driven enablement deltas.
 
         ``self._allowed_features`` is the operator's bootstrap set from
@@ -6617,6 +6623,8 @@ class KestrelAgent(
         except Exception as e:  # noqa: BLE001 - never block init on this
             if is_execution_control_error(e):
                 raise
+            if strict:
+                raise ValueError(f"Cannot read feature enablement deltas: {e}") from e
             logging.warning("Could not read feature enablement deltas: %s", e)
             return set(bootstrap)
         # The same rule the writer enforces (kestrel-sovereign#3234): a
@@ -6632,7 +6640,7 @@ class KestrelAgent(
                 effective.discard(d["name"])
         return effective
 
-    async def _disabled_feature_names(self) -> set:
+    async def _disabled_feature_names(self, *, strict: bool = False) -> set:
         """Feature names an agent has persisted as ``disabled`` (mandatory excluded).
 
         Applied as a load-loop skip so a runtime ``feature_remove`` survives
@@ -6643,6 +6651,8 @@ class KestrelAgent(
         try:
             deltas = await self.get_enablement_deltas("feature")
         except Exception as e:  # noqa: BLE001 - never block init on this
+            if strict:
+                raise ValueError(f"Cannot read disabled feature deltas: {e}") from e
             logging.warning("Could not read disabled feature deltas: %s", e)
             return set()
         from kestrel_sovereign.feature_registry import feature_disable_refusal

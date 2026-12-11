@@ -506,6 +506,45 @@ async def test_moved_checkout_retains_missing_symlink_target_extra(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_moved_symlinked_checkout_retains_missing_physical_target_extra(tmp_path):
+    old_root = tmp_path / "old-checkout"
+    _checkout(old_root)
+    logical_root = tmp_path / "logical-checkout"
+    logical_root.symlink_to(old_root, target_is_directory=True)
+    target = old_root / "targets" / "TEAM.md"
+    target.parent.mkdir()
+    target.write_text("Team doctrine\n")
+    alias = logical_root / "alias" / "TEAM.md"
+    alias.parent.mkdir()
+    alias.symlink_to(target)
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Symlinked checkout extra",
+            properties={"doctrine_anchored_paths": ["alias/TEAM.md"]},
+        ))
+        agent = _agent(storage, logical_root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=logical_root, bootstrap_files=OrderedDict(),
+        )
+        roles = (await storage.get_node(DID)).properties["doctrine_bundle_input_roles"]
+        assert roles["checkout_root"] == str(logical_root)
+        assert roles["source_targets"][-1] == str(target)
+
+        new_root = tmp_path / "new-checkout"
+        old_root.rename(new_root)
+        (new_root / "alias" / "TEAM.md").unlink()
+        (new_root / "targets" / "TEAM.md").unlink()
+
+        with pytest.raises(DoctrineBundleError, match="Previously anchored doctrine file is missing"):
+            compute_ratifiable_doctrine_bundle(
+                project_root=new_root, extra_paths=["targets/TEAM.md"],
+                bootstrap_files=OrderedDict(),
+                previously_anchored_files=before.files,
+                previous_input_roles=roles,
+            )
+
+
+@pytest.mark.asyncio
 async def test_moved_checkout_matches_original_broken_symlink_target(tmp_path):
     old_root = tmp_path / "old-checkout"
     _checkout(old_root)

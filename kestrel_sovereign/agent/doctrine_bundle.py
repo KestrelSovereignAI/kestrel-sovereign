@@ -394,12 +394,18 @@ async def ratifiable_bootstrap_snapshot(
             name in first.file_order
             and name in durable_loader.file_order
             and section.ratification_ready is not None
-            and not await section.ratification_ready()
         ):
-            raise DoctrineBundleError(
-                f"Rendered bootstrap state cannot be verified for restart: {name}; "
-                "restore its feature or disable the section durably before ratification"
-            )
+            try:
+                ready = await section.ratification_ready()
+            except ValueError as exc:
+                raise DoctrineBundleError(
+                    f"Rendered bootstrap restart policy cannot be read: {name}: {exc}"
+                ) from exc
+            if not ready:
+                raise DoctrineBundleError(
+                    f"Rendered bootstrap state cannot be verified for restart: {name}; "
+                    "restore its feature or disable the section durably before ratification"
+                )
         if (
             name in first.file_order
             and name in durable_loader.file_order
@@ -607,10 +613,34 @@ def compute_ratifiable_doctrine_bundle(
     def moved_extra_source(recorded: str) -> Path:
         """Rebase a recorded checkout source after the checkout root moves."""
         old = old_extra_source(recorded)
+        if previous_root is None:
+            return old
         try:
             relative = old.relative_to(previous_root)
         except ValueError:
-            return old
+            if complete_roles and previous_input_roles is not None:
+                logical_root = Path(previous_input_roles["checkout_root"])
+                targets = previous_input_roles.get("source_targets", [])
+                for default, target in zip(
+                    previous_input_roles["default_files"], targets,
+                ):
+                    try:
+                        default_relative = Path(default).relative_to(logical_root)
+                    except ValueError:
+                        continue
+                    physical = Path(target)
+                    if physical.parts[-len(default_relative.parts):] != default_relative.parts:
+                        continue
+                    physical_root = physical.parents[len(default_relative.parts) - 1]
+                    try:
+                        relative = old.relative_to(physical_root)
+                    except ValueError:
+                        continue
+                    break
+                else:
+                    return old
+            else:
+                return old
         return _absolute_doctrine_path(project_root) / relative
 
     def old_extra_source(recorded: str) -> Path:

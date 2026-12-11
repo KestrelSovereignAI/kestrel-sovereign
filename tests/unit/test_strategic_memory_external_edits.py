@@ -558,7 +558,8 @@ class TestFailedWritesLeaveTheOriginalIntact:
         feature = await _feature(tmp_path, _BRIEF)
         save = SimpleNamespace(enabled=True)
 
-        async def restart_policy():
+        async def restart_policy(*, strict=False):
+            assert strict is True
             return {"StrategicMemoryFeature", "SaveFeature"} - {excluded}, set()
 
         provider = SimpleNamespace(
@@ -576,6 +577,31 @@ class TestFailedWritesLeaveTheOriginalIntact:
         agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
 
         assert await ratifiable_bootstrap_snapshot(agent) is not None
+
+    @pytest.mark.asyncio
+    async def test_unreadable_restart_feature_policy_refuses_ratification(self, tmp_path):
+        feature = await _feature(tmp_path, _BRIEF)
+
+        async def unreadable_policy(*, strict=False):
+            assert strict is True
+            raise ValueError("enablement read temporarily unavailable")
+
+        provider = SimpleNamespace(
+            get_feature=lambda name: (
+                feature if name == "StrategicMemoryFeature"
+                else SimpleNamespace(enabled=True)
+            ),
+            _restart_feature_policy=unreadable_policy,
+        )
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+        assert DECISION_INDEX_SECTION in loader.load()
+        agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
+
+        with pytest.raises(DoctrineBundleError, match="restart policy cannot be read"):
+            await ratifiable_bootstrap_snapshot(agent)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("had_decisions_at_boot", [False, True])

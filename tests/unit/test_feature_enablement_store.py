@@ -100,6 +100,36 @@ async def test_restart_policy_applies_persisted_delta_and_mandate_ceiling():
 
 
 @pytest.mark.asyncio
+async def test_strict_restart_policy_includes_host_feature_disables(tmp_path, monkeypatch):
+    from kestrel_sovereign import paths
+
+    (tmp_path / "kestrel.toml").write_text(
+        '[features]\ndisabled = ["SaveFeature"]\n',
+    )
+    monkeypatch.setattr(paths, "project_dir", lambda: tmp_path)
+    monkeypatch.setenv("KESTREL_DISABLED_FEATURES", "StrategicMemoryFeature")
+    agent = _UnionAgent(None, [])
+
+    allowed, disabled = await agent._restart_feature_policy(strict=True)
+
+    assert allowed is None
+    assert {"SaveFeature", "StrategicMemoryFeature"} <= disabled
+
+
+@pytest.mark.asyncio
+async def test_strict_restart_policy_refuses_failed_delta_read(monkeypatch):
+    agent = _UnionAgent(None, [])
+
+    async def unavailable(_kind):
+        raise OSError("enablement read temporarily unavailable")
+
+    monkeypatch.setattr(agent, "get_enablement_deltas", unavailable)
+
+    with pytest.raises(ValueError, match="Cannot read disabled feature deltas"):
+        await agent._restart_feature_policy(strict=True)
+
+
+@pytest.mark.asyncio
 async def test_union_no_deltas_equals_bootstrap():
     agent = _UnionAgent({"VoiceFeature", "MemoryFeature"}, [])
     eff = await agent._effective_allowed_features()

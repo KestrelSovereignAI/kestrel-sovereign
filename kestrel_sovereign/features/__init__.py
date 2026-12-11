@@ -266,7 +266,7 @@ def _reject_duplicate_feature_entry_points(feature_eps) -> None:
         )
 
 
-def get_disabled_features() -> Set[str]:
+def get_disabled_features(*, strict: bool = False) -> Set[str]:
     """
     Get the set of disabled feature names from environment and kestrel.toml.
 
@@ -293,17 +293,25 @@ def get_disabled_features() -> Set[str]:
         # package's site-packages parent.
         from kestrel_sovereign.paths import project_dir as _resolve_project_dir
         toml_path = _resolve_project_dir() / "kestrel.toml"
-        if toml_path.exists():
+        if strict:
             try:
-                import tomllib
-            except ImportError:
-                import tomli as tomllib
-            with open(toml_path, "rb") as f:
-                data = tomllib.load(f)
-            toml_disabled = data.get("features", {}).get("disabled", [])
-            if isinstance(toml_disabled, list):
-                disabled.update(toml_disabled)
-    except Exception:
+                toml_path.lstat()
+            except FileNotFoundError:
+                return disabled
+        elif not toml_path.exists():
+            return disabled
+        try:
+            import tomllib
+        except ImportError:
+            import tomli as tomllib
+        with open(toml_path, "rb") as f:
+            data = tomllib.load(f)
+        toml_disabled = data.get("features", {}).get("disabled", [])
+        if isinstance(toml_disabled, list):
+            disabled.update(toml_disabled)
+    except Exception as exc:
+        if strict:
+            raise ValueError(f"Cannot read host feature disables: {exc}") from exc
         pass  # Don't break feature loading if toml parsing fails
 
     return disabled
