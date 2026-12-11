@@ -346,6 +346,19 @@ class TestBootstrapLoaderPaths:
         result = loader.load()
         assert result["AGENTS.md"] == "Project agents"
 
+    @pytest.mark.parametrize("strict_source_lookup", [False, True])
+    def test_soul_search_skips_a_symlink_loop(self, tmp_agent_dir, extra_dir, strict_source_lookup):
+        (tmp_agent_dir / "SOUL.md").symlink_to("SOUL.md")
+        (extra_dir / "SOUL.md").write_text("Project soul", encoding="utf-8")
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_agent_dir),
+            extra_paths=[str(extra_dir)],
+            strict_source_lookup=strict_source_lookup,
+        )
+
+        assert loader.load()["SOUL.md"] == "Project soul"
+        assert not loader.load_failures
+
     def test_multiple_extra_paths_order(self, tmp_path):
         """First extra path shadows second."""
         dir1 = tmp_path / "dir1"
@@ -762,22 +775,6 @@ class TestBootstrapFeatureTools:
         result = await feature.bootstrap_add("SOUL.md")  # Already in defaults
         assert result.status is ToolResultStatus.ERROR
         assert "already" in result.error.lower()
-
-    @pytest.mark.asyncio
-    async def test_bootstrap_add_refuses_uninspectable_soul_seed(self, feature_with_loader):
-        from kestrel_sdk.tools.result import ToolResultStatus
-
-        feature, loader, agent_dir = feature_with_loader
-        (agent_dir / "STRATEGY.yaml").write_text("decisions: []\n", encoding="utf-8")
-        (agent_dir / "SOUL.md").symlink_to("SOUL.md")
-        order_before = list(loader.file_order)
-
-        result = await feature.bootstrap_add("SOUL.md")
-
-        assert result.status is ToolResultStatus.ERROR
-        assert "Cannot inspect bootstrap source" in result.error
-        assert result.data["filename"] == "SOUL.md"
-        assert loader.file_order == order_before
 
     @pytest.mark.asyncio
     async def test_bootstrap_remove_in_memory_only_is_partial(self, feature_with_loader):

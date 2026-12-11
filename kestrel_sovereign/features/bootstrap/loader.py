@@ -20,6 +20,7 @@ import logging
 from os.path import realpath
 from collections import OrderedDict
 from dataclasses import dataclass
+from errno import ELOOP
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Sequence
 
@@ -274,7 +275,9 @@ class BootstrapLoader:
         file under another name (a link) in the search paths."""
         if names_index_only_file(filename):
             return True
-        found = self._find_file(filename)
+        # Registration needs an inspectable source even when there is no
+        # index-only file to compare against.
+        found = self._find_file(filename, require_soul_access=True)
         return found is not None and self._is_index_only_path(found)
 
     def _is_index_only_path(self, path: Path) -> bool:
@@ -918,7 +921,7 @@ class BootstrapLoader:
 
         self._loaded = True
 
-    def _find_file(self, filename: str) -> Optional[Path]:
+    def _find_file(self, filename: str, *, require_soul_access: bool = False) -> Optional[Path]:
         """Find a file across search paths (agent-specific first).
 
         Returns the first match, giving priority to the agent data path,
@@ -927,14 +930,18 @@ class BootstrapLoader:
         for directory in self._search_paths():
             candidate = directory / filename
             if filename == SOUL_FILENAME:
-                # Boot and ratification skip a missing target. Keep an
-                # inaccessible seed for the load step to record as a failure.
+                # Boot and ratification skip a missing or looping target.
+                # Other lookup failures are deferred only for loading, so
+                # verified canonical SOUL can replace the unusable disk seed.
                 try:
                     candidate.stat()
                 except (FileNotFoundError, NotADirectoryError):
                     continue
-                except OSError:
-                    pass
+                except OSError as exc:
+                    if exc.errno == ELOOP:
+                        continue
+                    if require_soul_access:
+                        raise
                 return candidate
             if self._strict_source_lookup:
                 try:

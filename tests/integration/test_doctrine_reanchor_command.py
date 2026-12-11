@@ -2019,6 +2019,46 @@ async def test_reanchor_refuses_new_rendered_section_that_failed_to_load(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_strategy", [False, True])
+async def test_bootstrap_add_refuses_uninspectable_soul_seed(tmp_path, request, has_strategy):
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    if has_strategy:
+        (data_dir / "STRATEGY.yaml").write_text("decisions: []\n", encoding="utf-8")
+    protected_dir = tmp_path / "protected"
+    protected_dir.mkdir()
+    protected_soul = protected_dir / "SOUL.md"
+    protected_soul.write_text("Search-root soul\n", encoding="utf-8")
+    seed = data_dir / "SOUL.md"
+    seed.symlink_to(protected_soul)
+    requested_soul = tmp_path / "SOUL.md"
+    requested_soul.write_text("Requested soul\n", encoding="utf-8")
+    request.addfinalizer(lambda: protected_dir.chmod(0o700))
+    protected_dir.chmod(0o600)
+    try:
+        seed.stat()
+    except PermissionError:
+        pass
+    else:
+        pytest.skip("The filesystem permits lookup without directory search permission")
+
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        loader = BootstrapLoader(
+            agent_data_path=str(data_dir), file_order=["AGENTS.md"], db=storage.db, agent_id=DID,
+        )
+        agent = _agent(storage, tmp_path, OrderedDict())
+        agent.context_builder._bootstrap_loader = loader
+
+        result = await BootstrapFeature(agent).bootstrap_add(str(requested_soul))
+
+        assert "Cannot inspect bootstrap source" in result.error
+        assert result.data["filename"] == "SOUL.md"
+        assert loader.file_order == ["AGENTS.md"]
+        await loader.load_db_config()
+        assert loader.file_order == ["AGENTS.md"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("seed_failure", ["invalid-utf8", "dangling-link", "inaccessible-link"])
 async def test_reanchor_accepts_canonical_soul_after_disk_seed_failure(
     tmp_path, request, seed_failure,
