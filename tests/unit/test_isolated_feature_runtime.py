@@ -380,6 +380,31 @@ def _idle_test_runtime() -> InstalledFeatureRuntime:
     )
 
 
+def _write_console_service(venv, *, verified=True):
+    python = isolated_runtime._venv_python(venv)
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.write_text('isolated interpreter')
+    (venv / 'pyvenv.cfg').write_text('include-system-site-packages = false\n')
+    executable = isolated_runtime._console_script_path(venv, 'test_service')
+    executable.write_text(f'#!{python}\nfrom test_pkg import main\nmain()\n')
+    executable.chmod(0o700)
+    major, minor = sys.version_info[:2]
+    site_packages = (venv / 'Lib' / 'site-packages' if os.name == 'nt'
+                     else venv / 'lib' / f'python{major}.{minor}' / 'site-packages')
+    distribution = site_packages / 'test_pkg-0.1.0.dist-info'
+    distribution.mkdir(parents=True)
+    (distribution / 'METADATA').write_text('Name: test-pkg\nVersion: 0.1.0\n')
+    entry_points = '[console_scripts]\ntest_service = test_pkg:main\n' if verified else ''
+    (distribution / 'entry_points.txt').write_text(entry_points)
+    (site_packages / 'test_pkg.py').write_text('def main():\n    return 1\n')
+    launcher = Path(os.path.relpath(executable, site_packages)).as_posix()
+    (distribution / 'RECORD').write_text(
+        f'{launcher},,\ntest_pkg.py,,\ntest_pkg-0.1.0.dist-info/METADATA,,\n'
+        'test_pkg-0.1.0.dist-info/entry_points.txt,,\ntest_pkg-0.1.0.dist-info/RECORD,,\n'
+    )
+    return executable, site_packages
+
+
 def _configure_idle_lifecycle(agent, tmp_path, **kwargs) -> None:
     # A real Agent publisher returns an actual owned Task. Auto-created Mock
     # attributes are not native publication acknowledgments.
@@ -401,10 +426,32 @@ def _configure_idle_lifecycle(agent, tmp_path, **kwargs) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('catalog_change', [None, 'closed', 'default-type', 'binary-idle', 'binary-live'])
+async def test_initialization_skips_catalog_fingerprinting_when_idle_retirement_is_disabled(
+    monkeypatch, tmp_path,
+):
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / 'agent' / 'kestrel_prime.db')
+    monkeypatch.setenv('KESTREL_FEATURE_TESTFEATURE_BIN', '/bin/test-service')
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
+    fingerprint = Mock()
+    monkeypatch.setattr(feature, '_capture_tool_catalog_context', fingerprint)
+    try:
+        await feature.initialize()
+        assert feature._idle_timeout_seconds is None
+        fingerprint.assert_not_called()
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('catalog_change', [
+    None, 'closed', 'default-type', 'binary-idle', 'binary-live', 'bin-source', 'opaque-bin',
+])
 async def test_idle_retirement_cold_starts_exactly_one_new_generation(
     monkeypatch, tmp_path, catalog_change,
 ):
+    from kestrel_sdk.resources import ResourceConflict
+
     agent = Mock(did=_TEST_AGENT_DID)
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     agent.features = {}
@@ -415,9 +462,11 @@ async def test_idle_retirement_cold_starts_exactly_one_new_generation(
         idle_timeout_seconds=3600,
         telemetry_observer=snapshots.append,
     )
-    binary = tmp_path / 'test-service'
-    binary.write_text('original service')
-    binary.chmod(0o700)
+    binary, site_packages = _write_console_service(tmp_path / 'bin-env')
+    if catalog_change == 'opaque-bin':
+        binary = tmp_path / 'external-launcher'
+        binary.write_text('#!/bin/sh\nexit 0\n')
+        binary.chmod(0o700)
     monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", str(binary))
     clients = []
 
@@ -444,6 +493,7 @@ async def test_idle_retirement_cold_starts_exactly_one_new_generation(
 
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=client_factory)
     await feature.initialize()
+    assert (feature._published_catalog_context is not None) is (catalog_change != 'opaque-bin')
     original_tool, = feature.get_tools()
     if catalog_change == 'binary-live':
         replace_binary()
@@ -461,7 +511,13 @@ async def test_idle_retirement_cold_starts_exactly_one_new_generation(
     assert [tool.name for tool in feature.get_tools()] == ["ping"]
     if catalog_change == 'binary-idle':
         replace_binary()
+    elif catalog_change == 'bin-source':
+        (site_packages / 'test_pkg.py').write_text('def main():\n    return 2\n')
 
+    if catalog_change in ('bin-source', 'opaque-bin'):
+        with pytest.raises(ResourceConflict, match='Isolated tool registration changed'):
+            await original_tool.execute(message='stale approval')
+        assert clients[-1].calls == []
     if catalog_change is None:
         results = await asyncio.gather(
             original_tool.execute(message='first'),
@@ -1490,9 +1546,7 @@ async def test_idle_wake_reloads_durable_config_changed_by_another_replica(
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    binary = tmp_path / 'test-service'
-    binary.write_text('original service')
-    binary.chmod(0o700)
+    binary, _ = _write_console_service(tmp_path / 'bin-env')
     monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", str(binary))
     old_value, new_value = (True, 1) if typed else ("old-setting", "new-setting")
     durable_config = {"setting": old_value}
@@ -1553,24 +1607,8 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
     async def provision():
         venv = feature._venv_path
         executable = isolated_runtime._console_script_path(venv, 'test_service')
-        executable.parent.mkdir(parents=True, exist_ok=True)
         if not executable.exists():
-            executable.write_text('isolated service')
-            executable.chmod(0o700)
-            major, minor = sys.version_info[:2]
-            site_packages = (venv / 'Lib' / 'site-packages' if os.name == 'nt'
-                             else venv / 'lib' / f'python{major}.{minor}' / 'site-packages')
-            distribution = site_packages / 'test_pkg-0.1.0.dist-info'
-            distribution.mkdir(parents=True)
-            (distribution / 'METADATA').write_text('Name: test-pkg\nVersion: 0.1.0\n')
-            entry_points = '[console_scripts]\ntest_service = test_pkg:main\n' if change != 'unverified' else ''
-            (distribution / 'entry_points.txt').write_text(entry_points)
-            (site_packages / 'test_pkg.py').write_text('def main():\n    return 1\n')
-            launcher = Path(os.path.relpath(executable, site_packages)).as_posix()
-            (distribution / 'RECORD').write_text(
-                f'{launcher},,\ntest_pkg.py,,\ntest_pkg-0.1.0.dist-info/METADATA,,\n'
-                'test_pkg-0.1.0.dist-info/entry_points.txt,,\ntest_pkg-0.1.0.dist-info/RECORD,,\n'
-            )
+            _write_console_service(venv, verified=change != 'unverified')
         feature._last_cache_hit = True
 
     monkeypatch.setattr(feature, '_ensure_venv_without_blocking_event_loop', provision)
@@ -1597,7 +1635,8 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('change', [
-    'none', 'namespace', 'source', 'delegate', 'dependency', 'missing', 'reclaim', 'reclaim-changed',
+    'none', 'namespace', 'source', 'delegate', 'dependency', 'missing',
+    'editable', 'malformed', 'reclaim', 'reclaim-changed',
 ])
 async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_path, change):
     from kestrel_sdk.resources import ResourceConflict
@@ -1637,6 +1676,11 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
             (dependency / 'METADATA').write_text('Name: test-dependency\nVersion: 0.1.0\n')
             (dependency / 'RECORD').write_text('test_dependency.py,,\n'
                 'test_dependency-0.1.0.dist-info/METADATA,,\ntest_dependency-0.1.0.dist-info/RECORD,,\n')
+            if change == 'editable':
+                (dependency / 'direct_url.json').write_text(
+                    '{"url":"file:///editable", "dir_info":{"editable":true}}')
+            elif change == 'malformed':
+                (dependency / 'RECORD').write_bytes(b'\xff')
             metadata = site_packages / 'test_pkg-0.1.0.dist-info'
             metadata.mkdir()
             (metadata / 'METADATA').write_text('Name: test-pkg\nVersion: 0.1.0\n')
@@ -1684,7 +1728,7 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change', ['added', 'event-failure', 'order'])
+@pytest.mark.parametrize('change', ['added', 'event-failure', 'order', 'replaced'])
 async def test_idle_catalog_change_respects_the_original_mount(
     native_tool_effect_agent, monkeypatch, tmp_path, change,
 ):
@@ -1694,9 +1738,7 @@ async def test_idle_catalog_change_respects_the_original_mount(
 
     agent = await native_tool_effect_agent(did=_TEST_AGENT_DID)
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    binary = tmp_path / 'test-service'
-    binary.write_text('isolated service')
-    binary.chmod(0o700)
+    binary, _ = _write_console_service(tmp_path / 'bin-env')
     monkeypatch.setenv('KESTREL_FEATURE_TESTFEATURE_BIN', str(binary))
     agent.MAX_DIRECT_TOOLS = 2
     unrelated = SimpleNamespace(name='unrelated',
@@ -1711,6 +1753,8 @@ async def test_idle_catalog_change_respects_the_original_mount(
                 tools.append({**tools[0], 'name': 'added'})
             if change == 'order' and self is not clients[0]:
                 tools.reverse()
+            if change == 'replaced' and self is not clients[0]:
+                tools[0]['description'] = 'Changed mounted tool'
             return tools
 
         def on_event(self, handler):
@@ -1747,15 +1791,15 @@ async def test_idle_catalog_change_respects_the_original_mount(
             with caller_context_scope(CallerContext.sovereign()):
                 result = await drive_native(agent, lambda: original.invoke({'message': 'wake'},
                     session_id='isolated-wake-session', operation_id='isolated-wake-operation'))
-            if change == 'order':
+            if change in ('added', 'order'):
                 assert result['success'] is True
                 assert original.is_current
                 assert clients[-1].calls == [('ping', {'message': 'wake'})]
                 return
             assert result['success'] is False
-            assert 'Tool registration expired' in result['error']
+            assert 'registration changed' in result['error'] or 'registration expired' in result['error']
             assert not original.is_current
-            assert agent._direct_tools['ping'] is original.tool
+            assert agent._direct_tools['ping'] is not original.tool
         assert clients[-1].calls == []
     finally:
         await feature.shutdown()
@@ -1857,17 +1901,14 @@ async def test_isolated_catalog_update_republishes_promoted_mount(
     await feature.initialize()
     try:
         original, = feature.get_tools()
-        if alias:
-            unrelated = SimpleNamespace(name='unrelated',
-                schema=ToolSchema('unrelated', 'Unrelated mount', ToolCategory.UTILITY), execute=AsyncMock())
-            bindings = []
-            agent.register_dynamic_tools('alias-owner', [original, unrelated], pin=True,
-                on_registered=lambda _, binding: bindings.append(binding))
-            original_binding, unrelated_binding = bindings
-            owner = 'alias-owner'
-        else:
-            agent._promote_feature_tools(feature)
-            owner = feature.tool_name
+        unrelated = SimpleNamespace(name='ping',
+            schema=ToolSchema('ping', 'Unrelated mount', ToolCategory.UTILITY), execute=AsyncMock())
+        bindings = []
+        owner = 'alias-owner' if alias else feature.tool_name
+        agent.register_dynamic_tools(owner, [original, unrelated], pin=True,
+            feature=None if alias else feature,
+            on_registered=lambda _, binding: bindings.append(binding))
+        original_binding, unrelated_binding = bindings
         assert agent._direct_tools['ping'] is original
         permission = agent._security_feature_name_for_tool('ping')
 
@@ -1881,10 +1922,9 @@ async def test_isolated_catalog_update_republishes_promoted_mount(
                     await feature._refresh_published_client_inventory()
                 finally:
                     await feature._reopen_traffic_gate()
-        if alias:
-            assert not original_binding.is_current
-            assert unrelated_binding.is_current
-            assert agent._direct_tools['unrelated'] is unrelated
+        assert not original_binding.is_current
+        assert unrelated_binding.is_current
+        assert agent._direct_tools[unrelated_binding.name] is unrelated
         if update == 'empty-reload':
             assert feature.get_tools() == []
             assert 'ping' not in agent._direct_tools

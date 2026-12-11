@@ -6225,6 +6225,24 @@ def _console_script_path(venv_path: Path, service: str) -> Path:
     return _venv_bin_dir(venv_path) / executable
 
 
+def _bin_launcher_venv(executable: Path) -> Path | None:
+    """Prove a direct Python launcher belongs to a local installed venv."""
+    venv = executable.parent.parent
+    if executable.parent != _venv_bin_dir(venv) or not (venv / 'pyvenv.cfg').is_file():
+        return None
+    python = _venv_python(venv)
+    if os.name == 'nt' and executable.suffix.casefold() == '.exe':
+        return venv if python.is_file() else None
+    with executable.open('rb') as stream:
+        shebang = stream.readline(4096)
+    if not shebang.startswith(b'#!'):
+        return None
+    interpreter = Path(os.fsdecode(shebang[2:].strip()))
+    if interpreter.is_absolute() and interpreter.parent == python.parent and interpreter.samefile(python):
+        return venv
+    return None
+
+
 # Interpreter-behavior env vars that would let the HOST Python installation
 # shadow the isolated venv's packages, defeating the isolation the runtime
 # exists for (F023). Standalone feature config/secrets ride through the general
@@ -7171,11 +7189,11 @@ def _maybe_await(value: Any) -> Awaitable[Any]:
 @dataclass(frozen=True, slots=True)
 class _ToolCatalogContext:
     config_digest: bytes
-    venv_path: Path | None
+    venv_path: Path
     bin_path: Path | None
     executable_identity: tuple[int, int, int, int, int]
-    venv_identity: tuple[int, int] | None
-    service_revision: bytes | None
+    venv_identity: tuple[int, int]
+    service_revision: bytes
     reclaim_generation: int
 
 
@@ -15684,7 +15702,7 @@ class ProxyFeature(Feature):
             return False
         if current == original:
             return True
-        if not self._is_reclaimed_catalog(original) or current.service_revision is None:
+        if not self._is_reclaimed_catalog(original):
             return False
         # Core reclaimed this workspace. The replacement may use new inodes
         # only when the installed service and its launch contract are identical.
@@ -15741,37 +15759,51 @@ class ProxyFeature(Feature):
             record = installed.read_text('RECORD')
             if not record:
                 return None
+            direct_url = installed.read_text('direct_url.json')
+            if direct_url is not None:
+                url_metadata = json.loads(direct_url)
+                if not isinstance(url_metadata, dict):
+                    return None
+                directory = url_metadata.get('dir_info', {})
+                if not isinstance(directory, dict) or directory.get('editable') is True:
+                    return None
             installed_records.append((installed.name, installed.version, hashlib.sha256(record.encode()).hexdigest()))
             files.update(file.locate().resolve() for file in installed.files or () if file.suffix != '.pyc')
         if not all(path.is_relative_to(venv) and path.is_file() for path in files):
             return None
-        evidence = (target.raw, digest(executable), sorted(installed_records),
+        python = _venv_python(venv)
+        evidence = (target.raw, digest(executable), digest(python), sorted(installed_records),
                     [(str(path.relative_to(venv)), digest(path)) for path in sorted(files)])
         return hashlib.sha256(json.dumps(evidence).encode()).digest()
 
     def _capture_tool_catalog_context(self, config: Dict[str, Any]) -> _ToolCatalogContext | None:
-        venv_identity = None
-        service_revision = None
         try:
             executable = Path(self._service_command()[0])
             if self._bin_path is None:
-                if self._venv_path is None:
-                    return None
-                venv = self._venv_path.stat()
-                venv_identity = venv.st_dev, venv.st_ino
+                venv_path = self._venv_path
                 target = self._required_service_target()
-                service_revision = self._installed_service_revision(self._venv_path, target, executable)
-                if service_revision is None:
-                    return None
+            else:
+                venv_path = _bin_launcher_venv(executable)
+                name = executable.stem if os.name == 'nt' and executable.suffix.casefold() == '.exe' else executable.name
+                target = _IsolatedServiceTarget(name, console_executable=name)
+            if venv_path is None:
+                return None
+            venv = venv_path.stat()
+            venv_identity = venv.st_dev, venv.st_ino
+            service_revision = self._installed_service_revision(venv_path, target, executable)
+            if service_revision is None:
+                return None
             executable_identity = self._tool_catalog_file_identity(executable)
-        except OSError:
+        except (OSError, ValueError):
             return None
-        return _ToolCatalogContext(self._tool_catalog_config_digest(config), self._venv_path,
+        return _ToolCatalogContext(self._tool_catalog_config_digest(config), venv_path,
                                    self._bin_path, executable_identity, venv_identity,
                                    service_revision, self._workspace_reclaim_generation)
 
     async def _capture_tool_catalog_context_owned(self, config: Dict[str, Any]) -> _ToolCatalogContext | None:
         require_execution_work(self.agent)
+        if self._idle_timeout_seconds is None:
+            return None
         attempt = _ProxyLifecycleAttempt(self._terminal_lifecycle_generation)
         attempt.start(asyncio.to_thread(self._capture_tool_catalog_context, config),
                       name=f'isolated-service-revision:{self.name}')

@@ -2679,12 +2679,12 @@ class Feature(_SdkFeature):
             confirm_selection = catalog_ids is not None and id(tool) not in catalog_ids
             mounted_names = mounts.get(id(tool), ())
             registration = None
-            if tool.name in snapshots[0] or (not confirm_selection and not mounted_names):
-                registration = _capture_tool_feature_registration(host, tool, self, from_catalog=True,
-                    catalog_snapshots=snapshots, confirm_catalog_selection=confirm_selection)
-            if registration is None and mounted_names:
+            if mounted_names and (confirm_selection or tool.name not in snapshots[0]):
                 name = tool.name if tool.name in mounted_names else mounted_names[0]
                 registration = _capture_tool_feature_registration(host, tool, self, tool_name=name)
+            elif tool.name in snapshots[0] or not confirm_selection:
+                registration = _capture_tool_feature_registration(host, tool, self, from_catalog=True,
+                    catalog_snapshots=snapshots, confirm_catalog_selection=confirm_selection)
             if registration is not None:
                 registrations[tool.name] = registration
         return registrations

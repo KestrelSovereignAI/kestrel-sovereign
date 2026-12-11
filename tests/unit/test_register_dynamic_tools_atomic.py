@@ -150,13 +150,12 @@ def test_rejected_batch_leaves_registry_unchanged(populated, position):
 
 
 @pytest.mark.parametrize("position", sorted(_BATCHES))
-@pytest.mark.parametrize("replace_existing", [False, True])
-def test_rejected_replacement_keeps_the_owners_bindings(populated, position, replace_existing):
+def test_rejected_replacement_keeps_the_owners_bindings(populated, position):
     agent, _ = populated
     retained = _mount(agent, "mcp:views", [_Tool("view_update"), _Tool("view_read")])
     before = _snapshot(agent)
     with pytest.raises(_ERRORS):
-        agent.register_dynamic_tools("mcp:views", _BATCHES[position](), replace_existing=replace_existing)
+        agent.register_dynamic_tools("mcp:views", _BATCHES[position]())
     assert _snapshot(agent) == before
     for binding in retained:
         assert binding.is_current
@@ -286,23 +285,6 @@ def test_names_are_reserved_within_one_batch(agent):
     assert [binding.name for binding in mounted] == [
         "dup", "mcp_x__dup", "mcp_x__dup_2", "fetch_raw", "fetch_raw_2",
     ]
-    _assert_no_orphans(agent)
-
-
-def test_refresh_preserves_the_names_of_surviving_tools(agent):
-    _mount(agent, 'first', [_Tool('lookup')])
-    original, removed = _mount(agent, 'probe', [_Tool('lookup'), _Tool('remove')])
-    agent.unregister_dynamic_tools('first')
-
-    new_tool, surviving = _mount(agent, 'probe', [_Tool('probe__lookup'), _Tool('lookup')],
-        replace_existing=True)
-
-    assert surviving.name == original.name == 'probe__lookup'
-    assert new_tool.name != surviving.name
-    assert surviving.is_current
-    assert not original.is_current
-    assert not removed.is_current
-    assert 'remove' not in agent._direct_tools
     _assert_no_orphans(agent)
 
 

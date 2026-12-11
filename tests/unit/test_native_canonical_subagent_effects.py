@@ -335,7 +335,10 @@ async def test_custom_subagent_palette_preserves_explicit_tool_with_catalog_name
 
 @pytest.mark.parametrize('withdraw', [False, True])
 @pytest.mark.parametrize('alias', [False, True])
-async def test_subagent_palette_retains_the_lent_mount(canonical_subagent, monkeypatch, withdraw, alias):
+@pytest.mark.parametrize('matching_catalog', [False, True])
+async def test_subagent_palette_retains_the_lent_mount(
+    canonical_subagent, monkeypatch, withdraw, alias, matching_catalog,
+):
     from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
 
     host, feature, witness, model, _, _, invoke = canonical_subagent
@@ -353,7 +356,7 @@ async def test_subagent_palette_retains_the_lent_mount(canonical_subagent, monke
     if alias:
         assert host.register_dynamic_tools('competing-tool-owner', [LentTool()]) == 1
     assert host.register_dynamic_tools('lent-tool-owner', [lent]) == 1
-    monkeypatch.setattr(feature, 'get_tools', lambda: [])
+    monkeypatch.setattr(feature, 'get_tools', lambda: [LentTool()] if matching_catalog else [])
     monkeypatch.setattr(feature, '_compose_subagent_runtime_tools', lambda _denied: [lent])
     removed = []
 
