@@ -152,6 +152,7 @@ def test_current_agent_profile_reloads_roster(tmp_path):
     )
     manager = SimpleNamespace(
         _startup_config_path=roster_path,
+        _startup_roster_source_path=roster_path,
         _load_startup_config=lambda path: MultiAgentConfig.from_file(path),
     )
     assert AgentManager._current_agent_feature_profile(manager, "Emma") == {
@@ -165,6 +166,41 @@ def test_current_agent_profile_reloads_roster(tmp_path):
     assert AgentManager._current_agent_feature_profile(manager, "Emma") == {
         "StrategicMemoryFeature",
     }
+
+
+def test_current_agent_profile_follows_retargeted_roster_symlink(tmp_path):
+    from kestrel_sovereign.multi_agent.agent_manager import AgentManager
+    from kestrel_sovereign.multi_agent.config import MultiAgentConfig
+
+    first = tmp_path / "first.toml"
+    second = tmp_path / "second.toml"
+    first.write_text(
+        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
+        'features = ["StrategicMemoryFeature", "SaveFeature"]\n',
+    )
+    second.write_text(
+        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
+        'features = ["StrategicMemoryFeature"]\n',
+    )
+    source = tmp_path / "multi_agent.toml"
+    source.symlink_to(first)
+    manager = SimpleNamespace(
+        _startup_config_path=first,
+        _startup_roster_source_path=source,
+        _load_startup_config=lambda path: MultiAgentConfig.from_file(path),
+    )
+    assert AgentManager._current_agent_feature_profile(manager, "Emma") == {
+        "StrategicMemoryFeature", "SaveFeature",
+    }
+    source.unlink()
+    source.symlink_to(second)
+    assert AgentManager._current_agent_feature_profile(manager, "Emma") == {
+        "StrategicMemoryFeature",
+    }
+
+    second.write_text('[agents.Emma]\nurl = "https://example.test"\n')
+    with pytest.raises(ValueError, match="not a local entry"):
+        AgentManager._current_agent_feature_profile(manager, "Emma")
 
 
 @pytest.mark.asyncio

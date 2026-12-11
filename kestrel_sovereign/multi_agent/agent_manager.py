@@ -1513,6 +1513,7 @@ class AgentManager:
             else self._base_data_dir / "multi_agent.toml"
         )
         configured_roster = Path(configured_roster).expanduser()
+        self._startup_roster_source_path = configured_roster.absolute()
         self._startup_config_path = (
             configured_roster.resolve()
             if startup_roster_enabled and configured_roster.is_file()
@@ -1868,13 +1869,13 @@ class AgentManager:
 
     def _current_agent_feature_profile(self, name: str) -> Optional[set[str]]:
         """Read the roster profile that the next hosted startup will use."""
-        path = self._startup_config_path
-        if path is None:
+        if self._startup_config_path is None:
             raise ValueError("No durable startup roster is available")
+        path = self._startup_roster_source_path
         roster = self._load_startup_config(path)
         config = roster.agents.get(name)
-        if config is None:
-            raise ValueError(f"Agent {name!r} is absent from the startup roster")
+        if not isinstance(config, LocalAgentConfig):
+            raise ValueError(f"Agent {name!r} is not a local entry in the startup roster")
         return set(config.features) if config.features is not None else None
 
     def _isolated_runtime_scope(self, agent_did: str) -> tuple[Path, str]:

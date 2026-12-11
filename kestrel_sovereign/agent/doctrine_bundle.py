@@ -335,13 +335,21 @@ def _bootstrap_source_pairs_for_loader(
 ) -> dict[str, tuple[str, Optional[str]]]:
     resolved = loader._resolved_paths if loader is not None else {}
     targets = loader._resolved_targets if loader is not None else {}
-    return {
+    pairs = {
         name: (
             str(resolved.get(name) or f"in-memory:{name}"),
             str(targets[name]) if name in targets else None,
         )
         for name in bootstrap_files
     }
+    if any(
+        "\n" in value or "\r" in value
+        for path, target in pairs.values()
+        for value in (path, target)
+        if value is not None
+    ):
+        raise DoctrineBundleError("Bootstrap source provenance is not valid")
+    return pairs
 
 
 def _bootstrap_sources_for_loader(
@@ -352,8 +360,17 @@ def _bootstrap_sources_for_loader(
     for name, (path, target) in _bootstrap_source_pairs_for_loader(
         loader, bootstrap_files,
     ).items():
-        sources[name] = f"{path} -> {target}" if target and target != path else path
+        sources[name] = json.dumps([path, target], separators=(",", ":"))
     return sources
+
+
+def bootstrap_source_display(encoded: str) -> str:
+    """Show a structured source as a readable path and optional target."""
+    try:
+        path, target = json.loads(encoded)
+    except (TypeError, ValueError):
+        return encoded
+    return f"{path} -> {target}" if target and target != path else path
 
 
 @dataclass(frozen=True)
@@ -454,6 +471,32 @@ async def ratifiable_bootstrap_snapshot(
                     f"Rendered bootstrap source or projection is not current: {name}; "
                     "repair and reload it before ratification"
                 )
+    try:
+        refreshed_loader = await loader.loaded_from_durable_config()
+    except (FeatureContributionRuntimeError, ValueError) as exc:
+        raise DoctrineBundleError(
+            f"Durable bootstrap configuration changed during ratification: {exc}"
+        ) from exc
+    if refreshed_loader is None:
+        raise DoctrineBundleError("Durable bootstrap configuration could not be reread")
+    if canonical_soul is not None:
+        content, source = canonical_soul
+        refreshed_loader.set_effective_file("SOUL.md", content, source=source)
+    original_files = OrderedDict(durable_loader.load())
+    refreshed_files = OrderedDict(refreshed_loader.load())
+    if (
+        durable_loader.file_order != refreshed_loader.file_order
+        or original_files != refreshed_files
+        or _bootstrap_source_pairs_for_loader(durable_loader, original_files)
+        != _bootstrap_source_pairs_for_loader(refreshed_loader, refreshed_files)
+        or durable_loader.rejected_names != refreshed_loader.rejected_names
+        or durable_loader.load_failures != refreshed_loader.load_failures
+        or durable_loader.render_failures != refreshed_loader.render_failures
+    ):
+        raise DoctrineBundleError(
+            "Durable bootstrap inputs changed during ratification; request a fresh preview"
+        )
+    durable_loader = refreshed_loader
     fresh_rejected = durable_loader.rejected_names - first.rejected_names
     if fresh_rejected:
         raise DoctrineBundleError(
@@ -1020,10 +1063,10 @@ async def require_canonical_soul_for_reanchor(
                 )
         return
     expected_source = f"agent-resource:{resource.resource_id}:v{resource.version}"
-    actual_source = bootstrap_sources_for_agent(agent, bootstrap_files).get("SOUL.md")
+    actual_source = bootstrap_source_pairs_for_agent(agent, bootstrap_files).get("SOUL.md")
     if (
         bootstrap_files.get("SOUL.md") != resource.content
-        or actual_source != expected_source
+        or actual_source != (expected_source, expected_source)
     ):
         raise DoctrineBundleError(
             "Loaded SOUL.md is not the canonical SOUL resource; load the "

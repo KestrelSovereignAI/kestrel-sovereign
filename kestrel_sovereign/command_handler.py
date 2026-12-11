@@ -552,6 +552,7 @@ class CommandHandler:
             verify_doctrine_bundle, doctrine_input_roles,
             doctrine_candidate_source_token, bootstrap_sources_for_agent,
             bootstrap_source_pairs_for_agent,
+            bootstrap_source_display,
             require_canonical_soul_for_reanchor,
             ratifiable_bootstrap_snapshot,
         )
@@ -642,7 +643,7 @@ class CommandHandler:
                 f"Files: {', '.join(candidate.files) or '(none)'}\n"
                 f"Source targets: {', '.join(candidate_roles['source_targets']) or '(none)'}\n"
                 "Bootstrap sources: "
-                + (", ".join(f"{name}={path}" for name, path in zip(
+                + (", ".join(f"{name}={bootstrap_source_display(path)}" for name, path in zip(
                     candidate_roles["bootstrap_names"],
                     candidate_roles["bootstrap_sources"],
                 )) or "(none)") + "\n"

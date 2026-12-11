@@ -3,6 +3,7 @@
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 import asyncio
+import json
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ from kestrel_sovereign.agent.doctrine_bundle import (
     anchor_doctrine_bundle,
     compute_doctrine_bundle_hash,
     compute_ratifiable_doctrine_bundle,
+    doctrine_input_roles,
     reanchor_doctrine_bundle,
     resolve_anchored_paths,
     verify_doctrine_bundle,
@@ -737,6 +739,37 @@ async def test_budget_change_during_canonical_lookup_refuses_ratification(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_budget_change_during_renderer_policy_read_refuses_ratification(tmp_path):
+    from kestrel_sovereign.agent.doctrine_bundle import ratifiable_bootstrap_snapshot
+
+    limits = {"max_chars_per_file": 500, "max_total_chars": 1000}
+    data = tmp_path / "agent-data"
+    data.mkdir()
+    (data / "TOOLS.md").write_text("T" * 400)
+
+    async def policy_read():
+        limits["max_chars_per_file"] = 100
+        return True
+
+    loader = BootstrapLoader(
+        agent_data_path=str(data), file_order=["TOOLS.md"],
+        max_chars_per_file=500, max_total_chars=1000,
+        budget_resolver=lambda: (
+            limits["max_chars_per_file"], limits["max_total_chars"],
+        ),
+        rendered_sections=[RenderedSection(
+            name="POLICY_INDEX", source="policy.txt", render=lambda _room: None,
+            ratification_ready=policy_read,
+        )],
+    )
+    assert len(loader.load()["TOOLS.md"]) == 400
+    agent = SimpleNamespace(context_builder=_LoaderBuilder(loader))
+
+    with pytest.raises(DoctrineBundleError, match="Durable bootstrap inputs changed during ratification"):
+        await ratifiable_bootstrap_snapshot(agent)
+
+
+@pytest.mark.asyncio
 async def test_first_anchor_refuses_provenance_rejected_by_privacy_schema(tmp_path):
     root = tmp_path / "checkout"
     _checkout(root)
@@ -952,11 +985,15 @@ async def test_reanchor_binds_bootstrap_source_path_to_confirmation(tmp_path):
         )
         assert "Doctrine bundle re-anchored" in accepted
         roles = (await storage.get_node(DID)).properties["doctrine_bundle_input_roles"]
-        assert roles["bootstrap_sources"] == [str(second)]
+        assert roles["bootstrap_sources"] == [json.dumps(
+            [str(second), str(second)], separators=(",", ":"),
+        )]
 
 
 def test_source_token_separates_bootstrap_path_and_target(tmp_path):
-    from kestrel_sovereign.agent.doctrine_bundle import doctrine_candidate_source_token
+    from kestrel_sovereign.agent.doctrine_bundle import (
+        _bootstrap_sources_for_loader, doctrine_candidate_source_token,
+    )
 
     root = tmp_path / "checkout"
     _checkout(root)
@@ -978,6 +1015,28 @@ def test_source_token_separates_bootstrap_path_and_target(tmp_path):
     )
 
     assert first != second
+    first_sources = _bootstrap_sources_for_loader(
+        SimpleNamespace(
+            _resolved_paths={"TOOLS.md": "a -> b"},
+            _resolved_targets={"TOOLS.md": "c"},
+        ), bootstrap,
+    )
+    second_sources = _bootstrap_sources_for_loader(
+        SimpleNamespace(
+            _resolved_paths={"TOOLS.md": "a"},
+            _resolved_targets={"TOOLS.md": "b -> c"},
+        ), bootstrap,
+    )
+    assert first_sources != second_sources
+    first_roles = doctrine_input_roles(
+        snapshot, bootstrap, project_root=root, extra_paths=[],
+        bootstrap_sources=first_sources,
+    )
+    second_roles = doctrine_input_roles(
+        snapshot, bootstrap, project_root=root, extra_paths=[],
+        bootstrap_sources=second_sources,
+    )
+    assert first_roles != second_roles
 
 
 @pytest.mark.asyncio
@@ -1024,7 +1083,9 @@ async def test_reanchor_binds_bootstrap_symlink_target_to_confirmation(tmp_path)
         )
         assert "Doctrine bundle re-anchored" in accepted
         roles = (await storage.get_node(DID)).properties["doctrine_bundle_input_roles"]
-        assert roles["bootstrap_sources"] == [f"{alias} -> {second}"]
+        assert roles["bootstrap_sources"] == [json.dumps(
+            [str(alias), str(second)], separators=(",", ":"),
+        )]
 
 
 @pytest.mark.asyncio
@@ -2518,7 +2579,9 @@ async def test_relative_checkout_and_bootstrap_agents_keep_distinct_source_roles
         roles = (await storage.get_node(DID)).properties["doctrine_bundle_input_roles"]
         assert roles["anchored_files"][-1] == str(root / "AGENTS.md")
         assert roles["bootstrap_names"] == ["AGENTS.md"]
-        assert roles["bootstrap_sources"] == [str(bootstrap_agents)]
+        assert roles["bootstrap_sources"] == [json.dumps(
+            [str(bootstrap_agents), str(bootstrap_agents)], separators=(",", ":"),
+        )]
         bootstrap_agents.unlink()
         agent.context_builder = _LoaderBuilder(BootstrapLoader(
             agent_data_path=str(data_dir), file_order=["AGENTS.md"],
