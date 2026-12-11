@@ -46,9 +46,15 @@ class RenderTicket:
     version_id: str
     render_id: str
 
+    def __post_init__(self) -> None:
+        _identifier(self.project_id)
+        if _identifier(self.version_id) == "head":
+            raise ScarletVideoError("Use the saved Scarlet version ID to export a cut.")
+        _identifier(self.render_id)
+
     @property
     def status_path(self) -> str:
-        return f"/api/projects/{_identifier(self.project_id)}/renders/{_identifier(self.render_id)}"
+        return f"/api/projects/{self.project_id}/renders/{self.render_id}"
 
     def check(self, render: dict) -> None:
         if (render.get("projectId"), render.get("version"), render.get("id")) != (

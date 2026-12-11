@@ -58,6 +58,12 @@ acknowledges it. A retry can resume download using the same ticket. When the
 start response is lost, the stage reports an unknown outcome for reconciliation.
 Review stages consume the Flight manifest and the immutable rendered cut.
 
+The Scarlet stage records the confirmed render ID with Workflows'
+`ExternalEngineJobLink` for the original attempt. Its project and saved
+version come from the admitted stage inputs. On recovery, the producer
+uses the registered ID and checks all three values at Scarlet before
+downloading. A missing link does not authorize another render.
+
 The Kestrel agent gives the editing agent an episode brief, source media,
 scene order, narration, visual and audio acceptance criteria, and a bounded
 Scarlet project. The editing agent returns a timeline revision and exported
