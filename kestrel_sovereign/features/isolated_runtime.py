@@ -16007,6 +16007,7 @@ class ProxyFeature(Feature):
 
     async def _supervise(self) -> None:
         terminal_unwind = False
+        inventory_retry: tuple[Any, int] | None = None
         try:
             backoff = 1.0
             while not self._stopping:
@@ -16027,38 +16028,42 @@ class ProxyFeature(Feature):
                 # the client while this (now-stale) probe is in flight, we must not
                 # then "restart" the freshly launched client.
                 gen = self._reload_gen
-                try:
-                    client = self._client
-                    if client is None:
-                        raise RuntimeError(
-                            "isolated feature client is unavailable during health probe"
+                client = self._client
+                if inventory_retry is not None and (
+                    inventory_retry[0] is not client or inventory_retry[1] != gen
+                ):
+                    inventory_retry = None
+                if inventory_retry is None:
+                    try:
+                        if client is None:
+                            raise RuntimeError(
+                                "isolated feature client is unavailable during health probe"
+                            )
+                        health = await _await_owned_health_probe(
+                            client.health(),
+                            name=f"isolated-health-probe:{self.name}",
+                            on_started=self._own_health_probe_task,
+                            on_late_task=self._retain_terminal_health_probe_task,
                         )
-                    health = await _await_owned_health_probe(
-                        client.health(),
-                        name=f"isolated-health-probe:{self.name}",
-                        on_started=self._own_health_probe_task,
-                        on_late_task=self._retain_terminal_health_probe_task,
-                    )
-                    require_execution_work(self.agent)
-                    healthy = self._is_healthy_response(health)
-                    if healthy:
-                        backoff = 1.0
-                        continue
-                except asyncio.TimeoutError as error:
-                    if is_execution_control_error(error):
-                        raise
-                    logger.warning(
-                        "Isolated feature %s health probe exceeded %ss — treating as "
-                        "wedged and restarting",
-                        self.name,
-                        _HEALTH_PROBE_TIMEOUT,
-                    )
-                except Exception as error:  # noqa: BLE001 - facade details stay private
-                    if is_execution_control_error(error):
-                        raise
-                    logger.warning(
-                        "Isolated feature %s health check failed", self.name
-                    )
+                        require_execution_work(self.agent)
+                        if self._is_healthy_response(health):
+                            backoff = 1.0
+                            continue
+                    except asyncio.TimeoutError as error:
+                        if is_execution_control_error(error):
+                            raise
+                        logger.warning(
+                            "Isolated feature %s health probe exceeded %ss — treating as "
+                            "wedged and restarting",
+                            self.name,
+                            _HEALTH_PROBE_TIMEOUT,
+                        )
+                    except Exception as error:  # noqa: BLE001 - facade details stay private
+                        if is_execution_control_error(error):
+                            raise
+                        logger.warning(
+                            "Isolated feature %s health check failed", self.name
+                        )
 
                 if self._has_running_terminal_health_probe_task():
                     # A stale probe still owns the old facade.  Restarting or
@@ -16194,12 +16199,12 @@ class ProxyFeature(Feature):
                         # client which has since become terminal or stale.
                         if not self._supervisor_owns_client_restart(client, gen):
                             break
-                        restart_started = False
+                        inventory_pending = False
 
                         async def restart_and_read_inventory():
-                            nonlocal restart_started
+                            nonlocal inventory_pending
                             await _maybe_await(client.start())
-                            restart_started = True
+                            inventory_pending = True
                             return await self._read_client_tool_inventory(client)
 
                         try:
@@ -16236,6 +16241,8 @@ class ProxyFeature(Feature):
                             self._reuse_unchanged_catalog_tools(tools, revision)
                             self._publish_refreshed_client_inventory(
                                 client, tools, revision, preserve_registered_channel=True)
+                            inventory_pending = False
+                            inventory_retry = None
                             require_execution_work(self.agent)
                             self._capture_process_identity(client)
                             self._last_cold_start_seconds = (
@@ -16270,12 +16277,16 @@ class ProxyFeature(Feature):
                             logger.warning(
                                 "Isolated feature %s restart failed", self.name
                             )
-                            if restart_started:
-                                # A new process with an unknown inventory must
-                                # never admit the old child’s tool handles.
-                                terminal_unwind = True
-                                self._latch_terminal_lifecycle()
-                                break
+                            if inventory_pending:
+                                if not isinstance(error, (OSError, ProtocolError)):
+                                    terminal_unwind = True
+                                    self._latch_terminal_lifecycle()
+                                    break
+                                # The next iteration stops and drains this exact
+                                # child under the existing recovery fences. A
+                                # successful health probe cannot validate its
+                                # unpublished inventory in the meantime.
+                                inventory_retry = (client, gen)
                             backoff = min(backoff * 2, 30.0)
                     except asyncio.CancelledError:
                         # This must happen before the gate finalizer.  Without
@@ -16294,7 +16305,7 @@ class ProxyFeature(Feature):
                                 or self._terminal_lifecycle_latched
                             ):
                                 await self._seal_traffic_gate()
-                            else:
+                            elif inventory_retry is None:
                                 await self._reopen_traffic_gate()
         finally:
             # If the task is cancelled (e.g. agent shutdown cancelling tracked

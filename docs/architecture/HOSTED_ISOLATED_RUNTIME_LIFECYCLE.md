@@ -177,7 +177,9 @@ script imports, and the environment supplied at launch. Children with idle
 timeouts do not write new Python import caches, so a regular start does not
 change the measured installation. A scan that cannot finish within its
 budget leaves the revision unverified. A health restart also refreshes the
-tool inventory and revision before it reopens traffic.
+tool inventory and revision before it reopens traffic. A transport failure
+during that refresh keeps traffic closed while the supervisor backs off,
+retires the exact child, and retries.
 Configuration changes also wake an idle-retired child before staging so its
 negotiated transition validation and cleanup hooks cannot be bypassed. UI
 contributions parsed from the last successful initialize handshake remain
