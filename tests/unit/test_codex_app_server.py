@@ -1209,6 +1209,10 @@ class TestInvoluntaryExitRecovery:
         async def fake_features():
             return {
                 "reasoning_effort_override": "stable",
+                "code_mode_host": "stable",
+                "code_mode": "under development",
+                "code_mode_only": "under development",
+                "code_mode_host_grpc": "stable",
                 "shell_tool": "stable",
                 "brand_new_tool": "under development",
                 "guardianv2.thread_context": "removed",
@@ -1234,13 +1238,13 @@ class TestInvoluntaryExitRecovery:
         )
         await c._spawn()
 
-        args = list(captured["args"])
-        for feature in ("shell_tool", "brand_new_tool"):
-            positions = [
-                i for i, value in enumerate(args[:-1])
-                if value == "--disable" and args[i + 1] == feature
-            ]
-            assert positions, f"spawn did not disable native feature {feature}"
+        args = captured["args"]
+        disabled = {value for flag, value in zip(args, args[1:]) if flag == "--disable"}
+        native_features = {
+            "code_mode", "code_mode_only", "code_mode_host_grpc", "shell_tool", "brand_new_tool",
+        }
+        assert native_features <= disabled
+        assert "code_mode_host" not in disabled
 
         managed_config = (
             runtime_home / ".kestrel" / "codex-home" / "config.toml"
@@ -1252,8 +1256,9 @@ class TestInvoluntaryExitRecovery:
         assert "[[hooks" not in managed_config
         assert 'web_search = "disabled"' in managed_config
         assert "[agents]\nenabled = false" in managed_config
-        for feature in ("shell_tool", "brand_new_tool"):
+        for feature in native_features:
             assert f'"{feature}" = false' in managed_config
+        assert '"code_mode_host" = false' not in managed_config
         assert '"guardianv2.thread_context" = false' in managed_config
         assert "guardianv2.thread_context" not in c._disabled_active_features
 

@@ -78,8 +78,10 @@ MIN_CODEX_APP_SERVER_VERSION = "0.171.0-alpha.13.2"
 
 # Kestrel is the tool host. Codex is only the inference transport. Read every
 # feature from the selected binary and disable all except these reviewed
-# inference-only capabilities. New names are disabled automatically.
+# inference transport capabilities. New names are disabled automatically.
 _CODEX_INFERENCE_FEATURE_ALLOWLIST = {
+    # The router needs this service even with native code_mode disabled.
+    "code_mode_host": "Routes client dynamic tool calls back to Kestrel.",
     "compaction_image_budget": "Limits images used by remote compaction.",
     "enable_request_compression": "Compresses upstream inference requests.",
     "reasoning_effort_override": "Selects remote reasoning effort.",
