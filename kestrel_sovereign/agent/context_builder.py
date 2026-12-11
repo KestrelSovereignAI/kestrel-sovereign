@@ -215,6 +215,7 @@ class ContextBuilder:
             audit_name_validator=self._validate_bootstrap_audit_names,
             rendered_sections=rendered_bootstrap_sections,
         )
+        self._canonical_soul_read_failed = False
 
         bind_reserved_names = getattr(
             self._context_clause_registry,
@@ -364,8 +365,10 @@ class ContextBuilder:
         except Exception as e:
             if is_execution_control_error(e):
                 raise
+            self._canonical_soul_read_failed = True
             logger.warning("Failed to load canonical SOUL resource: %s", e)
             return False
+        self._canonical_soul_read_failed = False
         if resource is None or not getattr(resource, "content", None):
             return False
         self._bootstrap_loader.set_effective_file(

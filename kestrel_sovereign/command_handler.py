@@ -555,6 +555,7 @@ class CommandHandler:
             bootstrap_config_loaded_for_reanchor, reanchor_doctrine_bundle,
             verify_doctrine_bundle, doctrine_input_roles,
             doctrine_candidate_source_token, bootstrap_sources_for_agent,
+            canonical_soul_read_failed_for_reanchor,
         )
         from kestrel_sovereign.storage.db.interface import DatabaseError
 
@@ -604,6 +605,7 @@ class CommandHandler:
                 failed_rendered_bootstrap_names=failed_rendered_bootstrap_names_for_reanchor(self.agent),
                 failed_bootstrap_names=failed_bootstrap_names_for_reanchor(self.agent),
                 bootstrap_config_loaded=bootstrap_config_loaded_for_reanchor(self.agent),
+                canonical_soul_read_failed=canonical_soul_read_failed_for_reanchor(self.agent),
             )
         except (OSError, ValueError, DoctrineBundleError) as exc:
             if len(parts) == 1:
@@ -631,6 +633,7 @@ class CommandHandler:
                 f"Current receipt: {receipt_status}\n"
                 f"Literal candidate from this agent's loaded inputs: {candidate.hash}\n"
                 f"Files: {', '.join(candidate.files) or '(none)'}\n"
+                f"Source targets: {', '.join(candidate_roles['source_targets']) or '(none)'}\n"
                 "Bootstrap sources: "
                 + (", ".join(f"{name}={path}" for name, path in zip(
                     candidate_roles["bootstrap_names"],
@@ -708,9 +711,18 @@ class CommandHandler:
                 raise DoctrineBundleError("Agent identity node disappeared")
             current_bootstrap = OrderedDict(builder._bootstrap_files)
             current_extras = current_node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
-            current_snapshot = compute_doctrine_bundle_for_receipt(
+            current_snapshot = compute_ratifiable_doctrine_bundle(
                 project_root=project_root, extra_paths=current_extras,
-                bootstrap_files=current_bootstrap, anchored_hash=new_hash,
+                bootstrap_files=current_bootstrap,
+                previously_anchored_files=current_node.properties.get(PROP_BUNDLE_FILES),
+                previous_input_roles=current_node.properties.get(PROP_BUNDLE_INPUT_ROLES),
+                configured_bootstrap_names=configured_bootstrap_names_for_reanchor(self.agent),
+                intentionally_omitted_bootstrap_names=intentionally_omitted_bootstrap_names_for_reanchor(self.agent),
+                rejected_bootstrap_names=rejected_bootstrap_names_for_reanchor(self.agent),
+                failed_rendered_bootstrap_names=failed_rendered_bootstrap_names_for_reanchor(self.agent),
+                failed_bootstrap_names=failed_bootstrap_names_for_reanchor(self.agent),
+                bootstrap_config_loaded=bootstrap_config_loaded_for_reanchor(self.agent),
+                canonical_soul_read_failed=canonical_soul_read_failed_for_reanchor(self.agent),
             )
             current_token = doctrine_candidate_source_token(
                 current_snapshot, current_bootstrap, project_root=project_root,

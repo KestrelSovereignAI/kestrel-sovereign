@@ -57,11 +57,14 @@ import hashlib
 import json
 import logging
 import os
+from os import stat as file_stat
 from collections import OrderedDict
 from dataclasses import dataclass
+from dataclasses import field
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
+from os.path import realpath
 from typing import Any, List, Optional, Tuple
 
 from kestrel_sovereign.storage.privacy_wrapper import (
@@ -168,6 +171,7 @@ class DoctrineBundleSnapshot:
     hash: str
     files: List[str]  # ordered, exactly what went into the hash
     total_bytes: int
+    source_targets: List[str] = field(default_factory=list, compare=False)
 
 
 def _file_section(path: Path, name: str, content: bytes) -> bytes:
@@ -240,6 +244,9 @@ def doctrine_input_roles(
             cursor += 1
     if cursor != len(checkout):
         raise DoctrineBundleError("Doctrine snapshot does not match resolved checkout inputs")
+    targets = snapshot.source_targets or [realpath(path) for path in checkout]
+    if len(targets) != len(checkout):
+        raise DoctrineBundleError("Doctrine source targets do not match checkout inputs")
     sources = bootstrap_sources or {name: f"in-memory:{name}" for name in names}
     if set(sources) != set(names) or any(not sources[name] for name in names):
         raise DoctrineBundleError("Doctrine bootstrap sources do not match loaded inputs")
@@ -249,6 +256,7 @@ def doctrine_input_roles(
         "checkout_root": str(_absolute_doctrine_path(project_root)),
         "default_files": defaults,
         "extra_files": extras,
+        "source_targets": list(targets),
         "bootstrap_sources": [sources[name] for name in names],
     }
 
@@ -314,6 +322,7 @@ def compute_ratifiable_doctrine_bundle(
     failed_rendered_bootstrap_names: Optional[set[str]] = None,
     failed_bootstrap_names: Optional[set[str]] = None,
     bootstrap_config_loaded: bool = True,
+    canonical_soul_read_failed: bool = False,
 ) -> DoctrineBundleSnapshot:
     """Measure a candidate only when all required inputs can enter prompts.
 
@@ -325,6 +334,10 @@ def compute_ratifiable_doctrine_bundle(
     validate_doctrine_injection_names(paths)
     if not bootstrap_config_loaded:
         raise DoctrineBundleError("Bootstrap configuration did not load; ratification refused")
+    if canonical_soul_read_failed:
+        raise DoctrineBundleError(
+            "Canonical SOUL resource could not be read; ratification refused"
+        )
     if previously_anchored_files is not None and (
         not isinstance(previously_anchored_files, list)
         or any(not isinstance(path, str) for path in previously_anchored_files)
@@ -341,6 +354,10 @@ def compute_ratifiable_doctrine_bundle(
         }, {
             "anchored_files", "bootstrap_names", "checkout_root",
             "default_files", "extra_files", "bootstrap_sources",
+        }, {
+            "anchored_files", "bootstrap_names", "checkout_root",
+            "default_files", "extra_files", "bootstrap_sources",
+            "source_targets",
         })
         if (
             not isinstance(previous_input_roles, dict)
@@ -369,6 +386,13 @@ def compute_ratifiable_doctrine_bundle(
                     != len(previous_input_roles["bootstrap_names"])
                     or any(not isinstance(source, str) or not source
                            for source in previous_input_roles["bootstrap_sources"])
+                ))
+                or ("source_targets" in role_keys and (
+                    not isinstance(previous_input_roles["source_targets"], list)
+                    or len(previous_input_roles["source_targets"])
+                    != len(previous_input_roles["anchored_files"])
+                    or any(not isinstance(target, str) or not target
+                           for target in previous_input_roles["source_targets"])
                 ))
             ))
         ):
@@ -519,9 +543,10 @@ def compute_ratifiable_doctrine_bundle(
             + ", ".join(sorted(failed_bootstrap_names))
         )
     contents: List[Tuple[Path, bytes]] = []
+    source_targets: List[str] = []
     for position, path in enumerate(paths):
         try:
-            content = path.read_bytes()
+            content, opened_identity = _read_doctrine_identity(path)
         except FileNotFoundError as exc:
             if position < len(DEFAULT_ANCHORED_PATHS):
                 raise DoctrineBundleError(
@@ -554,6 +579,19 @@ def compute_ratifiable_doctrine_bundle(
             raise DoctrineBundleError(
                 f"Doctrine file cannot be read: {path}: {exc}"
             ) from exc
+        target = realpath(path)
+        try:
+            target_stat = file_stat(target)
+        except OSError as exc:
+            raise DoctrineBundleError(
+                f"Doctrine source target cannot be inspected: {path}: {exc}"
+            ) from exc
+        if opened_identity is None or opened_identity != (
+            target_stat.st_dev, target_stat.st_ino,
+        ):
+            raise DoctrineBundleError(
+                f"Doctrine source target changed while reading: {path}"
+            )
         if (
             position == 0
             and (
@@ -573,11 +611,14 @@ def compute_ratifiable_doctrine_bundle(
                 f"Doctrine file is not UTF-8 and cannot enter prompts: {path}"
             ) from exc
         contents.append((path, content))
+        source_targets.append(target)
 
     validate_doctrine_injection_names(
         [path for path, _ in contents], require_unique=True,
     )
-    return _hash_doctrine_contents(contents, bootstrap_files)
+    return _hash_doctrine_contents(
+        contents, bootstrap_files, source_targets=source_targets,
+    )
 
 
 def _runtime_bootstrap_loader(agent: Any) -> Any | None:
@@ -625,6 +666,12 @@ def bootstrap_config_loaded_for_reanchor(agent: Any) -> bool:
     return loader.db_config_loaded if loader is not None else True
 
 
+def canonical_soul_read_failed_for_reanchor(agent: Any) -> bool:
+    """Keep a failed authoritative SOUL read out of ratification."""
+    builder = getattr(agent, "context_builder", None)
+    return getattr(builder, "_canonical_soul_read_failed", False) is True
+
+
 def validate_doctrine_injection_names(
     paths: List[Path], *, require_unique: bool = False,
 ) -> None:
@@ -664,6 +711,8 @@ def _read_anchored_files(paths: List[Path]) -> List[Tuple[Path, bytes]]:
 def _hash_doctrine_contents(
     anchored_contents: List[Tuple[Path, bytes]],
     bootstrap_files: OrderedDict[str, str],
+    *,
+    source_targets: Optional[List[str]] = None,
 ) -> DoctrineBundleSnapshot:
     parts: List[bytes] = []
     contributing_files: List[str] = []
@@ -687,6 +736,7 @@ def _hash_doctrine_contents(
         hash=bundle_hash,
         files=contributing_files,
         total_bytes=total_bytes,
+        source_targets=list(source_targets or []),
     )
 
 
@@ -1043,6 +1093,7 @@ async def reanchor_doctrine_bundle(
         failed_rendered_bootstrap_names=failed_rendered_bootstrap_names_for_reanchor(agent),
         failed_bootstrap_names=failed_bootstrap_names_for_reanchor(agent),
         bootstrap_config_loaded=bootstrap_config_loaded_for_reanchor(agent),
+        canonical_soul_read_failed=canonical_soul_read_failed_for_reanchor(agent),
     )
 
     if expected_source_token is not None and expected_source_token != doctrine_candidate_source_token(

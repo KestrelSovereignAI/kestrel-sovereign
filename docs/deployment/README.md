@@ -628,7 +628,7 @@ Then, for each agent in a multi-agent home:
    when normal cognition is restricted. It reports whether the existing
    receipt still verifies, the literal candidate hash from the agent's loaded
    inputs, the source confirmation token, contributing files, and the effective
-   bootstrap source paths without writing.
+   bootstrap source paths and resolved checkout targets without writing.
    A historical receipt may
    verify even when the literal candidate differs. If the replacement candidate
    is ineligible, the preview still reports whether the existing receipt verifies.
@@ -638,7 +638,8 @@ Then, for each agent in a multi-agent home:
    through the same Sovereign-authenticated route. If paths change after the
    preview, request a fresh token. A missing or unreadable checkout
    doctrine file, a missing previously anchored extra or bootstrap input,
-   failed bootstrap configuration loading, invalid UTF-8, a navigation page
+   failed bootstrap configuration or canonical SOUL loading, invalid UTF-8,
+   a navigation page
    in the archived Constitution slot, a missing existing anchor or its prior
    contributing-file list, a different
    hash, or a failed compare-and-swap refuses the write. Repair a failed

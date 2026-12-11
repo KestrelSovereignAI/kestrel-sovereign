@@ -221,14 +221,14 @@ async def test_reanchor_refuses_doctrine_that_cannot_enter_prompts(
         if bad_input == "invalid-utf8":
             target.write_bytes(b"\xff\xfeA\x00")
         else:
-            original_read = Path.read_bytes
+            original_open = Path.open
 
-            def refuse_target(path):
+            def refuse_target(path, *args, **kwargs):
                 if path == target:
                     raise PermissionError("access denied")
-                return original_read(path)
+                return original_open(path, *args, **kwargs)
 
-            monkeypatch.setattr(Path, "read_bytes", refuse_target)
+            monkeypatch.setattr(Path, "open", refuse_target)
 
         permissive = compute_doctrine_bundle_hash(
             anchored_files=resolve_anchored_paths(project_root=root),
@@ -465,6 +465,50 @@ async def test_reanchor_binds_bootstrap_source_path_to_confirmation(tmp_path):
         assert "Doctrine bundle re-anchored" in accepted
         roles = (await storage.get_node(DID)).properties["doctrine_bundle_input_roles"]
         assert roles["bootstrap_sources"] == [str(second)]
+
+
+@pytest.mark.asyncio
+async def test_reanchor_binds_symlink_target_to_confirmation(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    first = root / "first.md"
+    second = root / "second.md"
+    first.write_text("Same guidance\n")
+    second.write_bytes(first.read_bytes())
+    alias = root / "EXTRA.md"
+    alias.symlink_to(first)
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Linked doctrine",
+            properties={"doctrine_anchored_paths": ["EXTRA.md"]},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+        first_token = await _preview_token(agent)
+        alias.unlink()
+        alias.symlink_to(second)
+        next_token = await _preview_token(agent)
+        assert next_token != first_token
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(
+                project_root=root, extra_paths=["EXTRA.md"],
+            ), bootstrap_files=OrderedDict(),
+        )
+        stale = await CommandHandler(agent).handle(
+            f"!reanchor-doctrine {candidate.hash} {first_token}",
+            caller=CallerContext.sovereign(),
+        )
+        assert "source confirmation token does not match" in stale
+        accepted = await CommandHandler(agent).handle(
+            f"!reanchor-doctrine {candidate.hash} {next_token}",
+            caller=CallerContext.sovereign(),
+        )
+        assert "Doctrine bundle re-anchored" in accepted
+        roles = (await storage.get_node(DID)).properties["doctrine_bundle_input_roles"]
+        assert roles["source_targets"][-1] == str(second)
 
 
 @pytest.mark.asyncio
@@ -780,6 +824,37 @@ async def test_reanchor_accepts_canonical_soul_after_disk_seed_failure(tmp_path)
             caller=CallerContext.sovereign(),
         )
         assert "Doctrine bundle re-anchored" in accepted
+
+
+@pytest.mark.asyncio
+async def test_reanchor_refuses_disk_seed_after_canonical_soul_read_failure(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    (data_dir / "SOUL.md").write_text("Disk seed\n")
+    source = SimpleNamespace(get_current_agent_resource=AsyncMock(
+        side_effect=OSError("canonical store unavailable"),
+    ))
+    builder = ContextBuilder(storage=source, agent_data_path=str(data_dir))
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Canonical read failed", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = builder
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root,
+            bootstrap_files=OrderedDict(builder._bootstrap_files),
+        )
+        assert await builder.load_canonical_soul_resource() is False
+        builder.reload_bootstrap_files()
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "Canonical SOUL resource could not be read" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
 
 
 @pytest.mark.asyncio
@@ -1131,6 +1206,10 @@ async def test_reanchor_with_partial_relative_receipt_does_not_require_bootstrap
                 str(root / "AGENTS.md"),
             ],
             "extra_files": [],
+            "source_targets": [
+                str(root / "doctrine/constitutions/v1/KESTREL_CONSTITUTION.md"),
+                str(root / "AGENTS.md"),
+            ],
             "bootstrap_sources": [],
         }
         tortoise.write_text("Restored Tortoise Doctrine\n")
@@ -1620,6 +1699,7 @@ async def test_reanchor_refuses_reserved_name_even_if_extra_is_missing(tmp_path)
     "scenario", [
         "read-error-after-write", "control-error-after-write", "drift-after-noop",
         "read-error-final", "superseded-final",
+        "literal-failure-final",
     ],
 )
 async def test_reanchor_reports_write_status_when_verification_fails(
@@ -1638,6 +1718,7 @@ async def test_reanchor_reports_write_status_when_verification_fails(
         if scenario in (
             "read-error-after-write", "control-error-after-write",
             "read-error-final", "superseded-final",
+            "literal-failure-final",
         ):
             (root / "AGENTS.md").write_text("Updated guidance\n")
         candidate = compute_doctrine_bundle_hash(
@@ -1667,6 +1748,8 @@ async def test_reanchor_reports_write_status_when_verification_fails(
                     changed = await original_get_node(node_id)
                     changed.properties["doctrine_bundle_hash"] = "f" * 64
                     await storage.add_node(changed)
+                if scenario == "literal-failure-final":
+                    (root / "AGENTS.md").write_bytes(b"\xff\xfe")
             return await original_get_node(node_id)
 
         monkeypatch.setattr(storage, "get_node", fail_verification)
@@ -1688,6 +1771,11 @@ async def test_reanchor_reports_write_status_when_verification_fails(
             return
         if scenario == "superseded-final":
             assert "stored receipt or source paths changed" in result
+            assert "anchor was updated from" in result
+            return
+        if scenario == "literal-failure-final":
+            assert "source verification failed" in result
+            assert "not UTF-8" in result
             assert "anchor was updated from" in result
             return
         assert "immediate verification failed" in result
