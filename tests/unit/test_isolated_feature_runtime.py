@@ -1610,9 +1610,11 @@ async def test_idle_wake_reloads_durable_config_changed_by_another_replica(
 @pytest.mark.asyncio
 @pytest.mark.parametrize('change', [
     'none', 'venv', 'implementation', 'launcher-import', 'unverified', 'broken-entry',
-    'foreign-interpreter', 'local-trampoline', 'foreign-trampoline', 'record-loop', 'blank-record',
+    'foreign-interpreter', 'local-trampoline', 'foreign-trampoline', 'record-loop', 'blank-record', 'invalid-csv',
 ])
 async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path, change):
+    from csv import field_size_limit
+
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / 'agent' / 'kestrel_prime.db')
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
@@ -1638,10 +1640,11 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
                 record = site_packages / 'test_pkg-0.1.0.dist-info' / 'RECORD'
                 with record.open('a') as stream:
                     stream.write('loop,,\n')
-            elif change == 'blank-record':
+            elif change in ('blank-record', 'invalid-csv'):
                 record = site_packages / 'test_pkg-0.1.0.dist-info' / 'RECORD'
                 with record.open('a') as stream:
-                    stream.write('\n')
+                    row = '' if change == 'blank-record' else 'x' * (field_size_limit() + 1) + ',,'
+                    stream.write(row + '\n')
             elif change == 'foreign-interpreter':
                 launcher.write_text('#!/usr/bin/env python\nfrom test_pkg import main\nmain()\n')
             elif change in ('local-trampoline', 'foreign-trampoline'):
@@ -1663,7 +1666,7 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
             expected_last_used=feature._last_used_monotonic,
         )
         if change in ('unverified', 'broken-entry', 'foreign-interpreter', 'foreign-trampoline',
-                      'record-loop', 'blank-record'):
+                      'record-loop', 'blank-record', 'invalid-csv'):
             assert not retired
             assert (await original.execute(message='resident'))['success']
             assert feature.get_tools() == [original]

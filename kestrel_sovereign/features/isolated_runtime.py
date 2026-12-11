@@ -40,6 +40,7 @@ import weakref
 from concurrent.futures import Executor, Future
 from contextlib import ExitStack, asynccontextmanager, nullcontext
 from contextvars import ContextVar
+from csv import Error as CSVError
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -15742,9 +15743,8 @@ class ProxyFeature(Feature):
         def record_files(distribution):
             try:
                 entries = distribution.files
-            except TypeError:
-                # importlib.metadata can raise on malformed CSV rows such as
-                # an empty RECORD line. A fingerprint is optional for launch.
+            except (CSVError, TypeError):
+                # Malformed RECORD rows cannot establish a launch revision.
                 return None
             return {realpath(file.locate()) for file in entries or ()}
 

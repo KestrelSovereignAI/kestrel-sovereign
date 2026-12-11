@@ -112,11 +112,14 @@ def _mount(agent, owner, tools, **kwargs):
     return bindings
 
 
-@pytest.mark.parametrize('changed', ['execute', 'func', 'contract'])
+@pytest.mark.parametrize('changed', ['execute', 'func', 'contract', 'advertised-contract'])
 def test_binding_rejects_in_place_tool_change(agent, changed):
     tool = _Tool('selected')
     tool.func = tool.execute
     tool.input_schema = {'type': 'object', 'properties': {'query': {'type': 'string'}}}
+    definition = tool.schema.to_openai_format()
+    if changed == 'advertised-contract':
+        tool.schema = SimpleNamespace(to_openai_format=lambda: definition)
     binding, = _mount(agent, 'selected-owner', [tool])
     assert binding.is_current
 
@@ -125,6 +128,8 @@ def test_binding_rejects_in_place_tool_change(agent, changed):
 
     if changed == 'contract':
         tool.input_schema['properties']['query']['type'] = 'integer'
+    elif changed == 'advertised-contract':
+        definition['function']['parameters']['properties']['query']['type'] = 'integer'
     else:
         setattr(tool, changed, replacement)
     _mount(agent, 'unrelated-owner', [_Tool('unrelated')])

@@ -282,21 +282,24 @@ def _wrapper_bindings(tool):
     return bindings
 
 
-def _tool_argument_contract(tool):
+def _tool_argument_contract(tool, *, schema_definition=None):
     from kestrel_sovereign.agent.direct_tool_arguments import tool_argument_contract
 
-    schema = getattr(tool, "schema", None)
-    return _freeze_binding((schema if isinstance(schema, ToolSchema) else None,
-                            tool_argument_contract(tool)))
+    if schema_definition is None:
+        project = getattr(getattr(tool, "schema", None), "to_openai_format", None)
+        if callable(project):
+            schema_definition = project()
+    return _freeze_binding((schema_definition, tool_argument_contract(tool)))
 
 
-def _tool_execution_contract(tool, *, concrete):
-    return _tool_implementation(tool, concrete=concrete), _tool_argument_contract(tool)
+def _tool_execution_contract(tool, *, concrete, schema_definition=None):
+    return (_tool_implementation(tool, concrete=concrete),
+            _tool_argument_contract(tool, schema_definition=schema_definition))
 
 
-def _mounted_tool_definition(schema, name):
+def _mounted_tool_definition(definition, name):
     # A plugin may return the same cached definition on every read.
-    definition = deepcopy(schema.to_openai_format())
+    definition = deepcopy(definition)
     definition['function']['name'] = name
     return definition
 
@@ -964,11 +967,13 @@ class ToolRegistryMixin:
         for tool in list(tools):
             name = self._new_mounted_tool_name(tool.name, owner, claimed)
             schema = tool.schema
-            tool_def = _mounted_tool_definition(schema, name)
+            definition = schema.to_openai_format()
+            tool_def = _mounted_tool_definition(definition, name)
             visible = getattr(schema, "model_visible", True) is not False
             claimed.add(name)
             actions = capture_native_actions(tool)
-            contract = _tool_execution_contract(tool, concrete=True) if on_registered is not None else None
+            contract = (_tool_execution_contract(tool, concrete=True, schema_definition=definition)
+                        if on_registered is not None else None)
             prepared.append((name, tool, tool_def, visible, actions, contract))
         previous = self._explored_features.get(owner)
         if feature is None:
@@ -1090,7 +1095,7 @@ class ToolRegistryMixin:
 
         def stage(name, tool_owner, tool):
             schema = tool.schema if tool is not None else None
-            definition = (_mounted_tool_definition(schema, name)
+            definition = (_mounted_tool_definition(schema.to_openai_format(), name)
                           if schema is not None and schema.model_visible else None)
             updates[name] = (tool_owner, tool, definition)
 
