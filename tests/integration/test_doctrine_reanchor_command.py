@@ -366,6 +366,10 @@ async def test_reanchor_records_changed_extra_source_when_hash_is_unchanged(tmp_
         before = await anchor_doctrine_bundle(
             agent, project_root=root, bootstrap_files=OrderedDict(),
         )
+        old_preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        old_token = old_preview.split("Source confirmation token: ", 1)[1].splitlines()[0]
         replacement = root / "new/EXTRA.md"
         replacement.parent.mkdir()
         replacement.write_bytes(first.read_bytes())
@@ -377,8 +381,21 @@ async def test_reanchor_records_changed_extra_source_when_hash_is_unchanged(tmp_
             "!reanchor-doctrine", caller=CallerContext.sovereign(),
         )
         assert before.hash in preview
-        accepted = await CommandHandler(agent).handle(
+        current_token = preview.split("Source confirmation token: ", 1)[1].splitlines()[0]
+        assert current_token != old_token
+        missing_token = await CommandHandler(agent).handle(
             f"!reanchor-doctrine {before.hash}",
+            caller=CallerContext.sovereign(),
+        )
+        assert "provide the source confirmation token" in missing_token
+        stale = await CommandHandler(agent).handle(
+            f"!reanchor-doctrine {before.hash} {old_token}",
+            caller=CallerContext.sovereign(),
+        )
+        assert "source confirmation token does not match" in stale
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_input_roles"]["extra_files"] == [str(first)]
+        accepted = await CommandHandler(agent).handle(
+            f"!reanchor-doctrine {before.hash} {current_token}",
             caller=CallerContext.sovereign(),
         )
         assert "Doctrine source receipt re-anchored" in accepted
@@ -391,6 +408,84 @@ async def test_reanchor_records_changed_extra_source_when_hash_is_unchanged(tmp_
             "!reanchor-doctrine", caller=CallerContext.sovereign(),
         )
         assert "Previously anchored doctrine file is missing" in later
+
+
+@pytest.mark.asyncio
+async def test_reanchor_refuses_source_change_between_confirmation_and_write(
+    tmp_path, monkeypatch,
+):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    first = root / "old/EXTRA.md"
+    first.parent.mkdir()
+    first.write_text("Same source bytes\n")
+    second = root / "new/EXTRA.md"
+    second.parent.mkdir()
+    second.write_bytes(first.read_bytes())
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent",
+            properties={"doctrine_anchored_paths": ["old/EXTRA.md"]},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        token = preview.split("Source confirmation token: ", 1)[1].splitlines()[0]
+        original_get = storage.get_node
+        reads = 0
+
+        async def repoint_on_writer_read(node_id):
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                changed = await original_get(node_id)
+                changed.properties["doctrine_anchored_paths"] = ["new/EXTRA.md"]
+                await storage.add_node(changed)
+            return await original_get(node_id)
+
+        monkeypatch.setattr(storage, "get_node", repoint_on_writer_read)
+        refused = await CommandHandler(agent).handle(
+            f"!reanchor-doctrine {before.hash} {token}",
+            caller=CallerContext.sovereign(),
+        )
+        assert "source paths changed after preview" in refused
+        node = await original_get(DID)
+        assert node.properties["doctrine_bundle_hash"] == before.hash
+        assert "doctrine_bundle_reanchor" not in node.properties
+
+
+@pytest.mark.asyncio
+async def test_reanchor_matches_relative_receipt_to_absolute_extra(tmp_path, monkeypatch):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    extra = root / "EXTRA.md"
+    extra.write_text("Operator guidance\n")
+    monkeypatch.chdir(root)
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Relative checkout",
+            properties={"doctrine_anchored_paths": ["EXTRA.md"]},
+        ))
+        agent = _agent(storage, Path("."), OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=Path("."), bootstrap_files=OrderedDict(),
+        )
+        roles = (await storage.get_node(DID)).properties["doctrine_bundle_input_roles"]
+        assert roles["checkout_root"] == str(root.resolve())
+        assert roles["extra_files"] == ["EXTRA.md"]
+        node = await storage.get_node(DID)
+        node.properties["doctrine_anchored_paths"] = [str(extra)]
+        await storage.add_node(node)
+        extra.unlink()
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "Previously anchored doctrine file is missing" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
 
 
 @pytest.mark.asyncio
@@ -790,6 +885,44 @@ async def test_reanchor_refuses_decision_index_source_failure_diagnostic(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_reanchor_refuses_render_failure_exceeding_prompt_budget(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    failing = {"value": False}
+    loader = BootstrapLoader(
+        agent_data_path=str(data_dir),
+        max_chars_per_file=120, max_total_chars=120,
+        rendered_sections=[RenderedSection(
+            name="STRATEGY_DECISION_INDEX", source="STRATEGY.yaml",
+            render=lambda _room: (
+                "Source failure: " + "x" * 120 if failing["value"] else None
+            ),
+            is_failure=lambda content: content.startswith("Source failure:"),
+        )],
+    )
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = _LoaderBuilder(loader)
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(loader.load()),
+        )
+        failing["value"] = True
+        assert "STRATEGY_DECISION_INDEX" not in loader.reload()
+        assert loader.render_failures == {"STRATEGY_DECISION_INDEX"}
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "Bootstrap section rendered a source failure" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
 async def test_reanchor_with_relative_project_root_keeps_checkout_agents_separate(
     tmp_path, monkeypatch,
 ):
@@ -811,8 +944,12 @@ async def test_reanchor_with_relative_project_root_keeps_checkout_agents_separat
             anchored_files=resolve_anchored_paths(project_root=relative_root),
             bootstrap_files=OrderedDict(),
         )
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        source_token = preview.split("Source confirmation token: ", 1)[1].splitlines()[0]
         result = await CommandHandler(agent).handle(
-            f"!reanchor-doctrine {candidate.hash}",
+            f"!reanchor-doctrine {candidate.hash} {source_token}",
             caller=CallerContext.sovereign(),
         )
         assert "Doctrine bundle re-anchored" in result
@@ -843,7 +980,7 @@ async def test_reanchor_with_partial_relative_receipt_does_not_require_bootstrap
                 "doctrine/constitutions/v1/KESTREL_CONSTITUTION.md", "AGENTS.md",
             ],
             "bootstrap_names": [],
-            "checkout_root": ".",
+            "checkout_root": str(root.resolve()),
             "default_files": [
                 "doctrine/constitutions/v1/KESTREL_CONSTITUTION.md", "AGENTS.md",
             ],
@@ -854,8 +991,12 @@ async def test_reanchor_with_partial_relative_receipt_does_not_require_bootstrap
             anchored_files=resolve_anchored_paths(project_root=relative_root),
             bootstrap_files=OrderedDict(),
         )
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        source_token = preview.split("Source confirmation token: ", 1)[1].splitlines()[0]
         result = await CommandHandler(agent).handle(
-            f"!reanchor-doctrine {candidate.hash}",
+            f"!reanchor-doctrine {candidate.hash} {source_token}",
             caller=CallerContext.sovereign(),
         )
         assert "Doctrine bundle re-anchored" in result
@@ -1173,8 +1314,12 @@ async def test_missing_optional_extra_does_not_match_nested_prior_extra(
             anchored_files=resolve_anchored_paths(project_root=root, extra_paths=extras),
             bootstrap_files=OrderedDict(),
         )
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        source_token = preview.split("Source confirmation token: ", 1)[1].splitlines()[0]
         accepted = await CommandHandler(agent).handle(
-            f"!reanchor-doctrine {candidate.hash}",
+            f"!reanchor-doctrine {candidate.hash} {source_token}",
             caller=CallerContext.sovereign(),
         )
         assert "Doctrine bundle re-anchored" in accepted

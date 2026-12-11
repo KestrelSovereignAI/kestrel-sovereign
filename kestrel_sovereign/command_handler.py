@@ -550,13 +550,14 @@ class CommandHandler:
             failed_rendered_bootstrap_names_for_reanchor,
             failed_bootstrap_names_for_reanchor,
             bootstrap_config_loaded_for_reanchor, reanchor_doctrine_bundle,
-            verify_doctrine_bundle,
+            verify_doctrine_bundle, doctrine_input_roles,
+            doctrine_candidate_source_token,
         )
         from kestrel_sovereign.storage.db.interface import DatabaseError
 
         parts = user_input.split()
-        if len(parts) > 2:
-            return "Usage: !reanchor-doctrine [exact_candidate_hash]"
+        if len(parts) > 3:
+            return "Usage: !reanchor-doctrine [exact_candidate_hash source_token]"
         project_root = await self.agent._resolve_project_root_for_doctrine()
         if project_root is None:
             return "🚨 Doctrine re-anchor refused: the runtime has no project root."
@@ -610,14 +611,24 @@ class CommandHandler:
                 )
             return f"🚨 Doctrine candidate could not be read: {exc}"
 
+        source_token = doctrine_candidate_source_token(
+            candidate, bootstrap_files, project_root=project_root,
+            extra_paths=extra_paths,
+        )
+        candidate_roles = doctrine_input_roles(
+            candidate, bootstrap_files, project_root=project_root,
+            extra_paths=extra_paths,
+        )
+
         if len(parts) == 1:
             return (
                 f"Doctrine bundle anchored: {anchored_hash}\n"
                 f"Current receipt: {receipt_status}\n"
                 f"Literal candidate from this agent's loaded inputs: {candidate.hash}\n"
                 f"Files: {', '.join(candidate.files) or '(none)'}\n"
+                f"Source confirmation token: {source_token}\n"
                 "To ratify, send !reanchor-doctrine followed by the exact "
-                "64-character candidate hash."
+                "64-character candidate hash and source confirmation token."
             )
 
         expected_hash = parts[1]
@@ -628,12 +639,40 @@ class CommandHandler:
                 f"🚨 Doctrine re-anchor refused: candidate is {candidate.hash}, "
                 "not the supplied hash. Nothing was written."
             )
+        previous_roles = node.properties.get(PROP_BUNDLE_INPUT_ROLES)
+        checkout_source_changed = (
+            isinstance(previous_roles, dict)
+            and all(key in previous_roles for key in (
+                "checkout_root", "default_files", "extra_files",
+            ))
+            and any(candidate_roles[key] != previous_roles[key] for key in (
+                "checkout_root", "default_files", "extra_files",
+            ))
+        )
+        if len(parts) < 3 and (
+            checkout_source_changed
+            or (candidate.hash == anchored_hash
+                and candidate.files != node.properties.get(PROP_BUNDLE_FILES))
+        ):
+            return (
+                "🚨 Doctrine source paths or roles changed; provide the source "
+                "confirmation token from a fresh preview. Nothing was written."
+            )
+        if len(parts) == 3 and (
+            re.fullmatch(r"[0-9a-f]{64}", parts[2]) is None
+            or parts[2] != source_token
+        ):
+            return (
+                "🚨 Doctrine source confirmation token does not match the current "
+                "candidate. Request a fresh preview; nothing was written."
+            )
         try:
             old_hash, new_hash, wrote_receipt = await reanchor_doctrine_bundle(
                 self.agent,
                 project_root=project_root,
                 bootstrap_files=bootstrap_files,
                 expected_hash=expected_hash,
+                expected_source_token=source_token,
                 authorization="sovereign_api_key (!reanchor-doctrine)",
             )
         except (OSError, ValueError, DoctrineBundleError, PrivacyViolationError) as exc:

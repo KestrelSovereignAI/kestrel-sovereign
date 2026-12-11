@@ -54,6 +54,7 @@ chunk.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 from collections import OrderedDict
@@ -241,10 +242,31 @@ def doctrine_input_roles(
     return {
         "anchored_files": checkout,
         "bootstrap_names": names,
-        "checkout_root": str(project_root),
+        "checkout_root": os.path.abspath(project_root),
         "default_files": defaults,
         "extra_files": extras,
     }
+
+
+def doctrine_candidate_source_token(
+    snapshot: DoctrineBundleSnapshot,
+    bootstrap_files: OrderedDict[str, str],
+    *,
+    project_root: Path,
+    extra_paths: Optional[List[str]],
+) -> str:
+    """Bind a candidate hash to the exact paths shown in its preview."""
+    payload = {
+        "hash": snapshot.hash,
+        "files": snapshot.files,
+        "roles": doctrine_input_roles(
+            snapshot, bootstrap_files, project_root=project_root,
+            extra_paths=extra_paths,
+        ),
+        "configured_extras": list(extra_paths or []),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def compute_ratifiable_doctrine_bundle(
@@ -312,10 +334,14 @@ def compute_ratifiable_doctrine_bundle(
         if complete_roles:
             old_root = Path(previous_input_roles["checkout_root"])
             allowed_defaults = {
-                str(old_root / path)
+                os.path.abspath(old_root / path)
                 for path in DEFAULT_ANCHORED_PATHS + [LEGACY_CONSTITUTION_MIRROR_PATH]
             }
-            if any(path not in allowed_defaults for path in previous_input_roles["default_files"]):
+            if any(
+                os.path.abspath(Path(path) if Path(path).is_absolute() else old_root / path)
+                not in allowed_defaults
+                for path in previous_input_roles["default_files"]
+            ):
                 raise DoctrineBundleError("Previous doctrine default source roles are unreadable")
         checkout_list = previous_input_roles["anchored_files"]
     else:
@@ -332,7 +358,10 @@ def compute_ratifiable_doctrine_bundle(
     def matches_configured_extra(recorded: Path, configured: str) -> bool:
         rel = Path(configured)
         if rel.is_absolute():
-            return recorded == rel
+            return recorded == rel or (
+                not recorded.is_absolute()
+                and rel.parts[-len(recorded.parts):] == recorded.parts
+            )
         return recorded.parts[-len(rel.parts):] == rel.parts
 
     for default in DEFAULT_ANCHORED_PATHS:
@@ -414,7 +443,7 @@ def compute_ratifiable_doctrine_bundle(
             "the legacy mirror cannot replace it"
         )
     loaded_bootstrap = set(bootstrap_files)
-    failed_rendered = (failed_rendered_bootstrap_names or set()) & loaded_bootstrap
+    failed_rendered = failed_rendered_bootstrap_names or set()
     if failed_rendered:
         raise DoctrineBundleError(
             "Bootstrap section rendered a source failure: "
@@ -459,14 +488,22 @@ def compute_ratifiable_doctrine_bundle(
                     f"Required checkout doctrine file is missing: {path}"
                 ) from exc
             rel = Path((extra_paths or [])[position - len(DEFAULT_ANCHORED_PATHS)])
-            recorded_extra = (
-                str(previous_root / rel) in recorded_checkout_extras
-                if previous_root_trusted and previous_root is not None and not rel.is_absolute()
-                else any(
+            if complete_roles:
+                expected_old = rel if rel.is_absolute() else previous_root / rel
+                recorded_extra = any(
+                    os.path.abspath(
+                        Path(recorded) if Path(recorded).is_absolute()
+                        else previous_root / recorded
+                    ) == os.path.abspath(expected_old)
+                    for recorded in recorded_checkout_extras
+                )
+            elif previous_root_trusted and previous_root is not None and not rel.is_absolute():
+                recorded_extra = str(previous_root / rel) in recorded_checkout_extras
+            else:
+                recorded_extra = any(
                     matches_configured_extra(Path(recorded), str(rel))
                     for recorded in recorded_checkout_extras
                 )
-            )
             if recorded_extra:
                 raise DoctrineBundleError(
                     f"Previously anchored doctrine file is missing: {path}"
@@ -918,6 +955,7 @@ async def reanchor_doctrine_bundle(
     bootstrap_files: OrderedDict[str, str],
     expected_hash: str,
     authorization: str,
+    expected_source_token: Optional[str] = None,
 ) -> Tuple[str, str, bool]:
     """Re-anchor the doctrine bundle to the current bundle on disk.
 
@@ -967,6 +1005,14 @@ async def reanchor_doctrine_bundle(
         failed_bootstrap_names=failed_bootstrap_names_for_reanchor(agent),
         bootstrap_config_loaded=bootstrap_config_loaded_for_reanchor(agent),
     )
+
+    if expected_source_token is not None and expected_source_token != doctrine_candidate_source_token(
+        snapshot, bootstrap_files, project_root=project_root,
+        extra_paths=extra_paths,
+    ):
+        raise DoctrineBundleError(
+            "Doctrine source paths changed after preview; request a new candidate"
+        )
 
     if not snapshot.hash.startswith(expected_hash):
         raise ValueError(

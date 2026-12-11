@@ -706,6 +706,8 @@ class BootstrapLoader:
                     self._intentional_omissions.add(filename)
                     missing.append(filename)
                     continue
+                if section.is_failure is not None and section.is_failure(content):
+                    self._render_failures.add(filename)
                 if len(content) > room:
                     # Never cut: a rendered section states its own omissions,
                     # and a cut would drop that statement or split an entry.
@@ -717,8 +719,6 @@ class BootstrapLoader:
                         "cutting it"
                     )
                     continue
-                if section.is_failure is not None and section.is_failure(content):
-                    self._render_failures.add(filename)
                 source_path = self._find_file(section.source)
                 self._cache[filename] = content
                 self._resolved_paths[filename] = (
