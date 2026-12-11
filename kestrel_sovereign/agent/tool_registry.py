@@ -63,8 +63,12 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
     originals = []
     for selected, required in ((feature, require_registered), (attached, False)):
         if selected is not None and not any(value is selected for value, _, _ in originals):
-            registered = required or getattr(
-                selected, "_kestrel_activation_pending", False) is True or any(
+            if getattr(selected, "_kestrel_activation_pending", False) is True:
+                def require_committed_selection():
+                    raise ResourceConflict("Tool was selected before feature activation committed")
+
+                return require_committed_selection
+            registered = required or any(
                 value is selected for value in getattr(host, "features", {}).values())
             activation_token = getattr(selected, "_kestrel_activation_token", None)
             originals.append((selected, registered, activation_token))

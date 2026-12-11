@@ -7635,8 +7635,8 @@ class KestrelAgent(
             feature.enabled = True
             bump_registry_generation(self)
             self._cached_features_prompt = self._build_features_prompt_section()
-            # Every fallible commit step has completed; mount-time captures
-            # become live only when the committed feature is fully visible.
+            # Every fallible commit step has completed. New tool selections
+            # can now use this activation's permissions and hooks.
             feature._kestrel_activation_pending = False
         except (Exception, asyncio.CancelledError, BaseExceptionGroup) as activation_error:
             # Revoke every capture made during a commit that did not finish.
