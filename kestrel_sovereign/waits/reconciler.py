@@ -50,10 +50,11 @@ guessed in the flattering direction.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import json
 import logging
 import time
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -1538,7 +1539,9 @@ async def _provider_origin_session(provider: Any, handle: str) -> Optional[str]:
     return result.strip()
 
 
-async def _resolve_owned_provider(agent: Any, ref: str) -> Tuple[str, str, Any]:
+async def _resolve_owned_provider(
+    agent: Any, ref: str, *, require_current: Callable[[], None] | None = None,
+) -> Tuple[str, str, Any]:
     """Resolve ``ref`` to ``(kind, handle, provider)`` for a durable watch.
 
     The validation shared by :func:`register_wait_watch` and
@@ -1567,6 +1570,8 @@ async def _resolve_owned_provider(agent: Any, ref: str) -> Tuple[str, str, Any]:
     # (the provider is sure the handle is foreign) blocks — an unverifiable
     # None fails open so providers that can't cheaply check stay permissive.
     owned = await _provider_owns_handle(provider, handle)
+    if require_current is not None:
+        require_current()
     if owned is False:
         hint = ""
         for other in registry.kinds():
@@ -1575,7 +1580,10 @@ async def _resolve_owned_provider(agent: Any, ref: str) -> Tuple[str, str, Any]:
             other_provider = registry.get(other)
             if other_provider is None:
                 continue
-            if await _provider_owns_handle(other_provider, handle) is True:
+            other_owned = await _provider_owns_handle(other_provider, handle)
+            if require_current is not None:
+                require_current()
+            if other_owned is True:
                 hint = f" — did you mean {other}:{handle}?"
                 break
         raise ValueError(
@@ -1586,7 +1594,7 @@ async def _resolve_owned_provider(agent: Any, ref: str) -> Tuple[str, str, Any]:
     return kind, handle, provider
 
 
-async def _registration_lifetime(agent: Any, ref: str):
+async def _registration_lifetime(agent: Any, ref: str, *, require_current: Callable[[], None] | None = None):
     """Validate a first reference without publishing an unusable singleton."""
     resolved = None
     if getattr(agent, "_wait_reconciler", None) is None:
@@ -1594,12 +1602,14 @@ async def _registration_lifetime(agent: Any, ref: str):
         # first reference, without repeating native ownership reads. Another
         # caller may build/fail the singleton during this read; the shared
         # operation guard below still arbitrates admission before any write.
-        resolved = await _resolve_owned_provider(agent, ref)
+        resolved = await _resolve_owned_provider(agent, ref, require_current=require_current)
     return _get_reconciler(agent), resolved
 
 
 async def register_wait_watch(
-    agent: Any, ref: str, *, origin_session_id: Optional[str] = None, rearm: bool = True
+    agent: Any, ref: str, *, origin_session_id: Optional[str] = None, rearm: bool = True,
+    admission: Callable[[], AbstractAsyncContextManager[None]] = nullcontext,
+    require_current: Callable[[], None] | None = None,
 ) -> None:
     """Register an explicit watch on ``ref`` so the reconciler wakes the agent
     when that handle reaches a terminal state.
@@ -1622,6 +1632,9 @@ async def register_wait_watch(
     different outcome.
 
     Provider recovery can set rearm=False to create only a missing watch.
+    Recovery can also scope cancellation to admission and supply its current
+    authority check. The admitted store write runs outside that scope while
+    the original reconciler lock is still held.
 
     Provider *availability* (a kind is registered) and provider *ownership*
     (the handle actually belongs to that provider) are distinct. A registered
@@ -1640,11 +1653,14 @@ async def register_wait_watch(
             ``kind`` with no registered provider, or a handle the named
             provider affirmatively does not own.
     """
-    reconciler, resolved = await _registration_lifetime(agent, ref)
-    async with reconciler._live_operation():
-        kind, handle, _provider = (
-            resolved if resolved is not None else await _resolve_owned_provider(agent, ref)
-        )
+    async with AsyncExitStack() as lifetime:
+        async with admission():
+            reconciler, resolved = await _registration_lifetime(agent, ref, require_current=require_current)
+            await lifetime.enter_async_context(reconciler._live_operation())
+            if require_current is not None:
+                require_current()
+            kind, handle, _provider = (resolved if resolved is not None else
+                await _resolve_owned_provider(agent, ref, require_current=require_current))
         await reconciler._store.start_watch(
             kind, handle, origin_session_id=origin_session_id, rearm=rearm
         )
