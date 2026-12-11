@@ -3778,6 +3778,13 @@ class OrchestratorEngineMixin:
             permission_key=hook_feature_name if feature is None and bound_tool is None else None)
 
         def registration_validator():
+            if bound_tool is not None:
+                try:
+                    bound_tool.require_current()
+                except ResourceConflict:
+                    dispatch_meta['binding_expired'] = True
+                    raise
+                return
             if feature is None and resolve_selection is not None:
                 resolve_selection()
             require_selected_registration()
@@ -3860,8 +3867,7 @@ class OrchestratorEngineMixin:
 
         async def _exec_direct(effective_args, t=tool):
             if bound_tool is not None:
-                dispatch_meta["binding_expired"] = not bound_tool.is_current
-                bound_tool.require_current()
+                registration_validator()
             else:
                 if dispatch_meta is not None:
                     dispatch_meta["arguments"] = effective_args
@@ -3887,7 +3893,7 @@ class OrchestratorEngineMixin:
             return await execute_tool_effect(self, registration=registration,
                 arguments=effective_args, execute=execute_registered,
                 expected_generation=selected_generation,
-                validate_registration=bound_tool.require_current if bound_tool is not None else registration_validator,
+                validate_registration=registration_validator,
                 witness=execution)
 
         async def run():

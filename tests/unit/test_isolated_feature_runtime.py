@@ -1578,7 +1578,7 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change', ['none', 'source', 'missing'])
+@pytest.mark.parametrize('change', ['none', 'source', 'delegate', 'missing'])
 async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_path, change):
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / 'agent' / 'kestrel_prime.db')
@@ -1602,7 +1602,15 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
             source = site_packages / 'test_pkg' / 'service.py'
             source.parent.mkdir(parents=True)
             source.with_name('__init__.py').touch()
-            source.write_text('def main():\n    return 1\n')
+            source.write_text('from .handler import main\n')
+            source.with_name('handler.py').write_text('def main():\n    return 1\n')
+            metadata = site_packages / 'test_pkg-0.1.0.dist-info'
+            metadata.mkdir()
+            (metadata / 'METADATA').write_text('Name: test-pkg\nVersion: 0.1.0\n')
+            (metadata / 'RECORD').write_text(
+                'test_pkg/__init__.py,,\ntest_pkg/service.py,,\ntest_pkg/handler.py,,\n'
+                'test_pkg-0.1.0.dist-info/METADATA,,\ntest_pkg-0.1.0.dist-info/RECORD,,\n'
+            )
         feature._last_cache_hit = True
 
     monkeypatch.setattr(feature, '_ensure_venv_without_blocking_event_loop', provision)
@@ -1617,11 +1625,83 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
         source, = feature._venv_path.glob('**/site-packages/test_pkg/service.py')
         if change == 'source':
             source.write_text('def main():\n    return 200\n')
+        elif change == 'delegate':
+            source.with_name('handler.py').write_text('def main():\n    return 300\n')
         elif change == 'missing':
             source.unlink()
         await feature._wake_idle_runtime()
         current, = feature.get_tools()
         assert (current is original) is (change == 'none')
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('event_failure', [False, True])
+async def test_idle_catalog_change_respects_the_original_mount(
+    native_tool_effect_agent, monkeypatch, tmp_path, event_failure,
+):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sdk.tools.base import ToolCategory, ToolSchema
+    from kestrel_sovereign.auth import CallerContext, caller_context_scope
+    from tests.utils.native_tool_effects import drive_native
+
+    agent = await native_tool_effect_agent(did=_TEST_AGENT_DID)
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    binary = tmp_path / 'test-service'
+    binary.write_text('isolated service')
+    binary.chmod(0o700)
+    monkeypatch.setenv('KESTREL_FEATURE_TESTFEATURE_BIN', str(binary))
+    agent.MAX_DIRECT_TOOLS = 2
+    unrelated = SimpleNamespace(name='unrelated',
+        schema=ToolSchema('unrelated', 'Unrelated mount', ToolCategory.UTILITY), execute=AsyncMock())
+    agent.register_dynamic_tools('unrelated-owner', [unrelated])
+    clients = []
+
+    class ExpandedClient(FakeIsolatedClient):
+        async def list_tools(self):
+            tools = await super().list_tools()
+            return [*tools, {**tools[0], 'name': 'added'}]
+
+        def on_event(self, handler):
+            if event_failure:
+                raise RuntimeError('Event registration failed')
+            super().on_event(handler)
+
+    def create_client(**kwargs):
+        cls = ExpandedClient if clients else FakeIsolatedClient
+        client = cls(**kwargs)
+        clients.append(client)
+        return client
+
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=create_client)
+    agent.features[feature.name] = feature
+    await feature.initialize()
+    try:
+        bindings = []
+        agent.register_dynamic_tools(feature.tool_name, feature.get_tools(), feature=feature, pin=True,
+            on_registered=lambda _, binding: bindings.append(binding))
+        original, = bindings
+        feature._last_used_monotonic -= 7200
+        assert await feature._retire_idle_generation(
+            expected_activity_generation=feature._activity_generation,
+            expected_last_used=feature._last_used_monotonic,
+        )
+        if event_failure:
+            result = await feature.call_isolated_tool('ping', {'message': 'wake'})
+            assert result['success'] is False
+            assert original.is_current
+            assert agent._direct_tools['unrelated'] is unrelated
+            assert 'added' not in agent._direct_tools
+            assert feature.get_tools() == [original.tool]
+        else:
+            with caller_context_scope(CallerContext.sovereign()):
+                with pytest.raises(ResourceConflict, match='Tool registration expired'):
+                    await drive_native(agent, lambda: original.invoke({'message': 'wake'},
+                        session_id='isolated-wake-session', operation_id='isolated-wake-operation'))
+            assert not original.is_current
+            assert agent._direct_tools['ping'] is original.tool
+        assert clients[-1].calls == []
     finally:
         await feature.shutdown()
 

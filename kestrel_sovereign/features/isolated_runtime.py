@@ -7172,7 +7172,7 @@ class _ToolCatalogContext:
     bin_path: Path | None
     executable_identity: tuple[int, int, int, int, int]
     venv_identity: tuple[int, int] | None
-    service_sources: tuple[tuple[Path, tuple[int, int, int, int, int]], ...] = ()
+    service_files: tuple[tuple[Path, tuple[int, int, int, int, int]], ...] = ()
 
 
 class IsolatedFeatureTool(AgentTool):
@@ -7237,7 +7237,11 @@ class IsolatedFeatureTool(AgentTool):
         return _ServiceInputToolSchema(**fields, input_schema=input_schema)
 
     async def execute(self, **kwargs) -> Dict[str, Any]:
-        return await self._feature.call_isolated_tool(self.name, kwargs, selected_tool=self)
+        from kestrel_sovereign.tools.effect_journal import capture_tool_registration_validator
+
+        validate = capture_tool_registration_validator(self._feature.agent, self)
+        return await self._feature.call_isolated_tool(self.name, kwargs, selected_tool=self,
+                                                      validate_registration=validate)
 
 
 class ProxyFeature(Feature):
@@ -9080,6 +9084,9 @@ class ProxyFeature(Feature):
         self._assert_child_start_allowed()
         effective_config = self._host_config if config is None else config
         catalog_context = self._capture_tool_catalog_context(effective_config)
+        previous_tools = self._tools
+        previous_catalog_context = self._published_catalog_context
+        previous_ui_contributions = self._idle_ui_contributions
         client, tools = await self._start_detached_client(effective_config)
         # A terminal cleanup can latch while a detached start awaits.  Do not
         # publish that child behind a sealed gate; retire it before reporting
@@ -9098,7 +9105,6 @@ class ProxyFeature(Feature):
                             and json.dumps(original.input_schema, sort_keys=True)
                             == json.dumps(tool.input_schema, sort_keys=True)):
                         tools[index] = original
-            self._refresh_promoted_mounts(tools)
         except BaseException as error:
             try:
                 await self._retire_detached_client(client)
@@ -9111,18 +9117,12 @@ class ProxyFeature(Feature):
             register_channel_bridge=register_channel_bridge,
             channel_config=effective_config,
         )
-        self._published_catalog_context = catalog_context
-        # Publishing a new generation is the construction boundary for
-        # initialize, reload, replacement recovery, and idle wake. An in-place
-        # health restart reuses the existing facade and re-arms separately.
-        self._idle_retired = False
-        self._idle_resume_event.set()
-        # A replacement publication is the recovery boundary for an idle
-        # monitor that terminated unexpectedly in the prior generation. The
-        # helper is idempotent while the existing monitor remains live.
-        self._start_idle_monitor()
         try:
             await self._register_event_handler(client)
+            # Publish mounts only after event registration succeeds. Once they
+            # are visible, a refresh may evict another owner's live binding.
+            self._assert_child_start_allowed()
+            self._refresh_promoted_mounts(previous_tools, tools)
         except BaseException as exc:
             # A client whose event registration failed must not remain
             # reachable through host tools while its caller unwinds.  Shutdown
@@ -9131,6 +9131,10 @@ class ProxyFeature(Feature):
             # it from publication owns this additional retirement attempt.
             unpublished_client = self._unpublish_client(client)
             if unpublished_client is client:
+                if self._idle_retired:
+                    self._tools = previous_tools
+                    self._published_catalog_context = previous_catalog_context
+                    self._idle_ui_contributions = previous_ui_contributions
                 await self._retire_detached_client(unpublished_client)
             if isinstance(
                 exc,
@@ -9152,16 +9156,16 @@ class ProxyFeature(Feature):
                     "prepared."
                 ) from exc
             raise
-        # Registration is an awaited post-publication operation.  Shutdown may
-        # have latched while it was in flight and be waiting for this lifecycle
-        # owner to release ``_reload_lock``.  Do not let that terminal cycle
-        # reset admission, start supervision, or report initialization success.
-        self._assert_child_start_allowed()
+        self._published_catalog_context = catalog_context
+        self._idle_retired = False
+        self._idle_resume_event.set()
+        # A replacement re-arms a monitor that ended in the prior generation.
+        self._start_idle_monitor()
 
-    def _refresh_promoted_mounts(self, tools: List[AgentTool]) -> None:
+    def _refresh_promoted_mounts(self, previous: List[AgentTool], tools: List[AgentTool]) -> None:
         from kestrel_sovereign.agent.tool_registry import ToolRegistryMixin
 
-        if len(tools) == len(self._tools) and all(current is new for current, new in zip(self._tools, tools)):
+        if len(tools) == len(previous) and all(current is new for current, new in zip(previous, tools)):
             return
         if isinstance(self.agent, ToolRegistryMixin):
             self.agent._refresh_promoted_feature_tools(self, tools)
@@ -9183,7 +9187,7 @@ class ProxyFeature(Feature):
         refreshed_tools = [IsolatedFeatureTool(self, meta) for meta in advertised_tools]
         if self._client is not client:
             raise RuntimeError("isolated feature client changed during inventory refresh")
-        self._refresh_promoted_mounts(refreshed_tools)
+        self._refresh_promoted_mounts(self._tools, refreshed_tools)
         self._unregister_channel_bridge()
         self._tools = refreshed_tools
         if self._published_catalog_context is not None:
@@ -13327,7 +13331,8 @@ class ProxyFeature(Feature):
 
     @_detached_host_ingress_control()
     async def call_isolated_tool(self, name: str, args: Dict[str, Any], *,
-                                 selected_tool: IsolatedFeatureTool | None = None) -> Dict[str, Any]:
+                                 selected_tool: IsolatedFeatureTool | None = None,
+                                 validate_registration: Callable[[], None] | None = None) -> Dict[str, Any]:
         from kestrel_sovereign.execution_custody import bind_execution_runtime
         from kestrel_sovereign.features.hosted_telegram_dispatch import (
             is_hosted_send, start_dispatch, wait_dispatch,
@@ -13339,8 +13344,9 @@ class ProxyFeature(Feature):
             name = str.__str__(name)
         if is_hosted_send(self, name):
             with ExitStack() as runtime_stack:
-                owner = start_dispatch(self, name, args, runtime_stack=runtime_stack, selected_tool=selected_tool)
-                self = name = args = runtime_stack = selected_tool = None
+                owner = start_dispatch(self, name, args, runtime_stack=runtime_stack,
+                    selected_tool=selected_tool, validate_registration=validate_registration)
+                self = name = args = runtime_stack = selected_tool = validate_registration = None
                 outcome, cancellation = await wait_dispatch(owner)
                 scheduled = owner[1].scheduled_tool
                 owner = None
@@ -13352,10 +13358,12 @@ class ProxyFeature(Feature):
                             "tool": "telegram_send", "success": False}
                 return _deliver_host_ingress_outcome(outcome, cancellation)
         with bind_execution_runtime(self.agent):
-            return await self._call_isolated_tool_owned(name, args, selected_tool=selected_tool)
+            return await self._call_isolated_tool_owned(name, args, selected_tool=selected_tool,
+                                                        validate_registration=validate_registration)
 
     async def _call_isolated_tool_owned(self, name: str, args: Dict[str, Any], *,
-                                        selected_tool: IsolatedFeatureTool | None = None) -> Dict[str, Any]:
+                                        selected_tool: IsolatedFeatureTool | None = None,
+                                        validate_registration: Callable[[], None] | None = None) -> Dict[str, Any]:
         context = _scheduled_tool_execution_context()
         requested_at = asyncio.get_running_loop().time()
         experienced_wake = False
@@ -13371,10 +13379,15 @@ class ProxyFeature(Feature):
                     if self._client is None and self._idle_retired:
                         wake_idle = True
                     else:
-                        if selected_tool is not None and not any(tool is selected_tool for tool in self._tools):
+                        try:
+                            if validate_registration is not None:
+                                validate_registration()
+                            if selected_tool is not None and not any(tool is selected_tool for tool in self._tools):
+                                raise ResourceConflict("Isolated tool registration changed before dispatch")
+                        except ResourceConflict:
                             from kestrel_sovereign.features.hosted_telegram_dispatch import record_registration_refusal
                             record_registration_refusal(self)
-                            raise ResourceConflict("Isolated tool registration changed before dispatch")
+                            raise
                         # This preflight belongs *inside* admission. Otherwise a
                         # terminal shutdown with no published client would leak a
                         # scheduler-specific error instead of the stable fail-closed
@@ -15652,14 +15665,26 @@ class ProxyFeature(Feature):
         info = path.stat()
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
-    def _installed_callable_sources(self, module: str) -> tuple[Path, ...]:
-        """Identify an ordinary venv source module without importing plugin code."""
-        venv = self._venv_path.resolve()
+    def _installed_callable_files(self, venv_path: Path, module: str) -> tuple[Path, ...]:
+        """Use the installed distribution's inventory without importing plugin code."""
+        venv = venv_path.resolve()
         roots = ([venv / 'Lib' / 'site-packages'] if os.name == 'nt'
                  else list(venv.glob('lib/python*/site-packages')))
         if len(roots) != 1:
             return ()
-        package = roots[0]
+        site_packages, = roots
+        distributions = tuple(importlib_metadata.Distribution.discover(
+            name=self.runtime.distribution, path=[str(site_packages)]))
+        if len(distributions) != 1:
+            return ()
+        distribution, = distributions
+        if not distribution.read_text('RECORD'):
+            return ()
+        files = {file.locate().resolve() for file in distribution.files or () if file.suffix != '.pyc'}
+        if not all(path.is_relative_to(venv) and path.is_file() for path in files):
+            return ()
+
+        package = site_packages
         parent_sources = []
         parents, _, leaf = module.rpartition('.')
         for name in parents.split('.') if parents else ():
@@ -15667,14 +15692,13 @@ class ProxyFeature(Feature):
             parent_sources.append(package / '__init__.py')
         package_source = package / leaf / '__init__.py'
         source = package_source if package_source.is_file() else package / f'{leaf}.py'
-        paths = tuple(path.resolve() for path in (*parent_sources, source))
-        if not all(path.is_relative_to(venv) and path.is_file() for path in paths):
+        if not all(path.resolve() in files for path in (*parent_sources, source)):
             return ()
-        return paths
+        return tuple(sorted(files))
 
     def _capture_tool_catalog_context(self, config: Dict[str, Any]) -> _ToolCatalogContext | None:
         venv_identity = None
-        service_sources = ()
+        service_files = ()
         try:
             if self._bin_path is None:
                 if self._venv_path is None:
@@ -15683,16 +15707,16 @@ class ProxyFeature(Feature):
                 venv_identity = venv.st_dev, venv.st_ino
                 module = self._required_service_target().module
                 if module is not None:
-                    sources = self._installed_callable_sources(module)
-                    if not sources:
+                    files = self._installed_callable_files(self._venv_path, module)
+                    if not files:
                         return None
-                    service_sources = tuple((path, self._tool_catalog_file_identity(path))
-                                            for path in sources)
+                    service_files = tuple((path, self._tool_catalog_file_identity(path))
+                                          for path in files)
             executable_identity = self._tool_catalog_file_identity(Path(self._service_command()[0]))
         except OSError:
             return None
         return _ToolCatalogContext(self._tool_catalog_config_digest(config), self._venv_path,
-                                   self._bin_path, executable_identity, venv_identity, service_sources)
+                                   self._bin_path, executable_identity, venv_identity, service_files)
 
     async def _supervise(self) -> None:
         terminal_unwind = False

@@ -186,7 +186,10 @@ async def test_named_call_accepts_a_fresh_wrapper_for_the_same_skill(concrete_fe
     assert p.host.native_effect_target.read_text() == 'concrete feature effect'
 
 
-async def test_a2a_default_handler_executes_the_tool_selected_for_approval(concrete_feature, monkeypatch):
+@pytest.mark.parametrize('change_selected', [False, True])
+async def test_a2a_default_handler_executes_the_tool_selected_for_approval(
+    concrete_feature, monkeypatch, change_selected,
+):
     from kestrel_sovereign.a2a.scope import NativeRecipientScope
     from tests.utils.native_a2a import manager_for
 
@@ -216,10 +219,28 @@ async def test_a2a_default_handler_executes_the_tool_selected_for_approval(concr
         return selected
 
     monkeypatch.setattr(p.feature, '_get_tool_by_name', select_skill)
+    if change_selected:
+        claim = p.host.tool_effect_store.claim
+
+        async def changed_handler():
+            executions.append('changed handler')
+            return {'success': True}
+
+        async def claim_then_change_selection(*args, **kwargs):
+            receipt = await claim(*args, **kwargs)
+            selections[0].execute = changed_handler
+            return receipt
+
+        monkeypatch.setattr(p.host.tool_effect_store, 'claim', claim_then_change_selection)
     try:
         with caller_context_scope(CallerContext.sovereign()):
-            await drive_native(p.host, lambda: manager.execute_skill(p.feature.name, p.binding.name, {}))
-        assert selections and executions == [selections[0]]
+            try:
+                await drive_native(p.host, lambda: manager.execute_skill(p.feature.name, p.binding.name, {}))
+            except ResourceConflict:
+                if not change_selected:
+                    raise
+        assert selections
+        assert executions == ([] if change_selected else [selections[0]])
     finally:
         await manager.close()
 

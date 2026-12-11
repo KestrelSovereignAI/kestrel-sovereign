@@ -334,6 +334,7 @@ class _ToolEffectExecution:
     witness: object
     arguments_json: bytes
     task: asyncio.Task
+    registration_validators: tuple[Callable[[], None], ...]
     live: bool = True
     observation: _ToolEffectResultObservation | None = None
 
@@ -368,6 +369,22 @@ def current_tool_effect_execution(owner: Any) -> _ToolEffectExecution:
     frame.turn.require_live(owner)
     require_execution_work(owner)
     return frame
+
+
+def capture_tool_registration_validator(owner: Any, tool: Any) -> Callable[[], None] | None:
+    """Retain the original checks when a mounted tool must await RPC admission."""
+    frame = _current_execution.get()
+    if frame is None or getattr(frame.witness, 'tool', None) is not tool:
+        return None
+    current_tool_effect_execution(owner)
+
+    def require_current():
+        if not frame.live:
+            raise ResourceConflict('Original tool execution has ended')
+        for validate in frame.registration_validators:
+            validate()
+
+    return require_current
 
 
 def observe_tool_effect_result(owner: Any, result: ToolResult) -> _ToolEffectResultObservation:
@@ -579,7 +596,8 @@ async def execute_tool_effect(
                                 validation.close()
                             raise TypeError('Tool registration validation must complete synchronously')
                     frame = (_ToolEffectExecution(owner, turn, claim, witness,
-                        arguments_json, asyncio.current_task()) if witness is not None else None)
+                        arguments_json, asyncio.current_task(), tuple(validators))
+                        if witness is not None else None)
                     execution_token = _current_execution.set(frame)
                     try:
                         started = True

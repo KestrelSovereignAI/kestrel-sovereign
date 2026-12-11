@@ -342,7 +342,8 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalo
     original_mounts = mounts()
 
     def require_current():
-        if published is None or not matches(catalog_entry()) or mounts() != original_mounts:
+        if (published is None or not matches(tool) or not matches(catalog_entry())
+                or mounts() != original_mounts):
             raise ResourceConflict("Feature catalog tool registration changed before execution")
 
     return require_current

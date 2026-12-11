@@ -67,7 +67,8 @@ def record_registration_refusal(proxy):
         admission.tool_registration_refused = True
 
 
-def start_dispatch(proxy: Any, name: Any, arguments: Any, *, runtime_stack, selected_tool=None):
+def start_dispatch(proxy: Any, name: Any, arguments: Any, *, runtime_stack, selected_tool=None,
+                   validate_registration=None):
     """Snapshot and admit ONE original owner before publishing its task."""
     from kestrel_sovereign.features import isolated_runtime as runtime
     from kestrel_sovereign.features.scheduler.runner import (
@@ -116,7 +117,8 @@ def start_dispatch(proxy: Any, name: Any, arguments: Any, *, runtime_stack, sele
 
     async def execute():
         async def dispatch(_label, payload):
-            return await proxy._call_isolated_tool_owned("telegram_send", payload, selected_tool=selected_tool)
+            return await proxy._call_isolated_tool_owned("telegram_send", payload,
+                selected_tool=selected_tool, validate_registration=validate_registration)
 
         token = _active_dispatch.set(admission)
         try:
