@@ -210,6 +210,7 @@ def test_current_agent_profile_reads_roster_created_after_discovery(tmp_path):
     roster_path = tmp_path / "multi_agent.toml"
     manager = SimpleNamespace(
         _startup_config_path=None,
+        _startup_active_roster_source_path=roster_path,
         _startup_roster_source_path=roster_path,
         _load_startup_config=lambda path: MultiAgentConfig.from_file(path),
     )
@@ -225,15 +226,19 @@ def test_current_agent_profile_reads_roster_created_after_discovery(tmp_path):
     }
 
 
-def test_current_agent_profile_uses_loaded_fallback_until_override_appears(tmp_path):
+@pytest.mark.parametrize("active_at_startup", [False, True])
+def test_current_agent_profile_uses_loaded_fallback_until_override_appears(
+    tmp_path, active_at_startup,
+):
     from kestrel_sovereign.multi_agent.agent_manager import AgentManager
 
     active = tmp_path / "multi_agent.toml"
     override = tmp_path / "alternate.toml"
-    active.write_text(
-        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
-        'features = ["StrategicMemoryFeature", "SaveFeature"]\n',
-    )
+    if active_at_startup:
+        active.write_text(
+            '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
+            'features = ["StrategicMemoryFeature", "SaveFeature"]\n',
+        )
     manager = AgentManager(
         base_data_dir=tmp_path,
         startup_config_path=active,
@@ -241,7 +246,9 @@ def test_current_agent_profile_uses_loaded_fallback_until_override_appears(tmp_p
         startup_runtime_env={"KESTREL_MULTI_AGENT_CONFIG": str(override)},
     )
     original = {"StrategicMemoryFeature", "SaveFeature"}
-    assert manager._startup_config_path == active.resolve()
+    assert manager._startup_config_path == (
+        active.resolve() if active_at_startup else None
+    )
     assert manager._current_agent_feature_profile("Emma", original) == original
 
     active.write_text(

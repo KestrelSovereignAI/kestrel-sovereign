@@ -1881,14 +1881,16 @@ class AgentManager:
         try:
             path.lstat()
         except FileNotFoundError:
-            if self._startup_config_path is None:
-                return fallback_features
             if path == self._startup_active_roster_source_path:
+                if self._startup_config_path is None:
+                    return fallback_features
                 raise ValueError("Startup roster disappeared after this host began") from None
             path = self._startup_active_roster_source_path
             try:
                 path.lstat()
             except FileNotFoundError:
+                if self._startup_config_path is None:
+                    return fallback_features
                 raise ValueError("Startup roster disappeared after this host began") from None
         roster = self._load_startup_config(path)
         config = roster.agents.get(name)
