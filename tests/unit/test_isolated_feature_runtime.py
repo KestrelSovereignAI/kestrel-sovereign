@@ -1577,6 +1577,64 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('update', ['reload', 'live-apply'])
+async def test_isolated_catalog_update_republishes_promoted_mount(
+    native_tool_effect_agent, monkeypatch, tmp_path, update,
+):
+    from kestrel_sdk.resources import ResourceConflict
+
+    agent = await native_tool_effect_agent(did=_TEST_AGENT_DID)
+    _configure_idle_lifecycle(agent, tmp_path)
+    monkeypatch.setenv('KESTREL_FEATURE_TESTFEATURE_BIN', '/bin/test-service')
+    clients = []
+    changed = False
+
+    class ReloadClient(FakeIsolatedClient):
+        async def list_tools(self):
+            tools = await super().list_tools()
+            if changed:
+                tools[0]['description'] = 'Updated isolated tool'
+            return tools
+
+    def create_client(**kwargs):
+        client = ReloadClient(**kwargs)
+        clients.append(client)
+        return client
+
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=create_client)
+    agent.features[feature.name] = feature
+    await feature.initialize()
+    try:
+        agent._promote_feature_tools(feature)
+        original, = feature.get_tools()
+        assert agent._direct_tools['ping'] is original
+
+        changed = True
+        if update == 'reload':
+            await feature.reload()
+        else:
+            async with feature._reload_lock:
+                await feature._close_traffic_gate()
+                try:
+                    await feature._refresh_published_client_inventory()
+                finally:
+                    await feature._reopen_traffic_gate()
+        current, = feature.get_tools()
+        assert current is not original
+        assert agent._direct_tools['ping'] is current
+        assert feature.tool_name in agent._pinned_features
+        advertised, = [entry['function'] for entry in agent._direct_tool_defs
+                       if entry['function']['name'] == 'ping']
+        assert advertised['description'] == 'Updated isolated tool'
+        with pytest.raises(ResourceConflict, match='Isolated tool registration changed'):
+            await original.execute(message='old approval')
+        assert (await current.execute(message='fresh approval'))['success']
+        assert clients[-1].calls == [('ping', {'message': 'fresh approval'})]
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_idle_disk_telemetry_never_holds_reload_lock(monkeypatch, tmp_path):
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")

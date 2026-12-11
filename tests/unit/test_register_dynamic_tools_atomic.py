@@ -150,12 +150,13 @@ def test_rejected_batch_leaves_registry_unchanged(populated, position):
 
 
 @pytest.mark.parametrize("position", sorted(_BATCHES))
-def test_rejected_replacement_keeps_the_owners_bindings(populated, position):
+@pytest.mark.parametrize("replace_existing", [False, True])
+def test_rejected_replacement_keeps_the_owners_bindings(populated, position, replace_existing):
     agent, _ = populated
     retained = _mount(agent, "mcp:views", [_Tool("view_update"), _Tool("view_read")])
     before = _snapshot(agent)
     with pytest.raises(_ERRORS):
-        agent.register_dynamic_tools("mcp:views", _BATCHES[position]())
+        agent.register_dynamic_tools("mcp:views", _BATCHES[position](), replace_existing=replace_existing)
     assert _snapshot(agent) == before
     for binding in retained:
         assert binding.is_current

@@ -632,6 +632,23 @@ async def test_scheduler_revocation_during_activation_prevents_actual_provider_d
             await asyncio.gather(operation, return_exceptions=True)
 
 
+@pytest.mark.asyncio
+async def test_scheduler_stale_hosted_tool_is_a_known_pre_send_refusal(tmp_path, monkeypatch):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.features.scheduler.runner import bind_scheduler_execution_scope
+
+    async with sdk_host(tmp_path, monkeypatch, ordinary_authority) as (proxy, services, _, events):
+        original, = proxy.get_tools()
+        await proxy.reload()
+        assert original is not proxy.get_tools()[0]
+
+        with bind_scheduler_execution_scope(scheduled_scope()):
+            with pytest.raises(ResourceConflict, match='Isolated tool registration changed'):
+                await original.execute(to='555', message='withdrawn')
+        assert events == []
+        assert all(service.sends == [] for service in services)
+
+
 def test_host_admission_annotations_resolve_on_eager_annotation_python():
     from typing import Any, get_type_hints
 

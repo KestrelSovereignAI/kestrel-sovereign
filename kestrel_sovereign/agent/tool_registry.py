@@ -629,7 +629,7 @@ class ToolRegistryMixin:
     MAX_TOOL_NAME_LEN = 64
 
     def _bounded_unique_tool_name(
-        self, candidate: str, reserved: Collection[str] = (),
+        self, candidate: str, reserved: Collection[str] = (), *, occupied: Collection[str] | None = None,
     ) -> str:
         """Return a provider-safe (<=64 char), registry-unique tool name.
 
@@ -650,16 +650,17 @@ class ToolRegistryMixin:
         schema name.
         """
         candidate = re.sub(r"[^a-zA-Z0-9_-]", "_", str(candidate))
+        occupied = self._direct_tools if occupied is None else occupied
         limit = self.MAX_TOOL_NAME_LEN
         if len(candidate) > limit:
             digest = hashlib.sha1(candidate.encode()).hexdigest()[:8]
             candidate = f"{candidate[: limit - 9]}_{digest}"
-        if candidate not in self._direct_tools and candidate not in reserved:
+        if candidate not in occupied and candidate not in reserved:
             return candidate
         base = candidate[: limit - 4]
         suffix = 2
         name = f"{base}_{suffix}"
-        while name in self._direct_tools or name in reserved:
+        while name in occupied or name in reserved:
             suffix += 1
             name = f"{base}_{suffix}"
         return name
@@ -868,7 +869,7 @@ class ToolRegistryMixin:
     def register_dynamic_tools(
         self, owner: str, tools, *, pin: bool = False,
         on_registered: Callable[[Any, GovernedToolBinding], None] | None = None,
-        feature: Any | None = None,
+        feature: Any | None = None, replace_existing: bool = False,
     ) -> int:
         """Mount runtime tools owned by ``owner`` into the direct-tool registry.
 
@@ -914,6 +915,8 @@ class ToolRegistryMixin:
         ``on_registered`` propagates with the batch still mounted: the later
         callbacks are not called, and :meth:`unregister_dynamic_tools` retires
         the whole batch.
+        ``replace_existing`` retires the previous tools at commit. Their names
+        are available to the replacement batch during preparation.
 
         Permissions: a tool not present in the security permission store
         resolves to ``PermissionLevel.ASK`` (the safe default — never a silent
@@ -925,6 +928,9 @@ class ToolRegistryMixin:
         if on_registered is not None and not callable(on_registered):
             raise TypeError("on_registered must be callable")
         safe_owner = re.sub(r"\W+", "_", str(owner))
+        occupied = self._direct_tools
+        if replace_existing:
+            occupied = {name for name in occupied if self._tool_to_feature.get(name) != owner}
         # Prepare the whole batch without touching the registry: iterating
         # ``tools``, a tool's ``name``/``schema`` and its schema conversion are
         # plugin code, and any of it can raise.
@@ -932,12 +938,12 @@ class ToolRegistryMixin:
         claimed: set[str] = set()
         for tool in list(tools):
             name = tool.name
-            if name in self._direct_tools or name in claimed:
+            if name in occupied or name in claimed:
                 name = f"{safe_owner}__{name}"
             # Bound to the provider name cap AND guarantee uniqueness — covers
             # long MCP owner/tool identifiers and the case where two owners
             # sanitise to the same prefix and expose a colliding tool name.
-            name = self._bounded_unique_tool_name(name, claimed)
+            name = self._bounded_unique_tool_name(name, claimed, occupied=occupied)
             schema = tool.schema
             # A copy: a schema may hand back the dict it caches, which can
             # already be advertised (this tool remounted, or mounted by another
@@ -962,6 +968,8 @@ class ToolRegistryMixin:
         # Commit after validating the whole batch and its lifecycle owner.
         registration_id = uuid4().hex
         registration = _OwnerRegistration(owner, registration_id, feature=feature, feature_activation=activation)
+        if replace_existing:
+            self.unregister_dynamic_tools(owner)
         self._explored_features[owner] = registration
         if pin:
             self._pinned_features.add(owner)
@@ -1054,6 +1062,14 @@ class ToolRegistryMixin:
         batch = self._explored_features.get(feature.tool_name)
         if isinstance(batch, _OwnerRegistration) and batch.feature is feature:
             self._pinned_features.add(feature.tool_name)
+
+    def _refresh_promoted_feature_tools(self, feature, tools) -> None:
+        """Replace the promoted catalog of an already mounted feature."""
+        owner = feature.tool_name
+        batch = self._explored_features.get(owner)
+        if isinstance(batch, _OwnerRegistration) and batch.feature is feature:
+            self.register_dynamic_tools(owner, tools, feature=feature,
+                pin=owner in self._pinned_features, replace_existing=True)
 
     def _acquire_task_owner_hold(self, binding, *, max_holds: int,
                                  max_held_tools: int) -> _TaskOwnerHold:

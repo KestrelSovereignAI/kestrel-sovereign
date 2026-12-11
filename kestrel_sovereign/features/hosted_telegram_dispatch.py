@@ -59,6 +59,14 @@ def is_hosted_send(proxy: Any, name: Any) -> bool:
     )
 
 
+def record_registration_refusal(proxy):
+    """Record a refusal from Core's own traffic admission check."""
+    admission = _active_dispatch.get()
+    if (admission is not None and admission.proxy is proxy
+            and admission.admission.task is asyncio.current_task()):
+        admission.tool_registration_refused = True
+
+
 def start_dispatch(proxy: Any, name: Any, arguments: Any, *, runtime_stack, selected_tool=None):
     """Snapshot and admit ONE original owner before publishing its task."""
     from kestrel_sovereign.features import isolated_runtime as runtime
@@ -118,6 +126,9 @@ def start_dispatch(proxy: Any, name: Any, arguments: Any, *, runtime_stack, sele
             )
         finally:
             _active_dispatch.reset(token)
+        if (admission.tool_registration_refused and not admission.provider_rpc_started
+                and slot.outcome.status == runtime._HOST_INGRESS_GENERIC_FAILURE):
+            slot.outcome = runtime._HostIngressOutcome(runtime._HOST_INGRESS_REGISTRATION_CHANGED)
 
     if request is None:
         proxy._host_ingress_admissions.discard(admission)

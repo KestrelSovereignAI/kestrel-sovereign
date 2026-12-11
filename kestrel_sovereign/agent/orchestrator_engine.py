@@ -3114,13 +3114,13 @@ class OrchestratorEngineMixin:
         if bound_execution is not None:
             bound_execution.admitted = True
 
-        feature, registered_tool, registered_feature = self._resolve_chat_dispatch(
-            tool_name, features_by_tool_name)
+        feature, registered_tool, registered_feature = OrchestratorEngineMixin._resolve_chat_dispatch(
+            self, tool_name, features_by_tool_name)
         result = None
 
         def current_chat_tool():
-            current_feature, current_tool, current_owner = self._resolve_chat_dispatch(
-                tool_name, features_by_tool_name)
+            current_feature, current_tool, current_owner = OrchestratorEngineMixin._resolve_chat_dispatch(
+                self, tool_name, features_by_tool_name)
             if current_feature is not feature or current_owner is not registered_feature:
                 raise ResourceConflict("Chat tool resolution changed before execution")
             return current_tool

@@ -1926,6 +1926,7 @@ _HOST_INGRESS_UNKNOWN_NAME = "unknown-name"
 _HOST_INGRESS_TERMINAL = "terminal"
 _HOST_INGRESS_CANCELLED = "cancelled"
 _HOST_INGRESS_CONTROL = "execution-control"
+_HOST_INGRESS_REGISTRATION_CHANGED = "tool-registration-changed"
 
 # A valid JSON tree whose encoded form fits the SDK's 64 KiB wire limit can
 # contain at most this many nodes: a flat list of one-character JSON scalars
@@ -2013,6 +2014,7 @@ class _HostIngressAdmission:
     dispatch_expiry: Callable[[], _HostIngressOutcome] | None = field(default=None, repr=False)
     dispatch_expired: bool = False
     provider_rpc_started: bool = False
+    tool_registration_refused: bool = False
     physical_client_retired: asyncio.Future | None = field(default=None, repr=False)
     scheduled_tool: bool = False
 
@@ -2636,6 +2638,8 @@ def _deliver_host_ingress_outcome(
         raise HostIngressUnknownNameError("host ingress name is not available")
     if outcome.status == _HOST_INGRESS_TERMINAL:
         raise HostIngressError("host ingress is unavailable")
+    if outcome.status == _HOST_INGRESS_REGISTRATION_CHANGED:
+        raise ResourceConflict("Isolated tool registration changed before dispatch")
     if outcome.status == _HOST_INGRESS_CANCELLED:
         raise asyncio.CancelledError()
     raise HostIngressError("host ingress failed")
@@ -9081,24 +9085,25 @@ class ProxyFeature(Feature):
         # the terminal lifecycle boundary to the caller.
         try:
             self._assert_child_start_allowed()
+            if catalog_context != self._capture_tool_catalog_context(effective_config):
+                catalog_context = None
+            if (preserve_tool_handles and catalog_context is not None
+                    and catalog_context == self._published_catalog_context):
+                existing = {tool.name: tool for tool in self._tools if isinstance(tool, IsolatedFeatureTool)}
+                for index, tool in enumerate(tools):
+                    original = existing.get(tool.name)
+                    if (original is not None and isinstance(tool, IsolatedFeatureTool)
+                            and original._metadata == tool._metadata
+                            and json.dumps(original.input_schema, sort_keys=True)
+                            == json.dumps(tool.input_schema, sort_keys=True)):
+                        tools[index] = original
+            self._refresh_promoted_mounts(tools)
         except BaseException as error:
             try:
                 await self._retire_detached_client(client)
             except BaseException as cleanup_error:
                 raise execution_terminal_error(error, cleanup_error)
             raise
-        if catalog_context != self._capture_tool_catalog_context(effective_config):
-            catalog_context = None
-        if (preserve_tool_handles and catalog_context is not None
-                and catalog_context == self._published_catalog_context):
-            existing = {tool.name: tool for tool in self._tools if isinstance(tool, IsolatedFeatureTool)}
-            for index, tool in enumerate(tools):
-                original = existing.get(tool.name)
-                if (original is not None and isinstance(tool, IsolatedFeatureTool)
-                        and original._metadata == tool._metadata
-                        and json.dumps(original.input_schema, sort_keys=True)
-                        == json.dumps(tool.input_schema, sort_keys=True)):
-                    tools[index] = original
         self._publish_client(
             client,
             tools,
@@ -9152,6 +9157,14 @@ class ProxyFeature(Feature):
         # reset admission, start supervision, or report initialization success.
         self._assert_child_start_allowed()
 
+    def _refresh_promoted_mounts(self, tools: List[AgentTool]) -> None:
+        from kestrel_sovereign.agent.tool_registry import ToolRegistryMixin
+
+        if len(tools) == len(self._tools) and all(current is new for current, new in zip(self._tools, tools)):
+            return
+        if isinstance(self.agent, ToolRegistryMixin):
+            self.agent._refresh_promoted_feature_tools(self, tools)
+
     async def _refresh_published_client_inventory(self) -> None:
         """Republish tools and channel capability after a live apply.
 
@@ -9169,6 +9182,7 @@ class ProxyFeature(Feature):
         refreshed_tools = [IsolatedFeatureTool(self, meta) for meta in advertised_tools]
         if self._client is not client:
             raise RuntimeError("isolated feature client changed during inventory refresh")
+        self._refresh_promoted_mounts(refreshed_tools)
         self._unregister_channel_bridge()
         self._tools = refreshed_tools
         if self._published_catalog_context is not None:
@@ -13325,11 +13339,12 @@ class ProxyFeature(Feature):
         if is_hosted_send(self, name):
             with ExitStack() as runtime_stack:
                 owner = start_dispatch(self, name, args, runtime_stack=runtime_stack, selected_tool=selected_tool)
-                self = name = args = runtime_stack = None
+                self = name = args = runtime_stack = selected_tool = None
                 outcome, cancellation = await wait_dispatch(owner)
                 scheduled = owner[1].scheduled_tool
                 owner = None
-                if outcome.status not in {_HOST_INGRESS_SUCCESS, _HOST_INGRESS_CANCELLED, _HOST_INGRESS_CONTROL}:
+                if outcome.status not in {_HOST_INGRESS_SUCCESS, _HOST_INGRESS_CANCELLED,
+                                          _HOST_INGRESS_CONTROL, _HOST_INGRESS_REGISTRATION_CHANGED}:
                     if scheduled:
                         raise SchedulerExecutionContextUnavailable("scheduled hosted Telegram dispatch is unavailable")
                     return {"status": "error", "error": "hosted Telegram dispatch is unavailable",
@@ -13356,6 +13371,8 @@ class ProxyFeature(Feature):
                         wake_idle = True
                     else:
                         if selected_tool is not None and not any(tool is selected_tool for tool in self._tools):
+                            from kestrel_sovereign.features.hosted_telegram_dispatch import record_registration_refusal
+                            record_registration_refusal(self)
                             raise ResourceConflict("Isolated tool registration changed before dispatch")
                         # This preflight belongs *inside* admission. Otherwise a
                         # terminal shutdown with no published client would leak a
