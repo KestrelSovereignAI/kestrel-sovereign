@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Sequence
 
+from kestrel_sovereign.bootstrap.soul_durability import SOUL_FILENAME
 from kestrel_sovereign.execution_custody import is_execution_control_error
 from kestrel_sovereign.source_identity import read_file_identity, verified_source_target
 
@@ -32,7 +33,7 @@ logger = logging.getLogger(__name__)
 # SOUL.md gets special treatment in the system prompt wrapper.
 DEFAULT_BOOTSTRAP_FILES = [
     "AGENTS.md",
-    "SOUL.md",
+    SOUL_FILENAME,
     "TOOLS.md",
     "IDENTITY.md",
     "USER.md",
@@ -294,7 +295,15 @@ class BootstrapLoader:
         each file's identity again before reading it, for a link made after
         the name was admitted.
         """
-        if self.is_index_only(filename):
+        try:
+            index_only = self.is_index_only(filename)
+        except OSError:
+            if filename != SOUL_FILENAME:
+                raise
+            # The load step repeats the alias check before reading and
+            # records any failure that canonical SOUL can replace.
+            return True
+        if index_only:
             self._rejected_names.add(filename)
             logger.warning(
                 "Bootstrap: %s names %s, which is never loaded as its own "
@@ -917,6 +926,16 @@ class BootstrapLoader:
         """
         for directory in self._search_paths():
             candidate = directory / filename
+            if filename == SOUL_FILENAME:
+                # Boot and ratification skip a missing target. Keep an
+                # inaccessible seed for the load step to record as a failure.
+                try:
+                    candidate.stat()
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                except OSError:
+                    pass
+                return candidate
             if self._strict_source_lookup:
                 try:
                     candidate.lstat()

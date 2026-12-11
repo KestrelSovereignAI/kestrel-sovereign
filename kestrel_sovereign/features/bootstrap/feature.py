@@ -753,7 +753,15 @@ class BootstrapFeature(Feature):
 
         filename = resolved.name
 
-        if loader.is_index_only(filename):
+        try:
+            index_only = loader.is_index_only(filename)
+        except OSError as exc:
+            return ToolResult.failed(
+                f"Cannot inspect bootstrap source for '{filename}': {exc}",
+                data={"filename": filename, "file_order": list(loader.file_order)},
+            )
+
+        if index_only:
             # Refused before anything is written, so no bootstrap_config row
             # names a file the loader would never load (#4418): in any case,
             # and as a link to it, since the data volume may be case

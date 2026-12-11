@@ -764,6 +764,22 @@ class TestBootstrapFeatureTools:
         assert "already" in result.error.lower()
 
     @pytest.mark.asyncio
+    async def test_bootstrap_add_refuses_uninspectable_soul_seed(self, feature_with_loader):
+        from kestrel_sdk.tools.result import ToolResultStatus
+
+        feature, loader, agent_dir = feature_with_loader
+        (agent_dir / "STRATEGY.yaml").write_text("decisions: []\n", encoding="utf-8")
+        (agent_dir / "SOUL.md").symlink_to("SOUL.md")
+        order_before = list(loader.file_order)
+
+        result = await feature.bootstrap_add("SOUL.md")
+
+        assert result.status is ToolResultStatus.ERROR
+        assert "Cannot inspect bootstrap source" in result.error
+        assert result.data["filename"] == "SOUL.md"
+        assert loader.file_order == order_before
+
+    @pytest.mark.asyncio
     async def test_bootstrap_remove_in_memory_only_is_partial(self, feature_with_loader):
         """When the loader has no DB wiring, the in-memory remove leaves
         any DB-persisted row alone — surfaces as PARTIAL."""
