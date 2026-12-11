@@ -692,6 +692,7 @@ class TaskManager:
         selected_generation = registry_generation(original_host) if original_host is not None else None
         require_feature = (_capture_tool_feature_registration(original_host, None, handler)
             if original_host is not None else None)
+        require_skill_registration = None
 
         def require_original_registration():
             if self._providers.get(agent_id) is not registration:
@@ -700,6 +701,8 @@ class TaskManager:
                 require_feature()
                 if handler.handle_task != selected_handler:
                     raise ResourceConflict('Task provider handler changed during admission')
+            if require_skill_registration is not None:
+                require_skill_registration()
 
         execution_registration = (
             bind_tool_effect_registration(original_host, selected_generation, require_original_registration)
@@ -779,7 +782,7 @@ class TaskManager:
 
         @host_approval_scope()
         async def execute_original_skill():
-            nonlocal args, session_id
+            nonlocal args, session_id, require_skill_registration
             session_id = session_id or uuid4().hex
             # #3921: coerce before PRE_TOOL_USE, so the hooks authorize the binding
             # the tool runs with (a workflow step's ``"30"`` arrives as ``30``). A
@@ -791,6 +794,16 @@ class TaskManager:
             )
             get_tool = getattr(handler, "_get_tool_by_name", None)
             tool = get_tool(skill_id) if callable(get_tool) else None
+            if original_host is not None and callable(get_tool):
+                if tool is None:
+                    def require_skill_absent():
+                        if get_tool(skill_id) is not None:
+                            raise ResourceConflict('Task skill registration changed during admission')
+
+                    require_skill_registration = require_skill_absent
+                else:
+                    require_skill_registration = _capture_tool_feature_registration(
+                        original_host, tool, handler, from_catalog=True)
             args, argument_error = coerce_declared_tool_arguments(skill_id, tool, args)
             denied_reason = None
             if self.hooks_manager and argument_error is None:

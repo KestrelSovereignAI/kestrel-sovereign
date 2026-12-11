@@ -44,7 +44,8 @@ def _require_original_feature_registration(host, feature, *, registered, activat
 
 
 def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=None,
-                                       require_registered=False, for_binding=False):
+                                       require_registered=False, for_binding=False,
+                                       from_catalog=False):
     """Retain the exposing Feature, mount owner, and wrapper's bound Feature.
 
     A plain mounted tool has no Feature, but its direct-tool entry and owner
@@ -84,6 +85,8 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
 
         return require_stable_selection
     originals = tuple(originals)
+    require_catalog = (_capture_feature_catalog_tool(host, feature, tool)
+        if from_catalog else None)
 
     def require_current():
         if direct_selected and (
@@ -101,13 +104,46 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
             attached, "disabled_skills", ()
         ):
             raise ResourceConflict("Original concrete tool registration changed")
+        if require_catalog is not None:
+            require_catalog()
 
     return require_current
 
 
 def _tool_implementation(tool):
     """Identify the method behind a tool wrapper recreated by get_tools()."""
-    return getattr(tool, "func", tool.execute)
+    method = getattr(tool, "func", None)
+    return method if method is not None else getattr(tool.execute, "__code__", tool.execute)
+
+
+def _capture_feature_catalog_tool(host, feature, tool):
+    """Bind a catalog selection to its implementation and any mount of that tool."""
+    name = tool.name
+    implementation = _tool_implementation(tool)
+    feature_owners = (feature.name, feature.tool_name)
+
+    def mounts():
+        matching = []
+        for direct_name, mounted in getattr(host, "_direct_tools", {}).items():
+            if getattr(mounted, "name", None) != name:
+                continue
+            owner = host._tool_to_feature.get(direct_name)
+            registration = host._explored_features.get(owner)
+            if (owner in feature_owners or getattr(mounted, "feature", None) is feature
+                    or getattr(registration, "feature", None) is feature):
+                matching.append((direct_name, registration))
+        return matching
+
+    original_mounts = mounts()
+
+    def require_current():
+        current = next((candidate for candidate in (feature.get_tools() or ())
+                        if candidate.name == name), None)
+        if (current is None or _tool_implementation(current) != implementation
+                or mounts() != original_mounts):
+            raise ResourceConflict("Feature catalog tool registration changed before execution")
+
+    return require_current
 
 
 @dataclass(repr=False)
@@ -625,11 +661,13 @@ class ToolRegistryMixin:
         """Resolve the registered Feature behind its exact mount owner."""
         if owner is None:
             return None
-        features = getattr(self, "features", {})
-        for feature in features.values():
-            if getattr(feature, "tool_name", None) == owner:
-                return feature
-        return features.get(owner)
+        for features in (getattr(self, "_activating_tool_features", {}), getattr(self, "features", {})):
+            for feature in features.values():
+                if getattr(feature, "tool_name", None) == owner:
+                    return feature
+            if owner in features:
+                return features[owner]
+        return None
 
     def register_dynamic_tools(
         self, owner: str, tools, *, pin: bool = False,
@@ -717,7 +755,8 @@ class ToolRegistryMixin:
         # first because it is the first to hash ``owner`` (an unhashable owner
         # is the one failure left), and a dict insert that fails changes nothing.
         registration_id = uuid4().hex
-        registration = _OwnerRegistration(owner, registration_id, feature=feature)
+        registration = _OwnerRegistration(owner, registration_id,
+            feature=feature if feature is not None else self._feature_for_tool_owner(owner))
         self._explored_features[owner] = registration
         if pin:
             self._pinned_features.add(owner)

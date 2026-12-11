@@ -1624,7 +1624,8 @@ class Feature(_SdkFeature):
             _ToolExecution, _capture_tool_feature_registration,
         )
 
-        require_original_feature_registration = _capture_tool_feature_registration(host, selected, self)
+        require_original_feature_registration = _capture_tool_feature_registration(
+            host, selected, self, from_catalog=True)
         execution = _ToolExecution()
         dispatch_id = uuid4().hex
 
@@ -2355,7 +2356,8 @@ class Feature(_SdkFeature):
                     error_message=unknown_error,
                 )
 
-            feature_registration = _capture_tool_feature_registration(host, selected_tool, self)
+            feature_registration = _capture_tool_feature_registration(
+                host, selected_tool, self, from_catalog=True)
 
             # #3921: coerce before PRE_TOOL_USE, as the direct and named paths do,
             # so the hooks authorize and the audit records the binding the tool

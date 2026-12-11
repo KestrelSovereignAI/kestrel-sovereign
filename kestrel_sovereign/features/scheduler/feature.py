@@ -1283,7 +1283,7 @@ class SchedulerFeature(Feature):
         host = self.agent
         selected_generation = registry_generation(host)
         require_scheduler = _capture_tool_feature_registration(host, None, self)
-        require_feature = _capture_tool_feature_registration(host, agent_tool, feature)
+        require_feature = _capture_tool_feature_registration(host, agent_tool, feature, from_catalog=True)
         selected_function = _tool_implementation(agent_tool)
 
         def validate_registration():

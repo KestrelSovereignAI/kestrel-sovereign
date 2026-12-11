@@ -108,6 +108,77 @@ async def test_concrete_feature_keeps_original_registration_through_native_admis
     assert all(state == ('NOT_EXECUTED',) for state in states)
 
 
+async def test_named_call_accepts_a_fresh_wrapper_for_the_same_skill(concrete_feature):
+    p = concrete_feature
+
+    async def operation():
+        return await p.host.execute_named_tool(p.binding.name, {},
+            session_id='fresh-wrapper-session', operation_id='fresh-wrapper-intent')
+
+    with caller_context_scope(CallerContext.sovereign()):
+        result = await drive_native(p.host, operation)
+    assert result['success'] is True
+    assert p.host.native_effect_target.read_text() == 'concrete feature effect'
+
+
+@pytest.mark.parametrize('lane', ['chat', 'subagent', 'a2a'])
+async def test_original_catalog_tool_does_not_run_after_same_feature_remount(
+    concrete_feature, monkeypatch, lane,
+):
+    from kestrel_sovereign.a2a.scope import NativeRecipientScope
+    from tests.utils.native_a2a import manager_for
+
+    p = concrete_feature
+    if lane != 'chat' and not isinstance(p.feature, Feature):
+        pytest.skip('This lane exercises the host Feature implementation')
+    assert p.host.unregister_dynamic_tools(p.feature.name) == 1
+    original, = p.feature.get_tools()
+    replacement, = p.feature.get_tools()
+    remounted = []
+
+    class ReplaceDuringApproval(Hook):
+        def __init__(self):
+            super().__init__('replace-catalog-tool', [HookEvent.PRE_TOOL_USE])
+
+        async def execute(self, value):
+            if value.tool_name == original.name and not remounted:
+                monkeypatch.setattr(p.feature, 'get_tools', lambda: [replacement])
+                assert p.host.register_dynamic_tools(p.feature.name, [replacement]) == 1
+                remounted.append(True)
+            return HookOutput.allow()
+
+    p.host.hooks_manager.register(ReplaceDuringApproval())
+    manager = None
+    try:
+        if lane == 'a2a':
+            manager = manager_for(p.host.tool_effect_store.backend,
+                NativeRecipientScope(p.host.did), owns_backend=False)
+            await manager.initialize()
+            manager.hooks_manager = p.host.hooks_manager
+            manager.register_provider(p.feature.name, p.feature.get_agent_skills(), p.feature)
+
+        async def operation():
+            if lane == 'a2a':
+                return await manager.execute_skill(p.feature.name, original.name, {})
+            if lane == 'subagent':
+                return await p.feature._execute_subagent_tool(tool_name=original.name,
+                    args={}, tools_by_name={original.name: original}, session_id='catalog-session')
+            return await p.host._dispatch_tool_call(
+                ToolCall(id='catalog-call', name=original.name, arguments={}), {},
+                p.host._known_tool_names(), [], 0, 'dispatch the catalog tool', session_id='catalog-session')
+
+        with caller_context_scope(CallerContext.sovereign()):
+            try:
+                await drive_native(p.host, operation)
+            except ResourceConflict:
+                pass
+        assert remounted, 'Approval did not reach the catalog refresh'
+        assert not p.host.native_effect_target.exists()
+    finally:
+        if manager is not None:
+            await manager.close()
+
+
 @pytest.mark.parametrize('timing', ['permission', 'claim-ack'])
 @pytest.mark.parametrize('change', ['host', 'disabled', 'handler'])
 async def test_async_native_acceptance_retains_original_provider_feature(

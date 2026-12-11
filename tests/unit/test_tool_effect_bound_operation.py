@@ -505,7 +505,8 @@ async def test_binding_mounted_during_activation_accepts_fresh_call_after_commit
     assert not binding.is_current
 
 
-async def test_plain_tool_promoted_during_activation_cannot_use_pending_selection(bound_operation):
+@pytest.mark.parametrize('mount', ['startup', 'on-enable'])
+async def test_plain_tool_promoted_during_activation_cannot_use_pending_selection(bound_operation, mount):
     from kestrel_sdk.resources import ResourceConflict
     from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
     from kestrel_sovereign.features.base import Feature
@@ -516,7 +517,7 @@ async def test_plain_tool_promoted_during_activation_cannot_use_pending_selectio
     selections = []
 
     class StartupFeature(Feature):
-        promote_tools_on_startup = True
+        promote_tools_on_startup = mount == 'startup'
 
         @property
         def tool_description(self):
@@ -527,6 +528,10 @@ async def test_plain_tool_promoted_during_activation_cannot_use_pending_selectio
 
         def get_tools(self):
             return [original.tool]
+
+        async def on_enable(self):
+            if mount == 'on-enable':
+                assert owner.register_dynamic_tools(self.tool_name, [original.tool]) == 1
 
         async def post_all_features_loaded(self, agent):
             assert self.name not in agent.features
@@ -580,7 +585,7 @@ async def test_named_feature_tool_replaced_after_claim_cannot_execute(bound_oper
         return attempt
 
     monkeypatch.setattr(owner.tool_effect_store, 'claim', claim_then_replace)
-    with pytest.raises(ResourceConflict, match='Named feature tool registration changed'):
+    with pytest.raises(ResourceConflict, match='Feature catalog tool registration changed'):
         await owner.execute_named_tool(original.tool.name, {'marker': 'replaced'},
             session_id='owned-catalog-session', operation_id='owned-catalog-intent')
     assert selected is replacement

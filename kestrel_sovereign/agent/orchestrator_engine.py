@@ -2318,22 +2318,12 @@ class OrchestratorEngineMixin:
             execute_tool_effect, require_persistent_tool_effects,
         )
         require_persistent_tool_effects(self)
-        from kestrel_sovereign.agent.tool_registry import (
-            _capture_tool_feature_registration, _tool_implementation,
-        )
+        from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
 
         registration_validator = _capture_tool_feature_registration(self, found_tool,
             found_feature if found_feature is not None else self._feature_for_tool_owner(
-                self._tool_to_feature.get(tool_name)), tool_name=tool_name)
-        selected_implementation = _tool_implementation(found_tool) if found_feature is not None else None
-
-        def validate_registration():
-            registration_validator()
-            if found_feature is not None:
-                current_tool, current_feature = self._resolve_named_tool(tool_name)
-                if (current_feature is not found_feature or current_tool is None
-                        or _tool_implementation(current_tool) != selected_implementation):
-                    raise ResourceConflict("Named feature tool registration changed before execution")
+                self._tool_to_feature.get(tool_name)), tool_name=tool_name,
+            from_catalog=found_feature is not None)
 
         # --- PRE_TOOL_USE hook ---
         # The real HookManager threads input through the hook chain,
@@ -2422,7 +2412,7 @@ class OrchestratorEngineMixin:
 
         result = await execute_tool_effect(self, registration=[feature_name, tool_name],
             arguments=effective_args, execute=execute_registered,
-            expected_generation=selected_generation, validate_registration=validate_registration,
+            expected_generation=selected_generation, validate_registration=registration_validator,
             execution_lifetime=execution_lifetime, witness=execution)
         mark_current_invocation_effect_completed(session_id)
         require_execution_work(self)
@@ -3773,7 +3763,8 @@ class OrchestratorEngineMixin:
 
         registration_validator = _capture_tool_feature_registration(self, tool,
             feature if feature is not None else self._feature_for_tool_owner(
-                self._tool_to_feature.get(tool_name)), tool_name=tool_name)
+                self._tool_to_feature.get(tool_name)), tool_name=tool_name,
+            from_catalog=feature is not None)
 
         async def _failed(error_message, *, error_class, status="error"):
             if dispatch_meta is not None:

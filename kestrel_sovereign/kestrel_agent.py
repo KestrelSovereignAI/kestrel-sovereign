@@ -7622,6 +7622,8 @@ class KestrelAgent(
                     )
                 raise
         self._hold_feature(feature)
+        activating_tool_features = self.__dict__.setdefault('_activating_tool_features', {})
+        activating_tool_features[feature.name] = feature
         try:
             # An isolated re-enable starts from a terminal proxy with no live
             # ingress. Persist its declared config first so initialize forwards
@@ -7723,6 +7725,9 @@ class KestrelAgent(
                 # Retain withdrawal without exposing third-party cleanup text.
                 raise execution_observation_error(activation_error, *withdrawals) from None
             raise
+        finally:
+            if activating_tool_features.get(feature.name) is feature:
+                activating_tool_features.pop(feature.name)
 
         if notify_ready:
             await self._notify_feature_runtime_ready(feature)
