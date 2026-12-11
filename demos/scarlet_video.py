@@ -1,0 +1,164 @@
+"""Transport for importing and exporting footage with an isolated Scarlet engine."""
+
+import asyncio
+import hashlib
+import os
+import re
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
+
+import httpx
+
+
+class ScarletVideoError(RuntimeError):
+    """Scarlet could not confirm the requested video operation."""
+
+
+def _identifier(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", value):
+        raise ScarletVideoError("Scarlet requires an exact project, media, version, or render ID.")
+    return value
+
+
+def _object(response: httpx.Response, key: str) -> dict:
+    _require_success(response)
+    try:
+        payload = response.json()
+        value = payload[key]
+    except (TypeError, ValueError, KeyError) as error:
+        raise ScarletVideoError(f"Scarlet returned no valid {key} record.") from error
+    if not isinstance(value, dict):
+        raise ScarletVideoError(f"Scarlet returned no valid {key} record.")
+    return value
+
+
+def _require_success(response: httpx.Response) -> None:
+    if not response.is_success:
+        raise ScarletVideoError(f"Scarlet returned HTTP {response.status_code}.")
+
+
+@dataclass(frozen=True)
+class RenderTicket:
+    project_id: str
+    version_id: str
+    render_id: str
+
+    def __post_init__(self) -> None:
+        _identifier(self.project_id)
+        if _identifier(self.version_id) == "head":
+            raise ScarletVideoError("Use the saved Scarlet version ID to export a cut.")
+        _identifier(self.render_id)
+
+    @property
+    def status_path(self) -> str:
+        return f"/api/projects/{self.project_id}/renders/{self.render_id}"
+
+    def check(self, render: dict) -> None:
+        if (render.get("projectId"), render.get("version"), render.get("id")) != (
+            self.project_id, self.version_id, self.render_id
+        ) or render.get("kind") != "export" or render.get("quality") != "delivery":
+            raise ScarletVideoError("Scarlet returned a render for a different project or revision.")
+
+
+@dataclass(frozen=True)
+class ExportedClip:
+    ticket: RenderTicket
+    sha256: str
+    bytes_written: int
+
+
+class ScarletVideo:
+    """Use the engine's HTTP interfaces for inputs and saved render outputs.
+
+    Timeline decisions and mutations belong to the editor's MCP tools.
+    """
+
+    def __init__(self, client: httpx.AsyncClient):
+        self._client = client
+
+    @classmethod
+    @asynccontextmanager
+    async def connect(cls, origin: str, token: str):
+        try:
+            url = urlsplit(origin)
+            port = url.port
+        except ValueError as error:
+            raise ScarletVideoError("Set the Scarlet engine origin to a loopback address and port.") from error
+        if (url.scheme != "http" or url.hostname not in {"127.0.0.1", "::1"}
+                or not port or url.username is not None or url.password is not None
+                or url.path not in {"", "/"} or url.query or url.fragment):
+            raise ScarletVideoError("Set the Scarlet engine origin to a loopback address and port.")
+        if not token or token != token.strip() or any(char.isspace() for char in token):
+            raise ScarletVideoError("Read the Scarlet engine access token from its private file.")
+        async with httpx.AsyncClient(
+            base_url=origin, headers={"Authorization": f"Bearer {token}"},
+            trust_env=False, follow_redirects=False, timeout=30,
+        ) as client:
+            yield cls(client)
+
+    async def create_project(self, name: str, *, width: int, height: int, fps: int) -> str:
+        response = await self._client.post("/api/projects", json={
+            "name": name, "settings": {"width": width, "height": height, "fps": fps},
+        })
+        return _identifier(_object(response, "project").get("id"))
+
+    async def import_clip(self, project_id: str, source: Path) -> str:
+        endpoint = f"/api/projects/{_identifier(project_id)}/media"
+        with source.open("rb") as media:
+            response = await self._client.post(endpoint, files={"file": (source.name, media)})
+        return _identifier(_object(response, "media").get("id"))
+
+    async def request_export(self, project_id: str, version_id: str) -> RenderTicket:
+        if _identifier(version_id) == "head":
+            raise ScarletVideoError("Use the saved Scarlet version ID to export a cut.")
+        response = await self._client.post(
+            f"/api/projects/{_identifier(project_id)}/renders",
+            json={"kind": "export", "quality": "delivery", "version": version_id},
+        )
+        render = _object(response, "render")
+        ticket = RenderTicket(project_id, version_id, _identifier(render.get("id")))
+        ticket.check(render)
+        return ticket
+
+    async def download_export(self, ticket: RenderTicket, destination: Path, *, timeout: float) -> ExportedClip:
+        """Resume a known render by ID. A failed download publishes no file."""
+        if destination.exists():
+            raise FileExistsError(destination)
+        async with asyncio.timeout(timeout):
+            while True:
+                render = _object(await self._client.get(ticket.status_path), "render")
+                ticket.check(render)
+                state = render.get("state")
+                if state == "done":
+                    break
+                if state not in {"queued", "running"}:
+                    raise ScarletVideoError("Scarlet did not complete the requested render.")
+                await asyncio.sleep(0.25)
+
+            # The file endpoint takes a render ID. Its project and revision
+            # were confirmed against the project-scoped status endpoint.
+            path = f"/api/renders/{_identifier(ticket.render_id)}/file"
+            async with self._client.stream("GET", path) as response:
+                _require_success(response)
+                if response.headers.get("content-type", "").split(";", 1)[0] != "video/mp4":
+                    raise ScarletVideoError("Scarlet did not return an MP4 export.")
+                return await _save_clip(response, ticket, destination)
+
+
+async def _save_clip(response: httpx.Response, ticket: RenderTicket, destination: Path) -> ExportedClip:
+    digest = hashlib.sha256()
+    size = 0
+    with TemporaryDirectory(dir=destination.parent, prefix=".scarlet-") as staging:
+        provisional = Path(staging) / "export.mp4"
+        with provisional.open("xb") as partial:
+            async for chunk in response.aiter_bytes():
+                partial.write(chunk)
+                digest.update(chunk)
+                size += len(chunk)
+        if not size:
+            raise ScarletVideoError("Scarlet returned an empty render.")
+        os.link(provisional, destination)
+    return ExportedClip(ticket, digest.hexdigest(), size)

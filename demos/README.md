@@ -158,6 +158,22 @@ name and the viewer-visible states, such as the
 [Google tutorial expectations](google-workspace/rendered.eye.toml).
 Fix the Flight script and regenerate the affected cut when a frame fails review.
 
+### Editing a recorded scene in Scarlet
+
+Keep the original capture and use a separate Scarlet project for the scene.
+Use the project-pinned MCP tools to inspect the footage and save the edit.
+Keep the opening state, visible UI action, and resulting state in that shot.
+Trim idle time around the action when narration and footage have different
+timing. Enter the new clip in the same Flight scene and render into a new
+directory so Eye checks the revised scenes and captions together.
+
+For headless runs, `ScarletVideo` in [scarlet_video.py](scarlet_video.py)
+imports footage over loopback and queues a delivery export by the exact saved
+project and timeline version. Preserve the returned render ticket before
+waiting, so a retry can download the same render by ID. The export includes a
+SHA-256 digest for the workflow's artifact record. Read the access token from
+the isolated engine's private token file and keep media and tokens out of git.
+
 ## Review and upload a rendered video
 
 Use Flight's [rendered-cut export](https://github.com/KestrelSovereignAI/kestrel-flight#render-a-narrated-cut)
