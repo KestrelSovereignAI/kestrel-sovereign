@@ -7511,6 +7511,7 @@ class ProxyFeature(Feature):
         self._idle_monitor_task: asyncio.Task[None] | None = None
         self._idle_retired = False
         self._published_catalog_context: _ToolCatalogContext | None = None
+        self._client_catalog_environment: tuple[Any, bytes] | None = None
         self._activity_generation = 0
         self._last_used_monotonic: float | None = None
         self._last_used_at: datetime | None = None
@@ -9150,6 +9151,7 @@ class ProxyFeature(Feature):
             tools,
             register_channel_bridge=register_channel_bridge,
             channel_config=effective_config,
+            environment_digest=environment_digest,
         )
         try:
             await self._register_event_handler(client)
@@ -9227,14 +9229,15 @@ class ProxyFeature(Feature):
         self._publish_refreshed_client_inventory(client, refreshed_tools, context)
 
     def _publish_refreshed_client_inventory(self, client, tools: List[AgentTool],
-                                            context: _ToolCatalogContext | None) -> None:
+                                            context: _ToolCatalogContext | None, *,
+                                            preserve_registered_channel: bool = False) -> None:
         if self._client is not client:
             raise RuntimeError("isolated feature client changed during inventory refresh")
         self._refresh_promoted_mounts(tools)
         self._unregister_channel_bridge()
         self._tools = tools
         self._published_catalog_context = context
-        self._register_channel_bridge()
+        self._register_channel_bridge(preserve_registered=preserve_registered_channel)
         self._start_idle_monitor()
 
     async def _start_detached_client(
@@ -9308,6 +9311,7 @@ class ProxyFeature(Feature):
         *,
         register_channel_bridge: bool,
         channel_config: Dict[str, Any],
+        environment_digest: bytes,
     ) -> None:
         """Atomically make a started child available to host traffic.
 
@@ -9319,6 +9323,7 @@ class ProxyFeature(Feature):
 
         self._assert_child_start_allowed()
         self._client = client
+        self._client_catalog_environment = (client, environment_digest) if environment_digest else None
         self._tools = tools
         self._idle_ui_contributions = self._ui_contributions_from_capabilities(
             self._client_capabilities()
@@ -9340,6 +9345,7 @@ class ProxyFeature(Feature):
         self._unregister_channel_bridge()
         client = self._client
         self._client = None
+        self._client_catalog_environment = None
         self._tools = []
         self._published_catalog_context = None
         return client
@@ -13264,7 +13270,7 @@ class ProxyFeature(Feature):
         )
 
     def _register_channel_bridge(
-        self, config: Optional[Dict[str, Any]] = None
+        self, config: Optional[Dict[str, Any]] = None, *, preserve_registered: bool = False,
     ) -> None:
         """If the service advertises a channel capability, register a forwarding
         ``ChannelAdapter`` so the generic channels API works against this
@@ -13294,6 +13300,10 @@ class ProxyFeature(Feature):
             )
             return
 
+        if preserve_registered:
+            get_adapter = getattr(registry, 'get', None)
+            if not callable(get_adapter) or get_adapter(str(channel_type)) is not None:
+                return
         adapter = ProxyChannelAdapter(
             self,
             channel_type=str(channel_type),
@@ -15475,6 +15485,7 @@ class ProxyFeature(Feature):
                     return False
                 client = self._client
                 self._client = None
+                self._client_catalog_environment = None
                 retired = await self._retire_detached_client(client)
                 if not retired:
                     self._latch_terminal_lifecycle()
@@ -15811,7 +15822,10 @@ class ProxyFeature(Feature):
 
         module = target.module
         if module is None:
-            entries = distribution.entry_points.select(group='console_scripts', name=target.console_executable)
+            try:
+                entries = distribution.entry_points.select(group='console_scripts', name=target.console_executable)
+            except (TypeError, ValueError):
+                return None
             if len(entries) != 1 or realpath(executable) not in files:
                 return None
             entry, = entries
@@ -16189,11 +16203,13 @@ class ProxyFeature(Feature):
                             return await self._read_client_tool_inventory(client)
 
                         try:
-                            previous = self._published_catalog_context
+                            launch = self._client_catalog_environment
                             revision = None
-                            if previous is not None:
+                            if launch is not None and launch[0] is client:
+                                config_digest = self._tool_catalog_mapping_digest(self._host_config)
+                                environment_digest = launch[1]
                                 revision = await self._capture_tool_catalog_context_owned(
-                                    previous.config_digest, previous.environment_digest)
+                                    config_digest, environment_digest)
                             if not self._supervisor_owns_client_restart(client, gen):
                                 break
                             # A fresh start can spawn another subprocess before
@@ -16213,12 +16229,13 @@ class ProxyFeature(Feature):
                             )
                             if revision is not None:
                                 started_revision = await self._capture_tool_catalog_context_owned(
-                                    previous.config_digest, previous.environment_digest)
+                                    config_digest, environment_digest)
                                 if started_revision != revision:
                                     revision = None
                             self._assert_child_start_allowed()
                             self._reuse_unchanged_catalog_tools(tools, revision)
-                            self._publish_refreshed_client_inventory(client, tools, revision)
+                            self._publish_refreshed_client_inventory(
+                                client, tools, revision, preserve_registered_channel=True)
                             require_execution_work(self.agent)
                             self._capture_process_identity(client)
                             self._last_cold_start_seconds = (

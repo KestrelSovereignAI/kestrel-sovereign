@@ -8,6 +8,8 @@ import re
 import time
 from uuid import uuid4
 from contextvars import ContextVar
+from copy import deepcopy
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -18,6 +20,7 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Sequence,
     Tuple,
     Union,
 )
@@ -378,6 +381,11 @@ def _invoke_subagent_prompt(
             return prompt_builder()
         return prompt_builder(runtime_tools=runtime_tools)
     return prompt_builder(runtime_tools)
+
+
+def _subagent_tools_by_name(tools: Sequence[Any] | Mapping[str, Any]) -> Mapping[str, Any]:
+    selected = dict(tools) if isinstance(tools, Mapping) else {tool.name: tool for tool in tools}
+    return MappingProxyType(selected)
 
 
 def _serialize_tool_result(result: Any) -> Any:
@@ -1914,7 +1922,8 @@ class Feature(_SdkFeature):
             # own tools minus anything security denied, plus the framework's
             # lent context-retrieval tools. The advertised schemas, the prompt
             # and the loop's executable map all derive from THIS list.
-            available_tools, catalog_registrations = self._select_subagent_runtime_tools(host, denied_tools)
+            palette, catalog_registrations = self._select_subagent_runtime_tools(host, denied_tools)
+            available_tools = list(palette.values())
             if denied_tools:
                 logger.info(
                     f"Feature {self.name}: stripped {len(denied_tools)} denied tools, "
@@ -1931,7 +1940,7 @@ class Feature(_SdkFeature):
                 }
 
             feature_tools = [
-                tool.schema.to_openai_format()
+                deepcopy(tool.schema.to_openai_format())
                 for tool in available_tools
             ]
             logger.debug(f"Feature {self.name} has {len(feature_tools)} tools available")
@@ -1993,7 +2002,7 @@ class Feature(_SdkFeature):
             tool_executor = (
                 self._make_feature_inline_tool_executor(
                     parts_sink=subagent_parts,
-                    runtime_tools=available_tools,
+                    runtime_tools=palette,
                     _catalog_registrations=catalog_registrations,
                     session_id=turn_session_id,
                     parent_dispatch_id=parent_dispatch_id,
@@ -2071,7 +2080,7 @@ class Feature(_SdkFeature):
                 model_override=model_override,
                 parts_sink=subagent_parts,
                 session_id=turn_session_id,
-                runtime_tools=available_tools,
+                runtime_tools=palette,
                 _catalog_registrations=catalog_registrations,
                 parent_dispatch_id=parent_dispatch_id,
                 _validate_registration=_validate_registration,
@@ -2125,21 +2134,21 @@ class Feature(_SdkFeature):
     def _make_feature_inline_tool_executor(
         self,
         parts_sink: Optional[List[dict]] = None,
-        runtime_tools: Optional[List[Any]] = None,
+        runtime_tools: Sequence[Any] | Mapping[str, Any] | None = None,
         session_id: Optional[str] = None,
         parent_dispatch_id: Optional[str] = None,
         _validate_registration: Optional[Callable[[], None]] = None,
         _dispatch_execution: Optional[Any] = None,
         _dispatch_journal: Optional[_SubagentDispatchJournal] = None,
         _dispatch_host: Optional[Any] = None,
-        _catalog_registrations: dict[str, Callable[[], None]] | None = None,
+        _catalog_registrations: Mapping[str, Callable[[], None]] | None = None,
     ):
         """Build an inline ``(name, args) -> result_dict`` async callable
         bound to this invocation's runtime tool palette, gated by the same
         ``PRE_TOOL_USE`` / ``POST_TOOL_USE`` hooks the non-inline
         ``_handle_feature_tool_calls`` path enforces.
 
-        ``runtime_tools`` is the same list the non-inline loop executes
+        ``runtime_tools`` is the same palette the non-inline loop executes
         against. Both paths must resolve a name identically: this one was
         rebuilding the map from an unfiltered ``self.get_tools()``, so the
         two doors to the same tool palette disagreed about which tools
@@ -2198,18 +2207,21 @@ class Feature(_SdkFeature):
         """
         host = _dispatch_host if _dispatch_host is not None else self.agent
         turn_scope = capture_turn_scope(host)
+        palette = _subagent_tools_by_name(runtime_tools) if runtime_tools is not None else None
 
         async def _exec(name: str, args: Dict[str, Any]):
             with turn_scope.bind():
                 require_execution_work(host)
                 try:
-                    tools = runtime_tools or self.get_tools()
-                    registrations = (_catalog_registrations if runtime_tools else
-                        self._capture_subagent_catalog_registrations(host, tools))
+                    tools_by_name = palette
+                    registrations = _catalog_registrations
+                    if tools_by_name is None:
+                        tools_by_name = _subagent_tools_by_name(self.get_tools())
+                        registrations = self._capture_subagent_catalog_registrations(host, tools_by_name.values())
                     result = await self._execute_subagent_tool(
                         tool_name=name,
                         args=args or {},
-                        tools_by_name={tool.name: tool for tool in tools},
+                        tools_by_name=tools_by_name,
                         return_with_effective_args=True,
                         parts_sink=parts_sink,
                         session_id=session_id,
@@ -2237,7 +2249,7 @@ class Feature(_SdkFeature):
         *,
         tool_name: str,
         args: Dict[str, Any],
-        tools_by_name: Dict[str, Any],
+        tools_by_name: Mapping[str, Any],
         return_with_effective_args: bool = False,
         parts_sink: Optional[List[dict]] = None,
         session_id: Optional[str] = None,
@@ -2246,7 +2258,7 @@ class Feature(_SdkFeature):
         _dispatch_execution: Optional[Any] = None,
         _dispatch_journal: Optional[_SubagentDispatchJournal] = None,
         _dispatch_host: Optional[Any] = None,
-        _catalog_registrations: dict[str, Callable[[], None]] | None = None,
+        _catalog_registrations: Mapping[str, Callable[[], None]] | None = None,
     ) -> Any:
         """Execute one of this feature's tools inside the PRE_TOOL_USE /
         POST_TOOL_USE hook envelope. Shared between the inline-executor
@@ -2305,7 +2317,8 @@ class Feature(_SdkFeature):
         def require_original_registration():
             feature_registration()
             if selected_tool is not None:
-                if tools_by_name.get(tool_name) is not selected_tool:
+                if (tools_by_name.get(tool_name) is not selected_tool
+                        or (_catalog_registrations is not None and selected_tool.name != tool_name)):
                     raise ResourceConflict("Subagent palette tool registration changed before execution")
                 if catalog_registration is not None:
                     catalog_registration()
@@ -2654,13 +2667,12 @@ class Feature(_SdkFeature):
         from_catalog = []
         token = _subagent_catalog_selection.set((self, from_catalog))
         try:
-            palette = self._compose_subagent_runtime_tools(denied_tools)
+            palette = _subagent_tools_by_name(self._compose_subagent_runtime_tools(denied_tools))
         finally:
             _subagent_catalog_selection.reset(token)
-        effective_tools = {tool.name: tool for tool in palette}
-        registrations = self._capture_subagent_catalog_registrations(host, list(effective_tools.values()),
+        registrations = self._capture_subagent_catalog_registrations(host, palette.values(),
             catalog_ids={id(tool) for tool in from_catalog})
-        return palette, registrations
+        return palette, MappingProxyType(registrations)
 
     def _capture_subagent_catalog_registrations(self, host, tools, *, catalog_ids=None):
         """Capture catalog and lent mount registrations before calling the model."""
@@ -3078,13 +3090,13 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         model_override: Optional[str] = None,
         parts_sink: Optional[List[dict]] = None,
         session_id: Optional[str] = None,
-        runtime_tools: Optional[List[Any]] = None,
+        runtime_tools: Sequence[Any] | Mapping[str, Any] | None = None,
         parent_dispatch_id: Optional[str] = None,
         _validate_registration: Optional[Callable[[], None]] = None,
         _dispatch_execution: Optional[Any] = None,
         _dispatch_journal: Optional[_SubagentDispatchJournal] = None,
         _dispatch_host: Optional[Any] = None,
-        _catalog_registrations: dict[str, Callable[[], None]] | None = None,
+        _catalog_registrations: Mapping[str, Callable[[], None]] | None = None,
     ) -> str:
         """
         Handle tool calls within this feature's context.
@@ -3124,6 +3136,7 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
             Final text response after all tool calls are processed
         """
         host = _dispatch_host if _dispatch_host is not None else self.agent
+        palette = _subagent_tools_by_name(runtime_tools) if runtime_tools is not None else None
         # Use module constant if not explicitly specified
         if max_iterations is None:
             max_iterations = MAX_TOOL_ITERATIONS
@@ -3183,10 +3196,10 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         # re-derivation: rebuilding from ``self.get_tools()`` here put every
         # security-denied tool back into the map (the model was not offered
         # them, so policy held by omission alone) and left lent tools out.
-        palette = runtime_tools or self.get_tools()
-        tools_by_name = {tool.name: tool for tool in palette}
-        if not runtime_tools:
-            _catalog_registrations = self._capture_subagent_catalog_registrations(host, palette)
+        tools_by_name = palette
+        if tools_by_name is None:
+            tools_by_name = _subagent_tools_by_name(self.get_tools())
+            _catalog_registrations = self._capture_subagent_catalog_registrations(host, tools_by_name.values())
 
         for iteration in range(max_iterations):
             # Warn when approaching iteration limit

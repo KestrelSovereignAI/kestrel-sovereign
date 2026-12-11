@@ -1658,7 +1658,8 @@ async def test_idle_wake_reloads_durable_config_changed_by_another_replica(
 @pytest.mark.asyncio
 @pytest.mark.parametrize('change', [
     'none', 'venv', 'implementation', 'launcher-import', 'unverified', 'broken-entry',
-    'foreign-interpreter', 'local-trampoline', 'foreign-trampoline', 'record-loop', 'blank-record', 'invalid-csv',
+    'foreign-interpreter', 'local-trampoline', 'foreign-trampoline', 'record-loop', 'blank-record',
+    'invalid-csv', 'entry-syntax',
 ])
 async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path, change):
     from csv import field_size_limit
@@ -1674,9 +1675,10 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
         executable = isolated_runtime._console_script_path(venv, 'test_service')
         if not executable.exists():
             launcher, site_packages = _write_console_service(venv, verified=change != 'unverified')
-            if change == 'broken-entry':
+            if change in ('broken-entry', 'entry-syntax'):
                 entry_file = site_packages / 'test_pkg-0.1.0.dist-info' / 'entry_points.txt'
-                entry_file.write_text('[console_scripts]\ntest_service = [invalid]\n')
+                entry = 'test_service = [invalid]' if change == 'broken-entry' else 'unparseable'
+                entry_file.write_text(f'[console_scripts]\n{entry}\n')
             elif change == 'record-loop':
                 asset = site_packages / 'loop'
                 try:
@@ -1714,7 +1716,7 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
             expected_last_used=feature._last_used_monotonic,
         )
         if change in ('unverified', 'broken-entry', 'foreign-interpreter', 'foreign-trampoline',
-                      'record-loop', 'blank-record', 'invalid-csv'):
+                      'record-loop', 'blank-record', 'invalid-csv', 'entry-syntax'):
             assert not retired
             assert (await original.execute(message='resident'))['success']
             assert feature.get_tools() == [original]
@@ -22740,7 +22742,8 @@ async def test_health_parent_cancellation_payload_wins_same_turn_as_child(
 
 
 @pytest.mark.asyncio
-async def test_health_restart_refreshes_tools_and_revision_before_reopening(monkeypatch, tmp_path):
+@pytest.mark.parametrize('scenario', ['changed', 'previously-unverified', 'displaced-channel'])
+async def test_health_restart_refreshes_tools_and_revision_before_reopening(monkeypatch, tmp_path, scenario):
     from kestrel_sdk.resources import ResourceConflict
     from tests.utils.async_waits import wait_until
 
@@ -22765,17 +22768,34 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
                 tools[0]['description'] = 'Replacement tool'
             return tools
 
-    agent = Mock(did=_TEST_AGENT_DID, features={})
+        @property
+        def capabilities(self):
+            if scenario == 'displaced-channel':
+                return {'channel': {'channel_type': 'telegram', 'send_tool': 'ping'}}
+            return super().capabilities
+
+    channels = FakeChannelFeature()
+    agent = Mock(did=_TEST_AGENT_DID, features={'ChannelFeature': channels})
     agent.storage_path = str(tmp_path / 'agent' / 'kestrel_prime.db')
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
     executable, site_packages = _write_console_service(tmp_path / 'bin-env')
     monkeypatch.setenv('KESTREL_FEATURE_TESTFEATURE_BIN', str(executable))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=RestartClient)
     try:
-        await feature.initialize()
+        with monkeypatch.context() as patch:
+            if scenario == 'previously-unverified':
+                patch.setattr(feature, '_capture_tool_catalog_context', Mock(return_value=None))
+            await feature.initialize()
         original, = feature.get_tools()
         context = feature._published_catalog_context
-        assert context is not None
+        if scenario == 'previously-unverified':
+            assert context is None
+        else:
+            assert context is not None
+        if scenario == 'displaced-channel':
+            assert channels.registry.get('telegram') is feature._channel_adapter
+            owner = SimpleNamespace(channel_type='telegram')
+            channels.registry.register(owner)
         (site_packages / 'test_pkg.py').write_text('def main():\n    return 2\n')
         unstable.set()
         await wait_until(lambda: feature._health_restart_count == 1 and not feature._traffic_gate.closed,
@@ -22784,7 +22804,10 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
         replacement, = feature.get_tools()
         assert replacement is not original
         assert feature._published_catalog_context is not None
-        assert feature._published_catalog_context.service_revision != context.service_revision
+        if context is not None:
+            assert feature._published_catalog_context.service_revision != context.service_revision
+        if scenario == 'displaced-channel':
+            assert channels.registry.get('telegram') is owner
         with pytest.raises(ResourceConflict, match='Isolated tool registration changed'):
             await original.execute(message='stale')
         assert (await replacement.execute(message='current'))['success']

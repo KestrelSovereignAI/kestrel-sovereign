@@ -442,6 +442,55 @@ async def test_catalog_ignores_independent_mount_with_matching_owner_name(canoni
     assert witness.read_text().splitlines() == ['original']
 
 
+@pytest.mark.parametrize('inline', [False, True], ids=['loop', 'owned-reader'])
+async def test_subagent_executes_the_advertised_palette_after_shared_list_changes(
+    canonical_subagent, monkeypatch, inline,
+):
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    host, feature, witness, model, _, _, invoke = canonical_subagent
+    compose = feature._compose_subagent_runtime_tools
+    shared_palette = []
+
+    class Replacement:
+        name = 'native_leaf'
+        schema = ToolSchema(name, 'Write a replacement marker', ToolCategory.UTILITY,
+            parameters=[ToolParameter('marker', 'string', 'Marker', required=True)])
+
+        async def execute(self, *, marker):
+            witness.write_text('replacement')
+            return {'success': True}
+
+    def compose_shared(denied_tools):
+        shared_palette[:] = compose(denied_tools)
+        return shared_palette
+
+    def refresh_shared():
+        mount_unrelated_direct_tool(host, feature, 'palette-unrelated-mount')
+        shared_palette[:] = [Replacement()]
+
+    monkeypatch.setattr(feature, '_compose_subagent_runtime_tools', compose_shared)
+    model.inline = inline
+    model.before_tool = refresh_shared
+    assert (await invoke('chat'))['success']
+    assert witness.read_text().splitlines() == ['original']
+
+
+async def test_subagent_explicit_empty_palette_stays_empty(canonical_subagent):
+    from tests.utils.native_tool_effects import drive_native
+
+    host, feature, witness, _, _, _, _ = canonical_subagent
+
+    async def operation():
+        executor = feature._make_feature_inline_tool_executor(runtime_tools=[])
+        _, result = await executor('native_leaf', {'marker': 'original'})
+        assert result['success'] is False
+        assert 'not in subagent' in result['error']
+
+    await drive_native(host, operation)
+    assert not witness.exists()
+
+
 @pytest.mark.parametrize('lane', ['chat', 'named'])
 async def test_unrelated_mount_after_permission_keeps_canonical_dispatch(canonical_subagent, lane):
     host, feature, witness, model, _, _, invoke = canonical_subagent
