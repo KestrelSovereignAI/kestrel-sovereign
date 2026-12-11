@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from kestrel_sovereign.features.base import Feature, tool
+from kestrel_sovereign.features.bootstrap.loader import IndexOnlyFileError
 from kestrel_sovereign.execution_custody import is_execution_control_error
 from kestrel_sdk.tools.base import ToolCategory
 from kestrel_sdk.tools.result import ToolResult
@@ -754,14 +755,24 @@ class BootstrapFeature(Feature):
         filename = resolved.name
 
         try:
-            index_only = loader.is_index_only(filename)
-        except OSError as exc:
-            return ToolResult.failed(
-                f"Cannot inspect bootstrap source for '{filename}': {exc}",
-                data={"filename": filename, "file_order": list(loader.file_order)},
-            )
+            if loader.is_index_only(filename):
+                raise IndexOnlyFileError(filename)
 
-        if index_only:
+            # Check for duplicate before checking file existence.
+            if filename in loader.file_order:
+                return ToolResult.failed(
+                    f"File '{filename}' is already in the bootstrap file list.",
+                    data={"file_order": list(loader.file_order)},
+                )
+
+            if not resolved.exists():
+                return ToolResult.failed(
+                    f"File not found: {resolved}",
+                    data={"resolved_path": str(resolved)},
+                )
+
+            loader.add_file(filename)
+        except IndexOnlyFileError:
             # Refused before anything is written, so no bootstrap_config row
             # names a file the loader would never load (#4418): in any case,
             # and as a link to it, since the data volume may be case
@@ -772,21 +783,11 @@ class BootstrapFeature(Feature):
                 "strategy tools and recall read the rest.",
                 data={"filename": filename, "file_order": list(loader.file_order)},
             )
-
-        # Check for duplicate before checking file existence
-        if filename in loader.file_order:
+        except OSError as exc:
             return ToolResult.failed(
-                f"File '{filename}' is already in the bootstrap file list.",
-                data={"file_order": list(loader.file_order)},
+                f"Cannot inspect bootstrap source for '{filename}': {exc}",
+                data={"filename": filename, "file_order": list(loader.file_order)},
             )
-
-        if not resolved.exists():
-            return ToolResult.failed(
-                f"File not found: {resolved}",
-                data={"resolved_path": str(resolved)},
-            )
-
-        loader.add_file(filename)
 
         # Persist to DB if available.
         #

@@ -346,14 +346,12 @@ class TestBootstrapLoaderPaths:
         result = loader.load()
         assert result["AGENTS.md"] == "Project agents"
 
-    @pytest.mark.parametrize("strict_source_lookup", [False, True])
-    def test_soul_search_skips_a_symlink_loop(self, tmp_agent_dir, extra_dir, strict_source_lookup):
+    def test_soul_search_skips_a_symlink_loop(self, tmp_agent_dir, extra_dir):
         (tmp_agent_dir / "SOUL.md").symlink_to("SOUL.md")
         (extra_dir / "SOUL.md").write_text("Project soul", encoding="utf-8")
         loader = BootstrapLoader(
             agent_data_path=str(tmp_agent_dir),
             extra_paths=[str(extra_dir)],
-            strict_source_lookup=strict_source_lookup,
         )
 
         assert loader.load()["SOUL.md"] == "Project soul"

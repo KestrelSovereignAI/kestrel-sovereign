@@ -238,7 +238,7 @@ class BootstrapLoader:
         self._declared_file_order = list(order)
         self._file_order: List[str] = [
             filename for filename in order
-            if self._admissible(filename, "the file order")
+            if self._admissible(filename, "the file order", existing=True)
         ]
         self._db = db
         self._agent_id = agent_id
@@ -290,7 +290,7 @@ class BootstrapLoader:
                     return True
         return False
 
-    def _admissible(self, filename: str, named_by: str) -> bool:
+    def _admissible(self, filename: str, named_by: str, *, existing: bool = False) -> bool:
         """Whether ``filename`` may enter the file order.
 
         The gate every way into the order passes: a file of
@@ -301,7 +301,7 @@ class BootstrapLoader:
         try:
             index_only = self.is_index_only(filename)
         except OSError:
-            if filename != SOUL_FILENAME:
+            if filename != SOUL_FILENAME or not existing:
                 raise
             # The load step repeats the alias check before reading and
             # records any failure that canonical SOUL can replace.
@@ -619,7 +619,7 @@ class BootstrapLoader:
                 if file_name not in self._declared_file_order:
                     self._declared_file_order.append(file_name)
                 if file_name not in self._file_order and self._admissible(
-                    file_name, f"a bootstrap_config row of {self._agent_id}"
+                    file_name, f"a bootstrap_config row of {self._agent_id}", existing=True,
                 ):
                     self._insert_in_declared_order(file_name, validate_audit=False)
 
@@ -737,7 +737,7 @@ class BootstrapLoader:
             self._rejected_names,
             key=lambda name: declared_positions.get(name, len(declared_positions)),
         ):
-            if self._admissible(filename, "reload"):
+            if self._admissible(filename, "reload", existing=True):
                 self._insert_in_declared_order(filename)
         self._cache.clear()
         self._resolved_paths.clear()
@@ -927,12 +927,23 @@ class BootstrapLoader:
         Returns the first match, giving priority to the agent data path,
         then extra paths in order.
         """
+        uninspectable_soul = None
         for directory in self._search_paths():
             candidate = directory / filename
+            if self._strict_source_lookup:
+                try:
+                    candidate.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise ValueError(f"Cannot inspect bootstrap source {candidate}: {exc}") from exc
+                # Retain evidence that a seed exists even when its target
+                # cannot be opened. Only canonical SOUL can supersede that
+                # failure during strict ratification.
+                if filename == SOUL_FILENAME and require_soul_access:
+                    candidate.stat()
+                return candidate
             if filename == SOUL_FILENAME:
-                # Boot and ratification skip a missing or looping target.
-                # Other lookup failures are deferred only for loading, so
-                # verified canonical SOUL can replace the unusable disk seed.
                 try:
                     candidate.stat()
                 except (FileNotFoundError, NotADirectoryError):
@@ -942,19 +953,16 @@ class BootstrapLoader:
                         continue
                     if require_soul_access:
                         raise
-                return candidate
-            if self._strict_source_lookup:
-                try:
-                    candidate.lstat()
-                except FileNotFoundError:
+                    # Keep searching as normal startup did. If nothing else
+                    # loads, retain the first unusable seed as a load failure.
+                    if uninspectable_soul is None:
+                        uninspectable_soul = candidate
                     continue
-                except OSError as exc:
-                    raise ValueError(f"Cannot inspect bootstrap source {candidate}: {exc}") from exc
                 return candidate
             if candidate.exists():
                 return candidate
 
-        return None
+        return uninspectable_soul
 
     def _search_paths(self) -> List[Path]:
         """The directories searched, agent-specific first."""

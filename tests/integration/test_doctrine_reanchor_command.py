@@ -2019,12 +2019,10 @@ async def test_reanchor_refuses_new_rendered_section_that_failed_to_load(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("has_strategy", [False, True])
-async def test_bootstrap_add_refuses_uninspectable_soul_seed(tmp_path, request, has_strategy):
+@pytest.mark.parametrize("operation", ["tool", "direct", "startup"])
+async def test_uninspectable_soul_seed_does_not_override_source_controls(tmp_path, request, operation):
     data_dir = tmp_path / "agent-data"
     data_dir.mkdir()
-    if has_strategy:
-        (data_dir / "STRATEGY.yaml").write_text("decisions: []\n", encoding="utf-8")
     protected_dir = tmp_path / "protected"
     protected_dir.mkdir()
     protected_soul = protected_dir / "SOUL.md"
@@ -2042,6 +2040,12 @@ async def test_bootstrap_add_refuses_uninspectable_soul_seed(tmp_path, request, 
     else:
         pytest.skip("The filesystem permits lookup without directory search permission")
 
+    if operation == "startup":
+        loader = BootstrapLoader(agent_data_path=str(data_dir), extra_paths=[str(tmp_path)])
+        assert loader.load()["SOUL.md"] == "Requested soul\n"
+        assert not loader.load_failures
+        return
+
     async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
         loader = BootstrapLoader(
             agent_data_path=str(data_dir), file_order=["AGENTS.md"], db=storage.db, agent_id=DID,
@@ -2049,10 +2053,13 @@ async def test_bootstrap_add_refuses_uninspectable_soul_seed(tmp_path, request, 
         agent = _agent(storage, tmp_path, OrderedDict())
         agent.context_builder._bootstrap_loader = loader
 
-        result = await BootstrapFeature(agent).bootstrap_add(str(requested_soul))
-
-        assert "Cannot inspect bootstrap source" in result.error
-        assert result.data["filename"] == "SOUL.md"
+        if operation == "direct":
+            with pytest.raises(PermissionError):
+                loader.add_file("SOUL.md")
+        else:
+            result = await BootstrapFeature(agent).bootstrap_add(str(requested_soul))
+            assert "Cannot inspect bootstrap source" in result.error
+            assert result.data["filename"] == "SOUL.md"
         assert loader.file_order == ["AGENTS.md"]
         await loader.load_db_config()
         assert loader.file_order == ["AGENTS.md"]
@@ -2226,6 +2233,39 @@ async def test_reanchor_preserves_canonical_soul_position_after_seed_removal(tmp
         )
 
         assert "Loaded bootstrap inputs differ from a fresh durable load" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
+async def test_reanchor_refuses_dangling_soul_seed_without_canonical_resource(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    (data_dir / "STRATEGY.yaml").write_text("decisions: []\n", encoding="utf-8")
+    (data_dir / "SOUL.md").symlink_to(tmp_path / "missing-soul")
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Dangling seed", properties={},
+        ))
+        builder = ContextBuilder(
+            storage=storage, agent_data_path=str(data_dir), db=storage.db, agent_id=DID,
+        )
+        await builder.load_bootstrap_db_config()
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = builder
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(builder._bootstrap_files),
+        )
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+
+        assert "Literal candidate: unavailable" in preview
+        assert "SOUL.md" in preview
+        assert "Source confirmation token" not in preview
         assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
 
 
