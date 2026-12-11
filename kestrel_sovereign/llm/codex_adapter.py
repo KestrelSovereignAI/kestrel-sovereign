@@ -130,10 +130,11 @@ ToolExecutor = Callable[
 
 @dataclass(frozen=True)
 class _CodexModelCatalog:
-    """One model/list response with its normalized model metadata."""
+    """One process's model/list response and normalized model metadata."""
 
     rows: List[Dict[str, Any]]
     models: List[Dict[str, Any]]
+    runtime: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1027,6 +1028,7 @@ class CodexAdapter(LLMAdapter):
         self._model_catalog_loaded = False
         self._model_catalog_invalidated = False
         self._model_catalog_published_at = 0.0
+        self._model_catalog_runtime: str | None = None
         self.model_catalog_failure: Optional[str] = None
         self._configured_codex_model: Optional[str] = None
         self._codex_config_known = False
@@ -1383,6 +1385,10 @@ class CodexAdapter(LLMAdapter):
             if hasattr(self._client, "attach_audit_agent"):
                 self._client.attach_audit_agent(self._agent_for_audit)
         return self._client
+
+    @staticmethod
+    def _app_server_runtime(app: CodexAppServerClient | None) -> str | None:
+        return app.thread_runtime if isinstance(app, CodexAppServerClient) else None
 
     @staticmethod
     def _model_param(model: str) -> Optional[str]:
@@ -2890,7 +2896,7 @@ class CodexAdapter(LLMAdapter):
         app = self._app_server()
         raise_if_cancelled(cancel_token)
         catalog = await self._load_live_codex_models(app, cancel_token)
-        runtime = app.thread_runtime if isinstance(app, CodexAppServerClient) else None
+        runtime = catalog.runtime
         raise_if_cancelled(cancel_token)
         # Sanctioned subscription model + tools requires a hook-enforcing
         # executor (the app-server runs an inline tool loop). Without
@@ -3914,11 +3920,11 @@ class CodexAdapter(LLMAdapter):
     ) -> _CodexModelCatalog:
         try:
             await app.ensure_started()
-            runtime = app.thread_runtime if isinstance(app, CodexAppServerClient) else None
+            runtime = self._app_server_runtime(app)
             catalog = await await_or_cancelled(self._read_codex_models(app), cancel_token)
-            if runtime is not None and app.thread_runtime != runtime:
+            if runtime is not None and self._app_server_runtime(app) != runtime:
                 raise CodexAppServerRuntimeChanged("Codex process restarted during model discovery")
-            return catalog
+            return replace(catalog, runtime=runtime)
         except (Exception, asyncio.CancelledError):
             self._model_catalog_invalidated = True
             raise
@@ -3950,7 +3956,7 @@ class CodexAdapter(LLMAdapter):
         return out
 
     async def _refresh_codex_models(self, app: CodexAppServerClient) -> _CodexModelCatalog:
-        catalog = await self._read_codex_models(app)
+        catalog = await self._load_live_codex_models(app)
         self._publish_codex_models(catalog)
         return catalog
 
@@ -3974,12 +3980,15 @@ class CodexAdapter(LLMAdapter):
     def _publish_codex_models(self, catalog: _CodexModelCatalog) -> None:
         from .model_cache import get_shared_model_cache
 
+        if catalog.runtime is not None and self._app_server_runtime(self._client) != catalog.runtime:
+            raise CodexAppServerRuntimeChanged("Codex process restarted before model catalog publication")
         get_shared_model_cache().snapshot()
         self._model_catalog = catalog.models
         self._live_model_rows = catalog.rows
         self._model_catalog_loaded = True
         self._model_catalog_invalidated = False
         self._model_catalog_published_at = time.monotonic()
+        self._model_catalog_runtime = catalog.runtime
         self.model_catalog_failure = None
 
     def _read_codex_models_cache(self) -> List[Dict[str, Any]]:
@@ -4057,6 +4066,9 @@ class CodexAdapter(LLMAdapter):
         """Return verified membership, empty if invalidated and None before discovery."""
         if self._model_catalog_invalidated or (
             isinstance(self._client, CodexAppServerClient) and not self._client._initialized
+        ) or (
+            self._model_catalog_runtime is not None
+            and self._app_server_runtime(self._client) != self._model_catalog_runtime
         ):
             return set()
         return self._codex_serveable_slugs() if self._model_catalog_loaded else None

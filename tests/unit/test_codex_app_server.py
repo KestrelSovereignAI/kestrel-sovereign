@@ -292,21 +292,38 @@ class TestPlanAccount:
         from kestrel_sovereign.private_storage import exclusive_private_file_lock
 
         auth = tmp_path / "auth.json"
+        target = auth
+        if os.name != "nt":
+            target = tmp_path / "store" / "credentials.json"
+            target.parent.mkdir()
+            auth.symlink_to(target)
         original = json.dumps({"tokens": {"account_id": "first"}})
         newer_login = json.dumps({"tokens": {"account_id": "second"}})
         updated = {"tokens": {"account_id": "first", "refresh_token": "rotated-fixture"}}
-        auth.write_text(original, encoding="utf-8")
-        with exclusive_private_file_lock(tmp_path / "auth.lock"):
+        target.write_text(original, encoding="utf-8")
+        with exclusive_private_file_lock(target.with_suffix(".json.lock")):
             with pytest.raises(OSError):
-                CodexAppServerClient._commit_chatgpt_refresh(auth, original, updated)
+                CodexAppServerClient._commit_chatgpt_refresh(auth, target, original, updated)
             assert auth.read_text(encoding="utf-8") == original
             auth.write_text(newer_login, encoding="utf-8")
 
-        assert not CodexAppServerClient._commit_chatgpt_refresh(auth, original, updated)
+        assert not CodexAppServerClient._commit_chatgpt_refresh(auth, target, original, updated)
         assert auth.read_text(encoding="utf-8") == newer_login
         auth.write_text(original, encoding="utf-8")
-        assert CodexAppServerClient._commit_chatgpt_refresh(auth, original, updated)
+        assert CodexAppServerClient._commit_chatgpt_refresh(auth, target, original, updated)
         assert json.loads(auth.read_text(encoding="utf-8")) == updated
+        assert auth.resolve() == target
+
+    def test_refresh_commit_respects_read_only_credential_file(self, tmp_path):
+        auth = tmp_path / "auth.json"
+        auth.write_text("{}", encoding="utf-8")
+        auth.chmod(0o400)
+        try:
+            with pytest.raises(PermissionError):
+                CodexAppServerClient._commit_chatgpt_refresh(auth, auth, "{}", {"fixture": "changed"})
+            assert auth.read_text(encoding="utf-8") == "{}"
+        finally:
+            auth.chmod(0o600)
 
     @pytest.mark.asyncio
     async def test_refresh_refuses_credentials_for_a_different_workspace(self, tmp_path, monkeypatch):
