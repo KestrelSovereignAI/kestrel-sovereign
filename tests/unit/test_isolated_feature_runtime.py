@@ -1608,7 +1608,10 @@ async def test_idle_wake_reloads_durable_config_changed_by_another_replica(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change', ['none', 'venv', 'implementation', 'unverified', 'broken-entry'])
+@pytest.mark.parametrize('change', [
+    'none', 'venv', 'implementation', 'unverified', 'broken-entry',
+    'foreign-interpreter', 'local-trampoline', 'foreign-trampoline',
+])
 async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path, change):
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / 'agent' / 'kestrel_prime.db')
@@ -1620,10 +1623,19 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
         venv = feature._venv_path
         executable = isolated_runtime._console_script_path(venv, 'test_service')
         if not executable.exists():
-            _, site_packages = _write_console_service(venv, verified=change != 'unverified')
+            launcher, site_packages = _write_console_service(venv, verified=change != 'unverified')
             if change == 'broken-entry':
                 entry_file = site_packages / 'test_pkg-0.1.0.dist-info' / 'entry_points.txt'
                 entry_file.write_text('[console_scripts]\ntest_service = [invalid]\n')
+            elif change == 'foreign-interpreter':
+                launcher.write_text('#!/usr/bin/env python\nfrom test_pkg import main\nmain()\n')
+            elif change in ('local-trampoline', 'foreign-trampoline'):
+                interpreter = isolated_runtime._venv_python(venv)
+                if change == 'foreign-trampoline':
+                    interpreter = tmp_path / 'other' / 'python'
+                launcher.write_text(
+                    f"#!/bin/sh\n'''exec' '{interpreter}' \"$0\" \"$@\"\n' '''\n"
+                    'from test_pkg import main\nmain()\n')
         feature._last_cache_hit = True
 
     monkeypatch.setattr(feature, '_ensure_venv_without_blocking_event_loop', provision)
@@ -1635,7 +1647,7 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
             expected_activity_generation=feature._activity_generation,
             expected_last_used=feature._last_used_monotonic,
         )
-        if change in ('unverified', 'broken-entry'):
+        if change in ('unverified', 'broken-entry', 'foreign-interpreter', 'foreign-trampoline'):
             assert not retired
             assert (await original.execute(message='resident'))['success']
             assert feature.get_tools() == [original]
@@ -1649,7 +1661,7 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
             source.write_text('def main():\n    return 2\n')
         await feature._wake_idle_runtime()
         current, = feature.get_tools()
-        assert (current is original) is (change == 'none')
+        assert (current is original) is (change in ('none', 'local-trampoline'))
     finally:
         await feature.shutdown()
 
@@ -1657,7 +1669,7 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
 @pytest.mark.asyncio
 @pytest.mark.parametrize('change', [
     'none', 'namespace', 'source', 'delegate', 'dependency', 'missing',
-    'editable', 'malformed', 'metadata-missing', 'system-site', 'startup-path', 'reclaim', 'reclaim-changed',
+    'editable', 'malformed', 'metadata-missing', 'system-site', 'startup-path', 'local-helper', 'reclaim', 'reclaim-changed',
 ])
 async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_path, change):
     from kestrel_sdk.resources import ResourceConflict
@@ -1668,7 +1680,8 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
     monkeypatch.delenv('KESTREL_FEATURE_TESTFEATURE_BIN', raising=False)
     runtime = replace(_idle_test_runtime(), service='test_pkg.service:main')
     feature = ProxyFeature(agent, runtime, client_factory=FakeIsolatedClient)
-    delegate = 'from test_dependency import VALUE\n\ndef main():\n    return VALUE\n'
+    delegate = ('from test_dependency import VALUE\nfrom local_helper import ADJUSTMENT\n'
+                '\ndef main():\n    return VALUE + ADJUSTMENT\n')
 
     async def provision():
         venv = feature._venv_path
@@ -1692,6 +1705,7 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
                 package_record = 'test_pkg/__init__.py,,\n'
             source.write_text('from .handler import main\n')
             source.with_name('handler.py').write_text(delegate)
+            (site_packages / 'local_helper.py').write_text('ADJUSTMENT = 0\n')
             dependency = site_packages / 'test_dependency-0.1.0.dist-info'
             dependency.mkdir()
             (site_packages / 'test_dependency.py').write_text('VALUE = 1\n')
@@ -1741,6 +1755,8 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
             (feature._venv_path / 'pyvenv.cfg').write_text('include-system-site-packages = true\n')
         elif change == 'startup-path':
             (site_packages / 'external.pth').write_text(f'{tmp_path / "external"}\n')
+        elif change == 'local-helper':
+            (site_packages / 'local_helper.py').write_text('ADJUSTMENT = 1\n')
         elif change == 'editable':
             (dependency / 'direct_url.json').write_text('{"url":"file:///editable", "dir_info":{"editable":true}}')
         elif change == 'malformed':

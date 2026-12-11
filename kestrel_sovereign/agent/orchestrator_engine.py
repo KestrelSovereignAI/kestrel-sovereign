@@ -2296,8 +2296,7 @@ class OrchestratorEngineMixin:
         from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
 
         require_selected_registration = _capture_tool_feature_registration(self, found_tool,
-            found_feature if found_feature is not None else self._feature_for_tool_owner(
-                self._tool_to_feature.get(tool_name)), tool_name=tool_name,
+            found_feature, tool_name=tool_name,
             from_catalog=found_feature is not None, catalog_resolver=current_named_tool,
             permission_key=direct_tool_feature_name)
 
@@ -3772,8 +3771,7 @@ class OrchestratorEngineMixin:
         from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
 
         require_selected_registration = _capture_tool_feature_registration(self, tool,
-            feature if feature is not None else self._feature_for_tool_owner(
-                self._tool_to_feature.get(tool_name)), tool_name=tool_name,
+            feature, tool_name=tool_name,
             from_catalog=feature is not None, catalog_resolver=resolve_selection,
             permission_key=hook_feature_name if feature is None and bound_tool is None else None)
 

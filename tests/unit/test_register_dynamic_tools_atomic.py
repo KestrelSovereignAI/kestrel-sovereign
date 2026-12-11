@@ -211,6 +211,8 @@ def test_standalone_mount_can_add_tools_after_a_feature_publishes_its_owner_key(
     assert not original.is_current
     assert agent._direct_tools[original.name] is original.tool
     assert agent._explored_features[later.tool_name].feature is None
+    later.enabled = False
+    added.require_current()
 
 
 def test_startup_promotion_pins_only_its_own_batch(agent):

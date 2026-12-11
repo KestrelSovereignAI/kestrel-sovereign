@@ -994,7 +994,7 @@ class ToolRegistryMixin:
                     self, name, owner, registration, tool,
                     permission_key,
                     validate_feature_registration=_capture_tool_feature_registration(
-                        self, tool, self._feature_for_tool_owner(owner), tool_name=name,
+                        self, tool, tool_name=name,
                         for_binding=True, permission_key=permission_key),
                     native_actions=actions, registration_id=registration_id,
                 ))
