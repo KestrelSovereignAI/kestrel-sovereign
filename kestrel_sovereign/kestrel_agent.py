@@ -7546,10 +7546,8 @@ class KestrelAgent(
         re-enable share this producer, and _unregister_feature_runtime removes
         the same provider registration.
         """
-        command_prefixes = {}
-        for tool in feature.get_tools():
-            if tool.schema.command_prefix:
-                command_prefixes[tool.schema.command_prefix] = tool.name
+        tools = feature.get_tools()
+        for tool in tools:
             logging.info(
                 f"Registered tool '{tool.name}' from feature '{feature.name}'"
             )
@@ -7560,7 +7558,7 @@ class KestrelAgent(
                 provider_id=feature.name,
                 skills=skills,
                 handler=feature,
-                command_prefixes=command_prefixes,
+                command_prefixes=KestrelAgent._feature_command_prefixes(tools),
             )
             logging.info(
                 "Registered task provider '%s' with %d native skills",
@@ -7570,6 +7568,23 @@ class KestrelAgent(
             # Wire task_manager into features that need it
             if hasattr(feature, 'set_task_manager'):
                 feature.set_task_manager(self.task_manager)
+
+    @staticmethod
+    def _feature_command_prefixes(tools) -> dict[str, str]:
+        return {
+            tool.schema.command_prefix: tool.name
+            for tool in tools
+            if tool.schema.command_prefix
+        }
+
+    def _prepare_feature_a2a_refresh(self, feature: "Feature") -> Callable[[], None] | None:
+        manager = getattr(self, "task_manager", None)
+        if manager is None:
+            return None
+        return manager._prepare_provider_refresh(
+            feature.name, feature, feature.get_agent_skills(),
+            self._feature_command_prefixes(feature.get_tools()),
+        )
 
     def _promote_startup_feature_tools(self) -> None:
         """Promote direct tools for features that opt into startup exposure.

@@ -159,8 +159,12 @@ def test_only_facade_stop_callers_select_cleanup_admission():
         if node.func.id != "_await_owned_facade_lifecycle_operation":
             continue
         operation = node.args[0]
-        assert isinstance(operation, ast.Call) and isinstance(operation.func, ast.Attribute)
-        method = operation.func.attr
+        assert isinstance(operation, ast.Call)
+        if isinstance(operation.func, ast.Attribute):
+            method = operation.func.attr
+        else:
+            assert isinstance(operation.func, ast.Name)
+            method = operation.func.id
         cleanup = next((keyword.value for keyword in node.keywords if keyword.arg == "cleanup"), None)
         if method == "stop":
             assert isinstance(cleanup, ast.Constant) and cleanup.value is True, (
@@ -168,7 +172,9 @@ def test_only_facade_stop_callers_select_cleanup_admission():
         else:
             assert cleanup is None, f"facade {method} at {node.lineno} bypassed Work"
         seen[method] = seen.get(method, 0) + 1
-    assert seen == {"stop": 4, "_call_exact_external_ingress_lifecycle": 2, "start": 1}
+    assert seen == {
+        "stop": 4, "_call_exact_external_ingress_lifecycle": 2, "restart_and_read_inventory": 1,
+    }
 
 
 def test_retirement_inventory_detects_removed_cleanup_admission_guards():

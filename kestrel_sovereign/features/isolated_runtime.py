@@ -1771,12 +1771,14 @@ class _TrafficGate:
     unrelated calls when no transition is taking place.
     """
 
-    def __init__(self, *, before_reset: Callable[[], None] | None = None) -> None:
+    def __init__(self, *, before_reset: Callable[[], None] | None = None,
+                 can_reopen: Callable[[], bool] | None = None) -> None:
         self._condition = asyncio.Condition()
         self._closed = False
         self._sealed = False
         self._active = 0
         self._before_reset = before_reset
+        self._can_reopen = can_reopen
 
     @property
     def closed(self) -> bool:
@@ -1852,7 +1854,7 @@ class _TrafficGate:
             # A terminal proxy may only be reset by an explicit successful
             # initialize.  Cleanup for a cancelled transition must never turn
             # a quarantine/shutdown into an accidental reopen.
-            if not self._sealed:
+            if not self._sealed and (self._can_reopen is None or self._can_reopen()):
                 self._closed = False
                 self._condition.notify_all()
 
@@ -1866,6 +1868,8 @@ class _TrafficGate:
             # condition and the stale initializer then reopens traffic.
             if self._before_reset is not None:
                 self._before_reset()
+            if self._can_reopen is not None and not self._can_reopen():
+                return
             self._sealed = False
             self._closed = False
             self._condition.notify_all()
@@ -7456,7 +7460,11 @@ class ProxyFeature(Feature):
             self._service_target = _validated_isolated_service_target(
                 self.runtime.service
             )
-        self._traffic_gate = _TrafficGate(before_reset=self._assert_child_start_allowed)
+        self._restart_inventory_pending = False
+        self._traffic_gate = _TrafficGate(
+            before_reset=self._assert_child_start_allowed,
+            can_reopen=lambda: not self._restart_inventory_pending,
+        )
         agent_attributes = getattr(agent, "__dict__", {})
         default_idle_timeout: float | None = (
             agent_attributes.get("isolated_runtime_idle_timeout_seconds")
@@ -9158,7 +9166,7 @@ class ProxyFeature(Feature):
             # Publish mounts only after event registration succeeds. Once they
             # are visible, a refresh may evict another owner's live binding.
             self._assert_child_start_allowed()
-            self._refresh_promoted_mounts(tools)
+            self._publish_tool_inventory(tools)
         except BaseException as exc:
             # A client whose event registration failed must not remain
             # reachable through host tools while its caller unwinds.  Shutdown
@@ -9193,16 +9201,27 @@ class ProxyFeature(Feature):
                 ) from exc
             raise
         self._published_catalog_context = catalog_context
+        self._restart_inventory_pending = False
         self._idle_retired = False
         self._idle_resume_event.set()
         # A replacement re-arms a monitor that ended in the prior generation.
         self._start_idle_monitor()
 
-    def _refresh_promoted_mounts(self, tools: List[AgentTool]) -> None:
+    def _publish_tool_inventory(self, tools: List[AgentTool]) -> None:
         from kestrel_sovereign.agent.tool_registry import ToolRegistryMixin
 
-        if isinstance(self.agent, ToolRegistryMixin):
-            self.agent._refresh_promoted_feature_tools(self, tools)
+        previous = self._tools
+        self._tools = tools
+        try:
+            prepare = getattr(type(self.agent), "_prepare_feature_a2a_refresh", None)
+            publish_skills = prepare(self.agent, self) if prepare is not None else None
+            if isinstance(self.agent, ToolRegistryMixin):
+                self.agent._refresh_promoted_feature_tools(self, tools)
+            if publish_skills is not None:
+                publish_skills()
+        except BaseException:
+            self._tools = previous
+            raise
 
     async def _read_client_tool_inventory(self, client) -> List[AgentTool]:
         advertised = await _maybe_await(client.list_tools())
@@ -9233,11 +9252,11 @@ class ProxyFeature(Feature):
                                             preserve_registered_channel: bool = False) -> None:
         if self._client is not client:
             raise RuntimeError("isolated feature client changed during inventory refresh")
-        self._refresh_promoted_mounts(tools)
+        self._publish_tool_inventory(tools)
         self._unregister_channel_bridge()
-        self._tools = tools
         self._published_catalog_context = context
         self._register_channel_bridge(preserve_registered=preserve_registered_channel)
+        self._restart_inventory_pending = False
         self._start_idle_monitor()
 
     async def _start_detached_client(
@@ -16007,7 +16026,6 @@ class ProxyFeature(Feature):
 
     async def _supervise(self) -> None:
         terminal_unwind = False
-        inventory_retry: tuple[Any, List[AgentTool]] | None = None
         try:
             backoff = 1.0
             while not self._stopping:
@@ -16029,11 +16047,7 @@ class ProxyFeature(Feature):
                 # then "restart" the freshly launched client.
                 gen = self._reload_gen
                 client = self._client
-                if inventory_retry is not None and (
-                    inventory_retry[0] is not client or inventory_retry[1] is not self._tools
-                ):
-                    inventory_retry = None
-                if inventory_retry is None:
+                if not self._restart_inventory_pending:
                     try:
                         if client is None:
                             raise RuntimeError(
@@ -16097,6 +16111,7 @@ class ProxyFeature(Feature):
                         # terminal before we wait for gate drain.  Normal
                         # reload/config transitions deliberately retain the
                         # drain-before-retire order above.
+                        self._restart_inventory_pending = True
                         await self._close_traffic_gate_admission()
                         client = self._client
                         if client is None:
@@ -16242,7 +16257,6 @@ class ProxyFeature(Feature):
                             self._publish_refreshed_client_inventory(
                                 client, tools, revision, preserve_registered_channel=True)
                             inventory_pending = False
-                            inventory_retry = None
                             require_execution_work(self.agent)
                             self._capture_process_identity(client)
                             self._last_cold_start_seconds = (
@@ -16283,12 +16297,8 @@ class ProxyFeature(Feature):
                                     self._latch_terminal_lifecycle()
                                     break
                                 # The next iteration stops and drains this exact
-                                # child under the existing recovery fences. A
-                                # successful health probe cannot validate its
-                                # unpublished inventory in the meantime.
-                                # A no-op config write can advance the reload
-                                # generation without publishing an inventory.
-                                inventory_retry = (client, self._tools)
+                                # child. Other lifecycle paths cannot open
+                                # traffic while the inventory remains pending.
                             backoff = min(backoff * 2, 30.0)
                     except asyncio.CancelledError:
                         # This must happen before the gate finalizer.  Without
@@ -16307,7 +16317,7 @@ class ProxyFeature(Feature):
                                 or self._terminal_lifecycle_latched
                             ):
                                 await self._seal_traffic_gate()
-                            elif inventory_retry is None:
+                            else:
                                 await self._reopen_traffic_gate()
         finally:
             # If the task is cancelled (e.g. agent shutdown cancelling tracked

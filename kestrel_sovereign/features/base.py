@@ -2697,8 +2697,9 @@ class Feature(_SdkFeature):
             elif tool.name in snapshots[0] or not confirm_selection:
                 registration = _capture_tool_feature_registration(host, tool, self, from_catalog=True,
                     catalog_snapshots=snapshots, confirm_catalog_selection=confirm_selection)
-            if registration is not None:
-                registrations[tool.name] = registration
+            if registration is None:
+                registration = _capture_tool_feature_registration(host, tool, self)
+            registrations[tool.name] = registration
         return registrations
 
     def _get_subagent_prompt(

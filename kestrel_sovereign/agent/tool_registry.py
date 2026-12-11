@@ -116,7 +116,7 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
 
         return require_stable_selection
     originals = tuple(originals)
-    if direct_selected and mounted_contract is None:
+    if tool is not None and (direct_selected or not from_catalog) and mounted_contract is None:
         mounted_contract = _tool_execution_contract(tool, concrete=True)
     require_catalog = (_capture_feature_catalog_tool(
         host, feature, tool, catalog_snapshots, catalog_resolver, confirm_catalog_selection)
@@ -129,9 +129,12 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
             host._direct_tools.get(direct_name) is not tool
             or host._tool_to_feature.get(direct_name) != direct_owner
             or host._explored_features.get(direct_owner) is not direct_batch
-            or _tool_execution_contract(tool, concrete=True) != mounted_contract
         ):
             raise ResourceConflict("Original direct tool registration changed")
+        if mounted_contract is not None and _tool_execution_contract(tool, concrete=True) != mounted_contract:
+            if direct_selected:
+                raise ResourceConflict("Original direct tool registration changed")
+            raise ResourceConflict("Original tool registration changed")
         if permission_key is not None and host._security_feature_name_for_tool(direct_name) != permission_key:
             raise ResourceConflict("Original direct tool permission key changed")
         for selected, registered, activation_token in originals:

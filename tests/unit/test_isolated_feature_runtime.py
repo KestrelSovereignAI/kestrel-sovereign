@@ -22743,16 +22743,18 @@ async def test_health_parent_cancellation_payload_wins_same_turn_as_child(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('scenario', [
-    'changed', 'previously-unverified', 'displaced-channel', 'inventory-retry', 'inventory-retry-config',
+    'changed', 'previously-unverified', 'displaced-channel', 'inventory-retry',
+    'inventory-retry-config', 'start-retry-config',
 ])
 async def test_health_restart_refreshes_tools_and_revision_before_reopening(monkeypatch, tmp_path, scenario):
     from kestrel_sdk.resources import ResourceConflict
     from tests.utils.async_waits import wait_until
 
     unstable = asyncio.Event()
-    failed_inventory = asyncio.Event()
+    failed_restart = asyncio.Event()
     stopped_generations = []
     retry_inventory = scenario in ('inventory-retry', 'inventory-retry-config')
+    retry_start = scenario == 'start-retry-config'
 
     class RestartClient(FakeIsolatedClient):
         starts = 0
@@ -22760,6 +22762,9 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
         async def start(self):
             self.starts += 1
             await super().start()
+            if retry_start and self.starts == 2:
+                failed_restart.set()
+                raise ConnectionError('One failed isolated start')
 
         async def health(self):
             if unstable.is_set():
@@ -22773,7 +22778,7 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
 
         async def list_tools(self):
             if retry_inventory and self.starts == 2:
-                failed_inventory.set()
+                failed_restart.set()
                 raise ConnectionError('One unavailable tool inventory')
             tools = await super().list_tools()
             if self.starts > 1:
@@ -22811,15 +22816,17 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
             channels.registry.register(owner)
         (site_packages / 'test_pkg.py').write_text('def main():\n    return 2\n')
         unstable.set()
-        if retry_inventory:
-            await asyncio.wait_for(failed_inventory.wait(), timeout=5)
+        if retry_inventory or retry_start:
+            await asyncio.wait_for(failed_restart.wait(), timeout=5)
             assert feature._traffic_gate.closed
-        if scenario == 'inventory-retry-config':
+        if scenario in ('inventory-retry-config', 'start-retry-config'):
             previous = feature._client
             generation = feature._reload_gen
             await feature.set_config(await feature.get_config())
             assert feature._client is previous
             assert feature._reload_gen > generation
+            assert feature._traffic_gate.closed
+            await feature._finalize_external_ingress_transition(None)
             assert feature._traffic_gate.closed
         await wait_until(lambda: feature._health_restart_count == 1 and not feature._traffic_gate.closed,
                          timeout=10, message='Health restart did not reopen traffic')
@@ -22831,7 +22838,7 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
             assert feature._published_catalog_context.service_revision != context.service_revision
         if scenario == 'displaced-channel':
             assert channels.registry.get('telegram') is owner
-        if retry_inventory:
+        if retry_inventory or retry_start:
             assert stopped_generations == [1, 2]
             assert feature._client.starts == 3
         with pytest.raises(ResourceConflict, match='Isolated tool registration changed'):
@@ -22839,6 +22846,68 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
         assert (await replacement.execute(message='current'))['success']
     finally:
         await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_health_restart_republishes_a2a_skill_and_command_inventory(
+    native_tool_effect_agent, monkeypatch, tmp_path,
+):
+    from kestrel_sovereign.a2a.scope import NativeRecipientScope
+    from tests.utils.async_waits import wait_until
+    from tests.utils.native_a2a import manager_for
+
+    unhealthy = asyncio.Event()
+
+    class ChangingClient(FakeIsolatedClient):
+        starts = 0
+
+        async def start(self):
+            self.starts += 1
+            await super().start()
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+        async def list_tools(self):
+            tools = await super().list_tools()
+            retained = {**tools[0], 'name': 'retained', 'command_prefix': '!retained'}
+            if self.starts > 1:
+                tools[0] = {**tools[0], 'name': 'fresh_ping', 'command_prefix': '!fresh'}
+            return [*tools, retained]
+
+    agent = await native_tool_effect_agent(did=_TEST_AGENT_DID)
+    manager = manager_for(agent.tool_effect_store.backend, NativeRecipientScope(agent.did), owns_backend=False)
+    await manager.initialize()
+    agent.task_manager = manager
+    agent._runtime_publication_ready.set()
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    monkeypatch.setenv('KESTREL_FEATURE_TESTFEATURE_BIN', _verified_test_service_bin(tmp_path))
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=ChangingClient)
+    agent.features[feature.name] = feature
+    try:
+        await feature.initialize()
+        agent._wire_feature_a2a(feature)
+        provider = manager._providers[feature.name]
+        assert manager.get_agent_for_skill('ping') == feature.name
+        assert manager.get_agent_for_command('!ping') == (feature.name, 'ping')
+        unhealthy.set()
+        await wait_until(lambda: feature._health_restart_count == 1 and not feature._traffic_gate.closed,
+                         timeout=6, message='Health restart did not publish the new inventory')
+
+        assert manager._providers[feature.name] is provider
+        assert manager.get_agent_for_skill('ping') is None
+        assert manager.get_agent_for_skill('fresh_ping') == feature.name
+        assert manager.get_agent_for_command('!ping') is None
+        assert manager.get_agent_for_command('!fresh') == (feature.name, 'fresh_ping')
+        assert {skill.id for skill in manager.get_provider_skills()[feature.name]} == {'fresh_ping', 'retained'}
+        assert set(manager.get_commands()) == {'!fresh', '!retained'}
+    finally:
+        await feature.shutdown()
+        agent.task_manager = None
+        await manager.close()
 
 
 @pytest.mark.asyncio

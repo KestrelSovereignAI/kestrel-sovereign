@@ -272,7 +272,7 @@ class TaskManager:
         self._subscribers: dict[str, list[asyncio.Queue]] = {}
 
         # Feature providers expose skills; they do not mint peer Agent Cards.
-        self._providers: dict[str, tuple[tuple[AgentSkill, ...], TaskHandler]] = {}
+        self._providers: dict[str, tuple[list[AgentSkill], TaskHandler]] = {}
 
         # Skill -> agent mapping for fast lookup
         self._skill_to_agent: dict[str, str] = {}
@@ -542,36 +542,79 @@ class TaskManager:
             raise ValueError("A task provider requires a concrete registration ID")
         if provider_id in self._providers:
             raise ValueError(f"Task provider is already registered: {provider_id}")
-        copied = []
+        copied, routes, prefixes = self._prepare_provider_projection(
+            provider_id, skills, command_prefixes,
+        )
+        self._providers[provider_id] = (copied, handler)
+        self._skill_to_agent.update(routes)
+        self._command_to_skill.update(prefixes)
+
+    def _prepare_provider_projection(
+        self,
+        provider_id: str,
+        skills: Sequence[AgentSkill],
+        command_prefixes: dict[str, str] | None,
+    ) -> tuple[list[AgentSkill], dict[str, str], dict[str, tuple[str, str]]]:
+        copied: list[AgentSkill] = []
+        skill_routes: dict[str, str] = {}
         for skill in skills:
             if not isinstance(skill, AgentSkill):
                 raise TypeError("Task providers require official A2A skills")
             validate_proto_required_fields(skill)
-            if skill.id in self._skill_to_agent or any(
-                item.id == skill.id for item in copied
-            ):
-                raise ValueError(f"Task skill is already registered: {skill.id}")
+            for route in (skill.id, f"{provider_id}.{skill.id}"):
+                if route in skill_routes or self._skill_to_agent.get(
+                    route, provider_id,
+                ) != provider_id:
+                    raise ValueError(f"Task skill is already registered: {route}")
+                skill_routes[route] = provider_id
             owned = AgentSkill()
             owned.CopyFrom(skill)
             copied.append(owned)
-        prefixes = dict(command_prefixes or {})
+        command_routes: dict[str, tuple[str, str]] = {}
         skill_ids = {item.id for item in copied}
-        for prefix, skill_id in prefixes.items():
-            if prefix in self._command_to_skill or skill_id not in skill_ids:
+        for prefix, skill_id in (command_prefixes or {}).items():
+            existing = self._command_to_skill.get(prefix)
+            if skill_id not in skill_ids or (existing and existing[0] != provider_id):
                 raise ValueError(f"Invalid or occupied task command: {prefix}")
-        self._providers[provider_id] = (tuple(copied), handler)
-        for skill in copied:
-            self._skill_to_agent[f"{provider_id}.{skill.id}"] = provider_id
-            self._skill_to_agent[skill.id] = provider_id
-        for prefix, skill_id in prefixes.items():
-            self._command_to_skill[prefix] = (provider_id, skill_id)
+            command_routes[prefix] = (provider_id, skill_id)
+        return copied, skill_routes, command_routes
+
+    def _prepare_provider_refresh(
+        self,
+        provider_id: str,
+        handler: TaskHandler,
+        skills: Sequence[AgentSkill],
+        command_prefixes: dict[str, str],
+    ) -> Callable[[], None] | None:
+        """Validate replacement metadata before its synchronous publication."""
+        registered = self._providers.get(provider_id)
+        if registered is None or registered[1] is not handler:
+            return None
+        copied, routes, prefixes = self._prepare_provider_projection(
+            provider_id, skills, command_prefixes,
+        )
+
+        def publish() -> None:
+            if self._providers.get(provider_id) is not registered:
+                raise RuntimeError("Task provider changed during inventory refresh")
+            self._remove_provider_routes(provider_id, registered[0])
+            # Existing admissions still own this provider registration. Each
+            # admission validates its selected skill separately.
+            registered[0][:] = copied
+            self._skill_to_agent.update(routes)
+            self._command_to_skill.update(prefixes)
+
+        return publish
 
     def unregister_provider(self, provider_id: str) -> None:
         """Retire a feature's skills and command routes together."""
         registered = self._providers.pop(provider_id, None)
         if registered is None:
             return
-        for skill in registered[0]:
+        self._remove_provider_routes(provider_id, registered[0])
+
+    def _remove_provider_routes(self, provider_id: str, skills: list[AgentSkill]) -> None:
+        for skill in skills:
             self._skill_to_agent.pop(f"{provider_id}.{skill.id}", None)
             self._skill_to_agent.pop(skill.id, None)
         for command, registration in list(self._command_to_skill.items()):

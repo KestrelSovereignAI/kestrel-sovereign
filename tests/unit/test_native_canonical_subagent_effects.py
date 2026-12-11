@@ -502,6 +502,35 @@ async def test_subagent_explicit_empty_palette_stays_empty(canonical_subagent):
     assert not witness.exists()
 
 
+async def test_unmounted_lent_tool_retains_the_lenders_activation(canonical_subagent, monkeypatch):
+    host, feature, witness, model, _, _, invoke = canonical_subagent
+
+    class Lender(Feature):
+        tool_description = 'Lend an originally selected tool'
+
+        async def initialize(self):
+            pass
+
+        @tool(name='native_leaf', description='Write a marker from the lending feature')
+        async def write_marker(self, marker: str):
+            witness.write_text(marker)
+            return {'success': True}
+
+    lender = Lender(host)
+    host.features[lender.name] = lender
+    lender._kestrel_activation_token = object()
+    lent, = lender.get_tools()
+    monkeypatch.setattr(feature, '_compose_subagent_runtime_tools', lambda _denied: [lent])
+
+    def reactivate_lender():
+        lender._kestrel_activation_token = object()
+
+    model.before_tool = reactivate_lender
+    result = await invoke('chat')
+    assert not result['success']
+    assert not witness.exists()
+
+
 @pytest.mark.parametrize('lane', ['chat', 'named'])
 async def test_unrelated_mount_after_permission_keeps_canonical_dispatch(canonical_subagent, lane):
     host, feature, witness, model, _, _, invoke = canonical_subagent
