@@ -2399,10 +2399,8 @@ async def check_model_discovery(agent) -> Dict[str, Any]:
     :func:`derive_overall_status`, so this reports ``degraded`` rather than
     taking the host to ``unhealthy`` for a catalog problem.
 
-    The outcome is read from the process-wide catalog snapshot, not from the
-    service that happened to run discovery (#3197): every agent on a host reads
-    the same catalog, so every agent reports the same failures for it, and the
-    next refresh by any of them replaces the reading for all.
+    The shared catalog snapshot supplies vendor outcomes (#3197). Routes
+    with account-specific catalogs report failures from this agent's service.
 
     A failing vendor whose every configured route is ``standby`` for this agent
     (see :func:`assess_llm_routes`) is reported under ``standby_failed_vendors``
@@ -2410,6 +2408,7 @@ async def check_model_discovery(agent) -> Dict[str, Any]:
     Each failure is reported as its status and exception class, never its
     recorded text, which is provider content.
     """
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
     from kestrel_sovereign.llm.model_cache import (
         DiscoveryStatus,
         get_shared_model_cache,
@@ -2428,7 +2427,12 @@ async def check_model_discovery(agent) -> Dict[str, Any]:
 
     snapshot = get_shared_model_cache().snapshot()
     failures = snapshot.discovery_failures if snapshot is not None else {}
-    if not failures:
+    scoped = getattr(llm_service, "route_discovery_failures", None)
+    failed_routes = {
+        route: {"status": "failed", "error": _discovery_failure_class(error)}
+        for route, error in scoped.items()
+    } if isinstance(scoped, dict) else {}
+    if not failures and not failed_routes:
         # A standing failure is never missing here: only a refresh retires
         # it, by requesting the vendor's catalog or by not covering the vendor.
         # Healthy is claimed only when some vendor's catalog request actually
@@ -2454,18 +2458,25 @@ async def check_model_discovery(agent) -> Dict[str, Any]:
 
     # Is the agent's own pinned vendor among the failures? That is the case
     # that silently unpins this agent on its next restart.
-    pinned_vendor = None
+    pinned_vendor = pinned_route = None
     try:
         if hasattr(llm_service, "get_model_preference"):
-            pinned_vendor = (llm_service.get_model_preference() or {}).get("vendor")
+            preference = llm_service.get_model_preference() or {}
+            pinned_vendor = preference.get("vendor")
+            if pinned_vendor and preference.get("route"):
+                pinned_route = f"{pinned_vendor}:{preference['route']}"
     except Exception as error:  # pragma: no cover - ordinary preference failures are optional
         if is_execution_control_error(error):
             raise
         pinned_vendor = None
 
+    pin_uses_scoped_catalog = pinned_route is not None and any(
+        provider.get("name") == pinned_route and isinstance(provider.get("adapter"), CodexAdapter)
+        for provider in getattr(llm_service, "providers", ())
+    )
+
     # A vendor no configured route of this agent selects cannot unpin it or
-    # serve it, so its catalog failure is reported, not counted (#3912). The
-    # pinned vendor is never standby: the selection names its routes.
+    # serve it, so its catalog failure is reported separately (#3912).
     try:
         routes = await assess_llm_routes(agent)
     except Exception as error:
@@ -2477,14 +2488,15 @@ async def check_model_discovery(agent) -> Dict[str, Any]:
     standby = routes.standby_vendors() if routes is not None else frozenset()
     standby_vendors = sorted(
         vendor for vendor in failures
-        if vendor in standby and vendor != pinned_vendor
+        if (vendor in standby and vendor != pinned_vendor)
+        or (vendor == pinned_vendor and pin_uses_scoped_catalog)
     )
     standby_failures = _discovery_failures_view(snapshot, standby_vendors)
     failures = {
         vendor: error for vendor, error in failures.items()
         if vendor not in standby_failures
     }
-    if not failures:
+    if not failures and not failed_routes:
         return {
             "name": "model_discovery",
             "status": "pass",
@@ -2505,6 +2517,7 @@ async def check_model_discovery(agent) -> Dict[str, Any]:
     vendors = sorted(failures)
     failed_vendors = _discovery_failures_view(snapshot, vendors)
     pinned_at_risk = pinned_vendor in failures if pinned_vendor else False
+    pinned_route_at_risk = pinned_route in failed_routes
 
     if pinned_at_risk:
         # Say what is true: the catalog needed to VALIDATE the pin is missing.
@@ -2519,19 +2532,24 @@ async def check_model_discovery(agent) -> Dict[str, Any]:
             f"against a live catalog while this persists "
             f"({failed_vendors[pinned_vendor]['error']})."
         )
-    else:
+    elif vendors:
         message = (
             f"Model discovery failed for {len(vendors)} vendor(s): "
             f"{', '.join(vendors)}. Pinned models for these vendors cannot be "
             f"validated. Check the vendor API credentials."
         )
+    else:
+        message = ""
+    if failed_routes:
+        listed = ", ".join(sorted(failed_routes))
+        message = f"{message} Model discovery failed for configured route(s): {listed}.".strip()
 
     return {
         "name": "model_discovery",
-        "status": "fail" if pinned_at_risk else "warn",
+        "status": "fail" if pinned_at_risk or pinned_route_at_risk else "warn",
         "message": message,
         "details": {
-            "catalog_version": snapshot.catalog_version,
+            "catalog_version": snapshot.catalog_version if snapshot is not None else None,
             "failed_vendors": failed_vendors,
             # The publication of this snapshot issued no request for these
             # vendors; the failure is the last one observed for each.
@@ -2542,6 +2560,7 @@ async def check_model_discovery(agent) -> Dict[str, Any]:
             "standby_failed_vendors": standby_failures,
             "pinned_vendor": pinned_vendor,
             "pinned_vendor_at_risk": pinned_at_risk,
+            **({"failed_routes": failed_routes, "pinned_route_at_risk": pinned_route_at_risk} if failed_routes else {}),
         },
         "duration_ms": _elapsed(start),
     }

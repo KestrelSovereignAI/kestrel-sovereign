@@ -260,6 +260,7 @@ from kestrel_sovereign.agent.constitution import (
     safe_mode_cognition_block,
 )
 from kestrel_sovereign.agent.context_manager import CONTEXT_HISTORY_LIMIT
+from kestrel_sovereign.agent.token_counter import get_token_counter
 from kestrel_sovereign.agent.custody import (
     FEATURE_OWNER,
     STANDALONE_HOLD_CONTEXT,
@@ -8674,7 +8675,11 @@ Expected Duration: {expected_duration}
             return system_prompt
 
         try:
-            ctx_counter = self.context_manager.counter
+            budget_model = getattr(context_result, "budget_model", None)
+            ctx_counter = (
+                get_token_counter(budget_model) if isinstance(budget_model, str)
+                else self.context_manager.counter
+            )
             features_tokens = ctx_counter.count(self._cached_features_prompt)
             # User prompt rendered as
             # ``user_prompt_template.format(context=dynamic_user_context,
@@ -9101,6 +9106,8 @@ Expected Duration: {expected_duration}
         # Resolve the exact schemas before planning so wrapper/tool accounting
         # and final pruning describe the same payload sent below.
         feature_tools = self._build_all_tools()
+        effective_model = model_override or await self.check_solvency()
+        force_local_only = not self.privacy_agent.privacy_config.allows_cloud_llm()
         context_result = await self.context_manager.build_context(
             query=user_input,
             constitution=constitution,
@@ -9114,6 +9121,8 @@ Expected Duration: {expected_duration}
             system_prompt_budget_bytes=system_prompt_budget_bytes,
             anchored_doctrine=anchored_doctrine,
             tools=feature_tools,
+            prepare_turn_model=not force_local_only,
+            model_override=effective_model,
             # Span attribution only (#2940): memory retrieval's answerability
             # judge issues its own LLM call, and this is the only place the
             # turn's session is in scope to name it. History filtering is
@@ -9238,11 +9247,6 @@ Expected Duration: {expected_duration}
             except Exception as e:
                 logging.warning(f"Failed to get extension system prompt prefix: {e}", exc_info=True)
 
-        # Determine model: user override > solvency check > default
-        effective_model = model_override
-        if not effective_model:
-            effective_model = await self.check_solvency()
-
         # ``feature_tools`` was snapshotted before context planning so the
         # plan and provider call cannot observe different registry states.
 
@@ -9311,6 +9315,9 @@ Expected Duration: {expected_duration}
             resolved_context = resolve_turn_invocation_context(
                 self.llm_service, invocation_context, session_id
             )
+            budgeted_plan_model = getattr(context_result, "budgeted_plan_model", None)
+            if isinstance(resolved_context, LLMInvocationContext) and isinstance(budgeted_plan_model, str):
+                resolved_context = _replace_dataclass(resolved_context, budgeted_plan_model=budgeted_plan_model)
             # #2674 finding 3: under an enforcing (fail-closed) POST_RESPONSE audit
             # the assistant prose is withheld pending the verdict, so the main
             # provider call's raw prompt/response must not land in durable llm_calls

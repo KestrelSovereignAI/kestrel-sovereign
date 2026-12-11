@@ -9,13 +9,16 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from kestrel_sovereign.llm.codex_app_server import (
-    MAX_CODEX_APP_SERVER_VERSION_EXCLUSIVE,
     MIN_CODEX_APP_SERVER_VERSION,
     CodexAppServerClient,
     CodexAppServerConnectionClosed,
     CodexAppServerError,
     CodexAppServerFrameTooLarge,
-    _CODEX_DISABLED_NATIVE_FEATURES,
+    CodexAppServerTransportError,
+    CodexChatGPTAccountRequired,
+    CodexProtocolRefusal,
+    _CODEX_INFERENCE_FEATURE_ALLOWLIST,
+    _parse_codex_features,
     _extract_safe_user_config_defaults,
     _parse_user_agent_version,
     _validated_codex_version,
@@ -38,9 +41,10 @@ class TestVersionGate:
 
     def test_prerelease_ranks_below_same_numeric_stable(self):
         assert _version_tuple("0.131.0-alpha.9") < _version_tuple("0.131.0")
+        assert _version_tuple("0.171.0-alpha.13.1") < _version_tuple(MIN_CODEX_APP_SERVER_VERSION)
 
     def test_alpha_still_clears_lower_floor(self):
-        assert _version_tuple("0.145.0-alpha.18") >= _version_tuple(
+        assert _version_tuple("0.171.0-alpha.13.2") >= _version_tuple(
             MIN_CODEX_APP_SERVER_VERSION
         )
 
@@ -51,17 +55,17 @@ class TestVersionGate:
 
     @pytest.mark.parametrize(
         "user_agent",
-        ["codex/0.144.9", "codex/0.146.0-alpha.1", "codex/0.146.0"],
+        ["codex/0.170.9", "codex/0.171.0-alpha.13.1"],
     )
-    def test_version_outside_reviewed_window_fails_closed(self, user_agent):
-        with pytest.raises(CodexAppServerError, match="reviewed security window"):
+    def test_version_below_verified_floor_fails_closed(self, user_agent):
+        with pytest.raises(CodexAppServerError, match="verified feature-flag floor"):
             _validated_codex_version(user_agent)
 
     def test_current_reviewed_build_is_accepted(self):
         assert _validated_codex_version(
-            "codex/0.145.0-alpha.18 (Mac OS; arm64)"
-        ) == "0.145.0-alpha.18"
-        assert MAX_CODEX_APP_SERVER_VERSION_EXCLUSIVE.startswith("0.146.")
+            "codex/0.171.0-alpha.13.2 (Mac OS; arm64)"
+        ) == "0.171.0-alpha.13.2"
+        assert _validated_codex_version("codex/0.172.0") == "0.172.0"
 
 
 class TestIsolatedConfigBoundary:
@@ -106,28 +110,180 @@ class TestBinaryResolution:
             with pytest.raises(CodexAppServerError, match="does not exist"):
                 resolve_codex_binary()
 
-    def test_chatgpt_bundle_preferred_over_legacy(self):
+    def test_env_override_directory_raises(self, tmp_path):
+        with patch.dict(os.environ, {"KESTREL_CODEX_APP_SERVER_BIN": str(tmp_path)}):
+            with pytest.raises(CodexAppServerError, match="not a file"):
+                resolve_codex_binary()
+
+    def test_chatgpt_embedded_binary_resolves(self):
         with patch.dict(os.environ, {}, clear=True), \
-             patch("kestrel_sovereign.llm.codex_app_server.Path.exists",
+             patch("kestrel_sovereign.llm.codex_app_server.Path.is_file",
                    autospec=True, side_effect=lambda self: True):
             assert resolve_codex_binary() == (
-                "/Applications/ChatGPT.app/Contents/Resources/codex"
+                "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
             )
 
-    def test_legacy_codex_bundle_still_resolves(self):
-        legacy = "/Applications/Codex.app/Contents/Resources/codex"
+    def test_legacy_paths_and_path_are_not_consulted(self):
         with patch.dict(os.environ, {}, clear=True), \
-             patch("kestrel_sovereign.llm.codex_app_server.Path.exists",
-                   autospec=True, side_effect=lambda self: str(self) == legacy):
-            assert resolve_codex_binary() == legacy
-
-    def test_raises_with_hint_when_unfound(self):
-        with patch.dict(os.environ, {}, clear=True), \
-             patch("kestrel_sovereign.llm.codex_app_server.Path.exists",
+             patch("kestrel_sovereign.llm.codex_app_server.Path.is_file",
                    return_value=False), \
-             patch("shutil.which", return_value=None):
-            with pytest.raises(CodexAppServerError, match="off PATH"):
+             patch("shutil.which", side_effect=AssertionError("PATH consulted")):
+            with pytest.raises(CodexAppServerError, match="codex-cli/bin/codex"):
                 resolve_codex_binary()
+
+
+class TestFeatureInventory:
+    def test_new_feature_is_in_disabled_set_by_default(self):
+        names = _parse_codex_features(
+            "reasoning_effort_override stable true\n"
+            "new_local_executor under development false\n"
+        )
+        assert "new_local_executor" in names.keys() - _CODEX_INFERENCE_FEATURE_ALLOWLIST.keys()
+
+    @pytest.mark.parametrize("output", ["", "broken line", "shell_tool stable true\nshell_tool stable false"])
+    def test_malformed_inventory_refused(self, output):
+        with pytest.raises(CodexAppServerError, match="features list"):
+            _parse_codex_features(output)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", ["stdout", "stderr"])
+    async def test_feature_inventory_bounds_both_streams(self, tmp_path, stream):
+        import asyncio
+
+        binary = tmp_path / "probe"
+        redirect = " 1>&2" if stream == "stderr" else ""
+        binary.write_text(f"#!/bin/sh\ndd if=/dev/zero bs=65536 count=32{redirect} 2>/dev/null\n")
+        binary.chmod(0o755)
+        client = CodexAppServerClient(binary=str(binary))
+        with pytest.raises(CodexAppServerError, match="output limit"):
+            await asyncio.wait_for(client._read_codex_features(), 4)
+
+    @pytest.mark.asyncio
+    async def test_feature_inventory_cancel_ignores_inherited_pipe_writers(self, tmp_path, monkeypatch):
+        import asyncio
+
+        marker = tmp_path / "started"
+        monkeypatch.setenv("KESTREL_FEATURE_PROBE_TEST_MARKER", str(marker))
+        binary = tmp_path / "probe"
+        binary.write_text(
+            '#!/bin/sh\n[ -z "$(ls -A "$CODEX_HOME")" ] || exit 1\n'
+            'sleep 3 &\n: > "$KESTREL_FEATURE_PROBE_TEST_MARKER"\nwait\n'
+        )
+        binary.chmod(0o755)
+        client = CodexAppServerClient(binary=str(binary))
+        task = asyncio.create_task(client._read_codex_features())
+        try:
+            async with asyncio.timeout(2):
+                while not marker.exists():
+                    await asyncio.sleep(0.01)
+            started = asyncio.get_running_loop().time()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert asyncio.get_running_loop().time() - started < 1
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    async def test_feature_inventory_timeout_is_retryable_transport_failure(self, tmp_path, monkeypatch):
+        binary = tmp_path / "probe"
+        binary.write_text("#!/bin/sh\nexec sleep 2\n")
+        binary.chmod(0o755)
+        monkeypatch.setattr(
+            "kestrel_sovereign.llm.codex_app_server._FEATURE_PROBE_TIMEOUT_SECONDS", 0.05,
+            raising=False,
+        )
+        client = CodexAppServerClient(binary=str(binary))
+        with pytest.raises(CodexAppServerTransportError, match="features list timed out"):
+            await client._read_codex_features()
+
+
+class TestPlanAccount:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("signed_in", [False, True])
+    async def test_auth_login_reports_ready_only_for_a_chatgpt_account(self, monkeypatch, capsys, signed_in):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from kestrel_sovereign.cli import _run_auth_login
+
+        async def ensure_started(client, **_kwargs):
+            if not signed_in and client._require_chatgpt_account:
+                raise CodexChatGPTAccountRequired("Sign in to Codex with ChatGPT and retry.")
+
+        close = AsyncMock()
+        monkeypatch.setattr("kestrel_sovereign.llm.codex_app_server.resolve_codex_binary", lambda: "/offline/codex")
+        monkeypatch.setattr(CodexAppServerClient, "ensure_started", ensure_started)
+        monkeypatch.setattr(CodexAppServerClient, "aclose", close)
+        status = await _run_auth_login(SimpleNamespace(route="openai:plan"))
+        captured = capsys.readouterr()
+        assert status == (0 if signed_in else 1)
+        assert ("login ready" in captured.out) is signed_in
+        assert ("Sign in to Codex with ChatGPT" in captured.err) is not signed_in
+        close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("account_type", [None, "apiKey", "chatgpt"])
+    async def test_adapter_client_requires_chatgpt_sign_in(self, monkeypatch, account_type):
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+        from kestrel_sovereign.llm.codex_app_server import CodexChatGPTAccountRequired
+
+        monkeypatch.setattr(
+            "kestrel_sovereign.llm.codex_app_server.resolve_codex_binary",
+            lambda: "/offline/codex",
+        )
+        client = CodexAdapter()._app_server()
+        calls = []
+
+        async def rpc(method, params, **_kwargs):
+            calls.append(method)
+            if method == "initialize":
+                return {"userAgent": f"codex/{MIN_CODEX_APP_SERVER_VERSION}"}
+            assert method == "account/read"
+            return {"account": {"type": account_type} if account_type else None}
+
+        monkeypatch.setattr(client, "_request_unguarded", rpc)
+        monkeypatch.setattr(client, "_load_chatgpt_login_params", lambda: None)
+        monkeypatch.setattr(client, "notify", lambda *_args: None)
+        if account_type == "chatgpt":
+            await client._handshake()
+        else:
+            with pytest.raises(CodexChatGPTAccountRequired, match="signed-in ChatGPT"):
+                await client._handshake()
+        assert calls == ["initialize", "account/read"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", [CodexChatGPTAccountRequired, CodexAppServerTransportError])
+    async def test_route_recovers_with_a_new_client_after_startup_failure(self, monkeypatch, failure):
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
+        monkeypatch.setattr(
+            "kestrel_sovereign.llm.codex_app_server.resolve_codex_binary",
+            lambda: "/offline/codex",
+        )
+        signed_in = False
+
+        async def spawn(_client):
+            pass
+
+        async def handshake(_client, **kwargs):
+            if not signed_in:
+                raise failure("account/read failed")
+
+        monkeypatch.setattr(CodexAppServerClient, "_spawn", spawn)
+        monkeypatch.setattr(CodexAppServerClient, "_handshake", handshake)
+        adapter = CodexAdapter()
+        first = adapter._app_server()
+        with pytest.raises(failure):
+            await first.ensure_started()
+        signed_in = True
+        replacement = adapter._app_server()
+        try:
+            assert replacement is not first
+            await replacement.ensure_started()
+        finally:
+            await adapter.aclose()
 
 
 class TestDispatchLogic:
@@ -344,6 +500,270 @@ class TestServerRequestHandlerRegistration:
         await c._handle_server_request(10, "item/tool/call", {})
         assert c._sent[0]["result"]["success"] is False
         assert "did not register" in c._sent[0]["result"]["contentItems"][0]["text"]
+
+    @pytest.mark.asyncio
+    async def test_unknown_server_request_refused_audited_and_fails_turn(self, monkeypatch):
+        import asyncio
+        c = self._client()
+        sink = asyncio.Queue()
+        c._turn_sinks["turn"] = sink
+        audited = []
+        async def record(method, params, *, reason="auto_default"):
+            audited.append((method, reason))
+        monkeypatch.setattr(c, "_record_default_decline", record)
+        await c._handle_server_request(31, "new/native/execute", {"threadId": "turn"})
+        assert c._sent[0]["error"]["code"] == -32601
+        assert audited == [("codex/unsupportedServerRequest", "unknown_server_request")]
+        assert isinstance(sink.get_nowait()["__bridge_error__"], CodexAppServerError)
+
+    @pytest.mark.asyncio
+    async def test_dormant_refusal_overflow_fences_all_further_retention(self, monkeypatch):
+        import asyncio
+
+        monkeypatch.setattr(
+            "kestrel_sovereign.llm.codex_app_server._MAX_DORMANT_PROTOCOL_REFUSALS", 1,
+        )
+        client = self._client()
+        pending = asyncio.get_running_loop().create_future()
+        client._pending[40] = pending
+        for thread in ("first", "overflow", "later"):
+            client._dispatch({"method": "item/started", "params": {
+                "threadId": thread, "item": {"type": "unknownTool"},
+            }})
+        with pytest.raises(CodexProtocolRefusal, match="dormant protocol-refusal limit"):
+            await pending
+        assert list(client._thread_protocol_refusals) == ["first"]
+
+    @pytest.mark.asyncio
+    async def test_protocol_retirement_lets_admitted_tool_callback_finish(self, monkeypatch):
+        import asyncio
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        monkeypatch.setattr("kestrel_sovereign.llm.codex_app_server._MAX_DORMANT_PROTOCOL_REFUSALS", 1)
+        client = self._client()
+        client._proc = SimpleNamespace(
+            stdout=SimpleNamespace(read=AsyncMock(return_value=b"")), wait=AsyncMock(return_value=0),
+        )
+        sink = client.open_turn_sink("active")
+        entered, release = asyncio.Event(), asyncio.Event()
+        finished = []
+
+        async def handle(params):
+            entered.set()
+            await release.wait()
+            finished.append(params["callId"])
+            return {"success": True}
+
+        async def frames():
+            for thread in ("first", "overflow"):
+                yield json.dumps({"method": "item/started", "params": {
+                    "threadId": thread, "item": {"type": "unknownTool"},
+                }}).encode()
+
+        client._iter_stdout_frames = frames
+        client.register_server_request_handler("item/tool/call", handle, thread_id="active")
+        client._dispatch({"id": 10, "method": "item/tool/call", "params": {"threadId": "active", "callId": "accepted"}})
+        await asyncio.wait_for(entered.wait(), 2)
+        reader = asyncio.create_task(client._read_loop())
+        try:
+            with pytest.raises(CodexProtocolRefusal, match="dormant protocol-refusal limit"):
+                await asyncio.wait_for(anext(client.iter_turn_events(sink, thread_id="active")), 2)
+            client._dispatch({"id": 11, "method": "item/tool/call", "params": {"threadId": "active", "callId": "too-late"}})
+            assert not reader.done()
+        finally:
+            release.set()
+            await asyncio.wait_for(reader, 2)
+        assert finished == ["accepted"]
+        assert client._sent == [{"id": 10, "result": {"success": True}}]
+        with pytest.raises(CodexProtocolRefusal, match="dormant protocol-refusal limit"):
+            await client.ensure_started()
+        await client.aclose()
+        assert client._proc is None
+
+    @pytest.mark.asyncio
+    async def test_protocol_refusal_drains_stdout_while_reaping_a_writing_process(self, monkeypatch):
+        import asyncio
+        import sys
+
+        monkeypatch.setattr("kestrel_sovereign.llm.codex_app_server._MAX_DORMANT_PROTOCOL_REFUSALS", 1)
+        script = """
+import json
+import sys
+for thread_id in ('first', 'overflow'):
+    print(json.dumps({'method': 'item/started', 'params': {
+        'threadId': thread_id, 'item': {'type': 'unreviewed'},
+    }}), flush=True)
+sys.stdout.buffer.write(b'x' * (512 * 1024))
+sys.stdout.buffer.flush()
+"""
+        process = await asyncio.create_subprocess_exec(sys.executable, "-c", script, stdout=asyncio.subprocess.PIPE)
+        client = self._client()
+        client._proc = process
+        reader = asyncio.create_task(client._read_loop())
+        try:
+            await asyncio.wait_for(asyncio.shield(reader), 4)
+        finally:
+            if process.returncode is None:
+                process.kill()
+            if not reader.done():
+                # Unblock teardown if the reader is still waiting on the
+                # filled pipe, including when this regression fails.
+                await process.stdout.read()
+                await asyncio.wait_for(reader, 4)
+        assert client._proc is None
+        assert process.returncode is not None
+
+    @pytest.mark.asyncio
+    async def test_unknown_request_is_latched_before_completion_and_audit(self, monkeypatch):
+        import asyncio
+
+        c = self._client()
+        sink = c.open_turn_sink("thread")
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def record(*args, **kwargs):
+            entered.set()
+            await release.wait()
+
+        monkeypatch.setattr(c, "_record_default_decline", record)
+        c._dispatch({"id": 31, "method": "unknown/native", "params": {"threadId": "thread"}})
+        c._dispatch({"method": "turn/completed", "params": {"threadId": "thread"}})
+        tasks = tuple(c._server_request_tasks)
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            with pytest.raises(CodexAppServerError, match="unsupported server method"):
+                await anext(c.iter_turn_events(sink, thread_id="thread"))
+        finally:
+            release.set()
+            await asyncio.gather(*tasks)
+        assert c._sent[0]["error"]["code"] == -32601
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("thread_id", ["new-thread", None])
+    async def test_unknown_request_fails_all_plausible_owners(self, thread_id):
+        import asyncio
+
+        c = self._client()
+        active = c.open_turn_sink("other-thread")
+        request = asyncio.create_task(c._request_unguarded("thread/start"))
+        await asyncio.sleep(0)
+        request_id = c._sent[0]["id"]
+        params = {"threadId": thread_id} if thread_id else {}
+        c._dispatch({"id": 31, "method": "unknown/startup", "params": params})
+        c._dispatch({"id": request_id, "result": {"thread": {"id": "new-thread"}}})
+        with pytest.raises(CodexAppServerError, match="unknown/startup"):
+            await asyncio.wait_for(request, 2)
+        await asyncio.gather(*tuple(c._server_request_tasks))
+        c._dispatch({"method": "turn/completed", "params": {"threadId": "other-thread"}})
+        events = c.iter_turn_events(active, thread_id="other-thread")
+        if thread_id is None:
+            with pytest.raises(CodexAppServerError, match="unknown/startup"):
+                await anext(events)
+        else:
+            assert [event["method"] async for event in events] == ["turn/completed"]
+        assert c._sent[-1]["error"]["code"] == -32601
+
+    @pytest.mark.asyncio
+    async def test_unscoped_refusal_fences_acknowledged_thread_before_its_sink(self):
+        import asyncio
+
+        c = self._client()
+        sibling = c.open_turn_sink("sibling")
+        proceed = asyncio.Event()
+
+        async def start():
+            await c._request_unguarded("thread/start")
+            await proceed.wait()
+            c.open_turn_sink("new-thread")
+            await c._request_unguarded("turn/start", {"threadId": "new-thread"}, timeout=0.01)
+
+        request = asyncio.create_task(start())
+        await asyncio.sleep(0)
+        c._dispatch({"id": c._sent[0]["id"], "result": {"thread": {"id": "new-thread"}}})
+        c._dispatch({"method": "item/started", "params": {"item": {"type": "unreviewed"}}})
+        proceed.set()
+
+        with pytest.raises(CodexAppServerError, match="unreviewed provider-native item"):
+            await request
+        with pytest.raises(CodexAppServerError, match="unreviewed provider-native item"):
+            await anext(c.iter_turn_events(sibling, thread_id="sibling"))
+        assert not any(message.get("method") == "turn/start" for message in c._sent)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("frame", ["request", "item/started", "item/completed", "turn/started", "turn/completed"])
+    async def test_protocol_refusal_fences_later_tool_callbacks(self, frame):
+        import asyncio
+
+        c = self._client()
+        c.open_turn_sink("thread")
+        entered, release = asyncio.Event(), asyncio.Event()
+        admitted = []
+
+        async def handle(params):
+            admitted.append(params["callId"])
+            entered.set()
+            await release.wait()
+            return {"success": True}
+
+        c.register_server_request_handler("item/tool/call", handle, thread_id="thread")
+        c._dispatch({"id": 100, "method": "item/tool/call", "params": {
+            "threadId": "thread", "callId": "accepted",
+        }})
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            c._dispatch({"id": 103, "method": "item/tool/call", "params": {
+                "threadId": "thread", "callId": "queued-before-refusal",
+            }})
+            if frame == "request":
+                c._dispatch({"id": 101, "method": "unknown/native", "params": {"threadId": "thread"}})
+                with pytest.raises(CodexAppServerError, match="unknown/native"):
+                    await c._request_unguarded("turn/start", {"threadId": "thread"})
+            elif frame.startswith("turn/"):
+                c._dispatch({"method": frame, "params": {
+                    "threadId": "thread", "turn": {"status": "completed", "items": [{"type": "unknownTool"}]},
+                }})
+            else:
+                c._dispatch({"method": frame, "params": {
+                    "threadId": "thread", "item": {"type": "unknownTool"},
+                }})
+            c._dispatch({"id": 102, "method": "item/tool/call", "params": {
+                "threadId": "thread", "callId": "after-refusal",
+            }})
+        finally:
+            release.set()
+            await asyncio.gather(*tuple(c._server_request_tasks))
+        assert admitted == ["accepted"]
+        replies = {message["id"]: message for message in c._sent}
+        assert replies[100]["result"]["success"] is True
+        assert replies[102]["result"]["success"] is False
+        assert replies[103]["result"]["success"] is False
+
+    @pytest.mark.asyncio
+    async def test_initial_turn_reply_fences_tools_and_retains_id_for_interruption(self):
+        import asyncio
+
+        c = self._client()
+        sink = c.open_turn_sink("thread")
+
+        async def handle(_params):
+            pytest.fail("app-server admitted a tool after an unsafe turn/start reply")
+
+        c.register_server_request_handler("item/tool/call", handle, thread_id="thread")
+        request = asyncio.create_task(c._request_unguarded("turn/start", {"threadId": "thread"}))
+        await asyncio.sleep(0)
+        request_id = c._sent[0]["id"]
+        result = {"turn": {"id": "original-turn", "items": [{"type": "unreviewed"}]}}
+        c._dispatch({"id": request_id, "result": result})
+        c._dispatch({"id": 102, "method": "item/tool/call", "params": {"threadId": "thread"}})
+        c._dispatch({"method": "turn/completed", "params": {"threadId": "thread"}})
+
+        assert await request == result
+        await asyncio.gather(*tuple(c._server_request_tasks))
+        with pytest.raises(CodexAppServerError, match="unreviewed provider-native item"):
+            await anext(c.iter_turn_events(sink, thread_id="thread"))
+        assert c._sent[-1]["result"]["success"] is False
 
     @pytest.mark.asyncio
     async def test_handler_exception_becomes_error_response(self):
@@ -732,6 +1152,9 @@ class TestInvoluntaryExitRecovery:
         c._pending = {}
         c._turn_sinks = {}
         c._stderr_tail = ["old stderr line"]
+        async def fake_features():
+            return {"shell_tool": "stable"}
+        monkeypatch.setattr(c, "_read_codex_features", fake_features)
 
         # Replace create_subprocess_exec with a stub so we don't shell
         # out — we only care that ``_spawn`` clears the prior error.
@@ -783,6 +1206,14 @@ class TestInvoluntaryExitRecovery:
 
         c = CodexAppServerClient(binary="unused-offline-codex")
         c._binary = "/usr/bin/true"
+        async def fake_features():
+            return {
+                "reasoning_effort_override": "stable",
+                "shell_tool": "stable",
+                "brand_new_tool": "under development",
+                "guardianv2.thread_context": "removed",
+            }
+        monkeypatch.setattr(c, "_read_codex_features", fake_features)
         c._closed_error = None
         c._pending = {}
         c._turn_sinks = {}
@@ -804,7 +1235,7 @@ class TestInvoluntaryExitRecovery:
         await c._spawn()
 
         args = list(captured["args"])
-        for feature in _CODEX_DISABLED_NATIVE_FEATURES:
+        for feature in ("shell_tool", "brand_new_tool"):
             positions = [
                 i for i, value in enumerate(args[:-1])
                 if value == "--disable" and args[i + 1] == feature
@@ -820,9 +1251,11 @@ class TestInvoluntaryExitRecovery:
         assert "mcp_servers" not in managed_config
         assert "[[hooks" not in managed_config
         assert 'web_search = "disabled"' in managed_config
-        assert "tools_view_image = false" in managed_config
-        for feature in _CODEX_DISABLED_NATIVE_FEATURES:
-            assert f"{feature} = false" in managed_config
+        assert "[agents]\nenabled = false" in managed_config
+        for feature in ("shell_tool", "brand_new_tool"):
+            assert f'"{feature}" = false' in managed_config
+        assert '"guardianv2.thread_context" = false' in managed_config
+        assert "guardianv2.thread_context" not in c._disabled_active_features
 
         if c._reader_task:
             c._reader_task.cancel()

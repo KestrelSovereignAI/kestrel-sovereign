@@ -46,7 +46,8 @@ import os
 import random
 import sys
 import tempfile
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -76,7 +77,9 @@ from kestrel_sovereign.tools.execution_outcome import _HostToolFailure
 from kestrel_sovereign._async_ownership import await_owned_task
 from kestrel_sovereign.execution_custody import (
     execution_terminal_error,
+    is_tool_execution_terminal_error,
     owned_execution_stream,
+    require_native_execution_admission,
 )
 
 from .completion_protocol import decode_tool_arguments
@@ -84,18 +87,23 @@ from .adapter import LLMAdapter, LLMResponse, ThinkingDelta, ToolCall
 from .call_progress import report_call_progress
 from .cancellation import CancelToken, await_or_cancelled, raise_if_cancelled
 from .codex_app_server import (
-    _CODEX_DISABLED_NATIVE_FEATURES,
     CodexAppServerClient,
     CodexAppServerError,
     CodexAppServerFrameTooLarge,
     CodexAppServerTransportError,
+    CodexNativeItemRefusal,
+    CodexProtocolRefusal,
+    codex_item_refusal,
+    codex_turn_items_refusal,
 )
 from .codex_reasoning import (
     normalize_codex_reasoning_effort,
-    resolve_codex_reasoning_capability,
+    read_codex_model_list,
+    reasoning_capability_from_models,
 )
 from .continuation_store import ContinuationStore, InMemoryContinuationStore
 from .gpt5_overlay import prepend_gpt5_overlay
+from .generation_gate import UnfinishedAfterInlineToolsError
 from .model_metadata import ModelInfo
 from .output_ceiling import attach_stop_reason
 
@@ -117,6 +125,14 @@ ToolExecutor = Callable[
     [str, Dict[str, Any]],
     Awaitable[Tuple[Dict[str, Any], Any]],
 ]
+
+
+@dataclass(frozen=True)
+class _CodexModelCatalog:
+    """One model/list response with its normalized model metadata."""
+
+    rows: List[Dict[str, Any]]
+    models: List[Dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -632,8 +648,7 @@ def _usage_from(tu: dict) -> Dict[str, Optional[int]]:
 # ``orchestrator_engine._stream_with_tools`` line "Calling {tc.name}...").
 _TOOL_ITEM_TYPES = frozenset({
     "dynamicToolCall", "mcpToolCall", "functionCall", "function_call",
-    "toolCall", "customToolCall",
-    "commandExecution", "fileChange", "webSearch",
+    "toolCall", "customToolCall", "commandExecution", "fileChange", "webSearch",
 })
 
 # These item types resolve to an inline kestrel tool-call (via the
@@ -644,14 +659,6 @@ _KESTREL_DISPATCHED_TOOL_ITEM_TYPES = frozenset({
     "dynamicToolCall", "mcpToolCall", "functionCall", "function_call",
     "toolCall", "customToolCall",
 })
-
-# Any one of these means the process/thread controls below drifted and Codex
-# regained a provider-native tool path. Fail the turn loudly instead of
-# rendering an unaudited side effect as ordinary activity (#1965).
-_FORBIDDEN_CODEX_NATIVE_TOOL_ITEM_TYPES = frozenset({
-    "commandExecution", "fileChange", "webSearch",
-})
-
 
 # Codex thread/start sandbox + approval profile (#1965).
 # Constants so the same values feed both the params block AND the
@@ -1001,8 +1008,12 @@ async def _acquire_thread_turn_lock(lock: asyncio.Lock, cancel_token: Optional[C
 class CodexAdapter(LLMAdapter):
     """OpenAI ChatGPT-subscription adapter backed by the codex app-server."""
 
-    def __init__(self, continuation_store: Optional[ContinuationStore] = None):
+    def __init__(
+        self, continuation_store: Optional[ContinuationStore] = None,
+        *, selection_hints: tuple[str, ...] = (),
+    ):
         self.name = "openai_plan"
+        self._selection_hints = selection_hints
         # Accepted for API stability; the app-server owns continuity via
         # server-side threads, so it is not used for replay anymore.
         self._continuation_store: ContinuationStore = (
@@ -1010,6 +1021,14 @@ class CodexAdapter(LLMAdapter):
             else InMemoryContinuationStore()
         )
         self._client: Optional[CodexAppServerClient] = None
+        self._model_catalog: List[Dict[str, Any]] = []
+        self._live_model_rows: List[Dict[str, Any]] = []
+        self._model_catalog_loaded = False
+        self._model_catalog_invalidated = False
+        self._model_catalog_published_at = 0.0
+        self.model_catalog_failure: Optional[str] = None
+        self._configured_codex_model: Optional[str] = None
+        self._codex_config_known = False
         # session_id → (thread_id, fingerprint). The fingerprint guards
         # against silently reusing a thread whose initial config (model,
         # system prompt, tool set) no longer matches what the caller is
@@ -1018,6 +1037,7 @@ class CodexAdapter(LLMAdapter):
         # history for that session, same posture as OpenClaw's
         # ``dynamicToolsFingerprint`` reset).
         self._session_threads: Dict[str, Tuple[str, str]] = {}
+        self._thread_models: Dict[str, str] = {}
         # #1844: codex's TRUE server-side thread occupancy, keyed by
         # session_id. On openai:plan Kestrel sends only the incremental
         # turn while codex accumulates the full thread server-side, so the
@@ -1354,7 +1374,11 @@ class CodexAdapter(LLMAdapter):
             isinstance(self._client, CodexAppServerClient)
             and self._client.replaceable_after_failed_startup
         ):
-            self._client = CodexAppServerClient()
+            if self._client is not None:
+                self._model_catalog_invalidated = True
+                self._configured_codex_model = None
+                self._codex_config_known = False
+            self._client = CodexAppServerClient(require_chatgpt_account=True)
             if hasattr(self._client, "attach_audit_agent"):
                 self._client.attach_audit_agent(self._agent_for_audit)
         return self._client
@@ -1367,20 +1391,8 @@ class CodexAdapter(LLMAdapter):
             return None
         return model
 
-    async def _resolve_codex_turn_settings(
-        self,
-        app: CodexAppServerClient,
-        model: str,
-    ) -> _CodexTurnSettings:
-        """Freeze the effective model, cwd, and effort for one turn.
-
-        The app-server must already be started so ``config/read`` and
-        ``model/list`` describe the same running process that will receive the
-        turn. ``_effective_model_param`` is deliberately called exactly once:
-        its disk-backed serveability cache can refresh while ``model/list`` is
-        in flight, but a single turn may never switch models at the later RPC.
-        """
-        cwd = self._resolve_thread_cwd()
+    async def _read_effective_codex_config(self, app: CodexAppServerClient, cwd: str) -> dict:
+        self._codex_config_known = False
         config_snapshot = await app.request(
             "config/read",
             {"cwd": cwd, "includeLayers": False},
@@ -1399,6 +1411,22 @@ class CodexAdapter(LLMAdapter):
                 "codex config/read returned a non-object config; update the "
                 "Codex app/CLI before starting a turn."
             )
+        configured_model = effective_config.get("model")
+        if configured_model is not None and not isinstance(configured_model, str):
+            raise CodexAppServerError("Codex config model must be a string.")
+        self._configured_codex_model = configured_model
+        self._codex_config_known = True
+        return effective_config
+
+    async def _resolve_codex_turn_settings(
+        self,
+        app: CodexAppServerClient,
+        model: str,
+        catalog: Optional[_CodexModelCatalog] = None,
+    ) -> _CodexTurnSettings:
+        """Freeze effective settings using this turn's own live catalog."""
+        cwd = self._resolve_thread_cwd()
+        effective_config = await self._read_effective_codex_config(app, cwd)
         features = effective_config.get("features") or {}
         if not isinstance(features, dict):
             raise CodexAppServerError(
@@ -1406,8 +1434,8 @@ class CodexAdapter(LLMAdapter):
                 "refusing to start without a verifiable native-tool boundary."
             )
         enabled_native = sorted(
-            feature for feature in _CODEX_DISABLED_NATIVE_FEATURES
-            if features.get(feature) is True
+            feature for feature in getattr(app, "_disabled_active_features", ())
+            if features.get(feature) is not False
         )
         ambient_execution = sorted(
             key for key in ("hooks", "mcp_servers", "notify")
@@ -1418,28 +1446,38 @@ class CodexAdapter(LLMAdapter):
             ambient_execution.append(f"web_search={web_search}")
         if effective_config.get("tools_view_image") is True:
             ambient_execution.append("tools_view_image")
+        agents_config = effective_config.get("agents")
+        if isinstance(agents_config, dict) and agents_config.get("enabled") is True:
+            ambient_execution.append("agents.enabled")
         if enabled_native or ambient_execution:
             unsafe = enabled_native + ambient_execution
             raise CodexAppServerError(
-                "Codex native-tool isolation was overridden by effective "
+                "Codex native-tool isolation is not disabled in effective "
                 f"configuration ({', '.join(unsafe)}); refusing openai:plan "
                 "because host actions must use Kestrel dynamic tools."
             )
         configured_model = effective_config.get("model")
-        if configured_model is not None and not isinstance(configured_model, str):
-            raise CodexAppServerError(
-                "Codex config model must be a string before starting a turn."
-            )
-
-        model_param = self._effective_model_param(model)
-        selected_model = model_param or configured_model
+        model_param = (
+            self._effective_model_param(model, catalog) or self._codex_hinted_model(catalog)
+        )
+        if model_param is None and configured_model:
+            try:
+                self._effective_model_param(configured_model, catalog)
+            except CodexAppServerError as exc:
+                raise CodexAppServerError(
+                    f"Configured Codex model {configured_model!r} is absent from this account's "
+                    "live openai:plan catalog. Update the Codex model configuration or pin "
+                    "an available openai:plan model."
+                ) from exc
+        selected_model = model_param or configured_model or self._codex_default_model(catalog)
         configured_effort = effective_config.get("model_reasoning_effort")
         reasoning_effort: Optional[str] = None
         if configured_effort is not None:
-            capability = await resolve_codex_reasoning_capability(
-                app,
+            if catalog is None and not self._model_catalog_loaded:
+                catalog = await self._refresh_codex_models(app)
+            capability = reasoning_capability_from_models(
+                catalog.rows if catalog is not None else self._live_model_rows,
                 selected_model,
-                self._read_codex_models_cache,
             )
             reasoning_effort = normalize_codex_reasoning_effort(
                 configured_effort,
@@ -1454,6 +1492,12 @@ class CodexAdapter(LLMAdapter):
             reasoning_effort=reasoning_effort,
             cwd=cwd,
         )
+
+    @staticmethod
+    async def _validate_codex_item_type(app: CodexAppServerClient, item: dict) -> None:
+        refusal = codex_item_refusal(item)
+        if refusal is not None:
+            raise refusal
 
     @staticmethod
     def _thread_fingerprint(
@@ -1556,8 +1600,7 @@ class CodexAdapter(LLMAdapter):
                     session_id, cached_fp, fingerprint,
                 )
                 # Cached thread no longer matches; drop it.
-                self._session_threads.pop(session_id, None)
-                self._forget_thread_usage(session_id)
+                self.reset_thread(session_id)
             # cwd is already resolved (and locked into the fingerprint)
             # at the top of _ensure_thread — reuse it so the value sent
             # to thread/start matches the value in the fingerprint
@@ -1582,38 +1625,19 @@ class CodexAdapter(LLMAdapter):
                 # Native elevation must never be accepted. Authorized host
                 # actions are Kestrel dynamic tools and use Kestrel's own
                 # policy/approval/audit pipeline instead.
-                "approval_policy": _CODEX_APPROVAL_POLICY,
+                "approvalPolicy": _CODEX_APPROVAL_POLICY,
                 "cwd": cwd,
                 "experimentalRawEvents": True,
                 "persistExtendedHistory": True,
-                # Matches kestrel-claw's CODEX_CODE_MODE_DISABLED_THREAD_CONFIG
-                # — kestrel uses dynamicTools for its own dispatch, not
-                # codex's native code-mode bridge. Without this field,
-                # codex 0.131+ enters session_loop on turn/start and never
-                # makes the upstream Responses API call (hangs indefinitely
-                # at thread-lifecycle.ts:599).
+                # Repeat the process's complete feature denial in the thread
+                # configuration so per-thread overrides cannot revive tools.
                 "config": {
-                    "features.code_mode": False,
-                    "features.code_mode_only": False,
-                    "features.shell_tool": False,
-                    "features.unified_exec": False,
-                    "features.shell_snapshot": False,
-                    "features.computer_use": False,
-                    "features.browser_use": False,
-                    "features.browser_use_external": False,
-                    "features.browser_use_full_cdp_access": False,
-                    "features.in_app_browser": False,
-                    "features.apps": False,
-                    "features.plugins": False,
-                    "features.remote_plugin": False,
-                    "features.hooks": False,
-                    "features.multi_agent": False,
-                    "features.code_mode_host": False,
-                    "features.skill_mcp_dependency_install": False,
-                    "features.tool_suggest": False,
-                    "features.workspace_dependencies": False,
+                    **{
+                        f"features.{feature}": False
+                        for feature in getattr(app, "_disabled_native_features", ())
+                    },
                     "web_search": "disabled",
-                    "tools_view_image": False,
+                    "agents.enabled": False,
                 },
             }
             # #1844 Stage 2: optionally raise codex's own auto-compaction
@@ -1656,6 +1680,20 @@ class CodexAdapter(LLMAdapter):
             if dynamic_tools:
                 params["dynamicTools"] = dynamic_tools
             result = await app.request("thread/start", params, timeout=60)
+            if not isinstance(result, dict) or result.get("approvalPolicy") != _CODEX_APPROVAL_POLICY:
+                raise CodexAppServerError(
+                    "Codex thread/start did not apply approvalPolicy=never; "
+                    f"reported {result.get('approvalPolicy') if isinstance(result, dict) else result!r}"
+                )
+            sandbox = result.get("sandbox")
+            if (
+                not isinstance(sandbox, dict)
+                or sandbox.get("type") != "readOnly"
+                or sandbox.get("networkAccess") is not False
+            ):
+                raise CodexAppServerError(
+                    f"Codex thread/start did not apply the read-only sandbox: {sandbox!r}"
+                )
             thread_id = (result or {}).get("thread", {}).get("id")
             if not thread_id:
                 raise CodexAppServerError(
@@ -1672,7 +1710,12 @@ class CodexAdapter(LLMAdapter):
             # ContextManager elastic budget track ground truth instead
             # of an empirical static guess that goes stale every time
             # OpenAI tunes the subscription tier.
-            self._record_discovered_route_cap_from_thread_start(m, result)
+            acknowledged_model = result.get("model")
+            if isinstance(acknowledged_model, str) and acknowledged_model:
+                self._thread_models[thread_id] = acknowledged_model
+            self._record_discovered_route_cap_from_thread_start(
+                m or self._thread_models.get(thread_id), result,
+            )
             if session_id:
                 self._session_threads[session_id] = (thread_id, fingerprint)
                 # Fresh thread → no accumulated server-side history yet; drop
@@ -1907,10 +1950,11 @@ class CodexAdapter(LLMAdapter):
         """
         if not session_id:
             return False
-        had = session_id in self._session_threads
-        self._session_threads.pop(session_id, None)
+        thread = self._session_threads.pop(session_id, None)
+        if thread is not None:
+            self._thread_models.pop(thread[0], None)
         self._forget_thread_usage(session_id)
-        return had
+        return thread is not None
 
     def get_thread_occupancy(
         self, session_id: Optional[str],
@@ -2825,24 +2869,20 @@ class CodexAdapter(LLMAdapter):
         tool_executor: Optional[ToolExecutor],
         cancel_token: Optional[CancelToken] = None,
         keep_trailing_system: bool = False,
+        eager_images: Optional[list[Union[str, bytes]]] = None,
+        require_images: bool = False,
     ) -> AsyncIterator[dict]:
         """Drive one turn; yield normalized events:
 
         ``{"text": str}`` | ``{"thinking": str}`` |
         ``{"tool_call": ToolCall}`` | ``{"final": (text, [ToolCall], usage)}``
         """
+        if eager_images:
+            await require_native_execution_admission(self)
         app = self._app_server()
         raise_if_cancelled(cancel_token)
-        await app.ensure_started()
-        instructions, input_messages, turn_developer_instructions = (
-            _extract_instructions_and_input(
-                messages, keep_trailing_system=keep_trailing_system,
-            )
-        )
-        # Nothing in the LLM pipeline calls contribute_system_prompt for
-        # us — the adapter owns it (regresses the GPT-5 <persona_latch>
-        # overlay otherwise).
-        instructions = self.contribute_system_prompt(model, instructions)
+        catalog = await self._load_live_codex_models(app, cancel_token)
+        raise_if_cancelled(cancel_token)
         # Sanctioned subscription model + tools requires a hook-enforcing
         # executor (the app-server runs an inline tool loop). Without
         # one, the model would request tools and we'd have no safe way
@@ -2870,7 +2910,46 @@ class CodexAdapter(LLMAdapter):
                 "use openai:api or thread an executor through "
                 "generate_with_messages / stream_with_tool_detection."
             )
-        turn_settings = await self._resolve_codex_turn_settings(app, model)
+        try:
+            turn_settings = await self._resolve_codex_turn_settings(app, model, catalog)
+            self._publish_codex_models(catalog)
+        except (Exception, asyncio.CancelledError):
+            self.invalidate_model_catalog()
+            raise
+        if eager_images:
+            selected = turn_settings.selected_model
+            if not selected:
+                raise CodexAppServerError("No live openai:plan model could be resolved for this image turn.")
+            # Send the same model whose catalog entry authorizes the image.
+            turn_settings = replace(turn_settings, model=selected)
+            supports_images = any(
+                (row.get("model") or row.get("id")) == selected
+                and isinstance(row.get("inputModalities"), list)
+                and "image" in row["inputModalities"]
+                for row in catalog.rows
+            )
+            if supports_images:
+                messages = self.attach_images_to_last_user_message(messages, eager_images)
+            elif require_images:
+                raise CodexAppServerError("selected route cannot transport this visual observation")
+            else:
+                logger.warning(
+                    "Eager vision: openai:plan/%s is not vision-capable; skipped %d image attachment(s)",
+                    selected, len(eager_images),
+                )
+        instructions, input_messages, turn_developer_instructions = (
+            _extract_instructions_and_input(
+                messages, keep_trailing_system=keep_trailing_system,
+            )
+        )
+        instructions = self.contribute_system_prompt(
+            turn_settings.selected_model or model, instructions,
+        )
+        if turn_developer_instructions and not turn_settings.selected_model:
+            raise CodexAppServerError(
+                "Codex cannot deliver inline operator instructions without a live model identifier."
+            )
+        raise_if_cancelled(cancel_token)
         thread_id, fresh = await self._ensure_thread(
             app,
             session_id,
@@ -3017,16 +3096,13 @@ class CodexAdapter(LLMAdapter):
             # preset (applied only when ``developer_instructions`` is null).
             # Mirrors kestrel-claw's ``collaborationMode`` turn param, whose
             # ``settings`` codex validates as ``{model, reasoning_effort,
-            # developer_instructions}`` — ``model`` is required, so we can
-            # only ride this channel when the turn has a concrete serveable
-            # model (``auto`` → subscription default carries no slug we can
-            # name). Without one, the signal stays the user-visible fallback
-            # notice the producer already prepared.
-            if turn_developer_instructions and m_for_turn:
+            # developer_instructions}``. Use the frozen selection, including
+            # the live catalog default when the route is configured as auto.
+            if turn_developer_instructions:
                 turn_params["collaborationMode"] = {
                     "mode": "default",
                     "settings": {
-                        "model": m_for_turn,
+                        "model": turn_settings.selected_model,
                         # collaborationMode takes precedence over top-level
                         # ``effort`` when present, so it must carry the same
                         # normalized value rather than restoring the ambient
@@ -3035,26 +3111,23 @@ class CodexAdapter(LLMAdapter):
                         "developer_instructions": turn_developer_instructions,
                     },
                 }
-            elif turn_developer_instructions:
-                # Defensive: the producer gates inline delivery on
-                # ``_model_supports_inline_system`` (concrete serveable model)
-                # before peeling the trailing system turn, so this branch
-                # should be unreachable. Log loudly rather than silently drop
-                # trusted operator context if the gate is ever bypassed.
-                logger.warning(
-                    "codex: operator signal peeled for inline delivery but the "
-                    "turn has no nameable model for collaborationMode.settings; "
-                    "signal not delivered this turn (model=%r).", model,
-                )
             from kestrel_sovereign.execution_custody import require_execution_work
             require_execution_work()
             async with callback_scope.wait():
                 turn_start_response = await app.request("turn/start", turn_params, timeout=60)
+            if isinstance(turn_start_response, dict):
+                refusal = codex_turn_items_refusal(turn_start_response.get("turn"))
+                if refusal is not None:
+                    raise refusal
 
             text_parts: List[str] = []
             final_text: Optional[str] = None
             # The ``turn/completed`` status: the turn's stop reason (#3552).
             turn_status: Optional[str] = None
+            answered_model = (
+                turn_settings.model or self._thread_models.get(thread_id)
+                or turn_settings.selected_model
+            )
             tool_calls: List[ToolCall] = []
             usage: Dict[str, Optional[int]] = {}
             seen_tool_ids: set = set()
@@ -3148,13 +3221,7 @@ class CodexAdapter(LLMAdapter):
                         item = p.get("item") or {}
                         itype = item.get("type") or ""
                         iid = item.get("id") or item.get("callId") or ""
-                        if itype in _FORBIDDEN_CODEX_NATIVE_TOOL_ITEM_TYPES:
-                            raise CodexAppServerError(
-                                "Codex emitted forbidden provider-native tool "
-                                f"{itype!r}; aborting openai:plan because the "
-                                "action did not enter Kestrel's security/audit "
-                                "dispatcher."
-                            )
+                        await self._validate_codex_item_type(app, item)
                         # Only dedupe when the protocol gives us an id;
                         # falling back to ``""`` would collapse every
                         # id-less item into one dedupe slot and silently
@@ -3194,13 +3261,7 @@ class CodexAdapter(LLMAdapter):
                         item = p.get("item") or {}
                         itype = item.get("type")
                         iid = item.get("id") or item.get("callId") or ""
-                        if itype in _FORBIDDEN_CODEX_NATIVE_TOOL_ITEM_TYPES:
-                            raise CodexAppServerError(
-                                "Codex completed forbidden provider-native tool "
-                                f"{itype!r}; failing openai:plan because the "
-                                "action bypassed Kestrel's security/audit "
-                                "dispatcher."
-                            )
+                        await self._validate_codex_item_type(app, item)
                         if itype == "agentMessage":
                             final_text = item.get("text") or final_text
                         elif itype in _TOOL_ITEM_TYPES:
@@ -3287,7 +3348,13 @@ class CodexAdapter(LLMAdapter):
                         usage = _usage_from(
                             p.get("tokenUsage") or p.get("token_usage") or {}
                         )
+                    elif method == "model/rerouted":
+                        if isinstance(p.get("toModel"), str) and p["toModel"]:
+                            answered_model = p["toModel"]
                     elif method == "turn/failed":
+                        refusal = codex_turn_items_refusal(p.get("turn"))
+                        if refusal is not None:
+                            raise refusal
                         err = p.get("error") or p.get("turn", {}).get("error") or {}
                         raise CodexAppServerError(
                             f"codex turn failed: "
@@ -3319,6 +3386,9 @@ class CodexAdapter(LLMAdapter):
                                 f"codex turn failed: {msg or 'unknown'}"
                             )
                     elif method == "turn/completed":
+                        refusal = codex_turn_items_refusal(p.get("turn"))
+                        if refusal is not None:
+                            raise refusal
                         # Terminal event. If the turn entered failed state
                         # (upstream rejection that didn't already raise via
                         # the ``error`` branch), surface it as an exception
@@ -3346,6 +3416,7 @@ class CodexAdapter(LLMAdapter):
                 # How the turn ended (``completed``, ``interrupted``), recorded
                 # on the response as its stop reason (#3552).
                 "stop_reason": turn_status,
+                "model": answered_model,
                 # The orchestrator reads this via getattr(response,
                 # "executed_tool_calls", None) and produces standard
                 # chat-history breadcrumbs from it.
@@ -3394,11 +3465,13 @@ class CodexAdapter(LLMAdapter):
             # Host control also ends consumption before provider completion.
             # Retire its unfinished thread without revoking unrelated turns.
             if session_id and not turn_ended and (
-                    isinstance(error, (asyncio.CancelledError, GeneratorExit)) or is_host_control_error(error)):
+                    isinstance(error, (asyncio.CancelledError, GeneratorExit, CodexProtocolRefusal))
+                    or is_host_control_error(error)):
                 self.reset_thread(session_id)
             raise
         finally:
             unwind_error = sys.exception()
+            refusal = unwind_error if isinstance(unwind_error, CodexProtocolRefusal) else None
             callback_scope.close()
             inline_terminal_errors.extend(_cleanup_app_server_data_images(
                 temp_image_paths, retirement_owner=image_retirement_owner,
@@ -3436,6 +3509,24 @@ class CodexAdapter(LLMAdapter):
                             inline_terminal_errors.append(outcome.cancellation)
                             if pending_cleanup_cancellation is None:
                                 pending_cleanup_cancellation = outcome.cancellation
+                # A failed turn/start may never have consumed the reader's
+                # refusal notification. Recover the latch before closing the
+                # sink, once all accepted tool effects have settled.
+                if refusal is None and not turn_ended and isinstance(app, CodexAppServerClient):
+                    refusal = app.turn_protocol_refusal(thread_id)
+                failed_start_after_tool = (
+                    turn_start_response is None and bool(executed_log)
+                    and isinstance(unwind_error, CodexAppServerError)
+                    and not is_tool_execution_terminal_error(unwind_error)
+                )
+                if session_id and not turn_ended and (refusal is not None or failed_start_after_tool):
+                    self.reset_thread(session_id)
+                if refusal is not None:
+                    if isinstance(refusal, CodexNativeItemRefusal):
+                        try:
+                            await refusal.audit(app)
+                        except BaseException as audit_error:
+                            inline_terminal_errors.append(audit_error)
                 if pending_cleanup_cancellation is not None and executed_log:
                     checkpoint = getattr(
                         tool_executor,
@@ -3460,7 +3551,10 @@ class CodexAdapter(LLMAdapter):
                                 True,
                             )
                 from kestrel_sovereign.tools.effect_journal import tool_input_suspension
-                if not turn_ended and tool_input_suspension(unwind_error) is not None:
+                if not turn_ended and (
+                    tool_input_suspension(unwind_error) is not None
+                    or refusal is not None
+                ):
                     # Original callbacks have physically settled and admission
                     # is closed. Stop remote inference through its native RPC,
                     # without cancelling a still-running governed tool owner.
@@ -3469,7 +3563,7 @@ class CodexAdapter(LLMAdapter):
                     turn_id = started_turn.get('id') if isinstance(started_turn, dict) else None
                     if not isinstance(turn_id, str) or not turn_id.strip():
                         inline_terminal_errors.append(CodexAppServerError(
-                            'Codex input suspension has no original turn id for interruption'))
+                            'Codex has no original turn id for interruption'))
                     else:
                         from kestrel_sovereign._async_ownership import await_owned_operation
                         interrupted = await await_owned_operation(
@@ -3488,11 +3582,25 @@ class CodexAdapter(LLMAdapter):
                 try:
                     app.close_turn_sink(thread_id)
                 finally:
+                    if not session_id:
+                        self._thread_models.pop(thread_id, None)
                     lock.release()
+            failure = refusal or unwind_error
+            if failure is not None and executed_log and (refusal is not None or failed_start_after_tool):
+                # Capture after joining the original callback owners. A tool
+                # that was already running at refusal can finish during cleanup.
+                unfinished = UnfinishedAfterInlineToolsError(
+                    "openai:plan", failure, executed_tool_calls=executed_log,
+                )
+                unfinished.__cause__ = failure
+                failure = unfinished
             terminal_error = execution_terminal_error(
-                unwind_error, *inline_terminal_errors,
+                failure, unwind_error if refusal is not None and refusal is not unwind_error else None,
+                *inline_terminal_errors,
                 pending_cleanup_cancellation, checkpoint_error,
-                retain_originals=True, isolate_control_originals=True,
+                retain_originals=True,
+                prefer_cancellation=isinstance(unwind_error, asyncio.CancelledError),
+                isolate_control_originals=True,
             )
             if terminal_error is not None:
                 raise terminal_error
@@ -3506,6 +3614,8 @@ class CodexAdapter(LLMAdapter):
         tool_executor: Optional[ToolExecutor],
         cancel_token: Optional[CancelToken] = None,
         keep_trailing_system: bool = False,
+        eager_images: Optional[list[Union[str, bytes]]] = None,
+        require_images: bool = False,
     ) -> AsyncIterator[dict]:
         """One-shot retry around :meth:`_run_turn` for the narrow case
         of a transient codex/ChatGPT-Plus idle stall.
@@ -3546,6 +3656,9 @@ class CodexAdapter(LLMAdapter):
         """
         from kestrel_sovereign.execution_custody import require_execution_work
         require_execution_work()
+        image_options = (
+            {"eager_images": eager_images, "require_images": require_images} if eager_images else {}
+        )
         if tools:
             # See docstring: tool-bearing turns are outside the safe
             # retry envelope today. Delegate straight through.
@@ -3559,6 +3672,7 @@ class CodexAdapter(LLMAdapter):
                 model, messages, tools, session_id, tool_executor,
                 cancel_token=cancel_token,
                 keep_trailing_system=keep_trailing_system,
+                **image_options,
             )) as _owned_forwarder_3397:
                 async for ev in _owned_forwarder_3397:
                     yield ev
@@ -3573,6 +3687,7 @@ class CodexAdapter(LLMAdapter):
                     model, messages, None, session_id, None,
                     cancel_token=cancel_token,
                     keep_trailing_system=keep_trailing_system,
+                    **image_options,
                 )) as _owned_forwarder_3410:
                     async for ev in _owned_forwarder_3410:
                         events_yielded += 1
@@ -3604,8 +3719,7 @@ class CodexAdapter(LLMAdapter):
                 # empty-string id (treated as sessionless upstream)
                 # doesn't trigger a spurious pop attempt.
                 if session_id:
-                    self._session_threads.pop(session_id, None)
-                    self._forget_thread_usage(session_id)
+                    self.reset_thread(session_id)
                 wait_s = _codex_retry_wait_seconds()
                 logger.warning(
                     "codex idle-timeout under cap with zero events; "
@@ -3647,16 +3761,23 @@ class CodexAdapter(LLMAdapter):
         tool_executor = kwargs.get("tool_executor")
         cancel_token = kwargs.get("cancel_token")
         keep_trailing_system = bool(kwargs.get("keep_trailing_system"))
+        eager_images = kwargs.get("eager_images")
+        image_options = (
+            {"eager_images": eager_images, "require_images": bool(kwargs.get("require_images"))}
+            if eager_images else {}
+        )
         content: Optional[str] = None
         tool_calls: Optional[List[ToolCall]] = None
         usage: Dict[str, Optional[int]] = {}
         executed: List[Dict[str, Any]] = []
         pre_tool_prose: Optional[str] = None
         stop_reason: Optional[str] = None
+        answered_model: Optional[str] = None
         async with owned_execution_stream(self, self._run_turn_with_retry(
             model, messages, tools, session_id, tool_executor,
             cancel_token=cancel_token,
             keep_trailing_system=keep_trailing_system,
+            **image_options,
         )) as _owned_forwarder_3492:
             async for ev in _owned_forwarder_3492:
                 # Every turn event is the app-server still answering (#3552).
@@ -3666,6 +3787,7 @@ class CodexAdapter(LLMAdapter):
                     executed = ev.get("executed") or []
                     pre_tool_prose = ev.get("pre_tool_prose")
                     stop_reason = ev.get("stop_reason")
+                    answered_model = ev.get("model")
         resp = attach_stop_reason(LLMResponse(
             content=content,
             tool_calls=tool_calls,
@@ -3674,6 +3796,7 @@ class CodexAdapter(LLMAdapter):
             total_tokens=usage.get("total_tokens"),
             cache_read_input_tokens=usage.get("cache_read_input_tokens"),
         ), stop_reason)
+        resp.model = answered_model
         # Attach inline-executed tool record as a runtime attribute. The
         # SDK ``LLMResponse`` dataclass is not frozen, so this is a
         # legal (if currently undocumented) extension. A follow-up SDK
@@ -3723,6 +3846,7 @@ class CodexAdapter(LLMAdapter):
         tool_executor = kwargs.get("tool_executor")
         cancel_token = kwargs.get("cancel_token")
         keep_trailing_system = bool(kwargs.get("keep_trailing_system"))
+        eager_images = kwargs.get("eager_images")
         idx = 0
         # This is the canonical usage-bearing stream for both tool and plain
         # callers.  The retry helper already bypasses retries when ``tools`` is
@@ -3732,6 +3856,7 @@ class CodexAdapter(LLMAdapter):
             model, messages, tools, session_id, tool_executor,
             cancel_token=cancel_token,
             keep_trailing_system=keep_trailing_system,
+            **({"eager_images": eager_images} if eager_images else {}),
         )) as _owned_forwarder_3570:
             async for ev in _owned_forwarder_3570:
                 if "text" in ev:
@@ -3752,34 +3877,52 @@ class CodexAdapter(LLMAdapter):
                         total_tokens=usage.get("total_tokens"),
                         cache_read_input_tokens=usage.get("cache_read_input_tokens"),
                     ), ev.get("stop_reason"))
+                    resp.model = ev.get("model")
                     executed = ev.get("executed") or []
                     if executed:
                         resp.executed_tool_calls = executed
                     yield resp
 
     async def list_models(self, client: Any = None) -> List[ModelInfo]:
-        """Discover the codex (ChatGPT app-server) serveable model catalog.
+        """Discover this account's current serveable models from app-server."""
+        app = self._app_server()
+        catalog = await self._load_live_codex_models(app)
+        try:
+            await self._read_effective_codex_config(app, self._resolve_thread_cwd())
+            self._publish_codex_models(catalog)
+        except (Exception, asyncio.CancelledError):
+            self._model_catalog_invalidated = True
+            raise
+        return self._visible_codex_models(catalog)
 
-        Codex fetches the account's serveable models from chatgpt.com and
-        caches them at ``<CODEX_HOME>/models_cache.json`` where the
-        kestrel-managed ``CODEX_HOME = ~/.kestrel/codex-home`` (mirrors
-        ``codex_app_server._spawn``). That file is the source of truth for
-        what a ChatGPT-account Codex session can actually run — a *subset*
-        of the full OpenAI API catalog. The plan route MUST resolve
-        ``auto`` against this subset, not ``openai:api``'s full catalog,
-        or it picks models codex rejects (e.g. ``gpt-5.5-pro``).
+    def current_catalog_models(self, *, max_age: Optional[float] = None) -> Optional[list[ModelInfo]]:
+        """Project the same verified snapshot used by explicit plan pins."""
+        membership = self.live_model_membership()
+        if membership is None:
+            return None
+        if max_age is not None and time.monotonic() - self._model_catalog_published_at >= max_age:
+            return []
+        return self._visible_codex_models() if membership else []
 
-        Returns one :class:`ModelInfo` per ``visibility == "list"`` model
-        (user-selectable); ``"hide"`` models are codex-internal and skipped.
-        No model ids are hardcoded — everything comes from the cache. If the
-        cache is missing/unreadable/empty we return ``[]`` (callers tolerate
-        empty; the route then stays ``auto`` and codex uses its own default,
-        which is still serveable).
-        """
+    def invalidate_model_catalog(self) -> None:
+        """Discard the use of a snapshot whose discovery failed admission."""
+        self._model_catalog_invalidated = True
+
+    async def _load_live_codex_models(
+        self, app: CodexAppServerClient, cancel_token: Optional[CancelToken] = None,
+    ) -> _CodexModelCatalog:
+        try:
+            await app.ensure_started()
+            return await await_or_cancelled(self._read_codex_models(app), cancel_token)
+        except (Exception, asyncio.CancelledError):
+            self._model_catalog_invalidated = True
+            raise
+
+    def _visible_codex_models(self, catalog: Optional[_CodexModelCatalog] = None) -> List[ModelInfo]:
         from .model_metadata import ModelCategory
 
         out: List[ModelInfo] = []
-        for entry in self._read_codex_models_cache():
+        for entry in catalog.models if catalog is not None else self._read_codex_models_cache():
             if not isinstance(entry, dict):
                 continue
             if entry.get("visibility") != "list":
@@ -3799,47 +3942,52 @@ class CodexAdapter(LLMAdapter):
                 supports_tools=True,
                 supports_streaming=True,
             ))
-        logger.debug("codex: discovered %d list-visible models from cache", len(out))
         return out
 
-    @staticmethod
-    def _codex_home() -> Path:
-        """Resolve the kestrel-managed CODEX_HOME (mirrors ``_spawn``)."""
-        env_home = os.environ.get("CODEX_HOME", "").strip()
-        managed_home = Path.home() / ".kestrel" / "codex-home"
-        # Prefer the env override only when it points at the managed dir;
-        # otherwise the managed home is authoritative for the plan route.
-        if env_home and Path(env_home) == managed_home:
-            return Path(env_home)
-        return managed_home
+    async def _refresh_codex_models(self, app: CodexAppServerClient) -> _CodexModelCatalog:
+        catalog = await self._read_codex_models(app)
+        self._publish_codex_models(catalog)
+        return catalog
+
+    async def _read_codex_models(self, app: CodexAppServerClient) -> _CodexModelCatalog:
+        rows = await read_codex_model_list(app)
+        if not rows:
+            raise CodexAppServerError("model/list returned no models for openai:plan")
+        catalog: List[Dict[str, Any]] = []
+        for row in rows:
+            slug = row.get("model") or row.get("id")
+            if not isinstance(slug, str) or not slug:
+                raise CodexAppServerError("model/list returned a model without an id")
+            catalog.append({
+                "slug": slug,
+                "display_name": row.get("displayName") or slug,
+                "visibility": "hide" if row.get("hidden") else "list",
+                "priority": row.get("priority"),
+            })
+        return _CodexModelCatalog(rows=rows, models=catalog)
+
+    def _publish_codex_models(self, catalog: _CodexModelCatalog) -> None:
+        from .model_cache import get_shared_model_cache
+
+        get_shared_model_cache().snapshot()
+        self._model_catalog = catalog.models
+        self._live_model_rows = catalog.rows
+        self._model_catalog_loaded = True
+        self._model_catalog_invalidated = False
+        self._model_catalog_published_at = time.monotonic()
+        self.model_catalog_failure = None
 
     def _read_codex_models_cache(self) -> List[Dict[str, Any]]:
-        """Raw ``models`` list from ``<CODEX_HOME>/models_cache.json``.
-
-        Codex fetches the account's serveable models from chatgpt.com and
-        caches them here. Returns ``[]`` on any missing/unreadable cache —
-        callers treat empty as "can't validate / use codex default". No model
-        ids are hardcoded; everything is account-sourced.
-        """
-        cache_path = self._codex_home() / "models_cache.json"
-        try:
-            data = json.loads(cache_path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            logger.debug("codex: models_cache.json not found at %s", cache_path)
-            return []
-        except (OSError, ValueError) as e:
-            logger.info("codex: could not read models_cache.json (%s): %s", cache_path, e)
-            return []
-        models = (data or {}).get("models") or []
-        return models if isinstance(models, list) else []
+        """Current process's model snapshot (legacy accessor for callers)."""
+        return self._model_catalog
 
     def _codex_serveable_slugs(self) -> set:
         """Every model slug the account's codex can run (any visibility).
 
         The 400 "model is not supported" rejection fires for slugs ABSENT from
         this set (e.g. ``gpt-5.5-pro``), so serveability is membership here —
-        including ``visibility=="hide"`` codex-internal models. Empty set when
-        the cache is unavailable (cannot validate).
+        including ``visibility=="hide"`` codex-internal models. Empty set before
+        the live catalog has loaded.
         """
         return {
             e["slug"]
@@ -3847,31 +3995,66 @@ class CodexAdapter(LLMAdapter):
             if isinstance(e, dict) and e.get("slug")
         }
 
-    def _effective_model_param(self, model: Optional[str]) -> Optional[str]:
+    def _effective_model_param(
+        self, model: Optional[str], catalog: Optional[_CodexModelCatalog] = None,
+    ) -> Optional[str]:
         """Final guard before a model reaches codex (the choke-point).
 
-        Drops ``auto``/``default`` (``_model_param``) AND any model the
-        account's codex cannot serve to ``None`` so the app-server uses its own
-        serveable subscription default instead of 400-ing. Whatever upstream
-        discovery/mandate resolution picked, codex never receives an
-        unserveable model. Logs loudly when it overrides (no silent vendor
-        swap — the operator sees why their pin was dropped). If the cache is
-        unavailable (empty set) we cannot validate, so we pass the model
-        through and let the app-server's error surface.
+        Refuse an explicit model absent from the running process's catalog.
         """
         m = self._model_param(model)
         if m is None:
             return None
-        serveable = self._codex_serveable_slugs()
-        if serveable and m not in serveable:
-            logger.warning(
-                "codex: model %r is not in this account's serveable set %s; "
-                "sending no model so codex uses its subscription default. Pin a "
-                "listed model under [llm.vendors.openai.routes.plan] to override.",
-                m, sorted(serveable),
+        serveable = (
+            {entry["slug"] for entry in catalog.models} if catalog is not None
+            else self._codex_serveable_slugs()
+        )
+        if (catalog is not None or self._model_catalog_loaded) and m not in serveable:
+            raise CodexAppServerError(
+                f"codex model {m!r} is not in this account's live openai:plan "
+                f"catalog {sorted(serveable)}; refusing a silent model change."
             )
-            return None
         return m
+
+    def _codex_default_model(self, catalog: Optional[_CodexModelCatalog] = None) -> Optional[str]:
+        for row in catalog.rows if catalog is not None else self._live_model_rows:
+            if row.get("isDefault") is True:
+                slug = row.get("model") or row.get("id")
+                if isinstance(slug, str) and slug:
+                    return slug
+        return None
+
+    def _codex_hinted_model(self, catalog: Optional[_CodexModelCatalog] = None) -> Optional[str]:
+        if not self._selection_hints:
+            return None
+        from .model_selection import _match_model_selection_hint
+
+        match = _match_model_selection_hint(
+            self._visible_codex_models(catalog), self._selection_hints,
+        )
+        return match.id if match else None
+
+    def current_auto_model(self) -> Optional[str]:
+        """Best available model identity for synchronous context budgeting."""
+        membership = self.live_model_membership()
+        if not membership:
+            return None
+        hinted = self._codex_hinted_model()
+        if hinted:
+            return hinted
+        if not self._codex_config_known:
+            return None
+        if self._configured_codex_model:
+            return self._configured_codex_model if self._configured_codex_model in membership else None
+        return self._codex_default_model()
+
+    def live_model_membership(self) -> Optional[set[str]]:
+        """Return verified membership, empty if invalidated and None before discovery."""
+        if self._model_catalog_invalidated or (
+            isinstance(self._client, CodexAppServerClient) and not self._client._initialized
+        ):
+            return set()
+        return self._codex_serveable_slugs() if self._model_catalog_loaded else None
 
     def _model_supports_inline_system(self, model: Optional[str]) -> bool:
         """Whether an inline operator signal can ride this turn's model.
@@ -3879,15 +4062,20 @@ class CodexAdapter(LLMAdapter):
         Inline delivery uses the per-turn
         ``collaborationMode.settings.developer_instructions`` channel, and
         codex validates ``settings`` with a required ``model`` field. An
-        ``auto``/``default`` route — or a model this account's codex cannot
-        serve — carries no nameable slug to put there, so those turns must
-        fall back to the user-visible ``<operator_notice>``. The operator-
+        ``auto``/``default`` route uses the current catalog's default if known.
+        Turns with no nameable model use the user-visible notice. The operator-
         signal producer consults this (``supports_inline_system_for_next_route``)
         to decide delivery *before* peeling the trailing system turn, so a
         signal is never silently dropped. Mirrors the Anthropic adapter's
         model-gated ``_model_supports_inline_system``.
         """
-        return self._effective_model_param(model) is not None
+        try:
+            return (
+                self._effective_model_param(model) or self._codex_hinted_model()
+                or self._codex_default_model()
+            ) is not None
+        except CodexAppServerError:
+            return False
 
     def contribute_system_prompt(
         self, model_id: str, base: Optional[str]

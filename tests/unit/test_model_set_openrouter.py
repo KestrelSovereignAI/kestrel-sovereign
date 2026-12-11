@@ -9,13 +9,14 @@ import logging
 from types import SimpleNamespace
 
 import pytest
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 from kestrel_sdk.tools.result import ToolResultStatus
 from kestrel_sovereign.features.model.feature import ModelAgent
 from kestrel_sovereign.logging_config import content_log_summary
 from kestrel_sovereign.llm.model_cache import get_shared_model_cache
 from kestrel_sovereign.llm.model_metadata import ModelInfo
+from kestrel_sovereign.llm.service import LLMService
 
 
 class TestModelSetOpenRouter:
@@ -31,6 +32,7 @@ class TestModelSetOpenRouter:
     async def _feature(self) -> tuple[ModelAgent, MagicMock]:
         llm_service = MagicMock()
         llm_service.get_model_preference.return_value = {"model": "auto"}
+        llm_service.prepare_plan_pin = AsyncMock()
         agent = SimpleNamespace(llm_service=llm_service, features={})
         feature = ModelAgent(agent)
         await feature.initialize()
@@ -40,6 +42,88 @@ class TestModelSetOpenRouter:
         marker = "MODEL_CHANGED:"
         assert marker in message
         return json.loads(message.split(marker, 1)[1])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("selector, routes, requested_route", [
+        ("openai:plan", ["api", "plan"], "plan"),
+        ("openai", ["plan"], None),
+        ("openai", ["api", "plan"], None),
+    ])
+    async def test_model_set_warms_only_the_requested_plan_route(self, selector, routes, requested_route):
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+        from kestrel_sovereign.llm.openai_adapter import OpenAIAdapter
+
+        feature, llm_service = await self._feature()
+        providers = {
+            "plan": {"name": "openai:plan", "vendor": "openai", "route": "plan", "adapter": CodexAdapter()},
+            "api": {"name": "openai:api", "vendor": "openai", "route": "api", "adapter": OpenAIAdapter(),
+                    "model": "gpt-6.2-sol"},
+        }
+        llm_service.providers = [providers[route] for route in routes]
+        llm_service.prepare_plan_pin = LLMService.prepare_plan_pin.__get__(llm_service)
+        llm_service._filter_providers_by_selector = LLMService._filter_providers_by_selector
+        llm_service.discover_models_for_route = AsyncMock(return_value=[
+            ModelInfo(id="gpt-6.2-sol", provider="openai", display_name="GPT-6.2 Sol"),
+        ])
+        result = await feature.set_model(selector, "gpt-6.2-sol")
+        assert result.status is ToolResultStatus.OK
+        checks = []
+        if requested_route or routes == ["plan"]:
+            llm_service.discover_models_for_route.assert_awaited_once_with("openai", "plan")
+            checks.append(call("gpt-6.2-sol", "openai", "plan", validate=False))
+        else:
+            llm_service.discover_models_for_route.assert_not_awaited()
+        checks.append(call("gpt-6.2-sol", "openai", requested_route))
+        assert llm_service.resolve_model_preference.call_args_list == checks
+        llm_service.set_model_preference.assert_called_once_with("gpt-6.2-sol", "openai", requested_route)
+        llm_service.discover_all_models.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_refused_plan_switch_does_not_start_discovery(self):
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
+        feature, llm_service = await self._feature()
+        llm_service.providers = [{"name": "openai:plan", "vendor": "openai", "adapter": CodexAdapter()}]
+        llm_service.prepare_plan_pin = LLMService.prepare_plan_pin.__get__(llm_service)
+        llm_service._filter_providers_by_selector = LLMService._filter_providers_by_selector
+        llm_service.resolve_model_preference.side_effect = ValueError("plan route denied")
+        llm_service.discover_models_for_route = AsyncMock()
+
+        result = await feature.set_model("openai:plan", "gpt-6.2-sol")
+
+        assert result.status is ToolResultStatus.ERROR
+        llm_service.resolve_model_preference.assert_called_once_with(
+            "gpt-6.2-sol", "openai", "plan", validate=False,
+        )
+        llm_service.discover_models_for_route.assert_not_awaited()
+        llm_service.set_model_preference.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_bare_plan_switch_rechecks_live_membership(self):
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+        from tests.utils.process_local_llm_service import process_local_service
+
+        adapter = CodexAdapter()
+        service = process_local_service([{
+            "name": "openai:plan", "vendor": "openai", "route": "plan", "model": "auto", "adapter": adapter,
+        }])
+        service._route_catalogs = {"openai:plan": [
+            ModelInfo(id="retired-model", provider="openai", display_name="Retired Model"),
+        ]}
+
+        async def refresh(_vendor, _route):
+            adapter.invalidate_model_catalog()
+            return []
+
+        service.discover_models_for_route = AsyncMock(side_effect=refresh)
+        feature = ModelAgent(SimpleNamespace(llm_service=service, features={}))
+        await feature.initialize()
+
+        result = await feature.set_model("retired-model")
+
+        assert result.status is ToolResultStatus.ERROR
+        assert not service.get_model_preference()
+        service.discover_models_for_route.assert_awaited_once_with("openai", "plan")
 
     @pytest.mark.asyncio
     async def test_cached_openrouter_model_keeps_full_id_and_uses_openrouter(self):

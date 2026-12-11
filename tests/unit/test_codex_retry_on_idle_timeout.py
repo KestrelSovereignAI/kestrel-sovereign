@@ -45,15 +45,8 @@ def _no_real_wait(monkeypatch):
 
 
 def _stub_adapter() -> CodexAdapter:
-    """Bare ``CodexAdapter`` without spawning the app-server.
-
-    ``_session_threads`` is the session→thread cache that
-    ``_run_turn_with_retry`` invalidates on retry; initialize it here
-    so tests that don't explicitly set it still hit the same code path.
-    """
-    a = CodexAdapter.__new__(CodexAdapter)
-    a._session_threads = {}
-    return a
+    """A real adapter whose app-server starts only when a test asks for it."""
+    return CodexAdapter()
 
 
 def _transport_error(
@@ -85,6 +78,8 @@ class _RuntimeFakeApp:
 
     async def request(self, method, params=None, *, timeout=120):
         self.requests.append((method, params))
+        if method == "model/list":
+            return {"data": [{"model": "gpt-5.5"}], "nextCursor": None}
         return {}
 
     def open_turn_sink(self, thread_id):
@@ -99,7 +94,7 @@ def _runtime_adapter() -> tuple[CodexAdapter, _RuntimeFakeApp]:
     adapter = _stub_adapter()
     adapter._thread_locks = {}
     adapter.contribute_system_prompt = lambda model, instructions: instructions
-    adapter._effective_model_param = lambda model: None
+    adapter._effective_model_param = lambda model, catalog=None: None
     adapter._resolve_thread_cwd = lambda: "/tmp"
     adapter._ensure_codex_approval_bridge = lambda app: None
     app = _RuntimeFakeApp()
@@ -387,7 +382,7 @@ async def test_queued_same_session_turn_re_resolves_after_idle_timeout():
     adapter._iter_with_overflow_hint = iter_events
     args = ("m", [{"role": "user", "content": "hi"}], None, "sess-X", None)
     first = asyncio.create_task(_collect(adapter._run_turn(*args)))
-    await old_turn_started.wait()
+    await asyncio.wait_for(old_turn_started.wait(), 2)
     second = asyncio.create_task(_collect(adapter._run_turn(*args)))
     await asyncio.sleep(0)  # let the second call queue on thread-old's lock
     release_old_turn.set()

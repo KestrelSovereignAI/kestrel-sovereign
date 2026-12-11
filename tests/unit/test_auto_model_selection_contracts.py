@@ -139,15 +139,14 @@ def test_auto_resolution_for_subscription_route_shares_vendor_catalog():
     assert harness.providers[0]["model"] == "claude-sonnet-4-6"
 
 
-def test_openai_plan_resolves_against_codex_catalog_not_openai_api():
-    """openai:plan must resolve ``auto`` against codex's serveable subset.
+def test_openai_plan_auto_stays_native_default_not_openai_api():
+    """openai:plan keeps ``auto`` so account catalog changes cannot stale-pin it.
 
     The two openai routes have DIFFERENT serveable sets: ``openai:api`` sees
     the full OpenAI catalog (incl. ``gpt-5.5-pro``, which codex/ChatGPT
     rejects); ``openai:plan`` (CodexAdapter) sees only what codex serves. With
-    hint ``"gpt-5"`` the plan route must pick ``gpt-5.5`` (top list-visible
-    codex model), NEVER ``gpt-5.5-pro`` — while ``openai:api`` still resolves
-    against its full catalog.
+    The plan route never picks the API-only ``gpt-5.5-pro``. Codex chooses its
+    current account default per turn, while ``openai:api`` resolves normally.
     """
     from unittest.mock import AsyncMock
 
@@ -185,8 +184,7 @@ def test_openai_plan_resolves_against_codex_catalog_not_openai_api():
     harness._resolve_auto_providers(models)
 
     by_name = {p["name"]: p["model"] for p in harness.providers}
-    # plan resolves against codex's subset -> gpt-5.5 (NOT gpt-5.5-pro).
-    assert by_name["openai:plan"] == "gpt-5.5"
+    assert by_name["openai:plan"] == "auto"
     # api still resolves against the full OpenAI catalog.
     assert by_name["openai:api"] == "gpt-5.5-pro"
 
@@ -227,14 +225,9 @@ def test_openai_plan_empty_codex_cache_stays_auto_never_inherits_api_catalog():
 @pytest.mark.asyncio
 async def test_openai_plan_inside_running_loop_never_inherits_api_catalog():
     """Sync cache-hit resolution under an ALREADY-RUNNING loop must mark
-    openai:plan route-scoped and resolve ONLY against codex's own serveable
-    subset — never the OpenAI API catalog (which would pin gpt-5.5-pro).
-
-    The route-scoped builder reads a local JSON cache with no loop-dependent
-    awaits, so it is now driven to completion on a worker thread even inside a
-    running loop (#1946) — the route resolves to its real serveable model
-    (gpt-5.5) instead of being left as an empty placeholder. (Originally codex
-    review P2 on the auto-resolution path.)
+    openai:plan route-scoped without waiting for a live RPC on this loop.
+    Codex retains its own account default, even when API discovery has a
+    different model.
     """
     from unittest.mock import AsyncMock
 
@@ -260,10 +253,9 @@ async def test_openai_plan_inside_running_loop_never_inherits_api_catalog():
     # We are inside a running event loop here (async test).
     harness._resolve_auto_providers(models)
 
-    # Route-scoped catalog built on a worker thread → resolves to codex's own
-    # serveable model (gpt-5.5), NEVER the api-only gpt-5.5-pro.
-    assert harness.providers[0]["model"] == "gpt-5.5"
+    assert harness.providers[0]["model"] == "auto"
     assert "openai:plan" in harness._route_catalogs
+    codex_adapter.list_models.assert_not_awaited()
 
 
 def test_shipped_llm_config_uses_auto_models_for_primary_routes():
