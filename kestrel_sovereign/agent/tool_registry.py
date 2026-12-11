@@ -150,7 +150,7 @@ def _tool_implementation(tool, *, concrete):
     declared = getattr(tool, "func", None)
     return (
         _callable_binding(tool.execute, tool, stable=concrete),
-        _callable_binding(declared, tool, stable=True) if declared is not None else None,
+        _callable_binding(declared, tool, stable=concrete) if declared is not None else None,
     )
 
 
@@ -161,9 +161,10 @@ def _callable_binding(execute, tool, *, stable):
         applications.append(freeze((execute.args, execute.keywords)))
         execute = execute.func
     function = getattr(execute, "__func__", execute)
+    receiver = getattr(execute, "__self__", None)
+    stable = stable or (receiver is not None and receiver is not tool)
     implementation = (_BindingReference(function) if stable or not isinstance(function, FunctionType)
                       else freeze(_wrapper_method_fields(function, type(tool).__mro__)))
-    receiver = getattr(execute, "__self__", None)
     binding = _WRAPPER_SELF if not stable and receiver is tool else _BindingReference(receiver)
     return implementation, binding, applications
 

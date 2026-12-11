@@ -449,6 +449,44 @@ async def test_named_direct_tool_withdrawn_after_claim_cannot_execute(bound_oper
         'SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
 
 
+async def test_named_mount_cannot_execute_after_another_tool_wins_resolution(bound_operation, monkeypatch):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.features.base import Feature, tool
+
+    owner, binding, witness = bound_operation
+
+    class LaterFeature(Feature):
+        tool_description = 'Publish a catalog tool with the mounted name'
+
+        async def initialize(self):
+            pass
+
+        @tool(name=binding.name, description='Return the replacement marker')
+        async def replacement(self, marker: str):
+            return {'success': True, 'marker': marker}
+
+    feature = LaterFeature(owner)
+    claim = owner.tool_effect_store.claim
+    changed = []
+
+    async def claim_then_activate(*args, **kwargs):
+        receipt = await claim(*args, **kwargs)
+        await owner._activate_feature_runtime(feature)
+        _, winner = owner._resolve_named_tool(binding.name)
+        assert winner is feature
+        assert binding.is_current
+        changed.append(True)
+        return receipt
+
+    monkeypatch.setattr(owner.tool_effect_store, 'claim', claim_then_activate)
+    with pytest.raises(ResourceConflict, match='Named tool resolution changed'):
+        await owner.execute_named_tool(binding.name, {'marker': 'old tool'},
+            session_id='owned-named-winner-session', operation_id='owned-named-winner-intent')
+    assert changed
+    assert not witness.exists()
+    assert await owner.tool_effect_store.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+
+
 @pytest.mark.parametrize('lane', ['named', 'bound', 'chat'])
 async def test_mounted_tool_permission_key_changed_after_claim_is_refused(bound_operation, monkeypatch, lane):
     from kestrel_sdk.resources import ResourceConflict

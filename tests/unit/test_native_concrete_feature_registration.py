@@ -17,7 +17,7 @@ from tests.utils.native_tool_effects import drive_native
 pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(30)]
 
 
-@pytest_asyncio.fixture(params=[(Feature, 'decorated'), (Feature, 'plain'), (SDKFeature, 'decorated'), (SDKFeature, 'plain'), (Feature, 'partial'), (Feature, 'metadata'), (Feature, 'abc'), (Feature, 'super'), (Feature, 'instance-execute')], ids=['core-decorated', 'core-plain', 'sdk-decorated', 'sdk-plain', 'core-partial', 'core-metadata', 'core-abc', 'core-super', 'core-instance-execute'])
+@pytest_asyncio.fixture(params=[(Feature, 'decorated'), (Feature, 'plain'), (SDKFeature, 'decorated'), (SDKFeature, 'plain'), (Feature, 'partial'), (Feature, 'metadata'), (Feature, 'abc'), (Feature, 'super'), (Feature, 'instance-execute'), (Feature, 'generated-func')], ids=['core-decorated', 'core-plain', 'sdk-decorated', 'sdk-plain', 'core-partial', 'core-metadata', 'core-abc', 'core-super', 'core-instance-execute', 'core-generated-func'])
 async def concrete_feature(native_tool_effect_agent, tmp_path, request):
     host = await native_tool_effect_agent(did='did:test:concrete-original')
     foreign = await native_tool_effect_agent(did=host.did)
@@ -74,6 +74,21 @@ async def concrete_feature(native_tool_effect_agent, tmp_path, request):
                         return await super().execute()
 
                 return [DelegatingTool()]
+            if tool_style == 'generated-func':
+                async def delegate():
+                    return await original_feature.concrete_effect()
+
+                class GeneratedTool:
+                    name = 'concrete_effect'
+                    schema = ToolSchema(name, 'Use the generated delegate', ToolCategory.UTILITY)
+
+                    def __init__(self):
+                        self.func = delegate
+
+                    async def execute(self):
+                        return await self.func()
+
+                return [GeneratedTool()]
             metadata = {'values': [1, 'two']} if tool_style == 'metadata' else None
             class PlainTool:
                 name = 'concrete_effect'

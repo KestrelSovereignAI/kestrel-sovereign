@@ -2196,56 +2196,31 @@ class OrchestratorEngineMixin:
         as accepted once the guardrails let it through, exactly where the chat
         path records it (#2935).
         """
-        found_tool, found_feature = self._resolve_named_tool(tool_name)
+        found_tool, found_feature = self._resolve_named_dispatch(tool_name)
         from kestrel_sovereign.agent.tool_allowlist import registry_generation
 
         selected_generation = registry_generation(self)
+
+        def current_named_tool():
+            current_tool, current_feature = self._resolve_named_dispatch(tool_name)
+            if (current_feature is not found_feature
+                    or (found_tool is None and current_tool is not None)):
+                raise ResourceConflict("Named tool resolution changed before execution")
+            return current_tool
+
         direct_tool_feature_name: Optional[str] = None
-        if found_tool is None and tool_name in getattr(self, "_direct_tools", {}):
-            # Dynamically-mounted tools — e.g. an MCP server's tools mounted as
-            # first-class LLM tools via ``register_dynamic_tools`` — live in the
-            # ``_direct_tools`` registry, NOT in any feature's ``get_tools()``.
-            # The chat path dispatches these via ``_dispatch_direct_tool``, but
-            # ``execute_named_tool`` (codex inline-executor, voice realtime, A2A,
-            # the MCP managed-call path) only walked feature tools + subagent
-            # dispatchers — so a dynamically-mounted tool the LLM was explicitly
-            # told it could call failed with ToolNotRegisteredError. Resolve it
-            # here so every transport can dispatch it. (Emma's MCP dogfood:
-            # ``mcp__<server>__<tool>`` was advertised but "not registered with
-            # any enabled feature" on invocation.) The shared input-guardrail /
-            # PRE+POST hook / permission flow below then applies uniformly.
-            found_tool = self._direct_tools[tool_name]
+        if found_tool is not None and found_feature is None:
             execution.capture_registration(self, tool_name, found_tool)
-            direct_tool_feature_name = self._security_feature_name_for_tool(
-                tool_name
-            )
+            direct_tool_feature_name = self._security_feature_name_for_tool(tool_name)
         if found_tool is None:
-            # Subagent-dispatcher fallback. Every feature that supports
-            # subagent dispatch is advertised to the LLM as a tool named
-            # ``feature.tool_name`` (e.g. ``memory_feature``,
-            # ``security_feature``, ``peers_feature``) — the orchestrator
-            # tool def comes from ``Feature.to_orchestrator_tool``. The
-            # chat path resolves these via ``_visible_features_by_tool_name``
-            # and dispatches through ``_dispatch_feature_tool``. Before
-            # this fallback existed, ``execute_named_tool`` only walked
-            # ``feature.get_tools()`` (the @tool-decorated methods inside
-            # a feature) and missed the dispatcher tool entirely — so
-            # any external transport (codex inline-executor, voice
-            # realtime, future MCP/A2A) that received a ``memory_feature``
-            # call from the LLM raised ToolNotRegisteredError even
-            # though the LLM had been explicitly told the tool exists.
-            # Emma confirmed the symptom: she could see the tool in her
-            # advertised set, the workflow path could invoke it, but
-            # direct invocation via the inline executor failed.
-            subagent_feature = self._resolve_named_subagent(tool_name)
-            if subagent_feature is not None:
+            if found_feature is not None:
                 if argument_guard is not None or execution_lifetime is not None:
                     raise ResourceUnsupported("Direct-tool guards cannot govern subagent dispatch")
                 return await self._execute_named_subagent(
-                    subagent_feature, tool_name=tool_name, args=args,
+                    found_feature, tool_name=tool_name, args=args,
                     session_id=session_id, source=source, _capture=_capture,
                     call_context=call_context, execution=execution,
-                    dispatch_meta=dispatch_meta,
+                    dispatch_meta=dispatch_meta, validate_resolution=current_named_tool,
                 )
             evidence = allowlist_evidence(self, call_context, tool_name)
             if evidence is not None:
@@ -2320,10 +2295,16 @@ class OrchestratorEngineMixin:
         require_persistent_tool_effects(self)
         from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
 
-        registration_validator = _capture_tool_feature_registration(self, found_tool,
+        require_selected_registration = _capture_tool_feature_registration(self, found_tool,
             found_feature if found_feature is not None else self._feature_for_tool_owner(
                 self._tool_to_feature.get(tool_name)), tool_name=tool_name,
-            from_catalog=found_feature is not None, permission_key=direct_tool_feature_name)
+            from_catalog=found_feature is not None, catalog_resolver=current_named_tool,
+            permission_key=direct_tool_feature_name)
+
+        def registration_validator():
+            if found_feature is None:
+                current_named_tool()
+            require_selected_registration()
 
         # --- PRE_TOOL_USE hook ---
         # The real HookManager threads input through the hook chain,
@@ -2444,6 +2425,16 @@ class OrchestratorEngineMixin:
             ),
         )
 
+    def _resolve_named_dispatch(self, tool_name: str) -> tuple[Any, Any]:
+        """Resolve named dispatch in catalog, mount, then subagent order."""
+        tool, feature = self._resolve_named_tool(tool_name)
+        if tool is not None:
+            return tool, feature
+        mounted = getattr(self, "_direct_tools", {}).get(tool_name)
+        if mounted is not None:
+            return mounted, None
+        return None, self._resolve_named_subagent(tool_name)
+
     def _resolve_named_tool(self, tool_name: str) -> tuple[Any, Any]:
         """Find an ``(AgentTool, Feature)`` pair by tool name.
 
@@ -2522,6 +2513,7 @@ class OrchestratorEngineMixin:
         call_context: Optional[ToolCallContext] = None,
         execution=None,
         dispatch_meta: Optional[Dict[str, Any]] = None,
+        validate_resolution: Callable[[], None] | None = None,
     ) -> Any:
         """Run a feature subagent through the governance stack.
 
@@ -2570,8 +2562,13 @@ class OrchestratorEngineMixin:
         selected_generation = registry_generation(self)
         feature_dispatch = feature.execute_as_subagent
         from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
-        validate_feature_registration = _capture_tool_feature_registration(
+        require_feature_registration = _capture_tool_feature_registration(
             self, None, feature, require_registered=True)
+
+        def validate_feature_registration():
+            require_feature_registration()
+            if validate_resolution is not None:
+                validate_resolution()
 
         async def _recorded(row_args, result, *, status=None, error_class=None,
                             error_message=None):
