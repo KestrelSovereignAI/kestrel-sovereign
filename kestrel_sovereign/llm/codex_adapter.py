@@ -1603,6 +1603,8 @@ class CodexAdapter(LLMAdapter):
         else:
             lock = None
         try:
+            if runtime is not None and self._app_server_runtime(app) != runtime:
+                raise CodexAppServerRuntimeChanged("Codex process changed before thread selection")
             if session_id and session_id in self._session_threads:
                 cached_id, cached_fp = self._session_threads[session_id]
                 if cached_fp == fingerprint:
@@ -3920,11 +3922,7 @@ class CodexAdapter(LLMAdapter):
     ) -> _CodexModelCatalog:
         try:
             await app.ensure_started()
-            runtime = self._app_server_runtime(app)
-            catalog = await await_or_cancelled(self._read_codex_models(app), cancel_token)
-            if runtime is not None and self._app_server_runtime(app) != runtime:
-                raise CodexAppServerRuntimeChanged("Codex process restarted during model discovery")
-            return replace(catalog, runtime=runtime)
+            return await await_or_cancelled(self._read_codex_models(app), cancel_token)
         except (Exception, asyncio.CancelledError):
             self._model_catalog_invalidated = True
             raise
@@ -3956,12 +3954,15 @@ class CodexAdapter(LLMAdapter):
         return out
 
     async def _refresh_codex_models(self, app: CodexAppServerClient) -> _CodexModelCatalog:
-        catalog = await self._load_live_codex_models(app)
+        catalog = await self._read_codex_models(app)
         self._publish_codex_models(catalog)
         return catalog
 
     async def _read_codex_models(self, app: CodexAppServerClient) -> _CodexModelCatalog:
+        runtime = self._app_server_runtime(app)
         rows = await read_codex_model_list(app)
+        if isinstance(app, CodexAppServerClient) and (runtime is None or app.thread_runtime != runtime):
+            raise CodexAppServerRuntimeChanged("Codex process changed during model discovery")
         if not rows:
             raise CodexAppServerError("model/list returned no models for openai:plan")
         catalog: List[Dict[str, Any]] = []
@@ -3975,13 +3976,13 @@ class CodexAdapter(LLMAdapter):
                 "visibility": "hide" if row.get("hidden") else "list",
                 "priority": row.get("priority"),
             })
-        return _CodexModelCatalog(rows=rows, models=catalog)
+        return _CodexModelCatalog(rows=rows, models=catalog, runtime=runtime)
 
     def _publish_codex_models(self, catalog: _CodexModelCatalog) -> None:
         from .model_cache import get_shared_model_cache
 
         if catalog.runtime is not None and self._app_server_runtime(self._client) != catalog.runtime:
-            raise CodexAppServerRuntimeChanged("Codex process restarted before model catalog publication")
+            raise CodexAppServerRuntimeChanged("Codex process changed before model catalog publication")
         get_shared_model_cache().snapshot()
         self._model_catalog = catalog.models
         self._live_model_rows = catalog.rows

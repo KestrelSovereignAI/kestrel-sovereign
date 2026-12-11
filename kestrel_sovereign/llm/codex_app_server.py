@@ -1019,6 +1019,7 @@ class CodexAppServerClient:
 
     @staticmethod
     def _commit_chatgpt_refresh(auth_path: Path, target: Path, original_auth: str, updated_auth: dict) -> bool:
+        """Use a refreshed token only if its selected credential file is still current."""
         # Match Codex's storage_commit.rs, including through symlinked homes.
         # Compare and replace under the credential target's commit lock.
         lock = os.open(target.with_suffix(".json.lock"), os.O_RDWR | os.O_CREAT, 0o600)
@@ -1027,21 +1028,28 @@ class CodexAppServerClient:
             if auth_path.resolve(strict=True) != target or target.read_text(encoding="utf-8") != original_auth:
                 return False
             metadata = target.stat()
-            write_bits = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
-            if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or not metadata.st_mode & write_bits:
-                raise PermissionError("Codex credential target is not a writable, singly linked regular file")
-            # A writable directory alone does not authorize replacing the file.
-            os.close(os.open(target, os.O_WRONLY))
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as replacement:
-                temporary = Path(replacement.name)
-                try:
-                    json.dump(updated_auth, replacement)
-                    replacement.flush()
-                    os.fsync(replacement.fileno())
-                    replacement.close()
-                    temporary.replace(target)
-                finally:
-                    temporary.unlink(missing_ok=True)
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                raise PermissionError("Codex credentials must be in a singly linked regular file")
+            try:
+                write_bits = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+                if not metadata.st_mode & write_bits:
+                    raise PermissionError("Codex credential file is read-only")
+                # A writable directory alone does not authorize replacing the file.
+                os.close(os.open(target, os.O_WRONLY))
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as replacement:
+                    temporary = Path(replacement.name)
+                    try:
+                        json.dump(updated_auth, replacement)
+                        replacement.flush()
+                        os.fsync(replacement.fileno())
+                        replacement.close()
+                        temporary.replace(target)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+            except OSError as exc:
+                # The same credential document was verified under its lock.
+                # Keep the new token in memory if this store cannot be written.
+                logger.warning("Codex token refresh could not persist the rotated credentials: %s", exc)
             return True
         finally:
             os.close(lock)
@@ -1957,7 +1965,9 @@ class CodexAppServerClient:
 
     @property
     def thread_runtime(self) -> str | None:
-        return self._runtime_home.name if self._runtime_home is not None else None
+        if self._initialized and not self._closing and not self._retiring and self._runtime_home is not None:
+            return self._runtime_home.name
+        return None
 
     def _direct_tool_catalog_file(self, model: object) -> Path:
         if self._codex_home is None or not isinstance(model, str) or not model:

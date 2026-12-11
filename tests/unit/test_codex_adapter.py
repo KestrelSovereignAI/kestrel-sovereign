@@ -69,7 +69,8 @@ _CODEX_MODELS_CACHE = {
 
 class TestOpenAIPlanListModels:
     @pytest.mark.asyncio
-    async def test_model_picker_refuses_catalog_from_retired_process(self, monkeypatch):
+    @pytest.mark.parametrize("replaced", [False, True], ids=["exited", "replaced"])
+    async def test_model_picker_refuses_catalog_from_retired_process(self, monkeypatch, replaced):
         from types import SimpleNamespace
 
         from kestrel_sovereign.llm.codex_app_server import CodexAppServerClient, CodexAppServerRuntimeChanged
@@ -84,7 +85,10 @@ class TestOpenAIPlanListModels:
         async def rpc(method, _params, *, timeout):
             if method == "config/read":
                 if restart_on_config:
-                    app._runtime_home.name = "second"
+                    if replaced:
+                        app._runtime_home.name = "second"
+                    else:
+                        app._initialized = False
                 return {"config": {}}
             model = f"model-{app.thread_runtime}"
             return {"data": [{"model": model}], "nextCursor": None}
@@ -97,6 +101,9 @@ class TestOpenAIPlanListModels:
             with pytest.raises(CodexAppServerRuntimeChanged, match="before model catalog publication"):
                 await adapter.list_models()
             assert adapter.live_model_membership() == set()
+            restart_on_config = False
+            app._runtime_home.name = "second"
+            app._initialized = True
             assert [model.id for model in await adapter.list_models()] == ["model-second"]
             app._runtime_home.name = "third"
             assert adapter.live_model_membership() == set()
@@ -932,6 +939,34 @@ class TestTemporaryImageRetirement:
 
 class TestAdapterTextPath:
     @pytest.mark.asyncio
+    async def test_retired_attempt_cannot_evict_replacement_thread(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from kestrel_sovereign.llm.codex_adapter import _CodexTurnSettings
+        from kestrel_sovereign.llm.codex_app_server import CodexAppServerClient, CodexAppServerRuntimeChanged
+
+        adapter = CodexAdapter()
+        app = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
+        adapter._client = app
+        app._runtime_home = SimpleNamespace(name="new-process", cleanup=lambda: None)
+        app._initialized = True
+        app.request = AsyncMock()
+        settings = _CodexTurnSettings("gpt-5.5", "gpt-5.5", None, None, "/workspace")
+        cached = ("new-thread", "fingerprint-for-new-process")
+        adapter._session_threads["session"] = cached
+        try:
+            with pytest.raises(CodexAppServerRuntimeChanged, match="before thread selection"):
+                await adapter._ensure_thread(
+                    app, "session", "gpt-5.5", None, None,
+                    resolved_settings=settings, runtime="retired-process",
+                )
+            assert adapter._session_threads["session"] == cached
+            app.request.assert_not_awaited()
+        finally:
+            await adapter.aclose()
+
+    @pytest.mark.asyncio
     async def test_plan_tool_turn_rebuilds_when_process_restarts_during_admission(self, tmp_path, monkeypatch):
         from types import SimpleNamespace
 
@@ -941,6 +976,7 @@ class TestAdapterTextPath:
         app = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
         adapter._client = app
         app._runtime_home = SimpleNamespace(name="first", cleanup=lambda: None)
+        app._initialized = True
         original_request = app.request
         transport = _FakeAppServer(_TEXT_TURN)
         restart_on_turn = False

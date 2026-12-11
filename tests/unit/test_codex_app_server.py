@@ -314,14 +314,28 @@ class TestPlanAccount:
         assert json.loads(auth.read_text(encoding="utf-8")) == updated
         assert auth.resolve() == target
 
-    def test_refresh_commit_respects_read_only_credential_file(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_refresh_keeps_same_workspace_token_in_memory_with_read_only_file(self, tmp_path, monkeypatch):
+        import httpx
+
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
         auth = tmp_path / "auth.json"
-        auth.write_text("{}", encoding="utf-8")
+        contents = json.dumps({"auth_mode": "chatgpt", "tokens": {
+            "account_id": "fixture-workspace", "refresh_token": "fixture-refresh",
+        }})
+        auth.write_text(contents, encoding="utf-8")
         auth.chmod(0o400)
+        async_client = httpx.AsyncClient
+        exchange = httpx.MockTransport(lambda _request: httpx.Response(200, json={"access_token": "rotated-access"}))
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: async_client(transport=exchange, **kwargs))
+        client = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
         try:
-            with pytest.raises(PermissionError):
-                CodexAppServerClient._commit_chatgpt_refresh(auth, auth, "{}", {"fixture": "changed"})
-            assert auth.read_text(encoding="utf-8") == "{}"
+            result = await client._refresh_chatgpt_tokens(expected_account_id="fixture-workspace")
+            assert result is not None and result["accessToken"] == "rotated-access"
+            assert result["chatgptAccountId"] == "fixture-workspace"
+            assert auth.read_text(encoding="utf-8") == contents
+            if os.name != "nt":
+                assert auth.stat().st_mode & 0o777 == 0o400
         finally:
             auth.chmod(0o600)
 
