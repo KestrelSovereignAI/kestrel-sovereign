@@ -244,14 +244,24 @@ async def test_scheduled_tool_cannot_run_during_partial_reactivation(scheduled_c
         assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
     finally:
         resume_enable.set()
-        if activation_task is not None:
-            await activation_task
-            assert selected_during_activation is not None
-            selected_during_activation()  # capture becomes valid after activation commits
-            case.owner.features.pop(case.feature.name)
-            with pytest.raises(ResourceConflict):
-                selected_during_activation()  # the committed feature was withdrawn
-        await runner.stop()
+        try:
+            if activation_task is not None:
+                await activation_task
+        finally:
+            await runner.stop()
+
+    assert case.owner.features[case.feature.name] is case.feature
+    assert case.feature._kestrel_activation_pending is False
+    assert selected_during_activation is not None
+    with pytest.raises(ResourceConflict):
+        selected_during_activation()
+
+    selected_after_commit = _capture_tool_feature_registration(
+        case.owner, case.feature.get_tools()[0])
+    selected_after_commit()
+    case.owner.features.pop(case.feature.name)
+    with pytest.raises(ResourceConflict):
+        selected_after_commit()
 
 
 async def test_failed_activation_commit_revokes_partial_tool_selection(scheduled_case, monkeypatch):
