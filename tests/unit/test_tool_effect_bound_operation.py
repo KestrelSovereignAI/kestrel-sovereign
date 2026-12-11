@@ -449,6 +449,62 @@ async def test_named_direct_tool_withdrawn_after_claim_cannot_execute(bound_oper
         'SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
 
 
+@pytest.mark.parametrize('lane', ['named', 'bound', 'chat'])
+async def test_mounted_tool_permission_key_changed_after_claim_is_refused(bound_operation, monkeypatch, lane):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.features.base import Feature
+    from kestrel_sovereign.llm.adapter import ToolCall
+    from tests.unit.test_tool_effect_invocation import governed
+
+    owner, original, witness = bound_operation
+    assert owner.unregister_dynamic_tools(original.owner) == 1
+
+    class LaterFeature(Feature):
+        tool_description = 'Publish a feature with the preexisting mount owner name'
+
+        async def initialize(self):
+            pass
+
+    feature = LaterFeature(owner)
+    mounted = []
+    assert owner.register_dynamic_tools(feature.tool_name, [original.tool],
+        on_registered=lambda _tool, binding: mounted.append(binding)) == 1
+    binding, = mounted
+    assert binding.security_feature == feature.tool_name
+    claim = owner.tool_effect_store.claim
+    published = []
+
+    async def claim_then_publish(*args, **kwargs):
+        receipt = await claim(*args, **kwargs)
+        await owner._activate_feature_runtime(feature)
+        assert owner._security_feature_name_for_tool(binding.name) == feature.name
+        published.append(True)
+        return receipt
+
+    monkeypatch.setattr(owner.tool_effect_store, 'claim', claim_then_publish)
+    arguments = {'marker': 'approved under the old key'}
+    session = 'owned-permission-key-session'
+    operation = 'owned-permission-key-intent'
+
+    @governed
+    async def chat(agent, user_input, *, invocation_id=None):
+        return await agent._dispatch_tool_call(ToolCall(id='permission-key', name=binding.name,
+            arguments=arguments), {}, agent._known_tool_names(), [], 0, user_input, session_id=session)
+
+    try:
+        if lane == 'named':
+            await owner.execute_named_tool(binding.name, arguments, session_id=session, operation_id=operation)
+        elif lane == 'bound':
+            await binding.invoke(arguments, session_id=session, operation_id=operation)
+        else:
+            await chat(owner, 'approve the mounted effect', invocation_id=operation)
+    except ResourceConflict:
+        pass
+    assert published
+    assert not witness.exists()
+    assert await owner.tool_effect_store.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+
+
 @pytest.mark.parametrize('selected', [None, object()])
 async def test_direct_tool_wrapper_without_original_registration_is_refused(bound_operation, selected):
     from kestrel_sdk.resources import ResourceConflict

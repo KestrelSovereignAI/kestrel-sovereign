@@ -73,7 +73,7 @@ def _require_original_feature_registration(host, feature, *, registered, activat
 def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=None,
                                        require_registered=False, for_binding=False,
                                        from_catalog=False, catalog_snapshots=None,
-                                       catalog_resolver=None):
+                                       catalog_resolver=None, permission_key=None):
     """Retain the exposing Feature, mount owner, and wrapper's bound Feature.
 
     A plain mounted tool has no Feature, but its direct-tool entry and owner
@@ -125,6 +125,8 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
             or host._explored_features.get(direct_owner) is not direct_batch
         ):
             raise ResourceConflict("Original direct tool registration changed")
+        if permission_key is not None and host._security_feature_name_for_tool(direct_name) != permission_key:
+            raise ResourceConflict("Original direct tool permission key changed")
         for selected, registered, activation_token in originals:
             _require_original_feature_registration(host, selected, registered=registered,
                 activation_token=activation_token)
@@ -144,11 +146,12 @@ def _tool_implementation(tool, *, concrete):
     """Snapshot the callable and the objects bound to a catalog wrapper."""
     declared = getattr(tool, "func", None)
     execute = tool.execute if declared is None else declared
+    stable_callable = concrete or declared is not None
 
     def bound_value(value):
         # Concrete callables keep their live state. For recreated wrappers,
         # equivalent metadata may be allocated anew on every catalog read.
-        if (concrete or declared is not None) and type(value) in (dict, list, tuple):
+        if stable_callable and type(value) in (dict, list, tuple):
             return _BindingReference(value)
         return _freeze_binding(value)
 
@@ -161,13 +164,11 @@ def _tool_implementation(tool, *, concrete):
         applications.append(bindings(execute.args, execute.keywords or {}))
         execute = execute.func
     function = getattr(execute, "__func__", execute)
-    if not isinstance(function, FunctionType):
-        return _BindingReference(execute), (), (), applications
-    captures = tuple(cell.cell_contents for cell in function.__closure__ or ())
-    if declared is not None:
-        captures = (getattr(execute, "__self__", None), *captures)
-    identity = function if declared is not None else function.__code__
-    return (_BindingReference(identity), tuple(bound_value(value) for value in captures),
+    if stable_callable or not isinstance(function, FunctionType):
+        receiver = getattr(execute, "__self__", None)
+        return _BindingReference(function), _BindingReference(receiver), applications
+    captures = _wrapper_method_captures(function, type(tool).__mro__)
+    return (_BindingReference(function.__code__), tuple(bound_value(value) for value in captures),
             bindings(function.__defaults__ or (), function.__kwdefaults__ or {}), applications)
 
 
@@ -199,20 +200,31 @@ def _freeze_binding(value, ancestors=frozenset()):
     return _BindingReference(value)
 
 
+def _wrapper_method_captures(method, wrapper_classes):
+    """Use the class declaration for a recreated method's own super() cell."""
+    captures = []
+    for name, cell in zip(method.__code__.co_freevars, method.__closure__ or ()):
+        value = cell.cell_contents
+        if name == '__class__' and any(value is cls for cls in wrapper_classes):
+            value = (type, value.__module__, value.__qualname__)
+        captures.append(value)
+    return tuple(captures)
+
+
 def _wrapper_bindings(tool):
     """Capture bound class and instance values of a recreated plain wrapper."""
     bindings = {name: _freeze_binding(value) for name, value in getattr(tool, "__dict__", {}).items()}
 
     def method_binding(method, cls, name):
         if isinstance(method, FunctionType) and method.__qualname__ == f"{cls.__qualname__}.{name}":
-            captures = tuple(cell.cell_contents for cell in method.__closure__ or ())
-            captures = tuple(cls.__qualname__ if value is cls else value for value in captures)
+            captures = _wrapper_method_captures(method, (cls,))
             return _freeze_binding((method.__code__, captures, method.__defaults__, method.__kwdefaults__))
         return _freeze_binding(method)
 
     for depth, cls in enumerate(type(tool).__mro__):
+        bindings[depth] = (cls.__module__, cls.__qualname__)
         for name, member in vars(cls).items():
-            if name.startswith("__") or name in ("execute", "_abc_impl"):
+            if name.startswith("__") or name == "_abc_impl" or (depth == 0 and name == "execute"):
                 continue
             if isinstance(member, MemberDescriptorType):
                 try:
@@ -934,12 +946,13 @@ class ToolRegistryMixin:
         )
         if on_registered is not None:
             for name, tool, actions in retained:
+                permission_key = self._security_feature_name_for_tool(name, publishing_feature=feature)
                 on_registered(tool, _GovernedToolBinding(
                     self, name, owner, registration, tool,
-                    self._security_feature_name_for_tool(name),
+                    permission_key,
                     validate_feature_registration=_capture_tool_feature_registration(
                         self, tool, self._feature_for_tool_owner(owner), tool_name=name,
-                        for_binding=True),
+                        for_binding=True, permission_key=permission_key),
                     native_actions=actions, registration_id=registration_id,
                 ))
         return registered

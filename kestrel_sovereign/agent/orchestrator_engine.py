@@ -2323,7 +2323,7 @@ class OrchestratorEngineMixin:
         registration_validator = _capture_tool_feature_registration(self, found_tool,
             found_feature if found_feature is not None else self._feature_for_tool_owner(
                 self._tool_to_feature.get(tool_name)), tool_name=tool_name,
-            from_catalog=found_feature is not None)
+            from_catalog=found_feature is not None, permission_key=direct_tool_feature_name)
 
         # --- PRE_TOOL_USE hook ---
         # The real HookManager threads input through the hook chain,
@@ -3600,7 +3600,7 @@ class OrchestratorEngineMixin:
                 dispatch_id=dispatch_id),
         )
 
-    def _security_feature_name_for_tool(self, tool_name: str) -> str:
+    def _security_feature_name_for_tool(self, tool_name: str, *, publishing_feature=None) -> str:
         """Return the canonical feature name (PascalCase = ``feature.name``)
         used by the security permission store, given a direct-tool name.
 
@@ -3620,6 +3620,11 @@ class OrchestratorEngineMixin:
         if not snake:
             return tool_name
         feature = self._feature_for_tool_owner(snake)
+        if (feature is None and publishing_feature is not None
+                and snake in (publishing_feature.name, publishing_feature.tool_name)):
+            # A governed binding mounted during activation becomes usable
+            # only after its canonical permission owner is published.
+            feature = publishing_feature
         return getattr(feature, "name", snake) if feature is not None else snake
 
     async def _get_denied_tools(self, feature_name: str) -> set:
@@ -3764,7 +3769,8 @@ class OrchestratorEngineMixin:
         registration_validator = _capture_tool_feature_registration(self, tool,
             feature if feature is not None else self._feature_for_tool_owner(
                 self._tool_to_feature.get(tool_name)), tool_name=tool_name,
-            from_catalog=feature is not None)
+            from_catalog=feature is not None,
+            permission_key=hook_feature_name if feature is None and bound_tool is None else None)
 
         async def _failed(error_message, *, error_class, status="error"):
             if dispatch_meta is not None:

@@ -243,6 +243,40 @@ async def test_explicit_subagent_tool_can_share_a_catalog_name(canonical_subagen
     assert not witness.exists()
 
 
+async def test_subagent_reuses_concrete_tool_after_its_cursor_advances(canonical_subagent, monkeypatch):
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, _, invoke = canonical_subagent
+    cursor = 0
+
+    class PageTool:
+        name = 'native_leaf'
+        schema = ToolSchema(name, 'Return the next page', ToolCategory.UTILITY,
+            parameters=[ToolParameter('marker', 'string', 'Page marker', required=True)])
+
+        async def execute(self, *, marker):
+            nonlocal cursor
+            cursor += 1
+            with witness.open('a') as stream:
+                stream.write(f'{marker} page {cursor}\n')
+            return {'success': True, 'cursor': cursor}
+
+    selected = PageTool()
+    monkeypatch.setattr(feature, 'get_tools', lambda: [selected])
+    finish = model.generate_with_messages
+
+    async def next_page(**kwargs):
+        if cursor == 1:
+            return LLMResponse(content=None, tool_calls=[ToolCall(id='native-leaf-next',
+                name=selected.name, arguments={'marker': 'next'})])
+        return await finish(**kwargs)
+
+    monkeypatch.setattr(model, 'generate_with_messages', next_page)
+    result = await invoke('chat')
+    assert result['success'] is True
+    assert witness.read_text().splitlines() == ['original page 1', 'next page 2']
+
+
 async def test_advertised_registrations_share_catalog_reads(canonical_subagent, monkeypatch):
     host, feature, _, _, _, _, _ = canonical_subagent
     reads = []
