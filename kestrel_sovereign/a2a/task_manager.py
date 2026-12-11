@@ -692,7 +692,19 @@ class TaskManager:
         selected_generation = registry_generation(original_host) if original_host is not None else None
         require_feature = (_capture_tool_feature_registration(original_host, None, handler)
             if original_host is not None else None)
+        get_tool = getattr(handler, "_get_tool_by_name", None)
+        selected_skill = get_tool(skill_id) if callable(get_tool) else None
         require_skill_registration = None
+        if original_host is not None and callable(get_tool):
+            if selected_skill is None:
+                def require_skill_absent():
+                    if get_tool(skill_id) is not None:
+                        raise ResourceConflict('Task skill registration changed during admission')
+
+                require_skill_registration = require_skill_absent
+            else:
+                require_skill_registration = _capture_tool_feature_registration(
+                    original_host, selected_skill, handler, from_catalog=True)
 
         def require_original_registration():
             if self._providers.get(agent_id) is not registration:
@@ -782,7 +794,7 @@ class TaskManager:
 
         @host_approval_scope()
         async def execute_original_skill():
-            nonlocal args, session_id, require_skill_registration
+            nonlocal args, session_id
             session_id = session_id or uuid4().hex
             # #3921: coerce before PRE_TOOL_USE, so the hooks authorize the binding
             # the tool runs with (a workflow step's ``"30"`` arrives as ``30``). A
@@ -792,19 +804,7 @@ class TaskManager:
                 coerce_declared_tool_arguments,
                 hook_rewrite_argument_error,
             )
-            get_tool = getattr(handler, "_get_tool_by_name", None)
-            tool = get_tool(skill_id) if callable(get_tool) else None
-            if original_host is not None and callable(get_tool):
-                if tool is None:
-                    def require_skill_absent():
-                        if get_tool(skill_id) is not None:
-                            raise ResourceConflict('Task skill registration changed during admission')
-
-                    require_skill_registration = require_skill_absent
-                else:
-                    require_skill_registration = _capture_tool_feature_registration(
-                        original_host, tool, handler, from_catalog=True)
-            args, argument_error = coerce_declared_tool_arguments(skill_id, tool, args)
+            args, argument_error = coerce_declared_tool_arguments(skill_id, selected_skill, args)
             denied_reason = None
             if self.hooks_manager and argument_error is None:
                 from kestrel_sdk.hooks.base import HookEvent, HookInput
@@ -830,7 +830,7 @@ class TaskManager:
                 else:
                     # A rewrite the tool's wrapper would still coerce is not what
                     # the tool would run with (#3921).
-                    argument_error = hook_rewrite_argument_error(skill_id, tool, args)
+                    argument_error = hook_rewrite_argument_error(skill_id, selected_skill, args)
             # Local arguments are passed explicitly to the handler. Their durable
             # input representation must also retain exact JSON types and strings.
             argument_part = Part(

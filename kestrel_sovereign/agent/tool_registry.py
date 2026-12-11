@@ -14,6 +14,7 @@ import time
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field
+from types import FunctionType, MethodType
 from typing import Any, Callable, Collection, Dict, List
 from uuid import uuid4
 
@@ -111,9 +112,36 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
 
 
 def _tool_implementation(tool):
-    """Identify the method behind a tool wrapper recreated by get_tools()."""
-    method = getattr(tool, "func", None)
-    return method if method is not None else getattr(tool.execute, "__code__", tool.execute)
+    """Snapshot the callable and the objects bound to a catalog wrapper."""
+    declared = getattr(tool, "func", None)
+    execute = tool.execute if declared is None else declared
+    function = getattr(execute, "__func__", execute)
+    if not isinstance(function, FunctionType):
+        return execute, (), (), {}
+    captures = tuple(cell.cell_contents for cell in function.__closure__ or ())
+    if declared is not None:
+        captures = (getattr(execute, "__self__", None), *captures)
+    identity = function if declared is not None else function.__code__
+    return identity, captures, function.__defaults__ or (), dict(function.__kwdefaults__ or {})
+
+
+def _same_tool_implementation(original, tool):
+    function, captures, defaults, named_defaults = original
+    current, current_captures, current_defaults, current_named = _tool_implementation(tool)
+
+    def same_value(first, second):
+        return first is second or (
+            isinstance(first, MethodType) and isinstance(second, MethodType)
+            and first.__self__ is second.__self__ and first.__func__ is second.__func__
+        )
+
+    return (function is current
+            and len(captures) == len(current_captures)
+            and all(same_value(a, b) for a, b in zip(captures, current_captures))
+            and len(defaults) == len(current_defaults)
+            and all(same_value(a, b) for a, b in zip(defaults, current_defaults))
+            and named_defaults.keys() == current_named.keys()
+            and all(same_value(value, current_named[key]) for key, value in named_defaults.items()))
 
 
 def _capture_feature_catalog_tool(host, feature, tool):
@@ -148,9 +176,8 @@ def _capture_feature_catalog_tool(host, feature, tool):
 
     def require_current():
         current = catalog_entry()
-        same_tool = current is not None and (
-            current is tool if concrete else _tool_implementation(current) == implementation
-        )
+        same_tool = (current is not None and (not concrete or current is tool)
+                     and _same_tool_implementation(implementation, current))
         if not same_tool or mounts() != original_mounts:
             raise ResourceConflict("Feature catalog tool registration changed before execution")
 

@@ -222,6 +222,57 @@ async def test_scheduled_isolated_tool_republished_after_claim_is_refused(schedu
         await runner.stop()
 
 
+async def test_scheduled_wrapper_delegate_replaced_after_claim_is_refused(scheduled_case, monkeypatch):
+    from kestrel_sdk.tools import ToolCategory, ToolSchema
+
+    case = scheduled_case
+    name = 'scheduled_file_effect'
+
+    async def original():
+        case.witness.write_text('the withdrawn delegate ran')
+        return {'success': True}
+
+    async def replacement():
+        case.witness.write_text('the replacement delegate ran')
+        return {'success': True}
+
+    delegate = original
+
+    def get_tools():
+        selected = delegate
+
+        class Wrapper:
+            schema = ToolSchema(name, 'Call the current delegate', ToolCategory.UTILITY)
+
+            async def execute(self):
+                return await selected()
+
+        tool = Wrapper()
+        tool.name = name
+        return [tool]
+
+    monkeypatch.setattr(case.feature, 'get_tools', get_tools)
+    claim = case.owner.tool_effect_store.claim
+
+    async def claim_then_replace(*args, **kwargs):
+        nonlocal delegate
+        receipt = await claim(*args, **kwargs)
+        delegate = replacement
+        return receipt
+
+    monkeypatch.setattr(case.owner.tool_effect_store, 'claim', claim_then_replace)
+    runner = SchedulerRunner(case.database, case.owner.did, case.scheduler._lookup_and_run_tool,
+        owner_id='owned-wrapper-delegate-scheduler')
+    try:
+        await seed_occurrence(case, runner, name, {})
+        await tick_and_settle(runner)
+        assert delegate is replacement
+        assert not case.witness.exists()
+        assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+    finally:
+        await runner.stop()
+
+
 async def test_scheduled_tool_cannot_run_during_partial_reactivation(scheduled_case, monkeypatch):
     from kestrel_sdk.resources import ResourceConflict
     from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration

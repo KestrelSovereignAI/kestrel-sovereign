@@ -121,7 +121,7 @@ async def test_named_call_accepts_a_fresh_wrapper_for_the_same_skill(concrete_fe
     assert p.host.native_effect_target.read_text() == 'concrete feature effect'
 
 
-@pytest.mark.parametrize('lane', ['chat', 'subagent', 'a2a'])
+@pytest.mark.parametrize('lane', ['chat', 'subagent', 'a2a', 'a2a-async'])
 async def test_original_catalog_tool_does_not_run_after_same_feature_remount(
     concrete_feature, monkeypatch, lane,
 ):
@@ -135,6 +135,12 @@ async def test_original_catalog_tool_does_not_run_after_same_feature_remount(
     original, = p.feature.get_tools()
     replacement, = p.feature.get_tools()
     remounted = []
+    tasks_created = []
+
+    def remount():
+        monkeypatch.setattr(p.feature, 'get_tools', lambda: [replacement])
+        assert p.host.register_dynamic_tools(p.feature.name, [replacement]) == 1
+        remounted.append(True)
 
     class ReplaceDuringApproval(Hook):
         def __init__(self):
@@ -142,24 +148,42 @@ async def test_original_catalog_tool_does_not_run_after_same_feature_remount(
 
         async def execute(self, value):
             if value.tool_name == original.name and not remounted:
-                monkeypatch.setattr(p.feature, 'get_tools', lambda: [replacement])
-                assert p.host.register_dynamic_tools(p.feature.name, [replacement]) == 1
-                remounted.append(True)
+                remount()
             return HookOutput.allow()
 
-    p.host.hooks_manager.register(ReplaceDuringApproval())
+    if lane == 'a2a-async':
+        claim = p.host.tool_effect_store.claim
+
+        async def claim_then_remount(*args, **kwargs):
+            receipt = await claim(*args, **kwargs)
+            if not remounted:
+                remount()
+            return receipt
+
+        monkeypatch.setattr(p.host.tool_effect_store, 'claim', claim_then_remount)
+    else:
+        p.host.hooks_manager.register(ReplaceDuringApproval())
     manager = None
     try:
-        if lane == 'a2a':
+        if lane in ('a2a', 'a2a-async'):
             manager = manager_for(p.host.tool_effect_store.backend,
                 NativeRecipientScope(p.host.did), owns_backend=False)
             await manager.initialize()
             manager.hooks_manager = p.host.hooks_manager
             manager.register_provider(p.feature.name, p.feature.get_agent_skills(), p.feature)
+            create_task = manager.create_task
+
+            async def record_task(*args, **kwargs):
+                task = await create_task(*args, **kwargs)
+                tasks_created.append(task.id)
+                return task
+
+            monkeypatch.setattr(manager, 'create_task', record_task)
 
         async def operation():
-            if lane == 'a2a':
-                return await manager.execute_skill(p.feature.name, original.name, {})
+            if lane in ('a2a', 'a2a-async'):
+                return await manager.execute_skill(
+                    p.feature.name, original.name, {}, sync=lane == 'a2a')
             if lane == 'subagent':
                 return await p.feature._execute_subagent_tool(tool_name=original.name,
                     args={}, tools_by_name={original.name: original}, session_id='catalog-session')
@@ -174,6 +198,8 @@ async def test_original_catalog_tool_does_not_run_after_same_feature_remount(
                 pass
         assert remounted, 'Approval did not reach the catalog refresh'
         assert not p.host.native_effect_target.exists()
+        if lane == 'a2a-async':
+            assert not tasks_created
     finally:
         if manager is not None:
             await manager.close()
