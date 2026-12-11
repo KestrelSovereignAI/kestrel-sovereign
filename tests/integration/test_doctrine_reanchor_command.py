@@ -2019,32 +2019,98 @@ async def test_reanchor_refuses_new_rendered_section_that_failed_to_load(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_reanchor_accepts_canonical_soul_after_disk_seed_failure(tmp_path):
+@pytest.mark.parametrize("operation", ["tool", "direct", "startup"])
+async def test_uninspectable_soul_seed_does_not_override_source_controls(tmp_path, request, operation):
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    protected_dir = tmp_path / "protected"
+    protected_dir.mkdir()
+    protected_soul = protected_dir / "SOUL.md"
+    protected_soul.write_text("Search-root soul\n", encoding="utf-8")
+    seed = data_dir / "SOUL.md"
+    seed.symlink_to(protected_soul)
+    requested_soul = tmp_path / "SOUL.md"
+    requested_soul.write_text("Requested soul\n", encoding="utf-8")
+    request.addfinalizer(lambda: protected_dir.chmod(0o700))
+    protected_dir.chmod(0o600)
+    try:
+        seed.stat()
+    except PermissionError:
+        pass
+    else:
+        pytest.skip("The filesystem permits lookup without directory search permission")
+
+    if operation == "startup":
+        loader = BootstrapLoader(agent_data_path=str(data_dir), extra_paths=[str(tmp_path)])
+        assert loader.load()["SOUL.md"] == "Requested soul\n"
+        assert not loader.load_failures
+        return
+
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        loader = BootstrapLoader(
+            agent_data_path=str(data_dir), file_order=["AGENTS.md"], db=storage.db, agent_id=DID,
+        )
+        agent = _agent(storage, tmp_path, OrderedDict())
+        agent.context_builder._bootstrap_loader = loader
+
+        if operation == "direct":
+            with pytest.raises(PermissionError):
+                loader.add_file("SOUL.md")
+        else:
+            result = await BootstrapFeature(agent).bootstrap_add(str(requested_soul))
+            assert "Cannot inspect bootstrap source" in result.error
+            assert result.data["filename"] == "SOUL.md"
+        assert loader.file_order == ["AGENTS.md"]
+        await loader.load_db_config()
+        assert loader.file_order == ["AGENTS.md"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed_failure", ["invalid-utf8", "dangling-link", "inaccessible-link"])
+async def test_reanchor_accepts_canonical_soul_after_disk_seed_failure(
+    tmp_path, request, seed_failure,
+):
     root = tmp_path / "checkout"
     _checkout(root)
     data_dir = tmp_path / "agent-data"
     data_dir.mkdir()
-    source = SimpleNamespace(get_current_agent_resource=AsyncMock(
-        return_value=SimpleNamespace(
-            content="Canonical identity\n", resource_id="test-soul", version=1,
-        ),
-    ))
-    builder = ContextBuilder(storage=source, agent_data_path=str(data_dir))
+    (data_dir / "STRATEGY.yaml").write_text("decisions: []\n", encoding="utf-8")
+    seed = data_dir / "SOUL.md"
+    target = tmp_path / "seeds" / "soul.md"
+    if seed_failure == "invalid-utf8":
+        seed.write_bytes(b"\xff\xfe")
+    else:
+        seed.symlink_to(target)
+
     async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
         await storage.add_node(GraphNode(
             node_id=DID, node_type="agent", label="Anchored agent", properties={},
         ))
+        canonical = await storage.promote_soul_seed("Canonical identity\n", created_by=DID)
+        builder = ContextBuilder(
+            storage=storage, agent_data_path=str(data_dir), db=storage.db, agent_id=DID,
+        )
+        await builder.load_bootstrap_db_config()
+        assert "SOUL.md" not in builder._bootstrap_files
+        assert await builder.load_canonical_soul_resource() is True
+        assert builder._bootstrap_loader.load_failures == set()
+        assert builder._bootstrap_files["SOUL.md"] == canonical.content
         agent = _agent(storage, root, OrderedDict())
         agent.context_builder = builder
         before = await anchor_doctrine_bundle(
             agent, project_root=root, bootstrap_files=OrderedDict(builder._bootstrap_files),
         )
-        (data_dir / "SOUL.md").write_bytes(b"\xff\xfe")
-        builder.reload_bootstrap_files()
-        assert builder._bootstrap_loader.load_failures == {"SOUL.md"}
-        assert await builder.load_canonical_soul_resource() is True
-        assert builder._bootstrap_loader.load_failures == set()
-        assert builder._bootstrap_files["SOUL.md"] == "Canonical identity\n"
+        if seed_failure == "inaccessible-link":
+            target.parent.mkdir()
+            target.write_text("Disk seed\n", encoding="utf-8")
+            request.addfinalizer(lambda: target.parent.chmod(0o700))
+            target.parent.chmod(0o600)
+            try:
+                seed.stat()
+            except PermissionError:
+                pass
+            else:
+                pytest.skip("The filesystem permits lookup without directory search permission")
         (root / "AGENTS.md").write_text("Updated guidance\n")
         candidate = compute_doctrine_bundle_hash(
             anchored_files=resolve_anchored_paths(project_root=root),
@@ -2056,6 +2122,23 @@ async def test_reanchor_accepts_canonical_soul_after_disk_seed_failure(tmp_path)
             caller=CallerContext.sovereign(),
         )
         assert "Doctrine bundle re-anchored" in accepted
+        properties = (await storage.get_node(DID)).properties
+        assert properties["doctrine_bundle_hash"] == candidate.hash
+        roles = properties["doctrine_bundle_input_roles"]
+        assert roles["bootstrap_names"] == ["SOUL.md"]
+        source = f"agent-resource:{canonical.resource_id}:v{canonical.version}"
+        assert [json.loads(value) for value in roles["bootstrap_sources"]] == [[source, source]]
+
+        restarted = ContextBuilder(
+            storage=storage, agent_data_path=str(data_dir), db=storage.db, agent_id=DID,
+        )
+        await restarted.load_bootstrap_db_config()
+        assert "SOUL.md" not in restarted._bootstrap_files
+        expected_failures = set() if seed_failure == "dangling-link" else {"SOUL.md"}
+        assert restarted._bootstrap_loader.load_failures == expected_failures
+        assert await restarted.load_canonical_soul_resource() is True
+        assert restarted._bootstrap_loader.load_failures == set()
+        assert restarted._bootstrap_files == builder._bootstrap_files
 
 
 @pytest.mark.asyncio
@@ -2064,8 +2147,9 @@ async def test_reanchor_refuses_canonical_soul_changed_during_final_reload(tmp_p
     _checkout(root)
     data_dir = tmp_path / "agent-data"
     data_dir.mkdir()
+    content = "Canonical identity\n"
     canonical = {"value": SimpleNamespace(
-        content="Soul version one\n", resource_id="test-soul", version=1,
+        content=content, resource_id="test-soul", version=1,
     )}
 
     async def current_resource():
@@ -2099,7 +2183,7 @@ async def test_reanchor_refuses_canonical_soul_changed_during_final_reload(tmp_p
             reads += 1
             if reads == 2:
                 canonical["value"] = SimpleNamespace(
-                    content="Soul version two\n", resource_id="test-soul", version=2,
+                    content=content, resource_id="test-soul", version=2,
                 )
             return await reload()
 
@@ -2149,6 +2233,39 @@ async def test_reanchor_preserves_canonical_soul_position_after_seed_removal(tmp
         )
 
         assert "Loaded bootstrap inputs differ from a fresh durable load" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
+async def test_reanchor_refuses_dangling_soul_seed_without_canonical_resource(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    (data_dir / "STRATEGY.yaml").write_text("decisions: []\n", encoding="utf-8")
+    (data_dir / "SOUL.md").symlink_to(tmp_path / "missing-soul")
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Dangling seed", properties={},
+        ))
+        builder = ContextBuilder(
+            storage=storage, agent_data_path=str(data_dir), db=storage.db, agent_id=DID,
+        )
+        await builder.load_bootstrap_db_config()
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = builder
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(builder._bootstrap_files),
+        )
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+
+        assert "Literal candidate: unavailable" in preview
+        assert "SOUL.md" in preview
+        assert "Source confirmation token" not in preview
         assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
 
 

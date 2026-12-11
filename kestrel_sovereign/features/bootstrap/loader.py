@@ -20,9 +20,11 @@ import logging
 from os.path import realpath
 from collections import OrderedDict
 from dataclasses import dataclass
+from errno import ELOOP
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Sequence
 
+from kestrel_sovereign.bootstrap.soul_durability import SOUL_FILENAME
 from kestrel_sovereign.execution_custody import is_execution_control_error
 from kestrel_sovereign.source_identity import read_file_identity, verified_source_target
 
@@ -32,7 +34,7 @@ logger = logging.getLogger(__name__)
 # SOUL.md gets special treatment in the system prompt wrapper.
 DEFAULT_BOOTSTRAP_FILES = [
     "AGENTS.md",
-    "SOUL.md",
+    SOUL_FILENAME,
     "TOOLS.md",
     "IDENTITY.md",
     "USER.md",
@@ -236,7 +238,7 @@ class BootstrapLoader:
         self._declared_file_order = list(order)
         self._file_order: List[str] = [
             filename for filename in order
-            if self._admissible(filename, "the file order")
+            if self._admissible(filename, "the file order", existing=True)
         ]
         self._db = db
         self._agent_id = agent_id
@@ -273,7 +275,9 @@ class BootstrapLoader:
         file under another name (a link) in the search paths."""
         if names_index_only_file(filename):
             return True
-        found = self._find_file(filename)
+        # Registration needs an inspectable source even when there is no
+        # index-only file to compare against.
+        found = self._find_file(filename, require_soul_access=True)
         return found is not None and self._is_index_only_path(found)
 
     def _is_index_only_path(self, path: Path) -> bool:
@@ -286,7 +290,7 @@ class BootstrapLoader:
                     return True
         return False
 
-    def _admissible(self, filename: str, named_by: str) -> bool:
+    def _admissible(self, filename: str, named_by: str, *, existing: bool = False) -> bool:
         """Whether ``filename`` may enter the file order.
 
         The gate every way into the order passes: a file of
@@ -294,7 +298,15 @@ class BootstrapLoader:
         each file's identity again before reading it, for a link made after
         the name was admitted.
         """
-        if self.is_index_only(filename):
+        try:
+            index_only = self.is_index_only(filename)
+        except OSError:
+            if filename != SOUL_FILENAME or not existing:
+                raise
+            # The load step repeats the alias check before reading and
+            # records any failure that canonical SOUL can replace.
+            return True
+        if index_only:
             self._rejected_names.add(filename)
             logger.warning(
                 "Bootstrap: %s names %s, which is never loaded as its own "
@@ -607,7 +619,7 @@ class BootstrapLoader:
                 if file_name not in self._declared_file_order:
                     self._declared_file_order.append(file_name)
                 if file_name not in self._file_order and self._admissible(
-                    file_name, f"a bootstrap_config row of {self._agent_id}"
+                    file_name, f"a bootstrap_config row of {self._agent_id}", existing=True,
                 ):
                     self._insert_in_declared_order(file_name, validate_audit=False)
 
@@ -725,7 +737,7 @@ class BootstrapLoader:
             self._rejected_names,
             key=lambda name: declared_positions.get(name, len(declared_positions)),
         ):
-            if self._admissible(filename, "reload"):
+            if self._admissible(filename, "reload", existing=True):
                 self._insert_in_declared_order(filename)
         self._cache.clear()
         self._resolved_paths.clear()
@@ -909,12 +921,13 @@ class BootstrapLoader:
 
         self._loaded = True
 
-    def _find_file(self, filename: str) -> Optional[Path]:
+    def _find_file(self, filename: str, *, require_soul_access: bool = False) -> Optional[Path]:
         """Find a file across search paths (agent-specific first).
 
         Returns the first match, giving priority to the agent data path,
         then extra paths in order.
         """
+        uninspectable_soul = None
         for directory in self._search_paths():
             candidate = directory / filename
             if self._strict_source_lookup:
@@ -924,11 +937,32 @@ class BootstrapLoader:
                     continue
                 except OSError as exc:
                     raise ValueError(f"Cannot inspect bootstrap source {candidate}: {exc}") from exc
+                # Retain evidence that a seed exists even when its target
+                # cannot be opened. Only canonical SOUL can supersede that
+                # failure during strict ratification.
+                if filename == SOUL_FILENAME and require_soul_access:
+                    candidate.stat()
+                return candidate
+            if filename == SOUL_FILENAME:
+                try:
+                    candidate.stat()
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                except OSError as exc:
+                    if exc.errno == ELOOP:
+                        continue
+                    if require_soul_access:
+                        raise
+                    # Keep searching as normal startup did. If nothing else
+                    # loads, retain the first unusable seed as a load failure.
+                    if uninspectable_soul is None:
+                        uninspectable_soul = candidate
+                    continue
                 return candidate
             if candidate.exists():
                 return candidate
 
-        return None
+        return uninspectable_soul
 
     def _search_paths(self) -> List[Path]:
         """The directories searched, agent-specific first."""

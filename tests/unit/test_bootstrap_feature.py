@@ -346,6 +346,17 @@ class TestBootstrapLoaderPaths:
         result = loader.load()
         assert result["AGENTS.md"] == "Project agents"
 
+    def test_soul_search_skips_a_symlink_loop(self, tmp_agent_dir, extra_dir):
+        (tmp_agent_dir / "SOUL.md").symlink_to("SOUL.md")
+        (extra_dir / "SOUL.md").write_text("Project soul", encoding="utf-8")
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_agent_dir),
+            extra_paths=[str(extra_dir)],
+        )
+
+        assert loader.load()["SOUL.md"] == "Project soul"
+        assert not loader.load_failures
+
     def test_multiple_extra_paths_order(self, tmp_path):
         """First extra path shadows second."""
         dir1 = tmp_path / "dir1"
