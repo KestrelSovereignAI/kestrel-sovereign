@@ -1738,15 +1738,33 @@ def _is_path_list_or_none(value: Any) -> bool:
 
 
 def _is_doctrine_input_roles(value: Any) -> bool:
-    return (
-        isinstance(value, dict)
-        and set(value) == {"anchored_files", "bootstrap_names"}
-        and all(
+    if not isinstance(value, dict):
+        return False
+    legacy_keys = {"anchored_files", "bootstrap_names"}
+    complete_keys = legacy_keys | {"checkout_root", "default_files", "extra_files"}
+    if set(value) not in (legacy_keys, complete_keys):
+        return False
+    if not all(
             isinstance(value[key], list)
             and _is_path_list_or_none(value[key])
             and all("\r" not in item for item in value[key])
             for key in ("anchored_files", "bootstrap_names")
+    ):
+        return False
+    if set(value) == legacy_keys:
+        return True
+    root = value["checkout_root"]
+    return (
+        isinstance(root, str)
+        and 0 < len(root) <= _MAX_PATH
+        and "\n" not in root and "\r" not in root
+        and all(
+            isinstance(value[key], list)
+            and _is_path_list_or_none(value[key])
+            and all("\r" not in item for item in value[key])
+            for key in ("default_files", "extra_files")
         )
+        and value["default_files"] + value["extra_files"] == value["anchored_files"]
     )
 
 

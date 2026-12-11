@@ -1163,6 +1163,9 @@ async def test_agent_node_full_governance_vocabulary_admitted(tmp_path, mode):
                 "doctrine_bundle_input_roles": {
                     "anchored_files": ["AGENTS.md", "docs/TORTOISE_DOCTRINE.md"],
                     "bootstrap_names": [],
+                    "checkout_root": ".",
+                    "default_files": ["AGENTS.md", "docs/TORTOISE_DOCTRINE.md"],
+                    "extra_files": [],
                 },
                 "doctrine_bundle_anchored_at": _now_iso(),
                 "doctrine_anchored_paths": ["AGENTS.md"],
@@ -1183,6 +1186,8 @@ async def test_agent_node_full_governance_vocabulary_admitted(tmp_path, mode):
     ({"anchored_files": ["AGENTS.md"], "bootstrap_names": [], "note": "secret"}, ["AGENTS.md"]),
     ({"anchored_files": ["AGENTS.md\nsecret"], "bootstrap_names": []}, ["AGENTS.md\nsecret"]),
     ({"anchored_files": ["AGENTS.md"], "bootstrap_names": []}, ["OTHER.md"]),
+    ({"anchored_files": ["AGENTS.md"], "bootstrap_names": [], "checkout_root": ".",
+      "default_files": [], "extra_files": []}, ["AGENTS.md"]),
 ])
 async def test_volatile_doctrine_input_roles_require_exact_path_partition(
     tmp_path, roles, files,

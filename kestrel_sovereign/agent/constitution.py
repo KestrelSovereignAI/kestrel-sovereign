@@ -376,7 +376,8 @@ class ConstitutionMixin:
         ).isoformat()
         agent_node.properties[PROP_BUNDLE_FILES] = list(snapshot.files)
         agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(
-            snapshot, bootstrap
+            snapshot, bootstrap, project_root=project_root,
+            extra_paths=extra_paths,
         )
 
         try:

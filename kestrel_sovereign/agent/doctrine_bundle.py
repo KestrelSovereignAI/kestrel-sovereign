@@ -219,14 +219,31 @@ def compute_doctrine_bundle_hash(
 def doctrine_input_roles(
     snapshot: DoctrineBundleSnapshot,
     bootstrap_files: OrderedDict[str, str],
-) -> dict[str, List[str]]:
-    """Record which receipt entries came from checkout files and bootstrap."""
+    *,
+    project_root: Path,
+    extra_paths: Optional[List[str]],
+) -> dict[str, Any]:
+    """Record the checkout root and exact source of each receipt entry."""
     names = list(bootstrap_files)
     if names and snapshot.files[-len(names):] != names:
         raise DoctrineBundleError("Doctrine snapshot does not match loaded bootstrap inputs")
+    checkout = list(snapshot.files[:len(snapshot.files) - len(names)])
+    paths = resolve_anchored_paths(project_root=project_root, extra_paths=extra_paths)
+    defaults: List[str] = []
+    extras: List[str] = []
+    cursor = 0
+    for position, path in enumerate(paths):
+        if cursor < len(checkout) and checkout[cursor] == str(path):
+            (defaults if position < len(DEFAULT_ANCHORED_PATHS) else extras).append(str(path))
+            cursor += 1
+    if cursor != len(checkout):
+        raise DoctrineBundleError("Doctrine snapshot does not match resolved checkout inputs")
     return {
-        "anchored_files": list(snapshot.files[:len(snapshot.files) - len(names)]),
+        "anchored_files": checkout,
         "bootstrap_names": names,
+        "checkout_root": str(project_root),
+        "default_files": defaults,
+        "extra_files": extras,
     }
 
 
@@ -236,7 +253,7 @@ def compute_ratifiable_doctrine_bundle(
     extra_paths: Optional[List[str]],
     bootstrap_files: OrderedDict[str, str],
     previously_anchored_files: Optional[List[str]] = None,
-    previous_input_roles: Optional[dict[str, List[str]]] = None,
+    previous_input_roles: Optional[dict[str, Any]] = None,
     configured_bootstrap_names: Optional[List[str]] = None,
     intentionally_omitted_bootstrap_names: Optional[set[str]] = None,
     rejected_bootstrap_names: Optional[set[str]] = None,
@@ -261,10 +278,16 @@ def compute_ratifiable_doctrine_bundle(
         raise DoctrineBundleError("Previously anchored doctrine file list is unreadable")
     previous_list = previously_anchored_files or []
     previously_anchored = set(previous_list)
+    complete_roles = False
     if previous_input_roles is not None:
+        role_keys = set(previous_input_roles) if isinstance(previous_input_roles, dict) else set()
+        complete_roles = role_keys == {
+            "anchored_files", "bootstrap_names", "checkout_root",
+            "default_files", "extra_files",
+        }
         if (
             not isinstance(previous_input_roles, dict)
-            or set(previous_input_roles) != {"anchored_files", "bootstrap_names"}
+            or not (role_keys == {"anchored_files", "bootstrap_names"} or complete_roles)
             or any(
                 not isinstance(previous_input_roles[key], list)
                 or any(not isinstance(value, str) for value in previous_input_roles[key])
@@ -272,8 +295,28 @@ def compute_ratifiable_doctrine_bundle(
             )
             or previous_input_roles["anchored_files"]
             + previous_input_roles["bootstrap_names"] != previous_list
+            or (complete_roles and (
+                not isinstance(previous_input_roles["checkout_root"], str)
+                or not previous_input_roles["checkout_root"]
+                or any(
+                    not isinstance(previous_input_roles[key], list)
+                    or any(not isinstance(value, str) for value in previous_input_roles[key])
+                    for key in ("default_files", "extra_files")
+                )
+                or previous_input_roles["default_files"]
+                + previous_input_roles["extra_files"]
+                != previous_input_roles["anchored_files"]
+            ))
         ):
             raise DoctrineBundleError("Previous doctrine input roles do not match the anchor receipt")
+        if complete_roles:
+            old_root = Path(previous_input_roles["checkout_root"])
+            allowed_defaults = {
+                str(old_root / path)
+                for path in DEFAULT_ANCHORED_PATHS + [LEGACY_CONSTITUTION_MIRROR_PATH]
+            }
+            if any(path not in allowed_defaults for path in previous_input_roles["default_files"]):
+                raise DoctrineBundleError("Previous doctrine default source roles are unreadable")
         checkout_list = previous_input_roles["anchored_files"]
     else:
         checkout_list = previous_list
@@ -352,6 +395,15 @@ def compute_ratifiable_doctrine_bundle(
         previous_input_roles["bootstrap_names"]
         if previous_input_roles is not None else previous_list[cursor:]
     )
+    recorded_checkout_extras = checkout_list
+    if complete_roles:
+        previous_root = Path(previous_input_roles["checkout_root"])
+        previous_root_trusted = True
+        recorded_checkout_extras = previous_input_roles["extra_files"]
+        previous_archive_is_default = str(
+            previous_root / HISTORICAL_CONSTITUTION_MIRROR_PATH
+        ) in previous_input_roles["default_files"]
+        ambiguous_archive_source = False
     if (
         (previous_archive_is_default or ambiguous_archive_source)
         and Path(paths[0]).parts[-3:]
@@ -403,11 +455,11 @@ def compute_ratifiable_doctrine_bundle(
                 ) from exc
             rel = Path((extra_paths or [])[position - len(DEFAULT_ANCHORED_PATHS)])
             recorded_extra = (
-                str(previous_root / rel) in checkout_list
+                str(previous_root / rel) in recorded_checkout_extras
                 if previous_root_trusted and previous_root is not None and not rel.is_absolute()
                 else any(
                     matches_configured_extra(Path(recorded), str(rel))
-                    for recorded in checkout_list
+                    for recorded in recorded_checkout_extras
                 )
             )
             if recorded_extra:
@@ -746,7 +798,8 @@ async def anchor_doctrine_bundle(
             and "AGENTS.md" not in snapshot.files
         ):
             agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(
-                snapshot, bootstrap_files
+                snapshot, bootstrap_files, project_root=project_root,
+                extra_paths=extra_paths,
             )
             result = await agent.storage.compare_and_swap_node(
                 agent.agent_id, expected_properties, agent_node,
@@ -767,7 +820,10 @@ async def anchor_doctrine_bundle(
 
     agent_node.properties[PROP_BUNDLE_HASH] = snapshot.hash
     agent_node.properties[PROP_BUNDLE_FILES] = list(snapshot.files)
-    agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(snapshot, bootstrap_files)
+    agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(
+        snapshot, bootstrap_files, project_root=project_root,
+        extra_paths=extra_paths,
+    )
     agent_node.properties[PROP_BUNDLE_ANCHORED_AT] = datetime.now(
         timezone.utc
     ).isoformat()
@@ -941,7 +997,10 @@ async def reanchor_doctrine_bundle(
         agent_node.properties[PROP_BUNDLE_REANCHOR_HISTORY] = history
     agent_node.properties[PROP_BUNDLE_HASH] = snapshot.hash
     agent_node.properties[PROP_BUNDLE_FILES] = list(snapshot.files)
-    agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(snapshot, bootstrap_files)
+    agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(
+        snapshot, bootstrap_files, project_root=project_root,
+        extra_paths=extra_paths,
+    )
     agent_node.properties[PROP_BUNDLE_ANCHORED_AT] = now
     agent_node.properties[PROP_BUNDLE_REANCHOR] = {
         "timestamp": now,

@@ -565,6 +565,46 @@ async def test_reanchor_allows_intentionally_empty_rendered_section(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_reanchor_allows_inactive_rendered_section_skipped_for_budget(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    (data_dir / "SOUL.md").write_text("S" * 30)
+    loader = BootstrapLoader(
+        agent_data_path=str(data_dir),
+        file_order=["SOUL.md"],
+        max_chars_per_file=120,
+        max_total_chars=120,
+        rendered_sections=[RenderedSection(
+            name="STRATEGY_DECISION_INDEX", source="STRATEGY.yaml",
+            render=lambda _room: None,
+        )],
+    )
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = _LoaderBuilder(loader)
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(loader.load()),
+        )
+        assert "STRATEGY_DECISION_INDEX" not in loader.load_failures
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root),
+            bootstrap_files=OrderedDict(loader.load()),
+        )
+        assert candidate.hash != before.hash
+        accepted = await CommandHandler(agent).handle(
+            f"!reanchor-doctrine {candidate.hash}",
+            caller=CallerContext.sovereign(),
+        )
+        assert "Doctrine bundle re-anchored" in accepted
+
+
+@pytest.mark.asyncio
 async def test_reanchor_refuses_decision_index_source_failure_diagnostic(tmp_path):
     root = tmp_path / "checkout"
     _checkout(root)
@@ -661,6 +701,11 @@ async def test_reanchor_with_partial_relative_receipt_does_not_require_bootstrap
                 "doctrine/constitutions/v1/KESTREL_CONSTITUTION.md", "AGENTS.md",
             ],
             "bootstrap_names": [],
+            "checkout_root": ".",
+            "default_files": [
+                "doctrine/constitutions/v1/KESTREL_CONSTITUTION.md", "AGENTS.md",
+            ],
+            "extra_files": [],
         }
         tortoise.write_text("Restored Tortoise Doctrine\n")
         candidate = compute_doctrine_bundle_hash(
@@ -941,6 +986,10 @@ async def test_partial_old_receipt_cannot_lose_extra_when_checkout_moves(
         before = await anchor_doctrine_bundle(
             agent, project_root=old_root, bootstrap_files=OrderedDict(),
         )
+        roles = (await storage.get_node(DID)).properties["doctrine_bundle_input_roles"]
+        assert roles["checkout_root"] == str(old_root)
+        assert roles["default_files"] == []
+        assert str(old_root / first_extra) in roles["extra_files"]
         if drop_first_extra:
             node = await storage.get_node(DID)
             node.properties["doctrine_anchored_paths"] = ["EXTRA.md"]
@@ -953,9 +1002,15 @@ async def test_partial_old_receipt_cannot_lose_extra_when_checkout_moves(
 
 
 @pytest.mark.asyncio
-async def test_missing_optional_extra_does_not_match_nested_prior_extra(tmp_path):
+@pytest.mark.parametrize("partial_defaults", [False, True])
+async def test_missing_optional_extra_does_not_match_nested_prior_extra(
+    tmp_path, partial_defaults,
+):
     root = tmp_path / "checkout"
     _checkout(root)
+    tortoise = root / "docs/TORTOISE_DOCTRINE.md"
+    if partial_defaults:
+        tortoise.unlink()
     nested = root / "guides" / "TEAM.md"
     nested.parent.mkdir()
     nested.write_text("Guide\n")
@@ -969,6 +1024,8 @@ async def test_missing_optional_extra_does_not_match_nested_prior_extra(tmp_path
         await anchor_doctrine_bundle(
             agent, project_root=root, bootstrap_files=OrderedDict(),
         )
+        if partial_defaults:
+            tortoise.write_text("Restored doctrine\n")
         (root / "AGENTS.md").write_text("Updated guidance\n")
         candidate = compute_doctrine_bundle_hash(
             anchored_files=resolve_anchored_paths(project_root=root, extra_paths=extras),

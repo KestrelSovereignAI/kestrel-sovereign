@@ -667,7 +667,6 @@ class BootstrapLoader:
                 )
                 if room <= _MIN_USEFUL_CHARS:
                     self._sections_skipped[filename] = _SKIPPED_BUDGET
-                    self._load_failures.add(filename)
                     logger.warning(
                         f"Bootstrap budget exhausted, skipping {filename}"
                     )
@@ -676,7 +675,6 @@ class BootstrapLoader:
                     content = section.render(room)
                 except RenderedSectionOverBudget as e:
                     self._sections_skipped[filename] = _SKIPPED_BUDGET
-                    self._load_failures.add(filename)
                     logger.warning(
                         f"Bootstrap section {filename} does not fit the "
                         f"{room} chars left for it, skipping it: {e}"
@@ -704,7 +702,6 @@ class BootstrapLoader:
                     # and a cut would drop that statement or split an entry.
                     # A renderer that overruns its room is a defect: loudly.
                     self._sections_skipped[filename] = _SKIPPED_BUDGET
-                    self._load_failures.add(filename)
                     logger.error(
                         f"Bootstrap section {filename} rendered {len(content)} "
                         f"chars into {room}; leaving it out rather than "
@@ -771,7 +768,6 @@ class BootstrapLoader:
                     if remaining > _MIN_USEFUL_CHARS:
                         content = truncate_content(content, remaining)
                     else:
-                        self._load_failures.add(filename)
                         logger.warning(
                             f"Bootstrap budget exhausted, skipping {filename}"
                         )
