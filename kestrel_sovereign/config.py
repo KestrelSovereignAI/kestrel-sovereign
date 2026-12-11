@@ -251,7 +251,7 @@ def parse_duration(value: str) -> int:
     return total
 
 
-def load_section(section: str) -> Dict[str, Any]:
+def load_section(section: str, *, strict: bool = False) -> Dict[str, Any]:
     """Load a top-level section from kestrel.toml.
 
     Args:
@@ -273,9 +273,18 @@ def load_section(section: str) -> Dict[str, Any]:
                 with open(config_path, 'r', encoding='utf-8') as f:
                     data = toml.load(f)
                 result = data.get(section, {})
+                if result and not isinstance(result, dict):
+                    if strict:
+                        raise ValueError(
+                            f"Invalid {section} section in {config_path}: expected a table"
+                        )
+                    logger.warning("Invalid %s section in %s: expected a table", section, config_path)
+                    continue
                 if result:
                     return result
             except Exception as e:
+                if strict:
+                    raise ValueError(f"Cannot read {config_path}: {e}") from e
                 logger.warning(f"Error reading {config_path}: {e}")
 
     return {}

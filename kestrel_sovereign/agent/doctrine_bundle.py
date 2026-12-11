@@ -364,7 +364,7 @@ async def ratifiable_bootstrap_snapshot(
 
     try:
         durable_loader = await loader.loaded_from_durable_config()
-    except FeatureContributionRuntimeError as exc:
+    except (FeatureContributionRuntimeError, ValueError) as exc:
         raise DoctrineBundleError(
             f"Durable bootstrap configuration is invalid: {exc}"
         ) from exc
@@ -759,11 +759,21 @@ def compute_ratifiable_doctrine_bundle(
                     or same_missing_leaf(
                         path, old_extra_source(recorded),
                     )
-                    or realpath(path) == (
-                        prior_targets[target_offset + index]
-                        if prior_targets is not None else realpath(
-                            old_extra_source(recorded)
+                    or (
+                        prior_targets is not None
+                        and (
+                            same_missing_leaf(
+                                path,
+                                moved_extra_source(prior_targets[target_offset + index]),
+                            )
+                            or realpath(path) == str(moved_extra_source(
+                                prior_targets[target_offset + index]
+                            ))
                         )
+                    )
+                    or (
+                        prior_targets is None
+                        and realpath(path) == realpath(old_extra_source(recorded))
                     )
                     for index, recorded in enumerate(recorded_checkout_extras)
                 )
@@ -958,11 +968,18 @@ def reject_shadowed_bootstrap_extras(
     bootstrap_files: OrderedDict[str, str],
 ) -> None:
     """The prompt assembler would hide bootstrap input behind this extra."""
+    from kestrel_sovereign.agent.system_prompt_assembler import (
+        legacy_bootstrap_audit_name,
+    )
+
     contributing = set(contributing_files)
     shadowed = {
         path.name for path in paths[len(DEFAULT_ANCHORED_PATHS):]
         if str(path) in contributing
-    } & set(bootstrap_files)
+    } & {
+        name for name in bootstrap_files
+        if legacy_bootstrap_audit_name(name) is not None
+    }
     if shadowed:
         raise DoctrineBundleError(
             "Checkout doctrine extra shadows a bootstrap input in the prompt: "
@@ -1254,6 +1271,15 @@ async def anchor_doctrine_bundle(
     from kestrel_sovereign.features.storage_access import hides_persisted_user_content
 
     async with optional_durable_persistence_gate(_resolve_durable_persistence_gate(agent)):
+        if loader is not None:
+            current_files = OrderedDict(loader.load())
+            if (
+                current_files != captured_files
+                or _bootstrap_sources_for_loader(loader, current_files) != captured_sources
+            ):
+                raise DoctrineBundleError(
+                    "Bootstrap inputs changed during first anchor; retry from current inputs"
+                )
         agent_node.properties[PROP_BUNDLE_HASH] = snapshot.hash
         agent_node.properties[PROP_BUNDLE_FILES] = list(snapshot.files)
         if not hides_persisted_user_content(agent):

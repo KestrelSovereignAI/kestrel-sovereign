@@ -110,19 +110,27 @@ DEFAULT_MAX_CHARS_PER_FILE = 20_000      # Backward compat with context_builder
 DEFAULT_MAX_TOTAL_CHARS = 150_000        # Backward compat with context_builder
 
 
-def configured_bootstrap_budgets() -> tuple[int, int]:
+def configured_bootstrap_budgets(*, strict: bool = False) -> tuple[int, int]:
     """Read the character limits that a new ContextBuilder will use."""
     max_per_file = DEFAULT_MAX_CHARS_PER_FILE
     max_total = DEFAULT_MAX_TOTAL_CHARS
-    try:
-        from kestrel_sovereign.config import load_section
+    from kestrel_sovereign.config import load_section
 
-        config = load_section("bootstrap")
-        if config:
-            max_per_file = config.get("max_chars_per_file", max_per_file)
-            max_total = config.get("max_total_chars", max_total)
-    except Exception:
-        pass  # Preserve ContextBuilder's boot-time default policy.
+    if strict:
+        config = load_section("bootstrap", strict=True)
+    else:
+        try:
+            config = load_section("bootstrap")
+        except (OSError, ValueError, TypeError):
+            config = {}  # Preserve ContextBuilder's boot-time default policy.
+    if config:
+        max_per_file = config.get("max_chars_per_file", max_per_file)
+        max_total = config.get("max_total_chars", max_total)
+    if strict and (
+        type(max_per_file) is not int or max_per_file <= 0
+        or type(max_total) is not int or max_total <= 0
+    ):
+        raise ValueError("Bootstrap character limits must be positive integers")
     return max_per_file, max_total
 
 # Minimum remaining budget to bother truncating into (otherwise skip the file)
@@ -503,11 +511,12 @@ class BootstrapLoader:
 
     async def loaded_from_durable_config(self) -> Optional["BootstrapLoader"]:
         """Rebuild and load the bootstrap context a new process would see."""
-        max_per_file, max_total = (
-            self._budget_resolver()
-            if self._budget_resolver is not None
-            else (self._max_chars_per_file, self._max_total_chars)
-        )
+        if self._budget_resolver is configured_bootstrap_budgets:
+            max_per_file, max_total = configured_bootstrap_budgets(strict=True)
+        elif self._budget_resolver is not None:
+            max_per_file, max_total = self._budget_resolver()
+        else:
+            max_per_file, max_total = self._max_chars_per_file, self._max_total_chars
         restarted = BootstrapLoader(
             agent_data_path=str(self._agent_data_path) if self._agent_data_path else None,
             extra_paths=[str(path) for path in self._extra_paths],

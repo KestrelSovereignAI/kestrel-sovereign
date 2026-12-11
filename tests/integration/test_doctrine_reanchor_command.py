@@ -23,7 +23,9 @@ from kestrel_sovereign.agent.context_builder import ContextBuilder
 from kestrel_sovereign.auth import CallerContext
 from kestrel_sovereign.command_handler import CommandHandler
 from kestrel_sovereign.execution_custody import ExecutionAuthorityError
-from kestrel_sovereign.features.bootstrap.loader import BootstrapLoader, RenderedSection
+from kestrel_sovereign.features.bootstrap.loader import (
+    BootstrapLoader, RenderedSection, configured_bootstrap_budgets,
+)
 from kestrel_sovereign.features.bootstrap.feature import BootstrapFeature
 from kestrel_sovereign.features.strategic_memory.prompt_index import decision_index_section
 from kestrel_sovereign.storage import AsyncStorage
@@ -420,6 +422,89 @@ async def test_missing_checkout_extra_does_not_shadow_bootstrap(tmp_path):
             agent, project_root=root, bootstrap_files=bootstrap,
         )
         assert anchored.hash == candidate.hash
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_bootstrap_does_not_shadow_checkout_extra(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    (root / "HEARTBEAT.md").write_text("Checkout heartbeat doctrine\n")
+    bootstrap = OrderedDict([("HEARTBEAT.md", "Agent heartbeat instructions\n")])
+    candidate = compute_ratifiable_doctrine_bundle(
+        project_root=root, extra_paths=["HEARTBEAT.md"], bootstrap_files=bootstrap,
+    )
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Unanchored agent",
+            properties={"doctrine_anchored_paths": ["HEARTBEAT.md"]},
+        ))
+        agent = _agent(storage, root, bootstrap)
+        anchored = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=bootstrap,
+        )
+        assert anchored.hash == candidate.hash
+
+
+@pytest.mark.asyncio
+async def test_moved_checkout_retains_missing_symlink_target_extra(tmp_path):
+    old_root = tmp_path / "old-checkout"
+    _checkout(old_root)
+    target = old_root / "targets" / "TEAM.md"
+    target.parent.mkdir()
+    target.write_text("Team doctrine\n")
+    alias = old_root / "alias" / "TEAM.md"
+    alias.parent.mkdir()
+    alias.symlink_to(target)
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Symlink extra",
+            properties={"doctrine_anchored_paths": ["alias/TEAM.md"]},
+        ))
+        agent = _agent(storage, old_root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=old_root, bootstrap_files=OrderedDict(),
+        )
+        roles = (await storage.get_node(DID)).properties["doctrine_bundle_input_roles"]
+        assert roles["source_targets"][-1] == str(target)
+        new_root = tmp_path / "new-checkout"
+        old_root.rename(new_root)
+        (new_root / "alias" / "TEAM.md").unlink()
+        (new_root / "targets" / "TEAM.md").unlink()
+        with pytest.raises(DoctrineBundleError, match="Previously anchored doctrine file is missing"):
+            compute_ratifiable_doctrine_bundle(
+                project_root=new_root, extra_paths=["targets/TEAM.md"],
+                bootstrap_files=OrderedDict(),
+                previously_anchored_files=before.files,
+                previous_input_roles=roles,
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contents", [
+    "[bootstrap\ninvalid",
+    "bootstrap = 'invalid'",
+    "[bootstrap]\nmax_total_chars = 'invalid'",
+])
+async def test_invalid_bootstrap_budget_config_refuses_ratification(
+    tmp_path, monkeypatch, contents,
+):
+    from kestrel_sovereign import config
+    from kestrel_sovereign.agent.doctrine_bundle import ratifiable_bootstrap_snapshot
+
+    monkeypatch.delenv("KESTREL_DB_PATH", raising=False)
+    monkeypatch.setattr(config, "_project_root_for_config", lambda: tmp_path)
+    data = tmp_path / "agent-data"
+    data.mkdir()
+    (data / "TOOLS.md").write_text("Original tools\n")
+    loader = BootstrapLoader(
+        agent_data_path=str(data), file_order=["TOOLS.md"],
+        budget_resolver=configured_bootstrap_budgets,
+    )
+    assert loader.load()["TOOLS.md"] == "Original tools\n"
+    (tmp_path / "kestrel.toml").write_text(contents)
+    agent = SimpleNamespace(context_builder=_LoaderBuilder(loader))
+    with pytest.raises(DoctrineBundleError, match="Durable bootstrap configuration is invalid"):
+        await ratifiable_bootstrap_snapshot(agent)
 
 
 @pytest.mark.asyncio
@@ -1374,7 +1459,7 @@ async def test_reanchor_refuses_changed_restart_bootstrap_budget(tmp_path, monke
     limits = {"max_chars_per_file": 2000, "max_total_chars": 5000}
     monkeypatch.setattr(
         "kestrel_sovereign.config.load_section",
-        lambda section: limits if section == "bootstrap" else {},
+        lambda section, *, strict=False: limits if section == "bootstrap" else {},
     )
     async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
         await storage.add_node(GraphNode(

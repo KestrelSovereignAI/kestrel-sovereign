@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import pytest
 
 from kestrel_sovereign.agent.doctrine_bundle import (
+    DoctrineBundleError,
     PROP_BUNDLE_ANCHORED_AT,
     PROP_BUNDLE_FILES,
     PROP_BUNDLE_HASH,
@@ -215,13 +216,11 @@ async def test_first_anchor_captures_bootstrap_bytes_and_source_together(tmp_pat
             return await original(*args, **kwargs)
 
         monkeypatch.setattr(agent.storage, "get_node", reloaded_read)
-        await anchor_doctrine_bundle(
-            agent, project_root=project, bootstrap_files=files,
-        )
-        roles = (await raw.get_node(AGENT_ID)).properties[PROP_BUNDLE_INPUT_ROLES]
-        tools_source = roles["bootstrap_sources"][roles["bootstrap_names"].index("TOOLS.md")]
-        assert str(first) in tools_source
-        assert str(second) not in tools_source
+        with pytest.raises(DoctrineBundleError, match="changed during first anchor"):
+            await anchor_doctrine_bundle(
+                agent, project_root=project, bootstrap_files=files,
+            )
+        assert PROP_BUNDLE_HASH not in (await raw.get_node(AGENT_ID)).properties
 
 
 @pytest.mark.asyncio
