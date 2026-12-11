@@ -505,6 +505,89 @@ async def test_binding_mounted_during_activation_accepts_fresh_call_after_commit
     assert not binding.is_current
 
 
+async def test_plain_tool_promoted_during_activation_cannot_use_pending_selection(bound_operation):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
+    from kestrel_sovereign.features.base import Feature
+
+    owner, original, witness = bound_operation
+    assert owner.unregister_dynamic_tools(original.owner) == 1
+    assert not hasattr(original.tool, 'feature')
+    selections = []
+
+    class StartupFeature(Feature):
+        promote_tools_on_startup = True
+
+        @property
+        def tool_description(self):
+            return 'Promote a plain file tool during activation'
+
+        async def initialize(self):
+            pass
+
+        def get_tools(self):
+            return [original.tool]
+
+        async def post_all_features_loaded(self, agent):
+            assert self.name not in agent.features
+            assert self._kestrel_activation_pending is True
+            name, = agent._direct_tools
+            assert agent._direct_tools[name] is original.tool
+            selections.append(_capture_tool_feature_registration(agent, original.tool, tool_name=name))
+
+    feature = StartupFeature(owner)
+    await owner._activate_feature_runtime(feature)
+    assert owner.features[feature.name] is feature
+    pending_selection, = selections
+    with pytest.raises(ResourceConflict, match='before feature activation committed'):
+        pending_selection()
+
+    result = await owner.execute_named_tool(original.tool.name, {'marker': 'committed'},
+        session_id='owned-promoted-session', operation_id='owned-promoted-intent')
+    assert result['success'] is True
+    assert witness.read_text() == 'committed\n'
+
+
+async def test_named_feature_tool_replaced_after_claim_cannot_execute(bound_operation, monkeypatch):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.features.base import Feature
+
+    owner, original, witness = bound_operation
+    assert owner.unregister_dynamic_tools(original.owner) == 1
+    selected = original.tool
+
+    class CatalogFeature(Feature):
+        @property
+        def tool_description(self):
+            return 'Expose the currently registered file effect'
+
+        async def initialize(self):
+            pass
+
+        def get_tools(self):
+            return [selected]
+
+    feature = CatalogFeature(owner)
+    owner.features[feature.name] = feature
+    replacement = type(selected)()
+    claim = owner.tool_effect_store.claim
+
+    async def claim_then_replace(*args, **kwargs):
+        nonlocal selected
+        attempt = await claim(*args, **kwargs)
+        selected = replacement
+        assert owner.register_dynamic_tools(feature.tool_name, [replacement]) == 1
+        return attempt
+
+    monkeypatch.setattr(owner.tool_effect_store, 'claim', claim_then_replace)
+    with pytest.raises(ResourceConflict, match='Named feature tool registration changed'):
+        await owner.execute_named_tool(original.tool.name, {'marker': 'replaced'},
+            session_id='owned-catalog-session', operation_id='owned-catalog-intent')
+    assert selected is replacement
+    assert not witness.exists()
+    assert await owner.tool_effect_store.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+
+
 async def test_external_named_intent_and_effect_share_the_same_owned_argument_snapshot(bound_operation, monkeypatch):
     owner, binding, witness = bound_operation
     arguments = {'marker': 'original'}

@@ -45,7 +45,7 @@ def _require_original_feature_registration(host, feature, *, registered, activat
 
 def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=None,
                                        require_registered=False, for_binding=False):
-    """Retain both the exposing Feature and a wrapper's actual bound Feature.
+    """Retain the exposing Feature, mount owner, and wrapper's bound Feature.
 
     A plain mounted tool has no Feature, but its direct-tool entry and owner
     batch still identify the selected registration. A loaded Feature must also
@@ -62,9 +62,11 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
                        and direct_tools.get(direct_name) is tool)
     direct_owner = host._tool_to_feature.get(direct_name) if direct_selected else None
     direct_batch = host._explored_features.get(direct_owner) if direct_selected else None
+    mounted_feature = direct_batch.feature if isinstance(direct_batch, _OwnerRegistration) else None
     attached = getattr(tool, "feature", None)
     originals = []
-    for selected, required in ((feature, require_registered), (attached, False)):
+    for selected, required in ((mounted_feature, True),
+                               (feature, require_registered), (attached, False)):
         if selected is not None and not any(value is selected for value, _, _ in originals):
             pending = getattr(selected, "_kestrel_activation_pending", False) is True
             if pending and not for_binding:
@@ -101,6 +103,11 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
             raise ResourceConflict("Original concrete tool registration changed")
 
     return require_current
+
+
+def _tool_implementation(tool):
+    """Identify the method behind a tool wrapper recreated by get_tools()."""
+    return getattr(tool, "func", tool.execute)
 
 
 @dataclass(repr=False)
@@ -141,6 +148,7 @@ class _ToolExecution:
 class _OwnerRegistration:
     owner: str
     registration_id: str
+    feature: Any | None = None
     task_holds: set = field(default_factory=set)
 
 
@@ -626,6 +634,7 @@ class ToolRegistryMixin:
     def register_dynamic_tools(
         self, owner: str, tools, *, pin: bool = False,
         on_registered: Callable[[Any, GovernedToolBinding], None] | None = None,
+        feature: Any | None = None,
     ) -> int:
         """Mount runtime tools owned by ``owner`` into the direct-tool registry.
 
@@ -651,6 +660,8 @@ class ToolRegistryMixin:
         ``owner`` is recorded in ``_explored_features`` so eviction and
         :meth:`unregister_dynamic_tools` treat feature- and non-feature owners
         uniformly. ``pin=True`` exempts the owner from LRU eviction.
+        A host promotion passes its ``feature`` so the batch retains its
+        owner even before activation publishes the feature in the host map.
 
         ``schema.model_visible=False`` keeps a tool mounted and governed but
         omits it from model schemas. Exposure is not authorization. A synchronous
@@ -706,7 +717,7 @@ class ToolRegistryMixin:
         # first because it is the first to hash ``owner`` (an unhashable owner
         # is the one failure left), and a dict insert that fails changes nothing.
         registration_id = uuid4().hex
-        registration = _OwnerRegistration(owner, registration_id)
+        registration = _OwnerRegistration(owner, registration_id, feature=feature)
         self._explored_features[owner] = registration
         if pin:
             self._pinned_features.add(owner)
@@ -780,7 +791,7 @@ class ToolRegistryMixin:
         # registration failure rather than letting it propagate would
         # silently ship an honesty-violating tool, so we let it surface.
         enforce_tool_result_contract(feature)
-        self.register_dynamic_tools(feature.tool_name, feature.get_tools())
+        self.register_dynamic_tools(feature.tool_name, feature.get_tools(), feature=feature)
 
     def _acquire_task_owner_hold(self, binding, *, max_holds: int,
                                  max_held_tools: int) -> _TaskOwnerHold:
