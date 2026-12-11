@@ -201,6 +201,18 @@ def test_live_mount_owner_cannot_change_feature(agent):
     assert not original.is_current
 
 
+def test_standalone_mount_can_add_tools_after_a_feature_publishes_its_owner_key(agent):
+    later = SimpleNamespace(name='Later', tool_name='later', agent=agent, enabled=True)
+    original, = _mount(agent, later.tool_name, [_Tool('first_tool')])
+    agent.features[later.name] = later
+
+    added, = _mount(agent, later.tool_name, [_Tool('second_tool')])
+    assert added.is_current
+    assert not original.is_current
+    assert agent._direct_tools[original.name] is original.tool
+    assert agent._explored_features[later.tool_name].feature is None
+
+
 def test_a_shared_cached_definition_keeps_each_owners_name(agent):
     shared = _CachingTool("search")
     _mount(agent, "native", [shared])

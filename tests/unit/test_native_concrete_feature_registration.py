@@ -17,7 +17,7 @@ from tests.utils.native_tool_effects import drive_native
 pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(30)]
 
 
-@pytest_asyncio.fixture(params=[(Feature, 'decorated'), (Feature, 'plain'), (SDKFeature, 'decorated'), (SDKFeature, 'plain'), (Feature, 'partial'), (Feature, 'metadata'), (Feature, 'abc'), (Feature, 'super')], ids=['core-decorated', 'core-plain', 'sdk-decorated', 'sdk-plain', 'core-partial', 'core-metadata', 'core-abc', 'core-super'])
+@pytest_asyncio.fixture(params=[(Feature, 'decorated'), (Feature, 'plain'), (SDKFeature, 'decorated'), (SDKFeature, 'plain'), (Feature, 'partial'), (Feature, 'metadata'), (Feature, 'abc'), (Feature, 'super'), (Feature, 'instance-execute')], ids=['core-decorated', 'core-plain', 'sdk-decorated', 'sdk-plain', 'core-partial', 'core-metadata', 'core-abc', 'core-super', 'core-instance-execute'])
 async def concrete_feature(native_tool_effect_agent, tmp_path, request):
     host = await native_tool_effect_agent(did='did:test:concrete-original')
     foreign = await native_tool_effect_agent(did=host.did)
@@ -85,6 +85,13 @@ async def concrete_feature(native_tool_effect_agent, tmp_path, request):
             wrapper = PlainTool()
             if tool_style == 'metadata':
                 wrapper.metadata = metadata
+            if tool_style == 'instance-execute':
+                wrapper.owner = original_feature
+
+                async def execute():
+                    return await wrapper.owner.concrete_effect()
+
+                wrapper.execute = execute
             return [wrapper]
 
     feature = ConcreteFeature(host)

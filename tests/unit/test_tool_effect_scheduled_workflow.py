@@ -289,7 +289,7 @@ async def test_scheduled_tool_argument_contract_changed_after_claim_is_refused(
         await runner.stop()
 
 
-@pytest.mark.parametrize('binding', ['closure', 'instance', 'slot', 'class', 'super'])
+@pytest.mark.parametrize('binding', ['closure', 'instance', 'slot', 'class', 'super', 'func-wrapper'])
 async def test_scheduled_wrapper_delegate_replaced_after_claim_is_refused(
     scheduled_case, monkeypatch, binding,
 ):
@@ -359,6 +359,8 @@ async def test_scheduled_wrapper_delegate_replaced_after_claim_is_refused(
             tool = DelegatingWrapper()
         else:
             tool = Wrapper()
+        if binding == 'func-wrapper':
+            tool.func = original
         tool.name = skill_name
         return [tool]
 

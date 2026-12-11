@@ -143,33 +143,26 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
 
 
 def _tool_implementation(tool, *, concrete):
-    """Snapshot the callable and the objects bound to a catalog wrapper."""
+    """Snapshot both the execution boundary and any separately bound delegate."""
     declared = getattr(tool, "func", None)
-    execute = tool.execute if declared is None else declared
-    stable_callable = concrete or declared is not None
+    return (
+        _callable_binding(tool.execute, tool, stable=concrete),
+        _callable_binding(declared, tool, stable=True) if declared is not None else None,
+    )
 
-    def bound_value(value):
-        # Concrete callables keep their live state. For recreated wrappers,
-        # equivalent metadata may be allocated anew on every catalog read.
-        if stable_callable and type(value) in (dict, list, tuple):
-            return _BindingReference(value)
-        return _freeze_binding(value, retain_containers=True)
 
-    def bindings(args, kwargs):
-        return (tuple(bound_value(value) for value in args),
-                {key: bound_value(value) for key, value in kwargs.items()})
-
+def _callable_binding(execute, tool, *, stable):
+    freeze = partial(_freeze_binding, retain_containers=True, wrapper=None if stable else tool)
     applications = []
     while isinstance(execute, partial):
-        applications.append(bindings(execute.args, execute.keywords or {}))
+        applications.append(freeze((execute.args, execute.keywords)))
         execute = execute.func
     function = getattr(execute, "__func__", execute)
-    if stable_callable or not isinstance(function, FunctionType):
-        receiver = getattr(execute, "__self__", None)
-        return _BindingReference(function), _BindingReference(receiver), applications
-    captures = _wrapper_method_captures(function, type(tool).__mro__)
-    return (_BindingReference(function.__code__), tuple(bound_value(value) for value in captures),
-            bindings(function.__defaults__ or (), function.__kwdefaults__ or {}), applications)
+    implementation = (_BindingReference(function) if stable or not isinstance(function, FunctionType)
+                      else freeze(_wrapper_method_fields(function, type(tool).__mro__)))
+    receiver = getattr(execute, "__self__", None)
+    binding = _WRAPPER_SELF if not stable and receiver is tool else _BindingReference(receiver)
+    return implementation, binding, applications
 
 
 @dataclass(eq=False, frozen=True, repr=False)
@@ -190,13 +183,19 @@ class _ContainerBinding:
                 and (self.value is other.value or self.snapshot == other.snapshot))
 
 
-def _freeze_binding(value, ancestors=frozenset(), *, retain_containers=False):
+_WRAPPER_SELF = object()
+
+
+def _freeze_binding(value, ancestors=frozenset(), *, retain_containers=False, wrapper=None):
     """Retain opaque targets by identity and copy ordinary metadata by value."""
+    if wrapper is not None and value is wrapper:
+        return _WRAPPER_SELF
     kind = type(value)
     if kind in (str, bytes, bool, int, float, type(None)):
         return kind, value
     if isinstance(value, MethodType):
-        return MethodType, _BindingReference(value.__func__), _BindingReference(value.__self__)
+        receiver = _WRAPPER_SELF if value.__self__ is wrapper else _BindingReference(value.__self__)
+        return MethodType, _BindingReference(value.__func__), receiver
     if isinstance(value, ToolSchema):
         return _freeze_binding(value.to_openai_format(), ancestors)
     if id(value) in ancestors:
@@ -204,7 +203,7 @@ def _freeze_binding(value, ancestors=frozenset(), *, retain_containers=False):
     seen = ancestors | {id(value)}
 
     def freeze(item):
-        return _freeze_binding(item, seen, retain_containers=retain_containers)
+        return _freeze_binding(item, seen, retain_containers=retain_containers, wrapper=wrapper)
 
     if kind is dict and all(type(key) is str for key in value):
         snapshot = dict, {key: freeze(item) for key, item in value.items()}
@@ -215,32 +214,38 @@ def _freeze_binding(value, ancestors=frozenset(), *, retain_containers=False):
     return _ContainerBinding(value, snapshot) if retain_containers else snapshot
 
 
-def _wrapper_method_captures(method, wrapper_classes):
-    """Use the class declaration for a recreated method's own super() cell."""
+def _wrapper_method_fields(method, wrapper_classes, ancestors=frozenset()):
+    """Retain wrapper code through decorators and normalize its own class cell."""
     captures = []
+    seen = ancestors | {method}
+    wrapped = getattr(method, "__wrapped__", None)
     for name, cell in zip(method.__code__.co_freevars, method.__closure__ or ()):
         value = cell.cell_contents
         if name == '__class__' and any(value is cls for cls in wrapper_classes):
             value = (type, value.__module__, value.__qualname__)
+        elif value is wrapped and isinstance(value, FunctionType) and value not in seen:
+            value = _wrapper_method_fields(value, wrapper_classes, seen)
         captures.append(value)
-    return tuple(captures)
+    return method.__code__, tuple(captures), method.__defaults__, method.__kwdefaults__
 
 
 def _wrapper_bindings(tool):
     """Capture bound class and instance values of a recreated plain wrapper."""
-    freeze = partial(_freeze_binding, retain_containers=True)
-    bindings = {name: freeze(value) for name, value in getattr(tool, "__dict__", {}).items()}
+    freeze = partial(_freeze_binding, retain_containers=True, wrapper=tool)
+    callables = {"execute", "func"}
+    bindings = {name: freeze(value) for name, value in getattr(tool, "__dict__", {}).items()
+                if name not in callables}
 
     def method_binding(method, cls, name):
         if isinstance(method, FunctionType) and method.__qualname__ == f"{cls.__qualname__}.{name}":
-            captures = _wrapper_method_captures(method, (cls,))
-            return freeze((method.__code__, captures, method.__defaults__, method.__kwdefaults__))
+            return freeze(_wrapper_method_fields(method, (cls,)))
         return freeze(method)
 
     for depth, cls in enumerate(type(tool).__mro__):
         bindings[depth] = (cls.__module__, cls.__qualname__)
         for name, member in vars(cls).items():
-            if name.startswith("__") or name == "_abc_impl" or (depth == 0 and name == "execute"):
+            if (name.startswith("__") or name == "_abc_impl"
+                    or (name in callables and (depth == 0 or isinstance(member, MemberDescriptorType)))):
                 continue
             if isinstance(member, MemberDescriptorType):
                 try:
@@ -299,8 +304,7 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalo
     # while retaining the exact object for concrete catalogs.
     concrete = published is tool or (published is not None and second is published)
     implementation = _tool_implementation(tool, concrete=concrete)
-    wrapper_bindings = (_wrapper_bindings(tool)
-        if not concrete and getattr(tool, "func", None) is None else None)
+    wrapper_bindings = None if concrete else _wrapper_bindings(tool)
 
     def mounts():
         matching = []
@@ -938,9 +942,8 @@ class ToolRegistryMixin:
         if feature is None:
             feature = _activating_mount_feature(self)
         if feature is None:
-            feature = self._feature_for_tool_owner(owner)
-        if feature is None and isinstance(previous, _OwnerRegistration):
-            feature = previous.feature
+            feature = (previous.feature if isinstance(previous, _OwnerRegistration)
+                       else self._feature_for_tool_owner(owner))
         activation = getattr(feature, "_kestrel_activation_token", None)
         if (isinstance(previous, _OwnerRegistration)
                 and (previous.feature is not feature or previous.feature_activation is not activation)

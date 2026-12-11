@@ -7456,7 +7456,7 @@ class ProxyFeature(Feature):
                 )
         self._idle_monitor_task: asyncio.Task[None] | None = None
         self._idle_retired = False
-        self._idle_catalog_context: tuple[dict[str, Any], Path | None, Path | None] | None = None
+        self._idle_catalog_context: tuple[bytes, Path | None, Path | None] | None = None
         self._activity_generation = 0
         self._last_used_monotonic: float | None = None
         self._last_used_at: datetime | None = None
@@ -15357,7 +15357,7 @@ class ProxyFeature(Feature):
                     await self._reopen_traffic_gate()
                     reopened = True
                     return False
-                catalog_context = (copy.deepcopy(self._host_config), self._venv_path, self._bin_path)
+                catalog_context = self._tool_catalog_context()
                 client = self._client
                 self._client = None
                 retired = await self._retire_detached_client(client)
@@ -15551,8 +15551,9 @@ class ProxyFeature(Feature):
                     await self._ensure_host_config_loaded()
                     if self._is_telegram_runtime():
                         await self._resolve_hosted_telegram_startup_attestation()
-                    context = (self._host_config, self._venv_path, self._bin_path)
-                    await self._connect_client(preserve_tool_handles=context == self._idle_catalog_context)
+                    await self._connect_client(
+                        preserve_tool_handles=self._tool_catalog_context() == self._idle_catalog_context,
+                    )
                     self._assert_child_start_allowed()
                     self._reload_gen += 1
                     self._idle_wake_count += 1
@@ -15605,6 +15606,10 @@ class ProxyFeature(Feature):
                 refresh_disk=True,
                 refresh_environment=refresh_environment_after_wake,
             )
+
+    def _tool_catalog_context(self) -> tuple[bytes, Path | None, Path | None]:
+        config = json.dumps(self._host_config, sort_keys=True).encode()
+        return hashlib.sha256(config).digest(), self._venv_path, self._bin_path
 
     async def _supervise(self) -> None:
         terminal_unwind = False

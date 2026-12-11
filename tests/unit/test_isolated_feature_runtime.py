@@ -1461,14 +1461,16 @@ async def test_idle_wake_recreates_missing_core_managed_venv(monkeypatch, tmp_pa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('retry', [False, True])
+@pytest.mark.parametrize('typed', [False, True])
 async def test_idle_wake_reloads_durable_config_changed_by_another_replica(
-    monkeypatch, tmp_path, retry,
+    monkeypatch, tmp_path, retry, typed,
 ):
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
     monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
-    durable_config = {"api_token": "old-token"}
+    old_value, new_value = (True, 1) if typed else ("old-setting", "new-setting")
+    durable_config = {"setting": old_value}
     clients = []
 
     class WakeClient(FakeIsolatedClient):
@@ -1490,21 +1492,22 @@ async def test_idle_wake_reloads_durable_config_changed_by_another_replica(
     monkeypatch.setattr(feature, "_load_host_config", load_host_config)
     await feature.initialize()
     original_tool, = feature.get_tools()
-    assert clients[0].kwargs["config"] == {"api_token": "old-token"}
+    assert clients[0].kwargs["config"] == {"setting": old_value}
     feature._last_used_monotonic -= 7200
     assert await feature._retire_idle_generation(
         expected_activity_generation=feature._activity_generation,
         expected_last_used=feature._last_used_monotonic,
     )
 
-    durable_config["api_token"] = "new-token"
+    durable_config["setting"] = new_value
     if retry:
         assert not (await feature.call_isolated_tool('ping', {'message': 'retry'}))['success']
         assert feature._idle_retired
     assert (await feature.call_isolated_tool("ping", {"message": "wake"}))["success"]
 
     assert len(clients) == (3 if retry else 2)
-    assert clients[-1].kwargs["config"] == {"api_token": "new-token"}
+    applied = clients[-1].kwargs["config"]["setting"]
+    assert type(applied) is type(new_value) and applied == new_value
     current_tool, = feature.get_tools()
     assert current_tool is not original_tool
     await feature.shutdown()
