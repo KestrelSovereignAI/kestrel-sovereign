@@ -186,8 +186,59 @@ async def canonical_subagent(bound_operation, request):
         await reader.stop()
 
 
+def mount_unrelated_direct_tool(host, owner):
+    host.register_dynamic_tools(owner, list(host._direct_tools.values())[:1])
+
+
 @pytest.mark.parametrize('lane', ['chat', 'named'])
-@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'foreign-owner', 'registry'])
+async def test_unrelated_mount_after_permission_keeps_canonical_dispatch(canonical_subagent, lane):
+    host, _, witness, model, _, _, invoke = canonical_subagent
+
+    class MountAfterPermission(Hook):
+        def __init__(self):
+            super().__init__('canonical-unrelated-mount', [HookEvent.PRE_SUBAGENT_CALL])
+
+        async def execute(self, value):
+            mount_unrelated_direct_tool(host, 'canonical-unrelated-permission')
+            return HookOutput.allow()
+
+    host.hooks_manager.register(MountAfterPermission())
+    result = await invoke(lane)
+    assert result['success'] is True
+    assert model.calls == 1
+    assert witness.read_text().splitlines() == ['original']
+    assert await host.tool_effect_store.database.fetchall(
+        'SELECT state FROM tool_effect_claims') == [('RETURNED_OK',)]
+
+
+@pytest.mark.parametrize('inline', [False, True], ids=['loop', 'owned-reader'])
+async def test_unrelated_mount_before_leaf_keeps_canonical_effect(canonical_subagent, inline):
+    host, _, witness, model, _, _, invoke = canonical_subagent
+    model.before_tool = lambda: mount_unrelated_direct_tool(host, 'canonical-unrelated-leaf')
+    model.inline = inline
+    result = await invoke('chat')
+    assert result['success'] is True
+    assert witness.read_text().splitlines() == ['original']
+    assert await host.tool_effect_store.database.fetchall(
+        'SELECT state FROM tool_effect_claims') == [('RETURNED_OK',)]
+
+
+@pytest.mark.parametrize('lane', ['chat', 'named'])
+async def test_unrelated_mount_during_text_completion_keeps_canonical_dispatch(
+    canonical_subagent, lane,
+):
+    host, _, witness, model, _, _, invoke = canonical_subagent
+    model.before_tool = lambda: mount_unrelated_direct_tool(host, 'canonical-unrelated-text')
+    model.text_only = True
+    result = await invoke(lane)
+    assert result['success'] is True
+    assert model.calls == 1
+    assert not witness.exists()
+    assert await host.tool_effect_store.database.fetchall('SELECT state FROM tool_effect_claims') == []
+
+
+@pytest.mark.parametrize('lane', ['chat', 'named'])
+@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'foreign-owner'])
 async def test_canonical_subagent_revalidates_original_permission_registration(
     canonical_subagent, native_tool_effect_agent, lane, change,
 ):
@@ -210,8 +261,6 @@ async def test_canonical_subagent_revalidates_original_permission_registration(
                 feature.enabled = False
             elif change == 'foreign-owner':
                 feature.agent = foreign
-            else:
-                host.register_dynamic_tools('canonical-generation-change', list(host._direct_tools.values())[:1])
             return HookOutput.allow()
 
     policy = ReplaceAfterPermission()
@@ -279,7 +328,7 @@ async def test_uncertain_canonical_leaf_retains_audit_checkpoint_and_replay_fenc
 
 
 @pytest.mark.parametrize('inline', [False, True], ids=['loop', 'owned-reader'])
-@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'registry'])
+@pytest.mark.parametrize('change', ['feature', 'method', 'disabled'])
 async def test_canonical_loop_keeps_the_original_registration_at_its_leaf(canonical_subagent, inline, change):
     host, feature, witness, model, _, _, invoke = canonical_subagent
     replacement = type(feature)(host)
@@ -290,8 +339,6 @@ async def test_canonical_loop_keeps_the_original_registration_at_its_leaf(canoni
             feature.execute_as_subagent = replacement.execute_as_subagent
         elif change == 'disabled':
             feature.enabled = False
-        else:
-            host.register_dynamic_tools('canonical-late-generation', list(host._direct_tools.values())[:1])
     model.before_tool = change_before_leaf
     model.inline = inline
     await invoke('chat')
@@ -408,7 +455,7 @@ async def test_registration_refusal_stops_the_original_loop_without_continuation
 
 
 @pytest.mark.parametrize('lane', ['chat', 'named'])
-@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'foreign-owner', 'registry'])
+@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'foreign-owner'])
 async def test_text_only_completion_cannot_promote_a_withdrawn_original_feature(
     canonical_subagent, native_tool_effect_agent, lane, change,
 ):
@@ -424,8 +471,6 @@ async def test_text_only_completion_cannot_promote_a_withdrawn_original_feature(
             feature.enabled = False
         elif change == 'foreign-owner':
             feature.agent = foreign
-        else:
-            host.register_dynamic_tools('original-text-completion', list(host._direct_tools.values())[:1])
     model.before_tool = withdraw_during_response
     model.text_only = True
     if lane == 'named':
