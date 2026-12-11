@@ -7172,7 +7172,8 @@ class _ToolCatalogContext:
     bin_path: Path | None
     executable_identity: tuple[int, int, int, int, int]
     venv_identity: tuple[int, int] | None
-    service_files: tuple[tuple[Path, tuple[int, int, int, int, int]], ...] = ()
+    service_revision: bytes | None
+    reclaim_generation: int
 
 
 class IsolatedFeatureTool(AgentTool):
@@ -9095,8 +9096,7 @@ class ProxyFeature(Feature):
             self._assert_child_start_allowed()
             if catalog_context != self._capture_tool_catalog_context(effective_config):
                 catalog_context = None
-            if (preserve_tool_handles and catalog_context is not None
-                    and catalog_context == self._published_catalog_context):
+            if preserve_tool_handles and self._can_reuse_tool_catalog(catalog_context):
                 existing = {tool.name: tool for tool in self._tools if isinstance(tool, IsolatedFeatureTool)}
                 for index, tool in enumerate(tools):
                     original = existing.get(tool.name)
@@ -9122,7 +9122,7 @@ class ProxyFeature(Feature):
             # Publish mounts only after event registration succeeds. Once they
             # are visible, a refresh may evict another owner's live binding.
             self._assert_child_start_allowed()
-            self._refresh_promoted_mounts(previous_tools, tools)
+            self._refresh_promoted_mounts(tools)
         except BaseException as exc:
             # A client whose event registration failed must not remain
             # reachable through host tools while its caller unwinds.  Shutdown
@@ -9162,11 +9162,9 @@ class ProxyFeature(Feature):
         # A replacement re-arms a monitor that ended in the prior generation.
         self._start_idle_monitor()
 
-    def _refresh_promoted_mounts(self, previous: List[AgentTool], tools: List[AgentTool]) -> None:
+    def _refresh_promoted_mounts(self, tools: List[AgentTool]) -> None:
         from kestrel_sovereign.agent.tool_registry import ToolRegistryMixin
 
-        if len(tools) == len(previous) and all(current is new for current, new in zip(previous, tools)):
-            return
         if isinstance(self.agent, ToolRegistryMixin):
             self.agent._refresh_promoted_feature_tools(self, tools)
 
@@ -9187,7 +9185,7 @@ class ProxyFeature(Feature):
         refreshed_tools = [IsolatedFeatureTool(self, meta) for meta in advertised_tools]
         if self._client is not client:
             raise RuntimeError("isolated feature client changed during inventory refresh")
-        self._refresh_promoted_mounts(self._tools, refreshed_tools)
+        self._refresh_promoted_mounts(refreshed_tools)
         self._unregister_channel_bridge()
         self._tools = refreshed_tools
         if self._published_catalog_context is not None:
@@ -15589,7 +15587,8 @@ class ProxyFeature(Feature):
                     self._venv_path, self._bin_path = self.resolve_runtime_paths()
                     if self._bin_path is None:
                         catalog_context = self._published_catalog_context
-                        self._published_catalog_context = None
+                        if not self._is_reclaimed_catalog(catalog_context):
+                            self._published_catalog_context = None
                         await self._ensure_venv_without_blocking_event_loop()
                         if self._last_cache_hit is True:
                             self._published_catalog_context = catalog_context
@@ -15665,58 +15664,92 @@ class ProxyFeature(Feature):
         info = path.stat()
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
-    def _installed_callable_files(self, venv_path: Path, module: str) -> tuple[Path, ...]:
-        """Use the installed distribution's inventory without importing plugin code."""
+    def _is_reclaimed_catalog(self, context: _ToolCatalogContext | None) -> bool:
+        return (context is not None and self._runtime_venv_is_core_managed()
+                and self._workspace_reclaim_generation > context.reclaim_generation)
+
+    def _can_reuse_tool_catalog(self, current: _ToolCatalogContext | None) -> bool:
+        original = self._published_catalog_context
+        if current is None or original is None:
+            return False
+        if current == original:
+            return True
+        if not self._is_reclaimed_catalog(original) or current.service_revision is None:
+            return False
+        # Core reclaimed this workspace. The replacement may use new inodes
+        # only when the installed service and its launch contract are identical.
+        return current == replace(original, venv_identity=current.venv_identity,
+                                   executable_identity=current.executable_identity,
+                                   reclaim_generation=current.reclaim_generation)
+
+    def _installed_service_revision(self, venv_path: Path, target: _IsolatedServiceTarget,
+                                    executable: Path) -> bytes | None:
+        """Read the installed distribution's launch files without importing plugin code."""
         venv = venv_path.resolve()
         roots = ([venv / 'Lib' / 'site-packages'] if os.name == 'nt'
                  else list(venv.glob('lib/python*/site-packages')))
         if len(roots) != 1:
-            return ()
+            return None
         site_packages, = roots
         distributions = tuple(importlib_metadata.Distribution.discover(
             name=self.runtime.distribution, path=[str(site_packages)]))
         if len(distributions) != 1:
-            return ()
+            return None
         distribution, = distributions
         if not distribution.read_text('RECORD'):
-            return ()
+            return None
         files = {file.locate().resolve() for file in distribution.files or () if file.suffix != '.pyc'}
         if not all(path.is_relative_to(venv) and path.is_file() for path in files):
-            return ()
+            return None
 
-        package = site_packages
-        parent_sources = []
-        parents, _, leaf = module.rpartition('.')
-        for name in parents.split('.') if parents else ():
-            package /= name
-            parent_sources.append(package / '__init__.py')
-        package_source = package / leaf / '__init__.py'
-        source = package_source if package_source.is_file() else package / f'{leaf}.py'
-        if not all(path.resolve() in files for path in (*parent_sources, source)):
-            return ()
-        return tuple(sorted(files))
+        if target.module is not None:
+            package = site_packages
+            parent_sources = []
+            parents, _, leaf = target.module.rpartition('.')
+            for name in parents.split('.') if parents else ():
+                package /= name
+                parent_sources.append(package / '__init__.py')
+            package_source = package / leaf / '__init__.py'
+            source = package_source if package_source.is_file() else package / f'{leaf}.py'
+            if not all(path.resolve() in files for path in (*parent_sources, source)):
+                return None
+        elif executable.resolve() not in files:
+            return None
+
+        def digest(path: Path) -> str:
+            with path.open('rb') as stream:
+                return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+        installed_records = []
+        for installed in importlib_metadata.Distribution.discover(path=[str(site_packages)]):
+            record = installed.read_text('RECORD')
+            if not record:
+                return None
+            installed_records.append((installed.name, installed.version, hashlib.sha256(record.encode()).hexdigest()))
+        evidence = (target.raw, digest(executable), sorted(installed_records),
+                    [(str(path.relative_to(venv)), digest(path)) for path in sorted(files)])
+        return hashlib.sha256(json.dumps(evidence).encode()).digest()
 
     def _capture_tool_catalog_context(self, config: Dict[str, Any]) -> _ToolCatalogContext | None:
         venv_identity = None
-        service_files = ()
+        service_revision = None
         try:
+            executable = Path(self._service_command()[0])
             if self._bin_path is None:
                 if self._venv_path is None:
                     return None
                 venv = self._venv_path.stat()
                 venv_identity = venv.st_dev, venv.st_ino
-                module = self._required_service_target().module
-                if module is not None:
-                    files = self._installed_callable_files(self._venv_path, module)
-                    if not files:
-                        return None
-                    service_files = tuple((path, self._tool_catalog_file_identity(path))
-                                          for path in files)
-            executable_identity = self._tool_catalog_file_identity(Path(self._service_command()[0]))
+                target = self._required_service_target()
+                service_revision = self._installed_service_revision(self._venv_path, target, executable)
+                if target.is_callable and service_revision is None:
+                    return None
+            executable_identity = self._tool_catalog_file_identity(executable)
         except OSError:
             return None
         return _ToolCatalogContext(self._tool_catalog_config_digest(config), self._venv_path,
-                                   self._bin_path, executable_identity, venv_identity, service_files)
+                                   self._bin_path, executable_identity, venv_identity,
+                                   service_revision, self._workspace_reclaim_generation)
 
     async def _supervise(self) -> None:
         terminal_unwind = False

@@ -1578,20 +1578,24 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change', ['none', 'source', 'delegate', 'missing'])
+@pytest.mark.parametrize('change', ['none', 'source', 'delegate', 'missing', 'reclaim', 'reclaim-changed'])
 async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_path, change):
+    from kestrel_sdk.resources import ResourceConflict
+
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / 'agent' / 'kestrel_prime.db')
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
     monkeypatch.delenv('KESTREL_FEATURE_TESTFEATURE_BIN', raising=False)
     runtime = replace(_idle_test_runtime(), service='test_pkg.service:main')
     feature = ProxyFeature(agent, runtime, client_factory=FakeIsolatedClient)
+    delegate = 'def main():\n    return 1\n'
 
     async def provision():
         venv = feature._venv_path
         python = isolated_runtime._venv_python(venv)
         python.parent.mkdir(parents=True, exist_ok=True)
-        if not python.exists():
+        exists = python.exists()
+        if not exists:
             python.write_text('isolated interpreter')
             python.chmod(0o700)
             if os.name == 'nt':
@@ -1603,7 +1607,7 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
             source.parent.mkdir(parents=True)
             source.with_name('__init__.py').touch()
             source.write_text('from .handler import main\n')
-            source.with_name('handler.py').write_text('def main():\n    return 1\n')
+            source.with_name('handler.py').write_text(delegate)
             metadata = site_packages / 'test_pkg-0.1.0.dist-info'
             metadata.mkdir()
             (metadata / 'METADATA').write_text('Name: test-pkg\nVersion: 0.1.0\n')
@@ -1611,7 +1615,7 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
                 'test_pkg/__init__.py,,\ntest_pkg/service.py,,\ntest_pkg/handler.py,,\n'
                 'test_pkg-0.1.0.dist-info/METADATA,,\ntest_pkg-0.1.0.dist-info/RECORD,,\n'
             )
-        feature._last_cache_hit = True
+        feature._last_cache_hit = exists
 
     monkeypatch.setattr(feature, '_ensure_venv_without_blocking_event_loop', provision)
     await feature.initialize()
@@ -1622,6 +1626,18 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
             expected_activity_generation=feature._activity_generation,
             expected_last_used=feature._last_used_monotonic,
         )
+        if change in ('reclaim', 'reclaim-changed'):
+            await feature.reclaim_idle_workspace()
+            if change == 'reclaim-changed':
+                delegate = 'def main():\n    return 2\n'
+                with pytest.raises(ResourceConflict, match='Isolated tool registration changed'):
+                    await original.execute(message='pending tool')
+                assert feature._client.calls == []
+            else:
+                assert (await original.execute(message='pending tool'))['success']
+                assert feature.get_tools() == [original]
+                assert feature._client.calls == [('ping', {'message': 'pending tool'})]
+            return
         source, = feature._venv_path.glob('**/site-packages/test_pkg/service.py')
         if change == 'source':
             source.write_text('def main():\n    return 200\n')
@@ -1641,7 +1657,6 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
 async def test_idle_catalog_change_respects_the_original_mount(
     native_tool_effect_agent, monkeypatch, tmp_path, event_failure,
 ):
-    from kestrel_sdk.resources import ResourceConflict
     from kestrel_sdk.tools.base import ToolCategory, ToolSchema
     from kestrel_sovereign.auth import CallerContext, caller_context_scope
     from tests.utils.native_tool_effects import drive_native
@@ -1696,9 +1711,10 @@ async def test_idle_catalog_change_respects_the_original_mount(
             assert feature.get_tools() == [original.tool]
         else:
             with caller_context_scope(CallerContext.sovereign()):
-                with pytest.raises(ResourceConflict, match='Tool registration expired'):
-                    await drive_native(agent, lambda: original.invoke({'message': 'wake'},
-                        session_id='isolated-wake-session', operation_id='isolated-wake-operation'))
+                result = await drive_native(agent, lambda: original.invoke({'message': 'wake'},
+                    session_id='isolated-wake-session', operation_id='isolated-wake-operation'))
+            assert result['success'] is False
+            assert 'Tool registration expired' in result['error']
             assert not original.is_current
             assert agent._direct_tools['ping'] is original.tool
         assert clients[-1].calls == []
@@ -1707,7 +1723,7 @@ async def test_idle_catalog_change_respects_the_original_mount(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('update', ['reload', 'live-apply'])
+@pytest.mark.parametrize('update', ['reload', 'live-apply', 'empty-reload'])
 async def test_isolated_catalog_update_republishes_promoted_mount(
     native_tool_effect_agent, monkeypatch, tmp_path, update,
 ):
@@ -1723,6 +1739,8 @@ async def test_isolated_catalog_update_republishes_promoted_mount(
         async def list_tools(self):
             tools = await super().list_tools()
             if changed:
+                if update == 'empty-reload':
+                    return []
                 tools[0]['description'] = 'Updated isolated tool'
             return tools
 
@@ -1740,7 +1758,7 @@ async def test_isolated_catalog_update_republishes_promoted_mount(
         assert agent._direct_tools['ping'] is original
 
         changed = True
-        if update == 'reload':
+        if update in ('reload', 'empty-reload'):
             await feature.reload()
         else:
             async with feature._reload_lock:
@@ -1749,6 +1767,11 @@ async def test_isolated_catalog_update_republishes_promoted_mount(
                     await feature._refresh_published_client_inventory()
                 finally:
                     await feature._reopen_traffic_gate()
+        if update == 'empty-reload':
+            assert feature.get_tools() == []
+            assert 'ping' not in agent._direct_tools
+            assert 'ping' not in {entry['function']['name'] for entry in agent._direct_tool_defs}
+            return
         current, = feature.get_tools()
         assert current is not original
         assert agent._direct_tools['ping'] is current

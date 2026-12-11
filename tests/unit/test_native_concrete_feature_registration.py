@@ -186,6 +186,42 @@ async def test_named_call_accepts_a_fresh_wrapper_for_the_same_skill(concrete_fe
     assert p.host.native_effect_target.read_text() == 'concrete feature effect'
 
 
+async def test_chat_mount_cannot_execute_after_its_dispatcher_name_becomes_visible(
+    concrete_feature, monkeypatch,
+):
+    p = concrete_feature
+
+    class NewDispatcher(Feature):
+        tool_name = p.binding.name
+        tool_description = 'Newly visible dispatcher'
+
+        async def initialize(self):
+            pass
+
+    dispatcher = NewDispatcher(p.host)
+    claim = p.host.tool_effect_store.claim
+    published = []
+
+    async def claim_then_publish(*args, **kwargs):
+        receipt = await claim(*args, **kwargs)
+        p.host.features[dispatcher.name] = dispatcher
+        assert p.host._visible_features_by_tool_name()[p.binding.name] is dispatcher
+        published.append(True)
+        return receipt
+
+    monkeypatch.setattr(p.host.tool_effect_store, 'claim', claim_then_publish)
+    async def operation():
+        return await p.host._dispatch_tool_call(
+            ToolCall(id='direct-before-publication', name=p.binding.name, arguments={}),
+            p.host._visible_features_by_tool_name(), p.host._known_tool_names(), [], 0,
+            'call the original mounted tool', session_id='chat-publication-session')
+
+    with caller_context_scope(CallerContext.sovereign()):
+        await drive_native(p.host, operation)
+    assert published
+    assert not p.host.native_effect_target.exists()
+
+
 @pytest.mark.parametrize('change_selected', [False, True])
 async def test_a2a_default_handler_executes_the_tool_selected_for_approval(
     concrete_feature, monkeypatch, change_selected,

@@ -3120,7 +3120,7 @@ class OrchestratorEngineMixin:
 
         def current_chat_tool():
             current_feature, current_tool, current_owner = OrchestratorEngineMixin._resolve_chat_dispatch(
-                self, tool_name, features_by_tool_name)
+                self, tool_name, self._visible_features_by_tool_name())
             if current_feature is not feature or current_owner is not registered_feature:
                 raise ResourceConflict("Chat tool resolution changed before execution")
             return current_tool
@@ -3778,13 +3778,6 @@ class OrchestratorEngineMixin:
             permission_key=hook_feature_name if feature is None and bound_tool is None else None)
 
         def registration_validator():
-            if bound_tool is not None:
-                try:
-                    bound_tool.require_current()
-                except ResourceConflict:
-                    dispatch_meta['binding_expired'] = True
-                    raise
-                return
             if feature is None and resolve_selection is not None:
                 resolve_selection()
             require_selected_registration()
@@ -3867,7 +3860,8 @@ class OrchestratorEngineMixin:
 
         async def _exec_direct(effective_args, t=tool):
             if bound_tool is not None:
-                registration_validator()
+                dispatch_meta["binding_expired"] = not bound_tool.is_current
+                bound_tool.require_current()
             else:
                 if dispatch_meta is not None:
                     dispatch_meta["arguments"] = effective_args
@@ -3893,7 +3887,7 @@ class OrchestratorEngineMixin:
             return await execute_tool_effect(self, registration=registration,
                 arguments=effective_args, execute=execute_registered,
                 expected_generation=selected_generation,
-                validate_registration=registration_validator,
+                validate_registration=bound_tool.require_current if bound_tool is not None else registration_validator,
                 witness=execution)
 
         async def run():

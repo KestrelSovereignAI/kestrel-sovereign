@@ -1082,6 +1082,10 @@ class ToolRegistryMixin:
         owner = feature.tool_name
         batch = self._explored_features.get(owner)
         if isinstance(batch, _OwnerRegistration) and batch.feature is feature:
+            mounted = [tool for name, tool in self._direct_tools.items()
+                       if self._tool_to_feature.get(name) == owner]
+            if len(tools) == len(mounted) and all(old is new for old, new in zip(mounted, tools)):
+                return
             self.register_dynamic_tools(owner, tools, feature=feature,
                 pin=owner in self._pinned_features, replace_existing=True)
 
