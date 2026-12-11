@@ -604,6 +604,41 @@ class TestFailedWritesLeaveTheOriginalIntact:
             await ratifiable_bootstrap_snapshot(agent)
 
     @pytest.mark.asyncio
+    async def test_strategy_edit_during_final_durable_reload_refuses_ratification(
+        self, tmp_path, monkeypatch,
+    ):
+        feature = await _feature(tmp_path, _BRIEF)
+        provider = SimpleNamespace(get_feature=lambda name: (
+            feature if name == "StrategicMemoryFeature"
+            else SimpleNamespace(enabled=True)
+        ))
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+        assert DECISION_INDEX_SECTION in loader.load()
+        original_reload = loader.loaded_from_durable_config
+        calls = 0
+
+        async def edit_during_second_reload():
+            nonlocal calls
+            restarted = await original_reload()
+            calls += 1
+            if calls == 2:
+                _edit_on_disk(tmp_path, lambda data: data["decisions"].append({
+                    "date": "2026-07-02", "session": "2",
+                    "decision": "new external decision", "rationale": "manual edit",
+                    "impact": "",
+                }))
+            return restarted
+
+        monkeypatch.setattr(loader, "loaded_from_durable_config", edit_during_second_reload)
+        agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
+
+        with pytest.raises(DoctrineBundleError, match="Rendered bootstrap source or projection is not current"):
+            await ratifiable_bootstrap_snapshot(agent)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("had_decisions_at_boot", [False, True])
     async def test_external_strategy_edit_refuses_cached_decision_index_ratification(
         self, tmp_path, had_decisions_at_boot,

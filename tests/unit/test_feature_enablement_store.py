@@ -203,6 +203,28 @@ def test_current_agent_profile_follows_retargeted_roster_symlink(tmp_path):
         AgentManager._current_agent_feature_profile(manager, "Emma")
 
 
+def test_current_agent_profile_reads_roster_created_after_discovery(tmp_path):
+    from kestrel_sovereign.multi_agent.agent_manager import AgentManager
+    from kestrel_sovereign.multi_agent.config import MultiAgentConfig
+
+    roster_path = tmp_path / "multi_agent.toml"
+    manager = SimpleNamespace(
+        _startup_config_path=None,
+        _startup_roster_source_path=roster_path,
+        _load_startup_config=lambda path: MultiAgentConfig.from_file(path),
+    )
+    discovered = {"StrategicMemoryFeature", "SaveFeature"}
+    assert AgentManager._current_agent_feature_profile(manager, "Emma", discovered) == discovered
+
+    roster_path.write_text(
+        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
+        'features = ["StrategicMemoryFeature"]\n',
+    )
+    assert AgentManager._current_agent_feature_profile(manager, "Emma", discovered) == {
+        "StrategicMemoryFeature",
+    }
+
+
 @pytest.mark.asyncio
 async def test_strict_restart_policy_refuses_missing_enablement_store():
     agent = _UnionAgent(None, [])

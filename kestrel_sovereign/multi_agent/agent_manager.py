@@ -1867,11 +1867,17 @@ class AgentManager:
             runtime_base=self._base_data_dir,
         )
 
-    def _current_agent_feature_profile(self, name: str) -> Optional[set[str]]:
+    def _current_agent_feature_profile(
+        self, name: str, fallback_features: Optional[set[str]] = None,
+    ) -> Optional[set[str]]:
         """Read the roster profile that the next hosted startup will use."""
-        if self._startup_config_path is None:
-            raise ValueError("No durable startup roster is available")
         path = self._startup_roster_source_path
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            if self._startup_config_path is None:
+                return fallback_features
+            raise ValueError("Startup roster disappeared after this host began") from None
         roster = self._load_startup_config(path)
         config = roster.agents.get(name)
         if not isinstance(config, LocalAgentConfig):
@@ -3178,9 +3184,11 @@ class AgentManager:
                     ),
                 )
 
-            if self._startup_config_path is not None:
+            if self._startup_roster_enabled:
                 agent._restart_feature_profile_resolver = (
-                    lambda agent_name=name: self._current_agent_feature_profile(agent_name)
+                    lambda agent_name=name, fallback=allowed_features: (
+                        self._current_agent_feature_profile(agent_name, fallback)
+                    )
                 )
 
             # Ready hooks may invoke cognition during initialize(), while the

@@ -458,19 +458,6 @@ async def ratifiable_bootstrap_snapshot(
                     f"Rendered bootstrap state cannot be verified for restart: {name}; "
                     "restore its feature or disable the section durably before ratification"
                 )
-        if (
-            name in first.file_order
-            and name in durable_loader.file_order
-            and name not in first.render_failures
-            and name not in first.load_failures
-            and section is not None
-            and section.source_matches_loaded is not None
-        ):
-            if not section.source_matches_loaded():
-                raise DoctrineBundleError(
-                    f"Rendered bootstrap source or projection is not current: {name}; "
-                    "repair and reload it before ratification"
-                )
     try:
         refreshed_loader = await loader.loaded_from_durable_config()
     except (FeatureContributionRuntimeError, ValueError) as exc:
@@ -497,6 +484,19 @@ async def ratifiable_bootstrap_snapshot(
             "Durable bootstrap inputs changed during ratification; request a fresh preview"
         )
     durable_loader = refreshed_loader
+    for name, section in loader._sections.items():
+        if (
+            name in first.file_order
+            and name in durable_loader.file_order
+            and name not in first.render_failures
+            and name not in first.load_failures
+            and section.source_matches_loaded is not None
+            and not section.source_matches_loaded()
+        ):
+            raise DoctrineBundleError(
+                f"Rendered bootstrap source or projection is not current: {name}; "
+                "repair and reload it before ratification"
+            )
     fresh_rejected = durable_loader.rejected_names - first.rejected_names
     if fresh_rejected:
         raise DoctrineBundleError(
