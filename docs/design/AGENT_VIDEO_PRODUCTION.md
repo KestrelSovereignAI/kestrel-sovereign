@@ -58,7 +58,10 @@ acknowledges it. A retry can resume download using the same ticket. When the
 start response is lost, the stage reports an unknown outcome for reconciliation.
 Review stages consume the Flight manifest and the immutable rendered cut.
 
-The Scarlet stage records the confirmed render ID with Workflows'
+The Scarlet stage identity includes the exact Scarlet project and saved
+version. The producer creates the first Workflows attempt before dispatch so
+competing producers cannot start another render for that stage. It records the
+confirmed render ID with Workflows'
 `ExternalEngineJobLink` for the original attempt. Its project and saved
 version come from the admitted stage inputs. On recovery, the producer
 uses the registered ID and checks all three values at Scarlet before

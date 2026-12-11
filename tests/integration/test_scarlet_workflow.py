@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from demos.scarlet_video import RenderTicket, ScarletVideoError
-from demos.scarlet_workflow import recover_render, remember_render
+from demos.scarlet_workflow import export_stage, recover_render, remember_render, start_or_recover_render
 from kestrel_sdk.operator import (
     RUN_LAUNCH_ACTION,
     RUN_READ_ACTION,
@@ -15,7 +15,6 @@ from kestrel_sdk.operator import (
     RunLaunch,
     RunNotFoundError,
     RunSource,
-    RunStage,
     RunState,
 )
 from kestrel_sdk.operator.targets import ExecutionTargetReference
@@ -46,7 +45,8 @@ async def test_scarlet_render_is_recoverable_in_original_workflow_attempt(tmp_pa
     backend = SQLiteBackend(path)
     await backend.connect()
     ticket = RenderTicket("prj_story", "version_saved", "rnd_first")
-    attempt = RunAttempt("story-production", "scarlet-export", "attempt-1", 1)
+    stage = export_stage("story-production", ticket.project_id, ticket.version_id)
+    attempt = RunAttempt(stage.run_id, stage.stage_id, "attempt-1", 1)
     try:
         service = WorkflowsRunService(backend)
         await service.initialize()
@@ -60,9 +60,12 @@ async def test_scarlet_render_is_recoverable_in_original_workflow_attempt(tmp_pa
         lease = await lifecycle.claim_accepted("video-worker", accepted_kinds={"video.export"})
         assert lease is not None
         await lifecycle.transition_run(lease, RunState.RUNNING)
-        await lifecycle.project_stage(lease, RunStage(attempt.run_id, attempt.stage_id, "video.export"))
+        await lifecycle.project_stage(lease, stage)
         await lifecycle.create_attempt(lease, attempt)
         await lifecycle.transition_stage(lease, attempt.stage_id, RunState.RUNNING)
+        with pytest.raises(ScarletVideoError, match="Reconcile"):
+            await start_or_recover_render(service, lease, context, None,
+                                          project_id=ticket.project_id, version_id=ticket.version_id)
         first = await remember_render(lifecycle, lease, attempt, ticket)
         assert await remember_render(lifecycle, lease, attempt, ticket) == first
         with pytest.raises(RunConflictError):
@@ -79,7 +82,11 @@ async def test_scarlet_render_is_recoverable_in_original_workflow_attempt(tmp_pa
         await restarted.initialize()
         jobs = await restarted.list_external_jobs(attempt.run_id, context)
         assert jobs == (first,)
-        assert recover_render(attempt, jobs, project_id=ticket.project_id, version_id=ticket.version_id) == ticket
+        assert await start_or_recover_render(restarted, lease, context, None,
+                                             project_id=ticket.project_id, version_id=ticket.version_id) == ticket
+        with pytest.raises(RunConflictError, match="stage does not exist"):
+            await start_or_recover_render(restarted, lease, context, None,
+                                          project_id=ticket.project_id, version_id="other_revision")
         with pytest.raises(ScarletVideoError, match="Reconcile"):
             recover_render(RunAttempt(attempt.run_id, attempt.stage_id, "attempt-2", 2),
                            jobs, project_id=ticket.project_id, version_id=ticket.version_id)
