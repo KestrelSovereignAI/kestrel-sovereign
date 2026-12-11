@@ -1470,6 +1470,7 @@ class AgentManager:
         base_data_dir: Optional[Path] = None,
         *,
         startup_config_path: Optional[Path] = None,
+        startup_roster_source_path: Optional[Path] = None,
         startup_runtime_env: Optional[Mapping[str, str]] = None,
         startup_roster_enabled: bool = True,
         hosted_telegram_route_attestation_resolver_factory: Optional[
@@ -1513,7 +1514,12 @@ class AgentManager:
             else self._base_data_dir / "multi_agent.toml"
         )
         configured_roster = Path(configured_roster).expanduser()
-        self._startup_roster_source_path = configured_roster.absolute()
+        self._startup_active_roster_source_path = configured_roster.absolute()
+        source_roster = (
+            startup_roster_source_path
+            if startup_roster_source_path is not None else configured_roster
+        )
+        self._startup_roster_source_path = Path(source_roster).expanduser().absolute()
         self._startup_config_path = (
             configured_roster.resolve()
             if startup_roster_enabled and configured_roster.is_file()
@@ -1877,7 +1883,13 @@ class AgentManager:
         except FileNotFoundError:
             if self._startup_config_path is None:
                 return fallback_features
-            raise ValueError("Startup roster disappeared after this host began") from None
+            if path == self._startup_active_roster_source_path:
+                raise ValueError("Startup roster disappeared after this host began") from None
+            path = self._startup_active_roster_source_path
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                raise ValueError("Startup roster disappeared after this host began") from None
         roster = self._load_startup_config(path)
         config = roster.agents.get(name)
         if not isinstance(config, LocalAgentConfig):

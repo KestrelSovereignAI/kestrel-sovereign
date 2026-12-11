@@ -436,13 +436,21 @@ class MultiAgentConfig(BaseModel):
 
         # Parse host config
         host_data = data.get("host", {})
+        if not isinstance(host_data, dict):
+            raise ValueError(f"Invalid host table in {source}: expected a TOML table")
         host = HostConfig(**host_data)
 
         # Parse agent configs
         agents: dict[str, Union[LocalAgentConfig, RemoteAgentConfig]] = {}
         agents_data = data.get("agents", {})
+        if not isinstance(agents_data, dict):
+            raise ValueError(f"Invalid agents table in {source}: expected a TOML table")
 
         for name, agent_data in agents_data.items():
+            if not isinstance(agent_data, dict):
+                raise ValueError(
+                    f"Invalid agent {name!r} in {source}: expected a TOML table"
+                )
             if "url" in agent_data:
                 # Remote agent
                 agents[name] = RemoteAgentConfig(**agent_data)
@@ -943,15 +951,24 @@ def resolve_multi_agent_path(
     return multi_agent_path
 
 
-def host_registry_path(env: Mapping[str, str], base: Path) -> Path:
+def host_registry_path(
+    env: Mapping[str, str], base: Path, *, selected_path: Optional[Path] = None,
+) -> Path:
     """The registry file a multi-agent host running in ``base`` with ``env`` reads.
 
     The file :func:`resolve_multi_agent_path` selects when it exists, else
     ``multi_agent.toml`` in ``base``. Either may be absent, in which case
     :func:`load_host_registry` auto-discovers agents below ``base``.
+    ``selected_path`` reuses a path the server already resolved for this
+    startup, so roster selection does not depend on a second environment read.
     """
     base = Path(base)
-    selected = resolve_multi_agent_path(env, base=base)
+    selected = (
+        resolve_multi_agent_path(env, base=base)
+        if selected_path is None else Path(selected_path)
+    )
+    if not selected.is_absolute():
+        selected = base / selected
     if not selected.exists():
         # The server asks ``load`` for its default here: ``multi_agent.toml``
         # in its working directory, which is ``base``.
