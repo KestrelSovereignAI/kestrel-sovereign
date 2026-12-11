@@ -186,25 +186,38 @@ async def canonical_subagent(bound_operation, request):
         await reader.stop()
 
 
-def mount_unrelated_direct_tool(host, owner):
-    host.register_dynamic_tools(owner, list(host._direct_tools.values())[:1])
+def mount_unrelated_direct_tool(host, feature, owner):
+    from kestrel_sovereign.agent.tool_allowlist import registry_generation
+
+    direct_tools = tuple(host._direct_tools.values())
+    assert direct_tools, 'The unrelated mount needs an existing direct tool'
+    selected = direct_tools[0]
+    assert getattr(selected, 'feature', None) is not feature
+    assert selected.name not in {feature.tool_name, *(tool.name for tool in feature.get_tools())}
+    generation = registry_generation(host)
+    assert host.register_dynamic_tools(owner, [selected]) == 1
+    assert registry_generation(host) > generation
+    assert owner in host._explored_features
 
 
 @pytest.mark.parametrize('lane', ['chat', 'named'])
 async def test_unrelated_mount_after_permission_keeps_canonical_dispatch(canonical_subagent, lane):
-    host, _, witness, model, _, _, invoke = canonical_subagent
+    host, feature, witness, model, _, _, invoke = canonical_subagent
+    mounts = []
 
     class MountAfterPermission(Hook):
         def __init__(self):
             super().__init__('canonical-unrelated-mount', [HookEvent.PRE_SUBAGENT_CALL])
 
         async def execute(self, value):
-            mount_unrelated_direct_tool(host, 'canonical-unrelated-permission')
+            mount_unrelated_direct_tool(host, feature, 'canonical-unrelated-permission')
+            mounts.append(True)
             return HookOutput.allow()
 
     host.hooks_manager.register(MountAfterPermission())
     result = await invoke(lane)
     assert result['success'] is True
+    assert mounts == [True]
     assert model.calls == 1
     assert witness.read_text().splitlines() == ['original']
     assert await host.tool_effect_store.database.fetchall(
@@ -213,11 +226,18 @@ async def test_unrelated_mount_after_permission_keeps_canonical_dispatch(canonic
 
 @pytest.mark.parametrize('inline', [False, True], ids=['loop', 'owned-reader'])
 async def test_unrelated_mount_before_leaf_keeps_canonical_effect(canonical_subagent, inline):
-    host, _, witness, model, _, _, invoke = canonical_subagent
-    model.before_tool = lambda: mount_unrelated_direct_tool(host, 'canonical-unrelated-leaf')
+    host, feature, witness, model, _, _, invoke = canonical_subagent
+    mounts = []
+
+    def mount_before_leaf():
+        mount_unrelated_direct_tool(host, feature, 'canonical-unrelated-leaf')
+        mounts.append(True)
+
+    model.before_tool = mount_before_leaf
     model.inline = inline
     result = await invoke('chat')
     assert result['success'] is True
+    assert mounts == [True] and model.calls == 1
     assert witness.read_text().splitlines() == ['original']
     assert await host.tool_effect_store.database.fetchall(
         'SELECT state FROM tool_effect_claims') == [('RETURNED_OK',)]
@@ -227,12 +247,18 @@ async def test_unrelated_mount_before_leaf_keeps_canonical_effect(canonical_suba
 async def test_unrelated_mount_during_text_completion_keeps_canonical_dispatch(
     canonical_subagent, lane,
 ):
-    host, _, witness, model, _, _, invoke = canonical_subagent
-    model.before_tool = lambda: mount_unrelated_direct_tool(host, 'canonical-unrelated-text')
+    host, feature, witness, model, _, _, invoke = canonical_subagent
+    mounts = []
+
+    def mount_during_response():
+        mount_unrelated_direct_tool(host, feature, 'canonical-unrelated-text')
+        mounts.append(True)
+
+    model.before_tool = mount_during_response
     model.text_only = True
     result = await invoke(lane)
     assert result['success'] is True
-    assert model.calls == 1
+    assert mounts == [True] and model.calls == 1
     assert not witness.exists()
     assert await host.tool_effect_store.database.fetchall('SELECT state FROM tool_effect_claims') == []
 
