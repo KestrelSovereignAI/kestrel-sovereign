@@ -256,4 +256,8 @@ def decision_index_section(agent: Any) -> RenderedSection:
             "_strategy_source_target", None,
         ),
         source_matches_loaded=source_matches_loaded,
+        ratification_ready=lambda: (
+            _active(agent.get_feature("StrategicMemoryFeature"))
+            and _active(agent.get_feature("SaveFeature"))
+        ),
     )

@@ -94,6 +94,8 @@ class RenderedSection:
     skipped, never as absent. ``source`` is the file it is rendered from,
     reported as its path. ``source_matches_loaded`` lets ratification confirm
     a renderer's source is still the version held by the running feature.
+    ``ratification_ready`` rejects a configured renderer whose current
+    runtime state cannot establish the state a fresh process would render.
     """
 
     name: str
@@ -103,6 +105,7 @@ class RenderedSection:
     source_path: Optional[Callable[[], Optional[str]]] = None
     source_target: Optional[Callable[[], Optional[str]]] = None
     source_matches_loaded: Optional[Callable[[], bool]] = None
+    ratification_ready: Optional[Callable[[], bool]] = None
 
 DEFAULT_MAX_BYTES_PER_FILE = 10_240      # 10 KB
 DEFAULT_MAX_TOTAL_BYTES = 51_200         # 50 KB
@@ -123,6 +126,8 @@ def configured_bootstrap_budgets(*, strict: bool = False) -> tuple[int, int]:
             config = load_section("bootstrap")
         except (OSError, ValueError, TypeError):
             config = {}  # Preserve ContextBuilder's boot-time default policy.
+        if not isinstance(config, dict):
+            config = {}  # A malformed section must not prevent startup.
     if config:
         max_per_file = config.get("max_chars_per_file", max_per_file)
         max_total = config.get("max_total_chars", max_total)
@@ -209,6 +214,7 @@ class BootstrapLoader:
         audit_name_validator: Optional[Callable[[Iterable[str]], object]] = None,
         rendered_sections: Sequence[RenderedSection] = (),
         budget_resolver: Optional[Callable[[], tuple[int, int]]] = None,
+        strict_source_lookup: bool = False,
     ):
         self._agent_data_path = Path(agent_data_path) if agent_data_path else None
         self._extra_paths: List[Path] = [
@@ -217,6 +223,7 @@ class BootstrapLoader:
         self._max_chars_per_file = max_chars_per_file
         self._max_total_chars = max_total_chars
         self._budget_resolver = budget_resolver
+        self._strict_source_lookup = strict_source_lookup
         self._sections: Dict[str, RenderedSection] = {}
         for section in rendered_sections:
             if section.name in self._sections or section.name in INDEX_ONLY_FILES:
@@ -528,6 +535,7 @@ class BootstrapLoader:
             audit_name_validator=self._audit_name_validator,
             rendered_sections=tuple(self._sections.values()),
             budget_resolver=self._budget_resolver,
+            strict_source_lookup=True,
         )
         await restarted.load_db_config()
         if not restarted.db_config_loaded:
@@ -909,6 +917,14 @@ class BootstrapLoader:
         """
         for directory in self._search_paths():
             candidate = directory / filename
+            if self._strict_source_lookup:
+                try:
+                    candidate.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise ValueError(f"Cannot inspect bootstrap source {candidate}: {exc}") from exc
+                return candidate
             if candidate.exists():
                 return candidate
 

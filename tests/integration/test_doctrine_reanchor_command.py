@@ -623,6 +623,46 @@ async def test_invalid_bootstrap_budget_config_refuses_ratification(
         await ratifiable_bootstrap_snapshot(agent)
 
 
+def test_malformed_bootstrap_section_keeps_startup_budgets(tmp_path, monkeypatch):
+    from kestrel_sovereign import config
+    from kestrel_sovereign.features.bootstrap.loader import (
+        DEFAULT_MAX_CHARS_PER_FILE, DEFAULT_MAX_TOTAL_CHARS,
+    )
+
+    monkeypatch.setattr(config, "_project_root_for_config", lambda: tmp_path)
+    (tmp_path / "kestrel.toml").write_text("bootstrap = 'invalid'\n")
+
+    builder = ContextBuilder(storage=SimpleNamespace(), agent_data_path=str(tmp_path))
+
+    assert builder._bootstrap_loader._max_chars_per_file == DEFAULT_MAX_CHARS_PER_FILE
+    assert builder._bootstrap_loader._max_total_chars == DEFAULT_MAX_TOTAL_CHARS
+
+
+@pytest.mark.asyncio
+async def test_ratification_refuses_inaccessible_optional_bootstrap_source(
+    tmp_path, monkeypatch,
+):
+    from kestrel_sovereign.agent.doctrine_bundle import ratifiable_bootstrap_snapshot
+
+    data = tmp_path / "agent-data"
+    data.mkdir()
+    loader = BootstrapLoader(agent_data_path=str(data), file_order=["TOOLS.md"])
+    assert loader.load() == {}
+    source = data / "TOOLS.md"
+    original_lstat = Path.lstat
+
+    def blocked_lstat(path, *args, **kwargs):
+        if path == source:
+            raise PermissionError("bootstrap directory cannot be traversed")
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", blocked_lstat)
+    agent = SimpleNamespace(context_builder=_LoaderBuilder(loader))
+
+    with pytest.raises(DoctrineBundleError, match="Cannot inspect bootstrap source"):
+        await ratifiable_bootstrap_snapshot(agent)
+
+
 @pytest.mark.asyncio
 async def test_budget_change_during_canonical_lookup_refuses_ratification(tmp_path, monkeypatch):
     from kestrel_sovereign import config

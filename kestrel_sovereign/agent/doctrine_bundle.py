@@ -393,6 +393,16 @@ async def ratifiable_bootstrap_snapshot(
         if (
             name in first.file_order
             and name in durable_loader.file_order
+            and section.ratification_ready is not None
+            and not section.ratification_ready()
+        ):
+            raise DoctrineBundleError(
+                f"Rendered bootstrap state cannot be verified for restart: {name}; "
+                "restore its feature or disable the section durably before ratification"
+            )
+        if (
+            name in first.file_order
+            and name in durable_loader.file_order
             and name not in first.render_failures
             and name not in first.load_failures
             and section is not None

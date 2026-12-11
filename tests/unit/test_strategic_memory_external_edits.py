@@ -530,6 +530,27 @@ class TestRefusedWritesLeaveTheFileUntouched:
 
 class TestFailedWritesLeaveTheOriginalIntact:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("disabled", ["StrategicMemoryFeature", "SaveFeature"])
+    async def test_runtime_disabled_index_cannot_be_ratified_as_restart_state(
+        self, tmp_path, disabled,
+    ):
+        feature = await _feature(tmp_path, _BRIEF)
+        save = SimpleNamespace(enabled=True)
+        provider = SimpleNamespace(get_feature=lambda name: (
+            feature if name == "StrategicMemoryFeature" else save
+        ))
+        (feature if disabled == "StrategicMemoryFeature" else save).enabled = False
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+        assert DECISION_INDEX_SECTION not in loader.load()
+        agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
+
+        with pytest.raises(DoctrineBundleError, match="cannot be verified for restart"):
+            await ratifiable_bootstrap_snapshot(agent)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("had_decisions_at_boot", [False, True])
     async def test_external_strategy_edit_refuses_cached_decision_index_ratification(
         self, tmp_path, had_decisions_at_boot,
