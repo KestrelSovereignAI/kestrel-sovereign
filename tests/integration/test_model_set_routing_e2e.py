@@ -68,14 +68,21 @@ def _make_parent_agent():
     return parent
 
 
+def _make_llm_service_stub():
+    """Provide the async plan-pin boundary used by direct OpenAI routes."""
+    service = MagicMock()
+    service.prepare_plan_pin = AsyncMock()
+    service.set_model_preference = MagicMock()
+    return service
+
+
 class TestModelSetRouting:
     """Test model-set command correctly routes to vendors."""
 
     @pytest.fixture
     def mock_llm_service(self):
         """Create a mock LLMService with vendor/route-shaped providers."""
-        service = MagicMock()
-        service.set_model_preference = MagicMock()
+        service = _make_llm_service_stub()
         service.get_current_mandate = MagicMock(return_value={"preference": {}})
         # Composite names under the new schema.
         service.providers = [
@@ -296,8 +303,7 @@ class TestModelSetResponseFormat:
         ])
 
         agent = ModelAgent(agent=_make_parent_agent())
-        agent.llm_service = MagicMock()
-        agent.llm_service.set_model_preference = MagicMock()
+        agent.llm_service = _make_llm_service_stub()
         return agent
 
     @pytest.mark.asyncio
@@ -348,8 +354,7 @@ class TestExplicitVendorPassing:
         ])
 
         agent = ModelAgent(agent=_make_parent_agent())
-        agent.llm_service = MagicMock()
-        agent.llm_service.set_model_preference = MagicMock()
+        agent.llm_service = _make_llm_service_stub()
         return agent
 
     @pytest.mark.asyncio
