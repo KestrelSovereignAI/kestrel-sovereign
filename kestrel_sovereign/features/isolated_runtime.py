@@ -1927,7 +1927,6 @@ _HOST_INGRESS_TERMINAL = "terminal"
 _HOST_INGRESS_CANCELLED = "cancelled"
 _HOST_INGRESS_CONTROL = "execution-control"
 _HOST_INGRESS_REGISTRATION_CHANGED = "tool-registration-changed"
-
 # A valid JSON tree whose encoded form fits the SDK's 64 KiB wire limit can
 # contain at most this many nodes: a flat list of one-character JSON scalars
 # is the densest possible tree (one byte per scalar plus one separator per
@@ -1936,6 +1935,10 @@ _HOST_INGRESS_REGISTRATION_CHANGED = "tool-registration-changed"
 # nesting limits below; this is solely a traversal/allocation safety fence.
 _HOST_INGRESS_SNAPSHOT_NODE_BUDGET = MAX_HOST_INGRESS_PAYLOAD_BYTES // 2
 _HOST_INGRESS_SNAPSHOT_DEPTH_BUDGET = 32
+
+
+class _IsolatedToolRegistrationConflict(ResourceConflict):
+    """A host-side registration refusal before any service tool RPC."""
 
 
 @dataclass(frozen=True)
@@ -2639,7 +2642,7 @@ def _deliver_host_ingress_outcome(
     if outcome.status == _HOST_INGRESS_TERMINAL:
         raise HostIngressError("host ingress is unavailable")
     if outcome.status == _HOST_INGRESS_REGISTRATION_CHANGED:
-        raise ResourceConflict("Isolated tool registration changed before dispatch")
+        raise _IsolatedToolRegistrationConflict("Isolated tool registration changed before dispatch")
     if outcome.status == _HOST_INGRESS_CANCELLED:
         raise asyncio.CancelledError()
     raise HostIngressError("host ingress failed")
@@ -7238,11 +7241,7 @@ class IsolatedFeatureTool(AgentTool):
         return _ServiceInputToolSchema(**fields, input_schema=input_schema)
 
     async def execute(self, **kwargs) -> Dict[str, Any]:
-        from kestrel_sovereign.tools.effect_journal import capture_tool_registration_validator
-
-        validate = capture_tool_registration_validator(self._feature.agent, self)
-        return await self._feature.call_isolated_tool(self.name, kwargs, selected_tool=self,
-                                                      validate_registration=validate)
+        return await self._feature.call_isolated_tool(self.name, kwargs, selected_tool=self)
 
 
 class ProxyFeature(Feature):
@@ -9084,7 +9083,7 @@ class ProxyFeature(Feature):
         """
         self._assert_child_start_allowed()
         effective_config = self._host_config if config is None else config
-        catalog_context = self._capture_tool_catalog_context(effective_config)
+        catalog_context = await self._capture_tool_catalog_context_owned(effective_config)
         previous_tools = self._tools
         previous_catalog_context = self._published_catalog_context
         previous_ui_contributions = self._idle_ui_contributions
@@ -9093,8 +9092,9 @@ class ProxyFeature(Feature):
         # publish that child behind a sealed gate; retire it before reporting
         # the terminal lifecycle boundary to the caller.
         try:
+            started_context = await self._capture_tool_catalog_context_owned(effective_config)
             self._assert_child_start_allowed()
-            if catalog_context != self._capture_tool_catalog_context(effective_config):
+            if catalog_context != started_context:
                 catalog_context = None
             if preserve_tool_handles and self._can_reuse_tool_catalog(catalog_context):
                 existing = {tool.name: tool for tool in self._tools if isinstance(tool, IsolatedFeatureTool)}
@@ -13329,12 +13329,15 @@ class ProxyFeature(Feature):
 
     @_detached_host_ingress_control()
     async def call_isolated_tool(self, name: str, args: Dict[str, Any], *,
-                                 selected_tool: IsolatedFeatureTool | None = None,
-                                 validate_registration: Callable[[], None] | None = None) -> Dict[str, Any]:
+                                 selected_tool: IsolatedFeatureTool | None = None) -> Dict[str, Any]:
         from kestrel_sovereign.execution_custody import bind_execution_runtime
         from kestrel_sovereign.features.hosted_telegram_dispatch import (
             is_hosted_send, start_dispatch, wait_dispatch,
         )
+        from kestrel_sovereign.tools.effect_journal import capture_tool_registration_validator
+
+        validate_registration = (capture_tool_registration_validator(self.agent, selected_tool)
+                                 if selected_tool is not None else None)
         if isinstance(name, str):
             # Flatten accepted string subclasses with the base operation,
             # not an overridable __str__/__eq__ that could hide the actual
@@ -13365,6 +13368,18 @@ class ProxyFeature(Feature):
         context = _scheduled_tool_execution_context()
         requested_at = asyncio.get_running_loop().time()
         experienced_wake = False
+
+        def require_selected_registration():
+            try:
+                if validate_registration is not None:
+                    validate_registration()
+                if selected_tool is not None and not any(tool is selected_tool for tool in self._tools):
+                    raise ResourceConflict("Isolated tool registration changed before dispatch")
+            except ResourceConflict:
+                from kestrel_sovereign.features.hosted_telegram_dispatch import record_registration_refusal
+                record_registration_refusal(self)
+                raise
+
         # The gate keeps a selected client alive through the complete RPC.  It
         # is shared (not a reload mutex), so unrelated calls remain concurrent
         # whenever no config transition is active.
@@ -13377,15 +13392,7 @@ class ProxyFeature(Feature):
                     if self._client is None and self._idle_retired:
                         wake_idle = True
                     else:
-                        try:
-                            if validate_registration is not None:
-                                validate_registration()
-                            if selected_tool is not None and not any(tool is selected_tool for tool in self._tools):
-                                raise ResourceConflict("Isolated tool registration changed before dispatch")
-                        except ResourceConflict:
-                            from kestrel_sovereign.features.hosted_telegram_dispatch import record_registration_refusal
-                            record_registration_refusal(self)
-                            raise
+                        require_selected_registration()
                         # This preflight belongs *inside* admission. Otherwise a
                         # terminal shutdown with no published client would leak a
                         # scheduler-specific error instead of the stable fail-closed
@@ -13402,7 +13409,7 @@ class ProxyFeature(Feature):
                         self._record_runtime_activity()
                         try:
                             result = await self._call_isolated_tool_admitted(
-                                name, args, context
+                                name, args, context, require_selected_registration=require_selected_registration,
                             )
                         finally:
                             self._record_runtime_activity()
@@ -13527,6 +13534,8 @@ class ProxyFeature(Feature):
         name: str,
         args: Dict[str, Any],
         context: Any | None,
+        *,
+        require_selected_registration: Callable[[], None] | None = None,
     ) -> Dict[str, Any]:
         """Dispatch one tool after :meth:`call_isolated_tool` admitted traffic."""
 
@@ -13548,7 +13557,8 @@ class ProxyFeature(Feature):
                 raise RuntimeError("isolated feature client is unavailable")
             from kestrel_sovereign.features.hosted_telegram_dispatch import is_hosted_send, dispatch_admitted
             if is_hosted_send(self, name):
-                result = await dispatch_admitted(self, args, context)
+                result = await dispatch_admitted(self, args, context,
+                                                 require_selected_registration=require_selected_registration)
             elif context is None:
                 # Preserve the existing wire format for chat/API/legacy calls.
                 result = await _maybe_await(self._client.call_tool(name, args))
@@ -13582,7 +13592,7 @@ class ProxyFeature(Feature):
                 "result": result,
                 "tool": name,
             }
-        except (SchedulerExecutionContextUnavailable, SchedulerAuthorityRevoked):
+        except (SchedulerExecutionContextUnavailable, SchedulerAuthorityRevoked, _IsolatedToolRegistrationConflict):
             raise
         except Exception as exc:  # noqa: BLE001
             from kestrel_sovereign.execution_custody import is_execution_control_error
@@ -15702,18 +15712,22 @@ class ProxyFeature(Feature):
         if not all(path.is_relative_to(venv) and path.is_file() for path in files):
             return None
 
-        if target.module is not None:
-            package = site_packages
-            parent_sources = []
-            parents, _, leaf = target.module.rpartition('.')
-            for name in parents.split('.') if parents else ():
-                package /= name
-                parent_sources.append(package / '__init__.py')
-            package_source = package / leaf / '__init__.py'
-            source = package_source if package_source.is_file() else package / f'{leaf}.py'
-            if not all(path.resolve() in files for path in (*parent_sources, source)):
+        module = target.module
+        if module is None:
+            entries = distribution.entry_points.select(group='console_scripts', name=target.console_executable)
+            if len(entries) != 1 or executable.resolve() not in files:
                 return None
-        elif executable.resolve() not in files:
+            entry, = entries
+            module = entry.module
+        package = site_packages
+        parent_sources = []
+        parents, _, leaf = module.rpartition('.')
+        for name in parents.split('.') if parents else ():
+            package /= name
+            parent_sources.append(package / '__init__.py')
+        package_source = package / leaf / '__init__.py'
+        source = package_source if package_source.is_file() else package / f'{leaf}.py'
+        if not all(path.resolve() in files for path in (*parent_sources, source)):
             return None
 
         def digest(path: Path) -> str:
@@ -15742,7 +15756,7 @@ class ProxyFeature(Feature):
                 venv_identity = venv.st_dev, venv.st_ino
                 target = self._required_service_target()
                 service_revision = self._installed_service_revision(self._venv_path, target, executable)
-                if target.is_callable and service_revision is None:
+                if service_revision is None:
                     return None
             executable_identity = self._tool_catalog_file_identity(executable)
         except OSError:
@@ -15750,6 +15764,15 @@ class ProxyFeature(Feature):
         return _ToolCatalogContext(self._tool_catalog_config_digest(config), self._venv_path,
                                    self._bin_path, executable_identity, venv_identity,
                                    service_revision, self._workspace_reclaim_generation)
+
+    async def _capture_tool_catalog_context_owned(self, config: Dict[str, Any]) -> _ToolCatalogContext | None:
+        require_execution_work(self.agent)
+        attempt = _ProxyLifecycleAttempt(self._terminal_lifecycle_generation)
+        attempt.start(asyncio.to_thread(self._capture_tool_catalog_context, config),
+                      name=f'isolated-service-revision:{self.name}')
+        context = await attempt.join()
+        require_execution_work(self.agent)
+        return context
 
     async def _supervise(self) -> None:
         terminal_unwind = False

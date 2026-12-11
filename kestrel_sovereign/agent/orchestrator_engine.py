@@ -2394,7 +2394,7 @@ class OrchestratorEngineMixin:
         result = await execute_tool_effect(self, registration=[feature_name, tool_name],
             arguments=effective_args, execute=execute_registered,
             expected_generation=selected_generation, validate_registration=registration_validator,
-            execution_lifetime=execution_lifetime, witness=execution)
+            execution_lifetime=execution_lifetime, witness=execution, selected_tool=found_tool)
         mark_current_invocation_effect_completed(session_id)
         require_execution_work(self)
         exec_duration_ms = int((time.time() - exec_start) * 1000)
@@ -3888,7 +3888,7 @@ class OrchestratorEngineMixin:
                 arguments=effective_args, execute=execute_registered,
                 expected_generation=selected_generation,
                 validate_registration=bound_tool.require_current if bound_tool is not None else registration_validator,
-                witness=execution)
+                witness=execution, selected_tool=t if native is None else None)
 
         async def run():
             from kestrel_sovereign.tools.effect_journal import require_persistent_tool_effects

@@ -1542,8 +1542,8 @@ async def test_idle_wake_reloads_durable_config_changed_by_another_replica(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('replace_venv', [False, True])
-async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path, replace_venv):
+@pytest.mark.parametrize('change', ['none', 'venv', 'implementation', 'unverified'])
+async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path, change):
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / 'agent' / 'kestrel_prime.db')
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
@@ -1551,11 +1551,26 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
 
     async def provision():
-        executable = feature._venv_path / 'bin' / 'test_service'
+        venv = feature._venv_path
+        executable = isolated_runtime._console_script_path(venv, 'test_service')
         executable.parent.mkdir(parents=True, exist_ok=True)
         if not executable.exists():
             executable.write_text('isolated service')
             executable.chmod(0o700)
+            major, minor = sys.version_info[:2]
+            site_packages = (venv / 'Lib' / 'site-packages' if os.name == 'nt'
+                             else venv / 'lib' / f'python{major}.{minor}' / 'site-packages')
+            distribution = site_packages / 'test_pkg-0.1.0.dist-info'
+            distribution.mkdir(parents=True)
+            (distribution / 'METADATA').write_text('Name: test-pkg\nVersion: 0.1.0\n')
+            entry_points = '[console_scripts]\ntest_service = test_pkg:main\n' if change != 'unverified' else ''
+            (distribution / 'entry_points.txt').write_text(entry_points)
+            (site_packages / 'test_pkg.py').write_text('def main():\n    return 1\n')
+            launcher = Path(os.path.relpath(executable, site_packages)).as_posix()
+            (distribution / 'RECORD').write_text(
+                f'{launcher},,\ntest_pkg.py,,\ntest_pkg-0.1.0.dist-info/METADATA,,\n'
+                'test_pkg-0.1.0.dist-info/entry_points.txt,,\ntest_pkg-0.1.0.dist-info/RECORD,,\n'
+            )
         feature._last_cache_hit = True
 
     monkeypatch.setattr(feature, '_ensure_venv_without_blocking_event_loop', provision)
@@ -1567,12 +1582,15 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
             expected_activity_generation=feature._activity_generation,
             expected_last_used=feature._last_used_monotonic,
         )
-        if replace_venv:
+        if change == 'venv':
             feature._venv_path.rename(tmp_path / 'retired-venv')
             await provision()
+        elif change == 'implementation':
+            source, = feature._venv_path.glob('**/site-packages/test_pkg.py')
+            source.write_text('def main():\n    return 2\n')
         await feature._wake_idle_runtime()
         current, = feature.get_tools()
-        assert (current is original) is not replace_venv
+        assert (current is original) is (change == 'none')
     finally:
         await feature.shutdown()
 
@@ -1723,11 +1741,75 @@ async def test_idle_catalog_change_respects_the_original_mount(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('update', ['reload', 'live-apply', 'empty-reload'])
-async def test_isolated_catalog_update_republishes_promoted_mount(
-    native_tool_effect_agent, monkeypatch, tmp_path, update,
+@pytest.mark.parametrize('lane', ['named', 'a2a'])
+async def test_catalog_selection_is_revalidated_after_isolated_traffic_wait(
+    native_tool_effect_agent, monkeypatch, tmp_path, lane,
 ):
     from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.a2a.scope import NativeRecipientScope
+    from kestrel_sovereign.auth import CallerContext, caller_context_scope
+    from tests.utils.native_a2a import manager_for
+    from tests.utils.native_tool_effects import drive_native
+
+    agent = await native_tool_effect_agent(did=_TEST_AGENT_DID)
+    _configure_idle_lifecycle(agent, tmp_path)
+    monkeypatch.setenv('KESTREL_FEATURE_TESTFEATURE_BIN', '/bin/test-service')
+    client = FakeIsolatedClient()
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=lambda **_kwargs: client)
+    agent.features[feature.name] = feature
+    await feature.initialize()
+    manager = None
+    running = None
+    try:
+        if lane == 'a2a':
+            manager = manager_for(agent.tool_effect_store.backend,
+                NativeRecipientScope(agent.did), owns_backend=False)
+            await manager.initialize()
+            manager.register_provider(feature.name, feature.get_agent_skills(), feature)
+
+        entered = asyncio.Event()
+        call = feature.call_isolated_tool
+
+        async def observe(*args, **kwargs):
+            entered.set()
+            return await call(*args, **kwargs)
+
+        monkeypatch.setattr(feature, 'call_isolated_tool', observe)
+        await feature._close_traffic_gate()
+
+        async def invoke():
+            if manager is not None:
+                return await manager.execute_skill(feature.name, 'ping', {'message': 'pending'})
+            return await agent.execute_named_tool('ping', {'message': 'pending'},
+                session_id='isolated-catalog-session', operation_id='isolated-catalog-operation')
+
+        with caller_context_scope(CallerContext.sovereign()):
+            running = asyncio.create_task(drive_native(agent, invoke))
+            await asyncio.wait_for(entered.wait(), 3)
+            agent.features.pop(feature.name)
+            await feature._reopen_traffic_gate()
+            try:
+                await asyncio.wait_for(running, 3)
+            except ResourceConflict:
+                pass
+        assert client.calls == []
+    finally:
+        if running is not None and not running.done():
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+        if manager is not None:
+            await manager.close()
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('update', ['reload', 'live-apply', 'empty-reload'])
+@pytest.mark.parametrize('alias', [False, True])
+async def test_isolated_catalog_update_republishes_promoted_mount(
+    native_tool_effect_agent, monkeypatch, tmp_path, update, alias,
+):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sdk.tools.base import ToolCategory, ToolSchema
 
     agent = await native_tool_effect_agent(did=_TEST_AGENT_DID)
     _configure_idle_lifecycle(agent, tmp_path)
@@ -1753,9 +1835,20 @@ async def test_isolated_catalog_update_republishes_promoted_mount(
     agent.features[feature.name] = feature
     await feature.initialize()
     try:
-        agent._promote_feature_tools(feature)
         original, = feature.get_tools()
+        if alias:
+            unrelated = SimpleNamespace(name='unrelated',
+                schema=ToolSchema('unrelated', 'Unrelated mount', ToolCategory.UTILITY), execute=AsyncMock())
+            bindings = []
+            agent.register_dynamic_tools('alias-owner', [original, unrelated], pin=True,
+                on_registered=lambda _, binding: bindings.append(binding))
+            original_binding, unrelated_binding = bindings
+            owner = 'alias-owner'
+        else:
+            agent._promote_feature_tools(feature)
+            owner = feature.tool_name
         assert agent._direct_tools['ping'] is original
+        permission = agent._security_feature_name_for_tool('ping')
 
         changed = True
         if update in ('reload', 'empty-reload'):
@@ -1767,6 +1860,10 @@ async def test_isolated_catalog_update_republishes_promoted_mount(
                     await feature._refresh_published_client_inventory()
                 finally:
                     await feature._reopen_traffic_gate()
+        if alias:
+            assert not original_binding.is_current
+            assert unrelated_binding.is_current
+            assert agent._direct_tools['unrelated'] is unrelated
         if update == 'empty-reload':
             assert feature.get_tools() == []
             assert 'ping' not in agent._direct_tools
@@ -1775,7 +1872,8 @@ async def test_isolated_catalog_update_republishes_promoted_mount(
         current, = feature.get_tools()
         assert current is not original
         assert agent._direct_tools['ping'] is current
-        assert feature.tool_name in agent._pinned_features
+        assert owner in agent._pinned_features
+        assert agent._security_feature_name_for_tool('ping') == permission
         advertised, = [entry['function'] for entry in agent._direct_tool_defs
                        if entry['function']['name'] == 'ping']
         assert advertised['description'] == 'Updated isolated tool'

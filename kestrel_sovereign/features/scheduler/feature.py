@@ -1339,7 +1339,7 @@ class SchedulerFeature(Feature):
                 registration=['scheduler', feature_name, agent_tool.name],
                 arguments=approved, expected_generation=selected_generation,
                 validate_registration=validate_registration,
-                execute=lambda: agent_tool.execute(**approved))
+                execute=lambda: agent_tool.execute(**approved), selected_tool=agent_tool)
             try:
                 if hooks_manager is not None:
                     from kestrel_sdk.hooks.base import HookEvent, HookInput

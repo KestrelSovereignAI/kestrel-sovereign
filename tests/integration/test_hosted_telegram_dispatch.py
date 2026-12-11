@@ -187,6 +187,39 @@ async def test_actual_sdk_first_send_prepares_before_send_and_confirms_before_re
 
 
 @pytest.mark.asyncio
+async def test_hosted_send_revalidates_after_child_activation(tmp_path, monkeypatch):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.tools import effect_journal
+
+    async with sdk_host(tmp_path, monkeypatch, ordinary_authority) as (proxy, services, _, events):
+        tool, = proxy.get_tools()
+        active = True
+
+        def require_original():
+            if not active:
+                raise ResourceConflict('Original registration changed before send')
+
+        monkeypatch.setattr(effect_journal, 'capture_tool_registration_validator',
+                            lambda owner, selected: require_original)
+        service = services[0]
+        service.activation_release.clear()
+        sending = asyncio.create_task(tool.execute(to='555', message='controlled'))
+        try:
+            await asyncio.wait_for(service.activation_entered.wait(), 3)
+            active = False
+            service.activation_release.set()
+            with pytest.raises(ResourceConflict, match='registration changed'):
+                await asyncio.wait_for(sending, 3)
+        finally:
+            service.activation_release.set()
+            if not sending.done():
+                sending.cancel()
+                await asyncio.gather(sending, return_exceptions=True)
+        assert service.sends == []
+        assert events == ['authority-enter', 'activate', 'authority-exit']
+
+
+@pytest.mark.asyncio
 async def test_missing_host_authority_never_uses_activated_legacy_send(tmp_path, monkeypatch):
     async with sdk_host(tmp_path, monkeypatch, None) as (proxy, services, _, events):
         services[0].activated = True  # Negative control: persistent binding grants no host authority.

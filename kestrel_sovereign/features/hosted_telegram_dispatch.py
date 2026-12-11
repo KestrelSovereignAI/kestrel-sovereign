@@ -241,7 +241,7 @@ def _binding_payload(proxy, selected, destination):
     }
 
 
-async def dispatch_admitted(proxy, arguments, context):
+async def dispatch_admitted(proxy, arguments, context, *, require_selected_registration=None):
     """Prepare and send inside the SAME existing traffic admission and owner."""
     from kestrel_sovereign.features import isolated_runtime as runtime
 
@@ -266,6 +266,8 @@ async def dispatch_admitted(proxy, arguments, context):
         async with authority as selected:
             try:
                 admission.require_work(proxy.agent)
+                if require_selected_registration is not None:
+                    require_selected_registration()
                 if type(selected) is not HostedTelegramOutbound:
                     raise TypeError("invalid hosted Telegram outbound authority")
                 payload = _binding_payload(proxy, selected, arguments["to"])
@@ -299,6 +301,8 @@ async def dispatch_admitted(proxy, arguments, context):
                         execution = get_current_scheduler_execution()
                         if execution is None or execution.id != context.invocation_id:
                             raise runtime.SchedulerExecutionContextUnavailable("scheduled hosted dispatch authority changed")
+                    if require_selected_registration is not None:
+                        require_selected_registration()
                     admission.provider_rpc_started = True
                     response = (
                         await client.call_tool("telegram_send", dict(arguments)) if context is None
@@ -330,6 +334,9 @@ async def dispatch_admitted(proxy, arguments, context):
             failure = final
     if failure is not None:
         result = None
+        if (admission is not None and admission.tool_registration_refused
+                and not admission.provider_rpc_started and failure.status == runtime._HOST_INGRESS_GENERIC_FAILURE):
+            failure = runtime._HostIngressOutcome(runtime._HOST_INGRESS_REGISTRATION_CHANGED)
     # Drop host/child/request-bearing references before detached projection.
     proxy = arguments = context = client = authority = factory = selected = payload = response = activated = admission = None
     if failure is not None:

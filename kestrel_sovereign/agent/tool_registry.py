@@ -280,6 +280,13 @@ def _tool_argument_contract(tool):
                             tool_argument_contract(tool)))
 
 
+def _mounted_tool_definition(schema, name):
+    # A plugin may return the same cached definition on every read.
+    definition = deepcopy(schema.to_openai_format())
+    definition['function']['name'] = name
+    return definition
+
+
 def _feature_catalog_snapshots(feature):
     """Read the inventory twice to distinguish concrete handles from rebuilt wrappers."""
     def read():
@@ -959,11 +966,7 @@ class ToolRegistryMixin:
                 # tool cannot take a surviving tool's alias or permission key.
                 name = self._bounded_unique_tool_name(name, claimed)
             schema = tool.schema
-            # A copy: a schema may hand back the dict it caches, which can
-            # already be advertised (this tool remounted, or mounted by another
-            # owner), and the rename must not reach it before the commit.
-            tool_def = deepcopy(schema.to_openai_format())
-            tool_def["function"]["name"] = name
+            tool_def = _mounted_tool_definition(schema, name)
             visible = getattr(schema, "model_visible", True) is not False
             claimed.add(name)
             actions = capture_native_actions(tool)
@@ -1078,16 +1081,59 @@ class ToolRegistryMixin:
             self._pinned_features.add(feature.tool_name)
 
     def _refresh_promoted_feature_tools(self, feature, tools) -> None:
-        """Replace the promoted catalog of an already mounted feature."""
+        """Reconcile the feature's mounted catalog and its existing aliases."""
+        from kestrel_sovereign.features.isolated_runtime import IsolatedFeatureTool
+
         owner = feature.tool_name
         batch = self._explored_features.get(owner)
-        if isinstance(batch, _OwnerRegistration) and batch.feature is feature:
-            mounted = [tool for name, tool in self._direct_tools.items()
-                       if self._tool_to_feature.get(name) == owner]
-            if len(tools) == len(mounted) and all(old is new for old, new in zip(mounted, tools)):
-                return
-            self.register_dynamic_tools(owner, tools, feature=feature,
+        canonical = isinstance(batch, _OwnerRegistration) and batch.feature is feature
+        replacements = {tool.name: tool for tool in tools}
+        mounted = []
+        unrelated = []
+        aliases = {}
+        for name, old in self._direct_tools.items():
+            owned_tool = isinstance(old, IsolatedFeatureTool) and old._feature is feature
+            current_owner = self._tool_to_feature.get(name)
+            if canonical and current_owner == owner:
+                mounted.append(old)
+                if not owned_tool:
+                    unrelated.append(old)
+            elif owned_tool:
+                new = replacements.get(old.name)
+                if new is not old:
+                    schema = new.schema if new is not None else None
+                    definition = (_mounted_tool_definition(schema, name)
+                                  if schema is not None and schema.model_visible else None)
+                    aliases[name] = (old, new, definition)
+
+        desired = [*tools, *unrelated]
+        if canonical and (len(mounted) != len(desired)
+                          or any(old is not new for old, new in zip(mounted, desired))):
+            self.register_dynamic_tools(owner, desired, feature=feature,
                 pin=owner in self._pinned_features, replace_existing=True)
+
+        changed = {}
+        emptied = set()
+        for name, (old, new, definition) in aliases.items():
+            if self._direct_tools.get(name) is not old:
+                continue  # The canonical refresh may have evicted this owner.
+            if new is not None:
+                self._direct_tools[name] = new
+            else:
+                del self._direct_tools[name]
+                emptied.add(self._tool_to_feature.pop(name))
+            changed[name] = definition
+        if changed:
+            definitions = []
+            for existing in self._direct_tool_defs:
+                definition = changed.pop(existing['function']['name'], existing)
+                if definition is not None:
+                    definitions.append(definition)
+            definitions.extend(definition for definition in changed.values() if definition is not None)
+            self._direct_tool_defs = definitions
+            for alias_owner in emptied - set(self._tool_to_feature.values()):
+                self.unregister_dynamic_tools(alias_owner)
+            bump_registry_generation(self)
 
     def _acquire_task_owner_hold(self, binding, *, max_holds: int,
                                  max_held_tools: int) -> _TaskOwnerHold:
@@ -1328,8 +1374,8 @@ class ToolRegistryMixin:
         """
         return (
             bool(getattr(feature, "enabled", True))
-            and not self._feature_hidden_from_context(feature)
             and self._feature_supports_subagent_dispatch(feature)
+            and not self._feature_hidden_from_context(feature)
         )
 
     def _hidden_context_features(self) -> set[str]:

@@ -1678,7 +1678,7 @@ class Feature(_SdkFeature):
                 result = await execute_tool_effect(host,
                     registration=[type(self).__name__, skill_name], arguments=args,
                     validate_registration=require_original_feature_registration,
-                    execute=execute_registered)
+                    execute=execute_registered, selected_tool=selected)
                 if isinstance(result, DeferredToolResult):
                     # An A2A task has no chat, so its publication is headless.
                     # The artifact carries only the completed public result.
@@ -2545,7 +2545,7 @@ class Feature(_SdkFeature):
                     registration=[type(self).__name__, tool_name], arguments=effective_args,
                     expected_generation=selected_generation,
                     validate_registration=require_original_registration,
-                    execute=execute, witness=execution)
+                    execute=execute, witness=execution, selected_tool=selected_tool)
 
                 from kestrel_sovereign.agent.invocation import (
                     mark_current_invocation_effect_completed,
