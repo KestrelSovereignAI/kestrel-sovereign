@@ -269,6 +269,8 @@ def resolve_active_model_selection(llm_service) -> Dict[str, Optional[str]]:
     """
     pref = llm_service.get_model_preference() or {}
     model_name = pref.get("model")
+    if model_name == "auto":
+        model_name = None
     vendor = pref.get("vendor")
     route = pref.get("route")
     # Auto = the operator never pinned a model; routing picks the default for
@@ -281,6 +283,12 @@ def resolve_active_model_selection(llm_service) -> Dict[str, Optional[str]]:
         vendor = vendor or first.get("vendor") or first.get("name")
         route = route or first.get("route")
         model_name = first.get("model")
+        if model_name in (None, "auto") and vendor == "openai" and route == "plan":
+            from .codex_adapter import CodexAdapter
+
+            adapter = first.get("adapter")
+            if isinstance(adapter, CodexAdapter):
+                model_name = adapter.current_auto_model()
 
     if not model_name:
         model_name = "auto"
@@ -801,6 +809,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         records it here and exposes the same fields to callers that
         receive a full ``LLMResponse``.
         """
+        model = self._response_model_id(response, model, provider)
         identity = {"model": model, "provider": provider}
         self._response_identity_state().set(identity)
         if isinstance(response, LLMResponse):
@@ -813,6 +822,17 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                     provider, model,
                     exc_info=True,
                 )
+
+    @staticmethod
+    def _response_model_id(
+        response: Any, model: Optional[str], provider: Optional[str],
+    ) -> Optional[str]:
+        """Use the native Codex model when it reports the model that ran."""
+        if provider == "openai:plan" and isinstance(response, LLMResponse):
+            reported_model = getattr(response, "model", None)
+            if isinstance(reported_model, str) and reported_model:
+                return reported_model
+        return model
 
     def get_last_response_identity(self) -> Dict[str, Optional[str]]:
         """Return the most recent resolved LLM route/model identity."""
@@ -2189,7 +2209,17 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         self, model_override: Optional[str]
     ) -> Optional[Dict[str, Optional[str]]]:
         """The provider ``model_override`` selects on this host, if any."""
-        return call_override_selection(model_override, self._known_vendors())
+        selection = call_override_selection(model_override, self._known_vendors())
+        if selection and selection["route"] not in (None, "plan") and "/" not in model_override:
+            selector = model_override.strip()
+            providers = getattr(self, "providers", ())
+            if not self._filter_providers_by_selector(providers, selector) and any(
+                provider.get("is_local") and provider.get("model") == selector
+                for provider in providers
+            ):
+                # A configured local model tag can share a cloud vendor prefix.
+                return None
+        return selection
 
     def _admit_call_selection(
         self,
@@ -2635,6 +2665,53 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         if self._preference_persistence_callback:
             self._schedule_preference_persistence(model, vendor, route)
 
+    async def prepare_plan_pin(
+        self, model: str, vendor: Optional[str], route: Optional[str],
+    ) -> None:
+        """Authorize and refresh a pin which relies on Plan membership."""
+        if model == "auto":
+            return
+        from .codex_adapter import CodexAdapter
+
+        plan = next((
+            provider for provider in self._filter_providers_by_selector(self.providers, "openai:plan")
+            if isinstance(provider.get("adapter"), CodexAdapter)
+        ), None)
+        if plan is None:
+            return
+        if vendor is None:
+            resolved_vendor = self._resolve_vendor_for_model(model, route=route)
+            if resolved_vendor != "openai":
+                matching_route = [provider for provider in self.providers if provider.get("route") == route]
+                if resolved_vendor is not None or route != "plan" or matching_route != [plan]:
+                    return
+        sibling_routes = []
+        if route is None:
+            sibling_routes = [
+                candidate for candidate in self._filter_providers_by_selector(self.providers, "openai")
+                if candidate is not plan
+            ]
+            if sibling_routes:
+                from .model_cache import get_shared_model_cache
+                from .model_metadata import ModelCategory
+
+                api_models = {
+                    row.id
+                    for row in get_shared_model_cache().get_any() or ()
+                    if row.provider == "openai" and row.category == ModelCategory.CHAT
+                }
+                if any(candidate.get("model") == model for candidate in sibling_routes) or model in api_models:
+                    return
+                if not api_models and model not in (self._scoped_catalog_model_ids(plan) or ()):
+                    # With a cold vendor catalog this selector does not establish
+                    # that the pin depends on Plan. Its vendor validation can
+                    # defer to dispatch, as it does for other cold vendors.
+                    return
+        self.resolve_model_preference(model, "openai", "plan", validate=False)
+        await self.discover_models_for_route("openai", "plan")
+        if sibling_routes and model not in (self._scoped_catalog_model_ids(plan) or ()):
+            raise ValueError(f"The live openai:plan catalog does not serve '{model}'. Choose an available model.")
+
     def resolve_model_preference(
         self,
         model: str,
@@ -2673,7 +2750,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
     ) -> Dict[str, Optional[str]]:
         """Resolve and validate a mandate; see :meth:`resolve_model_preference`."""
         if vendor is None:
-            resolved = self._resolve_vendor_for_model(model)
+            resolved = self._resolve_vendor_for_model(model, route=route)
             if isinstance(resolved, list):
                 raise ValueError(
                     f"Model '{model}' is ambiguous — served by {resolved}. "
@@ -2731,8 +2808,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
           semantics as ``_filter_providers_by_selector``: ``vendor:route``
           matches a route ``name``; a bare ``vendor`` matches any route for
           that vendor). A miss is a hard error — the route doesn't exist.
-        - The model is checked only once discovery has populated a catalog. A
-          route's own configured default always counts. Route-scoped catalogs
+        - Plan pins require a live catalog. For other routes, a configured
+          default counts before discovery. Route-scoped catalogs
           (e.g. ``openai:plan`` via codex) are honored: when a matched route
           carries its own catalog, the model must be in THAT catalog, not the
           vendor's broader one. An empty/absent catalog is treated as
@@ -2767,36 +2844,49 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             matching = []
 
         # --- Model serveability ---------------------------------------------
-        # Gate only against known mismatches. If discovery hasn't populated a
-        # catalog yet, permit (cold-start) — same contract as
-        # ``_model_available_for_route``.
+        # Gate known mismatches. Cold API routes can defer to provider
+        # validation; openai:plan needs live evidence before a pin is persisted.
         #
         # Ordering matters: a POPULATED route-scoped catalog (e.g. codex's
-        # models_cache for ``openai:plan``) that proves the model unservable
+        # live model/list for ``openai:plan``) that proves the model unservable
         # must reject BEFORE the vendor-catalog fallback — otherwise an empty
         # shared vendor cache would permit e.g. ``gpt-5.5-pro`` on the plan
         # route (the #1933 skew). So we resolve the route-scoped verdict first.
         self._ensure_route_catalogs_sync()
-        route_catalogs = getattr(self, "_route_catalogs", None) or {}
+        from .codex_adapter import CodexAdapter
+        from .model_cache import get_shared_model_cache
 
+        if any(isinstance(provider.get("adapter"), CodexAdapter) for provider in matching):
+            get_shared_model_cache().snapshot()
         # First pass: route's own default, and route-scoped catalogs.
         scoped_missed = 0  # matched routes that are scoped, populated, and missed
+        cold_plan_catalog = False
+
         for provider in matching:
+            scoped_models = self._scoped_catalog_model_ids(provider)
+            if scoped_models:
+                if model in scoped_models:
+                    return
+                scoped_missed += 1
+                continue
+            if isinstance(provider.get("adapter"), CodexAdapter):
+                cold_plan_catalog = True
+                scoped_missed += 1
+                continue
             if provider.get("model") == model:
                 return  # the route's own configured default is always serveable
-            route_key = provider.get("name")
-            if route_key in route_catalogs:
-                scoped = route_catalogs[route_key]
-                if not scoped:
-                    return  # empty/unbuilt route catalog → unknown, permit
-                if any(getattr(m, "id", None) == model for m in scoped):
-                    return  # served by this route's own scoped catalog
-                scoped_missed += 1
+            if scoped_models is not None:
+                return  # An unbuilt non-plan catalog is unknown.
 
         # If EVERY matched route is route-scoped with a populated catalog and
         # none served the model, the route itself has proven the mandate
         # invalid — reject regardless of the (possibly empty) vendor cache.
         if matching and scoped_missed == len(matching):
+            if cold_plan_catalog:
+                raise ValueError(
+                    "Cannot set an openai:plan model before its live Codex "
+                    "catalog is loaded. List models for openai:plan, then retry."
+                )
             raise ValueError(
                 f"Cannot set model '{model}' on '{selector}': it is not served "
                 f"by that route's catalog. Use list_models to discover valid "
@@ -2804,7 +2894,6 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             )
 
         # Fall back to the shared vendor catalog for non-route-scoped routes.
-        from .model_cache import get_shared_model_cache
         catalog = get_shared_model_cache().get_any()
         if not catalog:
             return  # no vendor discovery yet → permit (cold-start)
@@ -2824,7 +2913,23 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             f"Use list_models to discover valid vendor/route/model values."
         )
 
-    def _resolve_vendor_for_model(self, model: str) -> Optional[Any]:
+    def _scoped_catalog_model_ids(self, provider: Dict[str, Any]) -> Optional[set[str]]:
+        """Return scoped membership, or None when the route uses the vendor catalog."""
+        from .codex_adapter import CodexAdapter
+
+        adapter = provider.get("adapter")
+        catalogs = getattr(self, "_route_catalogs", None) or {}
+        route_key = provider.get("name")
+        if isinstance(adapter, CodexAdapter):
+            live_ids = adapter.live_model_membership()
+            if live_ids is not None:
+                return live_ids
+            return {model.id for model in catalogs.get(route_key, ())}
+        if route_key in catalogs:
+            return {model.id for model in catalogs[route_key]}
+        return None
+
+    def _resolve_vendor_for_model(self, model: str, *, route: Optional[str] = None) -> Optional[Any]:
         """Resolve which vendor serves a given model id from discovery.
 
         Returns:
@@ -2835,10 +2940,25 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
               hasn't populated yet).
         """
         from .model_cache import get_shared_model_cache
-        cache = get_shared_model_cache().get_any()
-        if not cache:
-            return None
-        vendors = sorted({m.provider for m in cache if m.id == model and m.provider})
+        cache = get_shared_model_cache().get_any() or ()
+        scoped_vendors, unscoped_vendors, matching_scoped_vendors = set(), set(), set()
+        for provider in getattr(self, "providers", ()) or ():
+            vendor = provider.get("vendor")
+            if not vendor or (route and provider.get("route") != route):
+                continue
+            scoped_models = self._scoped_catalog_model_ids(provider)
+            if scoped_models is None:
+                unscoped_vendors.add(vendor)
+            else:
+                scoped_vendors.add(vendor)
+                if model in scoped_models:
+                    matching_scoped_vendors.add(vendor)
+        scoped_only = scoped_vendors - unscoped_vendors
+        vendors = sorted(matching_scoped_vendors | {
+            m.provider for m in cache
+            if m.id == model and m.provider and m.provider not in scoped_only
+            and (route is None or m.provider in unscoped_vendors)
+        })
         if not vendors:
             return None
         if len(vendors) == 1:
@@ -3028,27 +3148,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             raise terminal
 
     def get_active_model_id(self) -> str:
-        """Get the resolved model ID currently in use.
-
-        Single source of truth for model identity. Used by TokenCounter,
-        ContextBuilder, TokenBudget, etc.
-
-        Resolution order:
-        1. Mandate preference (user selected via UI or !model-set)
-        2. First provider's resolved model
-        3. "auto" as last resort
-
-        Returns:
-            Model ID string (e.g., "Kimi-K2.5-...", "gpt-5-mini")
-        """
-        pref = self._mandate_preference
-        if pref.get("model") and pref["model"] != "auto":
-            return pref["model"]
-        if self.providers:
-            model = self.providers[0].get("model", "auto")
-            if model != "auto":
-                return model
-        return "auto"
+        """Return the bare ID from the canonical active model selection."""
+        return self.get_active_model_selection()["model_name"] or "auto"
 
     def get_active_model_selection(self) -> Dict[str, Optional[str]]:
         """Return canonical current-model metadata for UI, commands, and runtime.
@@ -3058,6 +3159,49 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         determines the active route. A model-only mandate remains model-only.
         """
         return resolve_active_model_selection(self)
+
+    @execution_work_operation
+    async def prepare_turn_context_model(
+        self, model_override: Optional[str],
+    ) -> tuple[Optional[str], Optional[str]]:
+        """Return the budget model and any automatic Plan model it commits to."""
+        from .codex_adapter import CodexAdapter
+
+        if self.disabled or self._effective_force_local_only(False):
+            return None, None
+        lease = self._selected_remote_lease(force_local_only=False, model_override=model_override)
+        if lease is not None:
+            model = self._scrub_auto(model_override) or lease.model
+            return f"{REMOTE_ROUTE_NAME}/{model}", None
+        selected = self._resolve_model_selector(model_override)
+        concrete_override = selected["model"] not in (None, "", "auto")
+        if concrete_override and selected["provider"] not in (None, "openai", "openai:plan"):
+            return selected["selector"], None
+        try:
+            routing = self.resolve_provider_routing(model_override=model_override)
+        except (LLMServiceError, LLMProviderUnavailableError, ProviderPolicyRefusal):
+            # The generation path reports its usual routing error.
+            return None, None
+        primary = next((
+            provider for provider in routing.providers
+            if routing.meta.explicit_selection
+            or not self._skip_unconfigured_route(provider, routing.meta.authorized_vendors)
+        ), None)
+        if primary is None or primary.get("name") != "openai:plan" or not isinstance(primary.get("adapter"), CodexAdapter):
+            return (selected["selector"], None) if concrete_override else (None, None)
+        if routing.target_model not in (None, "", "auto"):
+            return f"openai:plan/{routing.target_model}", None
+        if primary.get("model") not in (None, "auto"):
+            return f"openai:plan/{primary['model']}", None
+        try:
+            await self.discover_models_for_route("openai", "plan")
+        except Exception as exc:
+            if is_execution_control_error(exc) or is_tool_execution_terminal_error(exc):
+                raise
+            logger.warning("Could not resolve the automatic Plan model for context budgeting: %s", exc)
+            return None, None
+        model = primary["adapter"].current_auto_model()
+        return (f"openai:plan/{model}", model) if model else (None, None)
 
     def effective_request_timeout(
         self,
@@ -3139,6 +3283,25 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             return False
         return True
 
+    def _require_override_routes(
+        self, providers: List[Dict[str, Any]], selector: str,
+    ) -> List[Dict[str, Any]]:
+        matching = self._filter_providers_by_selector(providers, selector)
+        if matching:
+            return matching
+        disabled = {
+            p["name"]: self._disabled_routes[p["name"]]
+            for p in self._filter_providers_by_selector(self.providers, selector)
+            if p["name"] in self._disabled_routes
+        }
+        if disabled:
+            reasons = "; ".join(f"{name}: {reason}" for name, reason in disabled.items())
+            raise LLMServiceError(
+                f"Route '{selector}' was disabled earlier this session after a permanent "
+                f"auth failure ({reasons}). Rotate the key and restart the service to re-enable."
+            )
+        raise LLMProviderUnavailableError(selector, [p["name"] for p in providers])
+
     def resolve_provider_routing(
         self,
         *,
@@ -3198,39 +3361,18 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             # Admitted before it narrows anything, so a refused or denied
             # override is never served, nor reported as unconfigured (#2652).
             self._admit_call_override(model_override)
-            if "/" in model_override:
-                left, model_name = model_override.split("/", 1)
-                target_model = model_name
-                matching = self._filter_providers_by_selector(providers_to_use, left)
-                if matching:
-                    providers_to_use = matching
+            left, separator, model_name = model_override.strip().partition("/")
+            override_selection = self._call_override_selection(model_override)
+            if separator or override_selection:
+                configured = self._filter_providers_by_selector(self.providers, left)
+                if not configured and ":" in left:
+                    configured = self._filter_providers_by_selector(self.providers, left.partition(":")[0])
+                if force_local_only and configured and not any(provider.get("is_local") for provider in configured):
+                    # The privacy requirement takes precedence over the cloud override.
+                    model_override = None
                 else:
-                    # If the requested route exists but was disabled earlier
-                    # in this session (#655), say so specifically — "not
-                    # available" misleads the caller into thinking it was
-                    # never configured.
-                    raw_matching = self._filter_providers_by_selector(
-                        self.providers, left,
-                    )
-                    disabled_match = [
-                        p["name"] for p in raw_matching
-                        if p.get("name") in self._disabled_routes
-                    ]
-                    if disabled_match:
-                        reasons = "; ".join(
-                            f"{n}: {self._disabled_routes[n]}"
-                            for n in disabled_match
-                        )
-                        raise LLMServiceError(
-                            f"Route '{left}' was disabled earlier this "
-                            f"session after a permanent auth failure "
-                            f"({reasons}). Rotate the key and restart "
-                            f"the service to re-enable."
-                        )
-                    raise LLMProviderUnavailableError(
-                        left,
-                        [p["name"] for p in self.providers],
-                    )
+                    target_model = model_name or None
+                    providers_to_use = self._require_override_routes(providers_to_use, left)
             else:
                 target_model = model_override
 
@@ -4009,7 +4151,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                 self._verified_space_pins.pop(pin.name, None)
 
     def _model_available_for_route(self, provider: Dict[str, Any], model_id: str) -> bool:
-        """Return True iff the model is discoverable in this route's vendor catalog.
+        """Gate known mismatches in the route's own catalog or its vendor catalog.
 
         Uses the shared discovery cache. If discovery hasn't populated yet
         (cold-start before any list-models call), we permit the call rather
@@ -4019,8 +4161,16 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         The route's own configured model counts as available (so a route with
         a configured default still works before discovery confirms it).
         """
-        if not model_id:
+        if not model_id or model_id == "auto":
             return True
+        from .codex_adapter import CodexAdapter
+
+        if isinstance(provider.get("adapter"), CodexAdapter):
+            # Codex verifies the requested model on the running client per turn.
+            return True
+        scoped_models = self._scoped_catalog_model_ids(provider)
+        if scoped_models is not None:
+            return not scoped_models or model_id in scoped_models
         # Route's own configured default is always considered available.
         if provider.get("model") == model_id:
             return True
@@ -4523,8 +4673,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         session_context = state.get_for_session(resolved.session_id)
         if session_context is None:
             return resolved
-        return LLMInvocationContext(
-            session_id=resolved.session_id,
+        return replace(
+            resolved,
             companion_id=resolved.companion_id or session_context.companion_id,
             user_id=resolved.user_id or session_context.user_id,
             correlation_id=(
@@ -4595,6 +4745,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         deliberately never swallowed.
         """
 
+        model = self._response_model_id(response, model, provider_name)
         if publish_identity and success:
             self._stamp_response_identity(
                 response,
@@ -5334,6 +5485,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         self,
         target_model: Optional[str],
         provider: Dict[str, Any],
+        *,
+        budgeted_plan_model: Optional[str] = None,
     ) -> str:
         """Resolve the concrete model id to send to a provider client.
 
@@ -5355,13 +5508,12 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         route_model = provider.get("model")
         if route_model and route_model != "auto":
             return route_model
-        # Route-scoped routes (e.g. codex/openai:plan) own their serveable
-        # catalog and must NEVER fall back to the vendor discovery cache —
-        # that cache can hold API-only models the route can't serve (e.g.
-        # gpt-5.5-pro). When such a route is still "auto" (its own catalog
-        # didn't resolve a concrete model, e.g. before codex's models_cache
-        # exists), pass "auto" through so the adapter sends no model and the
-        # substrate uses its own serveable default, rather than a vendor model.
+        from .codex_adapter import CodexAdapter
+
+        if isinstance(provider.get("adapter"), CodexAdapter):
+            return budgeted_plan_model or "auto"
+        # Other route-scoped adapters resolve "auto" from their own catalog.
+        # The shared vendor cache can hold models that the route cannot serve.
         # Ensure route catalogs exist first — on a fresh cache-less startup
         # discovery may not have populated them yet, and this fallback can run
         # before discovery. _ensure_route_catalogs_sync registers route-specific
@@ -5412,11 +5564,16 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
 
         snapshot = get_shared_model_cache().snapshot()
         discovery_failures = snapshot.discovery_failures if snapshot else {}
+        route_name = provider.get("name")
+        if route_name == "openai:plan":
+            failure = self.route_discovery_failures.get(route_name)
+        else:
+            failure = discovery_failures.get(provider.get("vendor"))
         return ModelNotAvailableForRoute(
             vendor=provider.get("vendor"),
             route=provider.get("route"),
             model=model,
-            discovery_failure=discovery_failures.get(provider.get("vendor")),
+            discovery_failure=failure,
         )
 
     @handle_llm_errors()
@@ -5495,7 +5652,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         if target_model and target_model != "auto" and not skip_catalog:
             if not self._model_available_for_route(provider, target_model):
                 raise self._catalog_rejection(provider, target_model)
-        model_to_use = self._resolve_concrete_model(target_model, provider)
+        model_to_use = self._resolve_concrete_model(
+            target_model, provider, budgeted_plan_model=invocation_context.budgeted_plan_model,
+        )
 
         frozen_context = (
             invocation_context
@@ -6184,8 +6343,14 @@ No other text or formatting.
         invocation_context = self._resolve_invocation_context(invocation_context)
         provider_for_model = None
         permitted = self._without_denied(self.providers)
+
+        def matches_model(provider: Dict[str, Any]) -> bool:
+            if model_id in provider["model"]:
+                return True
+            return model_id in (self._scoped_catalog_model_ids(provider) or ())
+
         for provider in permitted:
-            if provider["model"] == model_id or model_id in provider["model"]:
+            if matches_model(provider):
                 provider_for_model = provider
                 break
 
@@ -6193,8 +6358,7 @@ No other text or formatting.
             denied_match = next(
                 (
                     p for p in self.providers
-                    if p not in permitted
-                    and (p["model"] == model_id or model_id in p["model"])
+                    if p not in permitted and matches_model(p)
                 ),
                 None,
             )
@@ -6695,12 +6859,18 @@ No other text or formatting.
         """
         if not images:
             return messages
+        from .codex_adapter import CodexAdapter
+
         adapter_mode = getattr(adapter.provider_capabilities(), "vision_input_mode", "unknown")
         image_mode = (capabilities or {}).get("vision_input_mode", adapter_mode)
         if (capabilities is not None and capabilities.get("supports_vision") is not True
                 or image_mode not in {"openai_image_url", "anthropic_content_block", "gemini_inline_data", "ollama_images"}
-                or self._discovered_model_supports_vision(provider_name, model) is not True
                 or not callable(getattr(adapter, "attach_images_to_last_user_message", None))):
+            raise LLMServiceError("selected route cannot transport this visual observation")
+        if isinstance(adapter, CodexAdapter):
+            # Plan validates the resolved model and attaches images inside its attempt.
+            return messages
+        if self._discovered_model_supports_vision(provider_name, model) is not True:
             raise LLMServiceError("selected route cannot transport this visual observation")
         return self._apply_eager_vision(adapter, messages, images, provider_name, model)
 
@@ -6808,6 +6978,8 @@ No other text or formatting.
         # #2674 finding 3: content-redaction rides the frozen context; blank the
         # span's output.value under an enforcing audit (input.value was already
         # blanked when the span opened).
+        from .codex_adapter import CodexAdapter
+
         _redact = invocation_context.redact_content
         async with self._remote_route_attempt(
             force_local_only=force_local_only,
@@ -6924,42 +7096,19 @@ No other text or formatting.
         # there is exactly one implementation of "what's authorized + is it
         # explicit" across both paths.
         target_model = None
-        if target_selector:
+        override_selection = self._call_override_selection(model_override)
+        if override_selection and override_selection["model"] is None:
+            selector = model_override.strip().partition("/")[0]
+            providers = self._require_override_routes(providers, selector)
+        elif target_selector:
             resolved = self._resolve_model_selector(target_selector, providers=providers)
             target_provider = resolved.get("provider")
             target_model = resolved.get("model")
             if target_provider:
-                matched = self._filter_providers_by_selector(providers, target_provider)
-                if matched:
-                    providers = matched
-                    logger.info(f"Model mandate: using {target_provider} with {target_model}")
-                elif model_override:
-                    # Same disabled-route helpful error as in
-                    # resolve_provider_routing — if the requested target
-                    # matches a route that was disabled this session,
-                    # tell the caller to rotate the key and restart.
-                    raw_matching = self._filter_providers_by_selector(
-                        self.providers, target_provider,
-                    )
-                    disabled_match = [
-                        p["name"] for p in raw_matching
-                        if p.get("name") in self._disabled_routes
-                    ]
-                    if disabled_match:
-                        reasons = "; ".join(
-                            f"{n}: {self._disabled_routes[n]}"
-                            for n in disabled_match
-                        )
-                        raise LLMServiceError(
-                            f"Route '{target_provider}' was disabled "
-                            f"earlier this session after a permanent "
-                            f"auth failure ({reasons}). Rotate the key "
-                            f"and restart the service to re-enable."
-                        )
-                    raise LLMServiceError(
-                        f"Route/vendor '{target_provider}' not available. "
-                        f"Available: {[p['name'] for p in providers]}"
-                    )
+                if model_override:
+                    providers = self._require_override_routes(providers, target_provider)
+                else:
+                    providers = self._filter_providers_by_selector(providers, target_provider) or providers
 
         # Same no-silent-fallback rule as the streaming paths: if the caller
         # explicitly pinned a single route (by mandate, route, or override),
@@ -7009,14 +7158,23 @@ No other text or formatting.
                 # (#1408): a route whose discovery failed or timed out (#3646)
                 # raises ModelNotAvailableForRoute here and the chain moves
                 # on, instead of sending the literal "auto" to the route.
-                model = self._resolve_concrete_model(target_model, provider)
+                model = self._resolve_concrete_model(
+                    target_model, provider, budgeted_plan_model=invocation_context.budgeted_plan_model,
+                )
+                adapter = provider["adapter"]
+                image_options = (
+                    {"eager_images": images, "require_images": True}
+                    if images and isinstance(adapter, CodexAdapter) else {}
+                )
+                adapter_messages = self._required_image_messages(
+                    adapter, messages, images, provider["name"], model, provider.get("capabilities"),
+                )
                 logger.info(f"Attempting provider: {provider['name']} with model: {model}")
                 response = await self._run_provider_attempt(
-                    provider["adapter"].get_response(
+                    adapter.get_response(
                         client=provider["client"],
                         model=model,
-                        messages=self._required_image_messages(provider["adapter"], messages, images, provider["name"], model,
-                            provider.get("capabilities")),
+                        messages=adapter_messages,
                         tools=tools,
                         response_format=response_format,
                         extra_body=provider_cache_body(provider),
@@ -7024,6 +7182,7 @@ No other text or formatting.
                         keep_trailing_system=keep_trailing_system,
                         tool_executor=tool_executor,
                         cancel_token=cancel_token,
+                        **image_options,
                         **({"request_options": request_options} if request_options is not None else {}),
                     ),
                     provider["name"],

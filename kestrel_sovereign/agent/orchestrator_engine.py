@@ -80,6 +80,7 @@ from kestrel_sovereign.llm.call_progress import (
     call_progress_listener,
 )
 from kestrel_sovereign.llm.generation_gate import failure_summary, judge_generation
+from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
 from kestrel_sovereign.llm.output_ceiling import IncompleteGenerationError
 from kestrel_sovereign.turn_completion import (
     confirm_unfinished,
@@ -4424,7 +4425,7 @@ class OrchestratorEngineMixin:
                 messages = OrchestratorEngineMixin._prune_repair_messages(
                     self, messages, feature_tools, history_ids,
                     bool(continuation_user_content or user_message),
-                    effective_model,
+                    effective_model, invocation_context=invocation_context,
                 )
                 response = await self._repair_premature_turn_yield(
                     response=response,
@@ -4434,6 +4435,7 @@ class OrchestratorEngineMixin:
                     force_local_only=force_local_only,
                     effective_model=effective_model,
                     session_id=session_id,
+                    invocation_context=invocation_context,
                 )
                 if isinstance(response, ToolInputSuspensionResponse):
                     await self._append_executed_tool_breadcrumbs([], response.executed_tool_calls,
@@ -4538,6 +4540,7 @@ class OrchestratorEngineMixin:
                         force_local_only=force_local_only,
                         effective_model=effective_model,
                         session_id=session_id,
+                        invocation_context=invocation_context,
                     )
                     if isinstance(response, ToolInputSuspensionResponse):
                         await self._append_executed_tool_breadcrumbs([], response.executed_tool_calls,
@@ -4580,6 +4583,7 @@ class OrchestratorEngineMixin:
     def _prune_repair_messages(
         self, messages: list, tools: list, history_ids: frozenset,
         has_user_message: bool, model: Optional[str],
+        *, invocation_context: Optional[LLMInvocationContext] = None,
     ) -> list:
         """Model-aware prune for a repair turn's message array (#2841).
 
@@ -4589,6 +4593,11 @@ class OrchestratorEngineMixin:
         once history is replayed, a turn that fit the first call can overflow
         on the repair call.
         """
+        plan_model = getattr(invocation_context, "budgeted_plan_model", None)
+        if plan_model and model in (
+            None, "auto", "openai", "openai/auto", "openai:plan", "openai:plan/auto", plan_model,
+        ):
+            model = f"openai:plan/{plan_model}"
         protected_prefix, history_len = OrchestratorEngineMixin._prefix_bounds(
             messages, history_ids, has_user_message
         )
@@ -4915,7 +4924,7 @@ class OrchestratorEngineMixin:
                 messages = OrchestratorEngineMixin._prune_repair_messages(
                     self, messages, feature_tools, history_ids,
                     bool(continuation_user_content or user_message),
-                    effective_model,
+                    effective_model, invocation_context=invocation_context,
                 )
                 response = await self._repair_premature_turn_yield(
                     response=response,

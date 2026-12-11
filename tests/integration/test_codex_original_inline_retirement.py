@@ -38,8 +38,15 @@ for line in sys.stdin:
     method = message.get("method")
     if method == "config/read":
         send({"id": message["id"], "result": {"config": {}}})
+    elif method == "model/list":
+        send({"id": message["id"], "result": {"data": [{
+            "model": "local-fixture", "isDefault": True, "inputModalities": ["text", "image"],
+        }]}})
     elif method == "thread/start":
-        send({"id": message["id"], "result": {"thread": {"id": "local-inline-thread"}}})
+        send({"id": message["id"], "result": {
+            "thread": {"id": "local-inline-thread"}, "approvalPolicy": "never",
+            "sandbox": {"type": "readOnly", "networkAccess": False},
+        }})
     elif method == "turn/start":
         send({"id": message["id"], "result": {"turn": {"id": "local-inline-turn"}}})
         send({"id": 17923, "method": "item/tool/call", "params": {

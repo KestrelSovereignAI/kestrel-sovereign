@@ -482,9 +482,12 @@ class StreamingMixin:
                         "provider['model'] as-is): %s", exc,
                     )
             return
-        if any(p.get("model") == "auto" for p in providers):
+        if any(
+            p.get("model") == "auto" and not isinstance(p.get("adapter"), CodexAdapter)
+            for p in providers
+        ):
             try:
-                await self.discover_all_models(use_cache=True)
+                await self.discover_all_models(use_cache=True, include_scoped_routes=False)
             except Exception as exc:
                 if is_execution_control_error(exc):
                     raise
@@ -760,6 +763,7 @@ class StreamingMixin:
         """
         # Mirror resolve_provider_routing's "auto" normalization so a bare
         # "auto" override is treated as no-override here too.
+        model_override = model_override.strip() if model_override else None
         if model_override == "auto":
             model_override = None
 
@@ -791,8 +795,13 @@ class StreamingMixin:
         # A concrete vendor(:route) prefix on the override is what triggers
         # override-precedence in resolve_provider_routing.
         override_has_prefix = bool(
-            model_override and ("/" in model_override or ":" in model_override)
+            model_override and (
+                "/" in model_override or ":" in model_override or self._match_selector(available, model_override)
+            )
         )
+        override_parser = getattr(type(self), "_call_override_selection", None)
+        if callable(override_parser):
+            override_has_prefix = override_parser(self, model_override) is not None
 
         # --- 1. model_override branch (override precedence) ---
         if override_has_prefix:
@@ -1177,6 +1186,7 @@ class StreamingMixin:
         require_completion: bool = False,
         force_local_only: Optional[bool] = None,
         route: Optional[Mapping[str, Any]] = None,
+        eager_images: Optional[list[Union[str, bytes]]] = None,
     ) -> AsyncIterator[Union[str, ThinkingDelta, ToolCallStarted, LLMResponse]]:
         """The sole adapter streaming leaf and attempt-finalization boundary.
 
@@ -1226,6 +1236,8 @@ class StreamingMixin:
             common_kwargs["tool_executor"] = tool_executor
         if cancel_token is not None:
             common_kwargs["cancel_token"] = cancel_token
+        if eager_images:
+            common_kwargs["eager_images"] = eager_images
 
         usage_sink: Dict[str, Any] = {}
         use_usage_stream = self._adapter_has_usage_stream(adapter)
@@ -1645,7 +1657,10 @@ class StreamingMixin:
             try:
                 provider_name = provider["name"]
                 last_provider_name = provider_name
-                model_to_use = self._resolve_concrete_model(target_model, provider)
+                model_to_use = self._resolve_concrete_model(
+                    target_model, provider,
+                    budgeted_plan_model=getattr(invocation_context, "budgeted_plan_model", None),
+                )
 
                 logger.info(f"Attempting streaming from {provider_name} with {model_to_use}")
                 messages = messages_for(provider["adapter"], user_prompt=user_prompt, system_prompt=system_prompt)
@@ -1977,7 +1992,10 @@ class StreamingMixin:
             try:
                 last_provider_name = provider["name"]
                 adapter = provider["adapter"]
-                model = self._resolve_concrete_model(target_model, provider)
+                model = self._resolve_concrete_model(
+                    target_model, provider,
+                    budgeted_plan_model=getattr(invocation_context, "budgeted_plan_model", None),
+                )
 
                 if callable(getattr(adapter, "get_streaming_response", None)) or (
                     self._adapter_has_usage_stream(adapter)
@@ -2344,7 +2362,10 @@ class StreamingMixin:
             route_emitted = False
             try:
                 adapter = provider["adapter"]
-                model = self._resolve_concrete_model(target_model, provider)
+                model = self._resolve_concrete_model(
+                    target_model, provider,
+                    budgeted_plan_model=getattr(invocation_context, "budgeted_plan_model", None),
+                )
                 provider_name = provider["name"]
 
                 logger.info(f"Attempting streaming with tools from {provider_name} with {model}")
@@ -2353,7 +2374,8 @@ class StreamingMixin:
                 # the resolved provider's native format BEFORE either dispatch
                 # branch, so the non-streaming fallback (e.g. Gemini, which has
                 # no get_streaming_response_with_tools) sees them too (#1662).
-                adapter_messages = self._apply_eager_vision(
+                codex_images = images if isinstance(adapter, CodexAdapter) else None
+                adapter_messages = messages if codex_images else self._apply_eager_vision(
                     adapter, messages, images, provider_name, model
                 )
 
@@ -2384,6 +2406,7 @@ class StreamingMixin:
                         require_completion=True,
                         force_local_only=force_local_only,
                         route=provider,
+                        eager_images=codex_images,
                     )) as forwarded_stream:
                         async for item in forwarded_stream:
                             route_emitted = True
@@ -2404,6 +2427,7 @@ class StreamingMixin:
                                 session_id=session_id,
                                 keep_trailing_system=keep_trailing_system,
                                 cancel_token=cancel_token,
+                                **({"eager_images": codex_images} if codex_images else {}),
                             ),
                             provider_name=provider_name,
                             model=model,
@@ -2440,6 +2464,7 @@ class StreamingMixin:
                             require_completion=True,
                             force_local_only=force_local_only,
                             route=provider,
+                            eager_images=codex_images,
                         )) as forwarded_stream:
                             async for chunk in forwarded_stream:
                                 route_emitted = True

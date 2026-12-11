@@ -1109,7 +1109,9 @@ def test_a_selector_the_operators_model_mandate_names_is_the_operators(incident)
     keyword = service.resolve_provider_routing(model_override="google")
 
     assert [p["name"] for p in cheap.providers] == ["openrouter:api"]
-    assert keyword.target_model == "google"
+    assert [p["name"] for p in keyword.providers] == ["google:api"]
+    assert keyword.target_model is None
+    assert service._resolve_concrete_model(keyword.target_model, keyword.providers[0]) == "gemini-3.1-pro-preview"
     configured = _call_decisions(service)
     assert [(d["vendor"], d["source"], d["role"], d["via"], d["accepted"]) for d in configured] == [
         ("openrouter", "operator", "config", "model_mandate.toml", True),

@@ -52,6 +52,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional, Tuple
 
+from .error_handling import LLMError
 from .output_ceiling import (
     IncompleteGenerationError,
     OutputCapReachedError,
@@ -192,7 +193,7 @@ def first_unfinished_attempt(
     return None
 
 
-class UnfinishedAfterInlineToolsError(IncompleteGenerationError):
+class UnfinishedAfterInlineToolsError(IncompleteGenerationError, LLMError):
     """The gate rejected a response from a route that had already run tools
     inside its call.
 
@@ -200,14 +201,13 @@ class UnfinishedAfterInlineToolsError(IncompleteGenerationError):
     ``tool_executor`` it is handed and reports them as
     ``executed_tool_calls``. They may have acted, so the route walk does not
     ask another route the same request, which could act again: the call fails
-    instead of falling back. ``__cause__`` is the gate's verdict on the
-    response. (A route that raises after its tools ran, rather than returning
-    a response, is a separate defect: #3574.)
+    instead of falling back. ``__cause__`` is the underlying turn failure.
     """
 
-    def __init__(self, provider: str, verdict: BaseException) -> None:
+    def __init__(self, provider: str, verdict: BaseException, *, executed_tool_calls: Iterable[dict] = ()) -> None:
         self.provider = provider
         self.summary = failure_summary(verdict)
+        self.executed_tool_calls = tuple(executed_tool_calls)
         super().__init__(
             f"Route {provider} ran tools inside its call and then did not "
             f"finish its response; not falling back to another route: {verdict}"
