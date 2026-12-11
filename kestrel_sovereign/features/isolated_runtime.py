@@ -9119,7 +9119,11 @@ class ProxyFeature(Feature):
         self._assert_child_start_allowed()
         effective_config = self._host_config if config is None else config
         child_environment = self._child_launch_environment(self._feature_runtime_dir())
-        catalog_context = await self._capture_tool_catalog_context_owned(effective_config, child_environment)
+        config_digest, environment_digest = b'', b''
+        if self._idle_timeout_seconds is not None:
+            config_digest = self._tool_catalog_mapping_digest(effective_config)
+            environment_digest = self._tool_catalog_mapping_digest(child_environment)
+        catalog_context = await self._capture_tool_catalog_context_owned(config_digest, environment_digest)
         previous_tools = self._tools
         previous_catalog_context = self._published_catalog_context
         previous_ui_contributions = self._idle_ui_contributions
@@ -9129,19 +9133,12 @@ class ProxyFeature(Feature):
         # the terminal lifecycle boundary to the caller.
         try:
             if catalog_context is not None:
-                started_context = await self._capture_tool_catalog_context_owned(effective_config, child_environment)
+                started_context = await self._capture_tool_catalog_context_owned(config_digest, environment_digest)
                 if catalog_context != started_context:
                     catalog_context = None
             self._assert_child_start_allowed()
-            if preserve_tool_handles and self._can_reuse_tool_catalog(catalog_context):
-                existing = {tool.name: tool for tool in self._tools if isinstance(tool, IsolatedFeatureTool)}
-                for index, tool in enumerate(tools):
-                    original = existing.get(tool.name)
-                    if (original is not None and isinstance(tool, IsolatedFeatureTool)
-                            and original._metadata == tool._metadata
-                            and json.dumps(original.input_schema, sort_keys=True)
-                            == json.dumps(tool.input_schema, sort_keys=True)):
-                        tools[index] = original
+            if preserve_tool_handles:
+                self._reuse_unchanged_catalog_tools(tools, catalog_context)
         except BaseException as error:
             try:
                 await self._retire_detached_client(client)
@@ -9205,6 +9202,11 @@ class ProxyFeature(Feature):
         if isinstance(self.agent, ToolRegistryMixin):
             self.agent._refresh_promoted_feature_tools(self, tools)
 
+    async def _read_client_tool_inventory(self, client) -> List[AgentTool]:
+        advertised = await _maybe_await(client.list_tools())
+        self._assert_child_start_allowed()
+        return [IsolatedFeatureTool(self, metadata) for metadata in advertised]
+
     async def _refresh_published_client_inventory(self) -> None:
         """Republish tools and channel capability after a live apply.
 
@@ -9218,16 +9220,20 @@ class ProxyFeature(Feature):
         client = self._client
         if client is None:
             raise RuntimeError("isolated feature client is unavailable after live config apply")
-        advertised_tools = await _maybe_await(client.list_tools())
-        refreshed_tools = [IsolatedFeatureTool(self, meta) for meta in advertised_tools]
+        refreshed_tools = await self._read_client_tool_inventory(client)
+        context = self._published_catalog_context
+        if context is not None:
+            context = replace(context, config_digest=self._tool_catalog_mapping_digest(self._host_config))
+        self._publish_refreshed_client_inventory(client, refreshed_tools, context)
+
+    def _publish_refreshed_client_inventory(self, client, tools: List[AgentTool],
+                                            context: _ToolCatalogContext | None) -> None:
         if self._client is not client:
             raise RuntimeError("isolated feature client changed during inventory refresh")
-        self._refresh_promoted_mounts(refreshed_tools)
+        self._refresh_promoted_mounts(tools)
         self._unregister_channel_bridge()
-        self._tools = refreshed_tools
-        if self._published_catalog_context is not None:
-            self._published_catalog_context = replace(self._published_catalog_context,
-                config_digest=self._tool_catalog_mapping_digest(self._host_config))
+        self._tools = tools
+        self._published_catalog_context = context
         self._register_channel_bridge()
         self._start_idle_monitor()
 
@@ -9262,13 +9268,9 @@ class ProxyFeature(Feature):
             await _maybe_await(client.start())
             self._assert_child_start_allowed()
             self._capture_process_identity(client)
-            advertised_tools = await _maybe_await(client.list_tools())
-            self._assert_child_start_allowed()
             # Inside the guard: a refused schema (IsolatedToolSchemaError)
             # must retire this child, which nothing else would reach.
-            tools: List[AgentTool] = [
-                IsolatedFeatureTool(self, meta) for meta in advertised_tools
-            ]
+            tools = await self._read_client_tool_inventory(client)
             self._last_cold_start_seconds = asyncio.get_running_loop().time() - started
         except BaseException as exc:
             try:
@@ -15747,6 +15749,18 @@ class ProxyFeature(Feature):
                                    executable_identity=current.executable_identity,
                                    reclaim_generation=current.reclaim_generation)
 
+    def _reuse_unchanged_catalog_tools(self, tools: List[AgentTool], context: _ToolCatalogContext | None) -> None:
+        if not self._can_reuse_tool_catalog(context):
+            return
+        existing = {tool.name: tool for tool in self._tools if isinstance(tool, IsolatedFeatureTool)}
+        for index, tool in enumerate(tools):
+            original = existing.get(tool.name)
+            if (original is not None and isinstance(tool, IsolatedFeatureTool)
+                    and original._metadata == tool._metadata
+                    and json.dumps(original.input_schema, sort_keys=True)
+                    == json.dumps(tool.input_schema, sort_keys=True)):
+                tools[index] = original
+
     def _installed_service_revision(self, venv_path: Path, target: _IsolatedServiceTarget,
                                     executable: Path, deadline: float) -> bytes | None:
         """Read the files reachable from the venv without importing plugin code."""
@@ -15770,10 +15784,12 @@ class ProxyFeature(Feature):
 
         venv = realpath(venv_path)
         interpreter_config = (venv / 'pyvenv.cfg').read_text(encoding='utf-8')
-        system_site = [value.strip().lower() for key, _, value in
-                       (line.partition('=') for line in interpreter_config.splitlines())
-                       if key.strip().lower() == 'include-system-site-packages']
-        if system_site != ['false']:
+        settings = {}
+        for line in interpreter_config.splitlines():
+            key, separator, value = line.partition('=')
+            if separator:
+                settings.setdefault(key.strip().lower(), []).append(value.strip())
+        if [value.lower() for value in settings.get('include-system-site-packages', ())] != ['false']:
             return None
         roots = ([venv / 'Lib' / 'site-packages'] if os.name == 'nt'
                  else list(venv.glob('lib/python*/site-packages')))
@@ -15863,6 +15879,40 @@ class ProxyFeature(Feature):
         def raise_walk_error(error: OSError) -> NoReturn:
             raise error
 
+        home = settings.get('home', ())
+        if len(home) != 1 or not Path(home[0]).is_absolute():
+            return None
+        python_home = realpath(home[0])
+        base = python_home if os.name == 'nt' else python_home.parent
+        library_dirs = [base / name for name in ('lib', 'lib64') if (base / name).is_dir()]
+        runtime_roots = ([base / 'Lib'] if os.name == 'nt' else
+                         [directory / site_packages.parent.name for directory in library_dirs])
+        standard_libraries = [path for path in runtime_roots if (path / 'os.py').is_file()
+                              and (path / 'importlib' / '__init__.py').is_file()]
+        if len(standard_libraries) != 1:
+            return None
+        standard_library, = standard_libraries
+        if realpath(standard_library) != standard_library:
+            return None
+        base_files = set()
+        for directory, subdirectories, filenames in os.walk(standard_library, onerror=raise_walk_error):
+            require_scan_time()
+            root = Path(directory)
+            if root == standard_library:
+                # These import directories were excluded by pyvenv.cfg above.
+                subdirectories[:] = [name for name in subdirectories
+                                     if name not in ('site-packages', 'dist-packages')]
+            if any((root / name).is_symlink() for name in subdirectories):
+                return None
+            base_files.update(root / name for name in filenames)
+        for directory in (base, python_home, *library_dirs):
+            for pattern in ('libpython*', 'python*.dll', 'python*.zip', 'Python', '*-linux-gnu/libpython*'):
+                base_files.update(path for path in directory.glob(pattern) if path.is_file())
+        # These files are outside the reclaimable venv and retain their inode
+        # and change time through a managed rebuild.
+        base_revision = [(str(path), str(realpath(path)), self._tool_catalog_file_identity(path))
+                         for path in sorted(base_files) if path.is_file()]
+
         # Python can execute unrecorded source, extensions, and bytecode.
         # A Python console script also imports from its own directory.
         python = _venv_python(venv)
@@ -15891,7 +15941,8 @@ class ProxyFeature(Feature):
         contents = [(str(path.relative_to(venv)), digest(path),
                      int(path.stat().st_mtime) if has_bytecode and path.suffix in SOURCE_SUFFIXES else None)
                     for path in sorted(files)]
-        evidence = (target.raw, digest(executable), digest(python), interpreter_config, sorted(installed_records), contents)
+        evidence = (target.raw, digest(executable), digest(python), interpreter_config,
+                    base_revision, sorted(installed_records), contents)
         return hashlib.sha256(json.dumps(evidence).encode()).digest()
 
     def _capture_tool_catalog_context(self, config_digest: bytes, environment_digest: bytes,
@@ -15922,8 +15973,8 @@ class ProxyFeature(Feature):
                                    self._bin_path, executable_identity, venv_identity,
                                    service_revision, self._workspace_reclaim_generation)
 
-    async def _capture_tool_catalog_context_owned(self, config: Dict[str, Any],
-                                                  environment: Dict[str, str]) -> _ToolCatalogContext | None:
+    async def _capture_tool_catalog_context_owned(self, config_digest: bytes,
+                                                  environment_digest: bytes) -> _ToolCatalogContext | None:
         require_execution_work(self.agent)
         if self._idle_timeout_seconds is None:
             return None
@@ -15931,8 +15982,7 @@ class ProxyFeature(Feature):
         # This optional scan is read-only. A slow filesystem can keep a daemon
         # worker busy without retaining the reload lock or blocking shutdown.
         pending = _TOOL_CATALOG_SCAN_EXECUTOR.submit(
-            self._capture_tool_catalog_context, self._tool_catalog_mapping_digest(config),
-            self._tool_catalog_mapping_digest(environment), time.monotonic() + timeout,
+            self._capture_tool_catalog_context, config_digest, environment_digest, time.monotonic() + timeout,
         )
         try:
             context = await asyncio.wait_for(asyncio.wrap_future(pending), timeout=timeout)
@@ -16130,14 +16180,29 @@ class ProxyFeature(Feature):
                         # client which has since become terminal or stale.
                         if not self._supervisor_owns_client_restart(client, gen):
                             break
+                        restart_started = False
+
+                        async def restart_and_read_inventory():
+                            nonlocal restart_started
+                            await _maybe_await(client.start())
+                            restart_started = True
+                            return await self._read_client_tool_inventory(client)
+
                         try:
+                            previous = self._published_catalog_context
+                            revision = None
+                            if previous is not None:
+                                revision = await self._capture_tool_catalog_context_owned(
+                                    previous.config_digest, previous.environment_digest)
+                            if not self._supervisor_owns_client_restart(client, gen):
+                                break
                             # A fresh start can spawn another subprocess before
                             # it reports failure, so the prior exact-stop
                             # completion may no longer prove terminal safety.
                             self._forget_terminal_stop_completion(client)
                             started = asyncio.get_running_loop().time()
-                            await _await_owned_facade_lifecycle_operation(
-                                client.start(),
+                            tools = await _await_owned_facade_lifecycle_operation(
+                                restart_and_read_inventory(),
                                 name=f"isolated-supervisor-start:{self.name}",
                                 on_timeout=lambda client=client: self._fence_terminal_retirement_timeout(
                                     client
@@ -16146,6 +16211,14 @@ class ProxyFeature(Feature):
                                     task, client
                                 ),
                             )
+                            if revision is not None:
+                                started_revision = await self._capture_tool_catalog_context_owned(
+                                    previous.config_digest, previous.environment_digest)
+                                if started_revision != revision:
+                                    revision = None
+                            self._assert_child_start_allowed()
+                            self._reuse_unchanged_catalog_tools(tools, revision)
+                            self._publish_refreshed_client_inventory(client, tools, revision)
                             require_execution_work(self.agent)
                             self._capture_process_identity(client)
                             self._last_cold_start_seconds = (
@@ -16153,12 +16226,6 @@ class ProxyFeature(Feature):
                             )
                             self._health_restart_count += 1
                             self._reload_gen += 1
-                            # A fatal monitor failure clears its task reference
-                            # in ``finally``. Health recovery restarts this same
-                            # facade in place, so it must explicitly restore
-                            # retirement monitoring without waiting for a new
-                            # client publication.
-                            self._start_idle_monitor()
                             self._schedule_runtime_telemetry(force=True)
                             backoff = 1.0
                         except _FacadeLifecycleOperationTimedOut:
@@ -16186,6 +16253,12 @@ class ProxyFeature(Feature):
                             logger.warning(
                                 "Isolated feature %s restart failed", self.name
                             )
+                            if restart_started:
+                                # A new process with an unknown inventory must
+                                # never admit the old child’s tool handles.
+                                terminal_unwind = True
+                                self._latch_terminal_lifecycle()
+                                break
                             backoff = min(backoff * 2, 30.0)
                     except asyncio.CancelledError:
                         # This must happen before the gate finalizer.  Without

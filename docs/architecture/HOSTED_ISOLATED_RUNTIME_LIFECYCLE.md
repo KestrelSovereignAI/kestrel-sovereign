@@ -172,11 +172,12 @@ A child that advertises tools remains resident when Core cannot verify its
 launch revision. A verified child can retire and preserve its tool handles
 across an unchanged wake. A changed revision invalidates old selections before
 they can send a tool call to the replacement child. The revision covers existing
-Python bytecode, the directory from which a console script imports, and the
-environment supplied at launch. Children with idle timeouts do not write new
-Python import caches, so a regular start does not change the measured
-installation. A scan that cannot finish within its budget leaves the revision
-unverified.
+Python bytecode, the base Python runtime, the directory from which a console
+script imports, and the environment supplied at launch. Children with idle
+timeouts do not write new Python import caches, so a regular start does not
+change the measured installation. A scan that cannot finish within its
+budget leaves the revision unverified. A health restart also refreshes the
+tool inventory and revision before it reopens traffic.
 Configuration changes also wake an idle-retired child before staging so its
 negotiated transition validation and cleanup hooks cannot be bypassed. UI
 contributions parsed from the last successful initialize handshake remain

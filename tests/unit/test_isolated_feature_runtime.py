@@ -380,17 +380,32 @@ def _idle_test_runtime() -> InstalledFeatureRuntime:
     )
 
 
-def _write_console_service(venv, *, verified=True):
+def _write_revision_test_venv(venv):
     python = isolated_runtime._venv_python(venv)
     python.parent.mkdir(parents=True, exist_ok=True)
     python.write_text('isolated interpreter')
-    (venv / 'pyvenv.cfg').write_text('include-system-site-packages = false\n')
+    python.chmod(0o700)
+    major, minor = sys.version_info[:2]
+    base = venv.parent.parent / 'test-python-base'
+    home = base if os.name == 'nt' else base / 'bin'
+    home.mkdir(parents=True, exist_ok=True)
+    stdlib = base / ('Lib' if os.name == 'nt' else f'lib/python{major}.{minor}')
+    if not stdlib.exists():
+        (stdlib / 'importlib').mkdir(parents=True)
+        (stdlib / 'importlib' / '__init__.py').write_text('')
+        (stdlib / 'os.py').write_text('')
+        (stdlib / 'runtime_helper.py').write_text('VALUE = 1\n')
+    (venv / 'pyvenv.cfg').write_text(f'home = {home}\ninclude-system-site-packages = false\n')
+    site_packages = (venv / 'Lib' / 'site-packages' if os.name == 'nt'
+                     else venv / 'lib' / f'python{major}.{minor}' / 'site-packages')
+    return python, site_packages, stdlib
+
+
+def _write_console_service(venv, *, verified=True):
+    python, site_packages, _ = _write_revision_test_venv(venv)
     executable = isolated_runtime._console_script_path(venv, 'test_service')
     executable.write_text(f'#!{python}\nfrom test_pkg import main\nmain()\n')
     executable.chmod(0o700)
-    major, minor = sys.version_info[:2]
-    site_packages = (venv / 'Lib' / 'site-packages' if os.name == 'nt'
-                     else venv / 'lib' / f'python{major}.{minor}' / 'site-packages')
     distribution = site_packages / 'test_pkg-0.1.0.dist-info'
     distribution.mkdir(parents=True)
     (distribution / 'METADATA').write_text('Name: test-pkg\nVersion: 0.1.0\n')
@@ -1725,7 +1740,8 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
 @pytest.mark.parametrize('change', [
     'none', 'namespace', 'source', 'delegate', 'dependency', 'missing',
     'editable', 'malformed', 'metadata-missing', 'system-site', 'startup-path',
-    'local-helper', 'bytecode', 'bytecode-timestamp', 'environment', 'prepare-retry', 'reclaim', 'reclaim-changed',
+    'local-helper', 'bytecode', 'bytecode-timestamp', 'environment', 'base-python',
+    'prepare-retry', 'reclaim', 'reclaim-changed',
 ])
 async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_path, change):
     import py_compile
@@ -1743,23 +1759,17 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
     delegate = ('from test_dependency import VALUE\nfrom local_helper import ADJUSTMENT\n'
                 '\ndef main():\n    return VALUE + ADJUSTMENT\n')
     fail_preparation = False
+    base_stdlib = None
 
     async def provision():
+        nonlocal base_stdlib
         if fail_preparation:
             raise IsolatedRuntimePreparationError('transient provisioning failure')
         venv = feature._venv_path
         python = isolated_runtime._venv_python(venv)
-        python.parent.mkdir(parents=True, exist_ok=True)
         exists = python.exists()
         if not exists:
-            python.write_text('isolated interpreter')
-            python.chmod(0o700)
-            (venv / 'pyvenv.cfg').write_text('include-system-site-packages = false\n')
-            if os.name == 'nt':
-                site_packages = venv / 'Lib' / 'site-packages'
-            else:
-                major, minor = sys.version_info[:2]
-                site_packages = venv / 'lib' / f'python{major}.{minor}' / 'site-packages'
+            _, site_packages, base_stdlib = _write_revision_test_venv(venv)
             source = site_packages / 'test_pkg' / 'service.py'
             source.parent.mkdir(parents=True)
             package_record = ''
@@ -1850,6 +1860,8 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
         elif change == 'environment':
             assert feature._client is None
             monkeypatch.setenv('TZ', 'America/Denver')
+        elif change == 'base-python':
+            (base_stdlib / 'runtime_helper.py').write_text('VALUE = 2\n')
         elif change == 'editable':
             (dependency / 'direct_url.json').write_text('{"url":"file:///editable", "dir_info":{"editable":true}}')
         elif change == 'malformed':
@@ -22728,6 +22740,59 @@ async def test_health_parent_cancellation_payload_wins_same_turn_as_child(
 
 
 @pytest.mark.asyncio
+async def test_health_restart_refreshes_tools_and_revision_before_reopening(monkeypatch, tmp_path):
+    from kestrel_sdk.resources import ResourceConflict
+    from tests.utils.async_waits import wait_until
+
+    unstable = asyncio.Event()
+
+    class RestartClient(FakeIsolatedClient):
+        starts = 0
+
+        async def start(self):
+            self.starts += 1
+            await super().start()
+
+        async def health(self):
+            if unstable.is_set():
+                unstable.clear()
+                return False
+            return True
+
+        async def list_tools(self):
+            tools = await super().list_tools()
+            if self.starts > 1:
+                tools[0]['description'] = 'Replacement tool'
+            return tools
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / 'agent' / 'kestrel_prime.db')
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    executable, site_packages = _write_console_service(tmp_path / 'bin-env')
+    monkeypatch.setenv('KESTREL_FEATURE_TESTFEATURE_BIN', str(executable))
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=RestartClient)
+    try:
+        await feature.initialize()
+        original, = feature.get_tools()
+        context = feature._published_catalog_context
+        assert context is not None
+        (site_packages / 'test_pkg.py').write_text('def main():\n    return 2\n')
+        unstable.set()
+        await wait_until(lambda: feature._health_restart_count == 1 and not feature._traffic_gate.closed,
+                         timeout=5, message='Health restart did not reopen traffic')
+
+        replacement, = feature.get_tools()
+        assert replacement is not original
+        assert feature._published_catalog_context is not None
+        assert feature._published_catalog_context.service_revision != context.service_revision
+        with pytest.raises(ResourceConflict, match='Isolated tool registration changed'):
+            await original.execute(message='stale')
+        assert (await replacement.execute(message='current'))['success']
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_supervisor_restarts_after_child_cancelled_health_probe(monkeypatch, tmp_path):
     """A child cancellation follows normal health recovery rather than terminal unwind."""
 
@@ -22794,6 +22859,7 @@ async def test_supervisor_restarts_after_child_cancelled_health_probe(monkeypatc
 @pytest.mark.asyncio
 async def test_supervisor_logs_neutral_health_and_restart_failures(monkeypatch, tmp_path, caplog):
     """Compatible facade failures never put tenant exception text in logs."""
+    from tests.utils.async_waits import wait_until
 
     health_attempted = asyncio.Event()
     restart_attempted = asyncio.Event()
@@ -22826,8 +22892,9 @@ async def test_supervisor_logs_neutral_health_and_restart_failures(monkeypatch, 
     try:
         await asyncio.wait_for(health_attempted.wait(), timeout=1)
         await asyncio.wait_for(restart_attempted.wait(), timeout=1)
+        await wait_until(lambda: "restart failed" in caplog.text,
+                         timeout=1, message='Supervisor did not log the settled restart failure')
         assert "health check failed" in caplog.text
-        assert "restart failed" in caplog.text
         assert secret not in caplog.text
     finally:
         feature._stopping = True

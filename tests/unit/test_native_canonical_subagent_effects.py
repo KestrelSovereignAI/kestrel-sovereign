@@ -397,6 +397,8 @@ async def test_advertised_registrations_share_catalog_reads(canonical_subagent, 
 
 
 async def test_recreated_catalog_keeps_class_bound_executor(canonical_subagent, monkeypatch):
+    import asyncio
+
     from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
 
     _, feature, witness, _, _, _, invoke = canonical_subagent
@@ -406,6 +408,9 @@ async def test_recreated_catalog_keeps_class_bound_executor(canonical_subagent, 
             name = 'native_leaf'
             schema = ToolSchema(name, 'Write the original marker', ToolCategory.UTILITY,
                 parameters=[ToolParameter('marker', 'string', 'Marker', required=True)])
+
+            def __init__(self):
+                self.local_lock = asyncio.Lock()
 
             @classmethod
             async def execute(cls, *, marker):
@@ -417,6 +422,24 @@ async def test_recreated_catalog_keeps_class_bound_executor(canonical_subagent, 
     monkeypatch.setattr(feature, 'get_tools', get_tools)
     assert (await invoke('chat'))['success']
     assert witness.read_text() == 'native_leaf: original'
+
+
+async def test_catalog_ignores_independent_mount_with_matching_owner_name(canonical_subagent):
+    from types import SimpleNamespace
+
+    host, feature, witness, model, _, _, invoke = canonical_subagent
+    selected, = feature.get_tools()
+    live = host.features.pop(feature.name)
+    try:
+        host.register_dynamic_tools(feature.tool_name, [SimpleNamespace(
+            name=selected.name, schema=selected.schema, execute=selected.execute)])
+    finally:
+        host.features[feature.name] = live
+    assert host._explored_features[feature.tool_name].feature is None
+
+    model.before_tool = lambda: host.unregister_dynamic_tools(feature.tool_name)
+    assert (await invoke('chat'))['success']
+    assert witness.read_text().splitlines() == ['original']
 
 
 @pytest.mark.parametrize('lane', ['chat', 'named'])

@@ -251,7 +251,13 @@ def _wrapper_method_fields(method, wrapper_classes, ancestors=frozenset()):
 
 def _wrapper_bindings(tool):
     """Capture bound class and instance values of a recreated plain wrapper."""
-    freeze = partial(_freeze_binding, retain_containers=True, wrapper=tool)
+    # A rebuilt wrapper can allocate its own lock without changing the
+    # delegate that runs under that lock.
+    def freeze(value):
+        if type(value) is asyncio.Lock:
+            return asyncio.Lock
+        return _freeze_binding(value, retain_containers=True, wrapper=tool)
+
     callables = {"execute", "func"}
     bindings = {name: freeze(value) for name, value in getattr(tool, "__dict__", {}).items()
                 if name not in callables}
@@ -319,7 +325,6 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalo
                                   confirm_catalog_selection):
     """Bind a catalog selection to its implementation and any mount of that tool."""
     name = tool.name
-    feature_owners = (feature.name, feature.tool_name)
 
     def catalog_entry():
         if catalog_resolver is not None:
@@ -356,7 +361,7 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalo
                 continue
             owner = host._tool_to_feature.get(direct_name)
             registration = host._explored_features.get(owner)
-            if (owner in feature_owners or getattr(mounted, "feature", None) is feature
+            if (getattr(mounted, "feature", None) is feature
                     or getattr(registration, "feature", None) is feature):
                 matching.append((direct_name, registration))
         return matching
