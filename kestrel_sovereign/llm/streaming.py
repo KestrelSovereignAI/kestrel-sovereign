@@ -763,6 +763,7 @@ class StreamingMixin:
         """
         # Mirror resolve_provider_routing's "auto" normalization so a bare
         # "auto" override is treated as no-override here too.
+        model_override = model_override.strip() if model_override else None
         if model_override == "auto":
             model_override = None
 

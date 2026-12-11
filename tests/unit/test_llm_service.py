@@ -367,6 +367,28 @@ def test_local_only_privacy_takes_precedence_over_a_plan_route_override(llm_serv
     assert routing.providers == [local]
     assert routing.target_model is None
 
+def test_local_only_does_not_fall_through_from_a_disabled_explicit_local_route(llm_service):
+    api = llm_service.providers[0]
+    requested = {**api, "name": "ollama:local", "vendor": "ollama", "route": "local",
+                 "model": "first-local", "is_local": True}
+    other = {**requested, "name": "llama_cpp:local", "vendor": "llama_cpp", "model": "second-local"}
+    llm_service.providers = [requested, other]
+    llm_service._disabled_routes["ollama:local"] = "local authentication failed"
+    llm_service.set_force_local_only_provider(lambda: True)
+    with as_operator(), pytest.raises(LLMServiceError, match="ollama:local.*disabled"):
+        llm_service.resolve_provider_routing(model_override="ollama:local/first-local")
+
+
+def test_plan_route_override_uses_normalized_selector_for_authorization(llm_service):
+    plan = {**llm_service.providers[0], "name": "openai:plan", "route": "plan"}
+    llm_service.providers = [plan, llm_service.providers[1]]
+    llm_service.config["route_priority"] = ["anthropic:api"]
+    with as_operator():
+        routing = llm_service.resolve_provider_routing(model_override=" openai:plan ")
+    assert routing.providers == [plan]
+    assert routing.meta.explicit_selection is True
+    assert "openai" in routing.meta.authorized_vendors
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("plan_accepts_images", [True, False])

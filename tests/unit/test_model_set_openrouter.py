@@ -48,8 +48,16 @@ class TestModelSetOpenRouter:
         ("openai", ["api", "plan"], None),
     ])
     async def test_model_set_warms_only_the_requested_plan_route(self, selector, routes, requested_route):
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+        from kestrel_sovereign.llm.openai_adapter import OpenAIAdapter
+
         feature, llm_service = await self._feature()
-        llm_service.providers = [{"name": f"openai:{route}", "vendor": "openai"} for route in routes]
+        providers = {
+            "plan": {"name": "openai:plan", "vendor": "openai", "route": "plan", "adapter": CodexAdapter()},
+            "api": {"name": "openai:api", "vendor": "openai", "route": "api", "adapter": OpenAIAdapter(),
+                    "model": "gpt-6.2-sol"},
+        }
+        llm_service.providers = [providers[route] for route in routes]
         llm_service.prepare_plan_pin = LLMService.prepare_plan_pin.__get__(llm_service)
         llm_service._filter_providers_by_selector = LLMService._filter_providers_by_selector
         llm_service.discover_models_for_route = AsyncMock(return_value=[
@@ -70,15 +78,21 @@ class TestModelSetOpenRouter:
 
     @pytest.mark.asyncio
     async def test_refused_plan_switch_does_not_start_discovery(self):
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
         feature, llm_service = await self._feature()
-        llm_service.providers = [{"name": "openai:plan"}]
+        llm_service.providers = [{"name": "openai:plan", "vendor": "openai", "adapter": CodexAdapter()}]
         llm_service.prepare_plan_pin = LLMService.prepare_plan_pin.__get__(llm_service)
+        llm_service._filter_providers_by_selector = LLMService._filter_providers_by_selector
         llm_service.resolve_model_preference.side_effect = ValueError("plan route denied")
         llm_service.discover_models_for_route = AsyncMock()
 
         result = await feature.set_model("openai:plan", "gpt-6.2-sol")
 
         assert result.status is ToolResultStatus.ERROR
+        llm_service.resolve_model_preference.assert_called_once_with(
+            "gpt-6.2-sol", "openai", "plan", validate=False,
+        )
         llm_service.discover_models_for_route.assert_not_awaited()
         llm_service.set_model_preference.assert_not_called()
 

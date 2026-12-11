@@ -3346,10 +3346,10 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             left, separator, model_name = model_override.strip().partition("/")
             override_selection = self._call_override_selection(model_override)
             if separator or override_selection:
-                if force_local_only and not any(
-                    provider.get("is_local")
-                    for provider in self._filter_providers_by_selector(providers_to_use, left)
-                ):
+                configured = self._filter_providers_by_selector(self.providers, left)
+                if not configured and ":" in left:
+                    configured = self._filter_providers_by_selector(self.providers, left.partition(":")[0])
+                if force_local_only and configured and not any(provider.get("is_local") for provider in configured):
                     # The privacy requirement takes precedence over the cloud override.
                     model_override = None
                 else:
