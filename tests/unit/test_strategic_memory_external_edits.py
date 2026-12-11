@@ -630,6 +630,24 @@ class TestFailedWritesLeaveTheOriginalIntact:
             await ratifiable_bootstrap_snapshot(agent)
 
     @pytest.mark.asyncio
+    async def test_aborted_empty_decision_projection_refuses_ratification(self, tmp_path):
+        feature = await _feature(tmp_path, dict(_BRIEF, decisions=[]))
+        with patch.object(feature_module, "project_decisions", side_effect=ValueError("bad graph node")):
+            report = await feature._reindex_decisions()
+        assert report["failed"] == 1
+        provider = SimpleNamespace(get_feature=lambda name: (
+            feature if name == "StrategicMemoryFeature"
+            else SimpleNamespace(enabled=True)
+        ))
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+        agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
+        with pytest.raises(DoctrineBundleError, match="Rendered bootstrap source or projection is not current"):
+            await ratifiable_bootstrap_snapshot(agent)
+
+    @pytest.mark.asyncio
     async def test_unsaved_decision_index_is_ineligible_for_ratification(self, tmp_path):
         feature = await _feature(tmp_path, _BRIEF)
         with patch.object(os, "replace", side_effect=OSError("device busy")):

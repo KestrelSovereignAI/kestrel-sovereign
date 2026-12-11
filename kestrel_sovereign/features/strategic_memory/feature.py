@@ -1046,7 +1046,8 @@ class StrategicMemoryFeature(Feature):
             )
         except Exception as e:  # noqa: BLE001 - the index is best-effort
             logger.warning("decision index projection failed: %s", e)
-            report = {"projected": 0, "skipped": 0, "failed": len(entries)}
+            # Even an empty decision list must reconcile stale graph nodes.
+            report = {"projected": 0, "skipped": 0, "failed": max(1, len(entries))}
         self._decision_projection = report
         self._decision_projection_digest = source_digest
         if report.get("failed") or report.get("skipped_reason"):

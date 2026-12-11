@@ -401,6 +401,67 @@ async def test_first_anchor_refuses_checkout_extra_shadowing_soul(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_missing_checkout_extra_does_not_shadow_bootstrap(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    bootstrap = OrderedDict([("TOOLS.md", "Loaded tools\n")])
+    extra_paths = ["optional/TOOLS.md"]
+    candidate = compute_ratifiable_doctrine_bundle(
+        project_root=root, extra_paths=extra_paths, bootstrap_files=bootstrap,
+    )
+    assert "TOOLS.md" in candidate.files
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Unanchored agent",
+            properties={"doctrine_anchored_paths": extra_paths},
+        ))
+        agent = _agent(storage, root, bootstrap)
+        anchored = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=bootstrap,
+        )
+        assert anchored.hash == candidate.hash
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["identity-read", "write"])
+async def test_reanchor_reports_database_failure(tmp_path, monkeypatch, phase):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root),
+            bootstrap_files=OrderedDict(),
+        )
+        token = await _preview_token(agent)
+
+        async def unavailable(*_args, **_kwargs):
+            raise QueryError("synthetic database failure")
+
+        monkeypatch.setattr(
+            storage,
+            "get_node" if phase == "identity-read" else "compare_and_swap_node",
+            unavailable,
+        )
+        result = await CommandHandler(agent).handle(
+            f"!reanchor-doctrine {candidate.hash} {token}",
+            caller=CallerContext.sovereign(),
+        )
+        if phase == "identity-read":
+            assert "agent identity could not be read" in result
+        else:
+            assert "write outcome is unknown" in result
+            assert "Inspect the current anchor before retrying" in result
+
+
+@pytest.mark.asyncio
 async def test_canonical_lookup_does_not_hide_concurrent_bootstrap_edit(tmp_path):
     from kestrel_sovereign.agent.doctrine_bundle import ratifiable_bootstrap_snapshot
 

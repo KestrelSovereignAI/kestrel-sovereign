@@ -566,7 +566,12 @@ class CommandHandler:
         if builder is None:
             return "🚨 Doctrine re-anchor refused: bootstrap context is unavailable."
         bootstrap_files = OrderedDict(builder._bootstrap_files)
-        node = await self.agent.storage.get_node(self.agent.agent_id)
+        try:
+            node = await self.agent.storage.get_node(self.agent.agent_id)
+        except (sqlite3.Error, DatabaseError) as exc:
+            if is_execution_control_error(exc):
+                raise
+            return f"🚨 Doctrine re-anchor refused: agent identity could not be read: {exc}"
         if node is None:
             return "🚨 Doctrine re-anchor refused: agent identity node is missing."
         anchored_hash = node.properties.get(PROP_BUNDLE_HASH)
@@ -670,6 +675,13 @@ class CommandHandler:
                 expected_source_token=source_token,
                 authorization="sovereign_api_key (!reanchor-doctrine)",
             )
+        except (sqlite3.Error, DatabaseError) as exc:
+            if is_execution_control_error(exc):
+                raise
+            return (
+                "⚠️ Doctrine re-anchor database write failed; the write outcome "
+                f"is unknown ({exc}). Inspect the current anchor before retrying."
+            )
         except (OSError, ValueError, DoctrineBundleError, PrivacyViolationError) as exc:
             return f"🚨 Doctrine re-anchor refused: {exc}"
         write_status = (
@@ -687,8 +699,6 @@ class CommandHandler:
                 bootstrap_files=bootstrap_files,
             )
         except (OSError, ValueError, DoctrineBundleError, sqlite3.Error, DatabaseError) as exc:
-            from kestrel_sovereign.execution_custody import is_execution_control_error
-
             if is_execution_control_error(exc):
                 raise
             return (
@@ -724,8 +734,6 @@ class CommandHandler:
                 bootstrap_sources=(current_live.sources if current_live else bootstrap_sources_for_agent(self.agent, current_bootstrap)),
             )
         except (OSError, ValueError, DoctrineBundleError, sqlite3.Error, DatabaseError) as exc:
-            from kestrel_sovereign.execution_custody import is_execution_control_error
-
             if is_execution_control_error(exc):
                 raise
             return f"⚠️ {write_status}, but source verification failed: {exc}"

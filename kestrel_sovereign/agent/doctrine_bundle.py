@@ -489,7 +489,6 @@ def compute_ratifiable_doctrine_bundle(
     """
     paths = resolve_anchored_paths(project_root=project_root, extra_paths=extra_paths)
     validate_doctrine_injection_names(paths)
-    reject_shadowed_bootstrap_extras(paths, bootstrap_files)
     if not bootstrap_config_loaded:
         raise DoctrineBundleError("Bootstrap configuration did not load; ratification refused")
     if canonical_soul_read_failed:
@@ -823,6 +822,9 @@ def compute_ratifiable_doctrine_bundle(
     validate_doctrine_injection_names(
         [path for path, _ in contents], require_unique=True,
     )
+    reject_shadowed_bootstrap_extras(
+        paths, [str(path) for path, _ in contents], bootstrap_files,
+    )
     return _hash_doctrine_contents(
         contents, bootstrap_files, source_targets=source_targets,
     )
@@ -952,10 +954,15 @@ def validate_doctrine_injection_names(
 
 
 def reject_shadowed_bootstrap_extras(
-    paths: List[Path], bootstrap_files: OrderedDict[str, str],
+    paths: List[Path], contributing_files: List[str],
+    bootstrap_files: OrderedDict[str, str],
 ) -> None:
     """The prompt assembler would hide bootstrap input behind this extra."""
-    shadowed = {path.name for path in paths[len(DEFAULT_ANCHORED_PATHS):]} & set(bootstrap_files)
+    contributing = set(contributing_files)
+    shadowed = {
+        path.name for path in paths[len(DEFAULT_ANCHORED_PATHS):]
+        if str(path) in contributing
+    } & set(bootstrap_files)
     if shadowed:
         raise DoctrineBundleError(
             "Checkout doctrine extra shadows a bootstrap input in the prompt: "
@@ -1218,15 +1225,15 @@ async def anchor_doctrine_bundle(
 
     extra_paths = agent_node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
     existing = agent_node.properties.get(PROP_BUNDLE_HASH)
-    if existing is None:
-        reject_shadowed_bootstrap_extras(
-            resolve_anchored_paths(project_root=project_root, extra_paths=extra_paths),
-            bootstrap_files,
-        )
     snapshot = compute_doctrine_bundle_for_receipt(
         project_root=project_root, extra_paths=extra_paths,
         bootstrap_files=bootstrap_files, anchored_hash=existing,
     )
+    if existing is None:
+        reject_shadowed_bootstrap_extras(
+            resolve_anchored_paths(project_root=project_root, extra_paths=extra_paths),
+            snapshot.files, bootstrap_files,
+        )
     if expected_live_hash is not None and snapshot.hash != expected_live_hash:
         raise DoctrineBundleError("Doctrine source changed during first anchor")
 
