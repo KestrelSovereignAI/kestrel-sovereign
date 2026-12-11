@@ -290,12 +290,12 @@ def _hosted_provisioning_timeout_seconds() -> float:
     return value
 
 
-class _TelemetryObserverSubmissionError(RuntimeError):
-    """The bounded observer infrastructure could not admit a callback."""
+class _AdvisoryExecutorSubmissionError(RuntimeError):
+    """The bounded advisory executor could not admit work."""
 
 
 class _BoundedDaemonExecutor(Executor):
-    """Small daemon pool reserved for advisory host callbacks.
+    """Small daemon pool for advisory work.
 
     Standard ``ThreadPoolExecutor`` workers are non-daemon and can let a
     hostile synchronous observer acquire interpreter-exit ownership. These
@@ -305,8 +305,10 @@ class _BoundedDaemonExecutor(Executor):
 
     _STOP = object()
 
-    def __init__(self, *, max_workers: int, queue_capacity: int) -> None:
+    def __init__(self, *, max_workers: int, queue_capacity: int,
+                 thread_name: str = 'kestrel-telemetry-observer') -> None:
         self._max_workers = max_workers
+        self._thread_name = thread_name
         self._work: Queue[object] = Queue(maxsize=queue_capacity)
         self._threads: list[threading.Thread] = []
         self._lock = threading.Lock()
@@ -321,7 +323,7 @@ class _BoundedDaemonExecutor(Executor):
                 for index in range(self._max_workers):
                     thread = threading.Thread(
                         target=self._worker,
-                        name=f"kestrel-telemetry-observer-{index}",
+                        name=f"{self._thread_name}-{index}",
                         daemon=True,
                     )
                     thread.start()
@@ -393,16 +395,16 @@ class _BoundedDaemonExecutor(Executor):
             self._start_workers()
         except BaseException as exc:  # noqa: BLE001 - Future owns startup outcome
             future.set_exception(
-                _TelemetryObserverSubmissionError(
-                    f"telemetry observer executor could not start: {exc}"
+                _AdvisoryExecutorSubmissionError(
+                    f"{self._thread_name} executor could not start: {exc}"
                 )
             )
             return future
         with self._lock:
             if self._shutdown:
                 future.set_exception(
-                    _TelemetryObserverSubmissionError(
-                        "telemetry observer executor stopped"
+                    _AdvisoryExecutorSubmissionError(
+                        f"{self._thread_name} executor stopped"
                     )
                 )
                 return future
@@ -411,8 +413,8 @@ class _BoundedDaemonExecutor(Executor):
                 self._work.put_nowait((future, fn, args, kwargs))
             except Full:
                 future.set_exception(
-                    _TelemetryObserverSubmissionError(
-                        "telemetry observer executor saturated"
+                    _AdvisoryExecutorSubmissionError(
+                        f"{self._thread_name} executor saturated"
                     )
                 )
         return future
@@ -477,7 +479,7 @@ class _AgentTelemetryObserverAdmission:
             if active is not None and not active.done():
                 refused: Future[Any] = Future()
                 refused.set_exception(
-                    _TelemetryObserverSubmissionError(
+                    _AdvisoryExecutorSubmissionError(
                         "telemetry observer agent submission already active"
                     )
                 )
@@ -498,6 +500,11 @@ _TELEMETRY_OBSERVER_EXECUTOR = _BoundedDaemonExecutor(
     max_workers=4,
     queue_capacity=8,
 )
+_TOOL_CATALOG_SCAN_EXECUTOR = _BoundedDaemonExecutor(
+    max_workers=4, queue_capacity=8, thread_name='kestrel-tool-catalog',
+)
+_TOOL_CATALOG_SCAN_TIMEOUT = 2.0
+_TOOL_CATALOG_DIGEST_CHUNK_BYTES = 256 * 1024
 
 
 def _measure_directory_tree_bytes(
@@ -7198,6 +7205,7 @@ def _maybe_await(value: Any) -> Awaitable[Any]:
 @dataclass(frozen=True, slots=True)
 class _ToolCatalogContext:
     config_digest: bytes
+    environment_digest: bytes
     venv_path: Path
     bin_path: Path | None
     executable_identity: tuple[int, int, int, int, int]
@@ -8113,7 +8121,7 @@ class ProxyFeature(Feature):
                             # Future that no worker can reach. Classify this as
                             # Core observer-capacity unavailability rather than
                             # blaming callback code which never ran.
-                            raise _TelemetryObserverSubmissionError(
+                            raise _AdvisoryExecutorSubmissionError(
                                 "telemetry observer worker unavailable before "
                                 "the delivery deadline"
                             ) from exc
@@ -8150,7 +8158,7 @@ class ProxyFeature(Feature):
                 infrastructure_unavailable = False
                 try:
                     completed.result()
-                except _TelemetryObserverSubmissionError:
+                except _AdvisoryExecutorSubmissionError:
                     failed = True
                     infrastructure_unavailable = True
                     if not self._telemetry_observer_warning_emitted:
@@ -9110,19 +9118,21 @@ class ProxyFeature(Feature):
         """
         self._assert_child_start_allowed()
         effective_config = self._host_config if config is None else config
-        catalog_context = await self._capture_tool_catalog_context_owned(effective_config)
+        child_environment = self._child_launch_environment(self._feature_runtime_dir())
+        catalog_context = await self._capture_tool_catalog_context_owned(effective_config, child_environment)
         previous_tools = self._tools
         previous_catalog_context = self._published_catalog_context
         previous_ui_contributions = self._idle_ui_contributions
-        client, tools = await self._start_detached_client(effective_config)
+        client, tools = await self._start_detached_client(effective_config, child_environment=child_environment)
         # A terminal cleanup can latch while a detached start awaits.  Do not
         # publish that child behind a sealed gate; retire it before reporting
         # the terminal lifecycle boundary to the caller.
         try:
-            started_context = await self._capture_tool_catalog_context_owned(effective_config)
+            if catalog_context is not None:
+                started_context = await self._capture_tool_catalog_context_owned(effective_config, child_environment)
+                if catalog_context != started_context:
+                    catalog_context = None
             self._assert_child_start_allowed()
-            if catalog_context != started_context:
-                catalog_context = None
             if preserve_tool_handles and self._can_reuse_tool_catalog(catalog_context):
                 existing = {tool.name: tool for tool in self._tools if isinstance(tool, IsolatedFeatureTool)}
                 for index, tool in enumerate(tools):
@@ -9217,12 +9227,13 @@ class ProxyFeature(Feature):
         self._tools = refreshed_tools
         if self._published_catalog_context is not None:
             self._published_catalog_context = replace(self._published_catalog_context,
-                config_digest=self._tool_catalog_config_digest(self._host_config))
+                config_digest=self._tool_catalog_mapping_digest(self._host_config))
         self._register_channel_bridge()
         self._start_idle_monitor()
 
     async def _start_detached_client(
-        self, config: Optional[Dict[str, Any]] = None
+        self, config: Optional[Dict[str, Any]] = None, *,
+        child_environment: Dict[str, str] | None = None,
     ) -> tuple[Any, List[AgentTool]]:
         """Start a child without making it reachable through this proxy.
 
@@ -9233,7 +9244,7 @@ class ProxyFeature(Feature):
 
         child_config = self._host_config if config is None else config
         try:
-            client = self._build_client(config=child_config)
+            client = self._build_client(config=child_config, child_environment=child_environment)
         except (
             IsolatedRuntimeNamespaceError,
             IsolatedRuntimeConfigurationError,
@@ -14993,7 +15004,20 @@ class ProxyFeature(Feature):
         if completed.returncode != 0:
             raise subprocess.CalledProcessError(completed.returncode, completed.argv)
 
-    def _build_client(self, config: Optional[Dict[str, Any]] = None) -> Any:
+    def _child_launch_environment(self, runtime_dir: Path) -> Dict[str, str]:
+        hosted = self._runtime_is_hosted()
+        environment = _isolated_child_env(
+            self._venv_path, runtime_dir=runtime_dir if hosted else None, hosted=hosted,
+            feature_name=self.name, feature_distribution=self.runtime.distribution,
+        )
+        if self._idle_timeout_seconds is not None:
+            # Keep the measured executable inventory stable across starts.
+            # An existing bytecode file can still be imported and is measured.
+            environment['PYTHONDONTWRITEBYTECODE'] = '1'
+        return environment
+
+    def _build_client(self, config: Optional[Dict[str, Any]] = None, *,
+                      child_environment: Dict[str, str] | None = None) -> Any:
         self._assert_child_start_allowed()
         factory = self._client_factory
         if factory is None:
@@ -15046,18 +15070,9 @@ class ProxyFeature(Feature):
             "config": child_config,
             # Launch env with interpreter-shadowing vars stripped (F023) so the
             # host PYTHONPATH/VIRTUAL_ENV can't defeat the venv isolation.
-            "env": _isolated_child_env(
-                self._venv_path,
-                runtime_dir=runtime_dir if hosted else None,
-                hosted=hosted,
-                feature_name=self.name,
-                feature_distribution=self.runtime.distribution,
-            ),
+            "env": (self._child_launch_environment(runtime_dir)
+                    if child_environment is None else child_environment),
         }
-        if self._idle_timeout_seconds is not None:
-            # Keep the measured executable inventory stable across starts.
-            # An existing bytecode file can still be imported and is measured.
-            kwargs['env']['PYTHONDONTWRITEBYTECODE'] = '1'
         kwargs = {key: value for key, value in kwargs.items() if value is not None}
 
         try:
@@ -15702,8 +15717,8 @@ class ProxyFeature(Feature):
             )
 
     @staticmethod
-    def _tool_catalog_config_digest(config: Dict[str, Any]) -> bytes:
-        return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).digest()
+    def _tool_catalog_mapping_digest(mapping: Dict[str, Any]) -> bytes:
+        return hashlib.sha256(json.dumps(mapping, sort_keys=True).encode()).digest()
 
     @staticmethod
     def _tool_catalog_file_identity(path: Path) -> tuple[int, int, int, int, int]:
@@ -15733,11 +15748,16 @@ class ProxyFeature(Feature):
                                    reclaim_generation=current.reclaim_generation)
 
     def _installed_service_revision(self, venv_path: Path, target: _IsolatedServiceTarget,
-                                    executable: Path) -> bytes | None:
+                                    executable: Path, deadline: float) -> bytes | None:
         """Read the files reachable from the venv without importing plugin code."""
+        def require_scan_time():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Tool catalog revision scan expired')
+
         def realpath(path):
             # strict realpath reports symlink loops as OSError on all of our
             # supported Python versions.
+            require_scan_time()
             return Path(os.path.realpath(path, strict=True))
 
         def record_files(distribution):
@@ -15799,8 +15819,13 @@ class ProxyFeature(Feature):
             return None
 
         def digest(path: Path) -> str:
+            require_scan_time()
+            checksum = hashlib.sha256()
             with path.open('rb') as stream:
-                return hashlib.file_digest(stream, 'sha256').hexdigest()
+                for chunk in iter(lambda: stream.read(_TOOL_CATALOG_DIGEST_CHUNK_BYTES), b''):
+                    require_scan_time()
+                    checksum.update(chunk)
+            return checksum.hexdigest()
 
         installed_records = []
         for installed in importlib_metadata.Distribution.discover(path=[str(site_packages)]):
@@ -15847,6 +15872,7 @@ class ProxyFeature(Feature):
             if realpath(import_root) != import_root:
                 return None
             for directory, subdirectories, filenames in os.walk(import_root, onerror=raise_walk_error):
+                require_scan_time()
                 root = Path(directory)
                 if any((root / name).is_symlink() for name in subdirectories):
                     return None
@@ -15868,7 +15894,8 @@ class ProxyFeature(Feature):
         evidence = (target.raw, digest(executable), digest(python), interpreter_config, sorted(installed_records), contents)
         return hashlib.sha256(json.dumps(evidence).encode()).digest()
 
-    def _capture_tool_catalog_context(self, config: Dict[str, Any]) -> _ToolCatalogContext | None:
+    def _capture_tool_catalog_context(self, config_digest: bytes, environment_digest: bytes,
+                                      deadline: float) -> _ToolCatalogContext | None:
         try:
             executable = Path(self._service_command()[0])
             if self._bin_path is None:
@@ -15885,24 +15912,32 @@ class ProxyFeature(Feature):
                 return None
             venv = venv_path.stat()
             venv_identity = venv.st_dev, venv.st_ino
-            service_revision = self._installed_service_revision(venv_path, target, executable)
+            service_revision = self._installed_service_revision(venv_path, target, executable, deadline)
             if service_revision is None:
                 return None
             executable_identity = self._tool_catalog_file_identity(executable)
         except (OSError, ValueError):
             return None
-        return _ToolCatalogContext(self._tool_catalog_config_digest(config), venv_path,
+        return _ToolCatalogContext(config_digest, environment_digest, venv_path,
                                    self._bin_path, executable_identity, venv_identity,
                                    service_revision, self._workspace_reclaim_generation)
 
-    async def _capture_tool_catalog_context_owned(self, config: Dict[str, Any]) -> _ToolCatalogContext | None:
+    async def _capture_tool_catalog_context_owned(self, config: Dict[str, Any],
+                                                  environment: Dict[str, str]) -> _ToolCatalogContext | None:
         require_execution_work(self.agent)
         if self._idle_timeout_seconds is None:
             return None
-        attempt = _ProxyLifecycleAttempt(self._terminal_lifecycle_generation)
-        attempt.start(asyncio.to_thread(self._capture_tool_catalog_context, config),
-                      name=f'isolated-service-revision:{self.name}')
-        context = await attempt.join()
+        timeout = _TOOL_CATALOG_SCAN_TIMEOUT
+        # This optional scan is read-only. A slow filesystem can keep a daemon
+        # worker busy without retaining the reload lock or blocking shutdown.
+        pending = _TOOL_CATALOG_SCAN_EXECUTOR.submit(
+            self._capture_tool_catalog_context, self._tool_catalog_mapping_digest(config),
+            self._tool_catalog_mapping_digest(environment), time.monotonic() + timeout,
+        )
+        try:
+            context = await asyncio.wait_for(asyncio.wrap_future(pending), timeout=timeout)
+        except (TimeoutError, _AdvisoryExecutorSubmissionError):
+            context = None
         require_execution_work(self.agent)
         return context
 

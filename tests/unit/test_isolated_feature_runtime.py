@@ -449,6 +449,39 @@ async def test_initialization_skips_catalog_fingerprinting_when_idle_retirement_
 
 
 @pytest.mark.asyncio
+async def test_slow_catalog_scan_does_not_delay_service_startup(monkeypatch, tmp_path):
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / 'agent' / 'kestrel_prime.db')
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    monkeypatch.setenv('KESTREL_FEATURE_TESTFEATURE_BIN', _verified_test_service_bin(tmp_path))
+    monkeypatch.setattr(isolated_runtime, '_TOOL_CATALOG_SCAN_TIMEOUT', 0.05, raising=False)
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
+    entered, release = threading.Event(), threading.Event()
+    original = feature._capture_tool_catalog_context
+
+    def blocked_scan(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(feature, '_capture_tool_catalog_context', blocked_scan)
+    starting = asyncio.create_task(feature.initialize())
+    try:
+        done, _ = await asyncio.wait({starting}, timeout=1)
+        assert entered.is_set()
+        assert starting in done
+        await starting
+        assert feature.get_tools()
+        assert feature._idle_monitor_task is None
+    finally:
+        release.set()
+        try:
+            await starting
+        finally:
+            await feature.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('catalog_change', [
     None, 'closed', 'default-type', 'binary-idle', 'binary-live', 'bin-source', 'opaque-bin',
 ])
@@ -1692,7 +1725,7 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
 @pytest.mark.parametrize('change', [
     'none', 'namespace', 'source', 'delegate', 'dependency', 'missing',
     'editable', 'malformed', 'metadata-missing', 'system-site', 'startup-path',
-    'local-helper', 'bytecode', 'bytecode-timestamp', 'prepare-retry', 'reclaim', 'reclaim-changed',
+    'local-helper', 'bytecode', 'bytecode-timestamp', 'environment', 'prepare-retry', 'reclaim', 'reclaim-changed',
 ])
 async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_path, change):
     import py_compile
@@ -1703,6 +1736,8 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
     agent.storage_path = str(tmp_path / 'agent' / 'kestrel_prime.db')
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
     monkeypatch.delenv('KESTREL_FEATURE_TESTFEATURE_BIN', raising=False)
+    if change == 'environment':
+        monkeypatch.setenv('TZ', 'UTC')
     runtime = replace(_idle_test_runtime(), service='test_pkg.service:main')
     feature = ProxyFeature(agent, runtime, client_factory=FakeIsolatedClient)
     delegate = ('from test_dependency import VALUE\nfrom local_helper import ADJUSTMENT\n'
@@ -1812,6 +1847,9 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
             helper = site_packages / 'local_helper.py'
             previous = helper.stat()
             os.utime(helper, ns=(previous.st_atime_ns, previous.st_mtime_ns + 2_000_000_000))
+        elif change == 'environment':
+            assert feature._client is None
+            monkeypatch.setenv('TZ', 'America/Denver')
         elif change == 'editable':
             (dependency / 'direct_url.json').write_text('{"url":"file:///editable", "dir_info":{"editable":true}}')
         elif change == 'malformed':
@@ -1821,6 +1859,8 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
         elif change == 'missing':
             source.unlink()
         await feature._wake_idle_runtime()
+        if change == 'environment':
+            assert feature._client.kwargs['env']['TZ'] == 'America/Denver'
         current, = feature.get_tools()
         assert (current is original) is (change in ('none', 'namespace'))
     finally:
@@ -1828,7 +1868,7 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change', ['added', 'event-failure', 'order', 'replaced'])
+@pytest.mark.parametrize('change', ['added', 'event-failure', 'order', 'replaced', 'manual-subset'])
 async def test_idle_catalog_change_respects_the_original_mount(
     native_tool_effect_agent, monkeypatch, tmp_path, change,
 ):
@@ -1849,7 +1889,7 @@ async def test_idle_catalog_change_respects_the_original_mount(
     class ExpandedClient(FakeIsolatedClient):
         async def list_tools(self):
             tools = await super().list_tools()
-            if change == 'order' or self is not clients[0]:
+            if change in ('order', 'manual-subset') or self is not clients[0]:
                 tools.append({**tools[0], 'name': 'added'})
             if change == 'order' and self is not clients[0]:
                 tools.reverse()
@@ -1872,8 +1912,23 @@ async def test_idle_catalog_change_respects_the_original_mount(
     await feature.initialize()
     try:
         bindings = []
-        agent.register_dynamic_tools(feature.tool_name, feature.get_tools(), feature=feature, pin=True,
-            on_registered=lambda _, binding: bindings.append(binding))
+        def remember_binding(_, binding):
+            bindings.append(binding)
+
+        if change == 'added':
+            register = agent.register_dynamic_tools
+
+            def register_for_promotion(owner, tools, **kwargs):
+                return register(owner, tools, on_registered=remember_binding, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(agent, 'register_dynamic_tools', register_for_promotion)
+                agent._promote_feature_tools(feature)
+        else:
+            published = feature.get_tools()
+            selected = published[:1] if change == 'manual-subset' else published
+            agent.register_dynamic_tools(feature.tool_name, selected, feature=feature, pin=True,
+                on_registered=remember_binding)
         original = bindings[0]
         feature._last_used_monotonic -= 7200
         assert await feature._retire_idle_generation(
@@ -1891,10 +1946,15 @@ async def test_idle_catalog_change_respects_the_original_mount(
             with caller_context_scope(CallerContext.sovereign()):
                 result = await drive_native(agent, lambda: original.invoke({'message': 'wake'},
                     session_id='isolated-wake-session', operation_id='isolated-wake-operation'))
-            if change in ('added', 'order'):
+            if change in ('added', 'order', 'manual-subset'):
                 assert result['success'] is True
                 assert original.is_current
                 assert clients[-1].calls == [('ping', {'message': 'wake'})]
+                if change == 'added':
+                    assert set(agent._direct_tools) == {'ping', 'added'}
+                if change == 'manual-subset':
+                    assert {tool.name for tool in feature.get_tools()} == {'ping', 'added'}
+                    assert set(agent._direct_tools) == {'unrelated', 'ping'}
                 return
             assert result['success'] is False
             assert 'registration changed' in result['error'] or 'registration expired' in result['error']

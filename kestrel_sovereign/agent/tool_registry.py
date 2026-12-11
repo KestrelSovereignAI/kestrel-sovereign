@@ -411,6 +411,7 @@ class _OwnerRegistration:
     registration_id: str
     feature: Any | None = None
     feature_activation: object | None = None
+    follows_feature_catalog: bool = False
     task_holds: set = field(default_factory=set)
 
 
@@ -904,6 +905,7 @@ class ToolRegistryMixin:
         self, owner: str, tools, *, pin: bool = False,
         on_registered: Callable[[Any, GovernedToolBinding], None] | None = None,
         feature: Any | None = None,
+        follow_feature_catalog: bool = False,
     ) -> int:
         """Mount runtime tools owned by ``owner`` into the direct-tool registry.
 
@@ -932,6 +934,7 @@ class ToolRegistryMixin:
         A host promotion passes its ``feature`` so the batch retains its
         owner even before activation publishes the feature in the host map.
         An owner key with live tools stays with its original feature activation.
+        Only a full-catalog promotion adds new tools when the feature refreshes.
 
         ``schema.model_visible=False`` keeps a tool mounted and governed but
         omits it from model schemas. Exposure is not authorization. A synchronous
@@ -988,7 +991,8 @@ class ToolRegistryMixin:
             raise ResourceConflict("Tool mount owner already belongs to a different feature activation")
         # Commit after validating the whole batch and its lifecycle owner.
         registration_id = uuid4().hex
-        registration = _OwnerRegistration(owner, registration_id, feature=feature, feature_activation=activation)
+        registration = _OwnerRegistration(owner, registration_id, feature=feature, feature_activation=activation,
+                                          follows_feature_catalog=follow_feature_catalog)
         self._explored_features[owner] = registration
         if pin:
             self._pinned_features.add(owner)
@@ -1074,7 +1078,8 @@ class ToolRegistryMixin:
         # registration failure rather than letting it propagate would
         # silently ship an honesty-violating tool, so we let it surface.
         enforce_tool_result_contract(feature)
-        self.register_dynamic_tools(feature.tool_name, feature.get_tools(), feature=feature)
+        self.register_dynamic_tools(feature.tool_name, feature.get_tools(), feature=feature,
+                                    follow_feature_catalog=True)
 
     def _promote_feature_tools(self, feature) -> None:
         self._register_explored_feature_tools(feature)
@@ -1088,7 +1093,8 @@ class ToolRegistryMixin:
 
         owner = feature.tool_name
         batch = self._explored_features.get(owner)
-        canonical = isinstance(batch, _OwnerRegistration) and batch.feature is feature
+        canonical = (isinstance(batch, _OwnerRegistration) and batch.feature is feature
+                     and batch.follows_feature_catalog)
         replacements = {tool.name: tool for tool in tools}
         canonical_names = set()
         updates = {}
