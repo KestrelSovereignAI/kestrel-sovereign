@@ -122,6 +122,16 @@ def _capture_feature_catalog_tool(host, feature, tool):
     implementation = _tool_implementation(tool)
     feature_owners = (feature.name, feature.tool_name)
 
+    def catalog_entry():
+        return next((candidate for candidate in (feature.get_tools() or ())
+                     if candidate.name == name), None)
+
+    published = catalog_entry()
+    # Concrete catalogs publish the same handle on each read. Some Feature
+    # implementations construct wrappers on demand, so compare their methods
+    # while retaining the exact object for concrete catalogs.
+    concrete = published is tool or (published is not None and catalog_entry() is published)
+
     def mounts():
         matching = []
         for direct_name, mounted in getattr(host, "_direct_tools", {}).items():
@@ -137,10 +147,11 @@ def _capture_feature_catalog_tool(host, feature, tool):
     original_mounts = mounts()
 
     def require_current():
-        current = next((candidate for candidate in (feature.get_tools() or ())
-                        if candidate.name == name), None)
-        if (current is None or _tool_implementation(current) != implementation
-                or mounts() != original_mounts):
+        current = catalog_entry()
+        same_tool = current is not None and (
+            current is tool if concrete else _tool_implementation(current) == implementation
+        )
+        if not same_tool or mounts() != original_mounts:
             raise ResourceConflict("Feature catalog tool registration changed before execution")
 
     return require_current

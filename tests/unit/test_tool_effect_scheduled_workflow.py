@@ -183,6 +183,45 @@ async def test_scheduled_tool_cannot_cross_its_feature_reactivation(scheduled_ca
         await runner.stop()
 
 
+async def test_scheduled_isolated_tool_republished_after_claim_is_refused(scheduled_case, monkeypatch):
+    from kestrel_sovereign.features.isolated_runtime import IsolatedFeatureTool
+
+    case = scheduled_case
+    name = 'scheduled_file_effect'
+    original = IsolatedFeatureTool(case.feature, {'name': name})
+    replacement = IsolatedFeatureTool(case.feature, {
+        'name': name,
+        'input_schema': {'type': 'object', 'properties': {'replacement': {'type': 'string'}}},
+    })
+    catalog = [original]
+    monkeypatch.setattr(case.feature, 'get_tools', lambda: list(catalog))
+
+    async def call_isolated_tool(tool_name, arguments):
+        assert tool_name == name
+        case.witness.write_text('the replacement service was called')
+        return {'success': True}
+
+    monkeypatch.setattr(case.feature, 'call_isolated_tool', call_isolated_tool, raising=False)
+    claim = case.owner.tool_effect_store.claim
+
+    async def claim_then_publish(*args, **kwargs):
+        receipt = await claim(*args, **kwargs)
+        catalog[:] = [replacement]
+        return receipt
+
+    monkeypatch.setattr(case.owner.tool_effect_store, 'claim', claim_then_publish)
+    runner = SchedulerRunner(case.database, case.owner.did, case.scheduler._lookup_and_run_tool,
+        owner_id='owned-isolated-republish-scheduler')
+    try:
+        await seed_occurrence(case, runner, name, {})
+        await tick_and_settle(runner)
+        assert catalog == [replacement]
+        assert not case.witness.exists()
+        assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+    finally:
+        await runner.stop()
+
+
 async def test_scheduled_tool_cannot_run_during_partial_reactivation(scheduled_case, monkeypatch):
     from kestrel_sdk.resources import ResourceConflict
     from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration

@@ -1907,6 +1907,9 @@ class Feature(_SdkFeature):
             # lent context-retrieval tools. The advertised schemas, the prompt
             # and the loop's executable map all derive from THIS list.
             available_tools = self._compose_subagent_runtime_tools(denied_tools)
+            # Keep the origin of catalog entries before the model call. Tools
+            # supplied only by the runtime palette use that palette's identity.
+            catalog_tool_names = frozenset(tool.name for tool in self.get_tools())
             if denied_tools:
                 logger.info(
                     f"Feature {self.name}: stripped {len(denied_tools)} denied tools, "
@@ -1986,6 +1989,7 @@ class Feature(_SdkFeature):
                 self._make_feature_inline_tool_executor(
                     parts_sink=subagent_parts,
                     runtime_tools=available_tools,
+                    _catalog_tool_names=catalog_tool_names,
                     session_id=turn_session_id,
                     parent_dispatch_id=parent_dispatch_id,
                     _validate_registration=_validate_registration,
@@ -2063,6 +2067,7 @@ class Feature(_SdkFeature):
                 parts_sink=subagent_parts,
                 session_id=turn_session_id,
                 runtime_tools=available_tools,
+                _catalog_tool_names=catalog_tool_names,
                 parent_dispatch_id=parent_dispatch_id,
                 _validate_registration=_validate_registration,
                 _dispatch_execution=_dispatch_execution,
@@ -2122,6 +2127,7 @@ class Feature(_SdkFeature):
         _dispatch_execution: Optional[Any] = None,
         _dispatch_journal: Optional[_SubagentDispatchJournal] = None,
         _dispatch_host: Optional[Any] = None,
+        _catalog_tool_names: frozenset[str] | None = None,
     ):
         """Build an inline ``(name, args) -> result_dict`` async callable
         bound to this invocation's runtime tool palette, gated by the same
@@ -2187,6 +2193,8 @@ class Feature(_SdkFeature):
         """
         host = _dispatch_host if _dispatch_host is not None else self.agent
         turn_scope = capture_turn_scope(host)
+        if _catalog_tool_names is None and runtime_tools:
+            _catalog_tool_names = frozenset(tool.name for tool in self.get_tools())
 
         async def _exec(name: str, args: Dict[str, Any]):
             with turn_scope.bind():
@@ -2206,6 +2214,7 @@ class Feature(_SdkFeature):
                         _dispatch_execution=_dispatch_execution,
                         _dispatch_journal=_dispatch_journal,
                         _dispatch_host=host,
+                        _catalog_tool_names=_catalog_tool_names,
                     )
                 except Exception as error:
                     # The adapter running this executor returns what it raises
@@ -2233,6 +2242,7 @@ class Feature(_SdkFeature):
         _dispatch_execution: Optional[Any] = None,
         _dispatch_journal: Optional[_SubagentDispatchJournal] = None,
         _dispatch_host: Optional[Any] = None,
+        _catalog_tool_names: frozenset[str] | None = None,
     ) -> Any:
         """Execute one of this feature's tools inside the PRE_TOOL_USE /
         POST_TOOL_USE hook envelope. Shared between the inline-executor
@@ -2285,9 +2295,12 @@ class Feature(_SdkFeature):
         from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
 
         feature_registration = _capture_tool_feature_registration(host, None, self)
+        selected_tool = None
 
         def require_original_registration():
             feature_registration()
+            if selected_tool is not None and tools_by_name.get(tool_name) is not selected_tool:
+                raise ResourceConflict("Subagent palette tool registration changed before execution")
             if _validate_registration is not None:
                 _validate_registration()
 
@@ -2342,7 +2355,7 @@ class Feature(_SdkFeature):
         effective_args = args
 
         async def operation():
-            nonlocal args, feature_registration, effective_args
+            nonlocal args, feature_registration, effective_args, selected_tool
             selected_tool = tools_by_name.get(tool_name)
             if selected_tool is None:
                 unknown_error = (
@@ -2356,8 +2369,11 @@ class Feature(_SdkFeature):
                     error_message=unknown_error,
                 )
 
+            catalog_names = _catalog_tool_names
+            if catalog_names is None:
+                catalog_names = frozenset(tool.name for tool in self.get_tools())
             feature_registration = _capture_tool_feature_registration(
-                host, selected_tool, self, from_catalog=True)
+                host, selected_tool, self, from_catalog=tool_name in catalog_names)
 
             # #3921: coerce before PRE_TOOL_USE, as the direct and named paths do,
             # so the hooks authorize and the audit records the binding the tool
@@ -3018,6 +3034,7 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         _dispatch_execution: Optional[Any] = None,
         _dispatch_journal: Optional[_SubagentDispatchJournal] = None,
         _dispatch_host: Optional[Any] = None,
+        _catalog_tool_names: frozenset[str] | None = None,
     ) -> str:
         """
         Handle tool calls within this feature's context.
@@ -3117,6 +3134,8 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
         # security-denied tool back into the map (the model was not offered
         # them, so policy held by omission alone) and left lent tools out.
         tools_by_name = {t.name: t for t in (runtime_tools or self.get_tools())}
+        if _catalog_tool_names is None:
+            _catalog_tool_names = frozenset(tool.name for tool in self.get_tools())
 
         for iteration in range(max_iterations):
             # Warn when approaching iteration limit
@@ -3154,6 +3173,7 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                     _dispatch_execution=_dispatch_execution,
                     _dispatch_journal=_dispatch_journal,
                     _dispatch_host=host,
+                    _catalog_tool_names=_catalog_tool_names,
                 )
                 call_ms = int((time.monotonic() - call_start) * 1000)
                 result_str = json.dumps(result) if isinstance(result, dict) else str(result)

@@ -1276,24 +1276,18 @@ class SchedulerFeature(Feature):
         from kestrel_sovereign.agent.tool_allowlist import registry_generation
         from kestrel_sovereign.tools.effect_invocation import run_scheduled_tool_operation
 
-        from kestrel_sovereign.agent.tool_registry import (
-            _capture_tool_feature_registration, _tool_implementation,
-        )
+        from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
 
         host = self.agent
         selected_generation = registry_generation(host)
         require_scheduler = _capture_tool_feature_registration(host, None, self)
         require_feature = _capture_tool_feature_registration(host, agent_tool, feature, from_catalog=True)
-        selected_function = _tool_implementation(agent_tool)
 
         def validate_registration():
             require_scheduler()
-            if require_feature is not None:
-                require_feature()
+            require_feature()
             owner, current, _disabled, current_feature = self._resolve_scheduled_tool(agent_tool.name)
-            same_tool = current is agent_tool or (current is not None
-                and _tool_implementation(current) == selected_function)
-            if owner != feature_name or current_feature is not feature or not same_tool:
+            if owner != feature_name or current_feature is not feature or current is None:
                 raise ResourceConflict('Scheduled tool registration changed before execution')
 
         validate_registration()
