@@ -333,6 +333,43 @@ async def test_custom_subagent_palette_preserves_explicit_tool_with_catalog_name
     assert not checkpoints
 
 
+@pytest.mark.parametrize('withdraw', [False, True])
+@pytest.mark.parametrize('alias', [False, True])
+async def test_subagent_palette_retains_the_lent_mount(canonical_subagent, monkeypatch, withdraw, alias):
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    host, feature, witness, model, _, _, invoke = canonical_subagent
+
+    class LentTool:
+        name = 'native_leaf'
+        schema = ToolSchema(name, 'Run the lent tool', ToolCategory.UTILITY,
+            parameters=[ToolParameter('marker', 'string', 'Lent marker', required=True)])
+
+        async def execute(self, *, marker):
+            witness.write_text(marker)
+            return {'success': True}
+
+    lent = LentTool()
+    if alias:
+        assert host.register_dynamic_tools('competing-tool-owner', [LentTool()]) == 1
+    assert host.register_dynamic_tools('lent-tool-owner', [lent]) == 1
+    monkeypatch.setattr(feature, 'get_tools', lambda: [])
+    monkeypatch.setattr(feature, '_compose_subagent_runtime_tools', lambda _denied: [lent])
+    removed = []
+
+    def unmount():
+        removed.append(host.unregister_dynamic_tools('lent-tool-owner'))
+
+    if withdraw:
+        model.before_tool = unmount
+    await invoke('chat')
+    if withdraw:
+        assert removed == [1]
+        assert not witness.exists()
+    else:
+        assert witness.read_text() == 'original'
+
+
 async def test_advertised_registrations_share_catalog_reads(canonical_subagent, monkeypatch):
     host, feature, _, _, _, _, _ = canonical_subagent
     reads = []

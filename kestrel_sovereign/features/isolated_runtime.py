@@ -15724,7 +15724,9 @@ class ProxyFeature(Feature):
         parents, _, leaf = module.rpartition('.')
         for name in parents.split('.') if parents else ():
             package /= name
-            parent_sources.append(package / '__init__.py')
+            initializer = package / '__init__.py'
+            if initializer.is_file():
+                parent_sources.append(initializer)
         package_source = package / leaf / '__init__.py'
         source = package_source if package_source.is_file() else package / f'{leaf}.py'
         if not all(path.resolve() in files for path in (*parent_sources, source)):
@@ -15740,6 +15742,9 @@ class ProxyFeature(Feature):
             if not record:
                 return None
             installed_records.append((installed.name, installed.version, hashlib.sha256(record.encode()).hexdigest()))
+            files.update(file.locate().resolve() for file in installed.files or () if file.suffix != '.pyc')
+        if not all(path.is_relative_to(venv) and path.is_file() for path in files):
+            return None
         evidence = (target.raw, digest(executable), sorted(installed_records),
                     [(str(path.relative_to(venv)), digest(path)) for path in sorted(files)])
         return hashlib.sha256(json.dumps(evidence).encode()).digest()

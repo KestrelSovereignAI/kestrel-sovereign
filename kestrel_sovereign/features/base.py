@@ -2663,7 +2663,7 @@ class Feature(_SdkFeature):
         return palette, registrations
 
     def _capture_subagent_catalog_registrations(self, host, tools, *, catalog_ids=None):
-        """Capture advertised catalog registrations before calling the model."""
+        """Capture catalog and lent mount registrations before calling the model."""
         from kestrel_sovereign.agent.tool_registry import (
             _capture_tool_feature_registration, _feature_catalog_snapshots,
         )
@@ -2671,13 +2671,20 @@ class Feature(_SdkFeature):
         if not tools:
             return {}
         snapshots = _feature_catalog_snapshots(self)
+        mounts = {}
+        for name, mounted in getattr(host, '_direct_tools', {}).items():
+            mounts.setdefault(id(mounted), []).append(name)
         registrations = {}
         for tool in tools:
             confirm_selection = catalog_ids is not None and id(tool) not in catalog_ids
-            if confirm_selection and tool.name not in snapshots[0]:
-                continue
-            registration = _capture_tool_feature_registration(host, tool, self, from_catalog=True,
-                catalog_snapshots=snapshots, confirm_catalog_selection=confirm_selection)
+            mounted_names = mounts.get(id(tool), ())
+            registration = None
+            if tool.name in snapshots[0] or (not confirm_selection and not mounted_names):
+                registration = _capture_tool_feature_registration(host, tool, self, from_catalog=True,
+                    catalog_snapshots=snapshots, confirm_catalog_selection=confirm_selection)
+            if registration is None and mounted_names:
+                name = tool.name if tool.name in mounted_names else mounted_names[0]
+                registration = _capture_tool_feature_registration(host, tool, self, tool_name=name)
             if registration is not None:
                 registrations[tool.name] = registration
         return registrations

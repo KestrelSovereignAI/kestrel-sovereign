@@ -1596,7 +1596,9 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change', ['none', 'source', 'delegate', 'missing', 'reclaim', 'reclaim-changed'])
+@pytest.mark.parametrize('change', [
+    'none', 'namespace', 'source', 'delegate', 'dependency', 'missing', 'reclaim', 'reclaim-changed',
+])
 async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_path, change):
     from kestrel_sdk.resources import ResourceConflict
 
@@ -1606,7 +1608,7 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
     monkeypatch.delenv('KESTREL_FEATURE_TESTFEATURE_BIN', raising=False)
     runtime = replace(_idle_test_runtime(), service='test_pkg.service:main')
     feature = ProxyFeature(agent, runtime, client_factory=FakeIsolatedClient)
-    delegate = 'def main():\n    return 1\n'
+    delegate = 'from test_dependency import VALUE\n\ndef main():\n    return VALUE\n'
 
     async def provision():
         venv = feature._venv_path
@@ -1623,14 +1625,23 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
                 site_packages = venv / 'lib' / f'python{major}.{minor}' / 'site-packages'
             source = site_packages / 'test_pkg' / 'service.py'
             source.parent.mkdir(parents=True)
-            source.with_name('__init__.py').touch()
+            package_record = ''
+            if change != 'namespace':
+                source.with_name('__init__.py').touch()
+                package_record = 'test_pkg/__init__.py,,\n'
             source.write_text('from .handler import main\n')
             source.with_name('handler.py').write_text(delegate)
+            dependency = site_packages / 'test_dependency-0.1.0.dist-info'
+            dependency.mkdir()
+            (site_packages / 'test_dependency.py').write_text('VALUE = 1\n')
+            (dependency / 'METADATA').write_text('Name: test-dependency\nVersion: 0.1.0\n')
+            (dependency / 'RECORD').write_text('test_dependency.py,,\n'
+                'test_dependency-0.1.0.dist-info/METADATA,,\ntest_dependency-0.1.0.dist-info/RECORD,,\n')
             metadata = site_packages / 'test_pkg-0.1.0.dist-info'
             metadata.mkdir()
             (metadata / 'METADATA').write_text('Name: test-pkg\nVersion: 0.1.0\n')
             (metadata / 'RECORD').write_text(
-                'test_pkg/__init__.py,,\ntest_pkg/service.py,,\ntest_pkg/handler.py,,\n'
+                f'{package_record}test_pkg/service.py,,\ntest_pkg/handler.py,,\n'
                 'test_pkg-0.1.0.dist-info/METADATA,,\ntest_pkg-0.1.0.dist-info/RECORD,,\n'
             )
         feature._last_cache_hit = exists
@@ -1661,11 +1672,13 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
             source.write_text('def main():\n    return 200\n')
         elif change == 'delegate':
             source.with_name('handler.py').write_text('def main():\n    return 300\n')
+        elif change == 'dependency':
+            source.parent.parent.joinpath('test_dependency.py').write_text('VALUE = 2\n')
         elif change == 'missing':
             source.unlink()
         await feature._wake_idle_runtime()
         current, = feature.get_tools()
-        assert (current is original) is (change == 'none')
+        assert (current is original) is (change in ('none', 'namespace'))
     finally:
         await feature.shutdown()
 
