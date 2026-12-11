@@ -9,6 +9,8 @@ This test file would have caught the bug where:
   !model-set google/gemini-3-pro-preview
 incorrectly set vendor="google" instead of vendor="openrouter".
 """
+from contextlib import asynccontextmanager
+
 import pytest
 from unittest.mock import MagicMock, AsyncMock
 
@@ -65,6 +67,7 @@ def _make_parent_agent():
     parent = MagicMock()
     parent.storage = mock_storage
     parent.context_builder = _make_ctx_builder_stub()
+    parent.features = {}
     return parent
 
 
@@ -74,9 +77,14 @@ class TestModelSetRouting:
     @pytest.fixture
     def mock_llm_service(self):
         """Create a mock LLMService with vendor/route-shaped providers."""
+        @asynccontextmanager
+        async def mandate_change():
+            yield
+
         service = MagicMock()
         service.set_model_preference = MagicMock()
         service.get_current_mandate = MagicMock(return_value={"preference": {}})
+        service.mandate_change = mandate_change
         # Composite names under the new schema.
         service.providers = [
             {"name": "openai:api", "vendor": "openai", "route": "api"},
