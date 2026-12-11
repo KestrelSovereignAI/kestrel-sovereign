@@ -423,6 +423,8 @@ async def test_codex_shutdown_retains_reader_normalized_terminal_error():
 
     started, release, sink_closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
     app = TestDispatchLogic()._client()
+    app._runtime_home = SimpleNamespace(name="offline-shutdown-process", cleanup=lambda: None)
+    app._initialized = True
     adapter = CodexAdapter()
     adapter._client = app
     readers = []

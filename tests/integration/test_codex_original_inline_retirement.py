@@ -11,6 +11,7 @@ import contextvars
 import inspect
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -74,6 +75,7 @@ async def test_original_inline_tool_and_checkpoint_retire_before_thread_release(
         stderr=asyncio.subprocess.PIPE,
     )
     app = CodexAppServerClient(binary="owned-local-protocol-only")
+    app._runtime_home = SimpleNamespace(name="local-inline-peer-process", cleanup=lambda: None)
     app._proc, app._initialized = process, True
     app._reader_task = create_owned_task(app._read_loop(), context=contextvars.Context())
     adapter = CodexAdapter()

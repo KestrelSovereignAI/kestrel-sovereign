@@ -210,6 +210,8 @@ async def test_codex_native_finalization_never_downgrades_original_control(monke
 
     monkeypatch.setattr("kestrel_sovereign.llm.codex_app_server.resolve_codex_binary", lambda: "offline-no-codex")
     app = CodexAppServerClient(binary="offline-no-codex")
+    app._runtime_home = SimpleNamespace(name="offline-original-process", cleanup=lambda: None)
+    app._initialized = True
     adapter = CodexAdapter()
     adapter._client = app
     entered, release = asyncio.Event(), asyncio.Event()
