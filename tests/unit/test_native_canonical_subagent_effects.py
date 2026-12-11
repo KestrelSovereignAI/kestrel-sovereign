@@ -186,7 +186,7 @@ async def canonical_subagent(bound_operation, request):
         await reader.stop()
 
 
-def mount_unrelated_direct_tool(host, feature, owner):
+def mount_unrelated_direct_tool(host, feature, mount_owner):
     from kestrel_sovereign.agent.tool_allowlist import registry_generation
 
     selected = host._direct_tools.get('owned_effect')
@@ -195,9 +195,9 @@ def mount_unrelated_direct_tool(host, feature, owner):
     assert getattr(selected, 'feature', None) is not feature
     assert selected.name not in {feature.tool_name, *(tool.name for tool in feature.get_tools())}
     generation = registry_generation(host)
-    assert host.register_dynamic_tools(owner, [selected]) == 1
+    assert host.register_dynamic_tools(mount_owner, [selected]) == 1
     assert registry_generation(host) > generation
-    assert owner in host._explored_features
+    assert mount_owner in host._explored_features
 
 
 @pytest.mark.parametrize('lane', ['chat', 'named'])
