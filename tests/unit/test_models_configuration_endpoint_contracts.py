@@ -578,10 +578,11 @@ def test_current_and_set_model_endpoints_share_runtime_preference_contract():
 
 @pytest.mark.parametrize("route", ["plan", None])
 def test_set_model_endpoint_refreshes_an_explicit_plan_pin_before_saving(route):
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
     from kestrel_sovereign.llm.service import LLMService
 
     service = MagicMock()
-    service.providers = [{"name": "openai:plan", "vendor": "openai"}]
+    service.providers = [{"name": "openai:plan", "vendor": "openai", "adapter": CodexAdapter()}]
     service._filter_providers_by_selector = LLMService._filter_providers_by_selector
     service.prepare_plan_pin = LLMService.prepare_plan_pin.__get__(service)
     service.discover_models_for_route = AsyncMock()

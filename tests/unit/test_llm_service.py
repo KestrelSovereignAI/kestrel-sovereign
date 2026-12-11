@@ -340,6 +340,35 @@ async def test_openai_vendor_override_uses_each_routes_default_during_fallback(l
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("disabled", [False, True])
+async def test_unavailable_plan_route_override_cannot_use_the_metered_api(llm_service, disabled):
+    from kestrel_sovereign.llm.error_handling import LLMProviderUnavailableError
+
+    api = llm_service.providers[0]
+    llm_service.providers = [api]
+    if disabled:
+        llm_service.providers.append({**api, "name": "openai:plan", "route": "plan"})
+        llm_service._disabled_routes["openai:plan"] = "sign-in refused"
+
+    error = LLMServiceError if disabled else LLMProviderUnavailableError
+    with pytest.raises(error, match="openai:plan"):
+        await llm_service.generate_with_messages(
+            messages=[{"role": "user", "content": "hello"}], model_override="openai:plan",
+        )
+    api["adapter"].get_response.assert_not_awaited()
+
+def test_local_only_privacy_takes_precedence_over_a_plan_route_override(llm_service):
+    api = llm_service.providers[0]
+    local = {**api, "name": "ollama:local", "vendor": "ollama", "route": "local",
+             "model": "local-model", "is_local": True}
+    llm_service.providers = [api, local]
+    llm_service.set_force_local_only_provider(lambda: True)
+    routing = llm_service.resolve_provider_routing(model_override="openai:plan")
+    assert routing.providers == [local]
+    assert routing.target_model is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("plan_accepts_images", [True, False])
 @pytest.mark.parametrize("streaming", [False, True])
 async def test_automatic_plan_vision_uses_live_model_modalities(llm_service, plan_accepts_images, streaming):

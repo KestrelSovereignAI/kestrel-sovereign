@@ -201,6 +201,29 @@ class TestFeatureInventory:
 
 class TestPlanAccount:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("signed_in", [False, True])
+    async def test_auth_login_reports_ready_only_for_a_chatgpt_account(self, monkeypatch, capsys, signed_in):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from kestrel_sovereign.cli import _run_auth_login
+
+        async def ensure_started(client, **_kwargs):
+            if not signed_in and client._require_chatgpt_account:
+                raise CodexChatGPTAccountRequired("Sign in to Codex with ChatGPT and retry.")
+
+        close = AsyncMock()
+        monkeypatch.setattr("kestrel_sovereign.llm.codex_app_server.resolve_codex_binary", lambda: "/offline/codex")
+        monkeypatch.setattr(CodexAppServerClient, "ensure_started", ensure_started)
+        monkeypatch.setattr(CodexAppServerClient, "aclose", close)
+        status = await _run_auth_login(SimpleNamespace(route="openai:plan"))
+        captured = capsys.readouterr()
+        assert status == (0 if signed_in else 1)
+        assert ("login ready" in captured.out) is signed_in
+        assert ("Sign in to Codex with ChatGPT" in captured.err) is not signed_in
+        close.assert_awaited_once()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("account_type", [None, "apiKey", "chatgpt"])
     async def test_adapter_client_requires_chatgpt_sign_in(self, monkeypatch, account_type):
         from kestrel_sovereign.llm.codex_adapter import CodexAdapter

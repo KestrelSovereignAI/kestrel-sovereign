@@ -2661,29 +2661,37 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         """Authorize and refresh a pin which relies on Plan membership."""
         if model == "auto":
             return
-        plan_routes = self._filter_providers_by_selector(self.providers, "openai:plan")
-        if not plan_routes:
+        from .codex_adapter import CodexAdapter
+
+        plan = next((
+            provider for provider in self._filter_providers_by_selector(self.providers, "openai:plan")
+            if isinstance(provider.get("adapter"), CodexAdapter)
+        ), None)
+        if plan is None:
             return
-        plan = plan_routes[0]
-        if vendor is None and self._resolve_vendor_for_model(model, route=route) != "openai":
-            return
-        mixed_routes = False
-        if route is None:
-            routes = self._filter_providers_by_selector(self.providers, "openai")
-            mixed_routes = routes != plan_routes
-            if mixed_routes:
-                if model not in (self._scoped_catalog_model_ids(plan) or ()):
+        if vendor is None:
+            resolved_vendor = self._resolve_vendor_for_model(model, route=route)
+            if resolved_vendor != "openai":
+                matching_route = [provider for provider in self.providers if provider.get("route") == route]
+                if resolved_vendor is not None or route != "plan" or matching_route != [plan]:
                     return
+        sibling_routes = []
+        if route is None:
+            sibling_routes = [
+                candidate for candidate in self._filter_providers_by_selector(self.providers, "openai")
+                if candidate is not plan
+            ]
+            if sibling_routes:
                 from .model_cache import get_shared_model_cache
 
-                if any(candidate.get("model") == model for candidate in routes if candidate not in plan_routes) or any(
+                if any(candidate.get("model") == model for candidate in sibling_routes) or any(
                     row.provider == "openai" and row.id == model
                     for row in get_shared_model_cache().get_any() or ()
                 ):
                     return
         self.resolve_model_preference(model, "openai", "plan", validate=False)
         await self.discover_models_for_route("openai", "plan")
-        if mixed_routes and model not in (self._scoped_catalog_model_ids(plan) or ()):
+        if sibling_routes and model not in (self._scoped_catalog_model_ids(plan) or ()):
             raise ValueError(f"The live openai:plan catalog does not serve '{model}'. Choose an available model.")
 
     def resolve_model_preference(
@@ -2827,23 +2835,23 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         # shared vendor cache would permit e.g. ``gpt-5.5-pro`` on the plan
         # route (the #1933 skew). So we resolve the route-scoped verdict first.
         self._ensure_route_catalogs_sync()
+        from .codex_adapter import CodexAdapter
         from .model_cache import get_shared_model_cache
 
-        if any(provider.get("name") == "openai:plan" for provider in matching):
+        if any(isinstance(provider.get("adapter"), CodexAdapter) for provider in matching):
             get_shared_model_cache().snapshot()
         # First pass: route's own default, and route-scoped catalogs.
         scoped_missed = 0  # matched routes that are scoped, populated, and missed
         cold_plan_catalog = False
 
         for provider in matching:
-            route_key = provider.get("name")
             scoped_models = self._scoped_catalog_model_ids(provider)
             if scoped_models:
                 if model in scoped_models:
                     return
                 scoped_missed += 1
                 continue
-            if route_key == "openai:plan":
+            if isinstance(provider.get("adapter"), CodexAdapter):
                 cold_plan_catalog = True
                 scoped_missed += 1
                 continue
@@ -3257,6 +3265,25 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             return False
         return True
 
+    def _require_override_routes(
+        self, providers: List[Dict[str, Any]], selector: str,
+    ) -> List[Dict[str, Any]]:
+        matching = self._filter_providers_by_selector(providers, selector)
+        if matching:
+            return matching
+        disabled = {
+            p["name"]: self._disabled_routes[p["name"]]
+            for p in self._filter_providers_by_selector(self.providers, selector)
+            if p["name"] in self._disabled_routes
+        }
+        if disabled:
+            reasons = "; ".join(f"{name}: {reason}" for name, reason in disabled.items())
+            raise LLMServiceError(
+                f"Route '{selector}' was disabled earlier this session after a permanent "
+                f"auth failure ({reasons}). Rotate the key and restart the service to re-enable."
+            )
+        raise LLMProviderUnavailableError(selector, [p["name"] for p in providers])
+
     def resolve_provider_routing(
         self,
         *,
@@ -3316,40 +3343,18 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             # Admitted before it narrows anything, so a refused or denied
             # override is never served, nor reported as unconfigured (#2652).
             self._admit_call_override(model_override)
-            left, separator, model_name = model_override.partition("/")
+            left, separator, model_name = model_override.strip().partition("/")
             override_selection = self._call_override_selection(model_override)
             if separator or override_selection:
-                target_model = model_name or None
-                matching = self._filter_providers_by_selector(providers_to_use, left)
-                if matching:
-                    providers_to_use = matching
+                if force_local_only and not any(
+                    provider.get("is_local")
+                    for provider in self._filter_providers_by_selector(providers_to_use, left)
+                ):
+                    # The privacy requirement takes precedence over the cloud override.
+                    model_override = None
                 else:
-                    # If the requested route exists but was disabled earlier
-                    # in this session (#655), say so specifically — "not
-                    # available" misleads the caller into thinking it was
-                    # never configured.
-                    raw_matching = self._filter_providers_by_selector(
-                        self.providers, left,
-                    )
-                    disabled_match = [
-                        p["name"] for p in raw_matching
-                        if p.get("name") in self._disabled_routes
-                    ]
-                    if disabled_match:
-                        reasons = "; ".join(
-                            f"{n}: {self._disabled_routes[n]}"
-                            for n in disabled_match
-                        )
-                        raise LLMServiceError(
-                            f"Route '{left}' was disabled earlier this "
-                            f"session after a permanent auth failure "
-                            f"({reasons}). Rotate the key and restart "
-                            f"the service to re-enable."
-                        )
-                    raise LLMProviderUnavailableError(
-                        left,
-                        [p["name"] for p in self.providers],
-                    )
+                    target_model = model_name or None
+                    providers_to_use = self._require_override_routes(providers_to_use, left)
             else:
                 target_model = model_override
 
@@ -7073,46 +7078,19 @@ No other text or formatting.
         # there is exactly one implementation of "what's authorized + is it
         # explicit" across both paths.
         target_model = None
-        if target_selector:
+        override_selection = self._call_override_selection(model_override)
+        if override_selection and override_selection["model"] is None:
+            selector = model_override.strip().partition("/")[0]
+            providers = self._require_override_routes(providers, selector)
+        elif target_selector:
             resolved = self._resolve_model_selector(target_selector, providers=providers)
             target_provider = resolved.get("provider")
             target_model = resolved.get("model")
-            override_selection = self._call_override_selection(model_override)
-            if override_selection and override_selection["model"] is None:
-                # A route-only override leaves every candidate's default intact.
-                target_model = None
             if target_provider:
-                matched = self._filter_providers_by_selector(providers, target_provider)
-                if matched:
-                    providers = matched
-                    logger.info(f"Model mandate: using {target_provider} with {target_model}")
-                elif model_override:
-                    # Same disabled-route helpful error as in
-                    # resolve_provider_routing — if the requested target
-                    # matches a route that was disabled this session,
-                    # tell the caller to rotate the key and restart.
-                    raw_matching = self._filter_providers_by_selector(
-                        self.providers, target_provider,
-                    )
-                    disabled_match = [
-                        p["name"] for p in raw_matching
-                        if p.get("name") in self._disabled_routes
-                    ]
-                    if disabled_match:
-                        reasons = "; ".join(
-                            f"{n}: {self._disabled_routes[n]}"
-                            for n in disabled_match
-                        )
-                        raise LLMServiceError(
-                            f"Route '{target_provider}' was disabled "
-                            f"earlier this session after a permanent "
-                            f"auth failure ({reasons}). Rotate the key "
-                            f"and restart the service to re-enable."
-                        )
-                    raise LLMServiceError(
-                        f"Route/vendor '{target_provider}' not available. "
-                        f"Available: {[p['name'] for p in providers]}"
-                    )
+                if model_override:
+                    providers = self._require_override_routes(providers, target_provider)
+                else:
+                    providers = self._filter_providers_by_selector(providers, target_provider) or providers
 
         # Same no-silent-fallback rule as the streaming paths: if the caller
         # explicitly pinned a single route (by mandate, route, or override),

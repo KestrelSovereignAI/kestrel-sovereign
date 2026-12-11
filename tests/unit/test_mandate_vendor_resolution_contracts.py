@@ -309,8 +309,12 @@ class TestExplicitMandateValidation:
         assert svc.get_model_preference()["model"] == "gpt-5-configured"
 
     def test_cold_plan_catalog_refuses_even_its_configured_default(self):
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
         svc = _make_service()
-        svc.providers = [_route("openai:plan", "openai", "plan", model="stale-plan")]
+        plan = _route("openai:plan", "openai", "plan", model="stale-plan")
+        plan["adapter"] = CodexAdapter()
+        svc.providers = [plan]
         svc._route_catalogs = {"openai:plan": []}
         with pytest.raises(ValueError, match="before its live Codex catalog is loaded"):
             svc.set_model_preference("stale-plan", vendor="openai", route="plan")
@@ -337,14 +341,55 @@ class TestExplicitMandateValidation:
 
     def test_empty_route_catalog_refuses_plan_pin_until_discovery(self):
         """The plan route needs live evidence before persisting a model pin."""
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
         svc = _make_service()
-        svc.providers = [_route("openai:plan", "openai", "plan")]
+        plan = _route("openai:plan", "openai", "plan")
+        plan["adapter"] = CodexAdapter()
+        svc.providers = [plan]
         svc._route_catalogs = {"openai:plan": []}  # not yet built
         cache = _cached([_mk_model("gpt-5-codex", "openai")])
         with patch("kestrel_sovereign.llm.model_cache.get_shared_model_cache", return_value=cache):
             with pytest.raises(ValueError, match="live Codex catalog"):
                 svc.set_model_preference("gpt-5-anything", vendor="openai", route="plan")
         assert svc.get_model_preference()["model"] is None
+
+    @pytest.mark.asyncio
+    async def test_configured_non_codex_plan_adapter_does_not_require_codex_discovery(self):
+        from unittest.mock import AsyncMock
+        from kestrel_sovereign.llm.openai_adapter import OpenAIAdapter
+
+        svc = _make_service()
+        plan = _route("openai:plan", "openai", "plan", model="configured-model")
+        plan["adapter"] = OpenAIAdapter()
+        svc.providers = [plan]
+        svc.discover_models_for_route = AsyncMock()
+        await svc.prepare_plan_pin("configured-model", "openai", "plan")
+        svc.set_model_preference("configured-model", vendor="openai", route="plan")
+        assert svc.get_model_preference()["model"] == "configured-model"
+        svc.discover_models_for_route.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "vendor,route,api_serves_model",
+        [("openai", None, False), ("openai", None, True), (None, "plan", False)],
+    )
+    async def test_cold_plan_pin_refreshes_only_when_it_needs_plan(self, vendor, route, api_serves_model):
+        from unittest.mock import AsyncMock
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
+        svc = _make_service()
+        adapter = CodexAdapter()
+        adapter.list_models = AsyncMock(return_value=[_mk_model("gpt-6.2-sol", "openai")])
+        plan = _route("openai:plan", "openai", "plan", model="auto")
+        plan["adapter"] = adapter
+        svc.providers = [plan, _route("openai:api", "openai", "api", model="api-default")]
+        cache = _cached([_mk_model("gpt-6.2-sol" if api_serves_model else "api-default", "openai")])
+        with patch("kestrel_sovereign.llm.model_cache.get_shared_model_cache", return_value=cache):
+            await svc.prepare_plan_pin("gpt-6.2-sol", vendor, route)
+            svc.set_model_preference("gpt-6.2-sol", vendor=vendor, route=route)
+        assert svc.get_model_preference() == {"vendor": "openai", "route": route, "model": "gpt-6.2-sol"}
+        assert adapter.list_models.await_count == (0 if api_serves_model else 1)
 
     @pytest.mark.asyncio
     async def test_warm_vendor_cache_does_not_block_live_plan_selection(self):

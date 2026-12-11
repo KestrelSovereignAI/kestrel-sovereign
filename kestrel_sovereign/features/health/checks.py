@@ -2408,6 +2408,7 @@ async def check_model_discovery(agent) -> Dict[str, Any]:
     Each failure is reported as its status and exception class, never its
     recorded text, which is provider content.
     """
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
     from kestrel_sovereign.llm.model_cache import (
         DiscoveryStatus,
         get_shared_model_cache,
@@ -2469,9 +2470,13 @@ async def check_model_discovery(agent) -> Dict[str, Any]:
             raise
         pinned_vendor = None
 
+    pin_uses_scoped_catalog = pinned_route is not None and any(
+        provider.get("name") == pinned_route and isinstance(provider.get("adapter"), CodexAdapter)
+        for provider in getattr(llm_service, "providers", ())
+    )
+
     # A vendor no configured route of this agent selects cannot unpin it or
-    # serve it, so its catalog failure is reported, not counted (#3912). The
-    # pinned vendor is never standby: the selection names its routes.
+    # serve it, so its catalog failure is reported separately (#3912).
     try:
         routes = await assess_llm_routes(agent)
     except Exception as error:
@@ -2483,7 +2488,8 @@ async def check_model_discovery(agent) -> Dict[str, Any]:
     standby = routes.standby_vendors() if routes is not None else frozenset()
     standby_vendors = sorted(
         vendor for vendor in failures
-        if vendor in standby and vendor != pinned_vendor
+        if (vendor in standby and vendor != pinned_vendor)
+        or (vendor == pinned_vendor and pin_uses_scoped_catalog)
     )
     standby_failures = _discovery_failures_view(snapshot, standby_vendors)
     failures = {

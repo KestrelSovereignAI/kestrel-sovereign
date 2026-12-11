@@ -544,6 +544,7 @@ class ModelDiscoveryMixin:
         include_scoped_routes = (
             include_scoped_routes and not needs_openai_vendor_catalog
             and (providers is None or "openai" in providers)
+            and category in (None, ModelCategory.CHAT)
         )
 
         if use_cache:
@@ -616,8 +617,8 @@ class ModelDiscoveryMixin:
                 stale_snapshot = shared_cache.snapshot()
                 if stale_snapshot is not None and self._has_vendor_coverage(shared_cache, stale_snapshot, discovery_vendors):
                     self._resolve_auto_providers(stale)
-                if include_scoped_routes:
-                    await self._build_route_catalogs(only_missing=True)
+                # Scoped catalog RPCs stay on the requesting account's service.
+                # Explicit route requests and fresh chat listings can refresh them.
                 shared_cache.refresh_in_background(
                     lambda: self.discover_all_models(
                         use_cache=False, include_scoped_routes=False,
