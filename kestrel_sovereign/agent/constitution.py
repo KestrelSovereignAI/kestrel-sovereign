@@ -406,8 +406,9 @@ class ConstitutionMixin:
 
         Default implementation reads
         `agent_node.properties["doctrine_bundle_hash"]`. Returns None
-        when no bundle has been anchored — the dispatcher then records
-        the live hash without claiming drift.
+        when no bundle has been anchored. A failed identity read raises so the
+        dispatcher can distinguish an unavailable observation from a
+        confirmed missing anchor.
         """
         try:
             agent_node = await self.storage.get_node(self.agent_id)
@@ -419,7 +420,7 @@ class ConstitutionMixin:
             logging.exception(
                 "get_anchored_doctrine_bundle_hash: agent_node lookup failed"
             )
-            return None
+            raise
         if agent_node is None:
             return None
         return agent_node.properties.get("doctrine_bundle_hash")

@@ -495,6 +495,9 @@ class BootstrapLoader:
                 self._db_config_loaded = True
                 return
 
+            original_order = list(self._file_order)
+            original_declared_order = list(self._declared_file_order)
+            original_rejected = set(self._rejected_names)
             for row in rows:
                 file_name = row[0]
                 enabled = row[2]
@@ -514,7 +517,19 @@ class BootstrapLoader:
                 if file_name not in self._file_order and self._admissible(
                     file_name, f"a bootstrap_config row of {self._agent_id}"
                 ):
-                    self._insert_in_declared_order(file_name, strict_audit=True)
+                    self._insert_in_declared_order(file_name, validate_audit=False)
+
+            # Rows are ordered by priority, but a disabling row may follow an
+            # enabling row. Validate the resulting configuration once, after
+            # every row has had its effect.
+            if self._audit_name_validator is not None:
+                try:
+                    self._audit_name_validator(tuple(self._file_order))
+                except (FeatureContributionRuntimeError, ValueError):
+                    self._file_order = original_order
+                    self._declared_file_order = original_declared_order
+                    self._rejected_names = original_rejected
+                    raise
 
             # Invalidate cache so next load() picks up changes
             self._loaded = False
@@ -576,7 +591,7 @@ class BootstrapLoader:
     # Internal
     # ------------------------------------------------------------------
 
-    def _insert_in_declared_order(self, filename: str, *, strict_audit: bool = False) -> bool:
+    def _insert_in_declared_order(self, filename: str, *, validate_audit: bool = True) -> bool:
         """Admit a repaired/configured name without changing prompt order."""
         from kestrel_sovereign.features.contribution_runtime import (
             FeatureContributionRuntimeError,
@@ -595,12 +610,10 @@ class BootstrapLoader:
         )
         prospective = list(self._file_order)
         prospective.insert(insert_at, filename)
-        if self._audit_name_validator is not None:
+        if validate_audit and self._audit_name_validator is not None:
             try:
                 self._audit_name_validator(tuple(prospective))
             except (FeatureContributionRuntimeError, ValueError) as exc:
-                if strict_audit:
-                    raise
                 self._rejected_names.add(filename)
                 logger.warning(
                     "Bootstrap: repaired file %s still conflicts with an audit name: %s",

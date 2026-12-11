@@ -34,6 +34,7 @@ from kestrel_sdk.signals import (
     Status,
     Trust,
 )
+from kestrel_sovereign.agent.constitution import ConstitutionMixin
 from kestrel_sovereign.signals import (
     OrderedLockManager,
     SignalDispatcher,
@@ -1891,6 +1892,58 @@ async def test_dispatcher_keeps_observation_failure_distinct_from_missing_anchor
             _signal("unreadable_anchor_cog")
         )
         await _drain(env)
+        assert result.status == Status.OK
+        assert len(agent.process_input_calls) == 1
+    finally:
+        await env.backend.close()
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_uses_real_anchor_hook_when_identity_read_fails(
+    tmp_path, template_path,
+):
+    """A transient storage read error must not masquerade as no anchor."""
+    class _FlakyStorage:
+        def __init__(self):
+            self.calls = 0
+            self.node = SimpleNamespace(properties={
+                "doctrine_bundle_hash": "persisted_bundle",
+            })
+
+        async def get_node(self, agent_id):
+            self.calls += 1
+            if self.calls <= 2:
+                raise OSError("temporary identity read failure")
+            return self.node
+
+    class _RealAnchorAgent(ConstitutionMixin, _AuditingAgent):
+        def __init__(self):
+            super().__init__(live_bundle_hash="persisted_bundle")
+            self.agent_id = self.did
+            self.storage = _FlakyStorage()
+
+        def get_constitution_hash(self):
+            return "constitution_hash"
+
+        async def _get_governing_constitution(self):
+            return "ARTICLE STUB — test constitution"
+
+        async def compute_live_doctrine_bundle_hash(self):
+            return self._live
+
+    agent = _RealAnchorAgent()
+    env = await _make_dispatcher(tmp_path, agent)
+    try:
+        env.registry.register(_cognition_reg(
+            template_path, name="real_anchor_read_error",
+            constitution_injection="full",
+        ))
+        result = await env.dispatcher.dispatch_signal(
+            _signal("real_anchor_read_error")
+        )
+        await _drain(env)
+        assert agent.storage.node.properties["doctrine_bundle_hash"] == "persisted_bundle"
+        assert agent.storage.calls >= 2
         assert result.status == Status.OK
         assert len(agent.process_input_calls) == 1
     finally:
