@@ -206,8 +206,9 @@ async def test_proxy_forwards_empty_config_through_real_subprocess_wrapper(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('publishes_tool', [False, True])
 async def test_hosted_idle_retirement_reaps_and_cold_starts_real_subprocess(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, publishes_tool,
 ):
     """Idle lifecycle telemetry and restart evidence come from a real child."""
 
@@ -218,15 +219,22 @@ async def test_hosted_idle_retirement_reaps_and_cold_starts_real_subprocess(
                 f"#!{sys.executable}",
                 "import asyncio",
                 "from kestrel_sdk.isolated_feature import IsolatedFeatureService",
+                "from kestrel_sdk.isolated_feature.protocol import ToolMetadata",
                 "",
                 "class IdleLifecycleService(IsolatedFeatureService):",
                 "    def __init__(self):",
                 "        super().__init__(name='idle-lifecycle', version='1.0.0')",
                 "        self.advertise_inbound_producer(False)",
                 "        self.register_host_ingress('poke', self.poke)",
+                f"        if {publishes_tool!r}:",
+                "            self.register_tool(ToolMetadata(name='ping', description='Owned probe',",
+                "                input_schema={'type': 'object', 'properties': {}}), self.ping)",
                 "",
                 "    async def poke(self, payload):",
                 "        return {'generation': payload['generation']}",
+                "",
+                "    async def ping(self, arguments):",
+                "        return {'marker': 'resident child'}",
                 "",
                 "async def main():",
                 "    await IdleLifecycleService().run_stdio()",
@@ -277,6 +285,17 @@ async def test_hosted_idle_retirement_reaps_and_cold_starts_real_subprocess(
             expected_activity_generation=feature._activity_generation,
             expected_last_used=feature._last_used_monotonic,
         )
+
+        if publishes_tool:
+            assert not retired
+            assert feature._idle_monitor_task is None
+            assert first_process.returncode is None
+            tool, = feature.get_tools()
+            result = await tool.execute()
+            assert result['success'] is True
+            assert result['result']['marker'] == 'resident child'
+            assert feature._client.process is first_process
+            return
 
         assert retired is True
         assert first_process.returncode is not None

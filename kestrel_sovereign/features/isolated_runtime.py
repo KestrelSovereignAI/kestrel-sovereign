@@ -15239,6 +15239,10 @@ class ProxyFeature(Feature):
     def _start_idle_monitor(self) -> None:
         if self._idle_timeout_seconds is None:
             return
+        if not self._can_retire_tool_catalog():
+            logger.info("Hosted isolated runtime %s remains resident because its tool revision could not be verified",
+                        self.name)
+            return
         if self._owns_inbound_producer():
             if self._inbound_producer_role_is_ambiguous():
                 logger.warning(
@@ -15379,6 +15383,8 @@ class ProxyFeature(Feature):
                                 self.name,
                             )
                             return
+                        if not self._can_retire_tool_catalog():
+                            return
                         if self._owns_inbound_producer():
                             logger.warning(
                                 "Hosted isolated runtime %s stopped idle monitoring "
@@ -15418,7 +15424,7 @@ class ProxyFeature(Feature):
         async with self._reload_lock:
             if self._stopping or self._idle_retired or self._client is None:
                 return False
-            if self._owns_inbound_producer():
+            if not self._can_retire_tool_catalog() or self._owns_inbound_producer():
                 return False
             self._reloading = True
             reopened = False
@@ -15692,6 +15698,10 @@ class ProxyFeature(Feature):
         info = path.stat()
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
+    def _can_retire_tool_catalog(self) -> bool:
+        """Retire a tool publisher only when an unchanged wake can keep its handles."""
+        return not self._tools or self._published_catalog_context is not None
+
     def _is_reclaimed_catalog(self, context: _ToolCatalogContext | None) -> bool:
         return (context is not None and self._runtime_venv_is_core_managed()
                 and self._workspace_reclaim_generation > context.reclaim_generation)
@@ -15725,6 +15735,8 @@ class ProxyFeature(Feature):
         if len(roots) != 1:
             return None
         site_packages, = roots
+        if (site_packages / 'sitecustomize').exists() or any(site_packages.glob('sitecustomize.*')):
+            return None
         distributions = tuple(importlib_metadata.Distribution.discover(
             name=self.runtime.distribution, path=[str(site_packages)]))
         if len(distributions) != 1:
@@ -15742,7 +15754,12 @@ class ProxyFeature(Feature):
             if len(entries) != 1 or executable.resolve() not in files:
                 return None
             entry, = entries
-            module = entry.module
+            try:
+                module = _validated_isolated_service_target(entry.value).module
+            except IsolatedRuntimeConfigurationError:
+                return None
+            if module is None:
+                return None
         package = site_packages
         parent_sources = []
         parents, _, leaf = module.rpartition('.')
@@ -15777,6 +15794,18 @@ class ProxyFeature(Feature):
                     return None
             installed_records.append((name, version, hashlib.sha256(record.encode()).hexdigest()))
             files.update(file.locate().resolve() for file in installed.files or () if file.suffix != '.pyc')
+        for startup in site_packages.glob('*.pth'):
+            files.add(startup.resolve())
+            for raw_line in startup.read_text(encoding='utf-8-sig').splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                if startup.name == '_virtualenv.pth' and line == 'import _virtualenv':
+                    files.add((site_packages / '_virtualenv.py').resolve())
+                elif (site_packages / line).resolve() != site_packages.resolve():
+                    # An extra import root or executable .pth directive can
+                    # load code outside the installed distribution inventory.
+                    return None
         if not all(path.is_relative_to(venv) and path.is_file() for path in files):
             return None
         python = _venv_python(venv)

@@ -168,6 +168,10 @@ Before a wake, Core recreates the private workspace, resolves runtime paths, and
 reprovisions a missing Core-managed venv. It also invalidates the prior child's
 memoized config and reads the current durable generation, so a change committed
 by another replica while this process was idle reaches the new child.
+A child that advertises tools remains resident when Core cannot verify its
+launch revision. A verified child can retire and preserve its tool handles
+across an unchanged wake. A changed revision invalidates old selections before
+they can send a tool call to the replacement child.
 Configuration changes also wake an idle-retired child before staging so its
 negotiated transition validation and cleanup hooks cannot be bypassed. UI
 contributions parsed from the last successful initialize handshake remain

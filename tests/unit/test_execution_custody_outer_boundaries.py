@@ -232,13 +232,12 @@ async def test_isolated_failed_wake_does_not_flatten_unknown(monkeypatch, tmp_pa
     from unittest.mock import Mock
     from tests.unit.test_isolated_feature_runtime import (
         _TEST_AGENT_DID, _configure_idle_lifecycle, _idle_test_runtime,
-        ProxyFeature, FakeIsolatedClient,
+        _verified_test_service_bin, ProxyFeature, FakeIsolatedClient,
     )
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
-    # Real immutable operator executable; FakeIsolatedClient never launches it.
-    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/echo")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
     await feature.initialize()
     try:
