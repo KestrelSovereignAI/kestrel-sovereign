@@ -400,8 +400,9 @@ def _configure_idle_lifecycle(agent, tmp_path, **kwargs) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('catalog_change', [None, 'closed', 'default-type'])
 async def test_idle_retirement_cold_starts_exactly_one_new_generation(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, catalog_change,
 ):
     agent = Mock(did=_TEST_AGENT_DID)
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
@@ -416,13 +417,24 @@ async def test_idle_retirement_cold_starts_exactly_one_new_generation(
     monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
     clients = []
 
+    class WakeClient(FakeIsolatedClient):
+        async def list_tools(self):
+            tools = await super().list_tools()
+            schema = tools[0]['input_schema']
+            if catalog_change == 'closed' and self is not clients[0]:
+                schema['additionalProperties'] = False
+            if catalog_change == 'default-type':
+                schema['properties']['mode'] = {'default': True if self is clients[0] else 1}
+            return tools
+
     def client_factory(**kwargs):
-        client = FakeIsolatedClient(**kwargs)
+        client = WakeClient(**kwargs)
         clients.append(client)
         return client
 
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=client_factory)
     await feature.initialize()
+    original_tool, = feature.get_tools()
     assert feature._last_used_monotonic is not None
     feature._last_used_monotonic -= 7200
 
@@ -443,6 +455,8 @@ async def test_idle_retirement_cold_starts_exactly_one_new_generation(
 
     assert len(clients) == 2
     assert all(result["success"] is True for result in results)
+    current_tool, = feature.get_tools()
+    assert (current_tool is original_tool) is (catalog_change is None)
     snapshot = feature.runtime_telemetry_snapshot()
     assert snapshot.state == "running"
     assert snapshot.restart_count == 0
@@ -1446,8 +1460,9 @@ async def test_idle_wake_recreates_missing_core_managed_venv(monkeypatch, tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('retry', [False, True])
 async def test_idle_wake_reloads_durable_config_changed_by_another_replica(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, retry,
 ):
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
@@ -1456,8 +1471,14 @@ async def test_idle_wake_reloads_durable_config_changed_by_another_replica(
     durable_config = {"api_token": "old-token"}
     clients = []
 
+    class WakeClient(FakeIsolatedClient):
+        async def start(self):
+            if retry and len(clients) == 2:
+                raise RuntimeError('first wake did not start')
+            await super().start()
+
     def client_factory(**kwargs):
-        client = FakeIsolatedClient(**kwargs)
+        client = WakeClient(**kwargs)
         clients.append(client)
         return client
 
@@ -1468,6 +1489,7 @@ async def test_idle_wake_reloads_durable_config_changed_by_another_replica(
 
     monkeypatch.setattr(feature, "_load_host_config", load_host_config)
     await feature.initialize()
+    original_tool, = feature.get_tools()
     assert clients[0].kwargs["config"] == {"api_token": "old-token"}
     feature._last_used_monotonic -= 7200
     assert await feature._retire_idle_generation(
@@ -1476,10 +1498,15 @@ async def test_idle_wake_reloads_durable_config_changed_by_another_replica(
     )
 
     durable_config["api_token"] = "new-token"
+    if retry:
+        assert not (await feature.call_isolated_tool('ping', {'message': 'retry'}))['success']
+        assert feature._idle_retired
     assert (await feature.call_isolated_tool("ping", {"message": "wake"}))["success"]
 
-    assert len(clients) == 2
-    assert clients[1].kwargs["config"] == {"api_token": "new-token"}
+    assert len(clients) == (3 if retry else 2)
+    assert clients[-1].kwargs["config"] == {"api_token": "new-token"}
+    current_tool, = feature.get_tools()
+    assert current_tool is not original_tool
     await feature.shutdown()
 
 

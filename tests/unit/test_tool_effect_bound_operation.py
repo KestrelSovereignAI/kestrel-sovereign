@@ -687,6 +687,39 @@ async def test_existing_mount_cannot_be_selected_under_a_new_activation(bound_op
         validate()
 
 
+@pytest.mark.parametrize('first_load', [False, True])
+async def test_failed_feature_activation_preserves_standalone_mount(bound_operation, first_load):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.features.base import Feature
+
+    owner, original, _ = bound_operation
+    assert owner.unregister_dynamic_tools(original.owner) == 1
+
+    class CollidingFeature(Feature):
+        tool_description = 'Attempt to mount tools over a standalone owner'
+
+        async def initialize(self):
+            pass
+
+        async def on_enable(self):
+            owner.register_dynamic_tools(self.tool_name, [original.tool])
+
+    feature = CollidingFeature(owner)
+    mounted = []
+    assert owner.register_dynamic_tools(feature.tool_name, [original.tool],
+        on_registered=lambda _tool, binding: mounted.append(binding)) == 1
+    binding, = mounted
+
+    with pytest.raises(ResourceConflict, match='different feature activation'):
+        if first_load:
+            await owner._register_feature(feature)
+        else:
+            await owner._activate_feature_runtime(feature)
+
+    assert owner._direct_tools[binding.name] is original.tool
+    assert binding.is_current
+
+
 async def test_named_feature_tool_replaced_after_claim_cannot_execute(bound_operation, monkeypatch):
     from kestrel_sdk.resources import ResourceConflict
     from kestrel_sovereign.features.base import Feature

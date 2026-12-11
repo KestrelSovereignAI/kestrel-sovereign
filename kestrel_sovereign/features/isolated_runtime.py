@@ -7456,6 +7456,7 @@ class ProxyFeature(Feature):
                 )
         self._idle_monitor_task: asyncio.Task[None] | None = None
         self._idle_retired = False
+        self._idle_catalog_context: tuple[dict[str, Any], Path | None, Path | None] | None = None
         self._activity_generation = 0
         self._last_used_monotonic: float | None = None
         self._last_used_at: datetime | None = None
@@ -8926,6 +8927,7 @@ class ProxyFeature(Feature):
         self._terminal_lifecycle_latched = True
         self._stopping = True
         self._idle_retired = False
+        self._idle_catalog_context = None
         self._idle_ui_contributions = None
         self._idle_resume_event.set()
         for task in tuple(self._event_ack_tasks):
@@ -9049,6 +9051,7 @@ class ProxyFeature(Feature):
         config: Optional[Dict[str, Any]] = None,
         *,
         register_channel_bridge: bool = True,
+        preserve_tool_handles: bool = False,
     ) -> None:
         """Build + start the isolated client from its effective config, then
         wire event handling, tools, and the channel bridge.
@@ -9073,6 +9076,15 @@ class ProxyFeature(Feature):
             except BaseException as cleanup_error:
                 raise execution_terminal_error(error, cleanup_error)
             raise
+        if preserve_tool_handles:
+            existing = {tool.name: tool for tool in self._tools if isinstance(tool, IsolatedFeatureTool)}
+            for index, tool in enumerate(tools):
+                original = existing.get(tool.name)
+                if (original is not None and isinstance(tool, IsolatedFeatureTool)
+                        and original._metadata == tool._metadata
+                        and json.dumps(original.input_schema, sort_keys=True)
+                        == json.dumps(tool.input_schema, sort_keys=True)):
+                    tools[index] = original
         self._publish_client(
             client,
             tools,
@@ -9232,6 +9244,7 @@ class ProxyFeature(Feature):
         self._assert_child_start_allowed()
         self._client = client
         self._tools = tools
+        self._idle_catalog_context = None
         self._idle_ui_contributions = self._ui_contributions_from_capabilities(
             self._client_capabilities()
         )
@@ -15344,6 +15357,7 @@ class ProxyFeature(Feature):
                     await self._reopen_traffic_gate()
                     reopened = True
                     return False
+                catalog_context = (copy.deepcopy(self._host_config), self._venv_path, self._bin_path)
                 client = self._client
                 self._client = None
                 retired = await self._retire_detached_client(client)
@@ -15359,6 +15373,7 @@ class ProxyFeature(Feature):
                         lifecycle_lock_held=True,
                     )
                     return False
+                self._idle_catalog_context = catalog_context
                 self._idle_retired = True
                 self._idle_resume_event.clear()
                 self._terminal_cleanup_uncertain = False
@@ -15522,7 +15537,11 @@ class ProxyFeature(Feature):
                     self._prepare_runtime_workspace()
                     self._venv_path, self._bin_path = self.resolve_runtime_paths()
                     if self._bin_path is None:
+                        catalog_context = self._idle_catalog_context
+                        self._idle_catalog_context = None
                         await self._ensure_venv_without_blocking_event_loop()
+                        if self._last_cache_hit is True:
+                            self._idle_catalog_context = catalog_context
                     # A newly constructed child must read the current durable
                     # generation. Another replica may have changed config while
                     # this process was idle; the memoized prior child config is
@@ -15532,7 +15551,8 @@ class ProxyFeature(Feature):
                     await self._ensure_host_config_loaded()
                     if self._is_telegram_runtime():
                         await self._resolve_hosted_telegram_startup_attestation()
-                    await self._connect_client()
+                    context = (self._host_config, self._venv_path, self._bin_path)
+                    await self._connect_client(preserve_tool_handles=context == self._idle_catalog_context)
                     self._assert_child_start_allowed()
                     self._reload_gen += 1
                     self._idle_wake_count += 1

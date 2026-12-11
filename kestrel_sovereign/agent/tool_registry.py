@@ -1009,9 +1009,8 @@ class ToolRegistryMixin:
         """Retire exact lifecycle mounts and return their formerly mounted names."""
         owners = {owner for owner, batch in self._explored_features.items()
                   if isinstance(batch, _OwnerRegistration) and batch.feature is feature}
-        canonical = self._explored_features.get(canonical_owner)
-        if not isinstance(canonical, _OwnerRegistration) or canonical.feature is None:
-            owners.add(canonical_owner)
+        if canonical_owner not in self._explored_features:
+            self._pinned_features.discard(canonical_owner)
         removed = {name for name, owner in self._tool_to_feature.items() if owner in owners}
         for owner in owners:
             self.unregister_dynamic_tools(owner)
