@@ -439,6 +439,11 @@ def compute_ratifiable_doctrine_bundle(
             "Previously anchored bootstrap input did not load: "
             + ", ".join(sorted(missing_bootstrap))
         )
+    if rejected_bootstrap_names:
+        raise DoctrineBundleError(
+            "Configured bootstrap input was rejected: "
+            + ", ".join(sorted(rejected_bootstrap_names))
+        )
     if failed_bootstrap_names:
         raise DoctrineBundleError(
             "Configured bootstrap input failed to load: "
@@ -495,6 +500,9 @@ def compute_ratifiable_doctrine_bundle(
             ) from exc
         contents.append((path, content))
 
+    validate_doctrine_injection_names(
+        [path for path, _ in contents], require_unique=True,
+    )
     return _hash_doctrine_contents(contents, bootstrap_files)
 
 
@@ -543,15 +551,25 @@ def bootstrap_config_loaded_for_reanchor(agent: Any) -> bool:
     return loader.db_config_loaded if loader is not None else True
 
 
-def validate_doctrine_injection_names(paths: List[Path]) -> None:
-    """Apply the prompt reader's namespace check to every configured path."""
+def validate_doctrine_injection_names(
+    paths: List[Path], *, require_unique: bool = False,
+) -> None:
+    """Apply the prompt reader's basename and namespace rules."""
     from kestrel_sovereign.agent.system_prompt_assembler import (
         validate_anchored_doctrine_names,
     )
 
-    validate_anchored_doctrine_names(
-        path.name for path in paths if path.name != "KESTREL_CONSTITUTION.md"
-    )
+    names = [path.name for path in paths if path.name != "KESTREL_CONSTITUTION.md"]
+    validate_anchored_doctrine_names(names)
+    if require_unique:
+        seen: set[str] = set()
+        for name in names:
+            if name in seen:
+                raise DoctrineBundleError(
+                    f"Anchored doctrine files share injection basename {name!r}; "
+                    "one would be omitted from the prompt"
+                )
+            seen.add(name)
 
 
 def _read_anchored_files(paths: List[Path]) -> List[Tuple[Path, bytes]]:
@@ -900,7 +918,7 @@ async def reanchor_doctrine_bundle(
     bootstrap_files: OrderedDict[str, str],
     expected_hash: str,
     authorization: str,
-) -> Tuple[str, str]:
+) -> Tuple[str, str, bool]:
     """Re-anchor the doctrine bundle to the current bundle on disk.
 
     Use after a legitimate doctrine update (Tortoise Doctrine
@@ -910,7 +928,7 @@ async def reanchor_doctrine_bundle(
     ``ConstitutionMixin.reanchor_constitution``.
 
     Returns:
-        Tuple of (old_hash, new_hash) as full hex strings.
+        Tuple of (old_hash, new_hash, wrote_receipt).
 
     Raises:
         ValueError: ``expected_hash`` shorter than 8 chars or doesn't
@@ -957,8 +975,21 @@ async def reanchor_doctrine_bundle(
         )
 
     old_hash = agent_node.properties.get(PROP_BUNDLE_HASH) or ""
-    if old_hash == snapshot.hash:
-        return (old_hash, snapshot.hash)  # no-op
+    new_roles = doctrine_input_roles(
+        snapshot, bootstrap_files, project_root=project_root,
+        extra_paths=extra_paths,
+    )
+    previous_roles = agent_node.properties.get(PROP_BUNDLE_INPUT_ROLES)
+    source_changed = (
+        agent_node.properties.get(PROP_BUNDLE_FILES) != snapshot.files
+        or (previous_roles is not None and previous_roles != new_roles)
+    )
+    if (
+        old_hash == snapshot.hash
+        and agent_node.properties.get(PROP_BUNDLE_FILES) == snapshot.files
+        and previous_roles == new_roles
+    ):
+        return (old_hash, snapshot.hash, False)
 
     history = agent_node.properties.get(PROP_BUNDLE_REANCHOR_HISTORY, [])
     prior_receipt = agent_node.properties.get(PROP_BUNDLE_REANCHOR)
@@ -997,10 +1028,7 @@ async def reanchor_doctrine_bundle(
         agent_node.properties[PROP_BUNDLE_REANCHOR_HISTORY] = history
     agent_node.properties[PROP_BUNDLE_HASH] = snapshot.hash
     agent_node.properties[PROP_BUNDLE_FILES] = list(snapshot.files)
-    agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(
-        snapshot, bootstrap_files, project_root=project_root,
-        extra_paths=extra_paths,
-    )
+    agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = new_roles
     agent_node.properties[PROP_BUNDLE_ANCHORED_AT] = now
     agent_node.properties[PROP_BUNDLE_REANCHOR] = {
         "timestamp": now,
@@ -1009,6 +1037,7 @@ async def reanchor_doctrine_bundle(
         "authorization": authorization,
         "expected_hash_prefix": expected_hash,
         "file_count": len(snapshot.files),
+        "source_changed": source_changed,
     }
     result = await agent.storage.compare_and_swap_node(
         agent.agent_id, expected_properties, agent_node,
@@ -1020,4 +1049,4 @@ async def reanchor_doctrine_bundle(
         f"Doctrine bundle re-anchored by {authorization or 'unspecified'}: "
         f"{old_hash[:16] if old_hash else 'none'}... -> {snapshot.hash[:16]}..."
     )
-    return (old_hash, snapshot.hash)
+    return (old_hash, snapshot.hash, True)

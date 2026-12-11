@@ -331,11 +331,7 @@ class ContextBuilder:
     @_soul_content.setter
     def _soul_content(self, value: Optional[str]) -> None:
         """Backward-compatible setter for SOUL.md content."""
-        cache = self._bootstrap_loader.load()
-        if value is None:
-            cache.pop("SOUL.md", None)
-        else:
-            cache["SOUL.md"] = value
+        self._bootstrap_loader.set_effective_file("SOUL.md", value)
 
     def _load_bootstrap_files(self) -> None:
         """Load all recognized bootstrap files from the agent data directory.

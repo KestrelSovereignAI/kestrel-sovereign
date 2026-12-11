@@ -42,6 +42,7 @@ from kestrel_sovereign.agent.doctrine_bundle import (
     PROP_BUNDLE_HASH,
     anchor_doctrine_bundle,
     compute_doctrine_bundle_hash,
+    doctrine_input_roles,
     reanchor_doctrine_bundle,
     resolve_anchored_paths,
     verify_doctrine_bundle,
@@ -407,7 +408,7 @@ async def test_reanchor_success_records_metadata(tmp_path):
         PROP_BUNDLE_HASH: "old_hash_value_for_reanchor", PROP_BUNDLE_FILES: [],
     })
 
-    old_hash, new_hash = await reanchor_doctrine_bundle(
+    old_hash, new_hash, wrote_receipt = await reanchor_doctrine_bundle(
         agent,
         project_root=project,
         bootstrap_files=OrderedDict(),
@@ -416,6 +417,7 @@ async def test_reanchor_success_records_metadata(tmp_path):
     )
     assert old_hash == "old_hash_value_for_reanchor"
     assert new_hash == snap.hash
+    assert wrote_receipt is True
     metadata = agent._test_node.properties["doctrine_bundle_reanchor"]
     assert metadata["old_hash"] == "old_hash_value_for_reanchor"
     assert metadata["new_hash"] == snap.hash
@@ -431,9 +433,15 @@ async def test_reanchor_is_noop_when_hash_already_matches(tmp_path):
         anchored_files=resolve_anchored_paths(project_root=project),
         bootstrap_files=OrderedDict(),
     )
-    agent = _make_agent({PROP_BUNDLE_HASH: snap.hash, PROP_BUNDLE_FILES: []})
+    agent = _make_agent({
+        PROP_BUNDLE_HASH: snap.hash,
+        PROP_BUNDLE_FILES: snap.files,
+        "doctrine_bundle_input_roles": doctrine_input_roles(
+            snap, OrderedDict(), project_root=project, extra_paths=[],
+        ),
+    })
 
-    old_hash, new_hash = await reanchor_doctrine_bundle(
+    old_hash, new_hash, wrote_receipt = await reanchor_doctrine_bundle(
         agent,
         project_root=project,
         bootstrap_files=OrderedDict(),
@@ -441,6 +449,7 @@ async def test_reanchor_is_noop_when_hash_already_matches(tmp_path):
         authorization="test",
     )
     assert old_hash == new_hash == snap.hash
+    assert wrote_receipt is False
     # No write because it's a no-op
     agent.storage.compare_and_swap_node.assert_not_called()
 

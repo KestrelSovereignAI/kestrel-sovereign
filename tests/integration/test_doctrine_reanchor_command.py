@@ -18,6 +18,7 @@ from kestrel_sovereign.agent.doctrine_bundle import (
     verify_doctrine_bundle,
 )
 from kestrel_sovereign.agent.constitution import ConstitutionMixin
+from kestrel_sovereign.agent.context_builder import ContextBuilder
 from kestrel_sovereign.auth import CallerContext
 from kestrel_sovereign.command_handler import CommandHandler
 from kestrel_sovereign.execution_custody import ExecutionAuthorityError
@@ -325,6 +326,74 @@ async def test_reanchor_refuses_missing_previously_anchored_extra(
 
 
 @pytest.mark.asyncio
+async def test_reanchor_refuses_anchored_extra_shadowed_by_restored_default(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    (root / "AGENTS.md").unlink()
+    extra = root / "operator/AGENTS.md"
+    extra.parent.mkdir()
+    extra.write_text("Operator guidance\n")
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent",
+            properties={"doctrine_anchored_paths": ["operator/AGENTS.md"]},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        (root / "AGENTS.md").write_text("Restored root guidance\n")
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "share injection basename 'AGENTS.md'" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
+async def test_reanchor_records_changed_extra_source_when_hash_is_unchanged(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    first = root / "old/EXTRA.md"
+    first.parent.mkdir()
+    first.write_text("Same source bytes\n")
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent",
+            properties={"doctrine_anchored_paths": ["old/EXTRA.md"]},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        replacement = root / "new/EXTRA.md"
+        replacement.parent.mkdir()
+        replacement.write_bytes(first.read_bytes())
+        node = await storage.get_node(DID)
+        node.properties["doctrine_anchored_paths"] = ["new/EXTRA.md"]
+        await storage.add_node(node)
+        first.unlink()
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert before.hash in preview
+        accepted = await CommandHandler(agent).handle(
+            f"!reanchor-doctrine {before.hash}",
+            caller=CallerContext.sovereign(),
+        )
+        assert "Doctrine source receipt re-anchored" in accepted
+        node = await storage.get_node(DID)
+        assert node.properties["doctrine_bundle_hash"] == before.hash
+        assert node.properties["doctrine_bundle_input_roles"]["extra_files"] == [str(replacement)]
+        assert node.properties["doctrine_bundle_reanchor"]["source_changed"] is True
+        replacement.unlink()
+        later = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "Previously anchored doctrine file is missing" in later
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("bootstrap_name", ["TOOLS.md", "team/TOOLS.md"])
 async def test_reanchor_refuses_previously_anchored_bootstrap_after_failed_reload(
     tmp_path, bootstrap_name,
@@ -433,6 +502,79 @@ async def test_reanchor_refuses_new_rendered_section_that_failed_to_load(tmp_pat
             "!reanchor-doctrine", caller=CallerContext.sovereign(),
         )
         assert "Configured bootstrap input failed to load: OPERATOR_INDEX" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
+async def test_reanchor_accepts_canonical_soul_after_disk_seed_failure(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    source = SimpleNamespace(get_current_agent_resource=AsyncMock(
+        return_value=SimpleNamespace(content="Canonical identity\n"),
+    ))
+    builder = ContextBuilder(storage=source, agent_data_path=str(data_dir))
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = builder
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(builder._bootstrap_files),
+        )
+        (data_dir / "SOUL.md").write_bytes(b"\xff\xfe")
+        builder.reload_bootstrap_files()
+        assert builder._bootstrap_loader.load_failures == {"SOUL.md"}
+        assert await builder.load_canonical_soul_resource() is True
+        assert builder._bootstrap_loader.load_failures == set()
+        assert builder._bootstrap_files["SOUL.md"] == "Canonical identity\n"
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root),
+            bootstrap_files=OrderedDict(builder._bootstrap_files),
+        )
+        assert candidate.hash != before.hash
+        accepted = await CommandHandler(agent).handle(
+            f"!reanchor-doctrine {candidate.hash}",
+            caller=CallerContext.sovereign(),
+        )
+        assert "Doctrine bundle re-anchored" in accepted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
+async def test_reanchor_refuses_new_index_only_bootstrap_alias(tmp_path, restart):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    loader = BootstrapLoader(agent_data_path=str(data_dir))
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = _LoaderBuilder(loader)
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(loader.load()),
+        )
+        (data_dir / "STRATEGY.yaml").write_text("private strategy\n")
+        (data_dir / "TOOLS.md").symlink_to(data_dir / "STRATEGY.yaml")
+        if restart:
+            loader = BootstrapLoader(agent_data_path=str(data_dir))
+            agent.context_builder = _LoaderBuilder(loader)
+        else:
+            loader.reload()
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert (
+            "Configured bootstrap input was rejected: TOOLS.md" in preview
+            or "Configured bootstrap input failed to load: TOOLS.md" in preview
+        )
         assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
 
 

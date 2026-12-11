@@ -639,6 +639,10 @@ Then, for each agent in a multi-agent home:
    contributing-file list, a different
    hash, or a failed compare-and-swap refuses the write. Repair a failed
    bootstrap load and reload it before requesting a new candidate.
+   Two contributing doctrine files with the same prompt-injection basename
+   also refuse ratification; rename or remove the conflicting extra. A moved
+   extra with the same basename and bytes can keep the same hash, but the
+   command still writes the newly authorized source paths into the receipt.
 3. Send `!reanchor-doctrine` again: anchored and candidate hashes must match.
    Check the next full-doctrine signal for success and the host log for any
    new `doctrine_bundle_drift`. Repeat for every agent; one agent's receipt

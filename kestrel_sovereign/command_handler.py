@@ -629,7 +629,7 @@ class CommandHandler:
                 "not the supplied hash. Nothing was written."
             )
         try:
-            old_hash, new_hash = await reanchor_doctrine_bundle(
+            old_hash, new_hash, wrote_receipt = await reanchor_doctrine_bundle(
                 self.agent,
                 project_root=project_root,
                 bootstrap_files=bootstrap_files,
@@ -639,8 +639,12 @@ class CommandHandler:
         except (OSError, ValueError, DoctrineBundleError, PrivacyViolationError) as exc:
             return f"🚨 Doctrine re-anchor refused: {exc}"
         write_status = (
-            "The anchor was unchanged" if old_hash == new_hash
-            else f"The anchor was updated from {old_hash} to {new_hash}"
+            "The anchor was unchanged" if not wrote_receipt
+            else (
+                f"The anchor was updated from {old_hash} to {new_hash}"
+                if old_hash != new_hash
+                else f"The doctrine source receipt was updated at {new_hash}"
+            )
         )
         try:
             verified = await verify_doctrine_bundle(
@@ -663,8 +667,10 @@ class CommandHandler:
                 "was verified before this command completed. Inspect the current "
                 "anchor and candidate again."
             )
-        if old_hash == new_hash:
+        if not wrote_receipt:
             return f"✅ Doctrine bundle already anchored at {new_hash}; no write needed."
+        if old_hash == new_hash:
+            return f"✅ Doctrine source receipt re-anchored at {new_hash}."
         return f"✅ Doctrine bundle re-anchored: {old_hash} → {new_hash}."
 
     async def _cmd_safe_mode(self, user_input: str) -> str:
