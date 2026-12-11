@@ -1907,9 +1907,7 @@ class Feature(_SdkFeature):
             # lent context-retrieval tools. The advertised schemas, the prompt
             # and the loop's executable map all derive from THIS list.
             available_tools = self._compose_subagent_runtime_tools(denied_tools)
-            catalog_tool_names = frozenset(tool.name for tool in self.get_tools())
-            catalog_registrations = self._capture_subagent_catalog_registrations(
-                host, (tool for tool in available_tools if tool.name in catalog_tool_names))
+            catalog_registrations = self._capture_subagent_catalog_registrations(host, available_tools)
             if denied_tools:
                 logger.info(
                     f"Feature {self.name}: stripped {len(denied_tools)} denied tools, "
@@ -2642,10 +2640,14 @@ class Feature(_SdkFeature):
 
     def _capture_subagent_catalog_registrations(self, host, tools):
         """Capture advertised catalog registrations before calling the model."""
-        from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
+        from kestrel_sovereign.agent.tool_registry import (
+            _capture_tool_feature_registration, _feature_catalog_snapshots,
+        )
 
-        return {tool.name: _capture_tool_feature_registration(host, tool, self, from_catalog=True)
-                for tool in tools}
+        snapshots = _feature_catalog_snapshots(self)
+        return {tool.name: _capture_tool_feature_registration(host, tool, self, from_catalog=True,
+                    catalog_snapshots=snapshots)
+                for tool in tools if tool.name in snapshots[0]}
 
     def _get_subagent_prompt(
         self,

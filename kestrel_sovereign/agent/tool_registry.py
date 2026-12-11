@@ -15,13 +15,13 @@ from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
-from types import FunctionType, MethodType
+from types import FunctionType, MemberDescriptorType, MethodType
 from typing import Any, Callable, Collection, Dict, List
 from uuid import uuid4
 
 from kestrel_sdk.resources import ResourceConflict, ResourceOutcomeUnknown
 
-from kestrel_sdk.tools import GovernedToolBinding, NativeAction, NativeActionContext
+from kestrel_sdk.tools import GovernedToolBinding, NativeAction, NativeActionContext, ToolSchema
 from kestrel_sovereign.tools.native_action import capture_native_actions, snapshot_action_context
 
 from kestrel_sovereign.agent.tool_allowlist import (
@@ -47,7 +47,7 @@ def _require_original_feature_registration(host, feature, *, registered, activat
 
 def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=None,
                                        require_registered=False, for_binding=False,
-                                       from_catalog=False):
+                                       from_catalog=False, catalog_snapshots=None):
     """Retain the exposing Feature, mount owner, and wrapper's bound Feature.
 
     A plain mounted tool has no Feature, but its direct-tool entry and owner
@@ -87,7 +87,7 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
 
         return require_stable_selection
     originals = tuple(originals)
-    require_catalog = (_capture_feature_catalog_tool(host, feature, tool)
+    require_catalog = (_capture_feature_catalog_tool(host, feature, tool, catalog_snapshots)
         if from_catalog else None)
 
     def require_current():
@@ -131,33 +131,63 @@ def _tool_implementation(tool):
             dict(function.__kwdefaults__ or {}), applications)
 
 
+def _same_bound_value(first, second):
+    if first is second:
+        return True
+    if type(first) is type(second) and type(first) in (str, bytes, bool, int, float):
+        return first == second
+    if isinstance(first, ToolSchema) and isinstance(second, ToolSchema):
+        return first.to_openai_format() == second.to_openai_format()
+    return (isinstance(first, MethodType) and isinstance(second, MethodType)
+            and first.__self__ is second.__self__ and first.__func__ is second.__func__)
+
+
+def _same_named_bindings(first, second):
+    return first.keys() == second.keys() and all(_same_bound_value(value, second[key])
+        for key, value in first.items())
+
+
 def _same_tool_implementation(original, tool):
     function, captures, defaults, named_defaults, applications = original
     current, current_captures, current_defaults, current_named, current_apps = _tool_implementation(tool)
 
-    def same_value(first, second):
-        return first is second or (
-            isinstance(first, MethodType) and isinstance(second, MethodType)
-            and first.__self__ is second.__self__ and first.__func__ is second.__func__
-        )
-
     def same_positional(first, second):
-        return len(first) == len(second) and all(same_value(a, b) for a, b in zip(first, second))
-
-    def same_named(first, second):
-        return first.keys() == second.keys() and all(same_value(value, second[key])
-            for key, value in first.items())
+        return len(first) == len(second) and all(_same_bound_value(a, b) for a, b in zip(first, second))
 
     return (function is current
             and same_positional(captures, current_captures)
             and same_positional(defaults, current_defaults)
-            and same_named(named_defaults, current_named)
+            and _same_named_bindings(named_defaults, current_named)
             and len(applications) == len(current_apps)
-            and all(same_positional(args, other_args) and same_named(kwargs, other_kwargs)
+            and all(same_positional(args, other_args) and _same_named_bindings(kwargs, other_kwargs)
                 for (args, kwargs), (other_args, other_kwargs) in zip(applications, current_apps)))
 
 
-def _capture_feature_catalog_tool(host, feature, tool):
+def _wrapper_instance_bindings(tool):
+    """Keep the fields a recreated plain wrapper can access through self."""
+    bindings = dict(getattr(tool, "__dict__", {}))
+    for depth, cls in enumerate(type(tool).__mro__):
+        for name, slot in vars(cls).items():
+            if isinstance(slot, MemberDescriptorType):
+                try:
+                    bindings[depth, name] = slot.__get__(tool, type(tool))
+                except AttributeError:
+                    continue
+    return bindings
+
+
+def _feature_catalog_snapshots(feature):
+    """Read the inventory twice to distinguish concrete handles from rebuilt wrappers."""
+    def read():
+        inventory = {}
+        for tool in feature.get_tools() or ():
+            inventory.setdefault(tool.name, tool)
+        return inventory
+
+    return read(), read()
+
+
+def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots):
     """Bind a catalog selection to its implementation and any mount of that tool."""
     name = tool.name
     implementation = _tool_implementation(tool)
@@ -167,11 +197,15 @@ def _capture_feature_catalog_tool(host, feature, tool):
         return next((candidate for candidate in (feature.get_tools() or ())
                      if candidate.name == name), None)
 
-    published = catalog_entry()
+    first, second = (catalog_snapshots if catalog_snapshots is not None
+                     else _feature_catalog_snapshots(feature))
+    published = first.get(name)
     # Concrete catalogs publish the same handle on each read. Some Feature
     # implementations construct wrappers on demand, so compare their methods
     # while retaining the exact object for concrete catalogs.
-    concrete = published is tool or (published is not None and catalog_entry() is published)
+    concrete = published is tool or (published is not None and second.get(name) is published)
+    instance_bindings = (_wrapper_instance_bindings(tool)
+        if not concrete and getattr(tool, "func", None) is None else None)
 
     def mounts():
         matching = []
@@ -189,8 +223,11 @@ def _capture_feature_catalog_tool(host, feature, tool):
 
     def require_current():
         current = catalog_entry()
-        same_tool = (current is not None and (not concrete or current is tool)
-                     and _same_tool_implementation(implementation, current))
+        same_tool = (published is not None and current is not None
+                     and (not concrete or current is tool)
+                     and _same_tool_implementation(implementation, current)
+                     and (instance_bindings is None or _same_named_bindings(
+                         instance_bindings, _wrapper_instance_bindings(current))))
         if not same_tool or mounts() != original_mounts:
             raise ResourceConflict("Feature catalog tool registration changed before execution")
 

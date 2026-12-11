@@ -222,11 +222,14 @@ async def test_scheduled_isolated_tool_republished_after_claim_is_refused(schedu
         await runner.stop()
 
 
-async def test_scheduled_wrapper_delegate_replaced_after_claim_is_refused(scheduled_case, monkeypatch):
+@pytest.mark.parametrize('binding', ['closure', 'instance', 'slot'])
+async def test_scheduled_wrapper_delegate_replaced_after_claim_is_refused(
+    scheduled_case, monkeypatch, binding,
+):
     from kestrel_sdk.tools import ToolCategory, ToolSchema
 
     case = scheduled_case
-    name = 'scheduled_file_effect'
+    skill_name = 'scheduled_file_effect'
 
     async def original():
         case.witness.write_text('the withdrawn delegate ran')
@@ -238,17 +241,41 @@ async def test_scheduled_wrapper_delegate_replaced_after_claim_is_refused(schedu
 
     delegate = original
 
+    class BoundWrapper:
+        __slots__ = ()
+        schema = ToolSchema(skill_name, 'Call the current delegate', ToolCategory.UTILITY)
+
+        def __init__(self, selected):
+            self.selected = selected
+
+        @property
+        def name(self):
+            return skill_name
+
+        async def execute(self):
+            return await self.selected()
+
+    class InstanceWrapper(BoundWrapper):
+        pass
+
+    class SlottedWrapper(BoundWrapper):
+        __slots__ = ('selected',)
+
     def get_tools():
         selected = delegate
+        if binding == 'instance':
+            return [InstanceWrapper(selected)]
+        if binding == 'slot':
+            return [SlottedWrapper(selected)]
 
         class Wrapper:
-            schema = ToolSchema(name, 'Call the current delegate', ToolCategory.UTILITY)
+            schema = ToolSchema(skill_name, 'Call the current delegate', ToolCategory.UTILITY)
 
             async def execute(self):
                 return await selected()
 
         tool = Wrapper()
-        tool.name = name
+        tool.name = skill_name
         return [tool]
 
     monkeypatch.setattr(case.feature, 'get_tools', get_tools)
@@ -264,7 +291,7 @@ async def test_scheduled_wrapper_delegate_replaced_after_claim_is_refused(schedu
     runner = SchedulerRunner(case.database, case.owner.did, case.scheduler._lookup_and_run_tool,
         owner_id='owned-wrapper-delegate-scheduler')
     try:
-        await seed_occurrence(case, runner, name, {})
+        await seed_occurrence(case, runner, skill_name, {})
         await tick_and_settle(runner)
         assert delegate is replacement
         assert not case.witness.exists()

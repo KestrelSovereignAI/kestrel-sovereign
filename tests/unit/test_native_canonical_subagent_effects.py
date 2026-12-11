@@ -243,6 +243,29 @@ async def test_explicit_subagent_tool_can_share_a_catalog_name(canonical_subagen
     assert not witness.exists()
 
 
+async def test_advertised_registrations_share_catalog_reads(canonical_subagent, monkeypatch):
+    host, feature, _, _, _, _, _ = canonical_subagent
+    reads = []
+
+    class CatalogTool:
+        def __init__(self, name):
+            self.name = name
+
+        async def execute(self):
+            return {'success': True}
+
+    def get_tools():
+        reads.append(True)
+        return [CatalogTool(str(number)) for number in range(5)]
+
+    monkeypatch.setattr(feature, 'get_tools', get_tools)
+    available = get_tools()
+    reads.clear()
+    registrations = feature._capture_subagent_catalog_registrations(host, available)
+    assert set(registrations) == {tool.name for tool in available}
+    assert len(reads) == 2
+
+
 @pytest.mark.parametrize('lane', ['chat', 'named'])
 async def test_unrelated_mount_after_permission_keeps_canonical_dispatch(canonical_subagent, lane):
     host, feature, witness, model, _, _, invoke = canonical_subagent
