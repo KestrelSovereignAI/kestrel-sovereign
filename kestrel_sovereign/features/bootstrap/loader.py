@@ -220,6 +220,7 @@ class BootstrapLoader:
         # render or an unreadable file for doctrine ratification.
         self._intentional_omissions: set[str] = set()
         self._render_failures: set[str] = set()
+        self._load_failures: set[str] = set()
         # Files left unread because they are an index-only file under
         # another name (a link made after the name was admitted).
         self._refused: set = set()
@@ -463,6 +464,12 @@ class BootstrapLoader:
         self.load()
         return set(self._render_failures)
 
+    @property
+    def load_failures(self) -> set[str]:
+        """Configured files present but omitted after a load failure."""
+        self.load()
+        return set(self._load_failures)
+
     # ------------------------------------------------------------------
     # Database persistence (bootstrap_config table)
     # ------------------------------------------------------------------
@@ -642,6 +649,7 @@ class BootstrapLoader:
         self._sections_skipped.clear()
         self._intentional_omissions.clear()
         self._render_failures.clear()
+        self._load_failures.clear()
         self._refused.clear()
 
         if not self._agent_data_path and not self._extra_paths:
@@ -659,6 +667,7 @@ class BootstrapLoader:
                 )
                 if room <= _MIN_USEFUL_CHARS:
                     self._sections_skipped[filename] = _SKIPPED_BUDGET
+                    self._load_failures.add(filename)
                     logger.warning(
                         f"Bootstrap budget exhausted, skipping {filename}"
                     )
@@ -667,6 +676,7 @@ class BootstrapLoader:
                     content = section.render(room)
                 except RenderedSectionOverBudget as e:
                     self._sections_skipped[filename] = _SKIPPED_BUDGET
+                    self._load_failures.add(filename)
                     logger.warning(
                         f"Bootstrap section {filename} does not fit the "
                         f"{room} chars left for it, skipping it: {e}"
@@ -679,6 +689,7 @@ class BootstrapLoader:
                     if is_execution_control_error(e):
                         raise
                     self._sections_skipped[filename] = _SKIPPED_RENDER_FAILED
+                    self._load_failures.add(filename)
                     logger.error(
                         f"Failed to render bootstrap section {filename}: {e}",
                         exc_info=True,
@@ -693,6 +704,7 @@ class BootstrapLoader:
                     # and a cut would drop that statement or split an entry.
                     # A renderer that overruns its room is a defect: loudly.
                     self._sections_skipped[filename] = _SKIPPED_BUDGET
+                    self._load_failures.add(filename)
                     logger.error(
                         f"Bootstrap section {filename} rendered {len(content)} "
                         f"chars into {room}; leaving it out rather than "
@@ -735,6 +747,7 @@ class BootstrapLoader:
                 # that file (#4418).
                 if self._is_index_only_path(filepath):
                     self._refused.add(filename)
+                    self._load_failures.add(filename)
                     logger.warning(
                         "Bootstrap: %s is the same file as an index-only "
                         "file (%s); its own text is never loaded (#4418)",
@@ -758,6 +771,7 @@ class BootstrapLoader:
                     if remaining > _MIN_USEFUL_CHARS:
                         content = truncate_content(content, remaining)
                     else:
+                        self._load_failures.add(filename)
                         logger.warning(
                             f"Bootstrap budget exhausted, skipping {filename}"
                         )
@@ -774,6 +788,7 @@ class BootstrapLoader:
                     f"Loaded bootstrap file: {filename} ({len(content)} chars)"
                 )
             except Exception as e:
+                self._load_failures.add(filename)
                 logger.warning(f"Failed to load bootstrap file {filename}: {e}")
 
         # Single summary line so a fresh agent produces one INFO instead

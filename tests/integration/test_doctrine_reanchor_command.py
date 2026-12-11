@@ -367,6 +367,76 @@ async def test_reanchor_refuses_previously_anchored_bootstrap_after_failed_reloa
 
 
 @pytest.mark.asyncio
+async def test_reanchor_refuses_new_configured_bootstrap_that_failed_to_load(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    loader = BootstrapLoader(agent_data_path=str(data_dir), file_order=["NEW.md"])
+
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = _LoaderBuilder(loader)
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(loader.load()),
+        )
+        (data_dir / "NEW.md").write_bytes(b"\xff\xfe")
+        assert "NEW.md" not in loader.reload()
+        assert loader.load_failures == {"NEW.md"}
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "Configured bootstrap input failed to load: NEW.md" in preview
+        with pytest.raises(DoctrineBundleError, match="Configured bootstrap input failed to load"):
+            await reanchor_doctrine_bundle(
+                agent, project_root=root, bootstrap_files=OrderedDict(loader.load()),
+                expected_hash=before.hash, authorization="test",
+            )
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
+async def test_reanchor_refuses_new_rendered_section_that_failed_to_load(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    broken = {"value": False}
+
+    def render(_room):
+        if broken["value"]:
+            raise ValueError("source unavailable")
+        return None
+
+    loader = BootstrapLoader(
+        agent_data_path=str(data_dir),
+        rendered_sections=[RenderedSection(
+            name="OPERATOR_INDEX", source="SOURCE.md", render=render,
+        )],
+    )
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = _LoaderBuilder(loader)
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(loader.load()),
+        )
+        broken["value"] = True
+        assert "OPERATOR_INDEX" not in loader.reload()
+        assert "OPERATOR_INDEX" in loader.load_failures
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        assert "Configured bootstrap input failed to load: OPERATOR_INDEX" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
 async def test_reanchor_refuses_bootstrap_name_rejected_before_file_order(tmp_path):
     root = tmp_path / "checkout"
     _checkout(root)
@@ -842,20 +912,26 @@ async def test_first_wake_drops_when_anchor_sources_change_between_reads(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_partial_old_receipt_cannot_lose_extra_when_checkout_moves(tmp_path):
+@pytest.mark.parametrize("drop_first_extra", [False, True])
+@pytest.mark.parametrize("first_extra", [
+    "team/AGENTS.md", "team/docs/TORTOISE_DOCTRINE.md",
+])
+async def test_partial_old_receipt_cannot_lose_extra_when_checkout_moves(
+    tmp_path, drop_first_extra, first_extra,
+):
     old_root = tmp_path / "old"
     _checkout(old_root)
     (old_root / "AGENTS.md").unlink()
     (old_root / "docs/TORTOISE_DOCTRINE.md").unlink()
     (old_root / "doctrine/constitutions/v1/KESTREL_CONSTITUTION.md").unlink()
-    (old_root / "team").mkdir()
-    (old_root / "team/AGENTS.md").write_text("Team instructions\n")
+    (old_root / first_extra).parent.mkdir(parents=True, exist_ok=True)
+    (old_root / first_extra).write_text("Team instructions\n")
     (old_root / "EXTRA.md").write_text("Other extra\n")
     new_root = tmp_path / "new"
     _checkout(new_root)
-    (new_root / "team").mkdir()
-    (new_root / "team/AGENTS.md").write_text("Team instructions\n")
-    extras = ["team/AGENTS.md", "EXTRA.md"]
+    (new_root / first_extra).parent.mkdir(parents=True, exist_ok=True)
+    (new_root / first_extra).write_text("Team instructions\n")
+    extras = [first_extra, "EXTRA.md"]
     async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
         await storage.add_node(GraphNode(
             node_id=DID, node_type="agent", label="Partial extra receipt",
@@ -865,6 +941,10 @@ async def test_partial_old_receipt_cannot_lose_extra_when_checkout_moves(tmp_pat
         before = await anchor_doctrine_bundle(
             agent, project_root=old_root, bootstrap_files=OrderedDict(),
         )
+        if drop_first_extra:
+            node = await storage.get_node(DID)
+            node.properties["doctrine_anchored_paths"] = ["EXTRA.md"]
+            await storage.add_node(node)
         preview = await CommandHandler(agent).handle(
             "!reanchor-doctrine", caller=CallerContext.sovereign(),
         )

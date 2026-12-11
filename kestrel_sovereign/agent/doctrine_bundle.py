@@ -241,6 +241,7 @@ def compute_ratifiable_doctrine_bundle(
     intentionally_omitted_bootstrap_names: Optional[set[str]] = None,
     rejected_bootstrap_names: Optional[set[str]] = None,
     failed_rendered_bootstrap_names: Optional[set[str]] = None,
+    failed_bootstrap_names: Optional[set[str]] = None,
     bootstrap_config_loaded: bool = True,
 ) -> DoctrineBundleSnapshot:
     """Measure a candidate only when all required inputs can enter prompts.
@@ -281,6 +282,7 @@ def compute_ratifiable_doctrine_bundle(
     # partial, and a relative project root can record a checkout as AGENTS.md.
     cursor = 0
     previous_root = None
+    matched_defaults = 0
     previous_archive_is_default = False
     ambiguous_archive_source = False
 
@@ -317,6 +319,7 @@ def compute_ratifiable_doctrine_bundle(
         if previous_root is not None and recorded != previous_root / default:
             continue
         cursor += 1
+        matched_defaults += 1
         if default == HISTORICAL_CONSTITUTION_MIRROR_PATH and (
             matched_suffix == Path(HISTORICAL_CONSTITUTION_MIRROR_PATH).parts
         ):
@@ -336,6 +339,10 @@ def compute_ratifiable_doctrine_bundle(
         )
         if expected is not None and Path(checkout_list[cursor]) == expected:
             cursor += 1
+    # Only a coherent full default prefix establishes the old checkout root.
+    # Any one default-shaped path in a partial receipt may instead be an
+    # extra that was later removed from configuration.
+    previous_root_trusted = matched_defaults == len(DEFAULT_ANCHORED_PATHS)
     if previous_input_roles is None and "AGENTS.md" in previous_list[:cursor]:
         raise DoctrineBundleError(
             "Legacy doctrine receipt has an ambiguous AGENTS.md source; "
@@ -380,6 +387,11 @@ def compute_ratifiable_doctrine_bundle(
             "Previously anchored bootstrap input did not load: "
             + ", ".join(sorted(missing_bootstrap))
         )
+    if failed_bootstrap_names:
+        raise DoctrineBundleError(
+            "Configured bootstrap input failed to load: "
+            + ", ".join(sorted(failed_bootstrap_names))
+        )
     contents: List[Tuple[Path, bytes]] = []
     for position, path in enumerate(paths):
         try:
@@ -392,7 +404,7 @@ def compute_ratifiable_doctrine_bundle(
             rel = Path((extra_paths or [])[position - len(DEFAULT_ANCHORED_PATHS)])
             recorded_extra = (
                 str(previous_root / rel) in checkout_list
-                if previous_root is not None and not rel.is_absolute()
+                if previous_root_trusted and previous_root is not None and not rel.is_absolute()
                 else any(
                     matches_configured_extra(Path(recorded), str(rel))
                     for recorded in checkout_list
@@ -465,6 +477,12 @@ def failed_rendered_bootstrap_names_for_reanchor(agent: Any) -> Optional[set[str
     """Return cached rendered sections that contain source diagnostics."""
     loader = _runtime_bootstrap_loader(agent)
     return loader.render_failures if loader is not None else None
+
+
+def failed_bootstrap_names_for_reanchor(agent: Any) -> Optional[set[str]]:
+    """Return configured present files omitted after a load failure."""
+    loader = _runtime_bootstrap_loader(agent)
+    return loader.load_failures if loader is not None else None
 
 
 def bootstrap_config_loaded_for_reanchor(agent: Any) -> bool:
@@ -872,6 +890,7 @@ async def reanchor_doctrine_bundle(
         intentionally_omitted_bootstrap_names=intentionally_omitted_bootstrap_names_for_reanchor(agent),
         rejected_bootstrap_names=rejected_bootstrap_names_for_reanchor(agent),
         failed_rendered_bootstrap_names=failed_rendered_bootstrap_names_for_reanchor(agent),
+        failed_bootstrap_names=failed_bootstrap_names_for_reanchor(agent),
         bootstrap_config_loaded=bootstrap_config_loaded_for_reanchor(agent),
     )
 

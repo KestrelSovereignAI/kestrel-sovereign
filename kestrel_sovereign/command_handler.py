@@ -548,6 +548,7 @@ class CommandHandler:
             intentionally_omitted_bootstrap_names_for_reanchor,
             rejected_bootstrap_names_for_reanchor,
             failed_rendered_bootstrap_names_for_reanchor,
+            failed_bootstrap_names_for_reanchor,
             bootstrap_config_loaded_for_reanchor, reanchor_doctrine_bundle,
             verify_doctrine_bundle,
         )
@@ -597,6 +598,7 @@ class CommandHandler:
                 intentionally_omitted_bootstrap_names=intentionally_omitted_bootstrap_names_for_reanchor(self.agent),
                 rejected_bootstrap_names=rejected_bootstrap_names_for_reanchor(self.agent),
                 failed_rendered_bootstrap_names=failed_rendered_bootstrap_names_for_reanchor(self.agent),
+                failed_bootstrap_names=failed_bootstrap_names_for_reanchor(self.agent),
                 bootstrap_config_loaded=bootstrap_config_loaded_for_reanchor(self.agent),
             )
         except (OSError, ValueError, DoctrineBundleError) as exc:
