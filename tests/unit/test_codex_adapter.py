@@ -1725,6 +1725,11 @@ class TestThreadStartParams:
         assert base != diff_cwd
         assert base != diff_sandbox
         assert base != diff_policy
+        assert base != CodexAdapter._thread_fingerprint(
+            "gpt-5.5", "be helpful", [],
+            cwd="/agents/emma/workspace", sandbox="workspace-write",
+            approval_policy="on-request", runtime="replacement-server",
+        )
         # And: same inputs → same fingerprint (deterministic).
         again = CodexAdapter._thread_fingerprint(
             "gpt-5.5", "be helpful", [],
