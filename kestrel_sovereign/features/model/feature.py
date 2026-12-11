@@ -6,6 +6,11 @@ from kestrel_sdk.tools.base import ToolCategory
 from kestrel_sdk.tools.result import ToolResult
 from kestrel_sovereign.features.base import Feature, tool
 from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.logging_config import (
+    content_log_summary,
+    exception_frames,
+    exception_log_summary,
+)
 from kestrel_sovereign.llm.provider_policy import (
     ProviderPolicyRefusal,
     current_override_writer,
@@ -666,7 +671,12 @@ class ModelAgent(Feature):
         except Exception as e:
             if is_execution_control_error(e):
                 raise
-            logger.error(f"Error setting model to {model}: {e}")
+            logger.error(
+                "Error setting model target=%s: %s\n%s",
+                content_log_summary(repr((vendor, route, model_name))),
+                exception_log_summary(e),
+                exception_frames(e),
+            )
             return ToolResult.failed(
                 str(e),
                 data={"success": False, "message": f"❌ Error setting model: {e}"},
