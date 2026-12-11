@@ -336,6 +336,94 @@ async def test_reanchor_refuses_missing_previously_anchored_extra(
 
 
 @pytest.mark.asyncio
+async def test_legacy_relative_checkout_receipt_retains_missing_extra(tmp_path, monkeypatch):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    extra = root / "TEAM.md"
+    extra.write_text("Team doctrine\n")
+    monkeypatch.chdir(tmp_path)
+    relative_root = Path("checkout")
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Relative checkout",
+            properties={"doctrine_anchored_paths": ["TEAM.md"]},
+        ))
+        agent = _agent(storage, relative_root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=relative_root, bootstrap_files=OrderedDict(),
+        )
+        node = await storage.get_node(DID)
+        legacy_files = [
+            str(relative_root / Path(path).relative_to(root))
+            for path in before.files
+        ]
+        assert "checkout/TEAM.md" in legacy_files
+        node.properties["doctrine_bundle_files"] = legacy_files
+        node.properties.pop("doctrine_bundle_input_roles")
+        await storage.add_node(node)
+        extra.unlink()
+        with pytest.raises(DoctrineBundleError, match="Previously anchored doctrine file is missing"):
+            compute_ratifiable_doctrine_bundle(
+                project_root=relative_root, extra_paths=["TEAM.md"],
+                bootstrap_files=OrderedDict(),
+                previously_anchored_files=legacy_files,
+            )
+
+
+def test_checkout_extra_cannot_shadow_loaded_bootstrap(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    (root / "SOUL.md").write_text("Checkout replacement\n")
+    with pytest.raises(DoctrineBundleError, match="shadows a bootstrap input"):
+        compute_ratifiable_doctrine_bundle(
+            project_root=root, extra_paths=["SOUL.md"],
+            bootstrap_files=OrderedDict([("SOUL.md", "Canonical identity\n")]),
+        )
+
+
+@pytest.mark.asyncio
+async def test_first_anchor_refuses_checkout_extra_shadowing_soul(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    (root / "SOUL.md").write_text("Checkout replacement\n")
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Unanchored agent",
+            properties={"doctrine_anchored_paths": ["SOUL.md"]},
+        ))
+        agent = _agent(storage, root, OrderedDict([("SOUL.md", "Canonical identity\n")]))
+        with pytest.raises(DoctrineBundleError, match="shadows a bootstrap input"):
+            await anchor_doctrine_bundle(
+                agent, project_root=root,
+                bootstrap_files=OrderedDict([("SOUL.md", "Canonical identity\n")]),
+            )
+        assert "doctrine_bundle_hash" not in (await storage.get_node(DID)).properties
+
+
+@pytest.mark.asyncio
+async def test_canonical_lookup_does_not_hide_concurrent_bootstrap_edit(tmp_path):
+    from kestrel_sovereign.agent.doctrine_bundle import ratifiable_bootstrap_snapshot
+
+    data = tmp_path / "agent-data"
+    data.mkdir()
+    tools = data / "TOOLS.md"
+    tools.write_text("Original tools\n")
+    loader = BootstrapLoader(agent_data_path=str(data), file_order=["TOOLS.md"])
+    assert loader.load()["TOOLS.md"] == "Original tools\n"
+
+    async def lookup():
+        tools.write_text("Updated tools\n")
+        return None
+
+    agent = SimpleNamespace(context_builder=SimpleNamespace(
+        _bootstrap_loader=loader,
+        storage=SimpleNamespace(get_current_agent_resource=lookup),
+    ))
+    with pytest.raises(DoctrineBundleError, match="Loaded bootstrap inputs differ from a fresh durable load"):
+        await ratifiable_bootstrap_snapshot(agent)
+
+
+@pytest.mark.asyncio
 async def test_reanchor_refuses_anchored_extra_shadowed_by_restored_default(tmp_path):
     root = tmp_path / "checkout"
     _checkout(root)

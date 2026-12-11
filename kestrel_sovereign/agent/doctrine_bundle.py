@@ -67,7 +67,9 @@ from os.path import realpath
 from typing import Any, List, Optional, Tuple
 
 from kestrel_sovereign.storage.privacy_wrapper import (
+    _resolve_durable_persistence_gate,
     acquire_control_plane_capability,
+    optional_durable_persistence_gate,
 )
 from kestrel_sovereign.storage.async_graph_store import NodeSwapResult
 from kestrel_sovereign.execution_custody import is_execution_control_error
@@ -377,6 +379,9 @@ async def ratifiable_bootstrap_snapshot(
             "persist or undo the bootstrap change before ratification"
         )
     canonical_soul = await require_canonical_soul_for_reanchor(agent, first.files)
+    # The canonical resource lookup yields. Re-read the durable checkout after
+    # that gap so an edit made during the lookup cannot hide in both caches.
+    durable_loader.reload()
     if canonical_soul is not None:
         content, source = canonical_soul
         durable_loader.set_effective_file("SOUL.md", content, source=source)
@@ -484,6 +489,7 @@ def compute_ratifiable_doctrine_bundle(
     """
     paths = resolve_anchored_paths(project_root=project_root, extra_paths=extra_paths)
     validate_doctrine_injection_names(paths)
+    reject_shadowed_bootstrap_extras(paths, bootstrap_files)
     if not bootstrap_config_loaded:
         raise DoctrineBundleError("Bootstrap configuration did not load; ratification refused")
     if canonical_soul_read_failed:
@@ -587,13 +593,23 @@ def compute_ratifiable_doctrine_bundle(
 
     def moved_extra_source(recorded: str) -> Path:
         """Rebase a recorded checkout source after the checkout root moves."""
-        old = Path(recorded)
-        old = old if old.is_absolute() else previous_root / old
+        old = old_extra_source(recorded)
         try:
             relative = old.relative_to(previous_root)
         except ValueError:
             return old
         return _absolute_doctrine_path(project_root) / relative
+
+    def old_extra_source(recorded: str) -> Path:
+        """A relative receipt may already include its relative checkout root."""
+        old = Path(recorded)
+        if old.is_absolute() or previous_root is None:
+            return old
+        try:
+            old.relative_to(previous_root)
+        except ValueError:
+            return previous_root / old
+        return old
 
     for default in DEFAULT_ANCHORED_PATHS:
         if cursor >= len(checkout_list):
@@ -742,15 +758,12 @@ def compute_ratifiable_doctrine_bundle(
                 recorded_extra = any(
                     same_missing_leaf(path, moved_extra_source(recorded))
                     or same_missing_leaf(
-                        path,
-                        Path(recorded) if Path(recorded).is_absolute()
-                        else previous_root / recorded,
+                        path, old_extra_source(recorded),
                     )
                     or realpath(path) == (
                         prior_targets[target_offset + index]
                         if prior_targets is not None else realpath(
-                            Path(recorded) if Path(recorded).is_absolute()
-                            else previous_root / recorded
+                            old_extra_source(recorded)
                         )
                     )
                     for index, recorded in enumerate(recorded_checkout_extras)
@@ -759,9 +772,7 @@ def compute_ratifiable_doctrine_bundle(
                 recorded_extra = any(
                     same_missing_leaf(path, moved_extra_source(recorded))
                     or same_missing_leaf(
-                        path,
-                        Path(recorded) if Path(recorded).is_absolute()
-                        else previous_root / recorded,
+                        path, old_extra_source(recorded),
                     )
                     for recorded in checkout_list[len(DEFAULT_ANCHORED_PATHS):]
                 )
@@ -938,6 +949,18 @@ def validate_doctrine_injection_names(
                     "one would be omitted from the prompt"
                 )
             seen.add(name)
+
+
+def reject_shadowed_bootstrap_extras(
+    paths: List[Path], bootstrap_files: OrderedDict[str, str],
+) -> None:
+    """The prompt assembler would hide bootstrap input behind this extra."""
+    shadowed = {path.name for path in paths[len(DEFAULT_ANCHORED_PATHS):]} & set(bootstrap_files)
+    if shadowed:
+        raise DoctrineBundleError(
+            "Checkout doctrine extra shadows a bootstrap input in the prompt: "
+            + ", ".join(sorted(shadowed))
+        )
 
 
 def _read_anchored_files(
@@ -1172,6 +1195,17 @@ async def anchor_doctrine_bundle(
             time). Caller must use ``reanchor_doctrine_bundle`` for
             legitimate updates.
     """
+    loader = _runtime_bootstrap_loader(agent)
+    if loader is not None:
+        captured_files = OrderedDict(loader.load())
+        if captured_files != bootstrap_files:
+            raise DoctrineBundleError(
+                "Bootstrap inputs changed before first anchor; retry from current inputs"
+            )
+        captured_sources = _bootstrap_sources_for_loader(loader, captured_files)
+    else:
+        captured_sources = bootstrap_sources_for_agent(agent, bootstrap_files)
+
     agent_node = await agent.storage.get_node(agent.agent_id)
     if agent_node is None:
         raise DoctrineBundleError(
@@ -1184,6 +1218,11 @@ async def anchor_doctrine_bundle(
 
     extra_paths = agent_node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
     existing = agent_node.properties.get(PROP_BUNDLE_HASH)
+    if existing is None:
+        reject_shadowed_bootstrap_extras(
+            resolve_anchored_paths(project_root=project_root, extra_paths=extra_paths),
+            bootstrap_files,
+        )
     snapshot = compute_doctrine_bundle_for_receipt(
         project_root=project_root, extra_paths=extra_paths,
         bootstrap_files=bootstrap_files, anchored_hash=existing,
@@ -1205,23 +1244,23 @@ async def anchor_doctrine_bundle(
             "for legitimate updates."
         )
 
-    agent_node.properties[PROP_BUNDLE_HASH] = snapshot.hash
-    agent_node.properties[PROP_BUNDLE_FILES] = list(snapshot.files)
     from kestrel_sovereign.features.storage_access import hides_persisted_user_content
 
-    if not hides_persisted_user_content(agent):
-        agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(
-            snapshot, bootstrap_files, project_root=project_root,
-            extra_paths=extra_paths,
-            bootstrap_sources=bootstrap_sources_for_agent(agent, bootstrap_files),
+    async with optional_durable_persistence_gate(_resolve_durable_persistence_gate(agent)):
+        agent_node.properties[PROP_BUNDLE_HASH] = snapshot.hash
+        agent_node.properties[PROP_BUNDLE_FILES] = list(snapshot.files)
+        if not hides_persisted_user_content(agent):
+            agent_node.properties[PROP_BUNDLE_INPUT_ROLES] = doctrine_input_roles(
+                snapshot, bootstrap_files, project_root=project_root,
+                extra_paths=extra_paths, bootstrap_sources=captured_sources,
+            )
+        agent_node.properties[PROP_BUNDLE_ANCHORED_AT] = datetime.now(
+            timezone.utc
+        ).isoformat()
+        result = await agent.storage.compare_and_swap_node(
+            agent.agent_id, expected_properties, agent_node,
+            capability=acquire_control_plane_capability(),
         )
-    agent_node.properties[PROP_BUNDLE_ANCHORED_AT] = datetime.now(
-        timezone.utc
-    ).isoformat()
-    result = await agent.storage.compare_and_swap_node(
-        agent.agent_id, expected_properties, agent_node,
-        capability=acquire_control_plane_capability(),
-    )
     if result != NodeSwapResult.SWAPPED:
         raise DoctrineBundleAnchorConflict(
             "Doctrine anchor snapshot changed; retry from current identity"

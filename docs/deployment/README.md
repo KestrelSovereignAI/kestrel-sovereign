@@ -653,8 +653,9 @@ Then, for each agent in a multi-agent home:
    bootstrap load and reload it before requesting a new candidate. A custom
    bootstrap input intentionally removed from persistent configuration may
    leave the receipt after its absence is confirmed by a fresh load.
-   Two contributing doctrine files with the same prompt-injection basename
-   also refuse ratification; rename or remove the conflicting extra. A moved
+   Two contributing doctrine files with the same prompt-injection basename,
+   or a checkout extra that shadows a loaded bootstrap file, also refuse
+   ratification; rename or remove the conflicting extra. A moved
    extra or bootstrap input with the same basename and bytes can keep the
    same hash, but the command still writes the newly authorized source paths
    into the receipt.

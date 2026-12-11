@@ -18,6 +18,7 @@ a volatile mode and asserts the anchor persists on the durable agent node.
 """
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,7 +37,10 @@ from kestrel_sovereign.features.bootstrap.loader import BootstrapLoader
 from kestrel_sovereign.privacy import PrivacyMode
 from kestrel_sovereign.storage import AsyncStorage
 from kestrel_sovereign.storage.async_graph_store import GraphNode
-from kestrel_sovereign.storage.privacy_wrapper import PrivacyEnforcingStorage
+from kestrel_sovereign.storage.privacy_wrapper import (
+    DurablePersistenceGate,
+    PrivacyEnforcingStorage,
+)
 from kestrel_sdk.signals import Status
 from tests.unit.test_signals_dispatcher_constitution_injection import (
     _AuditingAgent, _cognition_reg, _drain, _make_dispatcher, _signal,
@@ -142,6 +146,82 @@ async def test_volatile_first_anchor_omits_new_source_provenance(tmp_path, mode)
         assert stored.properties[PROP_BUNDLE_HASH] == snapshot.hash
         assert PROP_BUNDLE_INPUT_ROLES not in stored.properties
         assert str(target) not in str(stored.properties)
+
+
+@pytest.mark.asyncio
+async def test_first_anchor_holds_privacy_gate_through_commit(tmp_path, monkeypatch):
+    project = _make_project(tmp_path / "project")
+    async with AsyncStorage(str(tmp_path / "kestrel.db"), agent_id=AGENT_ID) as raw:
+        await raw.add_node(GraphNode(
+            node_id=AGENT_ID, node_type="agent", label="Kestrel", properties={},
+        ))
+        wrapper = PrivacyEnforcingStorage(raw, PrivacyMode.NORMAL)
+        agent = _Agent(wrapper)
+        gate = DurablePersistenceGate()
+        agent._get_durable_persistence_gate = lambda: gate
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original = raw.compare_and_swap_node
+
+        async def paused_swap(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(raw, "compare_and_swap_node", paused_swap)
+        anchor = asyncio.create_task(anchor_doctrine_bundle(
+            agent, project_root=project, bootstrap_files=OrderedDict(),
+        ))
+        await asyncio.wait_for(entered.wait(), 5)
+
+        async def transition():
+            async with gate.exclusive():
+                wrapper.set_privacy_mode(PrivacyMode.ISOLATED)
+
+        change = asyncio.create_task(transition())
+        await asyncio.sleep(0)
+        assert not change.done()
+        release.set()
+        await asyncio.wait_for(anchor, 5)
+        await asyncio.wait_for(change, 5)
+        assert (await raw.get_node(AGENT_ID)).properties[PROP_BUNDLE_INPUT_ROLES]
+
+
+@pytest.mark.asyncio
+async def test_first_anchor_captures_bootstrap_bytes_and_source_together(tmp_path, monkeypatch):
+    project = _make_project(tmp_path / "project")
+    data = tmp_path / "agent-data"
+    data.mkdir()
+    first = data / "first-tools.md"
+    second = data / "second-tools.md"
+    first.write_text("First tools\n")
+    second.write_text("Second tools\n")
+    alias = data / "TOOLS.md"
+    alias.symlink_to(first)
+    loader = BootstrapLoader(agent_data_path=str(data), file_order=["TOOLS.md"])
+    files = OrderedDict(loader.load())
+    async with AsyncStorage(str(tmp_path / "kestrel.db"), agent_id=AGENT_ID) as raw:
+        await raw.add_node(GraphNode(
+            node_id=AGENT_ID, node_type="agent", label="Kestrel", properties={},
+        ))
+        agent = _Agent(PrivacyEnforcingStorage(raw, PrivacyMode.NORMAL))
+        agent.context_builder = SimpleNamespace(_bootstrap_loader=loader)
+        original = agent.storage.get_node
+
+        async def reloaded_read(*args, **kwargs):
+            alias.unlink()
+            alias.symlink_to(second)
+            loader.reload()
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(agent.storage, "get_node", reloaded_read)
+        await anchor_doctrine_bundle(
+            agent, project_root=project, bootstrap_files=files,
+        )
+        roles = (await raw.get_node(AGENT_ID)).properties[PROP_BUNDLE_INPUT_ROLES]
+        tools_source = roles["bootstrap_sources"][roles["bootstrap_names"].index("TOOLS.md")]
+        assert str(first) in tools_source
+        assert str(second) not in tools_source
 
 
 @pytest.mark.asyncio
