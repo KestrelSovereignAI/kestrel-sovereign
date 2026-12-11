@@ -12,6 +12,8 @@ import logging
 import re
 import time
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
@@ -34,6 +36,29 @@ from kestrel_sovereign.tools.result_contract import enforce_tool_result_contract
 from kestrel_sovereign.tools.execution_outcome import TOOL_OUTCOME_UNCONFIRMED
 
 
+_activation_mount_origin = ContextVar("activation_mount_origin", default=None)
+
+
+@contextmanager
+def _activation_tool_mount_scope(host, feature):
+    """Attribute tool mounts to their lifecycle owner even when names differ."""
+    reset = _activation_mount_origin.set((host, feature, feature._kestrel_activation_token))
+    try:
+        yield
+    finally:
+        _activation_mount_origin.reset(reset)
+
+
+def _activating_mount_feature(host):
+    origin = _activation_mount_origin.get()
+    if origin is not None:
+        owner, feature, activation = origin
+        if (host is owner and feature._kestrel_activation_pending
+                and feature._kestrel_activation_token is activation):
+            return feature
+    return None
+
+
 def _require_original_feature_registration(host, feature, *, registered, activation_token):
     """Validate the original Feature and its runtime activation."""
     if (getattr(feature, "agent", None) is not host
@@ -47,7 +72,8 @@ def _require_original_feature_registration(host, feature, *, registered, activat
 
 def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=None,
                                        require_registered=False, for_binding=False,
-                                       from_catalog=False, catalog_snapshots=None):
+                                       from_catalog=False, catalog_snapshots=None,
+                                       catalog_resolver=None):
     """Retain the exposing Feature, mount owner, and wrapper's bound Feature.
 
     A plain mounted tool has no Feature, but its direct-tool entry and owner
@@ -87,7 +113,8 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
 
         return require_stable_selection
     originals = tuple(originals)
-    require_catalog = (_capture_feature_catalog_tool(host, feature, tool, catalog_snapshots)
+    require_catalog = (_capture_feature_catalog_tool(
+        host, feature, tool, catalog_snapshots, catalog_resolver)
         if from_catalog else None)
 
     def require_current():
@@ -204,7 +231,7 @@ def _wrapper_bindings(tool):
 
     for depth, cls in enumerate(type(tool).__mro__):
         for name, member in vars(cls).items():
-            if name.startswith("__") or name == "execute":
+            if name.startswith("__") or name in ("execute", "_abc_impl"):
                 continue
             if isinstance(member, MemberDescriptorType):
                 try:
@@ -239,7 +266,7 @@ def _feature_catalog_snapshots(feature):
     return read(), read()
 
 
-def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots):
+def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalog_resolver):
     """Bind a catalog selection to its implementation and any mount of that tool."""
     name = tool.name
     implementation = _tool_implementation(tool)
@@ -247,16 +274,21 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots):
     feature_owners = (feature.name, feature.tool_name)
 
     def catalog_entry():
+        if catalog_resolver is not None:
+            return catalog_resolver()
         return next((candidate for candidate in (feature.get_tools() or ())
                      if candidate.name == name), None)
 
-    first, second = (catalog_snapshots if catalog_snapshots is not None
-                     else _feature_catalog_snapshots(feature))
-    published = first.get(name)
+    if catalog_resolver is not None:
+        published, second = catalog_entry(), catalog_entry()
+    else:
+        first, repeated = (catalog_snapshots if catalog_snapshots is not None
+                           else _feature_catalog_snapshots(feature))
+        published, second = first.get(name), repeated.get(name)
     # Concrete catalogs publish the same handle on each read. Some Feature
     # implementations construct wrappers on demand, so compare their methods
     # while retaining the exact object for concrete catalogs.
-    concrete = published is tool or (published is not None and second.get(name) is published)
+    concrete = published is tool or (published is not None and second is published)
     wrapper_bindings = (_wrapper_bindings(tool)
         if not concrete and getattr(tool, "func", None) is None else None)
 
@@ -276,7 +308,7 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots):
 
     def require_current():
         current = catalog_entry()
-        same_tool = (published is not None and current is not None
+        same_tool = (published is not None and current is not None and current.name == name
                      and (not concrete or current is tool)
                      and _same_tool_implementation(implementation, current)
                      and _tool_argument_contract(current) == argument_contract
@@ -808,7 +840,8 @@ class ToolRegistryMixin:
                     return feature
             if owner in features:
                 return features[owner]
-        return None
+        registration = getattr(self, "_explored_features", {}).get(owner)
+        return registration.feature if isinstance(registration, _OwnerRegistration) else None
 
     def register_dynamic_tools(
         self, owner: str, tools, *, pin: bool = False,
@@ -896,8 +929,11 @@ class ToolRegistryMixin:
         # first because it is the first to hash ``owner`` (an unhashable owner
         # is the one failure left), and a dict insert that fails changes nothing.
         registration_id = uuid4().hex
-        registration = _OwnerRegistration(owner, registration_id,
-            feature=feature if feature is not None else self._feature_for_tool_owner(owner))
+        if feature is None:
+            feature = _activating_mount_feature(self)
+        if feature is None:
+            feature = self._feature_for_tool_owner(owner)
+        registration = _OwnerRegistration(owner, registration_id, feature=feature)
         self._explored_features[owner] = registration
         if pin:
             self._pinned_features.add(owner)

@@ -8,7 +8,7 @@ import pytest_asyncio
 from kestrel_sdk.features.base import Feature as SDKFeature
 from kestrel_sdk.hooks.base import Hook, HookEvent, HookOutput
 from kestrel_sdk.resources import ResourceConflict
-from kestrel_sdk.tools.base import ToolSchema, ToolCategory
+from kestrel_sdk.tools.base import AgentTool, ToolSchema, ToolCategory
 from kestrel_sovereign.auth import CallerContext, caller_context_scope
 from kestrel_sovereign.features.base import Feature, tool
 from kestrel_sovereign.llm.adapter import ToolCall
@@ -17,7 +17,7 @@ from tests.utils.native_tool_effects import drive_native
 pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(30)]
 
 
-@pytest_asyncio.fixture(params=[(Feature, 'decorated'), (Feature, 'plain'), (SDKFeature, 'decorated'), (SDKFeature, 'plain'), (Feature, 'partial'), (Feature, 'metadata')], ids=['core-decorated', 'core-plain', 'sdk-decorated', 'sdk-plain', 'core-partial', 'core-metadata'])
+@pytest_asyncio.fixture(params=[(Feature, 'decorated'), (Feature, 'plain'), (SDKFeature, 'decorated'), (SDKFeature, 'plain'), (Feature, 'partial'), (Feature, 'metadata'), (Feature, 'abc')], ids=['core-decorated', 'core-plain', 'sdk-decorated', 'sdk-plain', 'core-partial', 'core-metadata', 'core-abc'])
 async def concrete_feature(native_tool_effect_agent, tmp_path, request):
     host = await native_tool_effect_agent(did='did:test:concrete-original')
     foreign = await native_tool_effect_agent(did=host.did)
@@ -52,6 +52,15 @@ async def concrete_feature(native_tool_effect_agent, tmp_path, request):
                     execute = partialmethod(_call, original_feature)
 
                 return [PartialTool()]
+            if tool_style == 'abc':
+                class CatalogTool(AgentTool):
+                    name = 'concrete_effect'
+                    schema = ToolSchema(name, 'Use an SDK tool subclass', ToolCategory.UTILITY)
+
+                    async def execute(self):
+                        return await original_feature.concrete_effect()
+
+                return [CatalogTool()]
             class PlainTool:
                 name = 'concrete_effect'
                 schema = ToolSchema(name, 'Use the original feature host', ToolCategory.UTILITY)
@@ -146,25 +155,35 @@ async def test_a2a_default_handler_executes_the_tool_selected_for_approval(concr
     manager = manager_for(p.host.tool_effect_store.backend,
         NativeRecipientScope(p.host.did), owns_backend=False)
     await manager.initialize()
+    selections, executions = [], []
+
+    class FreshSkill:
+        name = p.binding.name
+        schema = ToolSchema(name, 'Execute the selected wrapper', ToolCategory.UTILITY)
+
+        async def execute(self):
+            executions.append(self)
+            return {'success': True}
+
+    monkeypatch.setattr(p.feature, 'get_tools', lambda: [FreshSkill()])
     manager.register_provider(p.feature.name, p.feature.get_agent_skills(), p.feature)
-    lookups = []
     get_tool = p.feature._get_tool_by_name
 
     def select_skill(name):
-        lookups.append(name)
-        return get_tool(name)
+        selected = get_tool(name)
+        selections.append(selected)
+        return selected
 
     monkeypatch.setattr(p.feature, '_get_tool_by_name', select_skill)
     try:
         with caller_context_scope(CallerContext.sovereign()):
             await drive_native(p.host, lambda: manager.execute_skill(p.feature.name, p.binding.name, {}))
-        assert lookups == [p.binding.name]
-        assert p.host.native_effect_target.read_text() == 'concrete feature effect'
+        assert selections and executions == [selections[0]]
     finally:
         await manager.close()
 
 
-@pytest.mark.parametrize('lane', ['chat', 'subagent', 'a2a', 'a2a-async'])
+@pytest.mark.parametrize('lane', ['chat', 'subagent', 'a2a', 'a2a-async', 'a2a-resolver'])
 async def test_original_catalog_tool_does_not_run_after_same_feature_remount(
     concrete_feature, monkeypatch, lane,
 ):
@@ -181,8 +200,11 @@ async def test_original_catalog_tool_does_not_run_after_same_feature_remount(
     tasks_created = []
 
     def remount():
-        monkeypatch.setattr(p.feature, 'get_tools', lambda: [replacement])
-        assert p.host.register_dynamic_tools(p.feature.name, [replacement]) == 1
+        if lane == 'a2a-resolver':
+            monkeypatch.setattr(p.feature, '_get_tool_by_name', lambda _name: None)
+        else:
+            monkeypatch.setattr(p.feature, 'get_tools', lambda: [replacement])
+            assert p.host.register_dynamic_tools(p.feature.name, [replacement]) == 1
         remounted.append(True)
 
     class ReplaceDuringApproval(Hook):
@@ -208,7 +230,7 @@ async def test_original_catalog_tool_does_not_run_after_same_feature_remount(
         p.host.hooks_manager.register(ReplaceDuringApproval())
     manager = None
     try:
-        if lane in ('a2a', 'a2a-async'):
+        if lane in ('a2a', 'a2a-async', 'a2a-resolver'):
             manager = manager_for(p.host.tool_effect_store.backend,
                 NativeRecipientScope(p.host.did), owns_backend=False)
             await manager.initialize()
@@ -224,9 +246,9 @@ async def test_original_catalog_tool_does_not_run_after_same_feature_remount(
             monkeypatch.setattr(manager, 'create_task', record_task)
 
         async def operation():
-            if lane in ('a2a', 'a2a-async'):
+            if lane in ('a2a', 'a2a-async', 'a2a-resolver'):
                 return await manager.execute_skill(
-                    p.feature.name, original.name, {}, sync=lane == 'a2a')
+                    p.feature.name, original.name, {}, sync=lane != 'a2a-async')
             if lane == 'subagent':
                 return await p.feature._execute_subagent_tool(tool_name=original.name,
                     args={}, tools_by_name={original.name: original}, session_id='catalog-session',

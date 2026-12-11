@@ -696,15 +696,20 @@ class TaskManager:
         selected_skill = get_tool(skill_id) if callable(get_tool) else None
         require_skill_registration = None
         if original_host is not None and callable(get_tool):
+            def resolve_current_skill():
+                resolver = getattr(handler, "_get_tool_by_name", None)
+                return resolver(skill_id) if callable(resolver) else None
+
             if selected_skill is None:
                 def require_skill_absent():
-                    if get_tool(skill_id) is not None:
+                    if resolve_current_skill() is not None:
                         raise ResourceConflict('Task skill registration changed during admission')
 
                 require_skill_registration = require_skill_absent
             else:
                 require_skill_registration = _capture_tool_feature_registration(
-                    original_host, selected_skill, handler, from_catalog=True)
+                    original_host, selected_skill, handler, from_catalog=True,
+                    catalog_resolver=resolve_current_skill)
 
         def require_original_registration():
             if self._providers.get(agent_id) is not registration:

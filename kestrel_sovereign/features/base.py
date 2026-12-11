@@ -1597,7 +1597,7 @@ class Feature(_SdkFeature):
             )
             return task
         selected = self._get_tool_by_name(skill_name) if _selected_tool is _UNSELECTED_NATIVE_TOOL else _selected_tool
-        if selected is None or selected.name != skill_name or not isinstance(args, dict):
+        if selected is None or not isinstance(args, dict):
             task.status.CopyFrom(
                 TaskStatus(
                     state=TaskState.TASK_STATE_REJECTED,
@@ -1629,7 +1629,8 @@ class Feature(_SdkFeature):
         )
 
         require_original_feature_registration = _capture_tool_feature_registration(
-            host, selected, self, from_catalog=True)
+            host, selected, self, from_catalog=True,
+            catalog_resolver=lambda: self._get_tool_by_name(skill_name))
         execution = _ToolExecution()
         dispatch_id = uuid4().hex
 

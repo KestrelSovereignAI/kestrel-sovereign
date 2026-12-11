@@ -7355,6 +7355,8 @@ class KestrelAgent(
     @contextlib.contextmanager
     def _publishing_feature_tools(self, feature):
         """Keep the feature's registrations pending until its runtime wiring commits."""
+        from kestrel_sovereign.agent.tool_registry import _activation_tool_mount_scope
+
         feature._kestrel_activation_pending = True
         feature._kestrel_activation_token = object()
         activating = self.__dict__.setdefault('_activating_tool_features', {})
@@ -7362,7 +7364,8 @@ class KestrelAgent(
         activating[name] = feature
         committed = False
         try:
-            yield
+            with _activation_tool_mount_scope(self, feature):
+                yield
             committed = True
         finally:
             if committed:
