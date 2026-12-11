@@ -200,7 +200,7 @@ async def test_scheduled_isolated_tool_republished_after_claim_is_refused(
     catalog = [original]
     monkeypatch.setattr(case.feature, 'get_tools', lambda: list(catalog))
 
-    async def call_isolated_tool(tool_name, arguments):
+    async def call_isolated_tool(tool_name, arguments, *, selected_tool=None):
         assert tool_name == name
         case.witness.write_text('the replacement service was called')
         return {'success': True}
@@ -283,6 +283,46 @@ async def test_scheduled_tool_argument_contract_changed_after_claim_is_refused(
         await seed_occurrence(case, runner, name, arguments)
         await tick_and_settle(runner)
         assert changes
+        assert not case.witness.exists()
+        assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
+    finally:
+        await runner.stop()
+
+
+async def test_scheduled_tool_partial_keywords_changed_after_claim_are_refused(scheduled_case, monkeypatch):
+    from functools import partial
+    from kestrel_sdk.tools import ToolCategory, ToolSchema
+
+    case = scheduled_case
+    skill_name = 'scheduled_file_effect'
+
+    async def write_marker(marker):
+        case.witness.write_text(marker)
+        return {'success': True}
+
+    class Tool:
+        name = skill_name
+        schema = ToolSchema(name, 'Run with its registered marker', ToolCategory.UTILITY)
+
+        def __init__(self):
+            self.execute = partial(write_marker, marker='original')
+
+    selected = Tool()
+    monkeypatch.setattr(case.feature, 'get_tools', lambda: [selected])
+    claim = case.owner.tool_effect_store.claim
+
+    async def claim_then_change(*args, **kwargs):
+        receipt = await claim(*args, **kwargs)
+        selected.execute.keywords['marker'] = 'replacement'
+        return receipt
+
+    monkeypatch.setattr(case.owner.tool_effect_store, 'claim', claim_then_change)
+    runner = SchedulerRunner(case.database, case.owner.did, case.scheduler._lookup_and_run_tool,
+        owner_id='owned-partial-arguments-scheduler')
+    try:
+        await seed_occurrence(case, runner, skill_name, {})
+        await tick_and_settle(runner)
+        assert selected.execute.keywords['marker'] == 'replacement'
         assert not case.witness.exists()
         assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
     finally:

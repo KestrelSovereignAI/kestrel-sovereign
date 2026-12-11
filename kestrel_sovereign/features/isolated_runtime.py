@@ -68,6 +68,7 @@ from kestrel_sdk.isolated_feature import (
     validate_host_ingress_payload,
 )
 from kestrel_sdk.tools.base import AgentTool, ToolCategory, ToolParameter, ToolSchema
+from kestrel_sdk.resources import ResourceConflict
 
 from kestrel_sovereign._async_ownership import (
     OwnedTaskAdmission,
@@ -7165,7 +7166,8 @@ class _ToolCatalogContext:
     config_digest: bytes
     venv_path: Path | None
     bin_path: Path | None
-    executable_identity: tuple[int, int, int, int, int] | None
+    executable_identity: tuple[int, int, int, int, int]
+    venv_identity: tuple[int, int] | None
 
 
 class IsolatedFeatureTool(AgentTool):
@@ -7230,7 +7232,7 @@ class IsolatedFeatureTool(AgentTool):
         return _ServiceInputToolSchema(**fields, input_schema=input_schema)
 
     async def execute(self, **kwargs) -> Dict[str, Any]:
-        return await self._feature.call_isolated_tool(self.name, kwargs)
+        return await self._feature.call_isolated_tool(self.name, kwargs, selected_tool=self)
 
 
 class ProxyFeature(Feature):
@@ -13309,7 +13311,8 @@ class ProxyFeature(Feature):
         )
 
     @_detached_host_ingress_control()
-    async def call_isolated_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    async def call_isolated_tool(self, name: str, args: Dict[str, Any], *,
+                                 selected_tool: IsolatedFeatureTool | None = None) -> Dict[str, Any]:
         from kestrel_sovereign.execution_custody import bind_execution_runtime
         from kestrel_sovereign.features.hosted_telegram_dispatch import (
             is_hosted_send, start_dispatch, wait_dispatch,
@@ -13321,7 +13324,7 @@ class ProxyFeature(Feature):
             name = str.__str__(name)
         if is_hosted_send(self, name):
             with ExitStack() as runtime_stack:
-                owner = start_dispatch(self, name, args, runtime_stack=runtime_stack)
+                owner = start_dispatch(self, name, args, runtime_stack=runtime_stack, selected_tool=selected_tool)
                 self = name = args = runtime_stack = None
                 outcome, cancellation = await wait_dispatch(owner)
                 scheduled = owner[1].scheduled_tool
@@ -13333,9 +13336,10 @@ class ProxyFeature(Feature):
                             "tool": "telegram_send", "success": False}
                 return _deliver_host_ingress_outcome(outcome, cancellation)
         with bind_execution_runtime(self.agent):
-            return await self._call_isolated_tool_owned(name, args)
+            return await self._call_isolated_tool_owned(name, args, selected_tool=selected_tool)
 
-    async def _call_isolated_tool_owned(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    async def _call_isolated_tool_owned(self, name: str, args: Dict[str, Any], *,
+                                        selected_tool: IsolatedFeatureTool | None = None) -> Dict[str, Any]:
         context = _scheduled_tool_execution_context()
         requested_at = asyncio.get_running_loop().time()
         experienced_wake = False
@@ -13351,6 +13355,8 @@ class ProxyFeature(Feature):
                     if self._client is None and self._idle_retired:
                         wake_idle = True
                     else:
+                        if selected_tool is not None and not any(tool is selected_tool for tool in self._tools):
+                            raise ResourceConflict("Isolated tool registration changed before dispatch")
                         # This preflight belongs *inside* admission. Otherwise a
                         # terminal shutdown with no published client would leak a
                         # scheduler-specific error instead of the stable fail-closed
@@ -15624,16 +15630,20 @@ class ProxyFeature(Feature):
         return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).digest()
 
     def _capture_tool_catalog_context(self, config: Dict[str, Any]) -> _ToolCatalogContext | None:
-        executable_identity = None
-        if self._bin_path is not None:
-            try:
-                metadata = self._bin_path.stat()
-            except OSError:
-                return None
-            executable_identity = (metadata.st_dev, metadata.st_ino, metadata.st_size,
-                                   metadata.st_mtime_ns, metadata.st_ctime_ns)
+        venv_identity = None
+        try:
+            if self._bin_path is None:
+                if self._venv_path is None:
+                    return None
+                venv = self._venv_path.stat()
+                venv_identity = venv.st_dev, venv.st_ino
+            executable = Path(self._service_command()[0]).stat()
+        except OSError:
+            return None
+        executable_identity = (executable.st_dev, executable.st_ino, executable.st_size,
+                               executable.st_mtime_ns, executable.st_ctime_ns)
         return _ToolCatalogContext(self._tool_catalog_config_digest(config), self._venv_path,
-                                   self._bin_path, executable_identity)
+                                   self._bin_path, executable_identity, venv_identity)
 
     async def _supervise(self) -> None:
         terminal_unwind = False

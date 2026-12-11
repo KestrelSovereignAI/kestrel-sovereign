@@ -461,10 +461,16 @@ async def test_idle_retirement_cold_starts_exactly_one_new_generation(
     if catalog_change == 'binary-idle':
         replace_binary()
 
-    results = await asyncio.gather(
-        feature.call_isolated_tool("ping", {"message": "first"}),
-        feature.call_isolated_tool("ping", {"message": "second"}),
-    )
+    if catalog_change is None:
+        results = await asyncio.gather(
+            original_tool.execute(message='first'),
+            original_tool.execute(message='second'),
+        )
+    else:
+        results = await asyncio.gather(
+            feature.call_isolated_tool("ping", {"message": "first"}),
+            feature.call_isolated_tool("ping", {"message": "second"}),
+        )
 
     assert len(clients) == 2
     assert all(result["success"] is True for result in results)
@@ -1478,6 +1484,8 @@ async def test_idle_wake_recreates_missing_core_managed_venv(monkeypatch, tmp_pa
 async def test_idle_wake_reloads_durable_config_changed_by_another_replica(
     monkeypatch, tmp_path, retry, typed,
 ):
+    from kestrel_sdk.resources import ResourceConflict
+
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
     _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
@@ -1519,14 +1527,53 @@ async def test_idle_wake_reloads_durable_config_changed_by_another_replica(
     if retry:
         assert not (await feature.call_isolated_tool('ping', {'message': 'retry'}))['success']
         assert feature._idle_retired
-    assert (await feature.call_isolated_tool("ping", {"message": "wake"}))["success"]
+    with pytest.raises(ResourceConflict, match='Isolated tool registration changed'):
+        await original_tool.execute(message='stale approval')
 
     assert len(clients) == (3 if retry else 2)
     applied = clients[-1].kwargs["config"]["setting"]
     assert type(applied) is type(new_value) and applied == new_value
     current_tool, = feature.get_tools()
     assert current_tool is not original_tool
+    assert clients[-1].calls == []
+    assert (await current_tool.execute(message='fresh approval'))['success']
     await feature.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('replace_venv', [False, True])
+async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path, replace_venv):
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / 'agent' / 'kestrel_prime.db')
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    monkeypatch.delenv('KESTREL_FEATURE_TESTFEATURE_BIN', raising=False)
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
+
+    async def provision():
+        executable = feature._venv_path / 'bin' / 'test_service'
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        if not executable.exists():
+            executable.write_text('isolated service')
+            executable.chmod(0o700)
+        feature._last_cache_hit = True
+
+    monkeypatch.setattr(feature, '_ensure_venv_without_blocking_event_loop', provision)
+    await feature.initialize()
+    try:
+        original, = feature.get_tools()
+        feature._last_used_monotonic -= 7200
+        assert await feature._retire_idle_generation(
+            expected_activity_generation=feature._activity_generation,
+            expected_last_used=feature._last_used_monotonic,
+        )
+        if replace_venv:
+            feature._venv_path.rename(tmp_path / 'retired-venv')
+            await provision()
+        await feature._wake_idle_runtime()
+        current, = feature.get_tools()
+        assert (current is original) is not replace_venv
+    finally:
+        await feature.shutdown()
 
 
 @pytest.mark.asyncio

@@ -213,6 +213,20 @@ def test_standalone_mount_can_add_tools_after_a_feature_publishes_its_owner_key(
     assert agent._explored_features[later.tool_name].feature is None
 
 
+def test_startup_promotion_pins_only_its_own_batch(agent):
+    feature = SimpleNamespace(name='Promoted', tool_name='promoted', agent=agent, enabled=True,
+        promote_tools_on_startup=True, get_tools=lambda: [_Tool('feature_owned')])
+    _mount(agent, feature.tool_name, [_Tool('standalone')])
+    agent.features[feature.name] = feature
+    agent._promote_startup_feature_tools()
+    assert feature.tool_name not in agent._pinned_features
+
+    assert agent.unregister_dynamic_tools(feature.tool_name) == 1
+    agent._promote_startup_feature_tools()
+    assert feature.tool_name in agent._pinned_features
+    assert agent._explored_features[feature.tool_name].feature is feature
+
+
 def test_a_shared_cached_definition_keeps_each_owners_name(agent):
     shared = _CachingTool("search")
     _mount(agent, "native", [shared])

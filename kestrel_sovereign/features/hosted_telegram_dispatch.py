@@ -59,7 +59,7 @@ def is_hosted_send(proxy: Any, name: Any) -> bool:
     )
 
 
-def start_dispatch(proxy: Any, name: Any, arguments: Any, *, runtime_stack):
+def start_dispatch(proxy: Any, name: Any, arguments: Any, *, runtime_stack, selected_tool=None):
     """Snapshot and admit ONE original owner before publishing its task."""
     from kestrel_sovereign.features import isolated_runtime as runtime
     from kestrel_sovereign.features.scheduler.runner import (
@@ -108,7 +108,7 @@ def start_dispatch(proxy: Any, name: Any, arguments: Any, *, runtime_stack):
 
     async def execute():
         async def dispatch(_label, payload):
-            return await proxy._call_isolated_tool_owned("telegram_send", payload)
+            return await proxy._call_isolated_tool_owned("telegram_send", payload, selected_tool=selected_tool)
 
         token = _active_dispatch.set(admission)
         try:

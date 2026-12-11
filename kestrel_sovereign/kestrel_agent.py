@@ -7583,8 +7583,7 @@ class KestrelAgent(
         """
         for feature in self.features.values():
             if getattr(feature, "promote_tools_on_startup", False):
-                self._register_explored_feature_tools(feature)
-                self._pinned_features.add(feature.tool_name)
+                self._promote_feature_tools(feature)
 
     async def _activate_feature_runtime(
         self,
@@ -7688,8 +7687,7 @@ class KestrelAgent(
             await feature.on_enable()
             self._wire_feature_a2a(feature)
             if getattr(feature, "promote_tools_on_startup", False):
-                self._register_explored_feature_tools(feature)
-                self._pinned_features.add(feature.tool_name)
+                self._promote_feature_tools(feature)
             await feature.post_all_features_loaded(self)
             if not allow_new_web_routes and feature.get_router() is not None:
                 # The router may appear during initialization or live wiring.

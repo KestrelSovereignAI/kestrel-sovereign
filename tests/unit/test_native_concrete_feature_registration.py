@@ -221,7 +221,7 @@ async def test_a2a_default_handler_executes_the_tool_selected_for_approval(concr
         await manager.close()
 
 
-@pytest.mark.parametrize('lane', ['chat', 'subagent', 'a2a', 'a2a-async', 'a2a-resolver'])
+@pytest.mark.parametrize('lane', ['chat', 'chat-shadow', 'subagent', 'a2a', 'a2a-async', 'a2a-resolver'])
 async def test_original_catalog_tool_does_not_run_after_same_feature_remount(
     concrete_feature, monkeypatch, lane,
 ):
@@ -229,7 +229,7 @@ async def test_original_catalog_tool_does_not_run_after_same_feature_remount(
     from tests.utils.native_a2a import manager_for
 
     p = concrete_feature
-    if lane != 'chat' and not isinstance(p.feature, Feature):
+    if lane not in ('chat', 'chat-shadow') and not isinstance(p.feature, Feature):
         pytest.skip('This lane exercises the host Feature implementation')
     assert p.host.unregister_dynamic_tools(p.feature.name) == 1
     original, = p.feature.get_tools()
@@ -237,9 +237,18 @@ async def test_original_catalog_tool_does_not_run_after_same_feature_remount(
     remounted = []
     tasks_created = []
 
+    class ShadowTool:
+        name = original.name
+        schema = original.schema
+
+        async def execute(self):
+            raise AssertionError('A new mount cannot inherit catalog approval')
+
     def remount():
         if lane == 'a2a-resolver':
             monkeypatch.setattr(p.feature, '_get_tool_by_name', lambda _name: None)
+        elif lane == 'chat-shadow':
+            assert p.host.register_dynamic_tools('unrelated-owner', [ShadowTool()]) == 1
         else:
             monkeypatch.setattr(p.feature, 'get_tools', lambda: [replacement])
             assert p.host.register_dynamic_tools(p.feature.name, [replacement]) == 1

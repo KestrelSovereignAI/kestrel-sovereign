@@ -158,7 +158,8 @@ def _callable_binding(execute, tool, *, stable):
     freeze = partial(_freeze_binding, retain_containers=True, wrapper=None if stable else tool)
     applications = []
     while isinstance(execute, partial):
-        applications.append(freeze((execute.args, execute.keywords)))
+        applications.append(_freeze_binding((execute.args, execute.keywords),
+            wrapper=None if stable else tool))
         execute = execute.func
     function = getattr(execute, "__func__", execute)
     receiver = getattr(execute, "__self__", None)
@@ -1047,6 +1048,12 @@ class ToolRegistryMixin:
         # silently ship an honesty-violating tool, so we let it surface.
         enforce_tool_result_contract(feature)
         self.register_dynamic_tools(feature.tool_name, feature.get_tools(), feature=feature)
+
+    def _promote_feature_tools(self, feature) -> None:
+        self._register_explored_feature_tools(feature)
+        batch = self._explored_features.get(feature.tool_name)
+        if isinstance(batch, _OwnerRegistration) and batch.feature is feature:
+            self._pinned_features.add(feature.tool_name)
 
     def _acquire_task_owner_hold(self, binding, *, max_holds: int,
                                  max_held_tools: int) -> _TaskOwnerHold:
