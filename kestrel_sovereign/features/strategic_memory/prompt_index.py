@@ -236,6 +236,15 @@ def decision_index_section(agent: Any) -> RenderedSection:
             getattr(strategic, "_strategy_unsaved_changes", False)
         )
 
+    def source_matches_loaded() -> bool:
+        strategic = agent.get_feature("StrategicMemoryFeature")
+        if not _active(strategic) or not _active(agent.get_feature("SaveFeature")):
+            return True
+        return (
+            isinstance(strategic, StrategicMemoryFeature)
+            and strategic.decision_index_source_matches_loaded()
+        )
+
     return RenderedSection(
         name=DECISION_INDEX_SECTION,
         source=StrategicMemoryFeature.STRATEGY_FILENAME,
@@ -246,7 +255,5 @@ def decision_index_section(agent: Any) -> RenderedSection:
             agent.get_feature("StrategicMemoryFeature"),
             "_strategy_source_target", None,
         ),
-        source_matches_loaded=lambda: agent.get_feature(
-            "StrategicMemoryFeature"
-        ).decision_index_source_matches_loaded(),
+        source_matches_loaded=source_matches_loaded,
     )

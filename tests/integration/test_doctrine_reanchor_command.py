@@ -1411,6 +1411,35 @@ async def test_reanchor_preserves_canonical_soul_position_after_seed_removal(tmp
 
 
 @pytest.mark.asyncio
+async def test_reanchor_refuses_soul_seed_awaiting_promotion(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    source = SimpleNamespace(get_current_agent_resource=AsyncMock(return_value=None))
+    builder = ContextBuilder(storage=source, agent_data_path=str(data_dir))
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Unpromoted seed", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = builder
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root,
+            bootstrap_files=OrderedDict(builder._bootstrap_files),
+        )
+        (data_dir / "SOUL.md").write_text("New disk seed\n" * 3000)
+        builder.reload_bootstrap_files()
+
+        preview = await CommandHandler(agent).handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+
+        assert "SOUL.md seed awaits canonical promotion" in preview
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
 async def test_reanchor_refuses_disk_seed_after_canonical_soul_read_failure(tmp_path):
     root = tmp_path / "checkout"
     _checkout(root)

@@ -528,8 +528,12 @@ class TestRefusedWritesLeaveTheFileUntouched:
 
 class TestFailedWritesLeaveTheOriginalIntact:
     @pytest.mark.asyncio
-    async def test_external_strategy_edit_refuses_cached_decision_index_ratification(self, tmp_path):
-        feature = await _feature(tmp_path, _BRIEF)
+    @pytest.mark.parametrize("had_decisions_at_boot", [False, True])
+    async def test_external_strategy_edit_refuses_cached_decision_index_ratification(
+        self, tmp_path, had_decisions_at_boot,
+    ):
+        brief = _BRIEF if had_decisions_at_boot else dict(_BRIEF, decisions=[])
+        feature = await _feature(tmp_path, brief)
         provider = SimpleNamespace(get_feature=lambda name: (
             feature if name == "StrategicMemoryFeature"
             else SimpleNamespace(enabled=True)
@@ -538,7 +542,7 @@ class TestFailedWritesLeaveTheOriginalIntact:
             agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
             rendered_sections=[decision_index_section(provider)],
         )
-        assert DECISION_INDEX_SECTION in loader.load()
+        assert (DECISION_INDEX_SECTION in loader.load()) is had_decisions_at_boot
         assert feature.decision_index_source_matches_loaded() is True
         _edit_on_disk(tmp_path, lambda data: data["decisions"].append({
             "date": "2026-07-02", "session": "2", "decision": "new external decision",

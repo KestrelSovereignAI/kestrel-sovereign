@@ -376,8 +376,7 @@ async def ratifiable_bootstrap_snapshot(
     if canonical_soul is not None:
         content, source = canonical_soul
         durable_loader.set_effective_file("SOUL.md", content, source=source)
-    for name in first.files:
-        section = loader._sections.get(name)
+    for name, section in loader._sections.items():
         if (
             name not in first.render_failures
             and name not in first.load_failures
@@ -875,6 +874,31 @@ async def require_canonical_soul_for_reanchor(
             f"Canonical SOUL resource could not be read: {exc}"
         ) from exc
     if resource is None or not getattr(resource, "content", None):
+        if loader._agent_data_path is not None:
+            seed = loader._agent_data_path / "SOUL.md"
+            try:
+                raw, opened_identity = _read_doctrine_identity(seed)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise DoctrineBundleError(
+                    f"SOUL.md seed could not be read before promotion: {exc}"
+                ) from exc
+            if _verified_doctrine_target(seed, opened_identity) is None:
+                raise DoctrineBundleError(
+                    "SOUL.md seed source changed before promotion"
+                )
+            try:
+                content = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise DoctrineBundleError(
+                    "SOUL.md seed is not UTF-8 and cannot be promoted"
+                ) from exc
+            if content.strip():
+                raise DoctrineBundleError(
+                    "SOUL.md seed awaits canonical promotion; restart or promote "
+                    "the seed before ratification"
+                )
         return
     expected_source = f"agent-resource:{resource.resource_id}:v{resource.version}"
     actual_source = bootstrap_sources_for_agent(agent, bootstrap_files).get("SOUL.md")

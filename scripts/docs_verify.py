@@ -78,6 +78,7 @@ PATHISH_RE = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.@/-]+\.[A-Za-z0-9]+)(?
 MARKDOWN_LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
 FRONTMATTER_PATH_RE = re.compile(r"^(?:resource|source|generator):\s+(.+)$", re.MULTILINE)
 PR_NUMBER_RE = re.compile(r"#(\d+)|\(#(\d+)\)")
+MERGE_PR_NUMBER_RE = re.compile(r"^Merge pull request #(\d+)\b")
 
 
 @dataclass(frozen=True)
@@ -155,6 +156,9 @@ def repo_path_exists(candidate: str) -> bool:
 
 
 def parse_pr_number(title: str) -> int | None:
+    merge = MERGE_PR_NUMBER_RE.match(title)
+    if merge is not None:
+        return int(merge.group(1))
     matches = PR_NUMBER_RE.findall(title)
     if not matches:
         return None
