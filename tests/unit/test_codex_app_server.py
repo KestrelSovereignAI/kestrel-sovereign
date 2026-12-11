@@ -5,6 +5,7 @@ Pure-logic tests run everywhere; the live test spawns the real
 """
 import json
 import os
+import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -209,34 +210,33 @@ class TestDirectToolCatalog:
             "apply_patch_tool_type": "freeform", "shell_type": "unified_exec",
             "experimental_supported_tools": ["clock"], "supports_search_tool": True,
         }]}
-        binary = tmp_path / "probe"
-        binary.write_text(
-            '#!/bin/sh\n[ "$*" = "debug models" ] || exit 2\n'
-            '[ ! -e "$CODEX_HOME/models_cache.json" ] || exit 3\n'
-            ': > "$CODEX_HOME/models_cache.json"\n'
-            f"printf '%s' '{json.dumps(raw_catalog)}'\n",
-            encoding="utf-8",
-        )
-        binary.chmod(0o755)
-        client = CodexAppServerClient(binary=str(binary), require_chatgpt_account=True)
-        client._codex_home = tmp_path
+        client = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
+        client._runtime_home = tempfile.TemporaryDirectory(dir=tmp_path)
+        client._codex_home = Path(client._runtime_home.name)
         client._initialized = True
         requests = []
+        catalogs = []
         environments = []
 
         async def record_request(method, params, *, timeout):
             requests.append((method, params))
+            if catalog_path := params.get("config", {}).get("model_catalog_json"):
+                catalogs.append(json.loads(Path(catalog_path).read_text(encoding="utf-8")))
             return {"thread": {"id": "thread", "environments": environments}}
 
         monkeypatch.setattr(client, "_request_unguarded", record_request)
         try:
             text_params = {"model": "gpt-6.2-sol"}
             await client.request("thread/start", text_params)
-            assert requests[-1] == ("thread/start", text_params)
-            assert client._direct_tool_catalog is None
+            assert requests[-1] == ("thread/start", {**text_params, "environments": []})
+            assert not catalogs
 
             params = {**text_params, "config": {"features.code_mode_host": False},
                       "dynamicTools": [{"name": "receipt"}]}
+            with pytest.raises(CodexAppServerError, match="usable authenticated Plan model metadata"):
+                await client.request("thread/start", params)
+            assert len(requests) == 1
+            (client._codex_home / "models_cache.json").write_text(json.dumps(raw_catalog), encoding="utf-8")
             await client.request("thread/start", params)
             outgoing = requests[-1][1]
             config = outgoing["config"]
@@ -244,15 +244,20 @@ class TestDirectToolCatalog:
             assert outgoing["environments"] == []
             assert config["features.code_mode_host"] is False
             assert "model_catalog_json" not in params["config"]
-            assert json.loads(catalog_path.read_text(encoding="utf-8")) == {"models": [
+            assert catalogs[-1] == {"models": [
                 {"slug": "gpt-6.2-sol", "tool_mode": "direct", "context_window": 500000,
                  "apply_patch_tool_type": None, "shell_type": "disabled",
                  "experimental_supported_tools": [], "supports_search_tool": False},
             ]}
-            with pytest.raises(CodexAppServerError, match="No authenticated direct-tool metadata"):
+            for _ in range(2):
+                turn = {"threadId": "thread", "cwd": str(tmp_path)}
+                await client.request("turn/start", turn)
+                assert requests[-1] == ("turn/start", {**turn, "environments": []})
+                assert catalog_path.is_file()
+            with pytest.raises(CodexAppServerError, match="No unique authenticated direct-tool metadata"):
                 await client.request("thread/start", {**params, "model": "unknown-model"})
             environments = [{"environmentId": "local"}]
-            with pytest.raises(CodexAppServerError, match="environment-free tool thread"):
+            with pytest.raises(CodexAppServerError, match="environment-free thread"):
                 await client.request("thread/start", params)
         finally:
             await client.aclose()
@@ -1305,9 +1310,7 @@ class TestInvoluntaryExitRecovery:
         }
         assert native_features <= disabled
 
-        managed_config = (
-            runtime_home / ".kestrel" / "codex-home" / "config.toml"
-        ).read_text(encoding="utf-8")
+        managed_config = (c._codex_home / "config.toml").read_text(encoding="utf-8")
         assert 'model = "gpt-5.6-sol"' in managed_config
         assert 'model_reasoning_effort = "high"' in managed_config
         assert "notify" not in managed_config
