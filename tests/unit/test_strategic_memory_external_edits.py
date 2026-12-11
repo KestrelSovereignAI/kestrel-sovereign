@@ -551,6 +551,33 @@ class TestFailedWritesLeaveTheOriginalIntact:
             await ratifiable_bootstrap_snapshot(agent)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("excluded", ["StrategicMemoryFeature", "SaveFeature"])
+    async def test_persisted_feature_exclusion_allows_omitted_index_ratification(
+        self, tmp_path, excluded,
+    ):
+        feature = await _feature(tmp_path, _BRIEF)
+        save = SimpleNamespace(enabled=True)
+
+        async def restart_policy():
+            return {"StrategicMemoryFeature", "SaveFeature"} - {excluded}, set()
+
+        provider = SimpleNamespace(
+            get_feature=lambda name: (
+                feature if name == "StrategicMemoryFeature" else save
+            ),
+            _restart_feature_policy=restart_policy,
+        )
+        (feature if excluded == "StrategicMemoryFeature" else save).enabled = False
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+        assert DECISION_INDEX_SECTION not in loader.load()
+        agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
+
+        assert await ratifiable_bootstrap_snapshot(agent) is not None
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("had_decisions_at_boot", [False, True])
     async def test_external_strategy_edit_refuses_cached_decision_index_ratification(
         self, tmp_path, had_decisions_at_boot,

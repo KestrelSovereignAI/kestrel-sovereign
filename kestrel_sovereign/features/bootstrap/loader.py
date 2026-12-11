@@ -21,7 +21,7 @@ from os.path import realpath
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Sequence
 
 from kestrel_sovereign.execution_custody import is_execution_control_error
 from kestrel_sovereign.source_identity import read_file_identity, verified_source_target
@@ -105,7 +105,7 @@ class RenderedSection:
     source_path: Optional[Callable[[], Optional[str]]] = None
     source_target: Optional[Callable[[], Optional[str]]] = None
     source_matches_loaded: Optional[Callable[[], bool]] = None
-    ratification_ready: Optional[Callable[[], bool]] = None
+    ratification_ready: Optional[Callable[[], Awaitable[bool]]] = None
 
 DEFAULT_MAX_BYTES_PER_FILE = 10_240      # 10 KB
 DEFAULT_MAX_TOTAL_BYTES = 51_200         # 50 KB

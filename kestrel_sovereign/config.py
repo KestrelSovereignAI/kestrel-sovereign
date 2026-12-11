@@ -268,28 +268,36 @@ def load_section(section: str, *, strict: bool = False) -> Dict[str, Any]:
     search_paths.append(_project_root_for_config() / "kestrel.toml")
 
     for config_path in search_paths:
-        if config_path.exists():
+        if strict:
             try:
-                with open(config_path, 'r', encoding='utf-8') as f:
-                    data = toml.load(f)
-                result = data.get(section, {})
-                if section in data and not isinstance(result, dict):
-                    if strict:
-                        raise ValueError(
-                            f"Invalid {section} section in {config_path}: expected a table"
-                        )
-                    # Preserve the caller's existing policy validation. A
-                    # malformed nonempty payments value must not disappear
-                    # into a host-credential fallback.
-                    if result:
-                        return result
-                    continue
+                config_path.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ValueError(f"Cannot inspect {config_path}: {exc}") from exc
+        elif not config_path.exists():
+            continue
+        try:
+            with open(config_path, 'r', encoding='utf-8') as f:
+                data = toml.load(f)
+            result = data.get(section, {})
+            if section in data and not isinstance(result, dict):
+                if strict:
+                    raise ValueError(
+                        f"Invalid {section} section in {config_path}: expected a table"
+                    )
+                # Preserve the caller's existing policy validation. A
+                # malformed nonempty payments value must not disappear
+                # into a host-credential fallback.
                 if result:
                     return result
-            except Exception as e:
-                if strict:
-                    raise ValueError(f"Cannot read {config_path}: {e}") from e
-                logger.warning(f"Error reading {config_path}: {e}")
+                continue
+            if result:
+                return result
+        except Exception as e:
+            if strict:
+                raise ValueError(f"Cannot read {config_path}: {e}") from e
+            logger.warning(f"Error reading {config_path}: {e}")
 
     return {}
 

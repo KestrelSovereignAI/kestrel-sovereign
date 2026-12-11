@@ -245,6 +245,19 @@ def decision_index_section(agent: Any) -> RenderedSection:
             and strategic.decision_index_source_matches_loaded()
         )
 
+    async def ratification_ready() -> bool:
+        policy = getattr(agent, "_restart_feature_policy", None)
+        if policy is None:
+            return all(_active(agent.get_feature(name)) for name in (
+                "StrategicMemoryFeature", "SaveFeature",
+            ))
+        allowed, disabled = await policy()
+        for name in ("StrategicMemoryFeature", "SaveFeature"):
+            expected = (allowed is None or name in allowed) and name not in disabled
+            if _active(agent.get_feature(name)) != expected:
+                return False
+        return True
+
     return RenderedSection(
         name=DECISION_INDEX_SECTION,
         source=StrategicMemoryFeature.STRATEGY_FILENAME,
@@ -256,8 +269,5 @@ def decision_index_section(agent: Any) -> RenderedSection:
             "_strategy_source_target", None,
         ),
         source_matches_loaded=source_matches_loaded,
-        ratification_ready=lambda: (
-            _active(agent.get_feature("StrategicMemoryFeature"))
-            and _active(agent.get_feature("SaveFeature"))
-        ),
+        ratification_ready=ratification_ready,
     )

@@ -1,6 +1,8 @@
 """A Sovereign recovery command ratifies the exact live doctrine bundle."""
 
 from collections import OrderedDict
+from contextlib import asynccontextmanager
+import asyncio
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
@@ -2611,6 +2613,37 @@ async def test_first_anchor_refuses_source_change_between_hash_and_receipt(tmp_p
         assert "doctrine_bundle_hash" not in properties
         assert "doctrine_bundle_files" not in properties
         assert "doctrine_bundle_input_roles" not in properties
+
+
+@pytest.mark.asyncio
+async def test_first_anchor_refuses_checkout_change_while_waiting_for_gate(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    @asynccontextmanager
+    async def shared():
+        entered.set()
+        await release.wait()
+        yield
+
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Racing anchor", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent._get_durable_persistence_gate = lambda: SimpleNamespace(shared=shared)
+        task = asyncio.create_task(anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        ))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        (root / "AGENTS.md").write_text("Changed while the anchor waited\n")
+        release.set()
+
+        with pytest.raises(DoctrineBundleError, match="source changed during first anchor"):
+            await task
+        assert "doctrine_bundle_hash" not in (await storage.get_node(DID)).properties
 
 
 @pytest.mark.asyncio

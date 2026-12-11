@@ -4249,38 +4249,7 @@ class KestrelAgent(
         # enable/disable, which call persist_feature_enablement) land in the
         # follow-up PRs. With no deltas the effective set == the bootstrap
         # allowlist, so behavior is unchanged today.
-        effective_features = await self._effective_allowed_features()
-        # Enforce a spawned child's mandate feature ceiling (#2226) on EVERY
-        # boot path. The AgentManager spawn path threads mandate.features_
-        # allowed into config (#1946), but single-agent server / CLI / direct
-        # KestrelAgent boots do not — so without this a restarted child would
-        # load features beyond its mandate. The ceiling is read from the
-        # durable spawned_by edge and INTERSECTED with any operator allowlist
-        # (never widening it). discover_features always force-loads
-        # MANDATORY_FEATURES regardless, so this can't drop constitution/
-        # security. Fail-closed: a read error propagates (see mandate_reload).
-        if self.did and self.storage is not None:
-            durable_mandate = self._persisted_spawn_mandate
-            mandate_features = (
-                list(durable_mandate.features_allowed)
-                if durable_mandate is not None
-                else None
-            )
-            # A recorded ceiling is always a non-empty list; None/empty means
-            # "no explicit ceiling" (root, legacy, or inherit-from-degenerate-
-            # parent) → load all. See read_spawn_features_allowed.
-            if mandate_features:
-                ceiling = set(mandate_features)
-                effective_features = (
-                    ceiling
-                    if effective_features is None
-                    else set(effective_features) & ceiling
-                )
-        # Disabled deltas must be honored even when there is no bootstrap
-        # allowlist (effective is None → discover_features loads all), so a
-        # runtime feature_remove survives restart for bootstrap-less agents
-        # too. Mandatory features are never in this set.
-        disabled_features = await self._disabled_feature_names()
+        effective_features, disabled_features = await self._restart_feature_policy()
         discovered_features = discover_features(
             self, allowed_features=effective_features
         )
@@ -6608,6 +6577,25 @@ class KestrelAgent(
                 e, reason, failed_stores, failure,
             )
 
+
+    async def _restart_feature_policy(self) -> tuple[Optional[set], set]:
+        """Resolve the durable feature policy for boot and doctrine checks."""
+        effective_features = await self._effective_allowed_features()
+        # A spawned child's durable mandate is a ceiling on every boot path.
+        if self.did and self.storage is not None:
+            durable_mandate = self._persisted_spawn_mandate
+            mandate_features = (
+                list(durable_mandate.features_allowed)
+                if durable_mandate is not None else None
+            )
+            if mandate_features:
+                ceiling = set(mandate_features)
+                effective_features = (
+                    ceiling if effective_features is None
+                    else set(effective_features) & ceiling
+                )
+        # Disabled deltas apply even without an operator allowlist.
+        return effective_features, await self._disabled_feature_names()
 
     async def _effective_allowed_features(self) -> Optional[set]:
         """Bootstrap allowlist unioned with agent-driven enablement deltas.

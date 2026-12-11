@@ -4,6 +4,7 @@ startup reconcile-union (bootstrap config ∪ DB deltas)."""
 from __future__ import annotations
 
 import pytest
+from types import SimpleNamespace
 
 from kestrel_sovereign.a2a.stores.unified.feature_enablement_store import (
     FeatureEnablementStore,
@@ -68,13 +69,34 @@ class _UnionAgent:
     from kestrel_sovereign.kestrel_agent import KestrelAgent as _KA
     _effective_allowed_features = _KA._effective_allowed_features
     _disabled_feature_names = _KA._disabled_feature_names
+    _restart_feature_policy = _KA._restart_feature_policy
 
     def __init__(self, allowed, deltas):
         self._allowed_features = allowed
         self._deltas = deltas
+        self.did = None
+        self.storage = None
 
     async def get_enablement_deltas(self, kind=None):
         return self._deltas
+
+
+@pytest.mark.asyncio
+async def test_restart_policy_applies_persisted_delta_and_mandate_ceiling():
+    agent = _UnionAgent(
+        {"StrategicMemoryFeature", "SaveFeature", "VoiceFeature"},
+        [{"name": "SaveFeature", "state": "disabled"}],
+    )
+    agent.did = "did:test:child"
+    agent.storage = SimpleNamespace()
+    agent._persisted_spawn_mandate = SimpleNamespace(
+        features_allowed=["StrategicMemoryFeature", "SaveFeature"],
+    )
+
+    allowed, disabled = await agent._restart_feature_policy()
+
+    assert allowed == {"StrategicMemoryFeature"}
+    assert disabled == {"SaveFeature"}
 
 
 @pytest.mark.asyncio

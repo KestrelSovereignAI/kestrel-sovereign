@@ -394,7 +394,7 @@ async def ratifiable_bootstrap_snapshot(
             name in first.file_order
             and name in durable_loader.file_order
             and section.ratification_ready is not None
-            and not section.ratification_ready()
+            and not await section.ratification_ready()
         ):
             raise DoctrineBundleError(
                 f"Rendered bootstrap state cannot be verified for restart: {name}; "
@@ -1304,6 +1304,18 @@ async def anchor_doctrine_bundle(
                 raise DoctrineBundleError(
                     "Bootstrap inputs changed during first anchor; retry from current inputs"
                 )
+        fresh_snapshot = compute_doctrine_bundle_for_receipt(
+            project_root=project_root, extra_paths=extra_paths,
+            bootstrap_files=bootstrap_files, anchored_hash=None,
+        )
+        if (
+            fresh_snapshot.hash != snapshot.hash
+            or fresh_snapshot.files != snapshot.files
+            or fresh_snapshot.source_targets != snapshot.source_targets
+        ):
+            raise DoctrineBundleError(
+                "Doctrine source changed during first anchor; retry from current inputs"
+            )
         agent_node.properties[PROP_BUNDLE_HASH] = snapshot.hash
         agent_node.properties[PROP_BUNDLE_FILES] = list(snapshot.files)
         if not hides_persisted_user_content(agent):
