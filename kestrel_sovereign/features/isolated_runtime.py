@@ -15714,6 +15714,12 @@ class ProxyFeature(Feature):
                                     executable: Path) -> bytes | None:
         """Read the installed distribution's launch files without importing plugin code."""
         venv = venv_path.resolve()
+        interpreter_config = (venv / 'pyvenv.cfg').read_text(encoding='utf-8')
+        system_site = [value.strip().lower() for key, _, value in
+                       (line.partition('=') for line in interpreter_config.splitlines())
+                       if key.strip().lower() == 'include-system-site-packages']
+        if system_site != ['false']:
+            return None
         roots = ([venv / 'Lib' / 'site-packages'] if os.name == 'nt'
                  else list(venv.glob('lib/python*/site-packages')))
         if len(roots) != 1:
@@ -15757,7 +15763,9 @@ class ProxyFeature(Feature):
         installed_records = []
         for installed in importlib_metadata.Distribution.discover(path=[str(site_packages)]):
             record = installed.read_text('RECORD')
-            if not record:
+            name = installed.metadata.get('Name')
+            version = installed.metadata.get('Version')
+            if not record or not name or not version:
                 return None
             direct_url = installed.read_text('direct_url.json')
             if direct_url is not None:
@@ -15767,12 +15775,12 @@ class ProxyFeature(Feature):
                 directory = url_metadata.get('dir_info', {})
                 if not isinstance(directory, dict) or directory.get('editable') is True:
                     return None
-            installed_records.append((installed.name, installed.version, hashlib.sha256(record.encode()).hexdigest()))
+            installed_records.append((name, version, hashlib.sha256(record.encode()).hexdigest()))
             files.update(file.locate().resolve() for file in installed.files or () if file.suffix != '.pyc')
         if not all(path.is_relative_to(venv) and path.is_file() for path in files):
             return None
         python = _venv_python(venv)
-        evidence = (target.raw, digest(executable), digest(python), sorted(installed_records),
+        evidence = (target.raw, digest(executable), digest(python), interpreter_config, sorted(installed_records),
                     [(str(path.relative_to(venv)), digest(path)) for path in sorted(files)])
         return hashlib.sha256(json.dumps(evidence).encode()).digest()
 

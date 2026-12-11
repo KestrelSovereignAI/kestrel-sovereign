@@ -1636,7 +1636,7 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
 @pytest.mark.asyncio
 @pytest.mark.parametrize('change', [
     'none', 'namespace', 'source', 'delegate', 'dependency', 'missing',
-    'editable', 'malformed', 'reclaim', 'reclaim-changed',
+    'editable', 'malformed', 'metadata-missing', 'system-site', 'reclaim', 'reclaim-changed',
 ])
 async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_path, change):
     from kestrel_sdk.resources import ResourceConflict
@@ -1657,6 +1657,7 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
         if not exists:
             python.write_text('isolated interpreter')
             python.chmod(0o700)
+            (venv / 'pyvenv.cfg').write_text('include-system-site-packages = false\n')
             if os.name == 'nt':
                 site_packages = venv / 'Lib' / 'site-packages'
             else:
@@ -1681,6 +1682,8 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
                     '{"url":"file:///editable", "dir_info":{"editable":true}}')
             elif change == 'malformed':
                 (dependency / 'RECORD').write_bytes(b'\xff')
+            elif change == 'metadata-missing':
+                (dependency / 'METADATA').write_text('Version: 0.1.0\n')
             metadata = site_packages / 'test_pkg-0.1.0.dist-info'
             metadata.mkdir()
             (metadata / 'METADATA').write_text('Name: test-pkg\nVersion: 0.1.0\n')
@@ -1718,6 +1721,8 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
             source.with_name('handler.py').write_text('def main():\n    return 300\n')
         elif change == 'dependency':
             source.parent.parent.joinpath('test_dependency.py').write_text('VALUE = 2\n')
+        elif change == 'system-site':
+            (feature._venv_path / 'pyvenv.cfg').write_text('include-system-site-packages = true\n')
         elif change == 'missing':
             source.unlink()
         await feature._wake_idle_runtime()
