@@ -481,8 +481,8 @@ class BootstrapLoader:
         """Whether the configured bootstrap-file query completed successfully."""
         return self._db_config_loaded
 
-    async def durable_file_order(self) -> Optional[List[str]]:
-        """Rebuild the order a new loader would obtain from durable config."""
+    async def loaded_from_durable_config(self) -> Optional["BootstrapLoader"]:
+        """Rebuild and load the bootstrap context a new process would see."""
         restarted = BootstrapLoader(
             agent_data_path=str(self._agent_data_path) if self._agent_data_path else None,
             extra_paths=[str(path) for path in self._extra_paths],
@@ -495,7 +495,10 @@ class BootstrapLoader:
             rendered_sections=tuple(self._sections.values()),
         )
         await restarted.load_db_config()
-        return restarted.file_order if restarted.db_config_loaded else None
+        if not restarted.db_config_loaded:
+            return None
+        restarted.load()
+        return restarted
 
     @property
     def render_failures(self) -> set[str]:

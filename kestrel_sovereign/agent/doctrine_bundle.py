@@ -59,6 +59,7 @@ import logging
 from collections import OrderedDict
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import replace
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -292,6 +293,13 @@ def bootstrap_sources_for_agent(
 ) -> dict[str, str]:
     """Describe where each effective cached bootstrap input came from."""
     loader = _runtime_bootstrap_loader(agent)
+    return _bootstrap_sources_for_loader(loader, bootstrap_files)
+
+
+def _bootstrap_sources_for_loader(
+    loader: Any, bootstrap_files: OrderedDict[str, str],
+) -> dict[str, str]:
+    """Describe the source paths and targets captured by a loader."""
     resolved = loader._resolved_paths if loader is not None else {}
     targets = loader._resolved_targets if loader is not None else {}
     sources: dict[str, str] = {}
@@ -315,6 +323,7 @@ class RatifiableBootstrapSnapshot:
     config_loaded: bool
     canonical_soul_read_failed: bool
     file_order: List[str]
+    durable_file_order: Optional[List[str]] = None
 
 
 def _bootstrap_snapshot_now(agent: Any) -> RatifiableBootstrapSnapshot:
@@ -348,15 +357,15 @@ async def ratifiable_bootstrap_snapshot(
     )
 
     try:
-        durable_order = await loader.durable_file_order()
+        durable_loader = await loader.loaded_from_durable_config()
     except FeatureContributionRuntimeError as exc:
         raise DoctrineBundleError(
             f"Durable bootstrap configuration is invalid: {exc}"
         ) from exc
-    if durable_order is None:
+    if durable_loader is None:
         raise DoctrineBundleError("Durable bootstrap configuration could not be read")
     first = _bootstrap_snapshot_now(agent)
-    if first.file_order != durable_order and not (
+    if first.file_order != durable_loader.file_order and not (
         first.rejected_names or first.load_failures or first.render_failures
     ):
         raise DoctrineBundleError(
@@ -364,11 +373,25 @@ async def ratifiable_bootstrap_snapshot(
             "persist or undo the bootstrap change before ratification"
         )
     await require_canonical_soul_for_reanchor(agent, first.files)
+    durable_files = OrderedDict(durable_loader.load())
+    durable_sources = _bootstrap_sources_for_loader(durable_loader, durable_files)
+    live_files = first.files.copy()
+    live_sources = first.sources.copy()
+    if live_sources.get("SOUL.md", "").startswith("agent-resource:"):
+        live_files.pop("SOUL.md", None)
+        live_sources.pop("SOUL.md", None)
+        durable_files.pop("SOUL.md", None)
+        durable_sources.pop("SOUL.md", None)
+    if live_files != durable_files or live_sources != durable_sources:
+        raise DoctrineBundleError(
+            "Loaded bootstrap inputs differ from a fresh durable load; "
+            "reload or repair the bootstrap sources before ratification"
+        )
     if first != _bootstrap_snapshot_now(agent):
         raise DoctrineBundleError(
             "Bootstrap inputs changed while preparing ratification; request a fresh preview"
         )
-    return first
+    return replace(first, durable_file_order=durable_loader.file_order)
 
 
 def ratification_loader_kwargs(
@@ -383,6 +406,7 @@ def ratification_loader_kwargs(
             "failed_bootstrap_names": failed_bootstrap_names_for_reanchor(agent),
             "bootstrap_config_loaded": bootstrap_config_loaded_for_reanchor(agent),
             "canonical_soul_read_failed": canonical_soul_read_failed_for_reanchor(agent),
+            "durably_configured_bootstrap_names": None,
         }
     return {
         "intentionally_omitted_bootstrap_names": snapshot.intentional_omissions,
@@ -391,6 +415,7 @@ def ratification_loader_kwargs(
         "failed_bootstrap_names": snapshot.load_failures,
         "bootstrap_config_loaded": snapshot.config_loaded,
         "canonical_soul_read_failed": snapshot.canonical_soul_read_failed,
+        "durably_configured_bootstrap_names": set(snapshot.durable_file_order or []),
     }
 
 
@@ -421,6 +446,7 @@ def compute_ratifiable_doctrine_bundle(
     failed_bootstrap_names: Optional[set[str]] = None,
     bootstrap_config_loaded: bool = True,
     canonical_soul_read_failed: bool = False,
+    durably_configured_bootstrap_names: Optional[set[str]] = None,
 ) -> DoctrineBundleSnapshot:
     """Measure a candidate only when all required inputs can enter prompts.
 
@@ -642,6 +668,12 @@ def compute_ratifiable_doctrine_bundle(
         name for name in prior_bootstrap
         if name not in loaded_bootstrap
         and name not in (intentionally_omitted_bootstrap_names or set())
+        and (
+            durably_configured_bootstrap_names is None
+            or name in durably_configured_bootstrap_names
+            or name in (rejected_bootstrap_names or set())
+            or name in (failed_bootstrap_names or set())
+        )
     ]
     if missing_bootstrap:
         raise DoctrineBundleError(

@@ -1060,6 +1060,144 @@ async def test_writer_refuses_bootstrap_reload_after_identity_read(tmp_path, mon
 
 
 @pytest.mark.asyncio
+async def test_reanchor_refuses_cached_file_deleted_after_preview(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    tools = data_dir / "TOOLS.md"
+    tools.write_text("Original tools\n")
+    loader = BootstrapLoader(agent_data_path=str(data_dir), file_order=["TOOLS.md"])
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Cached bootstrap", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.context_builder = _LoaderBuilder(loader)
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(loader.load()),
+        )
+        (root / "AGENTS.md").write_text("Updated guidance\n")
+        handler = CommandHandler(agent)
+        preview = await handler.handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        candidate = preview.split("Literal candidate from this agent's loaded inputs: ", 1)[1].splitlines()[0]
+        token = preview.split("Source confirmation token: ", 1)[1].splitlines()[0]
+        tools.unlink()
+
+        refused = await handler.handle(
+            f"!reanchor-doctrine {candidate} {token}",
+            caller=CallerContext.sovereign(),
+        )
+
+        assert "Loaded bootstrap inputs differ from a fresh durable load" in refused
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
+
+
+@pytest.mark.asyncio
+async def test_reanchor_allows_persisted_custom_bootstrap_removal(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    (data_dir / "NOTES.md").write_text("Old operator notes\n")
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Removed bootstrap", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        builder = ContextBuilder(
+            storage=storage, agent_data_path=str(data_dir),
+            db=storage.db, agent_id=DID,
+        )
+        await builder.load_bootstrap_db_config()
+        agent.context_builder = builder
+        added = await BootstrapFeature(agent).bootstrap_add("NOTES.md")
+        assert added.data["db_persisted"] is True
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root,
+            bootstrap_files=OrderedDict(builder._bootstrap_files),
+        )
+        removed = await BootstrapFeature(agent).bootstrap_remove("NOTES.md")
+        assert "Removed 'NOTES.md'" in removed.confirmation
+        durable_loader = await builder._bootstrap_loader.loaded_from_durable_config()
+        assert durable_loader is not None
+        assert "NOTES.md" not in durable_loader.file_order
+        handler = CommandHandler(agent)
+        preview = await handler.handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        candidate = preview.split("Literal candidate from this agent's loaded inputs: ", 1)[1].splitlines()[0]
+        token = preview.split("Source confirmation token: ", 1)[1].splitlines()[0]
+
+        result = await handler.handle(
+            f"!reanchor-doctrine {candidate} {token}",
+            caller=CallerContext.sovereign(),
+        )
+
+        assert "Doctrine bundle re-anchored" in result
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] != before.hash
+        restarted = ContextBuilder(
+            storage=storage, agent_data_path=str(data_dir),
+            db=storage.db, agent_id=DID,
+        )
+        await restarted.load_bootstrap_db_config()
+        assert "NOTES.md" not in restarted._bootstrap_files
+        await verify_doctrine_bundle(
+            agent, project_root=root,
+            bootstrap_files=OrderedDict(restarted._bootstrap_files),
+        )
+
+
+@pytest.mark.asyncio
+async def test_reanchor_migrates_legacy_raw_strategy_to_rendered_index(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data_dir = tmp_path / "agent-data"
+    data_dir.mkdir()
+    (data_dir / "STRATEGY.yaml").write_text("decisions: []\n")
+    legacy = OrderedDict([("STRATEGY.yaml", "decisions: []\n")])
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Legacy strategy", properties={},
+        ))
+        agent = _agent(storage, root, legacy)
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=legacy,
+        )
+        section = RenderedSection(
+            name="STRATEGY_DECISION_INDEX", source="STRATEGY.yaml",
+            render=lambda _room: "Current decision index\n",
+        )
+        loader = BootstrapLoader(
+            agent_data_path=str(data_dir), rendered_sections=[section],
+        )
+        agent.context_builder = _LoaderBuilder(loader)
+        handler = CommandHandler(agent)
+        preview = await handler.handle(
+            "!reanchor-doctrine", caller=CallerContext.sovereign(),
+        )
+        candidate = preview.split("Literal candidate from this agent's loaded inputs: ", 1)[1].splitlines()[0]
+        token = preview.split("Source confirmation token: ", 1)[1].splitlines()[0]
+
+        result = await handler.handle(
+            f"!reanchor-doctrine {candidate} {token}",
+            caller=CallerContext.sovereign(),
+        )
+
+        assert "Doctrine bundle re-anchored" in result
+        assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] != before.hash
+        restarted = BootstrapLoader(
+            agent_data_path=str(data_dir), rendered_sections=[section],
+        )
+        await verify_doctrine_bundle(
+            agent, project_root=root,
+            bootstrap_files=OrderedDict(restarted.load()),
+        )
+
+
+@pytest.mark.asyncio
 async def test_reanchor_refuses_new_configured_bootstrap_that_failed_to_load(tmp_path):
     root = tmp_path / "checkout"
     _checkout(root)

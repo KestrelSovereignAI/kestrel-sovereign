@@ -638,14 +638,18 @@ Then, for each agent in a multi-agent home:
    `!reanchor-doctrine <64-character candidate hash> <source confirmation token>`
    through the same Sovereign-authenticated route. If paths change after the
    preview, request a fresh token. A missing or unreadable checkout
-   doctrine file, a missing previously anchored extra or bootstrap input,
+   doctrine file, a missing previously anchored extra or still-configured
+   bootstrap input,
    failed bootstrap configuration or canonical SOUL loading, invalid UTF-8,
-   a bootstrap order change that was not persisted for restart,
+   a bootstrap order change that was not persisted for restart, or cached
+   bootstrap text that differs from a fresh durable load,
    a navigation page
    in the archived Constitution slot, a missing existing anchor or its prior
    contributing-file list, a different
    hash, or a failed compare-and-swap refuses the write. Repair a failed
-   bootstrap load and reload it before requesting a new candidate.
+   bootstrap load and reload it before requesting a new candidate. A custom
+   bootstrap input intentionally removed from persistent configuration may
+   leave the receipt after its absence is confirmed by a fresh load.
    Two contributing doctrine files with the same prompt-injection basename
    also refuse ratification; rename or remove the conflicting extra. A moved
    extra or bootstrap input with the same basename and bytes can keep the
