@@ -203,27 +203,57 @@ class TestFeatureInventory:
 
 class TestDirectToolCatalog:
     @pytest.mark.asyncio
-    async def test_known_model_uses_direct_tool_mode_and_preserves_metadata(self, tmp_path):
+    async def test_tool_thread_uses_fresh_direct_metadata_and_disables_environments(self, tmp_path, monkeypatch):
+        raw_catalog = {"models": [{
+            "slug": "gpt-6.2-sol", "tool_mode": "code_mode_only", "context_window": 500000,
+            "apply_patch_tool_type": "freeform", "shell_type": "unified_exec",
+            "experimental_supported_tools": ["clock"], "supports_search_tool": True,
+        }]}
         binary = tmp_path / "probe"
         binary.write_text(
-            '#!/bin/sh\n[ "$*" = "debug models --bundled" ] || exit 2\n'
-            "printf '%s' '{\"models\":[{\"slug\":\"gpt-6.2-sol\",\"tool_mode\":\"code_mode_only\",\"context_window\":500000}]}'\n",
+            '#!/bin/sh\n[ "$*" = "debug models" ] || exit 2\n'
+            '[ ! -e "$CODEX_HOME/models_cache.json" ] || exit 3\n'
+            ': > "$CODEX_HOME/models_cache.json"\n'
+            f"printf '%s' '{json.dumps(raw_catalog)}'\n",
             encoding="utf-8",
         )
         binary.chmod(0o755)
         client = CodexAppServerClient(binary=str(binary), require_chatgpt_account=True)
-        await client._prepare_direct_tool_catalog()
+        client._codex_home = tmp_path
+        client._initialized = True
+        requests = []
+        environments = []
+
+        async def record_request(method, params, *, timeout):
+            requests.append((method, params))
+            return {"thread": {"id": "thread", "environments": environments}}
+
+        monkeypatch.setattr(client, "_request_unguarded", record_request)
         try:
-            params = {"model": "gpt-6.2-sol", "config": {"features.code_mode_host": False}}
-            config = client._with_direct_tool_catalog(params)["config"]
+            text_params = {"model": "gpt-6.2-sol"}
+            await client.request("thread/start", text_params)
+            assert requests[-1] == ("thread/start", text_params)
+            assert client._direct_tool_catalog is None
+
+            params = {**text_params, "config": {"features.code_mode_host": False},
+                      "dynamicTools": [{"name": "receipt"}]}
+            await client.request("thread/start", params)
+            outgoing = requests[-1][1]
+            config = outgoing["config"]
             catalog_path = Path(config["model_catalog_json"])
+            assert outgoing["environments"] == []
             assert config["features.code_mode_host"] is False
             assert "model_catalog_json" not in params["config"]
             assert json.loads(catalog_path.read_text(encoding="utf-8")) == {"models": [
-                {"slug": "gpt-6.2-sol", "tool_mode": "direct", "context_window": 500000},
+                {"slug": "gpt-6.2-sol", "tool_mode": "direct", "context_window": 500000,
+                 "apply_patch_tool_type": None, "shell_type": "disabled",
+                 "experimental_supported_tools": [], "supports_search_tool": False},
             ]}
-            with pytest.raises(CodexAppServerError, match="No direct-tool metadata"):
-                client._with_direct_tool_catalog({"model": "unbundled-model"})
+            with pytest.raises(CodexAppServerError, match="No authenticated direct-tool metadata"):
+                await client.request("thread/start", {**params, "model": "unknown-model"})
+            environments = [{"environmentId": "local"}]
+            with pytest.raises(CodexAppServerError, match="environment-free tool thread"):
+                await client.request("thread/start", params)
         finally:
             await client.aclose()
         assert not catalog_path.exists()

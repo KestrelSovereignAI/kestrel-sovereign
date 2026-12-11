@@ -96,7 +96,7 @@ CODEX_APP_SERVER_READ_CHUNK_BYTES = 64 * 1024
 # An explicit override wins; otherwise use the binary embedded in ChatGPT.app.
 _CODEX_BIN_ENV = "KESTREL_CODEX_APP_SERVER_BIN"
 _FEATURE_PROBE_OUTPUT_LIMIT = 1024 * 1024
-_BUNDLED_MODELS_PROBE_OUTPUT_LIMIT = 4 * 1024 * 1024
+_MODEL_CATALOG_PROBE_OUTPUT_LIMIT = 4 * 1024 * 1024
 _FEATURE_PROBE_TIMEOUT_SECONDS = 20
 _MAX_DORMANT_PROTOCOL_REFUSALS = 128
 _CODEX_BUNDLE_PATH = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
@@ -573,9 +573,6 @@ class CodexAppServerClient:
         self._disabled_active_features = tuple(
             name for name in disabled_features if feature_names[name] != "removed"
         )
-        if self._require_chatgpt_account:
-            self._release_direct_tool_catalog()
-            await self._prepare_direct_tool_catalog()
         # This fixed block is redundant with the process flags and the
         # per-thread config. The three layers deliberately fail closed if a
         # future refactor drops one. Web search is provider-native network IO.
@@ -687,17 +684,23 @@ class CodexAppServerClient:
 
     async def _run_probe_in_home(
         self, arguments: tuple[str, ...], output_limit: int, probe_home: str,
+        *, chatgpt_only: bool = False,
     ) -> bytes:
         loop = asyncio.get_running_loop()
         command = "codex " + " ".join(arguments)
         probe = _CodexOfflineProbe(loop, command, output_limit)
+        environment = {**os.environ, "CODEX_HOME": probe_home}
+        if chatgpt_only:
+            environment.pop("OPENAI_API_KEY", None)
+            environment.pop("CODEX_API_KEY", None)
         try:
             transport, _ = await loop.subprocess_exec(
                 lambda: probe, self._binary, *arguments,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env={**os.environ, "CODEX_HOME": probe_home},
+                env=environment,
+                cwd=probe_home,
             )
             try:
                 async with asyncio.timeout(_FEATURE_PROBE_TIMEOUT_SECONDS):
@@ -719,25 +722,41 @@ class CodexAppServerClient:
         return bytes(probe.output[1])
 
     async def _prepare_direct_tool_catalog(self) -> None:
-        raw = await self._run_offline_probe(
-            ("debug", "models", "--bundled"), _BUNDLED_MODELS_PROBE_OUTPUT_LIMIT,
-        )
+        # `debug models` refreshes only when uncached. Use the authenticated
+        # server's credential sources in an otherwise empty Codex home so a
+        # stale or bundled catalog cannot replace current provider metadata.
+        assert self._codex_home is not None
+        with tempfile.TemporaryDirectory(prefix="kestrel-codex-model-probe-") as probe_home:
+            probe_dir = Path(probe_home)
+            for name in ("auth.json", "installation_id"):
+                source = self._codex_home / name
+                if source.exists():
+                    (probe_dir / name).symlink_to(source.resolve())
+            raw = await self._run_probe_in_home(
+                ("debug", "models"), _MODEL_CATALOG_PROBE_OUTPUT_LIMIT, probe_home,
+                chatgpt_only=True,
+            )
+            if not (probe_dir / "models_cache.json").is_file():
+                raise CodexAppServerTransportError("Codex did not refresh the authenticated model catalog")
         try:
             catalog = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise CodexAppServerError("Codex bundled model catalog was not valid JSON") from exc
+            raise CodexAppServerError("Codex model catalog was not valid JSON") from exc
         models = catalog.get("models") if isinstance(catalog, dict) else None
         if not isinstance(models, list) or not models:
-            raise CodexAppServerError("Codex bundled model catalog contains no models")
+            raise CodexAppServerError("Codex model catalog contains no models")
         slugs: set[str] = set()
         for model in models:
             slug = model.get("slug") if isinstance(model, dict) else None
             if not isinstance(slug, str) or not slug or slug in slugs:
-                raise CodexAppServerError("Codex bundled model catalog contains an invalid or duplicate slug")
+                raise CodexAppServerError("Codex model catalog contains an invalid or duplicate slug")
             slugs.add(slug)
-            # Bundled model metadata takes precedence over Code Mode feature
-            # flags. Direct mode delivers callbacks without the native JS host.
-            model["tool_mode"] = "direct"
+            # Codex also registers native tools from the model descriptor.
+            # Keep direct callbacks and remove each native capability in that descriptor.
+            model.update(
+                tool_mode="direct", shell_type="disabled", apply_patch_tool_type=None,
+                experimental_supported_tools=[], supports_search_tool=False,
+            )
         directory = tempfile.TemporaryDirectory(prefix="kestrel-codex-tool-catalog-")
         try:
             (Path(directory.name) / "models.json").write_text(json.dumps(catalog), encoding="utf-8")
@@ -750,22 +769,25 @@ class CodexAppServerClient:
         if self._direct_tool_catalog is not None:
             directory, _ = self._direct_tool_catalog
             self._direct_tool_catalog = None
-            directory.cleanup()
+            try:
+                directory.cleanup()
+            except OSError:
+                logger.warning("Could not remove the Codex direct-tool catalog", exc_info=True)
 
     def _with_direct_tool_catalog(self, params: dict) -> dict:
         catalog = self._direct_tool_catalog
         model = params.get("model")
         if catalog is None or not isinstance(model, str) or model not in catalog[1]:
             raise CodexAppServerError(
-                "No direct-tool metadata for the selected live openai:plan model in the "
-                "installed Codex binary. Choose a bundled model or update Codex."
+                "No authenticated direct-tool metadata for the selected live openai:plan model. "
+                "Choose an available model or reconnect the Plan route."
             )
         directory, _ = catalog
         config = {
             **params.get("config", {}),
             "model_catalog_json": str(Path(directory.name) / "models.json"),
         }
-        return {**params, "config": config}
+        return {**params, "config": config, "environments": []}
 
     async def _handshake(
         self,
@@ -1417,6 +1439,7 @@ class CodexAppServerClient:
             self._initialized = False
             self._proc = None
             self._retiring = False
+            self._release_direct_tool_catalog()
             if request_error is not None:
                 raise request_error
 
@@ -1926,9 +1949,24 @@ class CodexAppServerClient:
             await self.ensure_started()
         if self._closed_error and method != "initialize":
             raise self._closed_error
-        if method == "thread/start" and self._require_chatgpt_account and params and params.get("dynamicTools"):
+        if method != "thread/start" or not self._require_chatgpt_account or not params or not params.get("dynamicTools"):
+            return await self._request_unguarded(method, params, timeout=timeout)
+        async with self._start_lock:
+            self._require_connection_open()
+            if self._direct_tool_catalog is None:
+                await self._prepare_direct_tool_catalog()
+            if not self._initialized:
+                self._release_direct_tool_catalog()
+                raise CodexAppServerConnectionClosed("Codex exited during direct-tool catalog preparation")
+            self._require_connection_open()
             params = self._with_direct_tool_catalog(params)
-        return await self._request_unguarded(method, params, timeout=timeout)
+        result = await self._request_unguarded(method, params, timeout=timeout)
+        thread = result.get("thread") if isinstance(result, dict) else None
+        if not isinstance(thread, dict) or thread.get("environments") != []:
+            if isinstance(thread, dict) and isinstance(thread.get("id"), str):
+                self._release_thread_start(thread["id"])
+            raise CodexAppServerError("Codex did not confirm an environment-free tool thread")
+        return result
 
     async def _request_unguarded(
         self,

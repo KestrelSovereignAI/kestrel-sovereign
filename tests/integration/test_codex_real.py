@@ -275,8 +275,7 @@ async def test_tool_call_round_trip_real(tmp_path, monkeypatch):
         f"\ntool round-trip: calls={seen_calls} content={resp.content!r}",
         file=sys.stderr,
     )
-    assert seen_calls, "the model never invoked the dynamic tool"
-    assert seen_calls[0][0] == "get_secret_word"
+    assert seen_calls == [("get_secret_word", {})]
     assert receipt in (resp.content or "")
 
 
