@@ -7352,6 +7352,26 @@ class KestrelAgent(
             raise
         return True
 
+    @contextlib.contextmanager
+    def _publishing_feature_tools(self, feature):
+        """Keep the feature's registrations pending until its runtime wiring commits."""
+        feature._kestrel_activation_pending = True
+        feature._kestrel_activation_token = object()
+        activating = self.__dict__.setdefault('_activating_tool_features', {})
+        name = feature.name
+        activating[name] = feature
+        committed = False
+        try:
+            yield
+            committed = True
+        finally:
+            if committed:
+                feature._kestrel_activation_pending = False
+            else:
+                feature._kestrel_activation_token = object()
+            if activating.get(name) is feature:
+                del activating[name]
+
     async def _register_feature(
         self,
         feature: Feature,
@@ -7359,6 +7379,11 @@ class KestrelAgent(
         prepared_contributions=None,
     ):
         """Register a feature with A2A TaskManager for unified command routing."""
+        with self._publishing_feature_tools(feature):
+            await self._register_initial_feature_runtime(feature,
+                prepared_contributions=prepared_contributions)
+
+    async def _register_initial_feature_runtime(self, feature: Feature, *, prepared_contributions):
         from kestrel_sovereign.multi_agent.config import MANDATORY_FEATURES
 
         feature_class_name = type(feature).__name__
@@ -7606,8 +7631,15 @@ class KestrelAgent(
         :meth:`_register_feature` (which additionally handles first-load
         discovery and the mandatory-feature readiness contract).
         """
-        feature._kestrel_activation_pending = True
-        feature._kestrel_activation_token = object()
+        with self._publishing_feature_tools(feature):
+            await self._wire_reactivated_feature_runtime(feature,
+                prepared_contributions=prepared_contributions, allow_new_web_routes=allow_new_web_routes)
+        if notify_ready:
+            await self._notify_feature_runtime_ready(feature)
+
+    async def _wire_reactivated_feature_runtime(
+        self, feature: "Feature", *, prepared_contributions, allow_new_web_routes: bool,
+    ) -> None:
         require_feature_lifecycle_integrity(self)
         if prepared_contributions is None:
             try:
@@ -7622,8 +7654,6 @@ class KestrelAgent(
                     )
                 raise
         self._hold_feature(feature)
-        activating_tool_features = self.__dict__.setdefault('_activating_tool_features', {})
-        activating_tool_features[feature.name] = feature
         try:
             # An isolated re-enable starts from a terminal proxy with no live
             # ingress. Persist its declared config first so initialize forwards
@@ -7668,9 +7698,6 @@ class KestrelAgent(
             feature.enabled = True
             bump_registry_generation(self)
             self._cached_features_prompt = self._build_features_prompt_section()
-            # Every fallible commit step has completed. New tool selections
-            # can now use this activation's permissions and hooks.
-            feature._kestrel_activation_pending = False
         except (Exception, asyncio.CancelledError, BaseExceptionGroup) as activation_error:
             # Revoke every capture made during a commit that did not finish.
             feature._kestrel_activation_pending = True
@@ -7725,12 +7752,6 @@ class KestrelAgent(
                 # Retain withdrawal without exposing third-party cleanup text.
                 raise execution_observation_error(activation_error, *withdrawals) from None
             raise
-        finally:
-            if activating_tool_features.get(feature.name) is feature:
-                activating_tool_features.pop(feature.name)
-
-        if notify_ready:
-            await self._notify_feature_runtime_ready(feature)
 
     async def _notify_feature_runtime_ready(self, feature: "Feature") -> None:
         """Notify one already-committed runtime feature that the agent is ready.

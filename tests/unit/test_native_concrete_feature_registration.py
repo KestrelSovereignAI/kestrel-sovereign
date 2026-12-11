@@ -17,7 +17,7 @@ from tests.utils.native_tool_effects import drive_native
 pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(30)]
 
 
-@pytest_asyncio.fixture(params=[(Feature, 'decorated'), (Feature, 'plain'), (SDKFeature, 'decorated'), (SDKFeature, 'plain'), (Feature, 'partial')], ids=['core-decorated', 'core-plain', 'sdk-decorated', 'sdk-plain', 'core-partial'])
+@pytest_asyncio.fixture(params=[(Feature, 'decorated'), (Feature, 'plain'), (SDKFeature, 'decorated'), (SDKFeature, 'plain'), (Feature, 'partial'), (Feature, 'metadata')], ids=['core-decorated', 'core-plain', 'sdk-decorated', 'sdk-plain', 'core-partial', 'core-metadata'])
 async def concrete_feature(native_tool_effect_agent, tmp_path, request):
     host = await native_tool_effect_agent(did='did:test:concrete-original')
     foreign = await native_tool_effect_agent(did=host.did)
@@ -57,7 +57,10 @@ async def concrete_feature(native_tool_effect_agent, tmp_path, request):
                 schema = ToolSchema(name, 'Use the original feature host', ToolCategory.UTILITY)
                 async def execute(self):
                     return await original_feature.concrete_effect()
-            return [PlainTool()]
+            wrapper = PlainTool()
+            if tool_style == 'metadata':
+                wrapper.metadata = {'values': [1, 'two']}
+            return [wrapper]
 
     feature = ConcreteFeature(host)
     host.features[feature.name] = feature
@@ -131,6 +134,34 @@ async def test_named_call_accepts_a_fresh_wrapper_for_the_same_skill(concrete_fe
         result = await drive_native(p.host, operation)
     assert result['success'] is True
     assert p.host.native_effect_target.read_text() == 'concrete feature effect'
+
+
+async def test_a2a_default_handler_executes_the_tool_selected_for_approval(concrete_feature, monkeypatch):
+    from kestrel_sovereign.a2a.scope import NativeRecipientScope
+    from tests.utils.native_a2a import manager_for
+
+    p = concrete_feature
+    if not isinstance(p.feature, Feature):
+        pytest.skip('This lane exercises the host Feature implementation')
+    manager = manager_for(p.host.tool_effect_store.backend,
+        NativeRecipientScope(p.host.did), owns_backend=False)
+    await manager.initialize()
+    manager.register_provider(p.feature.name, p.feature.get_agent_skills(), p.feature)
+    lookups = []
+    get_tool = p.feature._get_tool_by_name
+
+    def select_skill(name):
+        lookups.append(name)
+        return get_tool(name)
+
+    monkeypatch.setattr(p.feature, '_get_tool_by_name', select_skill)
+    try:
+        with caller_context_scope(CallerContext.sovereign()):
+            await drive_native(p.host, lambda: manager.execute_skill(p.feature.name, p.binding.name, {}))
+        assert lookups == [p.binding.name]
+        assert p.host.native_effect_target.read_text() == 'concrete feature effect'
+    finally:
+        await manager.close()
 
 
 @pytest.mark.parametrize('lane', ['chat', 'subagent', 'a2a', 'a2a-async'])

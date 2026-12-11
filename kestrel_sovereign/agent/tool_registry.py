@@ -163,17 +163,69 @@ def _same_tool_implementation(original, tool):
                 for (args, kwargs), (other_args, other_kwargs) in zip(applications, current_apps)))
 
 
-def _wrapper_instance_bindings(tool):
-    """Keep the fields a recreated plain wrapper can access through self."""
-    bindings = dict(getattr(tool, "__dict__", {}))
+@dataclass(eq=False, frozen=True, repr=False)
+class _BindingReference:
+    value: object
+
+    def __eq__(self, other):
+        return isinstance(other, _BindingReference) and self.value is other.value
+
+
+def _freeze_binding(value, ancestors=frozenset()):
+    """Retain opaque targets by identity and copy ordinary metadata by value."""
+    kind = type(value)
+    if kind in (str, bytes, bool, int, float, type(None)):
+        return kind, value
+    if isinstance(value, MethodType):
+        return MethodType, _BindingReference(value.__func__), _BindingReference(value.__self__)
+    if isinstance(value, ToolSchema):
+        return _freeze_binding(value.to_openai_format(), ancestors)
+    if id(value) in ancestors:
+        return _BindingReference(value)
+    if kind is dict and all(type(key) is str for key in value):
+        seen = ancestors | {id(value)}
+        return dict, {key: _freeze_binding(item, seen) for key, item in value.items()}
+    if kind in (list, tuple):
+        seen = ancestors | {id(value)}
+        return kind, tuple(_freeze_binding(item, seen) for item in value)
+    return _BindingReference(value)
+
+
+def _wrapper_bindings(tool):
+    """Capture bound class and instance values of a recreated plain wrapper."""
+    bindings = {name: _freeze_binding(value) for name, value in getattr(tool, "__dict__", {}).items()}
+
+    def method_binding(method, cls, name):
+        if isinstance(method, FunctionType) and method.__qualname__ == f"{cls.__qualname__}.{name}":
+            captures = tuple(cell.cell_contents for cell in method.__closure__ or ())
+            captures = tuple(cls.__qualname__ if value is cls else value for value in captures)
+            return _freeze_binding((method.__code__, captures, method.__defaults__, method.__kwdefaults__))
+        return _freeze_binding(method)
+
     for depth, cls in enumerate(type(tool).__mro__):
-        for name, slot in vars(cls).items():
-            if isinstance(slot, MemberDescriptorType):
+        for name, member in vars(cls).items():
+            if name.startswith("__") or name == "execute":
+                continue
+            if isinstance(member, MemberDescriptorType):
                 try:
-                    bindings[depth, name] = slot.__get__(tool, type(tool))
+                    bindings[depth, name] = _freeze_binding(member.__get__(tool, type(tool)))
                 except AttributeError:
                     continue
+            elif isinstance(member, (staticmethod, classmethod)):
+                bindings[depth, name] = type(member), method_binding(member.__func__, cls, name)
+            elif isinstance(member, property):
+                bindings[depth, name] = property, tuple(method_binding(method, cls, name)
+                    for method in (member.fget, member.fset, member.fdel))
+            else:
+                bindings[depth, name] = method_binding(member, cls, name)
     return bindings
+
+
+def _tool_argument_contract(tool):
+    schema = getattr(tool, "schema", None)
+    input_schema = getattr(tool, "input_schema", None)
+    return (_freeze_binding(schema) if isinstance(schema, ToolSchema) else None,
+            _freeze_binding(input_schema) if isinstance(input_schema, dict) else None)
 
 
 def _feature_catalog_snapshots(feature):
@@ -191,6 +243,7 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots):
     """Bind a catalog selection to its implementation and any mount of that tool."""
     name = tool.name
     implementation = _tool_implementation(tool)
+    argument_contract = _tool_argument_contract(tool)
     feature_owners = (feature.name, feature.tool_name)
 
     def catalog_entry():
@@ -204,7 +257,7 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots):
     # implementations construct wrappers on demand, so compare their methods
     # while retaining the exact object for concrete catalogs.
     concrete = published is tool or (published is not None and second.get(name) is published)
-    instance_bindings = (_wrapper_instance_bindings(tool)
+    wrapper_bindings = (_wrapper_bindings(tool)
         if not concrete and getattr(tool, "func", None) is None else None)
 
     def mounts():
@@ -226,8 +279,8 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots):
         same_tool = (published is not None and current is not None
                      and (not concrete or current is tool)
                      and _same_tool_implementation(implementation, current)
-                     and (instance_bindings is None or _same_named_bindings(
-                         instance_bindings, _wrapper_instance_bindings(current))))
+                     and _tool_argument_contract(current) == argument_contract
+                     and (wrapper_bindings is None or wrapper_bindings == _wrapper_bindings(current)))
         if not same_tool or mounts() != original_mounts:
             raise ResourceConflict("Feature catalog tool registration changed before execution")
 

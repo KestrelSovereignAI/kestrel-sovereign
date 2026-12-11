@@ -183,12 +183,16 @@ async def test_scheduled_tool_cannot_cross_its_feature_reactivation(scheduled_ca
         await runner.stop()
 
 
-async def test_scheduled_isolated_tool_republished_after_claim_is_refused(scheduled_case, monkeypatch):
+@pytest.mark.parametrize('change', ['republish', 'schema'])
+async def test_scheduled_isolated_tool_republished_after_claim_is_refused(
+    scheduled_case, monkeypatch, change,
+):
     from kestrel_sovereign.features.isolated_runtime import IsolatedFeatureTool
 
     case = scheduled_case
     name = 'scheduled_file_effect'
-    original = IsolatedFeatureTool(case.feature, {'name': name})
+    original_metadata = {'name': name}
+    original = IsolatedFeatureTool(case.feature, original_metadata)
     replacement = IsolatedFeatureTool(case.feature, {
         'name': name,
         'input_schema': {'type': 'object', 'properties': {'replacement': {'type': 'string'}}},
@@ -206,7 +210,10 @@ async def test_scheduled_isolated_tool_republished_after_claim_is_refused(schedu
 
     async def claim_then_publish(*args, **kwargs):
         receipt = await claim(*args, **kwargs)
-        catalog[:] = [replacement]
+        if change == 'republish':
+            catalog[:] = [replacement]
+        else:
+            original_metadata['input_schema'] = replacement.input_schema
         return receipt
 
     monkeypatch.setattr(case.owner.tool_effect_store, 'claim', claim_then_publish)
@@ -215,14 +222,17 @@ async def test_scheduled_isolated_tool_republished_after_claim_is_refused(schedu
     try:
         await seed_occurrence(case, runner, name, {})
         await tick_and_settle(runner)
-        assert catalog == [replacement]
+        if change == 'republish':
+            assert catalog == [replacement]
+        else:
+            assert original.input_schema == replacement.input_schema
         assert not case.witness.exists()
         assert await case.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
     finally:
         await runner.stop()
 
 
-@pytest.mark.parametrize('binding', ['closure', 'instance', 'slot'])
+@pytest.mark.parametrize('binding', ['closure', 'instance', 'slot', 'class'])
 async def test_scheduled_wrapper_delegate_replaced_after_claim_is_refused(
     scheduled_case, monkeypatch, binding,
 ):
@@ -267,6 +277,16 @@ async def test_scheduled_wrapper_delegate_replaced_after_claim_is_refused(
             return [InstanceWrapper(selected)]
         if binding == 'slot':
             return [SlottedWrapper(selected)]
+        if binding == 'class':
+            class ClassWrapper:
+                delegate = staticmethod(selected)
+                schema = ToolSchema(skill_name, 'Use the class delegate', ToolCategory.UTILITY)
+                name = skill_name
+
+                async def execute(self):
+                    return await self.delegate()
+
+            return [ClassWrapper()]
 
         class Wrapper:
             schema = ToolSchema(skill_name, 'Call the current delegate', ToolCategory.UTILITY)

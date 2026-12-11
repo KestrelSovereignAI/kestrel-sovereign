@@ -505,7 +505,7 @@ async def test_binding_mounted_during_activation_accepts_fresh_call_after_commit
     assert not binding.is_current
 
 
-@pytest.mark.parametrize('mount', ['startup', 'on-enable'])
+@pytest.mark.parametrize('mount', ['startup', 'on-enable', 'first-load'])
 async def test_plain_tool_promoted_during_activation_cannot_use_pending_selection(bound_operation, mount):
     from kestrel_sdk.resources import ResourceConflict
     from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
@@ -516,6 +516,12 @@ async def test_plain_tool_promoted_during_activation_cannot_use_pending_selectio
     assert not hasattr(original.tool, 'feature')
     selections = []
 
+    def capture_unpublished_tool(agent, feature):
+        assert feature.name not in agent.features
+        name, = agent._direct_tools
+        assert agent._direct_tools[name] is original.tool
+        selections.append(_capture_tool_feature_registration(agent, original.tool, tool_name=name))
+
     class StartupFeature(Feature):
         promote_tools_on_startup = mount == 'startup'
 
@@ -524,7 +530,9 @@ async def test_plain_tool_promoted_during_activation_cannot_use_pending_selectio
             return 'Promote a plain file tool during activation'
 
         async def initialize(self):
-            pass
+            if mount == 'first-load':
+                assert owner.register_dynamic_tools(self.tool_name, [original.tool]) == 1
+                capture_unpublished_tool(owner, self)
 
         def get_tools(self):
             return [original.tool]
@@ -534,14 +542,14 @@ async def test_plain_tool_promoted_during_activation_cannot_use_pending_selectio
                 assert owner.register_dynamic_tools(self.tool_name, [original.tool]) == 1
 
         async def post_all_features_loaded(self, agent):
-            assert self.name not in agent.features
             assert self._kestrel_activation_pending is True
-            name, = agent._direct_tools
-            assert agent._direct_tools[name] is original.tool
-            selections.append(_capture_tool_feature_registration(agent, original.tool, tool_name=name))
+            capture_unpublished_tool(agent, self)
 
     feature = StartupFeature(owner)
-    await owner._activate_feature_runtime(feature)
+    if mount == 'first-load':
+        await owner._register_feature(feature)
+    else:
+        await owner._activate_feature_runtime(feature)
     assert owner.features[feature.name] is feature
     pending_selection, = selections
     with pytest.raises(ResourceConflict, match='before feature activation committed'):

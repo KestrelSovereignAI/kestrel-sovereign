@@ -548,6 +548,9 @@ def _subagent_turn_identity(session_id: Optional[str]):
 
 
 
+_UNSELECTED_NATIVE_TOOL = object()
+
+
 class Feature(_SdkFeature):
     """
     Base class for Kestrel Features, including host services and subagents.
@@ -1567,7 +1570,8 @@ class Feature(_SdkFeature):
     # =========================================================================
 
     async def handle_task(
-        self, task: Task, *, arguments: dict[str, Any] | None = None
+        self, task: Task, *, arguments: dict[str, Any] | None = None,
+        _selected_tool: Any = _UNSELECTED_NATIVE_TOOL,
     ) -> Task:
         """Execute an explicit skill using native A2A task and artifact values.
 
@@ -1592,8 +1596,8 @@ class Feature(_SdkFeature):
                 )
             )
             return task
-        selected = self._get_tool_by_name(skill_name)
-        if selected is None or not isinstance(args, dict):
+        selected = self._get_tool_by_name(skill_name) if _selected_tool is _UNSELECTED_NATIVE_TOOL else _selected_tool
+        if selected is None or selected.name != skill_name or not isinstance(args, dict):
             task.status.CopyFrom(
                 TaskStatus(
                     state=TaskState.TASK_STATE_REJECTED,

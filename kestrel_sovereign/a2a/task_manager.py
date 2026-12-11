@@ -748,6 +748,8 @@ class TaskManager:
 
         async def execute_selected_handler(task, *, arguments):
             if not opaque_feature_handler:
+                if original_host is not None:
+                    return await selected_handler(task, arguments=arguments, _selected_tool=selected_skill)
                 return await selected_handler(task, arguments=arguments)
 
             handler_baseline = Task.FromString(task.SerializeToString())
