@@ -460,6 +460,51 @@ async def test_direct_tool_wrapper_without_original_registration_is_refused(boun
         validate()
 
 
+@pytest.mark.parametrize('already_registered', [False, True])
+async def test_binding_mounted_during_activation_accepts_fresh_call_after_commit(
+    bound_operation, already_registered,
+):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.features.base import Feature
+
+    owner, original, witness = bound_operation
+    assert owner.unregister_dynamic_tools(original.owner) == 1
+    mounted = []
+
+    class MountFeature(Feature):
+        @property
+        def tool_description(self):
+            return 'Mount the owned file effect during activation'
+
+        async def initialize(self):
+            pass
+
+        async def on_enable(self):
+            original.tool.feature = self
+            assert owner.register_dynamic_tools(self.tool_name, [original.tool],
+                on_registered=lambda _tool, binding: mounted.append(binding)) == 1
+            binding, = mounted
+            assert not binding.is_current
+            with pytest.raises(ResourceConflict, match='Tool registration expired'):
+                await binding.invoke({'marker': 'pending'}, session_id='owned-mount-session',
+                    operation_id='owned-pending-mount')
+
+    feature = MountFeature(owner)
+    if already_registered:
+        owner.features[feature.name] = feature
+
+    await owner._activate_feature_runtime(feature)
+    binding, = mounted
+    assert binding.is_current
+    result = await binding.invoke({'marker': 'committed'}, session_id='owned-mount-session',
+        operation_id='owned-committed-mount')
+    assert result['success'] is True
+    assert witness.read_text() == 'committed\n'
+
+    owner.features.pop(feature.name)
+    assert not binding.is_current
+
+
 async def test_external_named_intent_and_effect_share_the_same_owned_argument_snapshot(bound_operation, monkeypatch):
     owner, binding, witness = bound_operation
     arguments = {'marker': 'original'}

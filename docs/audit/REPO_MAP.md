@@ -19,7 +19,7 @@ Auto-generated file-tree + per-file purpose index. Always-loaded context for the
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
 **Generated:** 2026-12-11
-**Scope:** 4041 tracked files (3096 `.py`, 416 `.md`, 529 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Scope:** 4037 tracked files (3094 `.py`, 414 `.md`, 529 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -885,7 +885,8 @@ Repo entry points and standard project files.
   - `class GenerationWorkspaceIdentityError`; `class GenerationWorkspaceLease`; `class GenerationArtifactLease`; `async def create_generation_workspace(working_dir)`; `async def create_generation_artifact(lease, name, data)`; `async def read_generation_artifact(artifact)`; `async def validate_generation_workspace(lease)`
 - **kestrel_sovereign/features/training/adapters/_owned_async_task.py** — Cancellation-safe ownership of small internal asyncio tasks.
   - `class OwnedTaskOutcome`; `async def await_owned_task(task, pending_cancellation)`; `def raise_owned_outcome(outcome)`; `async def run_blocking_operation(operation)`
-- **kestrel_sovereign/features/training/adapters/_session_training_lifecycle.py** — (unparseable Python source)
+- **kestrel_sovereign/features/training/adapters/_session_training_lifecycle.py** — Shared lifecycle owner for session-based training adapters (#2524).
+  - `class SessionJobPhase`; `class ReleaseIntent`; `class IllegalSessionJobTransition`; `class SubmissionStopIncomplete`; `class SessionReleaseError`; `class SessionLifecycleTimeouts`; `class SessionTrainingRecord`; `class SessionProviderHooks`; `…`
 - **kestrel_sovereign/features/training/adapters/gcp_compute_adapter.py** — GCP Compute Engine Training Adapter.
   - `class GCPComputeTrainingAdapter`
 - **kestrel_sovereign/features/training/adapters/local_mps_adapter.py** — Local MPS Training Adapter.
@@ -1919,7 +1920,8 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/tools/effect_journal.py** — Revocable turn ownership and one acknowledged boundary for tool effects.
   - `class ToolEffectJournalUnavailable`; `class ToolEffectPrivacyRefused`; `class ToolEffectOutcomeUnconfirmed`; `class ToolEffectInputRequired`; `class ToolInputSuspended`; `def tool_input_suspension(error)`; `def requires_tool_effect_reconciliation(error)`; `def is_known_tool_conflict(error)`; `…`
 - **kestrel_sovereign/tools/execution_outcome.py** — Private host-generated failures, distinct from an audit receipt.
-- **kestrel_sovereign/tools/invocation_outcome.py** — (unparseable Python source)
+- **kestrel_sovereign/tools/invocation_outcome.py** — One tool invocation's outcome, as a closed set of immutable variants (#3977).
+  - `class Success`; `class ControlDeny`; `class Cancelled`; `class Deferred`; `class Error`; `def classify_tool_invocation()`; `def project_public(outcome)`
 - **kestrel_sovereign/tools/native_action.py** — Captured native actions share ordinary tool governance, never authority.
   - `def snapshot_action_context(context)`; `def capture_native_actions(tool)`; `def action_audit(context, arguments)`; `def action_parameter_audit(arguments)`; `class NativeActionInvocation`
 - **kestrel_sovereign/tools/result_contract.py** — Registry-time validator for the ToolResult return contract.
@@ -2392,8 +2394,6 @@ Repo entry points and standard project files.
 - **docs/audit/MEMORY_SYSTEM_ROUND_2_2026-07-10.md** — Memory System Deep Dive — Round 2 — ## Scope and method
 - **docs/audit/OKF_MIGRATION_PLAN.md** — Kestrel Documentation OKF Migration Plan — ## Purpose
 - **docs/audit/README.md** — Kestrel Whole-of-Vision Audit — This directory is the canonical source for the GitHub issue bodies used to track the feature-by-feature audit, inspection, and red-team program derived from `KESTREL_FEATURES.md`.
-- **docs/audit/REPO_MAP.md** — Kestrel Sovereign — Repo Map — Auto-generated file-tree + per-file purpose index.
-- **docs/audit/REPO_MAP.md** — Kestrel Sovereign — Repo Map — Auto-generated file-tree + per-file purpose index.
 - **docs/audit/REPO_MAP.md** — Kestrel Sovereign — Repo Map — Auto-generated file-tree + per-file purpose index.
 - **docs/audit/SEAM_CAMPAIGNS.md** — Cross-Feature Seam Campaigns — This matrix tracks adversarial campaigns that cross feature boundaries.
 - **docs/audit/SYNC_ASYNC_AUDIT.md** — Sync/Async Audit — Control document for the original issue `#300` and the refreshed current-runtime audit in issue `#624`, focused on maintained runtime surfaces.
@@ -3453,10 +3453,6 @@ Repo entry points and standard project files.
   - `class TestModelMandateMethods`; `class TestModelDiscoveryAPI`; `class TestAuthKeyEndpoint`; `class TestProtectedEndpointsRequireAuth`; `class TestModelSetEndpoint`; `class TestChatCompletionsModelPassthrough`
 - **tests/integration/test_model_set_routing_e2e.py** — Integration tests for model-set command routing under the vendor/route/model schema.
   - `class TestModelSetRouting`; `class TestOpenRouterVendorDetection`; `class TestModelSetResponseFormat`; `class TestExplicitVendorPassing`
-- **tests/integration/test_model_set_routing_e2e.py** — Integration tests for model-set command routing under the vendor/route/model schema.
-  - `class TestModelSetRouting`; `class TestOpenRouterVendorDetection`; `class TestModelSetResponseFormat`; `class TestExplicitVendorPassing`
-- **tests/integration/test_model_set_routing_e2e.py** — Integration tests for model-set command routing under the vendor/route/model schema.
-  - `class TestModelSetRouting`; `class TestOpenRouterVendorDetection`; `class TestModelSetResponseFormat`; `class TestExplicitVendorPassing`
 - **tests/integration/test_model_usage_cache_tokens_backend.py** — Real SQLite/PostgreSQL coverage for model cache-token usage (#3019).
   - `async def test_fresh_schema_accumulates_reported_cache_tokens(db_backend)`; `async def test_postgres_concurrent_period_schema_initializers_converge(db_backend)`; `async def test_postgres_concurrent_usage_writes_preserve_every_update(db_backend)`
 - **tests/integration/test_models_endpoint.py** — Integration tests for /api/models endpoint.
@@ -4019,7 +4015,8 @@ Repo entry points and standard project files.
   - `async def unless_task_ends(awaitable, task)`; `async def until_tasks_end(tasks)`; `def task_outcome(task)`
 - **tests/shared/virtual_loop_clock.py** — Move the running event loop's clock forward without waiting (#4368).
   - `def virtual_loop_time()`
-- **tests/static/invocation_outcome_missing_variant.py** — (unparseable Python source)
+- **tests/static/invocation_outcome_missing_variant.py** — Negative control: a match that forgets a variant fails ``assert_never``.
+  - `def name_without_error(outcome)`
 - **tests/static/owned_native_http_client_contracts.py** — Positive static controls for the public native/generic context boundary.
   - `class SuppressingClient`; `class HTTPXChild`; `class HTTPX2Child`; `async def value()`; `async def native_httpx_assignment(client, fail)`; `async def native_httpx2_assignment(client, fail)`; `async def preserved_subtypes(first, second)`; `async def generic_contract(client)`; `…`
 - **tests/static/owned_native_http_client_generic_suppression.py** — Negative control: generic suppression keeps assignment conditional.

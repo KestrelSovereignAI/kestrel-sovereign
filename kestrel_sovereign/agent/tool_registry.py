@@ -44,12 +44,15 @@ def _require_original_feature_registration(host, feature, *, registered, activat
 
 
 def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=None,
-                                       require_registered=False):
+                                       require_registered=False, for_binding=False):
     """Retain both the exposing Feature and a wrapper's actual bound Feature.
 
     A plain mounted tool has no Feature, but its direct-tool entry and owner
     batch still identify the selected registration. A loaded Feature must also
     remain in its original host's feature map.
+
+    A mounted binding is reusable after its activation commits. An invocation
+    selected before commit must never use approvals from that partial activation.
     """
     direct_name = tool_name if tool_name is not None else (
         getattr(tool, "name", None) if tool is not None else None
@@ -63,12 +66,13 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
     originals = []
     for selected, required in ((feature, require_registered), (attached, False)):
         if selected is not None and not any(value is selected for value, _, _ in originals):
-            if getattr(selected, "_kestrel_activation_pending", False) is True:
+            pending = getattr(selected, "_kestrel_activation_pending", False) is True
+            if pending and not for_binding:
                 def require_committed_selection():
                     raise ResourceConflict("Tool was selected before feature activation committed")
 
                 return require_committed_selection
-            registered = required or any(
+            registered = required or pending or any(
                 value is selected for value in getattr(host, "features", {}).values())
             activation_token = getattr(selected, "_kestrel_activation_token", None)
             originals.append((selected, registered, activation_token))
@@ -726,7 +730,8 @@ class ToolRegistryMixin:
                     self, name, owner, registration, tool,
                     self._security_feature_name_for_tool(name),
                     validate_feature_registration=_capture_tool_feature_registration(
-                        self, tool, self._feature_for_tool_owner(owner), tool_name=name),
+                        self, tool, self._feature_for_tool_owner(owner), tool_name=name,
+                        for_binding=True),
                     native_actions=actions, registration_id=registration_id,
                 ))
         return registered
