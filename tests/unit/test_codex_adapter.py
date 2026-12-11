@@ -69,6 +69,41 @@ _CODEX_MODELS_CACHE = {
 
 class TestOpenAIPlanListModels:
     @pytest.mark.asyncio
+    async def test_model_picker_refuses_catalog_from_retired_process(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from kestrel_sovereign.llm.codex_app_server import CodexAppServerClient, CodexAppServerRuntimeChanged
+
+        adapter = CodexAdapter()
+        app = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
+        adapter._client = app
+        app._runtime_home = SimpleNamespace(name="first", cleanup=lambda: None)
+        app._initialized = True
+        restart_on_config = False
+
+        async def rpc(method, _params, *, timeout):
+            if method == "config/read":
+                if restart_on_config:
+                    app._runtime_home.name = "second"
+                return {"config": {}}
+            model = f"model-{app.thread_runtime}"
+            return {"data": [{"model": model}], "nextCursor": None}
+
+        monkeypatch.setattr(app, "_request_unguarded", rpc)
+        try:
+            await adapter.list_models()
+            assert adapter.live_model_membership() == {"model-first"}
+            restart_on_config = True
+            with pytest.raises(CodexAppServerRuntimeChanged, match="before model catalog publication"):
+                await adapter.list_models()
+            assert adapter.live_model_membership() == set()
+            assert [model.id for model in await adapter.list_models()] == ["model-second"]
+            app._runtime_home.name = "third"
+            assert adapter.live_model_membership() == set()
+        finally:
+            await adapter.aclose()
+
+    @pytest.mark.asyncio
     async def test_list_models_reads_live_app_server_not_disk(self, tmp_path, monkeypatch):
         class App:
             async def ensure_started(self):

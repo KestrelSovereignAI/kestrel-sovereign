@@ -39,6 +39,7 @@ import json
 import logging
 import os
 import re
+import stat
 import tempfile
 import tomllib
 from pathlib import Path
@@ -894,7 +895,8 @@ class CodexAppServerClient:
         if not auth_path.exists():
             return None
         try:
-            original_auth = auth_path.read_text(encoding="utf-8")
+            auth_target = auth_path.resolve(strict=True)
+            original_auth = auth_target.read_text(encoding="utf-8")
             data = json.loads(original_auth)
         except (OSError, ValueError):
             return None
@@ -976,7 +978,7 @@ class CodexAppServerClient:
             # A cancellation-resistant HTTP/transport close can finish after
             # shutdown began. It must not publish rotated credentials then.
             self._require_connection_open()
-            if not self._commit_chatgpt_refresh(auth_path, original_auth, data):
+            if not self._commit_chatgpt_refresh(auth_path, auth_target, original_auth, data):
                 return None
         except OSError as e:
             if is_execution_control_error(e):
@@ -1016,15 +1018,20 @@ class CodexAppServerClient:
         return out
 
     @staticmethod
-    def _commit_chatgpt_refresh(auth_path: Path, original_auth: str, updated_auth: dict) -> bool:
-        # Codex serializes file-backed credential updates on this same lock.
-        # Keep the network exchange outside the lock and the compare and
-        # replacement inside it. Contention must not block the app-server reader.
-        with auth_path.with_name("auth.lock").open("a+b") as lock:
-            lock_file_descriptor(lock.fileno(), blocking=False)
-            target = auth_path.resolve(strict=True)
-            if target.read_text(encoding="utf-8") != original_auth:
+    def _commit_chatgpt_refresh(auth_path: Path, target: Path, original_auth: str, updated_auth: dict) -> bool:
+        # Match Codex's storage_commit.rs, including through symlinked homes.
+        # Compare and replace under the credential target's commit lock.
+        lock = os.open(target.with_suffix(".json.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            lock_file_descriptor(lock, blocking=False)
+            if auth_path.resolve(strict=True) != target or target.read_text(encoding="utf-8") != original_auth:
                 return False
+            metadata = target.stat()
+            write_bits = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or not metadata.st_mode & write_bits:
+                raise PermissionError("Codex credential target is not a writable, singly linked regular file")
+            # A writable directory alone does not authorize replacing the file.
+            os.close(os.open(target, os.O_WRONLY))
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as replacement:
                 temporary = Path(replacement.name)
                 try:
@@ -1036,6 +1043,8 @@ class CodexAppServerClient:
                 finally:
                     temporary.unlink(missing_ok=True)
             return True
+        finally:
+            os.close(lock)
 
     def _require_connection_open(self) -> None:
         failure = getattr(self, "_server_request_failure", None) or self._protocol_retirement
