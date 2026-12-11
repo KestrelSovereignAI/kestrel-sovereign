@@ -69,6 +69,48 @@ _CODEX_MODELS_CACHE = {
 
 class TestOpenAIPlanListModels:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("replaced", [False, True], ids=["exited", "replaced"])
+    async def test_model_picker_refuses_catalog_from_retired_process(self, monkeypatch, replaced):
+        from types import SimpleNamespace
+
+        from kestrel_sovereign.llm.codex_app_server import CodexAppServerClient, CodexAppServerRuntimeChanged
+
+        adapter = CodexAdapter()
+        app = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
+        adapter._client = app
+        app._runtime_home = SimpleNamespace(name="first", cleanup=lambda: None)
+        app._initialized = True
+        restart_on_config = False
+
+        async def rpc(method, _params, *, timeout):
+            if method == "config/read":
+                if restart_on_config:
+                    if replaced:
+                        app._runtime_home.name = "second"
+                    else:
+                        app._initialized = False
+                return {"config": {}}
+            model = f"model-{app.thread_runtime}"
+            return {"data": [{"model": model}], "nextCursor": None}
+
+        monkeypatch.setattr(app, "_request_unguarded", rpc)
+        try:
+            await adapter.list_models()
+            assert adapter.live_model_membership() == {"model-first"}
+            restart_on_config = True
+            with pytest.raises(CodexAppServerRuntimeChanged, match="before model catalog publication"):
+                await adapter.list_models()
+            assert adapter.live_model_membership() == set()
+            restart_on_config = False
+            app._runtime_home.name = "second"
+            app._initialized = True
+            assert [model.id for model in await adapter.list_models()] == ["model-second"]
+            app._runtime_home.name = "third"
+            assert adapter.live_model_membership() == set()
+        finally:
+            await adapter.aclose()
+
+    @pytest.mark.asyncio
     async def test_list_models_reads_live_app_server_not_disk(self, tmp_path, monkeypatch):
         class App:
             async def ensure_started(self):
@@ -896,6 +938,105 @@ class TestTemporaryImageRetirement:
 
 
 class TestAdapterTextPath:
+    @pytest.mark.asyncio
+    async def test_retired_attempt_cannot_evict_replacement_thread(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from kestrel_sovereign.llm.codex_adapter import _CodexTurnSettings
+        from kestrel_sovereign.llm.codex_app_server import CodexAppServerClient, CodexAppServerRuntimeChanged
+
+        adapter = CodexAdapter()
+        app = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
+        adapter._client = app
+        app._runtime_home = SimpleNamespace(name="new-process", cleanup=lambda: None)
+        app._initialized = True
+        app.request = AsyncMock()
+        settings = _CodexTurnSettings("gpt-5.5", "gpt-5.5", None, None, "/workspace")
+        cached = ("new-thread", "fingerprint-for-new-process")
+        adapter._session_threads["session"] = cached
+        try:
+            with pytest.raises(CodexAppServerRuntimeChanged, match="before thread selection"):
+                await adapter._ensure_thread(
+                    app, "session", "gpt-5.5", None, None,
+                    resolved_settings=settings, runtime="retired-process",
+                )
+            assert adapter._session_threads["session"] == cached
+            app.request.assert_not_awaited()
+        finally:
+            await adapter.aclose()
+
+    @pytest.mark.asyncio
+    async def test_plan_tool_turn_rebuilds_when_process_restarts_during_admission(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        from kestrel_sovereign.llm.codex_app_server import CodexAppServerClient
+
+        adapter = CodexAdapter()
+        app = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
+        adapter._client = app
+        app._runtime_home = SimpleNamespace(name="first", cleanup=lambda: None)
+        app._initialized = True
+        original_request = app.request
+        transport = _FakeAppServer(_TEXT_TURN)
+        restart_on_turn = False
+        restarting = False
+        sent = []
+
+        async def request(method, params=None, **kwargs):
+            nonlocal restarting
+            restarting = restart_on_turn and method == "turn/start"
+            return await original_request(method, params, **kwargs)
+
+        async def ensure_started():
+            nonlocal restart_on_turn, restarting
+            if restarting:
+                app._runtime_home.name = "second"
+                restart_on_turn = restarting = False
+
+        async def rpc(method, params, *, timeout):
+            sent.append((app.thread_runtime, method, params))
+            result = await transport.request(method, params, timeout=timeout)
+            if method == "thread/start":
+                if app.thread_runtime == "second":
+                    result["thread"]["id"] = "thr-2"
+                result["thread"]["environments"] = []
+                result.update(model="gpt-5.5", modelProvider="openai")
+            return result
+
+        monkeypatch.setattr(app, "request", request)
+        monkeypatch.setattr(app, "ensure_started", ensure_started)
+        monkeypatch.setattr(app, "_request_unguarded", rpc)
+        monkeypatch.setattr(app, "_direct_tool_catalog_file", lambda _model: tmp_path / "catalog.json")
+        monkeypatch.setattr(app, "iter_turn_events", transport.iter_turn_events)
+
+        async def execute(_name, _args):
+            pytest.fail("The test transport does not issue a tool call")
+
+        options = {
+            "client": None, "model": "gpt-5.5", "session_id": "restart-session", "tool_executor": execute,
+            "tools": [{"type": "function", "function": {
+                "name": "receipt", "description": "Read a receipt", "parameters": {"type": "object"},
+            }}],
+        }
+        try:
+            first = {"role": "user", "content": "Original context"}
+            await adapter.get_response(messages=[first], **options)
+            restart_on_turn = True
+            response = await adapter.get_response(messages=[
+                first, {"role": "assistant", "content": "Hello"}, {"role": "user", "content": "Continue"},
+            ], **options)
+        finally:
+            await adapter.aclose()
+
+        assert response.content == "Hello"
+        turns = [(runtime, params) for runtime, method, params in sent if method == "turn/start"]
+        assert [(runtime, params["threadId"]) for runtime, params in turns] == [
+            ("first", "thr-1"), ("second", "thr-2"),
+        ]
+        assert "Original context" in turns[-1][1]["input"][0]["text"]
+        assert turns[-1][1]["environments"] == []
+
     @pytest.mark.asyncio
     async def test_get_response_text_and_usage(self):
         a = _adapter_with(_TEXT_TURN)
@@ -1725,6 +1866,11 @@ class TestThreadStartParams:
         assert base != diff_cwd
         assert base != diff_sandbox
         assert base != diff_policy
+        assert base != CodexAdapter._thread_fingerprint(
+            "gpt-5.5", "be helpful", [],
+            cwd="/agents/emma/workspace", sandbox="workspace-write",
+            approval_policy="on-request", runtime="replacement-server",
+        )
         # And: same inputs → same fingerprint (deterministic).
         again = CodexAdapter._thread_fingerprint(
             "gpt-5.5", "be helpful", [],

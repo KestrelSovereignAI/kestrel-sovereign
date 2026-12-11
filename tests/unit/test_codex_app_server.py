@@ -3,7 +3,10 @@
 Pure-logic tests run everywhere; the live test spawns the real
 ``codex app-server`` binary and is skipped when it (or auth) is absent.
 """
+import json
 import os
+import tempfile
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -103,6 +106,13 @@ class TestBinaryResolution:
         with patch.dict(os.environ, {"KESTREL_CODEX_APP_SERVER_BIN": str(fake)}):
             assert resolve_codex_binary() == str(fake)
 
+    def test_relative_override_is_resolved_to_the_checked_file(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        fake = tmp_path / "relative-codex"
+        fake.write_text("#!/bin/sh\n")
+        monkeypatch.setenv("KESTREL_CODEX_APP_SERVER_BIN", fake.name)
+        assert resolve_codex_binary() == str(fake.resolve())
+
     def test_env_override_missing_path_raises(self):
         with patch.dict(
             os.environ, {"KESTREL_CODEX_APP_SERVER_BIN": "/no/such/codex"}
@@ -199,7 +209,165 @@ class TestFeatureInventory:
             await client._read_codex_features()
 
 
+class TestDirectToolCatalog:
+    @pytest.mark.asyncio
+    async def test_tool_thread_uses_fresh_direct_metadata_and_disables_environments(self, tmp_path, monkeypatch):
+        raw_catalog = {"models": [{
+            "slug": "gpt-6.2-sol", "tool_mode": "code_mode_only", "context_window": 500000,
+            "apply_patch_tool_type": "freeform", "shell_type": "unified_exec",
+            "experimental_supported_tools": ["clock"], "supports_search_tool": True,
+        }]}
+        client = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
+        client._runtime_home = tempfile.TemporaryDirectory(dir=tmp_path)
+        client._codex_home = Path(client._runtime_home.name)
+        client._initialized = True
+        requests = []
+        catalogs = []
+        environments = []
+        provider = "openai"
+        acknowledged_model = "gpt-6.2-sol"
+
+        async def record_request(method, params, *, timeout):
+            requests.append((method, params))
+            if catalog_path := params.get("config", {}).get("model_catalog_json"):
+                catalogs.append(json.loads(Path(catalog_path).read_text(encoding="utf-8")))
+            return {
+                "thread": {"id": "thread", "environments": environments},
+                "model": acknowledged_model, "modelProvider": provider,
+            }
+
+        monkeypatch.setattr(client, "_request_unguarded", record_request)
+        try:
+            text_params = {"model": "gpt-6.2-sol"}
+            await client.request("thread/start", text_params)
+            assert requests[-1] == ("thread/start", {**text_params, "environments": [], "modelProvider": "openai"})
+            assert not catalogs
+
+            params = {**text_params, "config": {"features.code_mode_host": False},
+                      "dynamicTools": [{"name": "receipt"}]}
+            with pytest.raises(CodexAppServerError, match="usable authenticated Plan model metadata"):
+                await client.request("thread/start", params)
+            assert len(requests) == 1
+            (client._codex_home / "models_cache.json").write_text(json.dumps(raw_catalog), encoding="utf-8")
+            await client.request("thread/start", params)
+            outgoing = requests[-1][1]
+            config = outgoing["config"]
+            catalog_path = Path(config["model_catalog_json"])
+            assert outgoing["environments"] == []
+            assert outgoing["modelProvider"] == "openai"
+            assert config["features.code_mode_host"] is False
+            assert "model_catalog_json" not in params["config"]
+            assert catalogs[-1] == {"models": [
+                {"slug": "gpt-6.2-sol", "tool_mode": "direct", "context_window": 500000,
+                 "apply_patch_tool_type": None, "shell_type": "disabled",
+                 "experimental_supported_tools": [], "supports_search_tool": False},
+            ]}
+            for _ in range(2):
+                turn = {"threadId": "thread", "cwd": str(tmp_path)}
+                await client.request("turn/start", turn)
+                assert requests[-1] == ("turn/start", {**turn, "environments": []})
+                assert catalog_path.is_file()
+            with pytest.raises(CodexAppServerError, match="No unique authenticated direct-tool metadata"):
+                await client.request("thread/start", {**params, "model": "unknown-model"})
+            environments = [{"environmentId": "local"}]
+            with pytest.raises(CodexAppServerError, match="environment-free thread"):
+                await client.request("thread/start", params)
+            environments = []
+            provider = "other-provider"
+            with pytest.raises(CodexAppServerError, match="requested OpenAI Plan provider and model"):
+                await client.request("thread/start", params)
+            provider = "openai"
+            acknowledged_model = "other-model"
+            with pytest.raises(CodexAppServerError, match="requested OpenAI Plan provider and model"):
+                await client.request("thread/start", params)
+            await client.request("model/list", {"modelProvider": "other-provider"})
+            assert requests[-1] == ("model/list", {"modelProvider": "openai"})
+        finally:
+            await client.aclose()
+        assert not catalog_path.exists()
+
+
 class TestPlanAccount:
+    def test_refresh_commit_uses_codex_lock_and_compares_under_it(self, tmp_path):
+        from kestrel_sovereign.private_storage import exclusive_private_file_lock
+
+        auth = tmp_path / "auth.json"
+        target = auth
+        if os.name != "nt":
+            target = tmp_path / "store" / "credentials.json"
+            target.parent.mkdir()
+            auth.symlink_to(target)
+        original = json.dumps({"tokens": {"account_id": "first"}})
+        newer_login = json.dumps({"tokens": {"account_id": "second"}})
+        updated = {"tokens": {"account_id": "first", "refresh_token": "rotated-fixture"}}
+        target.write_text(original, encoding="utf-8")
+        with exclusive_private_file_lock(target.with_suffix(".json.lock")):
+            with pytest.raises(OSError):
+                CodexAppServerClient._commit_chatgpt_refresh(auth, target, original, updated)
+            assert auth.read_text(encoding="utf-8") == original
+            auth.write_text(newer_login, encoding="utf-8")
+
+        assert not CodexAppServerClient._commit_chatgpt_refresh(auth, target, original, updated)
+        assert auth.read_text(encoding="utf-8") == newer_login
+        auth.write_text(original, encoding="utf-8")
+        assert CodexAppServerClient._commit_chatgpt_refresh(auth, target, original, updated)
+        assert json.loads(auth.read_text(encoding="utf-8")) == updated
+        assert auth.resolve() == target
+
+    @pytest.mark.asyncio
+    async def test_refresh_keeps_same_workspace_token_in_memory_with_read_only_file(self, tmp_path, monkeypatch):
+        import httpx
+
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+        auth = tmp_path / "auth.json"
+        contents = json.dumps({"auth_mode": "chatgpt", "tokens": {
+            "account_id": "fixture-workspace", "refresh_token": "fixture-refresh",
+        }})
+        auth.write_text(contents, encoding="utf-8")
+        auth.chmod(0o400)
+        async_client = httpx.AsyncClient
+        exchange = httpx.MockTransport(lambda _request: httpx.Response(200, json={"access_token": "rotated-access"}))
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: async_client(transport=exchange, **kwargs))
+        client = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
+        try:
+            result = await client._refresh_chatgpt_tokens(expected_account_id="fixture-workspace")
+            assert result is not None and result["accessToken"] == "rotated-access"
+            assert result["chatgptAccountId"] == "fixture-workspace"
+            assert auth.read_text(encoding="utf-8") == contents
+            if os.name != "nt":
+                assert auth.stat().st_mode & 0o777 == 0o400
+        finally:
+            auth.chmod(0o600)
+
+    @pytest.mark.asyncio
+    async def test_refresh_refuses_credentials_for_a_different_workspace(self, tmp_path, monkeypatch):
+        import httpx
+
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+        path = tmp_path / "auth.json"
+        contents = json.dumps({"auth_mode": "chatgpt", "tokens": {
+            "account_id": "other-workspace", "refresh_token": "fixture-token",
+        }})
+        path.write_text(contents, encoding="utf-8")
+        client = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
+        client._chatgpt_account_id = "serving-workspace"
+        replies = []
+        refresh_attempts = []
+
+        def rejected_exchange(*args, **kwargs):
+            refresh_attempts.append(True)
+            raise AssertionError("Refresh must not contact OAuth for a different workspace")
+
+        monkeypatch.setattr(httpx, "AsyncClient", rejected_exchange)
+        monkeypatch.setattr(client, "_send", replies.append)
+        for request_id, workspace in enumerate(("serving-workspace", "other-workspace"), start=1):
+            await client._handle_server_request(
+                request_id, "account/chatgptAuthTokens/refresh", {"previousAccountId": workspace},
+            )
+        assert not refresh_attempts
+        assert len(replies) == 2 and all("error" in reply for reply in replies)
+        assert path.read_text(encoding="utf-8") == contents
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("signed_in", [False, True])
     async def test_auth_login_reports_ready_only_for_a_chatgpt_account(self, monkeypatch, capsys, signed_in):
@@ -1209,6 +1377,10 @@ class TestInvoluntaryExitRecovery:
         async def fake_features():
             return {
                 "reasoning_effort_override": "stable",
+                "code_mode_host": "stable",
+                "code_mode": "under development",
+                "code_mode_only": "under development",
+                "code_mode_host_grpc": "stable",
                 "shell_tool": "stable",
                 "brand_new_tool": "under development",
                 "guardianv2.thread_context": "removed",
@@ -1234,17 +1406,14 @@ class TestInvoluntaryExitRecovery:
         )
         await c._spawn()
 
-        args = list(captured["args"])
-        for feature in ("shell_tool", "brand_new_tool"):
-            positions = [
-                i for i, value in enumerate(args[:-1])
-                if value == "--disable" and args[i + 1] == feature
-            ]
-            assert positions, f"spawn did not disable native feature {feature}"
+        args = captured["args"]
+        disabled = {value for flag, value in zip(args, args[1:]) if flag == "--disable"}
+        native_features = {
+            "code_mode", "code_mode_only", "code_mode_host", "code_mode_host_grpc", "shell_tool", "brand_new_tool",
+        }
+        assert native_features <= disabled
 
-        managed_config = (
-            runtime_home / ".kestrel" / "codex-home" / "config.toml"
-        ).read_text(encoding="utf-8")
+        managed_config = (c._codex_home / "config.toml").read_text(encoding="utf-8")
         assert 'model = "gpt-5.6-sol"' in managed_config
         assert 'model_reasoning_effort = "high"' in managed_config
         assert "notify" not in managed_config
@@ -1252,7 +1421,7 @@ class TestInvoluntaryExitRecovery:
         assert "[[hooks" not in managed_config
         assert 'web_search = "disabled"' in managed_config
         assert "[agents]\nenabled = false" in managed_config
-        for feature in ("shell_tool", "brand_new_tool"):
+        for feature in native_features:
             assert f'"{feature}" = false' in managed_config
         assert '"guardianv2.thread_context" = false' in managed_config
         assert "guardianv2.thread_context" not in c._disabled_active_features

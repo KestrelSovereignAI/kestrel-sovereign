@@ -555,6 +555,7 @@ async def test_failed_codex_turn_start_does_not_replay_a_completed_tool(llm_serv
     adapter = _adapter_with([])
     handshake_peer = adapter._client
     app = CodexAppServerClient(binary="/test/codex")
+    app._runtime_home = SimpleNamespace(name="offline-tool-effect-process", cleanup=lambda: None)
     adapter._client = app
     app._initialized = True
     app.aclose = AsyncMock()
@@ -567,7 +568,7 @@ async def test_failed_codex_turn_start_does_not_replay_a_completed_tool(llm_serv
             assert message["result"]["success"] is True
             reply_delivered.set()
 
-    async def request(method, params=None, *, timeout=120):
+    async def request(method, params=None, *, timeout=120, expected_runtime=None):
         if method != "turn/start":
             return await handshake_peer.request(method, params, timeout=timeout)
         app._dispatch({"id": 71, "method": "item/tool/call", "params": {
