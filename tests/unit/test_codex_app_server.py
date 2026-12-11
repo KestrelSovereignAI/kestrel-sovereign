@@ -106,6 +106,13 @@ class TestBinaryResolution:
         with patch.dict(os.environ, {"KESTREL_CODEX_APP_SERVER_BIN": str(fake)}):
             assert resolve_codex_binary() == str(fake)
 
+    def test_relative_override_is_resolved_to_the_checked_file(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        fake = tmp_path / "relative-codex"
+        fake.write_text("#!/bin/sh\n")
+        monkeypatch.setenv("KESTREL_CODEX_APP_SERVER_BIN", fake.name)
+        assert resolve_codex_binary() == str(fake.resolve())
+
     def test_env_override_missing_path_raises(self):
         with patch.dict(
             os.environ, {"KESTREL_CODEX_APP_SERVER_BIN": "/no/such/codex"}
@@ -217,18 +224,23 @@ class TestDirectToolCatalog:
         requests = []
         catalogs = []
         environments = []
+        provider = "openai"
+        acknowledged_model = "gpt-6.2-sol"
 
         async def record_request(method, params, *, timeout):
             requests.append((method, params))
             if catalog_path := params.get("config", {}).get("model_catalog_json"):
                 catalogs.append(json.loads(Path(catalog_path).read_text(encoding="utf-8")))
-            return {"thread": {"id": "thread", "environments": environments}}
+            return {
+                "thread": {"id": "thread", "environments": environments},
+                "model": acknowledged_model, "modelProvider": provider,
+            }
 
         monkeypatch.setattr(client, "_request_unguarded", record_request)
         try:
             text_params = {"model": "gpt-6.2-sol"}
             await client.request("thread/start", text_params)
-            assert requests[-1] == ("thread/start", {**text_params, "environments": []})
+            assert requests[-1] == ("thread/start", {**text_params, "environments": [], "modelProvider": "openai"})
             assert not catalogs
 
             params = {**text_params, "config": {"features.code_mode_host": False},
@@ -242,6 +254,7 @@ class TestDirectToolCatalog:
             config = outgoing["config"]
             catalog_path = Path(config["model_catalog_json"])
             assert outgoing["environments"] == []
+            assert outgoing["modelProvider"] == "openai"
             assert config["features.code_mode_host"] is False
             assert "model_catalog_json" not in params["config"]
             assert catalogs[-1] == {"models": [
@@ -259,12 +272,51 @@ class TestDirectToolCatalog:
             environments = [{"environmentId": "local"}]
             with pytest.raises(CodexAppServerError, match="environment-free thread"):
                 await client.request("thread/start", params)
+            environments = []
+            provider = "other-provider"
+            with pytest.raises(CodexAppServerError, match="requested OpenAI Plan provider and model"):
+                await client.request("thread/start", params)
+            provider = "openai"
+            acknowledged_model = "other-model"
+            with pytest.raises(CodexAppServerError, match="requested OpenAI Plan provider and model"):
+                await client.request("thread/start", params)
+            await client.request("model/list", {"modelProvider": "other-provider"})
+            assert requests[-1] == ("model/list", {"modelProvider": "openai"})
         finally:
             await client.aclose()
         assert not catalog_path.exists()
 
 
 class TestPlanAccount:
+    @pytest.mark.asyncio
+    async def test_refresh_refuses_credentials_for_a_different_workspace(self, tmp_path, monkeypatch):
+        import httpx
+
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+        path = tmp_path / "auth.json"
+        contents = json.dumps({"auth_mode": "chatgpt", "tokens": {
+            "account_id": "other-workspace", "refresh_token": "fixture-token",
+        }})
+        path.write_text(contents, encoding="utf-8")
+        client = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
+        client._chatgpt_account_id = "serving-workspace"
+        replies = []
+        refresh_attempts = []
+
+        def rejected_exchange(*args, **kwargs):
+            refresh_attempts.append(True)
+            raise AssertionError("Refresh must not contact OAuth for a different workspace")
+
+        monkeypatch.setattr(httpx, "AsyncClient", rejected_exchange)
+        monkeypatch.setattr(client, "_send", replies.append)
+        for request_id, workspace in enumerate(("serving-workspace", "other-workspace"), start=1):
+            await client._handle_server_request(
+                request_id, "account/chatgptAuthTokens/refresh", {"previousAccountId": workspace},
+            )
+        assert not refresh_attempts
+        assert len(replies) == 2 and all("error" in reply for reply in replies)
+        assert path.read_text(encoding="utf-8") == contents
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("signed_in", [False, True])
     async def test_auth_login_reports_ready_only_for_a_chatgpt_account(self, monkeypatch, capsys, signed_in):

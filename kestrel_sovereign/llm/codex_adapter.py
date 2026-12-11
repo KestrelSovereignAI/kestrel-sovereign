@@ -1508,6 +1508,7 @@ class CodexAdapter(LLMAdapter):
         sandbox: Optional[str] = None,
         approval_policy: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
+        runtime: Optional[str] = None,
     ) -> str:
         """Stable hash of every thread-scoped setting the app-server
         only consumes at ``thread/start``. Used to invalidate a cached
@@ -1534,6 +1535,7 @@ class CodexAdapter(LLMAdapter):
                 "s": sandbox or "",
                 "a": approval_policy or "",
                 "r": reasoning_effort or "",
+                "runtime": runtime or "",
             },
             sort_keys=True, separators=(",", ":"), default=str,
         )
@@ -1582,6 +1584,7 @@ class CodexAdapter(LLMAdapter):
             sandbox=_CODEX_SANDBOX,
             approval_policy=_CODEX_APPROVAL_POLICY,
             reasoning_effort=settings.reasoning_effort,
+            runtime=app.thread_runtime if isinstance(app, CodexAppServerClient) else None,
         )
 
         # Per-session lock; bare path for session-less calls (each

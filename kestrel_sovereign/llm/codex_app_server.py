@@ -219,7 +219,7 @@ def resolve_codex_binary() -> str:
             raise CodexAppServerError(
                 f"{_CODEX_BIN_ENV}={override!r} does not exist or is not a file."
             )
-        return override
+        return str(Path(override).resolve())
     if Path(_CODEX_BUNDLE_PATH).is_file():
         return _CODEX_BUNDLE_PATH
     raise CodexAppServerError(
@@ -409,6 +409,7 @@ class CodexAppServerClient:
         # without recomputing the path resolution.
         self._codex_home: Optional[Path] = None
         self._runtime_home: tempfile.TemporaryDirectory[str] | None = None
+        self._chatgpt_account_id: str | None = None
         self._closed_error: Optional[BaseException] = None
         self._start_lock = asyncio.Lock()
         self._initialized = False
@@ -741,6 +742,7 @@ class CodexAppServerClient:
         # account into the session (claw's
         # ``applyCodexAppServerAuthProfile`` in
         # ``extensions/codex/src/app-server/shared-client.ts``).
+        self._chatgpt_account_id = None
         login_params = self._load_chatgpt_login_params()
         if login_params is not None:
             try:
@@ -757,6 +759,8 @@ class CodexAppServerClient:
                     "codex account/login/start failed (continuing — auth "
                     "may still resolve from auth.json): %s", e,
                 )
+            else:
+                self._chatgpt_account_id = login_params.get("chatgptAccountId")
         if self._require_chatgpt_account:
             reply = await self._request_unguarded(
                 "account/read", {"refreshToken": False}, timeout=15,
@@ -854,6 +858,7 @@ class CodexAppServerClient:
         self,
         *,
         cancellation_token: Optional[AuthCancellationToken] = None,
+        expected_account_id: str | None = None,
     ) -> Optional[dict]:
         """Drive the OAuth refresh-token flow against the OpenAI auth
         endpoint, persist the new tokens back to ``auth.json``, and
@@ -884,11 +889,16 @@ class CodexAppServerClient:
         if not auth_path.exists():
             return None
         try:
-            import json
-            data = json.loads(auth_path.read_text())
+            original_auth = auth_path.read_text()
+            data = json.loads(original_auth)
         except (OSError, ValueError):
             return None
         tokens = data.get("tokens") or {}
+        account_id = (tokens.get("account_id") or "").strip()
+        if not account_id or (expected_account_id is not None and account_id != expected_account_id):
+            return None
+        if (data.get("auth_mode") or "chatgpt").strip().lower() != "chatgpt":
+            return None
         refresh_token = (tokens.get("refresh_token") or "").strip()
         if not refresh_token:
             return None
@@ -961,6 +971,8 @@ class CodexAppServerClient:
             # A cancellation-resistant HTTP/transport close can finish after
             # shutdown began. It must not publish rotated credentials then.
             self._require_connection_open()
+            if auth_path.read_text() != original_auth:
+                return None
             auth_path.write_text(json.dumps(data))
         except OSError as e:
             if is_execution_control_error(e):
@@ -976,9 +988,6 @@ class CodexAppServerClient:
         # causing codex to 401 again immediately. Derive the chatgpt
         # plan type from the new id_token claims using the same logic
         # as ``_load_chatgpt_login_params``. Codex review #1394 P2.
-        account_id = (tokens.get("account_id") or "").strip()
-        if not account_id:
-            return None
         plan_type: Optional[str] = None
         if new_id_token:
             try:
@@ -1624,10 +1633,16 @@ class CodexAppServerClient:
                 # ``auth.json`` — otherwise long-running sessions would
                 # 401 again immediately because nothing else is
                 # refreshing the file. Codex review #1394 P1.
-                refreshed = await self._refresh_chatgpt_tokens(
-                    cancellation_token=cancellation_token
-                )
-                if refreshed is not None:
+                previous = params.get("previousAccountId")
+                expected = self._chatgpt_account_id or previous
+                refreshed = None
+                if (not self._require_chatgpt_account or isinstance(expected, str) and expected) and (
+                    previous is None or previous == expected
+                ):
+                    refreshed = await self._refresh_chatgpt_tokens(
+                        cancellation_token=cancellation_token, expected_account_id=expected,
+                    )
+                if refreshed is not None and (expected is None or refreshed.get("chatgptAccountId") == expected):
                     result = {
                         "accessToken": refreshed["accessToken"],
                         "chatgptAccountId": refreshed.get(
@@ -1878,6 +1893,8 @@ class CodexAppServerClient:
             await self.ensure_started()
         if self._closed_error and method != "initialize":
             raise self._closed_error
+        if self._require_chatgpt_account and method == "model/list":
+            params = {**(params or {}), "modelProvider": "openai"}
         if not self._require_chatgpt_account or method not in {"thread/start", "turn/start"}:
             return await self._request_unguarded(method, params, timeout=timeout)
         # A turn-level cwd can select the default environment again. Pin the
@@ -1885,6 +1902,7 @@ class CodexAppServerClient:
         isolated = {**(params or {}), "environments": []}
         if method == "turn/start":
             return await self._request_unguarded(method, isolated, timeout=timeout)
+        isolated["modelProvider"] = "openai"
         if isolated.get("dynamicTools"):
             catalog_file = self._direct_tool_catalog_file(isolated.get("model"))
             isolated["config"] = {**isolated.get("config", {}), "model_catalog_json": str(catalog_file)}
@@ -1894,7 +1912,17 @@ class CodexAppServerClient:
             if isinstance(thread, dict) and isinstance(thread.get("id"), str):
                 self._release_thread_start(thread["id"])
             raise CodexAppServerError("Codex did not confirm an environment-free thread")
+        if result.get("modelProvider") != "openai" or (
+            isolated.get("model") and result.get("model") != isolated["model"]
+        ):
+            if isinstance(thread.get("id"), str):
+                self._release_thread_start(thread["id"])
+            raise CodexAppServerError("Codex did not confirm the requested OpenAI Plan provider and model")
         return result
+
+    @property
+    def thread_runtime(self) -> str | None:
+        return self._runtime_home.name if self._runtime_home is not None else None
 
     def _direct_tool_catalog_file(self, model: object) -> Path:
         if self._codex_home is None or not isinstance(model, str) or not model:
