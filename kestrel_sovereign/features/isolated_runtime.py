@@ -9088,6 +9088,7 @@ class ProxyFeature(Feature):
                         and entry.generation == self._child_generation
                         and entry.recovery_ready is not None):
                     entry.recovery_ready.set()
+            self._restart_inventory_child_generation = None
 
     async def _seal_traffic_gate(self) -> None:
         await self._run_traffic_gate_operation(
@@ -9288,7 +9289,6 @@ class ProxyFeature(Feature):
         self._published_catalog_context = context
         self._register_channel_bridge(preserve_registered=preserve_registered_channel)
         self._restart_inventory_pending = False
-        self._restart_inventory_child_generation = None
         self._start_idle_monitor()
 
     async def _start_detached_client(
@@ -10612,19 +10612,28 @@ class ProxyFeature(Feature):
                     _active_config_ingress_fence.reset(token)
                 return
 
-            external_ingress_quiesce = self._new_external_ingress_quiesce()
+            external_ingress_quiesce = None
             gate_closed = False
             body_error: BaseException | None = None
             token = None
             lease = None
             try:
-                if external_ingress_quiesce is not None:
-                    await self._quiesce_external_ingress(
-                        external_ingress_quiesce
-                    )
-                self._config_ingress_live_turn_bypass_active = True
-                gate_closed = True
-                await self._close_traffic_gate_admission()
+                # Hold the lifecycle lock through quiesce and the close edge.
+                # Recovery cannot close admission between the open-gate check
+                # and the producer's acknowledgement.
+                async with self._reload_lock:
+                    if self._restart_inventory_pending:
+                        raise IsolatedRuntimeConfigGenerationChanged(
+                            "Isolated feature restart inventory is still pending."
+                        )
+                    external_ingress_quiesce = self._new_external_ingress_quiesce()
+                    if external_ingress_quiesce is not None:
+                        await self._quiesce_external_ingress(
+                            external_ingress_quiesce
+                        )
+                    self._config_ingress_live_turn_bypass_active = True
+                    gate_closed = True
+                    await self._close_traffic_gate_admission()
                 await self._drain_traffic_gate()
                 lease = _ConfigIngressFenceLease(
                     feature=self,
@@ -16292,14 +16301,26 @@ class ProxyFeature(Feature):
                                 ),
                             )
                             inventory_pending = True
-                            advertised = await _await_owned_facade_lifecycle_operation(
-                                client.list_tools(),
-                                name=f"isolated-supervisor-inventory:{self.name}",
-                                on_timeout=lambda client=client: self._fence_terminal_retirement_timeout(client),
-                                on_late_task=lambda task, client=client: self._retain_terminal_lifecycle_task(
-                                    task, client
-                                ),
-                            )
+                            inventory_unsettled = False
+
+                            def retain_unsettled_inventory(task: _HostOwnedFacadeOperation) -> None:
+                                nonlocal inventory_unsettled
+                                inventory_unsettled = True
+                                self._retain_terminal_lifecycle_task(task, client)
+
+                            try:
+                                advertised = await _await_owned_facade_lifecycle_operation(
+                                    client.list_tools(),
+                                    name=f"isolated-supervisor-inventory:{self.name}",
+                                    on_late_task=retain_unsettled_inventory,
+                                )
+                            except _FacadeLifecycleOperationTimedOut:
+                                if inventory_unsettled:
+                                    self._fence_terminal_retirement_timeout(client)
+                                    raise
+                                raise EOFError(
+                                    "isolated feature inventory deadline exceeded"
+                                ) from None
                             tools = await self._read_client_tool_inventory(
                                 client, advertised=advertised,
                             )
@@ -16733,8 +16754,7 @@ class ProxyFeature(Feature):
             source_generation = self._child_generation
         while True:
             hold_for_recovery = (
-                self._restart_inventory_pending
-                and self._restart_inventory_child_generation == source_generation
+                self._restart_inventory_child_generation == source_generation
             )
             if (
                 self._terminal_lifecycle_latched
@@ -16796,6 +16816,14 @@ class ProxyFeature(Feature):
                     queue_entry.events.put_nowait(detached_event)
                     return
                 except asyncio.QueueFull:
+                    if (queue_entry.recovery_ready is not None
+                            and not queue_entry.recovery_ready.is_set()):
+                        logger.warning(
+                            "Dropping isolated feature %s legacy ingress: "
+                            "recovery buffer full",
+                            self.name,
+                        )
+                        return
                     # A worker owns one current callback and this queue holds
                     # one later callback. Wait outside the lock so the worker
                     # can drain it; no third item allocates host memory.

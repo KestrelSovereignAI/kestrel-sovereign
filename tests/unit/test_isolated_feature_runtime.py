@@ -18473,8 +18473,9 @@ async def test_restart_inventory_holds_new_child_legacy_event(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("inventory_published", [False, True])
 async def test_recovery_held_legacy_event_does_not_cross_later_config_gate(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, inventory_published,
 ):
     """The recovery hold ends at its first reopen, even if a new close wins."""
     from tests.utils.async_waits import wait_until
@@ -18508,6 +18509,8 @@ async def test_recovery_held_legacy_event_does_not_cross_later_config_gate(
         await feature._close_traffic_gate()
         feature._restart_inventory_pending = True
         feature._restart_inventory_child_generation = feature._child_generation
+        if inventory_published:
+            feature._restart_inventory_pending = False
         await feature._client.event_handler({
             "type": "channel.inbound", "payload": {"id": "held", "content": "hello"},
         })
@@ -18530,7 +18533,52 @@ async def test_recovery_held_legacy_event_does_not_cross_later_config_gate(
 
 
 @pytest.mark.asyncio
-async def test_config_refuses_quiesce_while_restart_inventory_is_pending(monkeypatch, tmp_path):
+async def test_recovery_legacy_buffer_overflow_cannot_stall_inventory(
+    monkeypatch, tmp_path, caplog,
+):
+    """A serial SDK reader must reach tools/list after a bounded ingress flood."""
+
+    delivered = []
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=FakeIsolatedClient)
+
+    async def record(message):
+        delivered.append(message["id"])
+        return SimpleNamespace(durably_admitted=True)
+
+    try:
+        await feature.initialize()
+        feature._route_inbound = record  # type: ignore[method-assign]
+        await feature._close_traffic_gate()
+        feature._restart_inventory_pending = True
+        feature._restart_inventory_child_generation = feature._child_generation
+        for index in range(isolated_runtime._MAX_PENDING_NON_CURSOR_INGRESS_EVENTS + 2):
+            await asyncio.wait_for(feature._client.event_handler({
+                "type": "channel.inbound",
+                "payload": {"id": str(index), "content": "hello"},
+            }), timeout=1)
+        assert delivered == []
+        assert "recovery buffer full" in caplog.text
+        feature._restart_inventory_pending = False
+        feature._restart_inventory_child_generation = None
+        await feature._reopen_traffic_gate()
+        from tests.utils.async_waits import wait_until
+        await wait_until(lambda: bool(delivered), timeout=1,
+                         message="Bounded recovery buffer did not drain")
+        assert delivered[0] == "0"
+    finally:
+        feature._restart_inventory_pending = False
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["direct", "endpoint"])
+async def test_config_refuses_quiesce_while_restart_inventory_is_pending(
+    monkeypatch, tmp_path, entry,
+):
     """A config writer cannot quiesce a poller behind recovery's closed gate."""
 
     class QuiescingClient(FakeIsolatedClient):
@@ -18557,7 +18605,11 @@ async def test_config_refuses_quiesce_while_restart_inventory_is_pending(monkeyp
         feature._restart_inventory_pending = True
         await feature._close_traffic_gate()
         with pytest.raises(isolated_runtime.IsolatedRuntimeConfigGenerationChanged):
-            await feature.set_config({"revision": "new"})
+            if entry == "endpoint":
+                async with feature.config_transition_ingress_fence():
+                    await feature.set_config({"revision": "new"})
+            else:
+                await feature.set_config({"revision": "new"})
         assert client.lifecycle_calls == []
         assert feature._client is client
         assert not feature._terminal_lifecycle_latched
@@ -23176,6 +23228,54 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
         if stale_call is not None:
             stale_call.cancel()
             await asyncio.gather(stale_call, return_exceptions=True)
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_settled_restart_inventory_timeout_retries_same_facade(monkeypatch, tmp_path):
+    """A cancelled tools/list with no surviving task is a retryable read failure."""
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+    inventory_cancelled = asyncio.Event()
+
+    class TimedInventoryClient(FakeIsolatedClient):
+        starts = 0
+
+        async def start(self):
+            self.starts += 1
+            await super().start()
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+        async def list_tools(self):
+            if self.starts == 2:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    inventory_cancelled.set()
+                    raise
+            return await super().list_tools()
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=TimedInventoryClient)
+    try:
+        await feature.initialize()
+        monkeypatch.setattr(isolated_runtime, "_FACADE_LIFECYCLE_OPERATION_TIMEOUT", 0.02)
+        unhealthy.set()
+        await asyncio.wait_for(inventory_cancelled.wait(), timeout=5)
+        await wait_until(lambda: feature._health_restart_count == 1,
+                         timeout=10, message="Settled inventory timeout did not retry")
+        assert feature._client.starts == 3
+        assert not feature._terminal_lifecycle_latched
+        assert not feature._traffic_gate.closed
+    finally:
         await feature.shutdown()
 
 
