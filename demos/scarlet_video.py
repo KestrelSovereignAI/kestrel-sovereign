@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import httpx
 
@@ -45,12 +46,23 @@ class RenderTicket:
     project_id: str
     version_id: str
     render_id: str
+    owner: str | None = None
 
     def __post_init__(self) -> None:
         _identifier(self.project_id)
         if _identifier(self.version_id) == "head":
             raise ScarletVideoError("Use the saved Scarlet version ID to export a cut.")
         _identifier(self.render_id)
+        if self.owner is not None:
+            message = "A retained export requires a canonical owner UUID."
+            if not isinstance(self.owner, str):
+                raise ScarletVideoError(message)
+            try:
+                parsed = UUID(self.owner)
+            except ValueError as error:
+                raise ScarletVideoError(message) from error
+            if str(parsed) != self.owner:
+                raise ScarletVideoError(message)
 
     @property
     def status_path(self) -> str:
@@ -61,6 +73,10 @@ class RenderTicket:
             self.project_id, self.version_id, self.render_id
         ) or render.get("kind") != "export" or render.get("quality") != "delivery":
             raise ScarletVideoError("Scarlet returned a render for a different project or revision.")
+        if self.owner is not None:
+            saved = render.get("export")
+            if not isinstance(saved, dict) or saved.get("owner") != self.owner:
+                raise ScarletVideoError("Scarlet did not confirm this attempt's export owner. Reconcile the render.")
 
 
 @dataclass(frozen=True)
@@ -111,17 +127,33 @@ class ScarletVideo:
             response = await self._client.post(endpoint, files={"file": (source.name, media)})
         return _identifier(_object(response, "media").get("id"))
 
-    async def request_export(self, project_id: str, version_id: str) -> RenderTicket:
+    async def request_export(
+        self, project_id: str, version_id: str, *, owner: UUID | None = None
+    ) -> RenderTicket:
         if _identifier(version_id) == "head":
             raise ScarletVideoError("Use the saved Scarlet version ID to export a cut.")
-        response = await self._client.post(
-            f"/api/projects/{_identifier(project_id)}/renders",
-            json={"kind": "export", "quality": "delivery", "version": version_id},
-        )
+        if owner is not None and not isinstance(owner, UUID):
+            raise ScarletVideoError("A retained export requires a canonical owner UUID.")
+        request: dict[str, object] = {"kind": "export", "quality": "delivery", "version": version_id}
+        if owner is not None:
+            request["owner"] = str(owner)
+            request["export"] = {"name": f"{owner}.mp4", "ticket": 1}
+        response = await self._client.post(f"/api/projects/{_identifier(project_id)}/renders", json=request)
         render = _object(response, "render")
-        ticket = RenderTicket(project_id, version_id, _identifier(render.get("id")))
+        ticket = RenderTicket(project_id, version_id, _identifier(render.get("id")), str(owner) if owner else None)
         ticket.check(render)
         return ticket
+
+    async def release_export(self, ticket: RenderTicket) -> None:
+        """Drop only this attempt's hold after the producer records the verified artifact."""
+        if ticket.owner is None:
+            raise ScarletVideoError("This render has no export owner.")
+        render = _object(await self._client.get(ticket.status_path), "render")
+        ticket.check(render)
+        if render.get("state") != "done":
+            raise ScarletVideoError("Cannot release an unfinished export.")
+        response = await self._client.delete(f"/api/renders/{ticket.render_id}/owners/{ticket.owner}")
+        _require_success(response)
 
     async def download_export(self, ticket: RenderTicket, destination: Path, *, timeout: float) -> ExportedClip:
         """Resume a known render by ID. A failed download publishes no file."""
@@ -158,6 +190,8 @@ async def _save_clip(response: httpx.Response, ticket: RenderTicket, destination
                 partial.write(chunk)
                 digest.update(chunk)
                 size += len(chunk)
+            partial.flush()
+            os.fsync(partial.fileno())
         if not size:
             raise ScarletVideoError("Scarlet returned an empty render.")
         os.link(provisional, destination)

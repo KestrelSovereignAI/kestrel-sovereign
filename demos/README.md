@@ -194,8 +194,10 @@ python -m pytest -q -rs tests/integration/test_scarlet_workflow.py
 
 Require both tests to pass. The live test mounts three tools on a disposable
 agent, saves a four-second edit, claims an attempt before requesting a render,
-reopens the Workflows database and retrieves the same export. Inspect
-`scene.mp4` and `export.json` in that test's temporary directory. Keep only
+restarts Scarlet and reopens the Workflows database under the original
+producer lease. It retrieves the single retained export, checks the duration
+and digest, records the receipt and releases only that attempt's hold.
+Inspect `scene.mp4` and `export.json` in the test directory. Keep only
 the clip and receipt as evidence. The engine directory contains private state.
 An unconfirmed attempt requires reconciliation. Never start a second render
 to resolve an unknown outcome. The test invokes the tools directly and does

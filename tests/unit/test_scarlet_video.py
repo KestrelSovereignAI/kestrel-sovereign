@@ -20,6 +20,20 @@ STATUS_ROUTE = f"{PROJECT_ROUTE}/renders/{RENDER}"
 FILE_ROUTE = f"/api/renders/{RENDER}/file"
 
 
+@pytest.mark.parametrize("invalid", ["not-an-owner", "0123456789abcdef0123456789abcdef", 3])
+def test_invalid_owner_cannot_be_used_in_ticket(invalid):
+    with pytest.raises(ScarletVideoError, match="owner UUID"):
+        RenderTicket(PROJECT, VERSION, RENDER, invalid)
+
+
+async def test_invalid_owner_rejected_before_dispatch(editor_endpoint):
+    origin, domain = editor_endpoint
+    async with ScarletVideo.connect(origin, "test-token") as editor:
+        with pytest.raises(ScarletVideoError, match="owner UUID"):
+            await editor.request_export(PROJECT, VERSION, owner="invalid")
+    assert not domain["requests"]
+
+
 @pytest.fixture
 def editor_endpoint():
     domain = {

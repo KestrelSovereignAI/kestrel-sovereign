@@ -84,9 +84,14 @@ version. The producer creates the first Workflows attempt before dispatch so
 competing producers cannot start another render for that stage. It records the
 confirmed render ID with Workflows'
 `ExternalEngineJobLink` for the original attempt. Its project and saved
-version come from the admitted stage inputs. On recovery, the producer
-uses the registered ID and checks all three values at Scarlet before
-downloading. A missing link does not authorize another render.
+version come from the admitted stage inputs. The producer derives a stable
+export owner UUID from the run, stage, attempt and engine. It asks Scarlet
+to retain the export across engine restarts. On recovery, the producer
+checks the registered ID, project, version and owner at Scarlet. It releases
+that hold only after verifying the downloaded clip and recording the receipt.
+A missing link or mismatched owner requires reconciliation. The integration
+test restarts Scarlet and reopens Workflows under the original producer
+lease. Recovery under a different lease remains unverified.
 
 The Kestrel agent gives the editing agent an episode brief, source media,
 scene order, narration, visual and audio acceptance criteria, and a bounded

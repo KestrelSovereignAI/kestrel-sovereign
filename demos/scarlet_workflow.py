@@ -1,9 +1,10 @@
 """Bind an acknowledged Scarlet render to an existing Workflows attempt."""
 
+import json
 from collections.abc import Iterable
 from hashlib import sha256
 from typing import Protocol
-from uuid import uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from kestrel_sdk.operator import ExternalEngineJobLink, RunAttempt, RunStage, RunState
 
@@ -22,10 +23,17 @@ def _identity(attempt: RunAttempt) -> tuple[str, str, str, str]:
     return attempt.run_id, attempt.stage_id, attempt.attempt_id, SCARLET_ENGINE
 
 
+def export_owner(attempt: RunAttempt) -> UUID:
+    """Reconstruct the same Scarlet retention claim from durable Workflows identity."""
+    return uuid5(NAMESPACE_URL, json.dumps(_identity(attempt), separators=(",", ":")))
+
+
 async def remember_render(
     lifecycle: ExportJobRecorder, lease, attempt: RunAttempt, ticket: RenderTicket
 ) -> ExternalEngineJobLink:
     """Record a confirmed response with the current Workflows producer lease."""
+    if ticket.owner != str(export_owner(attempt)):
+        raise ScarletVideoError("The returned owner does not belong to this workflow attempt.")
     link = ExternalEngineJobLink(*_identity(attempt), ticket.render_id)
     saved = await lifecycle.attach_external_job(lease, link)
     if saved != link:
@@ -51,7 +59,7 @@ def recover_render(
     ]
     if len(matches) != 1:
         raise ScarletVideoError("The Scarlet render for this attempt could not be confirmed. Reconcile the attempt before retrying.")
-    return RenderTicket(project_id, version_id, matches[0].external_job_id)
+    return RenderTicket(project_id, version_id, matches[0].external_job_id, str(export_owner(attempt)))
 
 
 def export_stage(run_id: str, project_id: str, version_id: str) -> RunStage:
@@ -79,6 +87,6 @@ async def start_or_recover_render(
     # so only the winner can dispatch even when they share the same lease.
     attempt = RunAttempt(lease.run_id, stage.stage_id, uuid4().hex, 1)
     await lifecycle.create_attempt(lease, attempt)
-    ticket = await video.request_export(project_id, version_id)
+    ticket = await video.request_export(project_id, version_id, owner=export_owner(attempt))
     await remember_render(lifecycle, lease, attempt, ticket)
     return ticket

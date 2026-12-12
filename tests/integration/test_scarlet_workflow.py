@@ -7,14 +7,15 @@ import os
 import re
 import subprocess
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
 from demos.scarlet_video import RenderTicket, ScarletVideo, ScarletVideoError
-from demos.scarlet_workflow import export_stage, recover_render, remember_render, start_or_recover_render
+from demos.scarlet_workflow import export_owner, export_stage, recover_render, remember_render, start_or_recover_render
 from kestrel_sdk.operator import (
     RUN_LAUNCH_ACTION,
     RUN_READ_ACTION,
@@ -69,9 +70,9 @@ async def test_scarlet_render_is_recoverable_in_original_workflow_attempt(tmp_pa
     context = _operator("kestrel-demo")
     backend = SQLiteBackend(path)
     await backend.connect()
-    ticket = RenderTicket("prj_story", "version_saved", "rnd_first")
-    stage = export_stage("story-production", ticket.project_id, ticket.version_id)
+    stage = export_stage("story-production", "prj_story", "version_saved")
     attempt = RunAttempt(stage.run_id, stage.stage_id, "attempt-1", 1)
+    ticket = RenderTicket("prj_story", "version_saved", "rnd_first", str(export_owner(attempt)))
     try:
         service = WorkflowsRunService(backend)
         lease = await _launch_export(service, context, stage)
@@ -81,11 +82,13 @@ async def test_scarlet_render_is_recoverable_in_original_workflow_attempt(tmp_pa
         with pytest.raises(ScarletVideoError, match="Reconcile"):
             await start_or_recover_render(service, lease, context, None,
                                           project_id=ticket.project_id, version_id=ticket.version_id)
+        with pytest.raises(ScarletVideoError, match="owner"):
+            await remember_render(lifecycle, lease, attempt, RenderTicket("prj_story", "version_saved", "rnd_first"))
         first = await remember_render(lifecycle, lease, attempt, ticket)
         assert await remember_render(lifecycle, lease, attempt, ticket) == first
         with pytest.raises(RunConflictError):
             await remember_render(lifecycle, lease, attempt, RenderTicket(
-                ticket.project_id, ticket.version_id, "rnd_different",
+                ticket.project_id, ticket.version_id, "rnd_different", ticket.owner,
             ))
     finally:
         await backend.close()
@@ -114,7 +117,7 @@ async def test_scarlet_render_is_recoverable_in_original_workflow_attempt(tmp_pa
 @asynccontextmanager
 async def _isolated_engine(engine: Path, home: Path):
     """Port zero and a new data root keep personal editor projects out of scope."""
-    log = home / "engine.log"
+    log = home / ("restart.log" if (home / "engine.log").exists() else "engine.log")
     with log.open("xb") as output:
         process = await asyncio.create_subprocess_exec(
             str(engine), "serve", "--port", "0", "--data", str(home / "editor"),
@@ -223,6 +226,8 @@ async def test_live_scarlet_mounted_edit_and_recovered_export(tmp_path, monkeypa
             finally:
                 await backend.close()
 
+    async with _isolated_engine(engine, tmp_path) as origin:
+        async with ScarletVideo.connect(origin, token.read_text().strip()) as editor:
             # An existing attempt must be readable after reopening, without an editor to dispatch to.
             reopened = SQLiteBackend(path)
             await reopened.connect()
@@ -236,6 +241,8 @@ async def test_live_scarlet_mounted_edit_and_recovered_export(tmp_path, monkeypa
                 assert [job.external_job_id for job in jobs] == [ticket.render_id]
             finally:
                 await reopened.close()
+            assets = (await editor._client.get("/api/exports")).json()["renders"]
+            assert [item["id"] for item in assets] == [ticket.render_id], "Export was not retained across restart"
             output = tmp_path / "scene.mp4"
             result = await editor.download_export(recovered, output, timeout=60)
             assert result.bytes_written == output.stat().st_size > 0
@@ -245,3 +252,10 @@ async def test_live_scarlet_mounted_edit_and_recovered_export(tmp_path, monkeypa
             ])
             assert float(probe) == pytest.approx(4, abs=1/30)
             (tmp_path / "export.json").write_text(json.dumps(asdict(result), indent=2) + "\n")
+            with pytest.raises(ScarletVideoError, match="no export owner"):
+                await editor.release_export(replace(recovered, owner=None))
+            with pytest.raises(ScarletVideoError, match="export owner"):
+                await editor.release_export(replace(recovered, owner=str(uuid4())))
+            assert (await editor._client.get("/api/exports")).json()["renders"][0]["id"] == ticket.render_id
+            await editor.release_export(recovered)
+            assert (await editor._client.get("/api/exports")).json()["renders"] == []
