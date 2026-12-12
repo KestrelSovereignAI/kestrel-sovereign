@@ -73,6 +73,24 @@ class TestEffectiveFeatureDenials:
         }
         assert _unverified_feature_denials(features, tuple(features)) == ["future_tool"]
 
+    @pytest.mark.parametrize("alias,value", [
+        ("connectors", True), ("guardianv3.enabled", True),
+        ("unknown_tool", 0), ("unknown_tool", {"enabled": False}),
+    ])
+    def test_effective_keys_outside_feature_inventory_must_also_be_disabled(self, alias, value):
+        features = {
+            "guardianv3": {"enabled": False, "shadow_enabled": False},
+            "guardianv3.shadow_enabled": False,
+            "apps": False,
+            alias: value,
+        }
+        required = ("apps", "guardianv3", "guardianv3.shadow_enabled")
+        assert _unverified_feature_denials(features, required) == [alias]
+
+    def test_disabled_alias_and_reviewed_inference_only_setting_are_allowed(self):
+        features = {"apps": False, "connectors": False, "enable_request_compression": True}
+        assert _unverified_feature_denials(features, ("apps",)) == []
+
 
 class TestOpenAIPlanAdapterClass:
     def test_is_llm_adapter_subclass(self):
