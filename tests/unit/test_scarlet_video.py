@@ -109,6 +109,25 @@ def editor_endpoint():
             assert not owner.is_alive()
 
 
+async def test_import_rejects_unverified_footage_before_contacting_scarlet(editor_endpoint, tmp_path):
+    origin, domain = editor_endpoint
+    source = tmp_path / "original.mp4"
+    original = hashlib.sha256(FOOTAGE).hexdigest()
+    source.write_bytes(FOOTAGE + b"another take")
+    async with ScarletVideo.connect(origin, "test-token") as editor:
+        with pytest.raises(ScarletVideoError, match="SHA-256"):
+            await editor.import_clip(PROJECT, source, expected_sha256="")
+        with pytest.raises(ScarletVideoError, match="differs"):
+            await editor.import_clip(PROJECT, source, expected_sha256=original)
+        source.write_bytes(b"")
+        with pytest.raises(ScarletVideoError, match="empty"):
+            await editor.import_clip(PROJECT, source, expected_sha256=hashlib.sha256(b"").hexdigest())
+        source.unlink()
+        with pytest.raises(FileNotFoundError):
+            await editor.import_clip(PROJECT, source, expected_sha256=original)
+    assert not domain["requests"]
+
+
 async def test_export_follows_pinned_revision_without_queuing_it_again(editor_endpoint, tmp_path):
     origin, domain = editor_endpoint
     source = tmp_path / "original.mp4"
@@ -117,7 +136,8 @@ async def test_export_follows_pinned_revision_without_queuing_it_again(editor_en
 
     async with ScarletVideo.connect(origin, "test-token") as editor:
         assert await editor.create_project("Walkthrough", width=1440, height=900, fps=30) == PROJECT
-        assert await editor.import_clip(PROJECT, source) == "med_recording"
+        digest = hashlib.sha256(FOOTAGE).hexdigest()
+        assert await editor.import_clip(PROJECT, source, expected_sha256=digest) == "med_recording"
         with pytest.raises(ScarletVideoError, match="saved Scarlet version"):
             await editor.request_export(PROJECT, "head")
         ticket = await editor.request_export(PROJECT, VERSION)

@@ -91,6 +91,19 @@ class ExportedClip:
     bytes_written: int
 
 
+def _stage_recording(source: Path, snapshot: Path, expected_sha256: str) -> None:
+    """Send only the exact bytes admitted by the recording receipt."""
+    if not isinstance(expected_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_sha256):
+        raise ScarletVideoError("Supply the SHA-256 from the approved recording receipt.")
+    digest = hashlib.sha256()
+    with source.open("rb") as recording, snapshot.open("xb") as staged:
+        while chunk := recording.read(1024 * 1024):
+            staged.write(chunk)
+            digest.update(chunk)
+        if not staged.tell() or digest.hexdigest() != expected_sha256:
+            raise ScarletVideoError("The source clip is empty or differs from the recording receipt.")
+
+
 class ScarletVideo:
     """Use the engine's HTTP interfaces for inputs and saved render outputs.
 
@@ -126,10 +139,15 @@ class ScarletVideo:
         })
         return _identifier(_object(response, "project").get("id"))
 
-    async def import_clip(self, project_id: str, source: Path) -> str:
+    async def import_clip(self, project_id: str, source: Path, *, expected_sha256: str) -> str:
         endpoint = f"/api/projects/{_identifier(project_id)}/media"
-        with source.open("rb") as media:
-            response = await self._client.post(endpoint, files={"file": (source.name, media)})
+        # A retake can replace the input while HTTPX is streaming the upload.
+        # Stage privately so no unverified bytes reach the project.
+        with TemporaryDirectory(prefix=".scarlet-source-") as directory:
+            snapshot = Path(directory) / "recording"
+            await asyncio.to_thread(_stage_recording, source, snapshot, expected_sha256)
+            with snapshot.open("rb") as media:
+                response = await self._client.post(endpoint, files={"file": (source.name, media)})
         return _identifier(_object(response, "media").get("id"))
 
     async def request_export(

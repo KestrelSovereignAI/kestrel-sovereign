@@ -174,6 +174,12 @@ waiting, so a retry can download the same render by ID. The export includes a
 SHA-256 digest for the workflow's artifact record. Read the access token from
 the isolated engine's private token file and keep media and tokens out of git.
 
+Pass the source SHA-256 recorded at capture to `import_clip` as
+`expected_sha256`. Use the saved receipt from the selected revision.
+Computing a new digest from a candidate file would accept a different take
+under the same name. Import stages one private copy while checking the
+bytes and discards it after the request. Allow disk space for the source.
+
 Use [propose_scene](scarlet_edit.py) for a trim of one recorded shot.
 Pass a caller scoped to the agent’s mounted `project_get`, `timeline_get`
 and `timeline_propose` tools. Supply the project, imported media, clip ID,
@@ -198,11 +204,13 @@ Workflows with external job links, and [the draft MCP implementation](https://gi
 with local stdio profiles. Verify the checkout provides `kestrel_feature_mcp.local`. Set `SCARLET_ENGINE` to the installed engine executable and
 `SCARLET_TEST_CLIP` to an isolated 1920 by 1080, 30 fps demonstration MP4
 at least seven seconds long. Put a visible action between seconds 3 and 7.
+Set `SCARLET_TEST_CLIP_SHA256` from that file’s archived checksum record.
 Use a fresh private temporary directory outside git with FFprobe on PATH.
 
 ```sh
 umask 077
-export SCARLET_ENGINE SCARLET_TEST_CLIP
+export SCARLET_ENGINE SCARLET_TEST_CLIP SCARLET_TEST_CLIP_SHA256
+: "${SCARLET_TEST_CLIP_SHA256:?Set the expected digest from the recording receipt}"
 : "${SCARLET_ENGINE:?Set the local engine path}" "${SCARLET_TEST_CLIP:?Set the source clip}"
 python -m pytest -q -rs tests/integration/test_scarlet_workflow.py
 ```
@@ -215,7 +223,7 @@ database. A second worker claims the run. The expired claim is rejected.
 The new worker retrieves the single retained export, checks the duration
 and digest, records the receipt and releases only that attempt's hold.
 It exercises both decisions, a stale parent, a misbound export and a changed
-file. Inspect `scene.mp4`, `revisions.json` and `export.json` in the test
+file. Inspect `source.json`, `scene.mp4`, `revisions.json` and `export.json` in the test
 directory. Keep only the clip and receipts as evidence. The engine directory contains private state.
 An unconfirmed attempt requires reconciliation. Never start a second render
 to resolve an unknown outcome. The test invokes the tools directly and does

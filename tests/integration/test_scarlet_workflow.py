@@ -216,6 +216,7 @@ async def test_live_scarlet_mounted_edit_and_recovered_export(tmp_path, monkeypa
     """Exercise an actual pinned MCP edit and the first-dispatch path on one isolated run."""
     engine = Path(os.environ["SCARLET_ENGINE"]).resolve(strict=True)
     clip = Path(os.environ["SCARLET_TEST_CLIP"]).resolve(strict=True)
+    source_digest = os.environ["SCARLET_TEST_CLIP_SHA256"]
     tmp_path.chmod(0o700)
     context = _operator("kestrel-demo")
     path = str(tmp_path / "workflows.db")
@@ -223,7 +224,11 @@ async def test_live_scarlet_mounted_edit_and_recovered_export(tmp_path, monkeypa
         token = tmp_path / "editor" / "access-token"
         async with ScarletVideo.connect(origin, token.read_text().strip()) as editor:
             project = await editor.create_project("Recorded action", width=1920, height=1080, fps=30)
-            media = await editor.import_clip(project, clip)
+            with pytest.raises(ScarletVideoError, match="differs"):
+                await editor.import_clip(project, clip, expected_sha256=hashlib.sha256(b"other take").hexdigest())
+            media = await editor.import_clip(project, clip, expected_sha256=source_digest)
+            source = {"project": project, "media": media, "sha256": source_digest}
+            (tmp_path / "source.json").write_text(json.dumps(source, indent=2) + "\n")
             before, after = await _propose_trim(tmp_path, engine, origin, token, project, media, monkeypatch)
             version = after.version
             stage = export_stage("recording", project, version)
