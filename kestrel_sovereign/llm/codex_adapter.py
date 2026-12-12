@@ -155,6 +155,31 @@ class _CodexTurnSettings:
     cwd: str
 
 
+def _unverified_feature_denials(
+    features: dict[str, Any], required: tuple[str, ...],
+) -> list[str]:
+    """Verify the effective config, including Codex 0.177's structured flag."""
+    unverified = []
+    for name in required:
+        value = features.get(name)
+        if value is False:
+            continue
+        # config/read exposes both a typed parent and the literal dotted
+        # flag. Require both representations to agree. Do not generalize
+        # this schema to future tools or accept other falsey JSON values.
+        if (
+            name == "guardianv3"
+            and isinstance(value, dict)
+            and value.keys() == {"enabled", "shadow_enabled"}
+            and value["enabled"] is False
+            and value["shadow_enabled"] is False
+            and features.get("guardianv3.shadow_enabled") is False
+        ):
+            continue
+        unverified.append(name)
+    return sorted(unverified)
+
+
 def _system_content_text(content: Any) -> str:
     """Flatten a ``system``-role message's content to plain text."""
     if isinstance(content, list):
@@ -1440,9 +1465,8 @@ class CodexAdapter(LLMAdapter):
                 "codex config/read returned non-object feature settings; "
                 "refusing to start without a verifiable native-tool boundary."
             )
-        enabled_native = sorted(
-            feature for feature in getattr(app, "_disabled_active_features", ())
-            if features.get(feature) is not False
+        enabled_native = _unverified_feature_denials(
+            features, getattr(app, "_disabled_active_features", ()),
         )
         ambient_execution = sorted(
             key for key in ("hooks", "mcp_servers", "notify")
