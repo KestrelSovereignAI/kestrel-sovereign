@@ -190,17 +190,17 @@ class AwsEc2Fleet:
             await self._advance(record, state.advance("retired"), current)
             return
         if state.stage in {"worker_ready", "fleet_ready"}:
-            fleet = await self._original_fleet(state, current)
             await self._advance(record, state.advance("fleet_closing"), current)
-            if fleet.get("FleetState") not in {"deleted", "deleted_terminating"}:
-                result = await self.call("delete_fleets", current, FleetIds=[state.fleet_id], TerminateInstances=True)
-                if (result.get("UnsuccessfulFleetDeletions")
-                        or one(result, "SuccessfulFleetDeletions").get("FleetId") != state.fleet_id):
-                    raise ResourceOutcomeUnknown("original EC2 Fleet deletion acknowledgement differs")
         attachments_confirmed = False
         if record.aws_ec2.stage == "fleet_closing":
             fleet = await self._original_fleet(state, current)
             fleet_state = fleet.get("FleetState")
+            if fleet_state not in {"deleted", "deleted_terminating"}:
+                result = await self.call("delete_fleets", current, FleetIds=[state.fleet_id], TerminateInstances=True)
+                if (result.get("UnsuccessfulFleetDeletions")
+                        or one(result, "SuccessfulFleetDeletions").get("FleetId") != state.fleet_id):
+                    raise ResourceOutcomeUnknown("original EC2 Fleet deletion acknowledgement differs")
+                fleet_state = (await self._original_fleet(state, current)).get("FleetState")
             if fleet_state == "deleted_terminating" and state.worker is not None:
                 # Fleet state can lag the exact worker and its attachments. While
                 # the Fleet is deleting, a missing instance is insufficient proof.
@@ -213,16 +213,27 @@ class AwsEc2Fleet:
             if not attachments_confirmed:
                 await self._require_removed_attachments(record.aws_ec2, current)
             await self._advance(record, record.aws_ec2.advance("fleet_closed"), current)
-        if record.aws_ec2.stage in {"template_ready", "fleet_declined", "fleet_closed"}:
+        first_template_close = record.aws_ec2.stage in {"template_ready", "fleet_declined", "fleet_closed"}
+        if first_template_close:
             await self._advance(record, record.aws_ec2.advance("template_closing"), current)
-            result = await self.call("delete_launch_template", current, LaunchTemplateId=state.template_id)
-            if result.get("LaunchTemplate", {}).get("LaunchTemplateId") != state.template_id:
-                raise ResourceOutcomeUnknown("original EC2 template deletion acknowledgement differs")
         if record.aws_ec2.stage == "template_closing":
-            result = await self.call("describe_launch_templates", current, LaunchTemplateIds=[state.template_id])
-            if result.get("NextToken") or result.get("LaunchTemplates") != []:
-                raise ResourceOutcomeUnknown("original EC2 launch template retirement is unconfirmed")
+            if first_template_close or not await self._template_absent(state, current):
+                result = await self.call("delete_launch_template", current, LaunchTemplateId=state.template_id)
+                if result.get("LaunchTemplate", {}).get("LaunchTemplateId") != state.template_id:
+                    raise ResourceOutcomeUnknown("original EC2 template deletion acknowledgement differs")
+                if not await self._template_absent(state, current):
+                    raise ResourceOutcomeUnknown("original EC2 launch template retirement is unconfirmed")
             await self._advance(record, record.aws_ec2.advance("retired"), current)
+
+    async def _template_absent(self, state, current):
+        result = await self.call("describe_launch_templates", current, LaunchTemplateIds=[state.template_id])
+        if not result.get("NextToken") and result.get("LaunchTemplates") == []:
+            return True
+        template = one(result, "LaunchTemplates")
+        if (template.get("LaunchTemplateId") != state.template_id
+                or template.get("LaunchTemplateName") != "kestrel-visual-" + state.client_token):
+            raise ResourceConflict("original EC2 launch template cleanup identity differs")
+        return False
 
     async def _recover_template(self, record, current):
         state = record.aws_ec2

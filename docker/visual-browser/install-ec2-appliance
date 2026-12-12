@@ -1,0 +1,68 @@
+#!/bin/bash
+# Install a reviewed payload into a dedicated, offline AL2023 ARM64 image.
+set -euo pipefail
+umask 077
+
+test "$#" -eq 2
+test "$(id -u)" = 0
+test "$(uname -m)" = aarch64
+source_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+payload=$(cd -- "$1" && pwd)
+manifest_sha=$2
+[[ "$manifest_sha" =~ ^[0-9a-f]{64}$ ]]
+base=/usr/local/lib/kestrel-ec2
+test ! -e "$base"
+systemctl cat amazon-ssm-agent.service >/dev/null
+
+cd "$payload"
+printf '%s  %s\n' "$manifest_sha" SHA256SUMS | sha256sum --strict --check --status
+wheel=(kestrel_sovereign-*-py3-none-any.whl)
+test "${#wheel[@]}" -eq 1
+for input in docker-29.8.2.tgz worker-images.tar image-facts.json "${wheel[0]}"; do
+    test -f "$input"
+    awk -v name="$input" '$2 == name && length($1) == 64 && $1 ~ /^[0-9a-f]+$/ { count++ }
+        END { exit count != 1 }' SHA256SUMS
+done
+sha256sum --strict --check --status SHA256SUMS
+
+staging=$(mktemp -d /run/kestrel-appliance.XXXXXX)
+trap 'rm -rf -- "$staging"' EXIT
+tar -xzf docker-29.8.2.tgz -C "$staging"
+install -m 0755 "$staging"/docker/* /usr/local/bin/
+install -m 0644 "$source_dir/kestrel-appliance-docker.service" /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now kestrel-appliance-docker.service
+
+docker=(/usr/local/bin/docker --config "$staging" --host unix:///run/docker.sock)
+for attempt in {1..45}; do
+    if "${docker[@]}" info >/dev/null 2>&1; then break; fi
+    sleep 1
+done
+test "$("${docker[@]}" version --format '{{.Server.Version}} {{.Server.Os}} {{.Server.Arch}}')" = '29.8.2 linux arm64'
+"${docker[@]}" image load --input worker-images.tar
+
+for role in browser broker; do
+    digest=$(python3 -c 'import json,sys; print(json.load(open("image-facts.json"))[sys.argv[1]]["loaded_arm64_config_digest"])' "$role")
+    [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+    test "$("${docker[@]}" image inspect "$digest" --format '{{.Id}} {{.Os}} {{.Architecture}}')" = "$digest linux arm64"
+    "${docker[@]}" run --rm --network none --pull never --read-only --user 0:0 --cap-drop ALL \
+        --security-opt no-new-privileges --entrypoint python \
+        --mount "type=bind,src=$payload/${wheel[0]},dst=/core.whl,readonly" \
+        --mount "type=bind,src=$source_dir/verify-ec2-appliance-wheel.py,dst=/verify.py,readonly" \
+        "$digest" -IB /verify.py /core.whl
+done
+broker_digest=$(python3 -c 'import json; print(json.load(open("image-facts.json"))["broker"]["loaded_arm64_config_digest"])')
+
+install -d -m 0755 "$base"
+install -m 0644 image-facts.json SHA256SUMS "$base/"
+printf '%s\n' "$broker_digest" >"$base/broker-image"
+chmod 0644 "$base/broker-image"
+install -D -m 0755 "$source_dir/ec2-guest-bootstrap" /usr/local/libexec/kestrel-ec2-guest-bootstrap
+install -m 0644 "$source_dir/kestrel-ec2-enrollment.socket" "$source_dir/kestrel-ec2-enrollment@.service" /etc/systemd/system/
+printf '%s\n' 'd /run/kestrel-ec2 0700 root root -' 'd /run/kestrel-ec2/docker-config 0700 root root -' \
+    | install -m 0644 /dev/stdin /etc/tmpfiles.d/kestrel-ec2.conf
+systemd-tmpfiles --create /etc/tmpfiles.d/kestrel-ec2.conf
+systemctl daemon-reload
+systemd-analyze verify /etc/systemd/system/kestrel-ec2-enrollment.socket /etc/systemd/system/kestrel-ec2-enrollment@.service
+systemctl mask --now sshd.service
+"$source_dir/seal-ec2-enrollment"

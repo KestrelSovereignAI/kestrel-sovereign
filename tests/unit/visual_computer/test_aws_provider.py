@@ -39,6 +39,7 @@ from tests.unit.visual_computer.test_aws_ssm_custody import local_forwarding_pro
 @pytest.mark.parametrize("fleet_outcome", (
     "release", "expired", "lost_create", "no_worker", "preflight_declined", "wrong_account",
     "template_declined", "fleet_declined", "ssm_unknown", "deadline_while_enrolling",
+    "retry_fleet_delete", "retry_template_delete", "confirm_template_absent",
 ))
 async def test_registry_runtime_uses_one_durable_lease_for_ec2_and_ssm(
     harness, tmp_path, pilot, native_instance, fleet_outcome, monkeypatch,
@@ -199,11 +200,13 @@ async def test_registry_runtime_uses_one_durable_lease_for_ec2_and_ssm(
             "LatestVersionNumber": 1, "DefaultVersionNumber": 1}}, plan.launch_template_parameters())
         e.add_response("describe_launch_template_versions", {"LaunchTemplateVersions": [version]},
                        {"LaunchTemplateId": TEMPLATE, "Versions": ["1"]})
-        if fleet_outcome in {"lost_create", "no_worker", "fleet_declined"}:
+        template_retry = fleet_outcome in {"retry_template_delete", "confirm_template_absent"}
+        fleet_declined = fleet_outcome == "fleet_declined" or template_retry
+        if fleet_outcome in {"lost_create", "no_worker", "retry_fleet_delete"} or fleet_declined:
             if fleet_outcome == "lost_create":
                 e.add_client_error("create_fleet", service_error_code="InternalError", http_status_code=500,
                                    expected_params=plan.fleet_parameters(version))
-            elif fleet_outcome == "fleet_declined":
+            elif fleet_declined:
                 e.add_client_error("create_fleet", service_error_code="UnauthorizedOperation", http_status_code=403,
                                    expected_params=plan.fleet_parameters(version))
             else:
@@ -211,13 +214,14 @@ async def test_registry_runtime_uses_one_durable_lease_for_ec2_and_ssm(
                 e.add_response("describe_fleets", {"Fleets": [fleet]}, {"FleetIds": [FLEET]})
                 e.add_client_error("describe_fleet_instances", service_error_code="InternalError", http_status_code=500,
                                    expected_params={"FleetId": FLEET})
-            error = ResourceUnsupported if fleet_outcome == "fleet_declined" else ResourceOutcomeUnknown
+            error = ResourceUnsupported if fleet_declined else ResourceOutcomeUnknown
             with harness.bind(context):
                 with pytest.raises(error):
                     await runtime.admit(context, request)
                 row = await harness.repository.get(request.scope, request_id=request.request_id)
-                expected_stage = {"fleet_declined": "fleet_declined", "lost_create": "fleet_pending", "no_worker": "fleet_ready"}
-                assert row.aws_ec2.stage == expected_stage[fleet_outcome] and row.lease.provider_resource_id is None
+                expected_stage = "fleet_declined" if fleet_declined else (
+                    "fleet_pending" if fleet_outcome == "lost_create" else "fleet_ready")
+                assert row.aws_ec2.stage == expected_stage and row.lease.provider_resource_id is None
                 if fleet_outcome == "no_worker":
                     old_activity = runtime._now() - timedelta(seconds=request.idle_ttl_seconds + 1)
                     await runtime.repository.save(request.scope, row.model_copy(update={"last_activity_at": old_activity}))
@@ -230,7 +234,16 @@ async def test_registry_runtime_uses_one_durable_lease_for_ec2_and_ssm(
                     with pytest.raises(ResourceOutcomeUnknown, match="acknowledgement needs reconciliation"):
                         await runtime.release(context, row.session_id)
                     e.add_response("describe_fleets", {"Fleets": [fleet]}, {"MaxResults": 100})
-                if fleet_outcome != "fleet_declined":
+                if fleet_outcome == "retry_fleet_delete":
+                    e.add_response("describe_fleets", {"Fleets": [fleet]}, {"FleetIds": [FLEET]})
+                    e.add_client_error("delete_fleets", service_error_code="InternalError", http_status_code=500,
+                                       expected_params={"FleetIds": [FLEET], "TerminateInstances": True})
+                    checked_account()
+                    with pytest.raises(ResourceOutcomeUnknown, match="delete_fleets outcome is unconfirmed"):
+                        await runtime.release(context, row.session_id)
+                    held = await harness.repository.get(request.scope, session_id=row.session_id)
+                    assert held.phase == "releasing" and held.aws_ec2.stage == "fleet_closing"
+                if not fleet_declined:
                     fleet_removed()
                     network = [{"Name": "subnet-id", "Values": [profile.subnet_id]},
                                {"Name": "group-id", "Values": [profile.security_group_id]}]
@@ -242,7 +255,21 @@ async def test_registry_runtime_uses_one_durable_lease_for_ec2_and_ssm(
                         e.add_response("describe_volumes", {"Volumes": []}, {"Filters": tags})
                         e.add_response("describe_network_interfaces", {"NetworkInterfaces": interfaces},
                                        {"Filters": network, "MaxResults": 5})
-                template_removed()
+                if template_retry:
+                    e.add_client_error("delete_launch_template", service_error_code="InternalError", http_status_code=500,
+                                       expected_params={"LaunchTemplateId": TEMPLATE})
+                    checked_account()
+                    with pytest.raises(ResourceOutcomeUnknown, match="delete_launch_template outcome is unconfirmed"):
+                        await runtime.release(context, row.session_id)
+                    held = await harness.repository.get(request.scope, session_id=row.session_id)
+                    assert held.phase == "releasing" and held.aws_ec2.stage == "template_closing"
+                    templates = [] if fleet_outcome == "confirm_template_absent" else [{
+                        "LaunchTemplateId": TEMPLATE, "LaunchTemplateName": version["LaunchTemplateName"],
+                    }]
+                    e.add_response("describe_launch_templates", {"LaunchTemplates": templates},
+                                   {"LaunchTemplateIds": [TEMPLATE]})
+                if fleet_outcome != "confirm_template_absent":
+                    template_removed()
                 checked_account()
                 if fleet_outcome == "no_worker":
                     with pytest.raises(ResourceOutcomeUnknown, match="attachment retirement"):
@@ -254,6 +281,11 @@ async def test_registry_runtime_uses_one_durable_lease_for_ec2_and_ssm(
             e.assert_no_pending_responses()
             identity.assert_no_pending_responses()
             assert [name for name, _ in native_writes].count("create_fleet") == 1
+            if fleet_outcome == "retry_fleet_delete":
+                assert [name for name, _ in native_writes].count("delete_fleets") == 2
+            if template_retry:
+                assert [name for name, _ in native_writes].count("delete_launch_template") == (
+                    1 if fleet_outcome == "confirm_template_absent" else 2)
             assert all(lease_id == row.lease.lease_id for _, lease_id in native_writes)
             return
 
@@ -273,7 +305,6 @@ async def test_registry_runtime_uses_one_durable_lease_for_ec2_and_ssm(
                                http_status_code=500, expected_params=worker.management_node_parameters())
             deleting = {"Fleets": [{**fleet, "FleetState": "deleted_terminating"}]}
             fleet_lookup = {"FleetIds": [FLEET]}
-            e.add_response("describe_fleets", deleting, fleet_lookup)
             e.add_response("describe_fleets", deleting, fleet_lookup)
             e.add_client_error("describe_instances", service_error_code="InvalidInstanceID.NotFound",
                                expected_params=lookup["DescribeInstances"])
@@ -346,10 +377,7 @@ async def test_registry_runtime_uses_one_durable_lease_for_ec2_and_ssm(
             row = await harness.repository.get(request.scope, request_id=request.request_id)
             assert row.phase == "released" and row.aws_ec2.stage == "retired" and row.aws_ssm.retired
             return
-        if fleet_outcome == "expired":
-            e.add_response("describe_fleets", {"Fleets": [{**fleet, "FleetState": "deleted_terminating"}]},
-                           {"FleetIds": [FLEET]})
-        else:
+        if fleet_outcome != "expired":
             e.add_response("describe_fleets", {"Fleets": [fleet]}, {"FleetIds": [FLEET]})
             e.add_response("delete_fleets", {"SuccessfulFleetDeletions": [{"FleetId": FLEET}]},
                            {"FleetIds": [FLEET], "TerminateInstances": True})

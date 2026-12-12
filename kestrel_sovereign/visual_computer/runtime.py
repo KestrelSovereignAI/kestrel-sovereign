@@ -451,7 +451,9 @@ class VisualComputerRuntime:
         await self.repository.save(scope, record, check)
         ready = await self._call(context, check, provider.inspect, scope, record.lease)
         self._lease(record, ready)
-        record.lease, record.phase, record.last_activity_at = ready, "active", self._now()
+        record.lease, record.phase = ready, "active"
+        if record.aws_ec2 is not None:
+            record.last_activity_at = self._now()
         await self.repository.save(scope, record, check)
         self._verified_sessions.add(self._key(scope, record.session_id))
         return session

@@ -18,7 +18,7 @@ test "${#digest}" = 64
 
 exec /usr/local/bin/docker --config "$private/docker-config" --host unix:///run/docker.sock run \
     --pull=never --rm -i --name kestrel-ec2-bootstrap-control --user 0:0 --network none --read-only \
-    --env "PYTHONPATH=$install_root/installed" --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+    --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
     --mount "type=bind,src=$install_root,dst=$install_root,readonly" \
     --mount "type=bind,src=$private,dst=$private" \
     --mount type=bind,src=/usr/local/bin/docker,dst=/usr/local/bin/docker,readonly \
