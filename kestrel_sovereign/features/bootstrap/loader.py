@@ -20,8 +20,8 @@ import logging
 from os.path import realpath
 from collections import OrderedDict
 from dataclasses import dataclass
-from errno import ELOOP
 from pathlib import Path
+from stat import S_ISLNK
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Sequence
 
 from kestrel_sovereign.bootstrap.soul_durability import SOUL_FILENAME
@@ -75,6 +75,14 @@ class IndexOnlyFileError(ValueError):
             f"{filename} is never loaded into the prompt as its own text: it "
             "reaches the prompt only as the index rendered from it (#4418)"
         )
+
+
+@dataclass(frozen=True)
+class _SourceInspection:
+    """The selected path and the first unusable SOUL seed passed on the way."""
+
+    path: Optional[Path] = None
+    error: Optional[OSError] = None
 
 
 class RenderedSectionOverBudget(Exception):
@@ -269,7 +277,7 @@ class BootstrapLoader:
         self._refused: set = set()
         self._loaded = False
 
-    def is_index_only(self, filename: str) -> bool:
+    def is_index_only(self, filename: str, *, require_access: bool = True) -> bool:
         """Whether ``filename`` names, or opens, a file of
         :data:`INDEX_ONLY_FILES`: by its name in any case, or as the same
         file under another name (a link) in the search paths."""
@@ -277,8 +285,10 @@ class BootstrapLoader:
             return True
         # Registration needs an inspectable source even when there is no
         # index-only file to compare against.
-        found = self._find_file(filename, require_soul_access=True)
-        return found is not None and self._is_index_only_path(found)
+        source = self._inspect_source(filename)
+        if require_access and source.error is not None:
+            raise source.error
+        return source.path is not None and self._is_index_only_path(source.path)
 
     def _is_index_only_path(self, path: Path) -> bool:
         """Whether ``path`` is the same file as a file of
@@ -299,13 +309,15 @@ class BootstrapLoader:
         the name was admitted.
         """
         try:
-            index_only = self.is_index_only(filename)
-        except OSError:
+            index_only = self.is_index_only(filename, require_access=not existing)
+        except OSError as exc:
             if filename != SOUL_FILENAME or not existing:
                 raise
-            # The load step repeats the alias check before reading and
-            # records any failure that canonical SOUL can replace.
-            return True
+            # Seed lookup errors are carried by the inspection. An error here
+            # means the selected file's index-only identity could not be checked.
+            self._rejected_names.add(filename)
+            logger.warning("Bootstrap: cannot check %s for an index-only alias: %s", filename, exc)
+            return False
         if index_only:
             self._rejected_names.add(filename)
             logger.warning(
@@ -373,7 +385,8 @@ class BootstrapLoader:
             cache[filename] = content
             self._resolved_paths[filename] = source or f"in-memory:{filename}"
             self._resolved_targets[filename] = source or f"in-memory:{filename}"
-            self._load_failures.discard(filename)
+            if source is not None and filename not in self._refused:
+                self._load_failures.discard(filename)
 
     def list_files(self) -> List[Dict[str, Any]]:
         """List all loaded bootstrap files with metadata.
@@ -410,7 +423,7 @@ class BootstrapLoader:
                 # Rendered, not read: nothing to show is "not found"; a
                 # section the budget or a failed render left out is
                 # "skipped (...)", which bootstrap_reload reports as dropped.
-                found_path = self._find_file(section.source)
+                found_path = self._inspect_source(section.source).path
                 skipped = self._sections_skipped.get(filename)
                 result.append({
                     "name": filename,
@@ -421,7 +434,7 @@ class BootstrapLoader:
                 })
             else:
                 # Try to find the file path even if not loaded
-                found_path = self._find_file(filename)
+                found_path = self._inspect_source(filename).path
                 if filename in self._refused:
                     status = "refused (index-only file)"
                 elif found_path:
@@ -757,6 +770,15 @@ class BootstrapLoader:
         total_chars = 0
         missing: List[str] = []
 
+        # A budget break before SOUL must not turn a failed inspection into
+        # an optional absence. Only a successful read or canonical SOUL can
+        # supersede the failed seed.
+        soul = _SourceInspection()
+        if SOUL_FILENAME in self._file_order and SOUL_FILENAME not in self._sections:
+            soul = self._inspect_source(SOUL_FILENAME)
+            if soul.error is not None:
+                self._load_failures.add(SOUL_FILENAME)
+
         for filename in self._file_order:
             section = self._sections.get(filename)
             if section is not None:
@@ -811,7 +833,7 @@ class BootstrapLoader:
                 source_path = (
                     section.source_path()
                     if section.source_path is not None
-                    else self._find_file(section.source)
+                    else self._inspect_source(section.source).path
                 )
                 self._cache[filename] = content
                 self._resolved_paths[filename] = (
@@ -830,8 +852,12 @@ class BootstrapLoader:
                 )
                 continue
 
-            filepath = self._find_file(filename)
+            source = soul if filename == SOUL_FILENAME else self._inspect_source(filename)
+            filepath = source.path
             if filepath is None:
+                if source.error is not None:
+                    logger.warning("Failed to inspect bootstrap file %s: %s", filename, source.error)
+                    continue
                 # All entries in DEFAULT_BOOTSTRAP_FILES are explicitly
                 # optional (see the module docstring). A fresh agent has
                 # none of them, so logging a WARNING per missing file
@@ -869,6 +895,8 @@ class BootstrapLoader:
                 # Path.read_text used universal newlines. Preserve those
                 # exact prompt bytes and budgets when moving to descriptor reads.
                 raw_content = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+                if source.error is not None:
+                    self._load_failures.discard(filename)
                 source_chars = len(raw_content)
                 content = raw_content
                 if not content.strip():
@@ -921,48 +949,35 @@ class BootstrapLoader:
 
         self._loaded = True
 
-    def _find_file(self, filename: str, *, require_soul_access: bool = False) -> Optional[Path]:
-        """Find a file across search paths (agent-specific first).
-
-        Returns the first match, giving priority to the agent data path,
-        then extra paths in order.
-        """
-        uninspectable_soul = None
+    def _inspect_source(self, filename: str) -> _SourceInspection:
+        """Select in search order, retaining errors separately from the path."""
+        first_error = None
         for directory in self._search_paths():
             candidate = directory / filename
-            if self._strict_source_lookup:
+            if filename == SOUL_FILENAME:
+                try:
+                    try:
+                        entry = candidate.lstat()
+                    except (FileNotFoundError, NotADirectoryError):
+                        continue
+                    if S_ISLNK(entry.st_mode):
+                        candidate.stat()
+                except OSError as exc:
+                    if first_error is None:
+                        first_error = exc
+                    continue
+            elif self._strict_source_lookup:
                 try:
                     candidate.lstat()
                 except FileNotFoundError:
                     continue
                 except OSError as exc:
                     raise ValueError(f"Cannot inspect bootstrap source {candidate}: {exc}") from exc
-                # Retain evidence that a seed exists even when its target
-                # cannot be opened. Only canonical SOUL can supersede that
-                # failure during strict ratification.
-                if filename == SOUL_FILENAME and require_soul_access:
-                    candidate.stat()
-                return candidate
-            if filename == SOUL_FILENAME:
-                try:
-                    candidate.stat()
-                except (FileNotFoundError, NotADirectoryError):
-                    continue
-                except OSError as exc:
-                    if exc.errno == ELOOP:
-                        continue
-                    if require_soul_access:
-                        raise
-                    # Keep searching as normal startup did. If nothing else
-                    # loads, retain the first unusable seed as a load failure.
-                    if uninspectable_soul is None:
-                        uninspectable_soul = candidate
-                    continue
-                return candidate
-            if candidate.exists():
-                return candidate
+            elif not candidate.exists():
+                continue
+            return _SourceInspection(candidate, first_error)
 
-        return uninspectable_soul
+        return _SourceInspection(error=first_error)
 
     def _search_paths(self) -> List[Path]:
         """The directories searched, agent-specific first."""
