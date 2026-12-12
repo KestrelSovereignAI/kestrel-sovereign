@@ -22744,7 +22744,8 @@ async def test_health_parent_cancellation_payload_wins_same_turn_as_child(
 @pytest.mark.asyncio
 @pytest.mark.parametrize('scenario', [
     'changed', 'previously-unverified', 'displaced-channel', 'inventory-retry',
-    'inventory-retry-config', 'start-retry-config',
+    'inventory-retry-config', 'start-retry-config', 'inventory-eof', 'inventory-retry-idle',
+    'inventory-retry-bypass', 'inventory-retry-live-config',
 ])
 async def test_health_restart_refreshes_tools_and_revision_before_reopening(monkeypatch, tmp_path, scenario):
     from kestrel_sdk.resources import ResourceConflict
@@ -22753,11 +22754,13 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
     unstable = asyncio.Event()
     failed_restart = asyncio.Event()
     stopped_generations = []
-    retry_inventory = scenario in ('inventory-retry', 'inventory-retry-config')
+    retry_inventory = scenario.startswith('inventory-')
+    live_config = scenario == 'inventory-retry-live-config'
     retry_start = scenario == 'start-retry-config'
 
     class RestartClient(FakeIsolatedClient):
         starts = 0
+        supports_config_transition = live_config
 
         async def start(self):
             self.starts += 1
@@ -22777,13 +22780,18 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
             await super().stop()
 
         async def list_tools(self):
-            if retry_inventory and self.starts == 2:
+            if retry_inventory and self.starts == 2 and not failed_restart.is_set():
                 failed_restart.set()
+                if scenario == 'inventory-eof':
+                    raise EOFError('Replacement stream closed before inventory')
                 raise ConnectionError('One unavailable tool inventory')
             tools = await super().list_tools()
             if self.starts > 1:
                 tools[0]['description'] = 'Replacement tool'
             return tools
+
+        async def prepare_config_transition(self, config):
+            return ConfigTransitionResult.applied()
 
         @property
         def capabilities(self):
@@ -22799,6 +22807,7 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
     executable, site_packages = _write_console_service(tmp_path / 'bin-env')
     monkeypatch.setenv('KESTREL_FEATURE_TESTFEATURE_BIN', str(executable))
     feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=RestartClient)
+    stale_call = None
     try:
         with monkeypatch.context() as patch:
             if scenario == 'previously-unverified':
@@ -22819,6 +22828,35 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
         if retry_inventory or retry_start:
             await asyncio.wait_for(failed_restart.wait(), timeout=5)
             assert feature._traffic_gate.closed
+        if scenario == 'inventory-retry-idle':
+            feature._last_used_monotonic -= 7200
+            assert not await feature._retire_idle_generation(
+                expected_activity_generation=feature._activity_generation,
+                expected_last_used=feature._last_used_monotonic,
+            )
+            assert not feature._idle_retired
+        if scenario == 'inventory-retry-bypass':
+            feature._config_ingress_live_turn_bypass_active = True
+            agent._caller_belongs_to_live_turn = Mock(return_value=True)
+            stale_call = asyncio.create_task(original.execute(message='stale'))
+            await wait_until(
+                lambda: stale_call.done() or bool(feature._traffic_gate._condition._waiters),
+                timeout=1, message='Stale call did not attempt traffic admission',
+            )
+            assert not stale_call.done()
+            assert feature._client.calls == []
+        if live_config:
+            restarting_client = feature._client
+            await feature.set_config({'mode': 'current'})
+            assert feature._client is restarting_client
+            assert feature._client.starts == 2
+            assert not feature._traffic_gate.closed
+            assert feature._published_catalog_context is None
+            assert not feature._can_retire_tool_catalog()
+            replacement, = feature.get_tools()
+            assert replacement is not original
+            assert (await replacement.execute(message='current'))['success']
+            return
         if scenario in ('inventory-retry-config', 'start-retry-config'):
             previous = feature._client
             generation = feature._reload_gen
@@ -22842,9 +22880,15 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
             assert stopped_generations == [1, 2]
             assert feature._client.starts == 3
         with pytest.raises(ResourceConflict, match='Isolated tool registration changed'):
-            await original.execute(message='stale')
+            if stale_call is not None:
+                await stale_call
+            else:
+                await original.execute(message='stale')
         assert (await replacement.execute(message='current'))['success']
     finally:
+        if stale_call is not None:
+            stale_call.cancel()
+            await asyncio.gather(stale_call, return_exceptions=True)
         await feature.shutdown()
 
 

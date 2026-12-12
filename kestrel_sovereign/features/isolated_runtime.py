@@ -1772,13 +1772,16 @@ class _TrafficGate:
     """
 
     def __init__(self, *, before_reset: Callable[[], None] | None = None,
-                 can_reopen: Callable[[], bool] | None = None) -> None:
+                 admission_ready: Callable[[], bool] | None = None) -> None:
         self._condition = asyncio.Condition()
         self._closed = False
         self._sealed = False
         self._active = 0
         self._before_reset = before_reset
-        self._can_reopen = can_reopen
+        self._admission_ready = admission_ready
+
+    def _is_admission_ready(self) -> bool:
+        return self._admission_ready is None or self._admission_ready()
 
     @property
     def closed(self) -> bool:
@@ -1813,12 +1816,12 @@ class _TrafficGate:
             self._closed = True
 
     async def close_if_idle(self) -> bool:
-        """Atomically close admission only when no work is already admitted."""
+        """Close admission only when the idle caller can take ownership."""
 
         async with self._condition:
             if self._sealed:
                 raise _TrafficGateTerminalError()
-            if self._active:
+            if self._active or not self._is_admission_ready():
                 return False
             self._closed = True
             return True
@@ -1854,7 +1857,7 @@ class _TrafficGate:
             # A terminal proxy may only be reset by an explicit successful
             # initialize.  Cleanup for a cancelled transition must never turn
             # a quarantine/shutdown into an accidental reopen.
-            if not self._sealed and (self._can_reopen is None or self._can_reopen()):
+            if not self._sealed and self._is_admission_ready():
                 self._closed = False
                 self._condition.notify_all()
 
@@ -1868,7 +1871,7 @@ class _TrafficGate:
             # condition and the stale initializer then reopens traffic.
             if self._before_reset is not None:
                 self._before_reset()
-            if self._can_reopen is not None and not self._can_reopen():
+            if not self._is_admission_ready():
                 return
             self._sealed = False
             self._closed = False
@@ -1888,17 +1891,19 @@ class _TrafficGate:
         allow_while_closed: bool | Callable[[], bool] = False,
     ):
         async with self._condition:
-            while self._closed and not self._sealed:
-                # Resolve dynamic authority only after taking the gate lock.
-                # Computing it at the call site would leave a scheduling gap
-                # where a config transition could close admission afterward.
-                may_bypass = (
-                    allow_while_closed()
-                    if callable(allow_while_closed)
-                    else allow_while_closed
-                )
-                if may_bypass:
-                    break
+            while not self._sealed:
+                # Resolve both recovery and config authority under the gate
+                # lock. An active turn can bypass only a finite config fence.
+                if self._is_admission_ready():
+                    if not self._closed:
+                        break
+                    may_bypass = (
+                        allow_while_closed()
+                        if callable(allow_while_closed)
+                        else allow_while_closed
+                    )
+                    if may_bypass:
+                        break
                 if not wait_for_open:
                     raise _TrafficGateClosedError()
                 await self._condition.wait()
@@ -7463,7 +7468,7 @@ class ProxyFeature(Feature):
         self._restart_inventory_pending = False
         self._traffic_gate = _TrafficGate(
             before_reset=self._assert_child_start_allowed,
-            can_reopen=lambda: not self._restart_inventory_pending,
+            admission_ready=lambda: not self._restart_inventory_pending,
         )
         agent_attributes = getattr(agent, "__dict__", {})
         default_idle_timeout: float | None = (
@@ -9242,7 +9247,9 @@ class ProxyFeature(Feature):
         if client is None:
             raise RuntimeError("isolated feature client is unavailable after live config apply")
         refreshed_tools = await self._read_client_tool_inventory(client)
-        context = self._published_catalog_context
+        # A live config apply can publish the replacement's inventory even
+        # if health recovery never verified its launch revision.
+        context = None if self._restart_inventory_pending else self._published_catalog_context
         if context is not None:
             context = replace(context, config_digest=self._tool_catalog_mapping_digest(self._host_config))
         self._publish_refreshed_client_inventory(client, refreshed_tools, context)
@@ -16292,7 +16299,7 @@ class ProxyFeature(Feature):
                                 "Isolated feature %s restart failed", self.name
                             )
                             if inventory_pending:
-                                if not isinstance(error, (OSError, ProtocolError)):
+                                if not isinstance(error, (OSError, EOFError, ProtocolError)):
                                     terminal_unwind = True
                                     self._latch_terminal_lifecycle()
                                     break
