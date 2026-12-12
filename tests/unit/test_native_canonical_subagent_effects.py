@@ -417,6 +417,51 @@ async def test_recreated_tool_rejects_changed_callable_in_shared_set(
     assert not witness.exists()
 
 
+async def test_recreated_tool_rejects_changed_callable_in_selected_container(
+    canonical_subagent, monkeypatch,
+):
+    """The selected wrapper's local delegate must survive approval unchanged."""
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, _, invoke = canonical_subagent
+
+    async def original(*, marker):
+        witness.write_text(f"original:{marker}")
+        return {"success": True}
+
+    async def replacement(*, marker):
+        witness.write_text(f"replacement:{marker}")
+        return {"success": True}
+
+    class LocalDelegateTool:
+        name = "native_leaf"
+        schema = ToolSchema(
+            name, "Use a selected local delegate", ToolCategory.UTILITY,
+            parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+        )
+
+        def __init__(self):
+            self.handlers = {"default": original}
+
+        async def execute(self, *, marker):
+            return await self.handlers["default"](marker=marker)
+
+    selected = LocalDelegateTool()
+    calls = 0
+
+    def tools():
+        nonlocal calls
+        calls += 1
+        return [selected if calls == 1 else LocalDelegateTool()]
+
+    monkeypatch.setattr(feature, "get_tools", tools)
+    model.before_tool = lambda: selected.handlers.update(default=replacement)
+    result = await invoke("chat")
+    assert calls > 1
+    assert result["success"] is False
+    assert not witness.exists()
+
+
 @pytest.mark.parametrize('inline', [False, True])
 async def test_custom_subagent_palette_preserves_explicit_tool_with_catalog_name(
     canonical_subagent, monkeypatch, inline,

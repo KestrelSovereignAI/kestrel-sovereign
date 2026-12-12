@@ -313,8 +313,14 @@ def _wrapper_bindings(tool, *, include_execution_state=True):
         return _freeze_binding(value, retain_containers=True, wrapper=tool)
 
     callables = {"execute", "func"}
-    bindings = {name: freeze(value) for name, value in getattr(tool, "__dict__", {}).items()
-                if name not in callables and (include_execution_state or callable(value))}
+    bindings = {}
+    for name, value in getattr(tool, "__dict__", {}).items():
+        if name in callables:
+            continue
+        binding = freeze(value)
+        if (include_execution_state or callable(value)
+                or _executable_binding_entries(binding)):
+            bindings[name] = binding
 
     def method_binding(method, cls, name):
         if isinstance(method, FunctionType) and method.__qualname__ == f"{cls.__qualname__}.{name}":
@@ -332,15 +338,20 @@ def _wrapper_bindings(tool, *, include_execution_state=True):
                     value = member.__get__(tool, type(tool))
                 except AttributeError:
                     continue
-                if include_execution_state or callable(value):
-                    bindings[depth, name] = freeze(value)
+                binding = freeze(value)
+                if (include_execution_state or callable(value)
+                        or _executable_binding_entries(binding)):
+                    bindings[depth, name] = binding
             elif isinstance(member, (staticmethod, classmethod)):
                 bindings[depth, name] = type(member), method_binding(member.__func__, cls, name)
             elif isinstance(member, property):
                 bindings[depth, name] = property, tuple(method_binding(method, cls, name)
                     for method in (member.fget, member.fset, member.fdel))
-            elif include_execution_state or callable(member):
-                bindings[depth, name] = method_binding(member, cls, name)
+            else:
+                binding = method_binding(member, cls, name)
+                if (include_execution_state or callable(member)
+                        or _executable_binding_entries(binding)):
+                    bindings[depth, name] = binding
     return bindings
 
 

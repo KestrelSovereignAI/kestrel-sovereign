@@ -10372,14 +10372,19 @@ class ProxyFeature(Feature):
         # it would recreate the seal-and-drain deadlock. The terminal latch and
         # sealed gate fence publication, while unpublishing is synchronous.
         client = self._unpublish_client()
-        # A sealed proxy no longer provides tools. Withdraw its host-visible
-        # projections before retirement waits can outlive this cleanup.
-        self._publish_tool_inventory([])
         already_stopped = self._forget_terminal_stop_completion(
             client, terminal_retirement=True
         )
         if not already_stopped:
             self._retain_terminal_retirement_client(client)
+        # Transfer the exact stop handle before the fallible projection update.
+        # A projection failure cannot prevent physical retirement; report it
+        # after the bounded stop and drain so a later cleanup can retry it.
+        projection_error = None
+        try:
+            self._publish_tool_inventory([])
+        except Exception as error:
+            projection_error = error
         health_probe_running = self._has_running_terminal_health_probe_task()
         if health_probe_running and not self._terminal_cleanup_uncertain:
             health_probe_running = not await self._cancel_terminal_health_probe()
@@ -10452,6 +10457,8 @@ class ProxyFeature(Feature):
         self._terminal_cleanup_uncertain = (
             self._has_running_terminal_health_probe_task()
         )
+        if projection_error is not None:
+            raise projection_error
 
     def get_tools(self) -> List[AgentTool]:
         return list(self._tools)
@@ -16937,10 +16944,9 @@ class ProxyFeature(Feature):
                         await queue_entry.recovery_ready.wait()
                     async with self._traffic_gate.admit(wait_for_open=False):
                         if (queue_entry.client is not self._client
-                                or queue_entry.generation != self._child_generation
-                                or source_config is not self._host_config):
+                                or queue_entry.generation != self._child_generation):
                             retire_worker = True
-                        else:
+                        elif source_config is self._host_config:
                             await self._route_inbound(inbound)
             except (_TrafficGateClosedError, _TrafficGateTerminalError):
                 retire_worker = True

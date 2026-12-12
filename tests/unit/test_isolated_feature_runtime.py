@@ -23448,6 +23448,38 @@ async def test_terminal_restart_withdraws_published_tool_projections(
 
 
 @pytest.mark.asyncio
+async def test_projection_withdrawal_failure_still_retires_exact_child(monkeypatch, tmp_path):
+    """Projection failure must not lose the unpublished client's stop handle."""
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=FakeIsolatedClient)
+    await feature.initialize()
+    client = feature._client
+    publish = feature._publish_tool_inventory
+
+    def fail_withdrawal(_tools):
+        raise ValueError("projection withdrawal failed")
+
+    feature._publish_tool_inventory = fail_withdrawal
+    try:
+        with pytest.raises(RuntimeError, match="terminal retirement is incomplete"):
+            await feature.shutdown()
+        assert feature._client is None
+        assert client.stopped is True
+        assert feature._traffic_gate.sealed
+        feature._publish_tool_inventory = publish
+        await feature.shutdown()
+        assert feature._terminal_retirement_clients == []
+    finally:
+        feature._publish_tool_inventory = publish
+        if not client.stopped:
+            await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_initial_inbound_producer_skips_post_start_catalog_scan(monkeypatch, tmp_path):
     """A producer must subscribe before its finite startup buffer can overflow."""
 
@@ -24739,7 +24771,8 @@ async def test_channel_send_waiting_for_recovery_revalidates_its_bridge(
 
 @pytest.mark.asyncio
 async def test_recovery_buffer_drops_event_after_later_live_config_apply(monkeypatch, tmp_path):
-    """A held recovery event cannot cross a subsequent config generation."""
+    """A stale held event cannot retire the next event's live queue."""
+    from contextlib import asynccontextmanager
     from tests.utils.async_waits import wait_until
 
     class LiveClient(FakeIsolatedClient):
@@ -24756,14 +24789,6 @@ async def test_recovery_buffer_drops_event_after_later_live_config_apply(monkeyp
     ready = asyncio.Event()
     release = asyncio.Event()
     delivered = []
-    original_worker = feature._route_non_cursor_inbound_events
-
-    async def delayed_worker(entry):
-        await entry.recovery_ready.wait()
-        ready.set()
-        await release.wait()
-        await original_worker(entry)
-
     async def record(message):
         delivered.append((message["id"], dict(feature._host_config)))
         return SimpleNamespace(durably_admitted=True)
@@ -24771,7 +24796,19 @@ async def test_recovery_buffer_drops_event_after_later_live_config_apply(monkeyp
     try:
         await feature.initialize()
         feature._route_inbound = record
-        feature._route_non_cursor_inbound_events = delayed_worker
+        original_admit = feature._traffic_gate.admit
+
+        @asynccontextmanager
+        async def delayed_admit(*args, **kwargs):
+            if (asyncio.current_task().get_name().startswith(
+                "isolated-non-cursor-ingress-route:"
+            ) and not ready.is_set()):
+                ready.set()
+                await release.wait()
+            async with original_admit(*args, **kwargs):
+                yield
+
+        feature._traffic_gate.admit = delayed_admit
         await feature._close_traffic_gate()
         feature._restart_inventory_pending = True
         feature._restart_inventory_child_generation = feature._child_generation
@@ -24786,12 +24823,19 @@ async def test_recovery_buffer_drops_event_after_later_live_config_apply(monkeyp
         await asyncio.wait_for(ready.wait(), timeout=1)
         await feature.set_config({"scope": "new"})
         assert feature._client is client
+        await client.event_handler({
+            "type": "channel.inbound",
+            "payload": {"id": "new-config", "content": "hello"},
+        })
         release.set()
+        await wait_until(
+            lambda: delivered == [("new-config", {"scope": "new"})],
+            timeout=1, message="Current-config event was lost behind stale ingress",
+        )
         await wait_until(
             lambda: not feature._non_cursor_event_ingress_queues,
             timeout=1, message="Held event did not retire",
         )
-        assert delivered == []
     finally:
         release.set()
         feature._restart_inventory_pending = False
