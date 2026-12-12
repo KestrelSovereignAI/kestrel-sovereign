@@ -203,12 +203,33 @@ class _ContainerBinding:
                      == _executable_binding_entries(other.snapshot)))
 
 
+@dataclass(eq=False, frozen=True, repr=False)
+class _SetBinding:
+    members: tuple
+
+    def __eq__(self, other):
+        if not isinstance(other, _SetBinding) or len(self.members) != len(other.members):
+            return False
+        remaining = list(other.members)
+        for member in self.members:
+            match = next((index for index, candidate in enumerate(remaining)
+                          if member == candidate), None)
+            if match is None:
+                return False
+            remaining.pop(match)
+        return True
+
+
 def _executable_binding_entries(value, path=()):
     """Select callable leaves from a retained mutable wrapper container."""
     if isinstance(value, _BindingReference):
         return {path: value} if callable(value.value) else {}
     if isinstance(value, _ContainerBinding):
         return _executable_binding_entries(value.snapshot, path)
+    if isinstance(value, _SetBinding):
+        delegates = tuple(entries for member in value.members
+                          if (entries := _executable_binding_entries(member)))
+        return {path: _SetBinding(delegates)} if delegates else {}
     if type(value) is dict:
         return {
             entry_path: binding
@@ -216,7 +237,7 @@ def _executable_binding_entries(value, path=()):
             for entry_path, binding in _executable_binding_entries(item, (*path, key)).items()
         }
     if type(value) is tuple:
-        if len(value) == 2 and value[0] in (dict, list, tuple):
+        if len(value) == 2 and value[0] in (dict, list, tuple, set, frozenset):
             return _executable_binding_entries(value[1], path)
         if value and value[0] is MethodType:
             return {path: value}
@@ -260,6 +281,8 @@ def _freeze_binding(value, ancestors=frozenset(), *, retain_containers=False, wr
         snapshot = dict, {key: freeze(item) for key, item in value.items()}
     elif kind in (list, tuple):
         snapshot = kind, tuple(freeze(item) for item in value)
+    elif kind in (set, frozenset):
+        snapshot = kind, _SetBinding(tuple(freeze(item) for item in value))
     else:
         return _BindingReference(value)
     return _ContainerBinding(value, snapshot) if retain_containers else snapshot

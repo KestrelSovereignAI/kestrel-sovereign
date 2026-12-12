@@ -23155,7 +23155,7 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
             await feature.initialize()
         original, = feature.get_tools()
         context = feature._published_catalog_context
-        if scenario == 'previously-unverified':
+        if scenario in ('previously-unverified', 'displaced-channel'):
             assert context is None
         else:
             assert context is not None
@@ -23382,6 +23382,98 @@ async def test_malformed_replacement_inventory_seals_waiting_calls(monkeypatch, 
             feature.call_isolated_tool("ping", {"message": "queued"}), timeout=1,
         )
         assert result["success"] is False
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_terminal_restart_withdraws_published_tool_projections(
+    native_tool_effect_agent, monkeypatch, tmp_path,
+):
+    """A sealed proxy must not leave its previous tools advertised."""
+    from kestrel_sovereign.a2a.scope import NativeRecipientScope
+    from tests.utils.async_waits import wait_until
+    from tests.utils.native_a2a import manager_for
+
+    unhealthy = asyncio.Event()
+
+    class MalformedClient(FakeIsolatedClient):
+        starts = 0
+
+        async def start(self):
+            self.starts += 1
+            await super().start()
+
+        async def health(self):
+            return not unhealthy.is_set()
+
+        async def list_tools(self):
+            if self.starts > 1:
+                raise isolated_runtime.ProtocolError("malformed inventory")
+            return await super().list_tools()
+
+    agent = await native_tool_effect_agent(did=_TEST_AGENT_DID)
+    manager = manager_for(
+        agent.tool_effect_store.backend, NativeRecipientScope(agent.did),
+        owns_backend=False,
+    )
+    await manager.initialize()
+    agent.task_manager = manager
+    agent._runtime_publication_ready.set()
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=MalformedClient)
+    agent.features[feature.name] = feature
+    try:
+        await feature.initialize()
+        agent._wire_feature_a2a(feature)
+        agent._promote_feature_tools(feature)
+        assert manager.get_agent_for_skill("ping") == feature.name
+        assert manager.get_agent_for_command("!ping") == (feature.name, "ping")
+        assert any(tool._feature is feature for tool in agent._direct_tools.values())
+        unhealthy.set()
+        await wait_until(
+            lambda: feature._traffic_gate.sealed and feature._client is None,
+            timeout=6, message="Malformed inventory did not seal the proxy",
+        )
+        assert feature.get_tools() == []
+        assert manager.get_agent_for_skill("ping") is None
+        assert manager.get_agent_for_command("!ping") is None
+        assert all(tool._feature is not feature for tool in agent._direct_tools.values())
+        assert "!ping" not in agent._cached_features_prompt
+    finally:
+        await feature.shutdown()
+        agent.task_manager = None
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_initial_inbound_producer_skips_post_start_catalog_scan(monkeypatch, tmp_path):
+    """A producer must subscribe before its finite startup buffer can overflow."""
+
+    class Producer(FakeIsolatedClient):
+        @property
+        def capabilities(self):
+            return {"inbound_producer": True}
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=Producer)
+    scans = []
+    revision = object()
+
+    async def scan(*_args):
+        scans.append(True)
+        return revision
+
+    monkeypatch.setattr(feature, "_capture_tool_catalog_context_owned", scan)
+    try:
+        await feature.initialize()
+        assert len(scans) == 1
+        assert feature._client.event_handler is not None
+        assert feature._published_catalog_context is None
     finally:
         await feature.shutdown()
 

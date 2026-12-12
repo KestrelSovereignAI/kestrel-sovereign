@@ -348,6 +348,75 @@ async def test_recreated_tool_rejects_changed_shared_delegate(canonical_subagent
     assert not witness.exists(), "A changed shared delegate ran under the old approval"
 
 
+async def test_recreated_tool_accepts_equivalent_local_set(canonical_subagent, monkeypatch):
+    """Fresh empty state containers do not revoke an unchanged tool."""
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, _, _, _, invoke = canonical_subagent
+
+    class SetStateTool:
+        name = "native_leaf"
+        schema = ToolSchema(
+            name, "Use an unchanged tool", ToolCategory.UTILITY,
+            parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+        )
+
+        def __init__(self):
+            self.seen = set()
+
+        async def execute(self, *, marker):
+            self.seen.add(marker)
+            witness.write_text(marker)
+            return {"success": True}
+
+    monkeypatch.setattr(feature, "get_tools", lambda: [SetStateTool()])
+    result = await invoke("chat")
+    assert result["success"] is True
+    assert witness.read_text() == "original"
+
+
+async def test_recreated_tool_rejects_changed_callable_in_shared_set(
+    canonical_subagent, monkeypatch,
+):
+    """A set used as a delegate table retains its selected callable identity."""
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, _, invoke = canonical_subagent
+
+    async def original(*, marker):
+        witness.write_text(f"original:{marker}")
+        return {"success": True}
+
+    async def replacement(*, marker):
+        witness.write_text(f"replacement:{marker}")
+        return {"success": True}
+
+    delegates = {original}
+
+    class SetDelegateTool:
+        name = "native_leaf"
+        schema = ToolSchema(
+            name, "Use a selected callable", ToolCategory.UTILITY,
+            parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+        )
+
+        def __init__(self):
+            self.delegates = delegates
+
+        async def execute(self, *, marker):
+            return await next(iter(self.delegates))(marker=marker)
+
+    def change_delegate():
+        delegates.clear()
+        delegates.add(replacement)
+
+    monkeypatch.setattr(feature, "get_tools", lambda: [SetDelegateTool()])
+    model.before_tool = change_delegate
+    result = await invoke("chat")
+    assert result["success"] is False
+    assert not witness.exists()
+
+
 @pytest.mark.parametrize('inline', [False, True])
 async def test_custom_subagent_palette_preserves_explicit_tool_with_catalog_name(
     canonical_subagent, monkeypatch, inline,

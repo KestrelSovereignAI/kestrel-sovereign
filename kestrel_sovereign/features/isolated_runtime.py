@@ -9166,9 +9166,17 @@ class ProxyFeature(Feature):
         # the terminal lifecycle boundary to the caller.
         try:
             if catalog_context is not None:
-                started_context = await self._capture_tool_catalog_context_owned(config_digest, environment_digest)
-                if catalog_context != started_context:
+                # A producer is resident regardless of its launch revision.
+                # Subscribe promptly: the SDK's finite pre-subscription buffer
+                # can overflow while a second filesystem scan is in flight.
+                if self._owns_inbound_producer(client):
                     catalog_context = None
+                else:
+                    started_context = await self._capture_tool_catalog_context_owned(
+                        config_digest, environment_digest,
+                    )
+                    if catalog_context != started_context:
+                        catalog_context = None
             self._assert_child_start_allowed()
             if preserve_tool_handles:
                 self._reuse_unchanged_catalog_tools(tools, catalog_context)
@@ -10364,6 +10372,9 @@ class ProxyFeature(Feature):
         # it would recreate the seal-and-drain deadlock. The terminal latch and
         # sealed gate fence publication, while unpublishing is synchronous.
         client = self._unpublish_client()
+        # A sealed proxy no longer provides tools. Withdraw its host-visible
+        # projections before retirement waits can outlive this cleanup.
+        self._publish_tool_inventory([])
         already_stopped = self._forget_terminal_stop_completion(
             client, terminal_retirement=True
         )
@@ -12829,12 +12840,13 @@ class ProxyFeature(Feature):
             transition_id=secrets.token_urlsafe(_EXTERNAL_INGRESS_TRANSITION_TOKEN_BYTES),
         )
 
-    def _has_negotiated_external_ingress_lifecycle(self) -> bool:
+    def _has_negotiated_external_ingress_lifecycle(self, client: Any | None = None) -> bool:
         """Return capability support without minting transition state."""
 
-        if self._client is None:
+        target = self._client if client is None else client
+        if target is None:
             return False
-        capabilities = self._host_ingress_capabilities()
+        capabilities = self._host_ingress_capabilities(target)
         return capabilities is not None and {
             _EXTERNAL_INGRESS_QUIESCE,
             _EXTERNAL_INGRESS_RESUME,
@@ -13046,13 +13058,14 @@ class ProxyFeature(Feature):
     # Channel bridge
     # ------------------------------------------------------------------
 
-    def _client_capabilities(self) -> Dict[str, Any]:
+    def _client_capabilities(self, client: Any | None = None) -> Dict[str, Any]:
         # Prefer the wrapper's passthrough; fall back to the inner JSON-RPC
         # client, where SubprocessIsolatedFeatureClient stores capabilities after
         # initialize (covers SDK builds without the wrapper-level property).
-        caps = getattr(self._client, "capabilities", None)
+        target = self._client if client is None else client
+        caps = getattr(target, "capabilities", None)
         if not isinstance(caps, dict) or not caps:
-            inner = getattr(self._client, "client", None)
+            inner = getattr(target, "client", None)
             inner_caps = getattr(inner, "capabilities", None)
             if isinstance(inner_caps, dict):
                 caps = inner_caps
@@ -15437,20 +15450,23 @@ class ProxyFeature(Feature):
         else:
             self._idle_monitor_task = asyncio.create_task(coro, name=name)
 
-    def _owns_inbound_producer(self) -> bool:
+    def _owns_inbound_producer(self, client: Any | None = None) -> bool:
         """Return whether retiring this child would remove its only wake source."""
 
-        if self._client is None:
+        target = self._client if client is None else client
+        if target is None:
             return False
         if self._hosted_telegram_startup_attested or self._observed_inbound_producer:
             return True
         try:
-            capabilities = self._client_capabilities()
+            capabilities = self._client_capabilities(target)
             if "channel" in capabilities:
                 return True
-            if self._has_negotiated_external_ingress_lifecycle():
+            if self._has_negotiated_external_ingress_lifecycle(target):
                 return True
-            declaration = self._inbound_producer_declaration(capabilities)
+            declaration = self._inbound_producer_declaration(
+                capabilities, client=target,
+            )
             if declaration is False:
                 return False
             if declaration is True:
@@ -15466,18 +15482,20 @@ class ProxyFeature(Feature):
             return True
 
     def _inbound_producer_declaration(
-        self, capabilities: Mapping[str, Any] | None = None
+        self, capabilities: Mapping[str, Any] | None = None,
+        *, client: Any | None = None,
     ) -> bool | None:
         """Read the SDK-normalized declaration, with a test-double fallback."""
 
-        for target in (self._client, getattr(self._client, "client", None)):
+        selected = self._client if client is None else client
+        for target in (selected, getattr(selected, "client", None)):
             if target is None:
                 continue
             declaration = getattr(target, "inbound_producer_declaration", None)
             if declaration is True or declaration is False:
                 return declaration
         raw = (
-            self._client_capabilities() if capabilities is None else capabilities
+            self._client_capabilities(selected) if capabilities is None else capabilities
         ).get(INBOUND_PRODUCER_CAPABILITY)
         return raw if raw is True or raw is False else None
 
