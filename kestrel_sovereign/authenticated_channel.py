@@ -23,6 +23,7 @@ from kestrel_sovereign._async_ownership import (
     is_owned_task_cancellation,
     raise_owned_outcome,
 )
+from kestrel_sovereign.execution_custody import require_native_execution_admission
 
 CHANNEL_ALPN = "kestrel-peer/1"
 MAX_CHANNEL_PAYLOAD = 128 * 1024
@@ -324,7 +325,8 @@ class AuthenticatedChannel(asyncio.Protocol):
         """Withdraw on loss, then physically join the one original local task.
 
         The operation must in turn own/join any subordinate resource. This is
-        not an acknowledgement from the remote peer or a capacity release.
+        ordinary Work under the caller's trusted gates, not a cleanup-only
+        admission, acknowledgement from the remote peer or capacity release.
         """
         self.require_live()
         if self._operating:
@@ -333,6 +335,8 @@ class AuthenticatedChannel(asyncio.Protocol):
         completed = False
 
         async def owned():
+            self.require_live()
+            await require_native_execution_admission()
             self.require_live()
             return await operation()
 

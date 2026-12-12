@@ -19,7 +19,6 @@ from pathlib import Path
 
 from tests.unit.test_native_task_admission_inventory import _AdmissionPhases
 
-
 # role | repository-relative file | qualified admitting frame | canonical callee
 _CLASSIFIED = """
 DELEGATE | _async_ownership.py | OwnedCallbackScope.start | create_owned_task
@@ -40,6 +39,7 @@ WORK | a2a/task_manager.py | TaskManager._finish_status_projection | create_owne
 WORK | agent/invocation.py | admit_request_operation | create_owned_task
 WORK | artifacts/preview.py | DockerArtifactRenderer._command_native | create_owned_task
 WORK | artifacts/preview.py | DockerArtifactRenderer._command_native | create_owned_task
+WORK | authenticated_channel.py | AuthenticatedChannel.run_while_live | OwnedOperation
 WORK | execution_sync_http.py | await_native_sync_http | await_owned_operation
 WORK | features/health/feature.py | HealthFeature._run_health | create_owned_task
 WORK | features/hosted_telegram_dispatch.py | start_dispatch | create_owned_task

@@ -11,6 +11,13 @@ from kestrel_sovereign.authenticated_channel import (
     AuthenticatedChannelError,
     ChannelRole,
 )
+from kestrel_sovereign.execution_custody import (
+    ExecutionAuthorityError,
+    ProcessRuntimeExecutionFence,
+    bind_execution_cleanup,
+    bind_execution_custody,
+    bind_native_execution_admission_snapshot,
+)
 from tests.utils.tls import make_mutual_tls_contexts
 
 
@@ -174,6 +181,27 @@ async def test_original_operation_refusal_retires_channel_without_another_attemp
         await connector.wait_lost()
         with pytest.raises(AuthenticatedChannelError):
             await listener.run_while_live(refuse)
+
+
+@pytest.mark.parametrize("phase", ["cleanup-only", "native-gate"])
+async def test_authenticated_peer_does_not_grant_local_native_work(tmp_path, phase):
+    async with _original_peers(tmp_path) as (listener, connector):
+        assert await listener.wait_ready() == await connector.wait_ready()
+
+        async def deny():
+            raise ExecutionAuthorityError("original native gate denied")
+
+        async def work():
+            pytest.fail("peer authentication opened a locally denied Work operation")
+
+        scope = bind_execution_cleanup(None) if phase == "cleanup-only" else bind_native_execution_admission_snapshot((deny,))
+        with (
+            bind_execution_custody(ProcessRuntimeExecutionFence("original-channel-work-test")),
+            scope,
+            pytest.raises(ExecutionAuthorityError, match="cleanup-only|native gate denied"),
+        ):
+            await listener.run_while_live(work)
+        await connector.wait_lost()
 
 
 async def test_caller_cancellation_withdraws_and_repeated_cancel_cannot_skip_join(tmp_path):
