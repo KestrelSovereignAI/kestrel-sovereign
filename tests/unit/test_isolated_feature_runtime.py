@@ -17480,6 +17480,74 @@ async def test_current_replacement_acknowledged_event_waits_for_reopened_gate(
         await feature.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_failed_restart_inventory_releases_old_deferred_callback(monkeypatch, tmp_path):
+    """The next physical child can hold and ACK the update after an inventory retry."""
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+    acknowledged = asyncio.Event()
+    delivered = []
+    dedupe_key = "telegram:v2:bot:42:update:restart-retry"
+
+    class ChannelFeature(FakeChannelFeature):
+        async def handle_inbound(self, message):
+            delivered.append(message.id)
+            return SimpleNamespace(durably_admitted=True)
+
+    class RetryClient(TelegramChannelClient):
+        starts = 0
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.host_ingress_capabilities = HostIngressCapabilities(
+                names=("telegram-polling-ack", "telegram-polling-nack")
+            )
+
+        async def start(self):
+            self.starts += 1
+            await super().start()
+            if self.starts in (2, 3):
+                await self.event_handler(_acknowledged_telegram_event(dedupe_key))
+                await wait_until(
+                    lambda: bool(feature._deferred_acknowledged_event_tasks),
+                    timeout=1, message="Restart callback was not held",
+                )
+
+        async def list_tools(self):
+            if self.starts == 2:
+                raise ConnectionError("replacement inventory failed")
+            return await super().list_tools()
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+        async def call_host_ingress(self, name, payload=None):
+            assert name == "telegram-polling-ack"
+            assert self.starts == 3
+            acknowledged.set()
+            return {"status": "ok", "http_status": 200, "state": "acknowledged"}
+
+    agent = Mock(did=_TEST_AGENT_DID, features={"ChannelFeature": ChannelFeature()})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=RetryClient)
+    try:
+        await feature.initialize()
+        unhealthy.set()
+        await wait_until(lambda: feature._health_restart_count == 1,
+                         timeout=15, message="Inventory retry did not recover")
+        await asyncio.wait_for(acknowledged.wait(), timeout=2)
+        assert feature._client.starts == 3
+        assert delivered == [dedupe_key]
+    finally:
+        await feature.shutdown()
+
+
 def _acknowledged_telegram_event(dedupe_key: str) -> dict:
     """Build the exact private ingress envelope shared by polling and hosted dedupe."""
 
@@ -18332,6 +18400,167 @@ async def test_legacy_inbound_events_drop_across_a_closed_live_transition(
         await feature._reopen_traffic_gate()
         await asyncio.sleep(0)
         assert delivered == []
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_inventory", [False, True])
+async def test_restart_inventory_holds_new_child_legacy_event(
+    monkeypatch, tmp_path, retry_inventory,
+):
+    """A replacement's non-cursor event waits for its inventory and open gate."""
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+    inventory_entered = asyncio.Event()
+    release_inventory = asyncio.Event()
+    delivered = []
+
+    class RestartClient(FakeIsolatedClient):
+        starts = 0
+
+        async def start(self):
+            self.starts += 1
+            await super().start()
+            if self.starts >= 2:
+                await self.event_handler({
+                    "type": "channel.inbound",
+                    "payload": {"id": f"child-{self.starts}", "content": "hello"},
+                })
+
+        async def list_tools(self):
+            if self.starts == 2:
+                inventory_entered.set()
+                await release_inventory.wait()
+                if retry_inventory:
+                    raise ConnectionError("replacement inventory failed")
+            return await super().list_tools()
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=RestartClient)
+
+    async def record(message):
+        delivered.append(message["id"])
+        return SimpleNamespace(durably_admitted=True)
+
+    try:
+        await feature.initialize()
+        feature._route_inbound = record  # type: ignore[method-assign]
+        unhealthy.set()
+        await asyncio.wait_for(inventory_entered.wait(), timeout=5)
+        assert delivered == []
+        release_inventory.set()
+        await wait_until(lambda: feature._health_restart_count == 1,
+                         timeout=15, message="Replacement inventory did not publish")
+        expected = [f"child-{3 if retry_inventory else 2}"]
+        await wait_until(lambda: delivered == expected,
+                         timeout=2, message="Replacement legacy event was lost")
+        await wait_until(lambda: not feature._non_cursor_event_ingress_queues,
+                         timeout=2, message="Retired legacy ingress queue was retained")
+    finally:
+        release_inventory.set()
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_recovery_held_legacy_event_does_not_cross_later_config_gate(
+    monkeypatch, tmp_path,
+):
+    """The recovery hold ends at its first reopen, even if a new close wins."""
+    from tests.utils.async_waits import wait_until
+
+    worker_ready = asyncio.Event()
+    release_worker = asyncio.Event()
+    delivered = []
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=FakeIsolatedClient)
+
+    async def record(message):
+        delivered.append(message["id"])
+        return SimpleNamespace(durably_admitted=True)
+
+    original_worker = feature._route_non_cursor_inbound_events
+
+    async def delayed_worker(entry):
+        assert entry.recovery_ready is not None
+        await entry.recovery_ready.wait()
+        worker_ready.set()
+        await release_worker.wait()
+        await original_worker(entry)
+
+    try:
+        await feature.initialize()
+        feature._route_inbound = record  # type: ignore[method-assign]
+        feature._route_non_cursor_inbound_events = delayed_worker  # type: ignore[method-assign]
+        await feature._close_traffic_gate()
+        feature._restart_inventory_pending = True
+        feature._restart_inventory_child_generation = feature._child_generation
+        await feature._client.event_handler({
+            "type": "channel.inbound", "payload": {"id": "held", "content": "hello"},
+        })
+        await wait_until(lambda: bool(feature._non_cursor_event_ingress_queues),
+                         timeout=1, message="Recovery queue was not created")
+        feature._restart_inventory_pending = False
+        feature._restart_inventory_child_generation = None
+        await feature._reopen_traffic_gate()
+        await asyncio.wait_for(worker_ready.wait(), timeout=1)
+        await feature._close_traffic_gate()
+        release_worker.set()
+        await wait_until(lambda: not feature._non_cursor_event_ingress_queues,
+                         timeout=1, message="Superseded event did not retire")
+        await feature._reopen_traffic_gate()
+        assert delivered == []
+    finally:
+        release_worker.set()
+        feature._restart_inventory_pending = False
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_config_refuses_quiesce_while_restart_inventory_is_pending(monkeypatch, tmp_path):
+    """A config writer cannot quiesce a poller behind recovery's closed gate."""
+
+    class QuiescingClient(FakeIsolatedClient):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.host_ingress_capabilities = HostIngressCapabilities(
+                names=("external-ingress-quiesce", "external-ingress-resume")
+            )
+            self.lifecycle_calls = []
+
+        async def call_host_ingress(self, name, payload=None):
+            self.lifecycle_calls.append(name)
+            return {"status": "ok", "http_status": 200,
+                    "state": "quiesced" if name == "external-ingress-quiesce" else "resumed"}
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=QuiescingClient)
+    try:
+        await feature.initialize()
+        client = feature._client
+        feature._restart_inventory_pending = True
+        await feature._close_traffic_gate()
+        with pytest.raises(isolated_runtime.IsolatedRuntimeConfigGenerationChanged):
+            await feature.set_config({"revision": "new"})
+        assert client.lifecycle_calls == []
+        assert feature._client is client
+        assert not feature._terminal_lifecycle_latched
     finally:
         await feature.shutdown()
 
@@ -22906,22 +23135,18 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
             assert feature._client.calls == []
         if live_config:
             restarting_client = feature._client
-            await feature.set_config({'mode': 'current'})
+            with pytest.raises(isolated_runtime.IsolatedRuntimeConfigGenerationChanged):
+                await feature.set_config({'mode': 'current'})
             assert feature._client is restarting_client
             assert feature._client.starts == 2
-            assert not feature._traffic_gate.closed
-            assert feature._published_catalog_context is None
-            assert not feature._can_retire_tool_catalog()
-            replacement, = feature.get_tools()
-            assert replacement is not original
-            assert (await replacement.execute(message='current'))['success']
-            return
+            assert feature._traffic_gate.closed
         if scenario in ('inventory-retry-config', 'start-retry-config'):
             previous = feature._client
             generation = feature._reload_gen
-            await feature.set_config(await feature.get_config())
+            with pytest.raises(isolated_runtime.IsolatedRuntimeConfigGenerationChanged):
+                await feature.set_config(await feature.get_config())
             assert feature._client is previous
-            assert feature._reload_gen > generation
+            assert feature._reload_gen == generation
             assert feature._traffic_gate.closed
             await feature._finalize_external_ingress_transition(None)
             assert feature._traffic_gate.closed
@@ -22944,6 +23169,9 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
             else:
                 await original.execute(message='stale')
         assert (await replacement.execute(message='current'))['success']
+        if live_config:
+            await feature.set_config({'mode': 'current'})
+            assert not feature._traffic_gate.closed
     finally:
         if stale_call is not None:
             stale_call.cancel()

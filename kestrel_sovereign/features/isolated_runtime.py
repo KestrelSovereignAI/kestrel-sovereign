@@ -2193,6 +2193,7 @@ class _NonCursorIngressQueue:
     client: Any
     generation: int
     events: asyncio.Queue[Any]
+    recovery_ready: asyncio.Event | None = None
     worker: asyncio.Task[None] | None = None
     accepting: bool = True
     retired: asyncio.Event = field(default_factory=asyncio.Event)
@@ -7471,6 +7472,7 @@ class ProxyFeature(Feature):
                 self.runtime.service
             )
         self._restart_inventory_pending = False
+        self._restart_inventory_child_generation: int | None = None
         self._traffic_gate = _TrafficGate(
             before_reset=self._assert_child_start_allowed,
             admission_ready=lambda: not self._restart_inventory_pending,
@@ -9002,6 +9004,7 @@ class ProxyFeature(Feature):
         self._idle_retired = False
         self._published_catalog_context = None
         self._idle_ui_contributions = None
+        self._restart_inventory_child_generation = None
         self._idle_resume_event.set()
         for task in tuple(self._event_ack_tasks):
             task.cancel()
@@ -9079,6 +9082,12 @@ class ProxyFeature(Feature):
             self._traffic_gate.reopen(),
             name="reopen",
         )
+        if not self._traffic_gate.closed:
+            for entry in tuple(self._non_cursor_event_ingress_queues):
+                if (entry.client is self._client
+                        and entry.generation == self._child_generation
+                        and entry.recovery_ready is not None):
+                    entry.recovery_ready.set()
 
     async def _seal_traffic_gate(self) -> None:
         await self._run_traffic_gate_operation(
@@ -9212,6 +9221,7 @@ class ProxyFeature(Feature):
             raise
         self._published_catalog_context = catalog_context
         self._restart_inventory_pending = False
+        self._restart_inventory_child_generation = None
         self._idle_retired = False
         self._idle_resume_event.set()
         # A replacement re-arms a monitor that ended in the prior generation.
@@ -9278,6 +9288,7 @@ class ProxyFeature(Feature):
         self._published_catalog_context = context
         self._register_channel_bridge(preserve_registered=preserve_registered_channel)
         self._restart_inventory_pending = False
+        self._restart_inventory_child_generation = None
         self._start_idle_monitor()
 
     async def _start_detached_client(
@@ -10857,6 +10868,10 @@ class ProxyFeature(Feature):
                     merge_existing=_merge_existing,
                     validate_effective_config=_validate_effective_config,
                     expected_commit=_expected_commit,
+                )
+            if self._restart_inventory_pending:
+                raise IsolatedRuntimeConfigGenerationChanged(
+                    "Isolated feature restart inventory is still pending."
                 )
             if self._idle_retired and not idle_wake_failed:
                 # A very short idle deadline can retire again between the wake
@@ -16246,6 +16261,7 @@ class ProxyFeature(Feature):
                         # client which has since become terminal or stale.
                         if not self._supervisor_owns_client_restart(client, gen):
                             break
+                        await self._retire_held_ingress_before_restart()
                         inventory_pending = False
 
                         try:
@@ -16264,6 +16280,7 @@ class ProxyFeature(Feature):
                             self._forget_terminal_stop_completion(client)
                             started = asyncio.get_running_loop().time()
                             self._child_generation += 1
+                            self._restart_inventory_child_generation = self._child_generation
                             await _await_owned_facade_lifecycle_operation(
                                 client.start(),
                                 name=f"isolated-supervisor-start:{self.name}",
@@ -16330,6 +16347,7 @@ class ProxyFeature(Feature):
                             logger.warning(
                                 "Isolated feature %s restart failed", self.name
                             )
+                            self._restart_inventory_child_generation = None
                             if inventory_pending:
                                 if not isinstance(error, (OSError, EOFError)):
                                     terminal_unwind = True
@@ -16714,9 +16732,13 @@ class ProxyFeature(Feature):
         if source_generation is None:
             source_generation = self._child_generation
         while True:
+            hold_for_recovery = (
+                self._restart_inventory_pending
+                and self._restart_inventory_child_generation == source_generation
+            )
             if (
                 self._terminal_lifecycle_latched
-                or self._traffic_gate.closed
+                or (self._traffic_gate.closed and not hold_for_recovery)
                 or source_client is not self._client
                 or source_generation != self._child_generation
             ):
@@ -16741,6 +16763,7 @@ class ProxyFeature(Feature):
                         events=asyncio.Queue(
                             maxsize=_MAX_PENDING_NON_CURSOR_INGRESS_EVENTS
                         ),
+                        recovery_ready=asyncio.Event() if hold_for_recovery else None,
                     )
                     tracker = getattr(self.agent, "_track_runtime_task", None)
                     if not callable(getattr(type(self.agent), "_track_runtime_task", None)):
@@ -16817,6 +16840,8 @@ class ProxyFeature(Feature):
                     # is open.  Once a live transition closes it, however, this
                     # old-child event is stale and must not replay under the next
                     # configuration.
+                    if queue_entry.recovery_ready is not None:
+                        await queue_entry.recovery_ready.wait()
                     async with self._traffic_gate.admit(wait_for_open=False):
                         if (queue_entry.client is not self._client
                                 or queue_entry.generation != self._child_generation):
@@ -17141,6 +17166,29 @@ class ProxyFeature(Feature):
             return None
         _, acknowledgement = self._split_inbound_event_acknowledgement(data)
         return acknowledgement
+
+    async def _retire_held_ingress_before_restart(self) -> None:
+        """Retire old gate waiters after drain, before starting another child."""
+
+        entries = tuple(self._non_cursor_event_ingress_queues)
+        workers = tuple(
+            entry.worker for entry in entries if entry.worker is not None
+        )
+        pending = (*self._deferred_acknowledged_event_tasks, *workers)
+        for task in pending:
+            task.cancel()
+        for task in pending:
+            await await_owned_task(task)
+            self._retain_event_ingress_task_control(task)
+            self._deferred_acknowledged_event_tasks.discard(task)
+            self._event_ingress_tasks.discard(task)
+        self._non_cursor_event_ingress_queues = [
+            entry for entry in self._non_cursor_event_ingress_queues
+            if all(entry is not retired for retired in entries)
+        ]
+        for entry in entries:
+            entry.accepting = False
+            entry.retired.set()
 
     def _defer_current_acknowledged_event(
         self, event: Any, source_client: Any, source_generation: int,
