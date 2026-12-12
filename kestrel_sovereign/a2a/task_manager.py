@@ -279,6 +279,12 @@ class TaskManager:
 
         # Command prefix -> (agent_id, skill_id) mapping
         self._command_to_skill: dict[str, tuple[str, str]] = {}
+        # A live feature config transition reserves candidate routes across
+        # its durable storage await. These are unavailable to other providers
+        # until the candidate is published or the transition is reconciled.
+        self._reserved_skill_routes: dict[str, str] = {}
+        self._reserved_command_routes: dict[str, str] = {}
+        self._route_reservation_tokens: dict[str, object] = {}
 
         # Background skill executions started by execute_skill(sync=False).
         self._execution_tasks: set[asyncio.Task[None]] = set()
@@ -562,9 +568,9 @@ class TaskManager:
                 raise TypeError("Task providers require official A2A skills")
             validate_proto_required_fields(skill)
             for route in (skill.id, f"{provider_id}.{skill.id}"):
-                if route in skill_routes or self._skill_to_agent.get(
-                    route, provider_id,
-                ) != provider_id:
+                if (route in skill_routes
+                        or self._skill_to_agent.get(route, provider_id) != provider_id
+                        or self._reserved_skill_routes.get(route, provider_id) != provider_id):
                     raise ValueError(f"Task skill is already registered: {route}")
                 skill_routes[route] = provider_id
             owned = AgentSkill()
@@ -574,10 +580,47 @@ class TaskManager:
         skill_ids = {item.id for item in copied}
         for prefix, skill_id in (command_prefixes or {}).items():
             existing = self._command_to_skill.get(prefix)
-            if skill_id not in skill_ids or (existing and existing[0] != provider_id):
+            if (skill_id not in skill_ids
+                    or (existing and existing[0] != provider_id)
+                    or self._reserved_command_routes.get(prefix, provider_id) != provider_id):
                 raise ValueError(f"Invalid or occupied task command: {prefix}")
             command_routes[prefix] = (provider_id, skill_id)
         return copied, skill_routes, command_routes
+
+    def _reserve_provider_refresh(
+        self,
+        provider_id: str,
+        handler: TaskHandler,
+        skills: Sequence[AgentSkill],
+        command_prefixes: dict[str, str],
+    ) -> Callable[[], None] | None:
+        """Hold candidate routes while the provider commits a live config."""
+
+        registered = self._providers.get(provider_id)
+        if registered is None or registered[1] is not handler:
+            return None
+        if provider_id in self._route_reservation_tokens:
+            raise RuntimeError("Task provider already owns a route reservation")
+        _, routes, prefixes = self._prepare_provider_projection(
+            provider_id, skills, command_prefixes,
+        )
+        token = object()
+        self._route_reservation_tokens[provider_id] = token
+        self._reserved_skill_routes.update(dict.fromkeys(routes, provider_id))
+        self._reserved_command_routes.update(dict.fromkeys(prefixes, provider_id))
+
+        def release() -> None:
+            if self._route_reservation_tokens.get(provider_id) is not token:
+                return
+            del self._route_reservation_tokens[provider_id]
+            for route in routes:
+                if self._reserved_skill_routes.get(route) == provider_id:
+                    del self._reserved_skill_routes[route]
+            for prefix in prefixes:
+                if self._reserved_command_routes.get(prefix) == provider_id:
+                    del self._reserved_command_routes[prefix]
+
+        return release
 
     def _prepare_provider_refresh(
         self,

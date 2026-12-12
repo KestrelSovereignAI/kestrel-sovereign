@@ -168,7 +168,6 @@ def _tool_implementation(tool, *, concrete):
 
 
 def _callable_binding(execute, tool, *, stable):
-    freeze = partial(_freeze_binding, retain_containers=True, wrapper=None if stable else tool)
     applications = []
     while isinstance(execute, partial):
         applications.append(_freeze_binding((execute.args, execute.keywords),
@@ -178,8 +177,12 @@ def _callable_binding(execute, tool, *, stable):
     receiver = getattr(execute, "__self__", None)
     wrapper_class = type(tool)
     stable = stable or (receiver is not None and receiver is not tool and receiver is not wrapper_class)
-    implementation = (_BindingReference(function) if stable or not isinstance(function, FunctionType)
-                      else freeze(_wrapper_method_fields(function, type(tool).__mro__)))
+    freeze = partial(_freeze_binding, retain_containers=True, wrapper=None if stable else tool)
+    if isinstance(function, FunctionType):
+        fields = freeze(_wrapper_method_fields(function, wrapper_class.__mro__))
+        implementation = (_BindingReference(function), fields) if stable else fields
+    else:
+        implementation = _BindingReference(function)
     if not stable and receiver is tool:
         binding = _WRAPPER_SELF
     elif not stable and receiver is wrapper_class:

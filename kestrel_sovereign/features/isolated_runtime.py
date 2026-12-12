@@ -9261,7 +9261,7 @@ class ProxyFeature(Feature):
             raise
 
     def _prepare_tool_inventory_projection(
-        self, tools: List[AgentTool],
+        self, tools: List[AgentTool], *, reserve_routes: bool = False,
     ) -> tuple[Callable[[], None] | None, bool, str | None]:
         """Validate candidate host projections without publishing the tools."""
 
@@ -9269,14 +9269,17 @@ class ProxyFeature(Feature):
         self._tools = tools
         try:
             prepare = getattr(type(self.agent), "_prepare_feature_a2a_refresh", None)
-            publish_skills = prepare(self.agent, self) if prepare is not None else None
             prompt_builder = getattr(type(self.agent), "_build_features_prompt_section", None)
             refresh_prompt = (
                 prompt_builder is not None
                 and "_cached_features_prompt" in vars(self.agent)
             )
             prompt = prompt_builder(self.agent) if refresh_prompt else None
-            return publish_skills, refresh_prompt, prompt
+            route_action = (
+                prepare(self.agent, self, reserve=reserve_routes)
+                if prepare is not None else None
+            )
+            return route_action, refresh_prompt, prompt
         finally:
             self._tools = previous
 
@@ -10969,6 +10972,7 @@ class ProxyFeature(Feature):
             transition_settled = False
             lifecycle_result: Optional[ConfigTransitionResult] = None
             live_applied_tools: List[AgentTool] | None = None
+            release_route_reservation: Callable[[], None] | None = None
             local_authoritative = False
             external_ingress_quiesce: _ExternalIngressQuiesce | None = None
             body_error: BaseException | None = None
@@ -11103,7 +11107,11 @@ class ProxyFeature(Feature):
                                 "isolated feature client is unavailable after live config apply"
                             )
                         live_applied_tools = await self._read_client_tool_inventory(client)
-                        self._prepare_tool_inventory_projection(live_applied_tools)
+                        release_route_reservation, _, _ = (
+                            self._prepare_tool_inventory_projection(
+                                live_applied_tools, reserve_routes=True,
+                            )
+                        )
 
                 # A legacy service has no preparation phase; a supported
                 # service reaches this point only after its preparation
@@ -11241,6 +11249,8 @@ class ProxyFeature(Feature):
                 # source has either resumed or been terminally quarantined.
                 finalizer_error: BaseException | None = None
                 try:
+                    if release_route_reservation is not None:
+                        release_route_reservation()
                     if self._fenced_recovery_failed:
                         await self._quarantine_unreconciled_client(lifecycle_lock_held=True)
                     # Cancellation can arrive while the exact producer is
@@ -16438,12 +16448,17 @@ class ProxyFeature(Feature):
                             started = asyncio.get_running_loop().time()
                             self._child_generation += 1
                             self._restart_inventory_child_generation = self._child_generation
-                            # Generic facades can replace their callback before
-                            # start emits events. The SDK's inner client does
-                            # not exist until start returns and buffers its
-                            # startup notifications until we subscribe below.
+                            # A custom facade may explicitly permit callback
+                            # registration while stopped. Otherwise preserve
+                            # the startup contract: subscribe after start.
+                            # The SDK buffers notifications on its inner client
+                            # until the post-start subscription is installed.
                             sdk_facade = isinstance(client, SubprocessIsolatedFeatureClient)
-                            if not sdk_facade:
+                            pre_start_subscription = (
+                                not sdk_facade
+                                and getattr(client, "supports_pre_start_event_subscription", False) is True
+                            )
+                            if pre_start_subscription:
                                 await self._register_event_handler(client)
                             # Only an attempted start invalidates proof of the
                             # prior physical stop. Subscription can fail first.
@@ -16458,7 +16473,7 @@ class ProxyFeature(Feature):
                                     task, client
                                 ),
                             )
-                            if sdk_facade:
+                            if not pre_start_subscription:
                                 await self._register_event_handler(client)
                             inventory_pending = True
                             inventory_unsettled = False

@@ -1608,6 +1608,11 @@ async def test_bound_delivery_failure_keeps_original_external_intent_fenced(
     witness = tmp_path / "bound-completed-delivery-effects"
     original = RuntimeError("private-bound-completion-source")
     _install_completed_delivery_failure(b, monkeypatch, witness, original)
+    if b.host._direct_tools.get(b.binding.name) is b.tool:
+        # The handle's executable contract includes its delegate field. Bind
+        # after installing the probe so the selected handle stays current.
+        b.host.unregister_dynamic_tools("mcp:deferred-test")
+        b.binding = Boundary.register_binding(b.host, b.tool)
     # Public binding calls each own an explicit external intention, rather
     # than silently borrowing a surrounding model input. Retry the SAME one.
     operation_id = uuid4().hex

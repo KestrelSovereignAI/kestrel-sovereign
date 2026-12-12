@@ -1286,6 +1286,7 @@ async def test_dispatch_audit_failure_preserves_original_receipts_without_anothe
 
     owner, witness, body_error, original, invoke, mount_implementation = response_loss_dispatch
     database = owner.tool_effect_store.database
+    publications = []
     if failure_mode == 'refused':
         await database.execute("CREATE TRIGGER refuse_dispatch_audit BEFORE INSERT ON a2a_tool_dispatches BEGIN SELECT RAISE(ABORT, 'owned audit insertion refusal'); END")
     else:
@@ -1299,7 +1300,6 @@ async def test_dispatch_audit_failure_preserves_original_receipts_without_anothe
             mount_implementation(completed_deferred)
         else:
             mount_implementation(original)
-    publications = []
     write = owner.observability_store.log_tool_dispatch
     audit_errors = []
 

@@ -15,6 +15,7 @@ from kestrel_sdk.resources import ResourceConflict
 from kestrel_sdk.tools.base import ToolCategory, ToolParameter, ToolSchema
 
 from kestrel_sovereign.agent.tool_allowlist import registry_generation
+from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
 from kestrel_sovereign.kestrel_agent import KestrelAgent
 
 
@@ -28,6 +29,31 @@ class _Tool:
 
     async def execute(self, **args):
         return {"success": True, "result": args}
+
+
+def test_concrete_mounted_closure_delegate_change_revokes_selection():
+    """The retained handle must not call a new closure delegate after approval."""
+    def first():
+        return "first"
+
+    def replacement():
+        return "replacement"
+
+    delegate = first
+
+    class ConcreteTool(_Tool):
+        async def execute(self, **args):
+            return delegate()
+
+    tool = ConcreteTool("probe")
+    host = SimpleNamespace(
+        _direct_tools={"probe": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    delegate = replacement
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        validate()
 
 
 class _CachingSchema(ToolSchema):

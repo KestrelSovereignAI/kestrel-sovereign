@@ -17605,6 +17605,7 @@ async def test_failed_restart_inventory_releases_old_deferred_callback(monkeypat
             return SimpleNamespace(durably_admitted=True)
 
     class RetryClient(TelegramChannelClient):
+        supports_pre_start_event_subscription = True
         starts = 0
 
         def __init__(self, **kwargs):
@@ -18596,6 +18597,7 @@ async def test_failed_recovery_subscription_does_not_repeat_completed_stop(
     unhealthy = asyncio.Event()
 
     class OneFailureClient(FakeIsolatedClient):
+        supports_pre_start_event_subscription = True
         starts = 0
         stops = 0
         subscriptions = 0
@@ -18637,6 +18639,53 @@ async def test_failed_recovery_subscription_does_not_repeat_completed_stop(
         assert feature._client.starts == 2
         assert feature._client.stops == 1
         assert feature._client.subscriptions == 3
+        assert not feature._traffic_gate.sealed
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_recovery_subscribes_post_start_for_on_event_facade(monkeypatch, tmp_path):
+    """A custom on_event registrar may require an already running child."""
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+
+    class RunningFacade(FakeIsolatedClient):
+        starts = 0
+
+        async def start(self):
+            self.starts += 1
+            self.started = True
+
+        async def stop(self):
+            self.started = False
+            self.stopped = True
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return self.started
+
+        def on_event(self, handler):
+            if not self.started:
+                raise RuntimeError("no live event source")
+            super().on_event(handler)
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=RunningFacade)
+    try:
+        await feature.initialize()
+        unhealthy.set()
+        await wait_until(
+            lambda: feature._health_restart_count == 1,
+            timeout=10, message="Post-start subscription prevented recovery",
+        )
+        assert feature._client.starts == 2
+        assert feature._client.event_handler is not None
         assert not feature._traffic_gate.sealed
     finally:
         await feature.shutdown()
@@ -18721,6 +18770,7 @@ async def test_restart_inventory_holds_new_child_legacy_event(
     delivered = []
 
     class RestartClient(FakeIsolatedClient):
+        supports_pre_start_event_subscription = True
         starts = 0
 
         async def start(self):
@@ -23654,8 +23704,9 @@ async def test_health_restart_republishes_a2a_skill_and_command_inventory(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("during_promotion", [False, True])
 async def test_live_config_rejects_conflicting_a2a_inventory_before_promotion(
-    native_tool_effect_agent, monkeypatch, tmp_path,
+    native_tool_effect_agent, monkeypatch, tmp_path, during_promotion,
 ):
     """A conflicting live inventory cannot become the durable config."""
     from kestrel_sdk.native_a2a.types import AgentSkill
@@ -23697,11 +23748,23 @@ async def test_live_config_rejects_conflicting_a2a_inventory_before_promotion(
         await feature.persist_config(old_config)
         await feature.initialize()
         agent._wire_feature_a2a(feature)
-        manager.register_provider(
-            "rival",
-            [AgentSkill(id="rival", name="Rival", description="Rival", tags=["test"])],
-            object(), command_prefixes={"!rival": "rival"},
-        )
+        def claim_rival():
+            manager.register_provider(
+                "rival",
+                [AgentSkill(id="rival", name="Rival", description="Rival", tags=["test"])],
+                object(), command_prefixes={"!rival": "rival"},
+            )
+
+        if during_promotion:
+            promote = feature._promote_config
+
+            async def promote_with_new_route(transition):
+                claim_rival()
+                return await promote(transition)
+
+            monkeypatch.setattr(feature, "_promote_config", promote_with_new_route)
+        else:
+            claim_rival()
 
         with pytest.raises(ValueError, match="Invalid or occupied task command"):
             await feature.set_config(next_config)
@@ -23709,7 +23772,11 @@ async def test_live_config_rejects_conflicting_a2a_inventory_before_promotion(
         assert await feature.get_config() == old_config
         assert agent.storage.nodes[_TEST_CONFIG_NODE_ID].properties["config"] == old_config
         assert manager.get_agent_for_command("!ping") == (feature.name, "ping")
-        assert manager.get_agent_for_command("!rival") == ("rival", "rival")
+        assert manager.get_agent_for_command("!rival") == (
+            None if during_promotion else ("rival", "rival")
+        )
+        assert manager._reserved_command_routes == {}
+        assert manager._reserved_skill_routes == {}
         assert (await feature.call_isolated_tool("ping", {"message": "still live"}))["success"]
         assert not feature._traffic_gate.sealed
     finally:

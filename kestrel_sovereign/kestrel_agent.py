@@ -7577,11 +7577,17 @@ class KestrelAgent(
             if tool.schema.command_prefix
         }
 
-    def _prepare_feature_a2a_refresh(self, feature: "Feature") -> Callable[[], None] | None:
+    def _prepare_feature_a2a_refresh(
+        self, feature: "Feature", *, reserve: bool = False,
+    ) -> Callable[[], None] | None:
         manager = getattr(self, "task_manager", None)
         if manager is None:
             return None
-        return manager._prepare_provider_refresh(
+        prepare = (
+            manager._reserve_provider_refresh if reserve
+            else manager._prepare_provider_refresh
+        )
+        return prepare(
             feature.name, feature, feature.get_agent_skills(),
             self._feature_command_prefixes(feature.get_tools()),
         )
