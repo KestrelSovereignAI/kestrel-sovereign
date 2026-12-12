@@ -1073,8 +1073,15 @@ class ToolRegistryMixin:
             raise ResourceConflict("Tool mount owner already belongs to a different feature activation")
         # Commit after validating the whole batch and its lifecycle owner.
         registration_id = uuid4().hex
+        follows_catalog = (
+            follow_feature_catalog
+            or (isinstance(previous, _OwnerRegistration)
+                and previous.feature is feature
+                and previous.feature_activation is activation
+                and previous.follows_feature_catalog)
+        )
         registration = _OwnerRegistration(owner, registration_id, feature=feature, feature_activation=activation,
-                                          follows_feature_catalog=follow_feature_catalog)
+                                          follows_feature_catalog=follows_catalog)
         self._explored_features[owner] = registration
         if pin:
             self._pinned_features.add(owner)

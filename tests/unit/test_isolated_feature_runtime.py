@@ -1981,6 +1981,55 @@ async def test_idle_catalog_change_respects_the_original_mount(
 
 
 @pytest.mark.asyncio
+async def test_promoted_catalog_append_keeps_following_inventory(
+    native_tool_effect_agent, monkeypatch, tmp_path,
+):
+    """Appending a manual mount must not disable catalog refresh for its owner."""
+    from kestrel_sdk.tools.base import ToolCategory, ToolSchema
+
+    agent = await native_tool_effect_agent(did=_TEST_AGENT_DID)
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    binary, _ = _write_console_service(tmp_path / "bin-env")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", str(binary))
+    expanded = False
+
+    class ExpandingClient(FakeIsolatedClient):
+        async def list_tools(self):
+            tools = await super().list_tools()
+            if expanded:
+                tools.append({**tools[0], "name": "added"})
+            return tools
+
+    class ManualTool:
+        name = "manual"
+        schema = ToolSchema(name, "Manual tool", ToolCategory.UTILITY)
+
+        async def execute(self):
+            return {"success": True}
+
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=ExpandingClient)
+    agent.features[feature.name] = feature
+    try:
+        await feature.initialize()
+        agent._promote_feature_tools(feature)
+        assert "ping" in agent._direct_tools
+        assert agent.register_dynamic_tools(
+            feature.tool_name, [ManualTool()], feature=feature,
+        ) == 1
+        expanded = True
+        async with feature._reload_lock:
+            await feature._close_traffic_gate()
+            try:
+                await feature._refresh_published_client_inventory()
+            finally:
+                await feature._reopen_traffic_gate()
+        assert {tool.name for tool in feature.get_tools()} == {"ping", "added"}
+        assert {"ping", "added", "manual"} <= set(agent._direct_tools)
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('lane', ['named', 'a2a'])
 async def test_catalog_selection_is_revalidated_after_isolated_traffic_wait(
     native_tool_effect_agent, monkeypatch, tmp_path, lane,
@@ -24770,9 +24819,13 @@ async def test_channel_send_waiting_for_recovery_revalidates_its_bridge(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize(
+    ("initial_config", "next_config", "changed"),
+    [({}, {}, False), ({}, {"scope": "new"}, True),
+     ({"value": 1}, {"value": True}, True)],
+)
 async def test_recovery_buffer_drops_event_after_later_live_config_apply(
-    monkeypatch, tmp_path, changed,
+    monkeypatch, tmp_path, initial_config, next_config, changed,
 ):
     """Only an effective config change makes the held event stale."""
     from contextlib import asynccontextmanager
@@ -24793,12 +24846,14 @@ async def test_recovery_buffer_drops_event_after_later_live_config_apply(
     release = asyncio.Event()
     delivered = []
     async def record(message):
-        delivered.append((message["id"], dict(feature._host_config)))
+        delivered.append((message["id"], json.dumps(feature._host_config, sort_keys=True)))
         return SimpleNamespace(durably_admitted=True)
 
     try:
         await feature.initialize()
         feature._route_inbound = record
+        if initial_config:
+            await feature.set_config(initial_config)
         original_admit = feature._traffic_gate.admit
 
         @asynccontextmanager
@@ -24824,7 +24879,6 @@ async def test_recovery_buffer_drops_event_after_later_live_config_apply(
         feature._restart_inventory_child_generation = None
         await feature._reopen_traffic_gate()
         await asyncio.wait_for(ready.wait(), timeout=1)
-        next_config = {"scope": "new"} if changed else {}
         await feature.set_config(next_config)
         assert feature._client is client
         await client.event_handler({
@@ -24832,8 +24886,10 @@ async def test_recovery_buffer_drops_event_after_later_live_config_apply(
             "payload": {"id": "new-config", "content": "hello"},
         })
         release.set()
-        expected = ([] if changed else [("old-config", {})]) + [
-            ("new-config", next_config),
+        expected = ([] if changed else [
+            ("old-config", json.dumps(initial_config, sort_keys=True)),
+        ]) + [
+            ("new-config", json.dumps(next_config, sort_keys=True)),
         ]
         await wait_until(
             lambda: delivered == expected,
@@ -24846,4 +24902,31 @@ async def test_recovery_buffer_drops_event_after_later_live_config_apply(
     finally:
         release.set()
         feature._restart_inventory_pending = False
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_volatile_config_repair_preserves_json_type_on_next_initialize(
+    monkeypatch, tmp_path,
+):
+    """A config-only type change must reach the next child exactly."""
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=FakeIsolatedClient)
+    monkeypatch.setattr(
+        feature, "_persistent_config_writes_allowed", AsyncMock(return_value=False),
+    )
+    try:
+        await feature.initialize()
+        await feature.set_config({"value": 1})
+        await feature.shutdown()
+        receipt = await feature.set_config({"value": True})
+        assert type(receipt.config["value"]) is bool
+        await feature.initialize()
+        assert type(feature._client.kwargs["config"]["value"]) is bool
+        assert feature._client.kwargs["config"]["value"] is True
+    finally:
         await feature.shutdown()

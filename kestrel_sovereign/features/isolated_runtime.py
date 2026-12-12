@@ -10729,6 +10729,12 @@ class ProxyFeature(Feature):
                     if body_error is None:
                         raise
 
+    @staticmethod
+    def _same_host_config(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+        """Compare effective JSON values, including number and boolean types."""
+
+        return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
     def _cache_host_config(self, config: Mapping[str, Any]) -> None:
         """Keep the applied-config identity stable across equivalent writes.
 
@@ -10738,7 +10744,7 @@ class ProxyFeature(Feature):
         """
 
         next_config = dict(config)
-        if next_config != self._host_config:
+        if not self._same_host_config(next_config, self._host_config):
             self._host_config = next_config
 
     @_detached_host_ingress_control()
@@ -10975,10 +10981,14 @@ class ProxyFeature(Feature):
                 # that child reachable on A indefinitely.
                 reconcile_can_retire_client = (
                     self._client is not None
-                    and self._host_config != transition.active_config
+                    and not self._same_host_config(
+                        self._host_config, transition.active_config,
+                    )
                 )
                 if (
-                    transition.next_config == transition.active_config
+                    self._same_host_config(
+                        transition.next_config, transition.active_config,
+                    )
                     and not reconcile_can_retire_client
                 ):
                     promotion = await self._promote_config(transition)
@@ -11026,7 +11036,9 @@ class ProxyFeature(Feature):
                 )
                 if (
                     self._client is None
-                    or transition.next_config == transition.active_config
+                    or self._same_host_config(
+                        transition.next_config, transition.active_config,
+                    )
                 ):
                     promotion = await self._promote_config(transition)
                     if not promotion.committed:
@@ -11754,7 +11766,9 @@ class ProxyFeature(Feature):
                 validate_effective_config(dict(effective_pending_config))
             if expected_commit is not None and (
                 expected_commit.persistent
-                or self._host_config != expected_commit.config
+                or not self._same_host_config(
+                    self._host_config, expected_commit.config,
+                )
             ):
                 raise _ConfigRevisionSuperseded(
                     f"Cannot roll back config for isolated feature {self.name}: "
@@ -11787,7 +11801,9 @@ class ProxyFeature(Feature):
                     or state.node_id != expected_commit.node_id
                     or (state.properties or {}).get(_CONFIG_GENERATION_KEY)
                     != expected_commit.generation
-                    or state.config != expected_commit.config
+                    or not self._same_host_config(
+                        state.config, expected_commit.config,
+                    )
                 ):
                     await self._reconcile_client_to_authoritative_config_with_ingress_fence(
                         state.config,
@@ -12569,7 +12585,9 @@ class ProxyFeature(Feature):
             # can reopen.  A failed rebuild still follows the quarantine path
             # below while the caller retains the lifecycle lock.
             if force or (
-                self._client is not None and self._host_config != authoritative_config
+                self._client is not None and not self._same_host_config(
+                    self._host_config, authoritative_config,
+                )
             ):
                 await self._replace_client(authoritative_config)
         except BaseException:
