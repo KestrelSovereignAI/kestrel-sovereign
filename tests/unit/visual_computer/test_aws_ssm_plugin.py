@@ -11,7 +11,11 @@ import pytest
 
 from kestrel_sovereign.visual_computer.aws_ssm import AwsSsmForward
 from kestrel_sovereign.visual_computer.aws_ssm_plugin import AwsSsmPlugin, AwsSsmPluginProcess
-from tests.unit.visual_computer.test_aws_ssm import original_request, original_worker, start_response
+from tests.unit.visual_computer.test_aws_ssm import (
+    original_request as original_request,
+    original_worker as original_worker,
+    start_response,
+)
 
 
 @pytest.mark.asyncio

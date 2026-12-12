@@ -22,8 +22,15 @@ from kestrel_sovereign.visual_computer.aws_guest_entry import GuestConfiguration
 from kestrel_sovereign.visual_computer.aws_provider import AWS_DRIVER, STS_ENDPOINT, AwsEc2EnvironmentProvider
 from kestrel_sovereign.visual_computer.aws_ssm import SSM_DOCUMENT, SSM_ENDPOINT
 from kestrel_sovereign.visual_computer.runtime import VisualAction, VisualComputerRuntime, VisualPolicy
-from tests.unit.visual_computer.conftest import harness
-from tests.unit.visual_computer.test_aws_ec2_launch import FLEET, TEMPLATE, description, native_instance, original_template, pilot
+from tests.unit.visual_computer.conftest import harness as harness
+from tests.unit.visual_computer.test_aws_ec2_launch import (
+    FLEET,
+    TEMPLATE,
+    description,
+    native_instance as native_instance,
+    original_template,
+    pilot as pilot,
+)
 from tests.unit.visual_computer.test_aws_ssm import history, online, start_response
 from tests.unit.visual_computer.test_aws_ssm_custody import local_forwarding_process
 

@@ -25,7 +25,12 @@ from kestrel_sovereign.visual_computer.aws_ssm import AwsSsmForward, AwsSsmTlsLa
 from kestrel_sovereign.visual_computer.local_worker import _tls_material
 from kestrel_sovereign.visual_computer.worker_broker import LaneRole
 from tests.unit.visual_computer.test_aws_guest_bootstrap import current_admission
-from tests.unit.visual_computer.test_aws_ssm import online, original_request, original_worker, start_response
+from tests.unit.visual_computer.test_aws_ssm import (
+    online,
+    original_request as original_request,
+    original_worker as original_worker,
+    start_response,
+)
 
 
 def pending_enrollment(worker, request):

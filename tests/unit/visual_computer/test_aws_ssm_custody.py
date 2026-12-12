@@ -34,8 +34,14 @@ from kestrel_sovereign.visual_computer.local_worker import _tls_material
 from kestrel_sovereign.visual_computer.repository import CustodyRecord
 from kestrel_sovereign.visual_computer.runtime import VisualAction
 from kestrel_sovereign.visual_computer.worker_profile import BROKER_PORTS, LocalWorkerProfile
-from tests.unit.visual_computer.conftest import harness
-from tests.unit.visual_computer.test_aws_ssm import history, online, original_request, original_worker, start_response
+from tests.unit.visual_computer.conftest import harness as harness
+from tests.unit.visual_computer.test_aws_ssm import (
+    history,
+    online,
+    original_request as original_request,
+    original_worker as original_worker,
+    start_response,
+)
 
 
 def test_guest_bootstrap_tunnel_keeps_its_own_durable_port_and_session(original_worker):
