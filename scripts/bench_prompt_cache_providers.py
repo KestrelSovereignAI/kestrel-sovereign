@@ -13,16 +13,16 @@ Providers probed:
     * llama.cpp         — local OpenAI-compatible, default :8001
     * ollama            — local OpenAI-compatible, default :11434/v1
     * openai            — cloud (needs OPENAI_API_KEY)
-    * anthropic         — cloud (needs ANTHROPIC_API_KEY)
+    * anthropic         — cloud (needs ANTHROPIC_API_KEY; override the model
+                          with ANTHROPIC_BENCH_MODEL)
     * openrouter        — cloud (needs OPENROUTER_API_KEY)
 
 Cache signals surfaced (per provider, as they report):
     * llama.cpp   — no cache field in response; relies on TTFT drop
     * ollama      — prompt_eval_count drops on cache hits (if reported)
     * openai      — usage.prompt_tokens_details.cached_tokens
-    * anthropic   — usage.cache_read_input_tokens /
-                    cache_creation_input_tokens  (will be zero until #705
-                    adds cache_control markers)
+    * anthropic   — usage.cache_read_input_tokens / cache_creation_input_tokens
+                    (this probe omits cache markers to measure a baseline)
     * openrouter  — varies by underlying model
 
 Usage:
@@ -46,20 +46,25 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 import httpx
 
-# Load API keys from a local .env (symlink or real file) in the repo root
-# so the bench can be run directly without exporting keys manually.  Silent
-# no-op if the file is absent — cloud providers then get marked "skipped".
-try:
-    from dotenv import load_dotenv as _load_dotenv
-    _env_path = Path(__file__).resolve().parent.parent / ".env"
-    if _env_path.exists():
-        _load_dotenv(_env_path, override=False)
-except ImportError:
-    pass
+_DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5-5"
+
+
+def resolve_anthropic_bench_model() -> str:
+    return os.environ.get("ANTHROPIC_BENCH_MODEL", _DEFAULT_ANTHROPIC_MODEL)
+
+
+def anthropic_bench_options(model: str) -> dict[str, Any]:
+    """Keep up-front thinking out of the default benchmark's short token budget."""
+    if model == _DEFAULT_ANTHROPIC_MODEL:
+        return {
+            "thinking": {"type": "between_tools"},
+            "output_config": {"effort": "low"},
+        }
+    return {}
 
 
 STABLE_SYSTEM = (
@@ -226,6 +231,7 @@ async def _probe_anthropic(
         "content-type": "application/json",
     }
     base_url = "https://api.anthropic.com/v1"
+    options = anthropic_bench_options(model)
     async with httpx.AsyncClient(headers=headers, timeout=300.0) as client:
         history: list = []
         results: List[TurnResult] = []
@@ -246,7 +252,7 @@ async def _probe_anthropic(
                 "system": STABLE_SYSTEM,
                 "messages": messages,
                 "max_tokens": 32,
-                "temperature": 0.0,
+                **options,
             }
             start = time.perf_counter()
             try:
@@ -272,10 +278,7 @@ async def _probe_anthropic(
                     cache_creation_tokens=usage.get(
                         "cache_creation_input_tokens"
                     ),
-                    notes=(
-                        "no cache_control markers in request — expect zero "
-                        "cache_read until #705 lands"
-                    ),
+                    notes="uncached baseline without cache_control markers",
                 )
             )
 
@@ -345,7 +348,7 @@ async def _probe_all(turns: int, only: Optional[List[str]]) -> List[ProviderResu
         probes.append(
             _probe_anthropic(
                 api_key=os.environ.get("ANTHROPIC_API_KEY"),
-                model="claude-sonnet-4-5-20250929",
+                model=resolve_anthropic_bench_model(),
                 turns=turns,
             )
         )
@@ -379,7 +382,7 @@ def _print_report(results: List[ProviderResult]) -> int:
 
         # Per-provider cache-hit expectation:
         # - llama.cpp / ollama / openai: expect speedup OR cached > 0
-        # - anthropic (pre-#705): expect NO cache (any is a bug)
+        # - anthropic: uncached baseline
         # - openrouter: varies, be lenient
         if r.name == "anthropic":
             # Without cache_control markers, we expect zero reads. Zero
@@ -405,6 +408,15 @@ async def _main() -> int:
     )
     args = p.parse_args()
     only = args.only.split(",") if args.only else None
+
+    # Keep credential loading on the CLI path so other callers can import
+    # the benchmark model settings without loading local credentials.
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
+    except ImportError:
+        pass
 
     print(f"Running {args.turns}-turn sweep" + (f" (subset: {only})" if only else ""))
     results = await _probe_all(turns=args.turns, only=only)
