@@ -15,6 +15,13 @@ resolution-markers = [
     "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 
+[manifest]
+constraints = [
+    { name = "kestrel-feature-mcp", specifier = "==0.28.3" },
+    { name = "mcp", url = "https://github.com/KestrelSovereignAI/kestrel-mcp-python-sdk/releases/download/kestrel-mcp-2.3.1.dev19-ttl1-mrtr1/mcp-2.3.1.dev19%2Bg77001c96.ttl1.mrtr1-py3-none-any.whl" },
+    { name = "mcp-types", url = "https://github.com/KestrelSovereignAI/kestrel-mcp-python-sdk/releases/download/kestrel-mcp-2.3.1.dev19-ttl1-mrtr1/mcp_types-2.3.1.dev19%2Bg77001c96.ttl1.mrtr1-py3-none-any.whl" },
+]
+
 [[package]]
 name = "accelerate"
 version = "1.12.0"
@@ -2982,7 +2989,7 @@ wheels = [
 
 [[package]]
 name = "kestrel-feature-mcp"
-version = "0.24.0"
+version = "0.28.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -2992,15 +2999,16 @@ dependencies = [
     { name = "jsonschema" },
     { name = "kestrel-sovereign-sdk", extra = ["crypto", "httpx2"] },
     { name = "mcp" },
+    { name = "packaging" },
     { name = "pydantic" },
     { name = "referencing" },
     { name = "requests" },
     { name = "rfc3339-validator" },
     { name = "rfc3986-validator" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/41/0f/355fb0c6dfccfaf8fbf367734b14bbb901509634479cc2a240f8b3540550/kestrel_feature_mcp-0.24.0.tar.gz", hash = "sha256:f9d3ba6642c29f41093d8dd60403d9d6e8279f58c6856f796f94c94833d86380", size = 1220140, upload-time = "2026-11-24T00:46:07.591Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c8/5d/a17e8e719d6bc5e653a580a9cdd18d3b1205bd8c1cd41396345e2115f019/kestrel_feature_mcp-0.28.3.tar.gz", hash = "sha256:8a93075149318bae7f5eafc362b1486119d96d41288f649f3d8cb1f533051301", size = 1259724, upload-time = "2026-12-11T19:46:44.591Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/08/f3/101877ae35de3a791ede6da5e747d1400b86b78c24392a71aa73df62d4a2/kestrel_feature_mcp-0.24.0-py3-none-any.whl", hash = "sha256:3d23f9fe5ca3cbfcf3d6af9113408ab1f32e8a4e86c0b407c7b6548b7dd97a87", size = 675649, upload-time = "2026-11-24T00:46:05.979Z" },
+    { url = "https://files.pythonhosted.org/packages/6c/26/e52d6c302797c219059778439b70c012be05cbb2b376e32189f870f3aab7/kestrel_feature_mcp-0.28.3-py3-none-any.whl", hash = "sha256:323973d20dd7e303a139ec3a48ddee0e72f13c0551df0e016bf87b8b275a3f07", size = 687089, upload-time = "2026-12-11T19:46:43.205Z" },
 ]
 
 [[package]]
@@ -3669,8 +3677,8 @@ wheels = [
 
 [[package]]
 name = "mcp"
-version = "2.3.0"
-source = { registry = "https://pypi.org/simple" }
+version = "2.3.1.dev19+g77001c96.ttl1.mrtr1"
+source = { url = "https://github.com/KestrelSovereignAI/kestrel-mcp-python-sdk/releases/download/kestrel-mcp-2.3.1.dev19-ttl1-mrtr1/mcp-2.3.1.dev19%2Bg77001c96.ttl1.mrtr1-py3-none-any.whl" }
 dependencies = [
     { name = "anyio" },
     { name = "httpx2" },
@@ -3687,22 +3695,53 @@ dependencies = [
     { name = "typing-inspection" },
     { name = "uvicorn", marker = "sys_platform != 'emscripten'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9d/8d/e0d339616f4810e9051d4aba6887afab289ab1f81875fe908b606cdfd0e3/mcp-2.3.0.tar.gz", hash = "sha256:8b147a50441cf059dc88c684e0aeed3687f0aa0f39c6cde7b90330effd2b34d8", size = 4171955, upload-time = "2026-10-02T22:06:56.091Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/20/d7/4a2878f128df729db3ca04e71bfce26405cc2e0c9ebe19c592feeb4c61b9/mcp-2.3.0-py3-none-any.whl", hash = "sha256:dd0c44c089d16453e8ae31a3877a0054d7a2314caaa81f5e0541b9b1734b2377", size = 368664, upload-time = "2026-10-02T22:06:52.119Z" },
+    { url = "https://github.com/KestrelSovereignAI/kestrel-mcp-python-sdk/releases/download/kestrel-mcp-2.3.1.dev19-ttl1-mrtr1/mcp-2.3.1.dev19%2Bg77001c96.ttl1.mrtr1-py3-none-any.whl", hash = "sha256:cab67c63418daf7e071208a882022481a2068cbb982120788d41a3c94535bfd5" },
 ]
+
+[package.metadata]
+requires-dist = [
+    { name = "anyio", marker = "python_full_version < '3.14'", specifier = ">=4.9" },
+    { name = "anyio", marker = "python_full_version >= '3.14'", specifier = ">=4.10" },
+    { name = "httpx2", specifier = ">=2.10.0" },
+    { name = "jsonschema", specifier = ">=4.20.0" },
+    { name = "mcp-types", specifier = "==2.3.1.dev19+g77001c96.ttl1.mrtr1" },
+    { name = "opentelemetry-api", specifier = ">=1.28.0" },
+    { name = "pydantic", marker = "python_full_version < '3.15'", specifier = ">=2.12.0" },
+    { name = "pydantic", marker = "python_full_version >= '3.15'", specifier = ">=2.14.0" },
+    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10.1" },
+    { name = "python-dotenv", marker = "extra == 'cli'", specifier = ">=1.0.0" },
+    { name = "python-multipart", specifier = ">=0.0.9" },
+    { name = "pywin32", marker = "python_full_version < '3.15' and sys_platform == 'win32'", specifier = ">=311" },
+    { name = "pywin32", marker = "python_full_version >= '3.15' and sys_platform == 'win32'", specifier = ">=312" },
+    { name = "rich", marker = "extra == 'rich'", specifier = ">=13.9.4" },
+    { name = "sse-starlette", specifier = ">=3.0.0" },
+    { name = "starlette", marker = "python_full_version < '3.14'", specifier = ">=0.27" },
+    { name = "starlette", marker = "python_full_version >= '3.14'", specifier = ">=0.48.0" },
+    { name = "typer", marker = "extra == 'cli'", specifier = ">=0.16.0" },
+    { name = "typing-extensions", specifier = ">=4.13.0" },
+    { name = "typing-inspection", specifier = ">=0.4.1" },
+    { name = "uvicorn", marker = "sys_platform != 'emscripten'", specifier = ">=0.31.1" },
+]
+provides-extras = ["cli", "rich"]
 
 [[package]]
 name = "mcp-types"
-version = "2.3.0"
-source = { registry = "https://pypi.org/simple" }
+version = "2.3.1.dev19+g77001c96.ttl1.mrtr1"
+source = { url = "https://github.com/KestrelSovereignAI/kestrel-mcp-python-sdk/releases/download/kestrel-mcp-2.3.1.dev19-ttl1-mrtr1/mcp_types-2.3.1.dev19%2Bg77001c96.ttl1.mrtr1-py3-none-any.whl" }
 dependencies = [
     { name = "pydantic" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9e/2d/7c251e34207f6c51000312fc8839111ac45cfe02023f90b44e7f1051dd8e/mcp_types-2.3.0.tar.gz", hash = "sha256:d1e46549edb35ee19a94940fcee6d1addd7e589ab7ea92dda83f5d84781fc362", size = 65898, upload-time = "2026-10-02T22:06:57.863Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ce/48/32583066b155bb5d4507e7887dc88ee23118cc4de8e2a12870c49719e2a8/mcp_types-2.3.0-py3-none-any.whl", hash = "sha256:968efdbdaedfab06adae40d378a34395f1090c5921d4be3c9cde283aaf76d91d", size = 69108, upload-time = "2026-10-02T22:06:54.099Z" },
+    { url = "https://github.com/KestrelSovereignAI/kestrel-mcp-python-sdk/releases/download/kestrel-mcp-2.3.1.dev19-ttl1-mrtr1/mcp_types-2.3.1.dev19%2Bg77001c96.ttl1.mrtr1-py3-none-any.whl", hash = "sha256:144cbc8b1886075e18aa54fbfccd90d4ace8612b37b4c70029d0c51a88bec647" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "pydantic", marker = "python_full_version < '3.15'", specifier = ">=2.12.0" },
+    { name = "pydantic", marker = "python_full_version >= '3.15'", specifier = ">=2.14.0" },
+    { name = "typing-extensions", specifier = ">=4.13.0" },
 ]
 
 [[package]]
