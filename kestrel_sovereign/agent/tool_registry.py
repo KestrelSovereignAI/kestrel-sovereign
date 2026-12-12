@@ -119,6 +119,8 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
     originals = tuple(originals)
     if tool is not None and (direct_selected or not from_catalog) and mounted_contract is None:
         mounted_contract = _tool_execution_contract(tool, concrete=True)
+    mounted_bindings = (_wrapper_bindings(tool, include_execution_state=False)
+                        if tool is not None and mounted_contract is not None else None)
     require_catalog = (_capture_feature_catalog_tool(
         host, feature, tool, catalog_snapshots, catalog_resolver, confirm_catalog_selection)
         if from_catalog else None)
@@ -132,7 +134,10 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
             or host._explored_features.get(direct_owner) is not direct_batch
         ):
             raise ResourceConflict("Original direct tool registration changed")
-        if mounted_contract is not None and _tool_execution_contract(tool, concrete=True) != mounted_contract:
+        if mounted_contract is not None and (
+            _tool_execution_contract(tool, concrete=True) != mounted_contract
+            or _wrapper_bindings(tool, include_execution_state=False) != mounted_bindings
+        ):
             if direct_selected:
                 raise ResourceConflict("Original direct tool registration changed")
             raise ResourceConflict("Original tool registration changed")

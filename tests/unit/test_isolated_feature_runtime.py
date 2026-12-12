@@ -18465,6 +18465,88 @@ async def test_legacy_inbound_events_drop_across_a_closed_live_transition(
 
 
 @pytest.mark.asyncio
+async def test_health_restart_rejects_old_child_notification_on_reused_facade(
+    monkeypatch, tmp_path,
+):
+    """A late callback keeps its original child generation after restart."""
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+    delivered = []
+
+    class RestartClient(FakeIsolatedClient):
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=RestartClient)
+
+    async def record(message):
+        delivered.append(message["id"])
+        return SimpleNamespace(durably_admitted=True)
+
+    def inbound(message_id):
+        return {"type": "channel.inbound", "payload": {"id": message_id}}
+
+    try:
+        await feature.initialize()
+        old_callback = feature._client.event_handler
+        feature._route_inbound = record  # type: ignore[method-assign]
+        unhealthy.set()
+        await wait_until(lambda: feature._health_restart_count == 1,
+                         timeout=15, message="Replacement child did not publish")
+        await old_callback(inbound("retired"))
+        await feature._client.event_handler(inbound("replacement"))
+        await wait_until(lambda: delivered == ["replacement"],
+                         timeout=2, message="Replacement event did not route")
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_sdk_restart_subscribes_to_each_physical_child():
+    """The SDK facade must not reattach an old callback to a new child."""
+    from kestrel_sdk.isolated_feature import SubprocessIsolatedFeatureClient
+
+    class InnerClient:
+        def __init__(self):
+            self.callbacks = []
+
+        def on_event(self, callback):
+            self.callbacks.append(callback)
+
+    facade = SubprocessIsolatedFeatureClient(command=("unused",))
+    first = InnerClient()
+    facade.client = first
+    proxy = object.__new__(ProxyFeature)
+    proxy.agent = object()
+    proxy._client = facade
+    proxy._child_generation = 1
+    received = []
+
+    async def receive(event, *, source_client, source_generation):
+        received.append((event, source_client, source_generation))
+
+    proxy._handle_event = receive
+    await proxy._register_event_handler(facade)
+    second = InnerClient()
+    facade.client = second
+    proxy._child_generation = 2
+    await proxy._register_event_handler(facade)
+    assert not facade._handlers
+    assert len(first.callbacks) == len(second.callbacks) == 1
+    await first.callbacks[0]("old")
+    await second.callbacks[0]("new")
+    assert received == [("old", facade, 1), ("new", facade, 2)]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("retry_inventory", [False, True])
 async def test_restart_inventory_holds_new_child_legacy_event(
     monkeypatch, tmp_path, retry_inventory,

@@ -564,6 +564,45 @@ def test_wrapper_method_binding_handles_empty_closure_cell():
     assert tool_registry._wrapper_method_fields(execute, ()) != selected
 
 
+def test_mounted_tool_rejects_changed_callable_delegate():
+    """A direct mount cannot replace the work it delegates after approval."""
+    from types import SimpleNamespace
+
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sdk.tools import ToolCategory, ToolSchema
+    from kestrel_sovereign.agent import tool_registry
+
+    async def original():
+        return {"success": True}
+
+    async def replacement():
+        return {"success": True}
+
+    class MountedTool:
+        name = "mounted_delegate"
+        schema = ToolSchema(name, "Use the mounted delegate", ToolCategory.UTILITY)
+
+        def __init__(self):
+            self._caller = original
+
+        async def execute(self):
+            return await self._caller()
+
+    selected = MountedTool()
+    owner_registration = object()
+    host = SimpleNamespace(
+        _direct_tools={selected.name: selected},
+        _tool_to_feature={selected.name: "owner"},
+        _explored_features={"owner": owner_registration},
+    )
+    require_current = tool_registry._capture_tool_feature_registration(
+        host, selected, tool_name=selected.name,
+    )
+    selected._caller = replacement
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        require_current()
+
+
 @pytest.mark.parametrize('inline', [False, True])
 async def test_custom_subagent_palette_preserves_explicit_tool_with_catalog_name(
     canonical_subagent, monkeypatch, inline,

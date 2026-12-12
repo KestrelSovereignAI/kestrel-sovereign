@@ -66,6 +66,7 @@ from kestrel_sdk.isolated_feature import (
     HostIngressUnknownNameError,
     HostIngressUnsupportedError,
     ProtocolError,
+    SubprocessIsolatedFeatureClient,
     validate_host_ingress_name,
     validate_host_ingress_payload,
 )
@@ -15187,8 +15188,6 @@ class ProxyFeature(Feature):
         self._assert_child_start_allowed()
         factory = self._client_factory
         if factory is None:
-            from kestrel_sdk.isolated_feature import SubprocessIsolatedFeatureClient
-
             factory = SubprocessIsolatedFeatureClient
 
         runtime_dir = self._feature_runtime_dir()
@@ -15357,6 +15356,15 @@ class ProxyFeature(Feature):
         """
 
         target = self._client if client is None else client
+        source_generation = self._child_generation
+        # The SDK facade survives restarts, but its inner client belongs to
+        # one physical child. Subscribe to that inner client so an old reader
+        # keeps the old callback and the next child gets a new one.
+        registration_target = target
+        if isinstance(target, SubprocessIsolatedFeatureClient):
+            registration_target = target.client
+            if registration_target is None:
+                raise ProtocolError("isolated feature child is unavailable for event registration")
         resident_context = None
         if callable(getattr(type(self.agent), "_runtime_owner_context", None)):
             # Registration follows exact-client publication while every boot
@@ -15365,14 +15373,17 @@ class ProxyFeature(Feature):
             # the SDK reader. Retain only the same immutable runtime root.
             resident_context = self.agent._runtime_owner_context()
 
-        async def handle_source_event(event: Any, *, source_client: Any = target) -> None:
+        async def handle_source_event(event: Any, *, source_client: Any = target,
+                                      child_generation: int = source_generation) -> None:
             if resident_context is None:
-                await self._handle_event(event, source_client=source_client)
+                await self._handle_event(event, source_client=source_client,
+                                         source_generation=child_generation)
                 return
 
             async def receive():
                 require_execution_work(self.agent)
-                await self._handle_event(event, source_client=source_client)
+                await self._handle_event(event, source_client=source_client,
+                                         source_generation=child_generation)
                 require_execution_work(self.agent)
 
             task = asyncio.create_task(
@@ -15384,15 +15395,15 @@ class ProxyFeature(Feature):
             await _await_task_until_complete(task, preserve_cancellation=False)
 
         register = (
-            getattr(target, "set_event_handler", None)
-            or getattr(target, "add_event_handler", None)
-            or getattr(target, "subscribe", None)
+            getattr(registration_target, "set_event_handler", None)
+            or getattr(registration_target, "add_event_handler", None)
+            or getattr(registration_target, "subscribe", None)
         )
         if register is not None:
             await _maybe_await(register(handle_source_event))
             return
 
-        on_event = getattr(target, "on_event", None)
+        on_event = getattr(registration_target, "on_event", None)
         if on_event is None:
             return
         try:
@@ -16377,6 +16388,13 @@ class ProxyFeature(Feature):
                             started = asyncio.get_running_loop().time()
                             self._child_generation += 1
                             self._restart_inventory_child_generation = self._child_generation
+                            # Generic facades can replace their callback before
+                            # start emits events. The SDK's inner client does
+                            # not exist until start returns and buffers its
+                            # startup notifications until we subscribe below.
+                            sdk_facade = isinstance(client, SubprocessIsolatedFeatureClient)
+                            if not sdk_facade:
+                                await self._register_event_handler(client)
                             await _await_owned_facade_lifecycle_operation(
                                 client.start(),
                                 name=f"isolated-supervisor-start:{self.name}",
@@ -16387,6 +16405,8 @@ class ProxyFeature(Feature):
                                     task, client
                                 ),
                             )
+                            if sdk_facade:
+                                await self._register_event_handler(client)
                             inventory_pending = True
                             inventory_unsettled = False
 
@@ -16568,7 +16588,8 @@ class ProxyFeature(Feature):
             return status.lower() in {"ready", "ok", "healthy", "running"}
         return False
 
-    async def _handle_event(self, event: Any, *, source_client: Any = None) -> None:
+    async def _handle_event(self, event: Any, *, source_client: Any = None,
+                            source_generation: int | None = None) -> None:
         # SDK event callbacks are externally visible traffic too: an inbound
         # channel message can wake the agent and trigger effects.  Keep it on
         # the same gate as tools so a candidate hook cannot route an event
@@ -16583,7 +16604,8 @@ class ProxyFeature(Feature):
         # because an SDK callback has no caller to handle a deliberate shutdown
         # result.
         source_client = self._client if source_client is None else source_client
-        source_generation = self._child_generation
+        source_generation = (self._child_generation if source_generation is None
+                             else source_generation)
         # Channel ingress can run an unbounded cognition turn. The SDK invokes
         # this callback from its one serial notification reader, which is also
         # responsible for receiving private host-ingress RPC responses. Detach
