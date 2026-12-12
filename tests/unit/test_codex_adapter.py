@@ -25,6 +25,7 @@ from kestrel_sovereign.llm.codex_adapter import (
     _convert_tools_to_codex_dynamic_tools,
     _extract_instructions_and_input,
     _result_to_codex_response,
+    _unverified_feature_denials,
     _usage_from,
 )
 from kestrel_sovereign.llm.codex_app_server import (
@@ -34,6 +35,61 @@ from kestrel_sovereign.llm.codex_app_server import (
 )
 from kestrel_sovereign.llm.provider_registry import ProviderRegistry
 from kestrel_sdk.llm import ToolCallStarted
+
+
+class TestEffectiveFeatureDenials:
+    """Scalar feature flags and the structured 0.177.1 config/read shape."""
+
+    @pytest.mark.parametrize("value", [
+        False,
+        {"enabled": False, "shadow_enabled": False},
+    ])
+    def test_disabled_guardian(self, value):
+        features = {"guardianv3": value, "guardianv3.shadow_enabled": False}
+        assert _unverified_feature_denials(features, tuple(features)) == []
+
+    @pytest.mark.parametrize("value", [
+        {}, None, True, 0, "false",
+        {"enabled": False}, {"shadow_enabled": False},
+        {"enabled": True, "shadow_enabled": False},
+        {"enabled": False, "shadow_enabled": True},
+        {"enabled": 0, "shadow_enabled": False},
+        {"enabled": False, "shadow_enabled": 0},
+        {"enabled": False, "shadow_enabled": False, "future": False},
+    ])
+    def test_incomplete_or_ambiguous_guardian_is_rejected(self, value):
+        features = {"guardianv3": value, "guardianv3.shadow_enabled": False}
+        assert "guardianv3" in _unverified_feature_denials(features, tuple(features))
+
+    @pytest.mark.parametrize("override", [{}, {"guardianv3.shadow_enabled": True}])
+    def test_nested_proof_requires_the_independent_flat_denial(self, override):
+        features = {"guardianv3": {"enabled": False, "shadow_enabled": False}, **override}
+        assert _unverified_feature_denials(features, ("guardianv3",))
+
+    def test_unknown_feature_cannot_inherit_another_features_schema(self):
+        features = {
+            "future_tool": {"enabled": False, "shadow_enabled": False},
+            "future_tool.shadow_enabled": False,
+        }
+        assert _unverified_feature_denials(features, tuple(features)) == ["future_tool"]
+
+    @pytest.mark.parametrize("alias,value", [
+        ("connectors", True), ("guardianv3.enabled", True),
+        ("unknown_tool", 0), ("unknown_tool", {"enabled": False}),
+    ])
+    def test_effective_keys_outside_feature_inventory_must_also_be_disabled(self, alias, value):
+        features = {
+            "guardianv3": {"enabled": False, "shadow_enabled": False},
+            "guardianv3.shadow_enabled": False,
+            "apps": False,
+            alias: value,
+        }
+        required = ("apps", "guardianv3", "guardianv3.shadow_enabled")
+        assert _unverified_feature_denials(features, required) == [alias]
+
+    def test_disabled_alias_and_reviewed_inference_only_setting_are_allowed(self):
+        features = {"apps": False, "connectors": False, "enable_request_compression": True}
+        assert _unverified_feature_denials(features, ("apps",)) == []
 
 
 class TestOpenAIPlanAdapterClass:
