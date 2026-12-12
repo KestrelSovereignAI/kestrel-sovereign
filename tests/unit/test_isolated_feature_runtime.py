@@ -18559,6 +18559,90 @@ async def test_health_restart_rejects_old_child_notification_on_reused_facade(
 
 
 @pytest.mark.asyncio
+async def test_constructor_event_callback_cannot_buffer_during_recovery(monkeypatch, tmp_path):
+    """An unbound factory callback cannot prove which child sent an event."""
+    delivered = []
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=FakeIsolatedClient)
+
+    async def record(message):
+        delivered.append(message["id"])
+        return SimpleNamespace(durably_admitted=True)
+
+    try:
+        await feature.initialize()
+        feature._route_inbound = record  # type: ignore[method-assign]
+        callback = feature._client.kwargs["event_handler"]
+        await feature._close_traffic_gate()
+        feature._restart_inventory_child_generation = feature._child_generation
+        await callback({"type": "channel.inbound", "payload": {"id": "old"}})
+        await feature._reopen_traffic_gate()
+        await asyncio.sleep(0)
+        assert delivered == []
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_failed_recovery_subscription_does_not_repeat_completed_stop(
+    monkeypatch, tmp_path,
+):
+    """A retry before start keeps proof that the facade was already stopped."""
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+
+    class OneFailureClient(FakeIsolatedClient):
+        starts = 0
+        stops = 0
+        subscriptions = 0
+
+        async def start(self):
+            self.starts += 1
+            self.stopped = False
+            await super().start()
+
+        async def stop(self):
+            if self.stopped:
+                raise RuntimeError("facade was already stopped")
+            self.stops += 1
+            await super().stop()
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+        async def set_event_handler(self, handler):
+            self.subscriptions += 1
+            if self.subscriptions == 2:
+                raise RuntimeError("subscription failed")
+            self.event_handler = handler
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=OneFailureClient)
+    try:
+        await feature.initialize()
+        unhealthy.set()
+        await wait_until(
+            lambda: feature._health_restart_count == 1,
+            timeout=10, message="Recovery did not retry the failed subscription",
+        )
+        assert feature._client.starts == 2
+        assert feature._client.stops == 1
+        assert feature._client.subscriptions == 3
+        assert not feature._traffic_gate.sealed
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_sdk_restart_subscribes_to_each_physical_child():
     """The SDK facade must not reattach an old callback to a new child."""
     from kestrel_sdk.isolated_feature import SubprocessIsolatedFeatureClient
@@ -23563,6 +23647,71 @@ async def test_health_restart_republishes_a2a_skill_and_command_inventory(
         assert '!ping' not in agent._cached_features_prompt
         assert {skill.id for skill in manager.get_provider_skills()[feature.name]} == {'fresh_ping', 'retained'}
         assert set(manager.get_commands()) == {'!fresh', '!retained'}
+    finally:
+        await feature.shutdown()
+        agent.task_manager = None
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_live_config_rejects_conflicting_a2a_inventory_before_promotion(
+    native_tool_effect_agent, monkeypatch, tmp_path,
+):
+    """A conflicting live inventory cannot become the durable config."""
+    from kestrel_sdk.native_a2a.types import AgentSkill
+    from kestrel_sovereign.a2a.scope import NativeRecipientScope
+    from tests.utils.native_a2a import manager_for
+
+    old_config = {"enabled": True, "prefix": "!ping"}
+    next_config = {"enabled": True, "prefix": "!rival"}
+
+    class ConfiguredClient(FakeIsolatedClient):
+        supports_config_transition = True
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.prefix = kwargs["config"].get("prefix", "!ping")
+
+        async def prepare_config_transition(self, config):
+            self.prefix = config["prefix"]
+            return ConfigTransitionResult.applied()
+
+        async def list_tools(self):
+            tools = await super().list_tools()
+            return [{**tools[0], "command_prefix": self.prefix}]
+
+    agent = await native_tool_effect_agent(did=_TEST_AGENT_DID)
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    manager = manager_for(
+        agent.tool_effect_store.backend, NativeRecipientScope(agent.did),
+        owns_backend=False,
+    )
+    await manager.initialize()
+    agent.task_manager = manager
+    agent._runtime_publication_ready.set()
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=ConfiguredClient)
+    agent.features[feature.name] = feature
+    try:
+        await feature.persist_config(old_config)
+        await feature.initialize()
+        agent._wire_feature_a2a(feature)
+        manager.register_provider(
+            "rival",
+            [AgentSkill(id="rival", name="Rival", description="Rival", tags=["test"])],
+            object(), command_prefixes={"!rival": "rival"},
+        )
+
+        with pytest.raises(ValueError, match="Invalid or occupied task command"):
+            await feature.set_config(next_config)
+
+        assert await feature.get_config() == old_config
+        assert agent.storage.nodes[_TEST_CONFIG_NODE_ID].properties["config"] == old_config
+        assert manager.get_agent_for_command("!ping") == (feature.name, "ping")
+        assert manager.get_agent_for_command("!rival") == ("rival", "rival")
+        assert (await feature.call_isolated_tool("ping", {"message": "still live"}))["success"]
+        assert not feature._traffic_gate.sealed
     finally:
         await feature.shutdown()
         agent.task_manager = None

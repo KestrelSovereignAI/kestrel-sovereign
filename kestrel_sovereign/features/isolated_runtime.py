@@ -9244,6 +9244,27 @@ class ProxyFeature(Feature):
     def _publish_tool_inventory(self, tools: List[AgentTool]) -> None:
         from kestrel_sovereign.agent.tool_registry import ToolRegistryMixin
 
+        publish_skills, refresh_prompt, prompt = self._prepare_tool_inventory_projection(
+            tools
+        )
+        previous = self._tools
+        self._tools = tools
+        try:
+            if isinstance(self.agent, ToolRegistryMixin):
+                self.agent._refresh_promoted_feature_tools(self, tools)
+            if publish_skills is not None:
+                publish_skills()
+            if refresh_prompt:
+                self.agent._cached_features_prompt = prompt
+        except BaseException:
+            self._tools = previous
+            raise
+
+    def _prepare_tool_inventory_projection(
+        self, tools: List[AgentTool],
+    ) -> tuple[Callable[[], None] | None, bool, str | None]:
+        """Validate candidate host projections without publishing the tools."""
+
         previous = self._tools
         self._tools = tools
         try:
@@ -9255,15 +9276,9 @@ class ProxyFeature(Feature):
                 and "_cached_features_prompt" in vars(self.agent)
             )
             prompt = prompt_builder(self.agent) if refresh_prompt else None
-            if isinstance(self.agent, ToolRegistryMixin):
-                self.agent._refresh_promoted_feature_tools(self, tools)
-            if publish_skills is not None:
-                publish_skills()
-            if refresh_prompt:
-                self.agent._cached_features_prompt = prompt
-        except BaseException:
+            return publish_skills, refresh_prompt, prompt
+        finally:
             self._tools = previous
-            raise
 
     async def _read_client_tool_inventory(
         self, client, *, advertised=_INVENTORY_UNSET,
@@ -9275,7 +9290,9 @@ class ProxyFeature(Feature):
             raise ProtocolError("isolated feature returned null tool inventory")
         return [IsolatedFeatureTool(self, metadata) for metadata in advertised]
 
-    async def _refresh_published_client_inventory(self) -> None:
+    async def _refresh_published_client_inventory(
+        self, tools: List[AgentTool] | None = None,
+    ) -> None:
         """Republish tools and channel capability after a live apply.
 
         A negotiated ``applied`` hook keeps the same process, but its config can
@@ -9288,7 +9305,9 @@ class ProxyFeature(Feature):
         client = self._client
         if client is None:
             raise RuntimeError("isolated feature client is unavailable after live config apply")
-        refreshed_tools = await self._read_client_tool_inventory(client)
+        refreshed_tools = (
+            await self._read_client_tool_inventory(client) if tools is None else tools
+        )
         # A live config apply can publish the replacement's inventory even
         # if health recovery never verified its launch revision.
         context = None if self._restart_inventory_pending else self._published_catalog_context
@@ -10949,6 +10968,7 @@ class ProxyFeature(Feature):
             promotion: Optional[_PromotionResolution] = None
             transition_settled = False
             lifecycle_result: Optional[ConfigTransitionResult] = None
+            live_applied_tools: List[AgentTool] | None = None
             local_authoritative = False
             external_ingress_quiesce: _ExternalIngressQuiesce | None = None
             body_error: BaseException | None = None
@@ -11073,6 +11093,17 @@ class ProxyFeature(Feature):
                         transition
                     )
                     transition_succeeded = True
+                    if lifecycle_result.action == CONFIG_TRANSITION_APPLIED:
+                        # The hook has already adopted this candidate in the
+                        # child. Validate its host routes while the durable
+                        # active config can still be restored on rejection.
+                        client = self._client
+                        if client is None:
+                            raise RuntimeError(
+                                "isolated feature client is unavailable after live config apply"
+                            )
+                        live_applied_tools = await self._read_client_tool_inventory(client)
+                        self._prepare_tool_inventory_projection(live_applied_tools)
 
                 # A legacy service has no preparation phase; a supported
                 # service reaches this point only after its preparation
@@ -11103,7 +11134,7 @@ class ProxyFeature(Feature):
                     # The service atomically adopted the config in-process.
                     # Its channel bridge still carries host-side config (enabled
                     # and sender filters), so refresh that forwarding adapter.
-                    await self._refresh_published_client_inventory()
+                    await self._refresh_published_client_inventory(live_applied_tools)
                 else:
                     # The SDK validates result actions; the non-live outcome is
                     # the normal prepare-then-restart protocol.
@@ -16305,24 +16336,30 @@ class ProxyFeature(Feature):
                                 if not self._supervisor_owns_client_restart(client, gen):
                                     backoff = 1.0
                                     continue
-                                stop_completion = self._begin_terminal_stop_completion(
-                                    client
+                                already_stopped = any(
+                                    marker.client() is client and marker.completed
+                                    and marker.failure is None
+                                    for marker in self._terminal_stop_completed_client_markers
                                 )
-                                await _await_owned_facade_lifecycle_operation(
-                                    client.stop(),
-                                    name=f"isolated-supervisor-stop:{self.name}",
-                                    cleanup=True,
-                                    on_completed=lambda completion=stop_completion: self._mark_terminal_stop_completed(
-                                        completion
-                                    ),
-                                    on_timeout=lambda client=client, completion=stop_completion: self._fence_terminal_stop_completion_timeout(
-                                        client, completion
-                                    ),
-                                    on_late_task=lambda task, client=client: self._retain_terminal_lifecycle_task(
-                                        task, client
-                                    ),
-                                    on_admitted=lambda operation: setattr(stop_completion, "operation", operation),
-                                )
+                                if not already_stopped:
+                                    stop_completion = self._begin_terminal_stop_completion(
+                                        client
+                                    )
+                                    await _await_owned_facade_lifecycle_operation(
+                                        client.stop(),
+                                        name=f"isolated-supervisor-stop:{self.name}",
+                                        cleanup=True,
+                                        on_completed=lambda completion=stop_completion: self._mark_terminal_stop_completed(
+                                            completion
+                                        ),
+                                        on_timeout=lambda client=client, completion=stop_completion: self._fence_terminal_stop_completion_timeout(
+                                            client, completion
+                                        ),
+                                        on_late_task=lambda task, client=client: self._retain_terminal_lifecycle_task(
+                                            task, client
+                                        ),
+                                        on_admitted=lambda operation: setattr(stop_completion, "operation", operation),
+                                    )
                         except asyncio.CancelledError as stop_error:
                             self._retain_execution_control(stop_error)
                             # A real caller cancellation can arrive while a
@@ -16398,10 +16435,6 @@ class ProxyFeature(Feature):
                                     config_digest, environment_digest)
                             if not self._supervisor_owns_client_restart(client, gen):
                                 break
-                            # A fresh start can spawn another subprocess before
-                            # it reports failure, so the prior exact-stop
-                            # completion may no longer prove terminal safety.
-                            self._forget_terminal_stop_completion(client)
                             started = asyncio.get_running_loop().time()
                             self._child_generation += 1
                             self._restart_inventory_child_generation = self._child_generation
@@ -16412,6 +16445,9 @@ class ProxyFeature(Feature):
                             sdk_facade = isinstance(client, SubprocessIsolatedFeatureClient)
                             if not sdk_facade:
                                 await self._register_event_handler(client)
+                            # Only an attempted start invalidates proof of the
+                            # prior physical stop. Subscription can fail first.
+                            self._forget_terminal_stop_completion(client)
                             await _await_owned_facade_lifecycle_operation(
                                 client.start(),
                                 name=f"isolated-supervisor-start:{self.name}",
@@ -16638,6 +16674,11 @@ class ProxyFeature(Feature):
         # loss. Terminal drops remain silent
         # because an SDK callback has no caller to handle a deliberate shutdown
         # result.
+        # Constructor-supplied callbacks on custom facades have no physical
+        # child identity. A late event from the stopped child must not borrow
+        # the replacement generation while recovery owns the closed gate.
+        if source_generation is None and self._traffic_gate.closed:
+            return
         source_client = self._client if source_client is None else source_client
         source_generation = (self._child_generation if source_generation is None
                              else source_generation)
