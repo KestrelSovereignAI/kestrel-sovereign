@@ -88,9 +88,11 @@ from kestrel_sovereign.spawn.mandate import (
 from kestrel_sovereign.stop.types import AuthoritativeStopDescendant
 
 from .config import (
+    MULTI_AGENT_CONFIG_FILENAME,
     RETIRED_SPAWN_MARKER,
     LocalAgentConfig,
     MultiAgentConfig,
+    host_startup_registry_path,
     spawn_retirement_denies_startup,
 )
 
@@ -1511,15 +1513,12 @@ class AgentManager:
         configured_roster = (
             startup_config_path
             if startup_config_path is not None
-            else self._base_data_dir / "multi_agent.toml"
+            else self._base_data_dir / MULTI_AGENT_CONFIG_FILENAME
         )
         configured_roster = Path(configured_roster).expanduser()
-        self._startup_active_roster_source_path = configured_roster.absolute()
-        source_roster = (
-            startup_roster_source_path
-            if startup_roster_source_path is not None else configured_roster
-        )
-        self._startup_roster_source_path = Path(source_roster).expanduser().absolute()
+        if startup_roster_source_path is None and startup_config_path is not None:
+            startup_roster_source_path = configured_roster.absolute()
+        self._startup_roster_source_path = startup_roster_source_path
         self._startup_config_path = (
             configured_roster.resolve()
             if startup_roster_enabled and configured_roster.is_file()
@@ -1874,28 +1873,42 @@ class AgentManager:
         )
 
     def _current_agent_feature_profile(
-        self, name: str, fallback_features: Optional[set[str]] = None,
+        self, name: str, *, running_data_dir: Path,
+        running_data_stat: os.stat_result | None,
     ) -> Optional[set[str]]:
         """Read the roster profile that the next hosted startup will use."""
-        path = self._startup_roster_source_path
-        try:
-            path.lstat()
-        except FileNotFoundError:
-            if path == self._startup_active_roster_source_path:
-                if self._startup_config_path is None:
-                    return fallback_features
-                raise ValueError("Startup roster disappeared after this host began") from None
-            path = self._startup_active_roster_source_path
-            try:
-                path.lstat()
-            except FileNotFoundError:
-                if self._startup_config_path is None:
-                    return fallback_features
-                raise ValueError("Startup roster disappeared after this host began") from None
-        roster = self._load_startup_config(path)
+        path = host_startup_registry_path(
+            self._startup_runtime_env, self._base_data_dir,
+            selected_path=self._startup_roster_source_path,
+        )
+        if path is None:
+            raise ValueError(f"Agent {name!r} has no fleet roster on restart (standalone mode)")
+        roster = MultiAgentConfig.load(
+            path, runtime_env=self._startup_runtime_env, runtime_base=self._base_data_dir,
+        )
         config = roster.agents.get(name)
         if not isinstance(config, LocalAgentConfig):
             raise ValueError(f"Agent {name!r} is not a local entry in the startup roster")
+        if running_data_stat is None or not stat.S_ISDIR(running_data_stat.st_mode):
+            raise ValueError(
+                f"Cannot verify agent {name!r} running data_dir {running_data_dir}: "
+                "directory identity was unavailable at initialization"
+            )
+        restart_data_dir = config.resolve_data_dir(self._base_data_dir)
+        try:
+            restart_data_stat = restart_data_dir.stat()
+        except OSError as exc:
+            raise ValueError(
+                f"Cannot inspect agent {name!r} restart roster data_dir {restart_data_dir}: {exc}"
+            ) from exc
+        if (
+            not stat.S_ISDIR(restart_data_stat.st_mode)
+            or not os.path.samestat(running_data_stat, restart_data_stat)
+        ):
+            raise ValueError(
+                f"Agent {name!r} restart roster data_dir {restart_data_dir} "
+                f"differs from running data_dir {running_data_dir} captured at initialization"
+            )
         return set(config.features) if config.features is not None else None
 
     def _isolated_runtime_scope(self, agent_did: str) -> tuple[Path, str]:
@@ -2975,6 +2988,14 @@ class AgentManager:
         errors = config.validate_runtime(base_dir=self._base_data_dir)
         if errors:
             raise ValueError(f"Agent '{name}' validation failed: {'; '.join(errors)}")
+        running_data_stat = None
+        if self._startup_roster_enabled:
+            try:
+                # Keep the original identity if an operator replaces the pathname.
+                running_data_stat = resolved_dir.stat()
+            except OSError:
+                # Boot still verifies storage. Strict ratification requires this witness.
+                pass
 
         # Get DID from the agent's database
         agent_did = await read_anchor_agent_did(
@@ -3200,8 +3221,8 @@ class AgentManager:
 
             if self._startup_roster_enabled:
                 agent._restart_feature_profile_resolver = (
-                    lambda agent_name=name, fallback=allowed_features: (
-                        self._current_agent_feature_profile(agent_name, fallback)
+                    lambda: self._current_agent_feature_profile(
+                        name, running_data_dir=resolved_dir, running_data_stat=running_data_stat,
                     )
                 )
 

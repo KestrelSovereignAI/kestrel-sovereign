@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import ast
 import inspect
-import os
 from pathlib import Path
 import textwrap
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi import FastAPI
 
 from server import resolve_multi_agent_path
 
@@ -83,6 +86,62 @@ def test_demo_marker_truthy_variants(tmp_path, monkeypatch):
         assert result == Path("multi_agent.toml"), (
             f"KESTREL_DEMO_SERVER={value!r} should not disable auto-mount"
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("launch", ["direct", "demo", "managed-standalone"])
+async def test_lifespan_selects_restart_mode_after_roster_removal(tmp_path, monkeypatch, launch):
+    from kestrel_sovereign import server
+    from kestrel_sovereign.multi_agent.config import STANDALONE_ROSTER_OVERRIDE
+
+    class StartupTargetObserved(BaseException):
+        """End startup at the selected target, before opening native stores."""
+
+    default = tmp_path / "multi_agent.toml"
+    override = tmp_path / "alternate.toml"
+    default.write_text('[agents.Default]\ndata_dir = "agent_data/default"\nport = 8801\n')
+    override.write_text('[agents.Override]\ndata_dir = "agent_data/override"\nport = 8802\n')
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("KESTREL_MULTI_AGENT", raising=False)
+    monkeypatch.delenv("KESTREL_DEMO_SERVER", raising=False)
+    monkeypatch.setenv("KESTREL_MULTI_AGENT_CONFIG", override.name)
+    monkeypatch.setenv("KESTREL_API_KEY", "roster-startup-test-key")
+    monkeypatch.setenv("KESTREL_PHOENIX_ENABLED", "0")
+    if launch == "demo":
+        monkeypatch.setenv("KESTREL_DEMO_SERVER", "1")
+    monkeypatch.setattr(server, "_initialize_stop_receipts", AsyncMock())
+    read_fleet = AsyncMock(side_effect=StartupTargetObserved)
+    read_standalone = AsyncMock(side_effect=StartupTargetObserved)
+    monkeypatch.setattr(server, "_build_host_control_context", read_fleet)
+    monkeypatch.setattr(server, "get_agent_did_async", read_standalone)
+
+    async def start(expected_agent):
+        read_fleet.reset_mock()
+        read_standalone.reset_mock()
+        app = FastAPI()
+        with pytest.raises(StartupTargetObserved):
+            async with server.lifespan(app):
+                pytest.fail("startup passed the original target boundary")
+        assert app.state.fleet_host is (expected_agent is not None)
+        if expected_agent is None:
+            read_fleet.assert_not_awaited()
+            read_standalone.assert_awaited_once()
+        else:
+            read_standalone.assert_not_awaited()
+            read_fleet.assert_awaited_once()
+            assert set(read_fleet.await_args.args[1].agents) == {expected_agent}
+
+    await start("Override")
+    override.unlink()
+    if launch == "managed-standalone":
+        monkeypatch.setenv("KESTREL_MULTI_AGENT_CONFIG", STANDALONE_ROSTER_OVERRIDE)
+    await start("Default" if launch == "direct" else None)
+    if launch == "demo":
+        monkeypatch.setenv("KESTREL_MULTI_AGENT", "1")
+        await start(None)
+        monkeypatch.delenv("KESTREL_MULTI_AGENT_CONFIG")
+        await start(None)
 
 
 def _calls_named_on_outer_scope(function: object, name: str) -> bool:

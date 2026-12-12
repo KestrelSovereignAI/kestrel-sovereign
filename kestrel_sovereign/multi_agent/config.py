@@ -40,8 +40,10 @@ DEFAULT_HOST_BIND = "0.0.0.0"
 DEFAULT_HOST_PORT = 8888
 DEFAULT_AGENT_START_PORT = 8801
 MULTI_AGENT_CONFIG_FILENAME = "multi_agent.toml"
+STANDALONE_ROSTER_OVERRIDE = "__none__"
 AGENT_DATA_DIR = "agent_data"
 RETIRED_SPAWN_MARKER = ".kestrel-spawn-retired"
+_TRUE_LAUNCH_VALUES = frozenset({"1", "true", "yes"})
 
 
 def spawn_retirement_denies_startup(data_dir: Path) -> bool:
@@ -894,29 +896,12 @@ def resolve_multi_agent_path(
 ) -> Path:
     """Compute the multi_agent.toml path a host should load (#868).
 
-    The host's own decision (the server lifespan calls it), shared so that a
-    caller reasoning about what a host loads asks this function instead of
-    reimplementing it: the bug class it guards against (a demo run silently
-    mounting live agents, a deploy gate judging agents the host does not
-    load) is exactly where test-and-prod drift is dangerous.
+    This is the launch's requested path. Use :func:`host_startup_registry_path`
+    for the fleet decision and the effective roster after fallback.
 
-    Decision matrix:
-
-    ============================  =====================================
-     Inputs                        Result
-    ============================  =====================================
-     KESTREL_MULTI_AGENT_CONFIG    Honour it verbatim (operator opted in
-       set                          to a specific path)
-     KESTREL_DEMO_SERVER=1 + no    Refuse to auto-mount the project-root
-       explicit config + the       ``multi_agent.toml``.  Returns a path that
-       default ``multi_agent.toml``    does not exist so the lifespan skips
-       exists at the project       multi-agent setup.  This is the
-       root                        guard that would have stopped the
-                                   #867 wipe.
-     anything else                 Use the default path (the lifespan's
-                                   ``.exists()`` check handles missing
-                                   files; production behaviour preserved).
-    ============================  =====================================
+    An explicit KESTREL_MULTI_AGENT_CONFIG is returned verbatim relative to
+    the launch base. Otherwise use the default, with the demo-server guard
+    preventing implicit selection of an existing project roster (#867).
 
     Args:
         env: Mapping of environment variables.  Pass ``os.environ`` in
@@ -927,17 +912,13 @@ def resolve_multi_agent_path(
             ``base``, where a host launched there would read it.
 
     Returns:
-        :class:`pathlib.Path` the lifespan should attempt to load.  The
-        caller still uses ``.exists()`` to decide whether to enter
-        multi-agent mode.
+        :class:`pathlib.Path` to consider before roster fallback.
     """
     configured = runtime_path_env(
         MULTI_AGENT_CONFIG_ENV, MULTI_AGENT_CONFIG_FILENAME, environ=env, base=base
     )
     multi_agent_path = Path(configured) if base is None else Path(base) / configured
-    demo_server_env = env.get("KESTREL_DEMO_SERVER", "").lower() in (
-        "1", "true", "yes",
-    )
+    demo_server_env = env.get("KESTREL_DEMO_SERVER", "").lower() in _TRUE_LAUNCH_VALUES
     multi_agent_explicit = MULTI_AGENT_CONFIG_ENV in env
     if demo_server_env and not multi_agent_explicit and multi_agent_path.exists():
         logger.warning(
@@ -959,8 +940,8 @@ def host_registry_path(
     The file :func:`resolve_multi_agent_path` selects when it exists, else
     ``multi_agent.toml`` in ``base``. Either may be absent, in which case
     :func:`load_host_registry` auto-discovers agents below ``base``.
-    ``selected_path`` reuses a path the server already resolved for this
-    startup, so roster selection does not depend on a second environment read.
+    ``selected_path`` can reuse the server's original path before fallback,
+    so startup and later roster checks use the same launch configuration.
     """
     base = Path(base)
     selected = (
@@ -977,6 +958,32 @@ def host_registry_path(
             source=f"{MULTI_AGENT_CONFIG_FILENAME} in the host's directory",
         )
     return selected
+
+
+def host_startup_registry_path(
+    env: Mapping[str, str], base: Path, *, selected_path: Optional[Path] = None,
+) -> Optional[Path]:
+    """Select the server's fleet roster, or return None for standalone mode.
+
+    The explicit path and default can each put a direct launch in fleet mode.
+    With neither file present, a forced fleet launch uses auto-discovery.
+    A demo must opt into an existing explicit roster. The reserved standalone
+    override keeps a managed agent out of the fleet in its shared checkout.
+    """
+    if env.get(MULTI_AGENT_CONFIG_ENV) == STANDALONE_ROSTER_OVERRIDE:
+        return None
+    if env.get("KESTREL_DEMO_SERVER", "").lower() in _TRUE_LAUNCH_VALUES:
+        if not env.get(MULTI_AGENT_CONFIG_ENV):
+            return None
+        path = (
+            resolve_multi_agent_path(env, base=base)
+            if selected_path is None else base / selected_path
+        )
+        return path if path.exists() else None
+
+    path = host_registry_path(env, base, selected_path=selected_path)
+    forced_fleet = env.get("KESTREL_MULTI_AGENT", "").lower() in _TRUE_LAUNCH_VALUES
+    return path if forced_fleet or path.exists() else None
 
 
 def load_host_registry(env: Mapping[str, str], base: Path) -> MultiAgentConfig:

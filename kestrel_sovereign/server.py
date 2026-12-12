@@ -152,7 +152,10 @@ from kestrel_sovereign.logging_config import (
     session_id_var,
     setup_logging,
 )
-from kestrel_sovereign.multi_agent.config import host_registry_path, resolve_multi_agent_path
+from kestrel_sovereign.multi_agent.config import (
+    host_startup_registry_path,
+    resolve_multi_agent_path,
+)
 from kestrel_sovereign.paths import (
     AGENT_DB_PATH_ENV,
     runtime_path_env,
@@ -3539,11 +3542,14 @@ async def _lifespan_startup(app: FastAPI):
     # resources. Direct uvicorn starts must obey the same fail-closed rule as
     # `kestrel start`; otherwise get_api_key() would mint an undiscoverable key
     # after the peer-visible bootstrap endpoint has already been disabled.
-    multi_agent_env = os.environ.get("KESTREL_MULTI_AGENT", "").lower() in (
-        "1", "true", "yes"
+    multi_agent_runtime_base = Path.cwd()
+    multi_agent_runtime_env = os.environ
+    multi_agent_path = resolve_multi_agent_path(multi_agent_runtime_env)
+    active_roster_path = host_startup_registry_path(
+        multi_agent_runtime_env, multi_agent_runtime_base,
+        selected_path=multi_agent_path,
     )
-    multi_agent_path = resolve_multi_agent_path(os.environ)
-    fleet_host = multi_agent_env or multi_agent_path.exists()
+    fleet_host = active_roster_path is not None
     # Recorded before anything can fail: a fleet host whose startup fails
     # before it publishes its registry keeps serving, and must still never
     # bootstrap its out-of-band key (#3904). See _is_fleet_host.
@@ -3680,19 +3686,13 @@ async def _lifespan_startup(app: FastAPI):
         app.state.phoenix = None
         app.state.phoenix_disabled_reason = reason
 
-    if fleet_host:
+    if active_roster_path is not None:
         # --- Multi-agent mode ---
         manager = None
         try:
             from kestrel_sovereign.multi_agent.agent_manager import AgentManager
             from kestrel_sovereign.multi_agent.config import MultiAgentConfig
 
-            multi_agent_runtime_base = Path.cwd()
-            multi_agent_runtime_env = os.environ
-            active_roster_path = host_registry_path(
-                multi_agent_runtime_env, multi_agent_runtime_base,
-                selected_path=multi_agent_path,
-            )
             config = MultiAgentConfig.load(
                 active_roster_path,
                 auto_discover_fallback=True,

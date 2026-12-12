@@ -53,6 +53,7 @@ from kestrel_sovereign.config import (
 )
 from kestrel_sovereign.multi_agent.config import (
     MULTI_AGENT_CONFIG_FILENAME,
+    STANDALONE_ROSTER_OVERRIDE,
     LocalAgentConfig,
     MultiAgentConfig,
 )
@@ -1418,7 +1419,7 @@ class ProcessManager:
         # Force child agents into single-agent mode. Without this,
         # server.py detects multi_agent.toml in the CWD and enters multi-
         # agent mode, leaving app.state.agent = None → 503 on all endpoints.
-        env["KESTREL_MULTI_AGENT_CONFIG"] = "__none__"
+        env["KESTREL_MULTI_AGENT_CONFIG"] = STANDALONE_ROSTER_OVERRIDE
 
         # Per-agent data key: KESTREL_DATA_KEY_CLAW overrides KESTREL_DATA_KEY.
         # The resolution lives in ``paths.spawned_agent_data_key`` so an offline

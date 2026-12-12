@@ -640,6 +640,7 @@ async def test_single_agent_identity_conflict_precedes_hold_custody_binding(
         return None
 
     missing_config = tmp_path / "missing-multi-agent.toml"
+    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("KESTREL_MULTI_AGENT", raising=False)
     monkeypatch.setenv("KESTREL_DB_BACKEND", "postgres")
     monkeypatch.setenv("KESTREL_DATABASE_URL", "postgresql://foreign/runtime")

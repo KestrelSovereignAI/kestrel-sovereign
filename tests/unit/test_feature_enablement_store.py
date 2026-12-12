@@ -3,8 +3,10 @@ startup reconcile-union (bootstrap config ∪ DB deltas)."""
 
 from __future__ import annotations
 
-import pytest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
 
 from kestrel_sovereign.a2a.stores.unified.feature_enablement_store import (
     FeatureEnablementStore,
@@ -141,131 +143,252 @@ async def test_strict_restart_policy_reads_current_profile():
     assert agent._allowed_features == {"SaveFeature", "StrategicMemoryFeature"}
 
 
-def test_current_agent_profile_reloads_roster(tmp_path):
-    from kestrel_sovereign.multi_agent.agent_manager import AgentManager
-    from kestrel_sovereign.multi_agent.config import MultiAgentConfig
-
-    roster_path = tmp_path / "multi_agent.toml"
-    roster_path.write_text(
-        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
-        'features = ["StrategicMemoryFeature", "SaveFeature"]\n',
+def _write_emma_roster(path, *, data_dir="agent_data/Emma", features=("StrategicMemoryFeature",)):
+    path.write_text(
+        f'[agents.Emma]\ndata_dir = "{data_dir}"\nport = 8801\n'
+        f"features = {list(features)!r}\n"
     )
-    manager = SimpleNamespace(
-        _startup_config_path=roster_path,
-        _startup_roster_source_path=roster_path,
-        _load_startup_config=lambda path: MultiAgentConfig.from_file(path),
+
+
+@pytest.fixture
+def emma_data_dir(tmp_path):
+    data_dir = tmp_path / "agent_data" / "Emma"
+    data_dir.mkdir(parents=True)
+    (data_dir / "kestrel_prime.db").touch()
+    return data_dir
+
+
+@pytest.fixture
+def initialize_hosted_emma(tmp_path, monkeypatch):
+    from kestrel_sovereign.multi_agent import agent_manager
+    from kestrel_sovereign.multi_agent.config import (
+        host_registry_path,
+        load_host_registry,
+        resolve_multi_agent_path,
     )
-    assert AgentManager._current_agent_feature_profile(manager, "Emma") == {
-        "StrategicMemoryFeature", "SaveFeature",
-    }
 
-    roster_path.write_text(
-        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
-        'features = ["StrategicMemoryFeature"]\n',
+    monkeypatch.setattr(agent_manager, "LLMService", lambda **kwargs: object())
+    monkeypatch.setattr(
+        agent_manager, "read_anchor_agent_did", AsyncMock(return_value="did:test:emma"),
     )
-    assert AgentManager._current_agent_feature_profile(manager, "Emma") == {
-        "StrategicMemoryFeature",
-    }
+
+    async def initialize(**launch_env):
+        env = {"KESTREL_HOME": str(tmp_path), **launch_env}
+        path = host_registry_path(env, tmp_path)
+        manager = agent_manager.AgentManager(
+            base_data_dir=tmp_path,
+            startup_config_path=path,
+            startup_roster_source_path=resolve_multi_agent_path(env, base=tmp_path),
+            startup_runtime_env=env,
+        )
+        config = load_host_registry(env, tmp_path).get_local_agents()["Emma"]
+        agent = _UnionAgent(set(config.features) if config.features is not None else None, [])
+        agent.initialize = AsyncMock()
+        monkeypatch.setattr(agent_manager, "KestrelAgent", lambda **kwargs: agent)
+        await manager._initialize_agent("Emma", config)
+        return agent
+
+    return initialize
 
 
-def test_current_agent_profile_follows_retargeted_roster_symlink(tmp_path):
-    from kestrel_sovereign.multi_agent.agent_manager import AgentManager
-    from kestrel_sovereign.multi_agent.config import MultiAgentConfig
+@pytest.mark.asyncio
+async def test_current_agent_profile_reloads_roster(tmp_path, emma_data_dir, initialize_hosted_emma):
+    roster = tmp_path / "multi_agent.toml"
+    _write_emma_roster(roster, features=("StrategicMemoryFeature", "SaveFeature"))
+    agent = await initialize_hosted_emma()
+    allowed, _ = await agent._restart_feature_policy(strict=True)
+    assert allowed == {"StrategicMemoryFeature", "SaveFeature"}
 
+    _write_emma_roster(roster)
+    allowed, _ = await agent._restart_feature_policy(strict=True)
+    assert allowed == {"StrategicMemoryFeature"}
+
+
+@pytest.mark.asyncio
+async def test_current_agent_profile_follows_retargeted_roster_symlink(
+    tmp_path, emma_data_dir, initialize_hosted_emma,
+):
     first = tmp_path / "first.toml"
     second = tmp_path / "second.toml"
-    first.write_text(
-        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
-        'features = ["StrategicMemoryFeature", "SaveFeature"]\n',
-    )
-    second.write_text(
-        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
-        'features = ["StrategicMemoryFeature"]\n',
-    )
+    _write_emma_roster(first, features=("StrategicMemoryFeature", "SaveFeature"))
+    _write_emma_roster(second)
     source = tmp_path / "multi_agent.toml"
     source.symlink_to(first)
-    manager = SimpleNamespace(
-        _startup_config_path=first,
-        _startup_roster_source_path=source,
-        _load_startup_config=lambda path: MultiAgentConfig.from_file(path),
-    )
-    assert AgentManager._current_agent_feature_profile(manager, "Emma") == {
-        "StrategicMemoryFeature", "SaveFeature",
-    }
+    agent = await initialize_hosted_emma()
+    allowed, _ = await agent._restart_feature_policy(strict=True)
+    assert allowed == {"StrategicMemoryFeature", "SaveFeature"}
+
     source.unlink()
     source.symlink_to(second)
-    assert AgentManager._current_agent_feature_profile(manager, "Emma") == {
-        "StrategicMemoryFeature",
-    }
+    allowed, _ = await agent._restart_feature_policy(strict=True)
+    assert allowed == {"StrategicMemoryFeature"}
 
     second.write_text('[agents.Emma]\nurl = "https://example.test"\n')
     with pytest.raises(ValueError, match="not a local entry"):
-        AgentManager._current_agent_feature_profile(manager, "Emma")
+        await agent._restart_feature_policy(strict=True)
 
 
-def test_current_agent_profile_reads_roster_created_after_discovery(tmp_path):
-    from kestrel_sovereign.multi_agent.agent_manager import AgentManager
-    from kestrel_sovereign.multi_agent.config import MultiAgentConfig
-
-    roster_path = tmp_path / "multi_agent.toml"
-    manager = SimpleNamespace(
-        _startup_config_path=None,
-        _startup_active_roster_source_path=roster_path,
-        _startup_roster_source_path=roster_path,
-        _load_startup_config=lambda path: MultiAgentConfig.from_file(path),
-    )
-    discovered = {"StrategicMemoryFeature", "SaveFeature"}
-    assert AgentManager._current_agent_feature_profile(manager, "Emma", discovered) == discovered
-
-    roster_path.write_text(
-        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
-        'features = ["StrategicMemoryFeature"]\n',
-    )
-    assert AgentManager._current_agent_feature_profile(manager, "Emma", discovered) == {
-        "StrategicMemoryFeature",
-    }
-
-
-@pytest.mark.parametrize("active_at_startup", [False, True])
-def test_current_agent_profile_uses_loaded_fallback_until_override_appears(
-    tmp_path, active_at_startup,
+@pytest.mark.asyncio
+async def test_current_agent_profile_reads_roster_created_after_discovery(
+    tmp_path, emma_data_dir, initialize_hosted_emma,
 ):
-    from kestrel_sovereign.multi_agent.agent_manager import AgentManager
+    agent = await initialize_hosted_emma(KESTREL_MULTI_AGENT="1")
+    allowed, _ = await agent._restart_feature_policy(strict=True)
+    assert allowed is None
 
-    active = tmp_path / "multi_agent.toml"
+    _write_emma_roster(tmp_path / "multi_agent.toml")
+    allowed, _ = await agent._restart_feature_policy(strict=True)
+    assert allowed == {"StrategicMemoryFeature"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active_at_startup", [False, True], ids=["discovery", "default-roster"])
+async def test_current_agent_profile_prefers_override_when_it_appears(
+    tmp_path, emma_data_dir, initialize_hosted_emma, active_at_startup,
+):
+    default = tmp_path / "multi_agent.toml"
     override = tmp_path / "alternate.toml"
+    original_features = ("StrategicMemoryFeature", "SaveFeature")
     if active_at_startup:
-        active.write_text(
-            '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
-            'features = ["StrategicMemoryFeature", "SaveFeature"]\n',
-        )
-    manager = AgentManager(
-        base_data_dir=tmp_path,
-        startup_config_path=active,
-        startup_roster_source_path=override,
-        startup_runtime_env={"KESTREL_MULTI_AGENT_CONFIG": str(override)},
+        _write_emma_roster(default, features=original_features)
+    agent = await initialize_hosted_emma(
+        KESTREL_MULTI_AGENT="1", KESTREL_MULTI_AGENT_CONFIG=override.name,
     )
-    original = {"StrategicMemoryFeature", "SaveFeature"}
-    assert manager._startup_config_path == (
-        active.resolve() if active_at_startup else None
-    )
-    assert manager._current_agent_feature_profile("Emma", original) == original
+    allowed, _ = await agent._restart_feature_policy(strict=True)
+    assert allowed == (set(original_features) if active_at_startup else None)
 
-    active.write_text(
-        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
-        'features = ["StrategicMemoryFeature"]\n',
-    )
-    assert manager._current_agent_feature_profile("Emma", original) == {
-        "StrategicMemoryFeature",
-    }
+    _write_emma_roster(default)
+    allowed, _ = await agent._restart_feature_policy(strict=True)
+    assert allowed == {"StrategicMemoryFeature"}
 
-    override.write_text(
-        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
-        'features = ["SaveFeature"]\n',
-    )
-    assert manager._current_agent_feature_profile("Emma", original) == {
-        "SaveFeature",
-    }
+    _write_emma_roster(override, features=("SaveFeature",))
+    allowed, _ = await agent._restart_feature_policy(strict=True)
+    assert allowed == {"SaveFeature"}
+
+
+@pytest.fixture
+def emma_override(tmp_path, emma_data_dir):
+    override = tmp_path / "rosters" / "alternate.toml"
+    override.parent.mkdir()
+    _write_emma_roster(override, features=("StrategicMemoryFeature", "SaveFeature"))
+    return override
+
+
+@pytest.mark.asyncio
+async def test_strict_restart_policy_uses_default_when_active_override_is_removed(
+    tmp_path, emma_override, initialize_hosted_emma,
+):
+    default = tmp_path / "multi_agent.toml"
+    _write_emma_roster(default, features=("StrategicMemoryFeature", "SaveFeature"))
+    agent = await initialize_hosted_emma(KESTREL_MULTI_AGENT_CONFIG=str(emma_override))
+    emma_override.unlink()
+
+    allowed, _ = await agent._restart_feature_policy(strict=True)
+    assert allowed == {"StrategicMemoryFeature", "SaveFeature"}
+
+    _write_emma_roster(default)
+    allowed, _ = await agent._restart_feature_policy(strict=True)
+    assert allowed == {"StrategicMemoryFeature"}
+
+    default.unlink()
+    with pytest.raises(ValueError, match="no fleet roster on restart"):
+        await agent._restart_feature_policy(strict=True)
+
+
+@pytest.mark.asyncio
+async def test_strict_restart_policy_refuses_changed_roster_data_directory(
+    tmp_path, emma_data_dir, emma_override, initialize_hosted_emma,
+):
+    agent = await initialize_hosted_emma(KESTREL_MULTI_AGENT_CONFIG=str(emma_override))
+    roster = emma_override.read_text()
+    new_data_dir = tmp_path / "agent_data" / "new-emma"
+    new_data_dir.mkdir()
+    (new_data_dir / "kestrel_prime.db").touch()
+    emma_override.write_text(roster.replace("agent_data/Emma", "agent_data/new-emma"))
+
+    with pytest.raises(ValueError, match="restart roster.*data_dir") as refused:
+        await agent._restart_feature_policy(strict=True)
+    assert str(new_data_dir.resolve()) in str(refused.value)
+    assert str(emma_data_dir.resolve()) in str(refused.value)
+
+    emma_override.write_text(roster.replace("agent_data/Emma", "agent_data/new-emma/../Emma"))
+    allowed, _ = await agent._restart_feature_policy(strict=True)
+    assert allowed == agent._allowed_features
+
+
+@pytest.mark.asyncio
+async def test_strict_restart_policy_checks_data_dir_after_discovery(
+    tmp_path, emma_data_dir, initialize_hosted_emma,
+):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    emma_data_dir.rename(first)
+    second.mkdir()
+    (second / "kestrel_prime.db").touch()
+    emma_data_dir.symlink_to(first, target_is_directory=True)
+    agent = await initialize_hosted_emma(KESTREL_MULTI_AGENT="1")
+    allowed, _ = await agent._restart_feature_policy(strict=True)
+    assert allowed is None
+
+    emma_data_dir.unlink()
+    emma_data_dir.symlink_to(second, target_is_directory=True)
+    with pytest.raises(ValueError, match="restart roster.*data_dir") as refused:
+        await agent._restart_feature_policy(strict=True)
+    assert str(first.resolve()) in str(refused.value)
+    assert str(second.resolve()) in str(refused.value)
+
+
+@pytest.mark.asyncio
+async def test_strict_restart_policy_accepts_case_alias_in_default_roster(
+    tmp_path, emma_data_dir, emma_override, initialize_hosted_emma,
+):
+    alias = emma_data_dir.with_name("emma")
+    if not alias.is_dir() or not alias.samefile(emma_data_dir):
+        pytest.skip("temporary directory is on a case-sensitive filesystem")
+
+    _write_emma_roster(tmp_path / "multi_agent.toml", data_dir="agent_data/emma")
+    agent = await initialize_hosted_emma(KESTREL_MULTI_AGENT_CONFIG=str(emma_override))
+    emma_override.unlink()
+
+    allowed, _ = await agent._restart_feature_policy(strict=True)
+    assert allowed == {"StrategicMemoryFeature"}
+
+
+@pytest.mark.asyncio
+async def test_strict_restart_policy_refuses_replaced_data_directory(
+    tmp_path, emma_data_dir, initialize_hosted_emma,
+):
+    _write_emma_roster(tmp_path / "multi_agent.toml")
+    agent = await initialize_hosted_emma()
+    emma_data_dir.rename(tmp_path / "original-emma")
+    emma_data_dir.mkdir()
+    (emma_data_dir / "kestrel_prime.db").touch()
+
+    with pytest.raises(ValueError, match="differs from running data_dir"):
+        await agent._restart_feature_policy(strict=True)
+
+
+@pytest.mark.asyncio
+async def test_strict_restart_policy_requires_directory_identity_from_initialization(
+    tmp_path, monkeypatch, emma_data_dir, initialize_hosted_emma,
+):
+    from kestrel_sovereign.multi_agent.config import LocalAgentConfig
+
+    _write_emma_roster(tmp_path / "multi_agent.toml")
+    original_dir = tmp_path / "original-emma"
+    validate_runtime = LocalAgentConfig.validate_runtime
+
+    def remove_dir_after_validation(config, **kwargs):
+        errors = validate_runtime(config, **kwargs)
+        emma_data_dir.rename(original_dir)
+        return errors
+
+    monkeypatch.setattr(LocalAgentConfig, "validate_runtime", remove_dir_after_validation)
+    agent = await initialize_hosted_emma()
+    original_dir.rename(emma_data_dir)
+
+    with pytest.raises(ValueError, match="directory identity was unavailable at initialization"):
+        await agent._restart_feature_policy(strict=True)
 
 
 @pytest.mark.asyncio
