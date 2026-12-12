@@ -35,7 +35,6 @@ from kestrel_sovereign.agent.doctrine_bundle import (
     DoctrineBundleDriftError,
     DoctrineBundleError,
     DoctrineBundleNotAnchoredError,
-    DoctrineBundleSnapshot,
     PROP_BUNDLE_ANCHORED_AT,
     PROP_BUNDLE_ANCHORED_PATHS,
     PROP_BUNDLE_FILES,
@@ -83,6 +82,7 @@ def _make_agent(properties: dict = None) -> MagicMock:
     storage = MagicMock()
     storage.get_node = AsyncMock(return_value=node)
     storage.add_node = AsyncMock()
+    storage.lock_nodes_for_update = AsyncMock()
     from kestrel_sovereign.storage.async_graph_store import NodeSwapResult
     storage.compare_and_swap_node = AsyncMock(return_value=NodeSwapResult.SWAPPED)
 

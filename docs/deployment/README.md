@@ -671,7 +671,10 @@ If verification after a write fails, the command
 reports that the anchor changed but does not claim success. Restore the
 intended checkout bytes and inspect a new candidate before any further
 ratification. The command uses the running agent's bootstrap cache, including
-rendered sections, rather than guessing those inputs from an offline shell.
+rendered sections. It rechecks the candidate hash and source token after taking
+the receipt-write locks and checks the live bootstrap again after the final
+identity read. These are point-in-time checks. A later external edit can cause
+doctrine drift and needs its own preview and ratification.
 
 ## Typical dev deploy flow
 

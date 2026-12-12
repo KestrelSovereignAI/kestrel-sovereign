@@ -67,12 +67,14 @@ from os.path import realpath
 from typing import Any, List, Optional, Tuple
 
 from kestrel_sovereign.storage.privacy_wrapper import (
+    PrivacyViolationError,
     _resolve_durable_persistence_gate,
     acquire_control_plane_capability,
     is_valid_doctrine_input_roles,
     optional_durable_persistence_gate,
 )
 from kestrel_sovereign.storage.async_graph_store import NodeSwapResult
+from kestrel_sovereign.storage.db.interface import TransactionError
 from kestrel_sovereign.execution_custody import is_execution_control_error
 from kestrel_sovereign.source_identity import (
     read_file_identity as _read_doctrine_identity,
@@ -533,6 +535,20 @@ async def ratifiable_bootstrap_snapshot(
             "Bootstrap inputs changed while preparing ratification; request a fresh preview"
         )
     return replace(first, durable_file_order=durable_loader.file_order)
+
+
+def require_current_bootstrap_snapshot(
+    agent: Any, snapshot: RatifiableBootstrapSnapshot,
+) -> None:
+    """Check that the live loader still serves the validated inputs."""
+    if (
+        _runtime_bootstrap_loader(agent) is None
+        or _bootstrap_snapshot_now(agent) != replace(snapshot, durable_file_order=None)
+    ):
+        raise DoctrineBundleError(
+            "Live bootstrap inputs or source paths changed after validation; "
+            "request a fresh preview"
+        )
 
 
 def ratification_loader_kwargs(
@@ -1529,6 +1545,9 @@ async def reanchor_doctrine_bundle(
     what they're blessing. Parallel to
     ``ConstitutionMixin.reanchor_constitution``.
 
+    The candidate is rechecked under the receipt-write locks. The check is
+    point-in-time because external edits do not take those locks.
+
     Returns:
         Tuple of (old_hash, new_hash, wrote_receipt).
 
@@ -1565,24 +1584,33 @@ async def reanchor_doctrine_bundle(
     else:
         await require_canonical_soul_for_reanchor(agent, bootstrap_files)
 
-    extra_paths = agent_node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
-    snapshot = compute_ratifiable_doctrine_bundle(
-        project_root=project_root, extra_paths=extra_paths,
-        bootstrap_files=bootstrap_files,
-        previously_anchored_files=agent_node.properties.get(PROP_BUNDLE_FILES),
-        previous_input_roles=agent_node.properties.get(PROP_BUNDLE_INPUT_ROLES),
-        **ratification_loader_kwargs(agent, live_bootstrap),
+    extra_paths = expected_properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
+    bootstrap_sources = (
+        live_bootstrap.sources if live_bootstrap is not None
+        else bootstrap_sources_for_agent(agent, bootstrap_files)
+    )
+    bootstrap_source_pairs = (
+        live_bootstrap.source_pairs if live_bootstrap is not None
+        else bootstrap_source_pairs_for_agent(agent, bootstrap_files)
     )
 
-    if expected_source_token is not None and expected_source_token != doctrine_candidate_source_token(
-        snapshot, bootstrap_files, project_root=project_root,
-        extra_paths=extra_paths,
-        bootstrap_sources=(live_bootstrap.sources if live_bootstrap else bootstrap_sources_for_agent(agent, bootstrap_files)),
-        bootstrap_source_pairs=(
-            live_bootstrap.source_pairs if live_bootstrap
-            else bootstrap_source_pairs_for_agent(agent, bootstrap_files)
-        ),
-    ):
+    def measure_candidate() -> tuple[DoctrineBundleSnapshot, str]:
+        candidate = compute_ratifiable_doctrine_bundle(
+            project_root=project_root, extra_paths=extra_paths,
+            bootstrap_files=bootstrap_files,
+            previously_anchored_files=expected_properties.get(PROP_BUNDLE_FILES),
+            previous_input_roles=expected_properties.get(PROP_BUNDLE_INPUT_ROLES),
+            **ratification_loader_kwargs(agent, live_bootstrap),
+        )
+        token = doctrine_candidate_source_token(
+            candidate, bootstrap_files, project_root=project_root,
+            extra_paths=extra_paths, bootstrap_sources=bootstrap_sources,
+            bootstrap_source_pairs=bootstrap_source_pairs,
+        )
+        return candidate, token
+
+    snapshot, source_token = measure_candidate()
+    if expected_source_token is not None and expected_source_token != source_token:
         raise DoctrineBundleError(
             "Doctrine source paths changed after preview; request a new candidate"
         )
@@ -1597,7 +1625,7 @@ async def reanchor_doctrine_bundle(
     new_roles = doctrine_input_roles(
         snapshot, bootstrap_files, project_root=project_root,
         extra_paths=extra_paths,
-        bootstrap_sources=(live_bootstrap.sources if live_bootstrap else bootstrap_sources_for_agent(agent, bootstrap_files)),
+        bootstrap_sources=bootstrap_sources,
     )
     previous_roles = agent_node.properties.get(PROP_BUNDLE_INPUT_ROLES)
     source_changed = (
@@ -1659,35 +1687,42 @@ async def reanchor_doctrine_bundle(
         "file_count": len(snapshot.files),
         "source_changed": source_changed,
     }
-    async def swap_receipt() -> NodeSwapResult:
-        return await agent.storage.compare_and_swap_node(
-            agent.agent_id, expected_properties, agent_node,
-            capability=acquire_control_plane_capability(),
-        )
-
     canonical_getter = getattr(
         getattr(getattr(agent, "context_builder", None), "storage", None),
         "get_current_agent_resource", None,
     )
-    if live_bootstrap is not None and callable(canonical_getter):
-        # SOUL publication locks this same graph write set. Read its current
-        # version and swap the receipt in one transaction so another process
-        # cannot publish a new SOUL between those two operations.
-        stale_canonical: DoctrineBundleError | None = None
+    check_canonical_soul = live_bootstrap is not None and callable(canonical_getter)
+    write_nodes = [agent.agent_id]
+    if check_canonical_soul:
+        # Use the same graph write set as SOUL publication.
+        write_nodes.append(f"{agent.agent_id}#soul")
+    try:
         async with agent.storage.transaction(immediate=True):
-            await agent.storage.lock_nodes_for_update([
-                agent.agent_id, f"{agent.agent_id}#soul",
-            ])
-            try:
+            await agent.storage.lock_nodes_for_update(write_nodes)
+            if check_canonical_soul:
                 await require_canonical_soul_for_reanchor(agent, bootstrap_files)
-            except DoctrineBundleError as exc:
-                stale_canonical = exc
-            else:
-                result = await swap_receipt()
-        if stale_canonical is not None:
-            raise stale_canonical
-    else:
-        result = await swap_receipt()
+            try:
+                if live_bootstrap is not None:
+                    require_current_bootstrap_snapshot(agent, live_bootstrap)
+                locked_candidate, locked_source_token = measure_candidate()
+            except (OSError, ValueError) as exc:
+                raise DoctrineBundleError(f"Doctrine candidate could not be rechecked: {exc}") from exc
+            if locked_candidate.hash != snapshot.hash or locked_source_token != source_token:
+                raise DoctrineBundleError(
+                    "Doctrine candidate hash or source paths changed before the receipt write; "
+                    "request a fresh preview"
+                )
+            result = await agent.storage.compare_and_swap_node(
+                agent.agent_id, expected_properties, agent_node,
+                capability=acquire_control_plane_capability(),
+            )
+    except TransactionError as exc:
+        # SQLite wraps refusals after rolling back. Preserve their types and
+        # leave transaction and execution-control failures visible to callers.
+        cause = exc.__cause__
+        if isinstance(cause, (DoctrineBundleError, PrivacyViolationError)) and not is_execution_control_error(exc):
+            raise cause from cause.__cause__
+        raise
     if result != NodeSwapResult.SWAPPED:
         raise DoctrineBundleError("Doctrine reanchor snapshot changed; retry from current identity")
     logger.warning(

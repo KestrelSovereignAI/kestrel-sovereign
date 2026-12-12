@@ -6,20 +6,18 @@ import os
 from pathlib import Path
 from typing import Optional, Tuple
 
+from kestrel_sovereign._regular_file import open_regular_file
+
 
 FileIdentity = Tuple[int, int]
 
 
 def read_file_identity(path: Path) -> tuple[bytes, Optional[FileIdentity]]:
-    """Read bytes and identity from the same opened file descriptor."""
-    with path.open("rb") as handle:
-        content = handle.read()
-        try:
-            info = os.fstat(handle.fileno())
-        except (OSError, ValueError):
-            return content, None
-        device = getattr(info, "st_dev", None)
-        inode = getattr(info, "st_ino", None)
+    """Read bytes and identity from the same validated regular file."""
+    with open_regular_file(path) as (descriptor, info):
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            content = handle.read()
+        device, inode = info.st_dev, info.st_ino
         return content, (device, inode) if device and inode else None
 
 
