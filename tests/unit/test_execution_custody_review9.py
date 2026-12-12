@@ -25,7 +25,8 @@ from tests.unit.test_decisions_service import (
     FakeDecisionAdapter, _request, _route, _service,
 )
 from tests.unit.test_isolated_feature_runtime import (
-    FakeIsolatedClient, _initialized_host_ingress_proxy,
+    FakeChannelFeature, FakeIsolatedClient, _TEST_AGENT_DID,
+    _initialized_host_ingress_proxy,
 )
 from tests.unit.test_streaming_usage_metering import _FakeService
 
@@ -326,8 +327,16 @@ async def test_supervisor_restart_predicate_denies_retired_original_scope(monkey
 @pytest.mark.parametrize("consumer", ["tool", "channel"])
 async def test_isolated_rpc_denies_result_publication_after_authority_loss(monkeypatch, tmp_path, consumer):
     from kestrel_sovereign.features.isolated_runtime import ProxyChannelAdapter
+
+    class ChannelClient(FakeIsolatedClient):
+        @property
+        def capabilities(self):
+            return {"channel": {"channel_type": "synthetic", "send_tool": "ping"}}
+
+    agent = Mock(did=_TEST_AGENT_DID, features={"ChannelFeature": FakeChannelFeature()})
     feature, agent = await _initialized_host_ingress_proxy(
-        monkeypatch, tmp_path, FakeIsolatedClient,
+        monkeypatch, tmp_path, ChannelClient if consumer == "channel" else FakeIsolatedClient,
+        agent=agent,
     )
     scope = ExecutionCustody(Authority())
     agent._execution_custody = scope
@@ -344,7 +353,8 @@ async def test_isolated_rpc_denies_result_publication_after_authority_loss(monke
             if consumer == "tool":
                 await feature.call_isolated_tool("ping", {"message": "synthetic"})
             else:
-                adapter = ProxyChannelAdapter(feature, channel_type="synthetic", send_tool="ping")
+                adapter = feature._channel_adapter
+                assert isinstance(adapter, ProxyChannelAdapter)
                 await adapter.send_message("synthetic", "message")
         feature._client.call_tool.assert_awaited_once()
         publish.assert_not_called()

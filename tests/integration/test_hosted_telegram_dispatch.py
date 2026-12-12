@@ -39,13 +39,16 @@ from tests.integration.test_isolated_feature_config_transition import (
     _QueueWriter,
     _SDKWireClient,
 )
+from tests.unit.test_isolated_feature_runtime import FakeChannelFeature
 
 
 class DispatchService(IsolatedFeatureService):
     """Supported external protocol fixture, no mocked native host state."""
 
-    def __init__(self, events):
+    def __init__(self, events, *, channel_bridge=False):
         super().__init__(name="hosted-dispatch-wire", version="1")
+        if channel_bridge:
+            self.advertise_channel(channel_type="telegram", send_tool="telegram_send")
         self.events = events
         self.activation_entered = asyncio.Event()
         self.activation_release = asyncio.Event()
@@ -102,9 +105,14 @@ class WireClient(_SDKWireClient):
     def supports_tool_execution_context(self):
         return self._rpc.supports_tool_execution_context
 
+    @property
+    def capabilities(self):
+        return self._rpc.capabilities
+
 
 @asynccontextmanager
-async def sdk_host(tmp_path, monkeypatch, factory, *, timeout=30, expected_unknown=False, expected_denied=False):
+async def sdk_host(tmp_path, monkeypatch, factory, *, timeout=30, expected_unknown=False,
+                   expected_denied=False, channel_bridge=False):
     backend = SQLiteBackend(str(tmp_path / "route.db"))
     await backend.connect()
     store = ChannelRouteOwnershipStore(backend)
@@ -112,7 +120,7 @@ async def sdk_host(tmp_path, monkeypatch, factory, *, timeout=30, expected_unkno
 
     def client_factory(**kwargs):
         host_reader, service_reader = _QueueReader(), _QueueReader()
-        service = DispatchService(events)
+        service = DispatchService(events, channel_bridge=channel_bridge)
         services.append(service)
         tasks.append(asyncio.create_task(service.serve(service_reader, _QueueWriter(host_reader))))
         rpc = IsolatedFeatureClient(host_reader, _QueueWriter(service_reader))
@@ -121,6 +129,8 @@ async def sdk_host(tmp_path, monkeypatch, factory, *, timeout=30, expected_unkno
         return client
 
     agent = _hosted_lifecycle_agent(tmp_path)
+    if channel_bridge:
+        agent.features["ChannelFeature"] = FakeChannelFeature()
     binding = HostedTelegramBinding("tenant", agent.did, "123", "555", "g" * 43)
     authority = factory(binding, events) if factory is not None else None
     set_hosted_telegram_route_attestation_resolver(agent, lambda _: HostedTelegramRouteAttestation(
@@ -245,14 +255,18 @@ async def test_refused_or_malformed_activation_never_calls_tool(tmp_path, monkey
 
 @pytest.mark.asyncio
 async def test_actual_bridge_and_replacement_both_traverse_current_authority(tmp_path, monkeypatch):
-    async with sdk_host(tmp_path, monkeypatch, ordinary_authority) as (proxy, services, clients, events):
-        adapter = ProxyChannelAdapter(proxy, channel_type="telegram", send_tool="telegram_send")
+    async with sdk_host(tmp_path, monkeypatch, ordinary_authority, channel_bridge=True) as (proxy, services, clients, events):
+        adapter = proxy._channel_adapter
+        assert isinstance(adapter, ProxyChannelAdapter)
         first = await adapter.send_message("555", "first")
         assert first.message_id == "777"
         await proxy.reload()
         assert clients[0].stopped and len(services) == 2
         assert services[1].activated is False
-        second = await adapter.send_message("555", "second")
+        replacement = proxy._channel_adapter
+        assert isinstance(replacement, ProxyChannelAdapter)
+        assert replacement is not adapter
+        second = await replacement.send_message("555", "second")
         assert second.message_id == "777"
         assert [len(service.sends) for service in services] == [1, 1]
         assert events == ["authority-enter", "activate", "send", "authority-exit"] * 2

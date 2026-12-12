@@ -17,6 +17,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, fields
 from functools import partial
+from pathlib import PosixPath, PurePath, PurePosixPath, PureWindowsPath, WindowsPath
 from types import FunctionType, MemberDescriptorType, MethodType
 from typing import Any, Callable, Collection, Dict, List
 from uuid import uuid4
@@ -260,6 +261,8 @@ def _freeze_binding(value, ancestors=frozenset(), *, retain_containers=False, wr
         return _WRAPPER_SELF
     kind = type(value)
     if kind in (str, bytes, bool, int, float, type(None)):
+        return kind, value
+    if kind in (PurePath, PurePosixPath, PureWindowsPath, PosixPath, WindowsPath):
         return kind, value
     if isinstance(value, MethodType):
         receiver = _WRAPPER_SELF if value.__self__ is wrapper else _BindingReference(value.__self__)

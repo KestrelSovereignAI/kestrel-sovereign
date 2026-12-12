@@ -8939,7 +8939,7 @@ class ProxyFeature(Feature):
                 and self._host_config_loaded
             )
             if not preserve_volatile_terminal_config:
-                self._host_config = {}
+                self._cache_host_config({})
                 self._host_config_loaded = False
             self._prepare_runtime_workspace()
             self._venv_path, self._bin_path = self.resolve_runtime_paths()
@@ -10729,6 +10729,18 @@ class ProxyFeature(Feature):
                     if body_error is None:
                         raise
 
+    def _cache_host_config(self, config: Mapping[str, Any]) -> None:
+        """Keep the applied-config identity stable across equivalent writes.
+
+        Queued legacy ingress carries this exact mapping as its config token.
+        A real A → B → A transition gets a fresh mapping, while a no-op write
+        preserves the token and cannot drop an already queued notification.
+        """
+
+        next_config = dict(config)
+        if next_config != self._host_config:
+            self._host_config = next_config
+
     @_detached_host_ingress_control()
     async def get_config(self) -> Dict:
         """Return the feature's current host config.
@@ -10760,7 +10772,7 @@ class ProxyFeature(Feature):
             # later PATCH can mistake the stale child for the durable winner
             # and invoke a transition hook against stale resources.
             if self._client is None:
-                self._host_config = dict(state.config)
+                self._cache_host_config(state.config)
                 self._host_config_loaded = True
             return dict(state.config)
 
@@ -10979,7 +10991,7 @@ class ProxyFeature(Feature):
                         transition_settled = True
                         self._raise_promotion_failure(promotion)
                     transition_settled = True
-                    self._host_config = dict(transition.next_config)
+                    self._cache_host_config(transition.next_config)
                     self._host_config_loaded = True
                     local_authoritative = True
                     if promotion.error is not None:
@@ -11026,7 +11038,7 @@ class ProxyFeature(Feature):
                         transition_settled = True
                         self._raise_promotion_failure(promotion)
                     transition_settled = True
-                    self._host_config = dict(transition.next_config)
+                    self._cache_host_config(transition.next_config)
                     self._host_config_loaded = True
                     local_authoritative = True
                     if promotion.error is not None:
@@ -11067,7 +11079,7 @@ class ProxyFeature(Feature):
                     self._raise_promotion_failure(promotion)
 
                 transition_settled = True
-                self._host_config = dict(transition.next_config)
+                self._cache_host_config(transition.next_config)
                 self._host_config_loaded = True
 
                 if lifecycle_result is None:
@@ -11280,7 +11292,7 @@ class ProxyFeature(Feature):
             # privacy has no durable row, so retain a boolean marker telling the
             # next initialize to use this existing in-memory value instead of
             # clearing it. The value itself is not duplicated.
-            self._host_config = dict(transition.next_config)
+            self._cache_host_config(transition.next_config)
             self._host_config_loaded = True
             self._volatile_terminal_config_pending_initialize = (
                 not transition.persistent
@@ -11417,7 +11429,7 @@ class ProxyFeature(Feature):
             state = await self._read_config_state(storage)
             if transition is None:
                 if self._client is None:
-                    self._host_config = dict(state.config)
+                    self._cache_host_config(state.config)
                     self._host_config_loaded = True
                     return
                 await self._reconcile_client_to_authoritative_config_with_ingress_fence(
@@ -11429,7 +11441,7 @@ class ProxyFeature(Feature):
             # A scoped candidate may have committed before the visible legacy
             # row was revalidated.  Cache the legacy active config for a later
             # explicit initialize, then retire the potentially divergent child.
-            self._host_config = dict(state.config)
+            self._cache_host_config(state.config)
             self._host_config_loaded = True
         except BaseException as authority_error:
             self._host_config_loaded = False
@@ -11620,7 +11632,7 @@ class ProxyFeature(Feature):
                 raise execution_terminal_error(recovery_error, cleanup_error)
             raise
 
-        self._host_config = dict(target_config)
+        self._cache_host_config(target_config)
         self._host_config_loaded = True
 
     async def _clear_owned_pending_before_quarantine(
@@ -11657,7 +11669,7 @@ class ProxyFeature(Feature):
                 owner=transition.owner,
             )
             if cleanup.cleared:
-                self._host_config = dict(cleanup.state.config)
+                self._cache_host_config(cleanup.state.config)
                 self._host_config_loaded = True
         except BaseException as error:  # noqa: BLE001 - quarantine remains the fallback
             self._host_config_loaded = False
@@ -12544,7 +12556,7 @@ class ProxyFeature(Feature):
             # otherwise cache the durable value for the later explicit
             # initialize.
             if self._client is None:
-                self._host_config = authoritative_config
+                self._cache_host_config(authoritative_config)
                 self._host_config_loaded = True
             return
         try:
@@ -12562,10 +12574,10 @@ class ProxyFeature(Feature):
                 await self._replace_client(authoritative_config)
         except BaseException:
             await self._quarantine_unreconciled_client(lifecycle_lock_held=True)
-            self._host_config = authoritative_config
+            self._cache_host_config(authoritative_config)
             self._host_config_loaded = True
             raise
-        self._host_config = authoritative_config
+        self._cache_host_config(authoritative_config)
         self._host_config_loaded = True
 
     async def _reconcile_client_to_authoritative_config_with_ingress_fence(
@@ -13058,7 +13070,7 @@ class ProxyFeature(Feature):
 
         if self._host_config_loaded:
             return
-        self._host_config = await self._load_host_config()
+        self._cache_host_config(await self._load_host_config())
         self._host_config_loaded = True
 
     # ------------------------------------------------------------------
@@ -15799,7 +15811,7 @@ class ProxyFeature(Feature):
                     # generation. Another replica may have changed config while
                     # this process was idle; the memoized prior child config is
                     # never authority for a cold wake.
-                    self._host_config = {}
+                    self._cache_host_config({})
                     self._host_config_loaded = False
                     await self._ensure_host_config_loaded()
                     if self._is_telegram_runtime():

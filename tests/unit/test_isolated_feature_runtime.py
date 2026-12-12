@@ -24770,8 +24770,11 @@ async def test_channel_send_waiting_for_recovery_revalidates_its_bridge(
 
 
 @pytest.mark.asyncio
-async def test_recovery_buffer_drops_event_after_later_live_config_apply(monkeypatch, tmp_path):
-    """A stale held event cannot retire the next event's live queue."""
+@pytest.mark.parametrize("changed", [False, True])
+async def test_recovery_buffer_drops_event_after_later_live_config_apply(
+    monkeypatch, tmp_path, changed,
+):
+    """Only an effective config change makes the held event stale."""
     from contextlib import asynccontextmanager
     from tests.utils.async_waits import wait_until
 
@@ -24821,15 +24824,19 @@ async def test_recovery_buffer_drops_event_after_later_live_config_apply(monkeyp
         feature._restart_inventory_child_generation = None
         await feature._reopen_traffic_gate()
         await asyncio.wait_for(ready.wait(), timeout=1)
-        await feature.set_config({"scope": "new"})
+        next_config = {"scope": "new"} if changed else {}
+        await feature.set_config(next_config)
         assert feature._client is client
         await client.event_handler({
             "type": "channel.inbound",
             "payload": {"id": "new-config", "content": "hello"},
         })
         release.set()
+        expected = ([] if changed else [("old-config", {})]) + [
+            ("new-config", next_config),
+        ]
         await wait_until(
-            lambda: delivered == [("new-config", {"scope": "new"})],
+            lambda: delivered == expected,
             timeout=1, message="Current-config event was lost behind stale ingress",
         )
         await wait_until(

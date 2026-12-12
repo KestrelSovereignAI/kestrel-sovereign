@@ -375,6 +375,33 @@ async def test_recreated_tool_accepts_equivalent_local_set(canonical_subagent, m
     assert witness.read_text() == "original"
 
 
+async def test_recreated_tool_accepts_equivalent_path_value(canonical_subagent, monkeypatch):
+    """A rebuilt immutable path is ordinary wrapper state, not a new tool."""
+    from pathlib import Path
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, _, _, _, invoke = canonical_subagent
+
+    class PathStateTool:
+        name = "native_leaf"
+        schema = ToolSchema(
+            name, "Use an unchanged path", ToolCategory.UTILITY,
+            parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+        )
+
+        def __init__(self):
+            self.location = Path("cache/leaf")
+
+        async def execute(self, *, marker):
+            witness.write_text(marker)
+            return {"success": True}
+
+    monkeypatch.setattr(feature, "get_tools", lambda: [PathStateTool()])
+    result = await invoke("chat")
+    assert result["success"] is True
+    assert witness.read_text() == "original"
+
+
 async def test_recreated_tool_rejects_changed_callable_in_shared_set(
     canonical_subagent, monkeypatch,
 ):
