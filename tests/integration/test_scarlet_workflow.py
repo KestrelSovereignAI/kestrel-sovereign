@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
@@ -13,9 +12,6 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-
-from demos.scarlet_video import RenderTicket, ScarletVideo, ScarletVideoError
-from demos.scarlet_workflow import export_owner, export_stage, recover_render, remember_render, start_or_recover_render
 from kestrel_sdk.operator import (
     RUN_LAUNCH_ACTION,
     RUN_READ_ACTION,
@@ -28,11 +24,24 @@ from kestrel_sdk.operator import (
     RunState,
 )
 from kestrel_sdk.operator.targets import ExecutionTargetReference
+
+from demos.scarlet_edit import Trim, choose_revision, propose_scene
+from demos.scarlet_video import RenderTicket, ScarletVideo, ScarletVideoError
+from demos.scarlet_workflow import (
+    export_owner,
+    export_stage,
+    recover_render,
+    remember_render,
+    start_or_recover_render,
+)
 from kestrel_sovereign.storage.db import SQLiteBackend
 
 if not os.environ.get("SCARLET_ENGINE"):
     pytest.importorskip("kestrel_feature_workflows.operator_runs")
-from kestrel_feature_workflows.operator_runs import RunLeaseLostError, WorkflowsRunService
+from kestrel_feature_workflows.operator_runs import (
+    RunLeaseLostError,
+    WorkflowsRunService,
+)
 
 
 def _operator(tenant: str) -> OperatorContext:
@@ -148,6 +157,7 @@ async def _propose_trim(home, engine, origin, token_file, project, media, monkey
     from kestrel_feature_mcp.feature import MCPAgent
     from kestrel_feature_mcp.local import LOCAL_PROFILES_FILE
     from kestrel_sdk.tools.result import ToolResultStatus
+
     from kestrel_sovereign.kestrel_agent import KestrelAgent
     from kestrel_sovereign.llm.service import LLMService
 
@@ -180,25 +190,20 @@ async def _propose_trim(home, engine, origin, token_file, project, media, monkey
             assert result["status"] == "ok", name
             return result["confirmation"]
 
-        assert project in await call("project_get")
-        proposal = await call(
-            "timeline_propose", description="Trim the recorded action to four seconds",
-            reason="Keep the pointer, click and result together",
-            ops=[
-                {"op": "addTrack", "track": {"id": "video", "kind": "video", "name": "Demo", "clips": []}},
-                {"op": "addClip", "trackId": "video", "clip": {
-                    "id": "recorded-action", "kind": "media", "mediaId": media, "volume": 0,
-                    "sourceIn": 3, "sourceOut": 7, "timelineIn": 0,
-                }},
-            ],
+        source = {"project": project, "media": media, "clip": "recorded-action"}
+        before = await propose_scene(
+            call, **source, trim=Trim(4, 7), request="Show the recorded action",
+            reason="Keep the click and its result together",
         )
-        version = json.loads(proposal)["toVersion"]
-        timeline = json.loads(await call("timeline_get", version=version, format="full"))
-        assert (timeline["projectId"], timeline["version"]) == (project, version)
-        action, = (clip for track in timeline["tracks"] for clip in track["clips"])
-        assert (action["id"], action["mediaId"]) == ("recorded-action", media)
-        assert (action["sourceIn"], action["sourceOut"], action["timelineIn"]) == (3, 7, 0)
-        return version
+        with pytest.raises(ScarletVideoError, match="does not cover"):
+            await propose_scene(call, **source, trim=Trim(3, 10000), previous=before,
+                                request="Hold much longer", reason="Test the source boundary")
+        after = await propose_scene(
+            call, **source, trim=Trim(3, 7), previous=before,
+            request="Give me one more second to read before the click",
+            reason="Start a second earlier without losing the recorded result",
+        )
+        return before, after
 
 
 @pytest.mark.skipif(not os.environ.get("SCARLET_ENGINE"), reason="Requires a local Scarlet engine and a real clip")
@@ -214,7 +219,8 @@ async def test_live_scarlet_mounted_edit_and_recovered_export(tmp_path, monkeypa
         async with ScarletVideo.connect(origin, token.read_text().strip()) as editor:
             project = await editor.create_project("Recorded action", width=1920, height=1080, fps=30)
             media = await editor.import_clip(project, clip)
-            version = await _propose_trim(tmp_path, engine, origin, token, project, media, monkeypatch)
+            before, after = await _propose_trim(tmp_path, engine, origin, token, project, media, monkeypatch)
+            version = after.version
             stage = export_stage("recording", project, version)
             backend = SQLiteBackend(path)
             await backend.connect()
@@ -228,46 +234,61 @@ async def test_live_scarlet_mounted_edit_and_recovered_export(tmp_path, monkeypa
             finally:
                 await backend.close()
 
-    async with _isolated_engine(engine, tmp_path) as origin:
-        async with ScarletVideo.connect(origin, token.read_text().strip()) as editor:
-            # An existing attempt must be readable after reopening, without an editor to dispatch to.
-            reopened = SQLiteBackend(path)
-            await reopened.connect()
-            try:
-                service = WorkflowsRunService(reopened)
-                await service.initialize()
-                # Use Workflows' normal claim path, never an expired producer token.
-                async with asyncio.timeout(10):
-                    while (successor := await service.lifecycle.claim_accepted(
-                        "replacement-worker", accepted_kinds={stage.kind}
-                    )) is None:
-                        await asyncio.sleep(0.05)
-                assert successor.run_id == lease.run_id and successor.fence > lease.fence
-                with pytest.raises(RunLeaseLostError):
-                    await start_or_recover_render(service, lease, context, None,
-                                                  project_id=project, version_id=version)
-                recovered = await start_or_recover_render(service, successor, context, None,
-                                                           project_id=project, version_id=version)
-                assert recovered == ticket
-                jobs = await service.list_external_jobs(stage.run_id, context)
-                assert [job.external_job_id for job in jobs] == [ticket.render_id]
-            finally:
-                await reopened.close()
-            assets = (await editor._client.get("/api/exports")).json()["renders"]
-            assert [item["id"] for item in assets] == [ticket.render_id], "Export was not retained across restart"
-            output = tmp_path / "scene.mp4"
-            result = await editor.download_export(recovered, output, timeout=60)
-            assert result.bytes_written == output.stat().st_size > 0
-            assert result.sha256 == hashlib.sha256(output.read_bytes()).hexdigest()
-            probe = subprocess.check_output([
-                "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(output),
-            ])
-            assert float(probe) == pytest.approx(4, abs=1/30)
-            (tmp_path / "export.json").write_text(json.dumps(asdict(result), indent=2) + "\n")
-            with pytest.raises(ScarletVideoError, match="no export owner"):
-                await editor.release_export(replace(recovered, owner=None))
-            with pytest.raises(ScarletVideoError, match="export owner"):
-                await editor.release_export(replace(recovered, owner=str(uuid4())))
-            assert (await editor._client.get("/api/exports")).json()["renders"][0]["id"] == ticket.render_id
-            await editor.release_export(recovered)
-            assert (await editor._client.get("/api/exports")).json()["renders"] == []
+    async with (
+        _isolated_engine(engine, tmp_path) as origin,
+        ScarletVideo.connect(origin, token.read_text().strip()) as editor,
+    ):
+        # An existing attempt must be readable after reopening, without an editor to dispatch to.
+        reopened = SQLiteBackend(path)
+        await reopened.connect()
+        try:
+            service = WorkflowsRunService(reopened)
+            await service.initialize()
+            # Use Workflows' normal claim path, never an expired producer token.
+            async with asyncio.timeout(10):
+                while (successor := await service.lifecycle.claim_accepted(
+                    "replacement-worker", accepted_kinds={stage.kind}
+                )) is None:
+                    await asyncio.sleep(0.05)
+            assert successor.run_id == lease.run_id and successor.fence > lease.fence
+            with pytest.raises(RunLeaseLostError):
+                await start_or_recover_render(service, lease, context, None,
+                                              project_id=project, version_id=version)
+            recovered = await start_or_recover_render(service, successor, context, None,
+                                                       project_id=project, version_id=version)
+            assert recovered == ticket
+            jobs = await service.list_external_jobs(stage.run_id, context)
+            assert [job.external_job_id for job in jobs] == [ticket.render_id]
+        finally:
+            await reopened.close()
+        assets = (await editor._client.get("/api/exports")).json()["renders"]
+        assert [item["id"] for item in assets] == [ticket.render_id], "Export was not retained across restart"
+        output = tmp_path / "scene.mp4"
+        result = await editor.download_export(recovered, output, timeout=60)
+        assert result.bytes_written == output.stat().st_size > 0
+        assert result.sha256 == hashlib.sha256(output.read_bytes()).hexdigest()
+        probe = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(output),
+            stdout=asyncio.subprocess.PIPE,
+        )
+        duration, _ = await probe.communicate()
+        assert probe.returncode == 0
+        assert float(duration) == pytest.approx(4, abs=1/30)
+        assert choose_revision(before, after, result, output, accept=False) == before
+        assert choose_revision(before, after, result, output, accept=True) == after
+        with pytest.raises(ScarletVideoError, match="different scene revision"):
+            choose_revision(before, after, replace(result, ticket=replace(ticket, version_id=before.version)),
+                            output, accept=True)
+        with pytest.raises(ScarletVideoError, match="distinct versions"):
+            choose_revision(replace(before, version="other"), after, result, output, accept=False)
+        with pytest.raises(ScarletVideoError, match="changed after export"):
+            choose_revision(before, after, result, clip, accept=True)
+        (tmp_path / "revisions.json").write_text(json.dumps([asdict(before), asdict(after)], indent=2))
+        (tmp_path / "export.json").write_text(json.dumps(asdict(result), indent=2) + "\n")
+        with pytest.raises(ScarletVideoError, match="no export owner"):
+            await editor.release_export(replace(recovered, owner=None))
+        with pytest.raises(ScarletVideoError, match="export owner"):
+            await editor.release_export(replace(recovered, owner=str(uuid4())))
+        assert (await editor._client.get("/api/exports")).json()["renders"][0]["id"] == ticket.render_id
+        await editor.release_export(recovered)
+        assert (await editor._client.get("/api/exports")).json()["renders"] == []

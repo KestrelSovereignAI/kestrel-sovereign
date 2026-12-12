@@ -174,6 +174,21 @@ waiting, so a retry can download the same render by ID. The export includes a
 SHA-256 digest for the workflow's artifact record. Read the access token from
 the isolated engine's private token file and keep media and tokens out of git.
 
+Use [propose_scene](scarlet_edit.py) for a trim of one recorded shot.
+Pass a caller scoped to the agent’s mounted `project_get`, `timeline_get`
+and `timeline_propose` tools. Supply the project, imported media, clip ID,
+the original brief and an exact source range. A follow-up includes the saved
+scene as `previous`. Scarlet updates the edges against that version.
+The adapter reloads both versions and checks the clip, media and timing.
+
+After the preview renders, show it beside the existing scene. Pass the
+producer’s explicit choice and the preview file and receipt to
+`choose_revision`. It checks the parent revision, export binding and digest.
+A rejection selects the earlier saved revision. Only the selected revision
+can become an input to the next Flight cut. A failed or missing decision
+leaves the current episode unchanged. The caller still owns authorization
+and must persist the decision and selected revision before advancing.
+
 #### Reproduce the editor handoff
 
 The [design note](../docs/design/AGENT_VIDEO_PRODUCTION.md) distinguishes
@@ -193,13 +208,15 @@ python -m pytest -q -rs tests/integration/test_scarlet_workflow.py
 ```
 
 Require both tests to pass. The live test mounts three tools on a disposable
-agent, saves a four-second edit, claims an attempt before requesting a render,
+agent, saves a three-second selection, and adds one more second of recorded
+lead-in in a second revision. It claims an attempt before requesting a render,
 lets the producer lease expire, restarts Scarlet and reopens the Workflows
 database. A second worker claims the run. The expired claim is rejected.
 The new worker retrieves the single retained export, checks the duration
 and digest, records the receipt and releases only that attempt's hold.
-Inspect `scene.mp4` and `export.json` in the test directory. Keep only
-the clip and receipt as evidence. The engine directory contains private state.
+It exercises both decisions, a stale parent, a misbound export and a changed
+file. Inspect `scene.mp4`, `revisions.json` and `export.json` in the test
+directory. Keep only the clip and receipts as evidence. The engine directory contains private state.
 An unconfirmed attempt requires reconciliation. Never start a second render
 to resolve an unknown outcome. The test invokes the tools directly and does
 not exercise natural-language delegation, a host restart or publishing.
