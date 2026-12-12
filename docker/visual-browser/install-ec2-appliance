@@ -24,6 +24,15 @@ for input in docker-29.8.2.tgz worker-images.tar image-facts.json "${wheel[0]}";
         END { exit count != 1 }' SHA256SUMS
 done
 sha256sum --strict --check --status SHA256SUMS
+image_digests=$(python3 -IB -c '
+import json
+with open("image-facts.json", encoding="utf-8") as receipt:
+    facts = json.load(receipt)
+print(*(facts[role]["loaded_arm64_config_digest"] for role in ("browser", "broker")))
+')
+read -r browser_digest broker_digest <<< "$image_digests"
+digest_pattern='^sha256:[0-9a-f]{64}$'
+[[ "$browser_digest" =~ $digest_pattern && "$broker_digest" =~ $digest_pattern ]]
 
 staging=$(mktemp -d /run/kestrel-appliance.XXXXXX)
 trap 'rm -rf -- "$staging"' EXIT
@@ -41,9 +50,7 @@ done
 test "$("${docker[@]}" version --format '{{.Server.Version}} {{.Server.Os}} {{.Server.Arch}}')" = '29.8.2 linux arm64'
 "${docker[@]}" image load --input worker-images.tar
 
-for role in browser broker; do
-    digest=$(python3 -c 'import json,sys; print(json.load(open("image-facts.json"))[sys.argv[1]]["loaded_arm64_config_digest"])' "$role")
-    [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+for digest in "$browser_digest" "$broker_digest"; do
     test "$("${docker[@]}" image inspect "$digest" --format '{{.Id}} {{.Os}} {{.Architecture}}')" = "$digest linux arm64"
     "${docker[@]}" run --rm --network none --pull never --read-only --user 0:0 --cap-drop ALL \
         --security-opt no-new-privileges --entrypoint python \
@@ -51,7 +58,6 @@ for role in browser broker; do
         --mount "type=bind,src=$source_dir/verify-ec2-appliance-wheel.py,dst=/verify.py,readonly" \
         "$digest" -IB /verify.py /core.whl
 done
-broker_digest=$(python3 -c 'import json; print(json.load(open("image-facts.json"))["broker"]["loaded_arm64_config_digest"])')
 
 install -d -m 0755 "$base"
 install -m 0644 image-facts.json SHA256SUMS "$base/"
