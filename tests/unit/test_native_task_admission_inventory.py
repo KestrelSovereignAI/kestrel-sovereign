@@ -173,7 +173,10 @@ def test_only_facade_stop_callers_select_cleanup_admission():
             assert cleanup is None, f"facade {method} at {node.lineno} bypassed Work"
         seen[method] = seen.get(method, 0) + 1
     assert seen == {
-        "stop": 4, "_call_exact_external_ingress_lifecycle": 2, "restart_and_read_inventory": 1,
+        "stop": 4,
+        "_call_exact_external_ingress_lifecycle": 2,
+        "start": 1,
+        "list_tools": 1,
     }
 
 

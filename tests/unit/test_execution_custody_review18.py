@@ -19,10 +19,11 @@ def proxy_fixture(call):
     proxy.agent = SimpleNamespace(_execution_custody=scope)
     proxy.name = "original-feature"
     proxy._client = client
+    proxy._child_generation = 0
     proxy._terminal_lifecycle_latched = False
     proxy._event_ack_clients = []
     proxy._event_ack_tasks = set()
-    proxy._fence_event_ingress_ack_source = lambda _client: None
+    proxy._fence_event_ingress_ack_source = lambda _client, _generation=None: None
     return proxy, client, scope
 
 
