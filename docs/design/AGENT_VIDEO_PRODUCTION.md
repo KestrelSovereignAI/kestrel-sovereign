@@ -1,6 +1,27 @@
+---
+type: Design Note
+title: Agent video production
+description: Experimental Scarlet editing and export recovery for Flight recordings with independent Eye review.
+resource: /docs/design/AGENT_VIDEO_PRODUCTION.md
+tags:
+- docs
+- design
+- design-note
+- video
+timestamp: '2026-12-12T20:19:00Z'
+status: proposed
+owner: demos
+canonical: false
+generated: false
+privacy: review-before-public
+---
+
 # Agent video production
 
-Status: design proposal, 2026-12-10
+**Experimental.** The local editor connection, project-pinned trim and
+recovery of the same export are testable. The conversational editing
+experience and the complete episode workflow remain proposed. See the
+[operator exercise](../../demos/README.md#editing-a-recorded-scene-in-scarlet).
 
 ## Goal
 

@@ -174,6 +174,33 @@ waiting, so a retry can download the same render by ID. The export includes a
 SHA-256 digest for the workflow's artifact record. Read the access token from
 the isolated engine's private token file and keep media and tokens out of git.
 
+#### Reproduce the editor handoff
+
+The [design note](../docs/design/AGENT_VIDEO_PRODUCTION.md) distinguishes
+the experimental export stage from the planned editing workflow. For the
+live integration test, use a private checkout with Core test dependencies,
+Workflows with external job links, and the MCP feature with local stdio
+profiles. Set `SCARLET_ENGINE` to the installed engine executable and
+`SCARLET_TEST_CLIP` to an isolated 1920 by 1080, 30 fps demonstration MP4
+at least seven seconds long. Put a visible action between seconds 3 and 7.
+Use a fresh private temporary directory outside git with FFprobe on PATH.
+
+```sh
+umask 077
+export SCARLET_ENGINE SCARLET_TEST_CLIP
+: "${SCARLET_ENGINE:?Set the local engine path}" "${SCARLET_TEST_CLIP:?Set the source clip}"
+python -m pytest -q -rs tests/integration/test_scarlet_workflow.py
+```
+
+Require both tests to pass. The live test mounts three tools on a disposable
+agent, saves a four-second edit, claims an attempt before requesting a render,
+reopens the Workflows database and retrieves the same export. Inspect
+`scene.mp4` and `export.json` in that test's temporary directory. Keep only
+the clip and receipt as evidence. The engine directory contains private state.
+An unconfirmed attempt requires reconciliation. Never start a second render
+to resolve an unknown outcome. The test invokes the tools directly and does
+not exercise natural-language delegation, a host restart or publishing.
+
 ## Review and upload a rendered video
 
 Use Flight's [rendered-cut export](https://github.com/KestrelSovereignAI/kestrel-flight#render-a-narrated-cut)
