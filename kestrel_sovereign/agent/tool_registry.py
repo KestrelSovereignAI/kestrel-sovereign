@@ -280,7 +280,7 @@ def _freeze_binding(value, ancestors=frozenset(), *, retain_containers=False, wr
     def freeze(item):
         return _freeze_binding(item, seen, retain_containers=retain_containers, wrapper=wrapper)
 
-    if kind is dict and all(type(key) is str for key in value):
+    if isinstance(value, dict) and all(type(key) is str for key in value):
         snapshot = dict, {key: freeze(item) for key, item in value.items()}
     elif kind in (list, tuple):
         snapshot = kind, tuple(freeze(item) for item in value)
@@ -291,13 +291,19 @@ def _freeze_binding(value, ancestors=frozenset(), *, retain_containers=False, wr
     return _ContainerBinding(value, snapshot) if retain_containers else snapshot
 
 
+_EMPTY_CLOSURE_CELL = object()
+
+
 def _wrapper_method_fields(method, wrapper_classes, ancestors=frozenset()):
     """Retain wrapper code through decorators and normalize its own class cell."""
     captures = []
     seen = ancestors | {method}
     wrapped = getattr(method, "__wrapped__", None)
     for name, cell in zip(method.__code__.co_freevars, method.__closure__ or ()):
-        value = cell.cell_contents
+        try:
+            value = cell.cell_contents
+        except ValueError:
+            value = _EMPTY_CLOSURE_CELL
         if name == '__class__' and any(value is cls for cls in wrapper_classes):
             value = (type, value.__module__, value.__qualname__)
         elif value is wrapped and isinstance(value, FunctionType) and value not in seen:
@@ -414,18 +420,18 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalo
     concrete = published is tool or (published is not None and second is published)
     execution_contract = _tool_execution_contract(tool, concrete=concrete)
     wrapper_bindings = None if concrete else _wrapper_bindings(tool)
-    retained_bindings = None if concrete else _wrapper_bindings(tool, include_execution_state=False)
+    retained_bindings = _wrapper_bindings(tool, include_execution_state=False)
 
     def matches(candidate):
         if (candidate is None or candidate.name != name or (concrete and candidate is not tool)
                 or _tool_execution_contract(candidate, concrete=concrete) != execution_contract):
             return False
-        if concrete:
-            return True
         if candidate is tool:
-            # Keep checking the retained wrapper's delegates and schema after
-            # it starts using its own state, such as a pagination cursor.
+            # Keep checking retained delegates and schema after the tool
+            # starts using its own state, such as a pagination cursor.
             return _wrapper_bindings(candidate, include_execution_state=False) == retained_bindings
+        if concrete:
+            return False
         return _wrapper_bindings(candidate) == wrapper_bindings
 
     if confirm_catalog_selection and not matches(published):

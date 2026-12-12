@@ -489,6 +489,81 @@ async def test_recreated_tool_rejects_changed_callable_in_selected_container(
     assert not witness.exists()
 
 
+async def test_concrete_tool_rejects_changed_callable_delegate(
+    canonical_subagent, monkeypatch,
+):
+    """An unchanged tool object cannot run a delegate replaced after approval."""
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, _, invoke = canonical_subagent
+
+    async def original(*, marker):
+        witness.write_text(f"original:{marker}")
+        return {"success": True}
+
+    async def replacement(*, marker):
+        witness.write_text(f"replacement:{marker}")
+        return {"success": True}
+
+    class ConcreteDelegateTool:
+        name = "native_leaf"
+        schema = ToolSchema(
+            name, "Use a concrete delegate", ToolCategory.UTILITY,
+            parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+        )
+
+        def __init__(self):
+            self.handlers = {"default": original}
+            self.cursor = 0
+
+        async def execute(self, *, marker):
+            self.cursor += 1
+            return await self.handlers["default"](marker=marker)
+
+    selected = ConcreteDelegateTool()
+    monkeypatch.setattr(feature, "get_tools", lambda: [selected])
+    model.before_tool = lambda: selected.handlers.update(default=replacement)
+    result = await invoke("chat")
+    assert result["success"] is False
+    assert not witness.exists()
+
+
+def test_argument_contract_snapshots_dict_subclass_constraints():
+    """A carried schema cannot change nested admission rules after selection."""
+    from collections import OrderedDict
+    from types import SimpleNamespace
+
+    from kestrel_sovereign.agent import tool_registry
+
+    schema = OrderedDict(properties={"marker": {"type": "string", "maxLength": 12}})
+    tool = SimpleNamespace(input_schema=schema)
+    selected = tool_registry._tool_argument_contract(tool)
+    schema["properties"]["marker"]["maxLength"] = 1
+    assert tool_registry._tool_argument_contract(tool) != selected
+
+
+def test_wrapper_method_binding_handles_empty_closure_cell():
+    """An optional delegate may start absent and later become a new binding."""
+    from kestrel_sovereign.agent import tool_registry
+
+    def make_wrapper():
+        delegate: object
+
+        def execute():
+            return delegate
+
+        def set_delegate(value):
+            nonlocal delegate
+            delegate = value
+
+        return execute, set_delegate
+
+    execute, set_delegate = make_wrapper()
+    selected = tool_registry._wrapper_method_fields(execute, ())
+    set_delegate(lambda: None)
+    assert tool_registry._wrapper_method_fields(execute, ()) != selected
+
+
 @pytest.mark.parametrize('inline', [False, True])
 async def test_custom_subagent_palette_preserves_explicit_tool_with_catalog_name(
     canonical_subagent, monkeypatch, inline,

@@ -13552,7 +13552,7 @@ class ProxyFeature(Feature):
             with ExitStack() as runtime_stack:
                 owner = start_dispatch(self, name, args, runtime_stack=runtime_stack,
                     selected_tool=selected_tool, validate_registration=validate_registration)
-                self = name = args = runtime_stack = selected_tool = selected_adapter = validate_registration = None
+                self = name = args = runtime_stack = selected_tool = selected_adapter = validate_registration = tool_registration = None
                 outcome, cancellation = await wait_dispatch(owner)
                 scheduled = owner[1].scheduled_tool
                 owner = None
@@ -16142,7 +16142,7 @@ class ProxyFeature(Feature):
             if service_revision is None:
                 return None
             executable_identity = self._tool_catalog_file_identity(executable)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return None
         return _ToolCatalogContext(config_digest, environment_digest, venv_path,
                                    self._bin_path, executable_identity, venv_identity,

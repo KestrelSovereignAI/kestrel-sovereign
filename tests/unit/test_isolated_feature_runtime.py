@@ -1742,7 +1742,7 @@ async def test_idle_wake_revalidates_venv_launch_artifact(monkeypatch, tmp_path,
 @pytest.mark.asyncio
 @pytest.mark.parametrize('change', [
     'none', 'namespace', 'source', 'delegate', 'dependency', 'missing',
-    'editable', 'malformed', 'metadata-missing', 'system-site', 'startup-path',
+    'editable', 'malformed', 'metadata-missing', 'deep-direct-url', 'system-site', 'startup-path',
     'local-helper', 'bytecode', 'bytecode-timestamp', 'environment', 'base-python',
     'prepare-retry', 'reclaim', 'reclaim-changed',
 ])
@@ -1867,6 +1867,17 @@ async def test_idle_wake_revalidates_callable_service_source(monkeypatch, tmp_pa
             (base_stdlib / 'runtime_helper.py').write_text('VALUE = 2\n')
         elif change == 'editable':
             (dependency / 'direct_url.json').write_text('{"url":"file:///editable", "dir_info":{"editable":true}}')
+        elif change == 'deep-direct-url':
+            direct_url = '{"url":"file:///deep"}'
+            (dependency / 'direct_url.json').write_text(direct_url)
+            parse = isolated_runtime.json.loads
+
+            def depth_limited_parse(document, *args, **kwargs):
+                if document == direct_url:
+                    raise RecursionError('direct_url.json exceeds parser depth')
+                return parse(document, *args, **kwargs)
+
+            monkeypatch.setattr(isolated_runtime.json, 'loads', depth_limited_parse)
         elif change == 'malformed':
             (dependency / 'RECORD').write_bytes(b'\xff')
         elif change == 'metadata-missing':
@@ -24930,3 +24941,49 @@ async def test_volatile_config_repair_preserves_json_type_on_next_initialize(
         assert feature._client.kwargs["config"]["value"] is True
     finally:
         await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_hosted_refusal_traceback_releases_selected_effect_validator(monkeypatch):
+    """A public refusal cannot retain the selected effect's private arguments."""
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.features import hosted_telegram_dispatch
+    from kestrel_sovereign.tools import effect_journal
+
+    proxy = object.__new__(ProxyFeature)
+    proxy.agent = object()
+    selected = object()
+    secret = b'controlled-private-message'
+    frame = SimpleNamespace(
+        selected_tool=selected, arguments_json=secret, live=True,
+        registration_validators=(),
+    )
+    token = effect_journal._current_execution.set(frame)
+    monkeypatch.setattr(effect_journal, "_require_original_effect_execution", lambda _: frame)
+    monkeypatch.setattr(hosted_telegram_dispatch, "is_hosted_send", lambda *_: True)
+    monkeypatch.setattr(
+        hosted_telegram_dispatch, "start_dispatch",
+        lambda *_args, **_kwargs: (None, SimpleNamespace(scheduled_tool=False)),
+    )
+
+    async def refuse(_owner):
+        return isolated_runtime._HostIngressOutcome(
+            isolated_runtime._HOST_INGRESS_REGISTRATION_CHANGED,
+        ), None
+
+    monkeypatch.setattr(hosted_telegram_dispatch, "wait_dispatch", refuse)
+    try:
+        with pytest.raises(ResourceConflict) as denied:
+            await proxy.call_isolated_tool(
+                "telegram_send", {"message": secret.decode()}, selected_tool=selected,
+            )
+        trace = denied.value.__traceback__
+        while trace is not None:
+            if trace.tb_frame.f_code.co_name == "call_isolated_tool":
+                assert trace.tb_frame.f_locals["tool_registration"] is None
+                break
+            trace = trace.tb_next
+        else:
+            pytest.fail("hosted refusal omitted its public call frame")
+    finally:
+        effect_journal._current_execution.reset(token)
