@@ -194,8 +194,9 @@ python -m pytest -q -rs tests/integration/test_scarlet_workflow.py
 
 Require both tests to pass. The live test mounts three tools on a disposable
 agent, saves a four-second edit, claims an attempt before requesting a render,
-restarts Scarlet and reopens the Workflows database under the original
-producer lease. It retrieves the single retained export, checks the duration
+lets the producer lease expire, restarts Scarlet and reopens the Workflows
+database. A second worker claims the run. The expired claim is rejected.
+The new worker retrieves the single retained export, checks the duration
 and digest, records the receipt and releases only that attempt's hold.
 Inspect `scene.mp4` and `export.json` in the test directory. Keep only
 the clip and receipt as evidence. The engine directory contains private state.

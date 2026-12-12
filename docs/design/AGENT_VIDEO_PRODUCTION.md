@@ -90,8 +90,11 @@ to retain the export across engine restarts. On recovery, the producer
 checks the registered ID, project, version and owner at Scarlet. It releases
 that hold only after verifying the downloaded clip and recording the receipt.
 A missing link or mismatched owner requires reconciliation. The integration
-test restarts Scarlet and reopens Workflows under the original producer
-lease. Recovery under a different lease remains unverified.
+test restarts Scarlet after acknowledgement and reopens Workflows.
+A second worker claims the same run after lease expiry. The stale claim
+cannot read the attempt. The successor recovers the original job without
+dispatching a new render. Loss of the lease before the acknowledgement
+is recorded still requires reconciliation.
 
 The Kestrel agent gives the editing agent an episode brief, source media,
 scene order, narration, visual and audio acceptance criteria, and a bounded

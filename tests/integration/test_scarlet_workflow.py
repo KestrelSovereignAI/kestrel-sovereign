@@ -32,7 +32,7 @@ from kestrel_sovereign.storage.db import SQLiteBackend
 
 if not os.environ.get("SCARLET_ENGINE"):
     pytest.importorskip("kestrel_feature_workflows.operator_runs")
-from kestrel_feature_workflows.operator_runs import WorkflowsRunService
+from kestrel_feature_workflows.operator_runs import RunLeaseLostError, WorkflowsRunService
 
 
 def _operator(tenant: str) -> OperatorContext:
@@ -223,6 +223,8 @@ async def test_live_scarlet_mounted_edit_and_recovered_export(tmp_path, monkeypa
                 lease = await _launch_export(service, context, stage)
                 ticket = await start_or_recover_render(service, lease, context, editor,
                                                         project_id=project, version_id=version)
+                # Expire a real claim after acknowledgement, independently of render time.
+                lease = await service.lifecycle.renew_lease(lease, lease_seconds=0.1)
             finally:
                 await backend.close()
 
@@ -234,7 +236,17 @@ async def test_live_scarlet_mounted_edit_and_recovered_export(tmp_path, monkeypa
             try:
                 service = WorkflowsRunService(reopened)
                 await service.initialize()
-                recovered = await start_or_recover_render(service, lease, context, None,
+                # Use Workflows' normal claim path, never an expired producer token.
+                async with asyncio.timeout(10):
+                    while (successor := await service.lifecycle.claim_accepted(
+                        "replacement-worker", accepted_kinds={stage.kind}
+                    )) is None:
+                        await asyncio.sleep(0.05)
+                assert successor.run_id == lease.run_id and successor.fence > lease.fence
+                with pytest.raises(RunLeaseLostError):
+                    await start_or_recover_render(service, lease, context, None,
+                                                  project_id=project, version_id=version)
+                recovered = await start_or_recover_render(service, successor, context, None,
                                                            project_id=project, version_id=version)
                 assert recovered == ticket
                 jobs = await service.list_external_jobs(stage.run_id, context)
