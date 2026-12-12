@@ -13,8 +13,8 @@ Providers probed:
     * llama.cpp         — local OpenAI-compatible, default :8001
     * ollama            — local OpenAI-compatible, default :11434/v1
     * openai            — cloud (needs OPENAI_API_KEY)
-    * anthropic         — cloud (needs ANTHROPIC_API_KEY; override the model
-                          with ANTHROPIC_BENCH_MODEL)
+    * anthropic         — cloud (needs ANTHROPIC_API_KEY, with an optional
+                          ANTHROPIC_BENCH_MODEL override)
     * openrouter        — cloud (needs OPENROUTER_API_KEY)
 
 Cache signals surfaced (per provider, as they report):
@@ -30,10 +30,9 @@ Usage:
     uv run python scripts/bench_prompt_cache_providers.py --only openai,anthropic
     uv run python scripts/bench_prompt_cache_providers.py --turns 5
 
-Exit code: non-zero if ANY probed provider shows no meaningful cache signal
-            on turns 2+ (treating "no TTFT reduction and no cache tokens"
-            as a failure).  Skipped providers (no key / unreachable) do
-            not count.
+Exit code: nonzero if any provider request fails or a probe that requires a
+            cache signal has neither a TTFT reduction nor cache tokens on
+            turns 2+. Skipped providers do not count.
 """
 
 from __future__ import annotations
@@ -54,7 +53,10 @@ _DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5-5"
 
 
 def resolve_anthropic_bench_model() -> str:
-    return os.environ.get("ANTHROPIC_BENCH_MODEL", _DEFAULT_ANTHROPIC_MODEL)
+    model = os.environ.get("ANTHROPIC_BENCH_MODEL", _DEFAULT_ANTHROPIC_MODEL).strip()
+    if not model:
+        raise ValueError("ANTHROPIC_BENCH_MODEL must be a non-empty Anthropic model ID")
+    return model
 
 
 def anthropic_bench_options(model: str) -> dict[str, Any]:
@@ -301,6 +303,7 @@ async def _probe_all(turns: int, only: Optional[List[str]]) -> List[ProviderResu
     def want(name: str) -> bool:
         return only is None or name in only
 
+    anthropic_model = resolve_anthropic_bench_model() if want("anthropic") else None
     if want("llama_cpp"):
         probes.append(
             _probe_openai_compatible(
@@ -344,11 +347,11 @@ async def _probe_all(turns: int, only: Optional[List[str]]) -> List[ProviderResu
                 turns=turns,
             )
         )
-    if want("anthropic"):
+    if anthropic_model is not None:
         probes.append(
             _probe_anthropic(
                 api_key=os.environ.get("ANTHROPIC_API_KEY"),
-                model=resolve_anthropic_bench_model(),
+                model=anthropic_model,
                 turns=turns,
             )
         )
@@ -365,6 +368,7 @@ def _print_report(results: List[ProviderResult]) -> int:
         if r.status != "ok":
             print(f"{r.name:<12}  {r.status:<10}  {'—':>7}  {'—':>9}  "
                   f"{'—':>6}  {'—':>11}  {r.reason}")
+            any_failure = any_failure or r.status == "error"
             continue
         if len(r.turns) < 2:
             print(f"{r.name:<12}  {r.status:<10}  {'—':>7}  {'—':>9}  "
