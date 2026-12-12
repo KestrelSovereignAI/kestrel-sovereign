@@ -18785,6 +18785,41 @@ async def test_recovery_inventory_keeps_current_child_pairing_clear(monkeypatch,
 
 
 @pytest.mark.asyncio
+async def test_new_pairing_event_follows_retained_recovery_state(monkeypatch, tmp_path):
+    """A fresh status cannot be overwritten by the older deferred status."""
+    import base64
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=FakeIsolatedClient)
+    try:
+        await feature.initialize()
+        qr = feature._agent_runtime_dir / "channel_link_artifacts" / "whatsapp_link_qr.png"
+        old_qr = {
+            "type": "channel.link_qr",
+            "payload": {
+                "channel_type": "whatsapp",
+                "png_b64": base64.b64encode(b"\x89PNG\r\n\x1a\nold").decode("ascii"),
+            },
+        }
+        feature._pending_recovery_pairing_event = (
+            old_qr, feature._client, feature._child_generation,
+        )
+
+        await feature._handle_event({
+            "type": "channel.link_cleared",
+            "payload": {"channel_type": "whatsapp"},
+        })
+
+        assert feature._pending_recovery_pairing_event is None
+        assert not qr.exists()
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_sdk_restart_subscribes_to_each_physical_child():
     """The SDK facade must not reattach an old callback to a new child."""
     from kestrel_sdk.isolated_feature import SubprocessIsolatedFeatureClient

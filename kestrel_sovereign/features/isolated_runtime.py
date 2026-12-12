@@ -7605,6 +7605,7 @@ class ProxyFeature(Feature):
         # reopens; a failed replacement must never alter the visible QR.
         self._pending_recovery_pairing_event: tuple[Any, Any, int] | None = None
         self._deferred_pairing_event_task: asyncio.Task[None] | None = None
+        self._pairing_event_lock = asyncio.Lock()
         self._fenced_recovery_failed = False
         self._venv_path: Optional[Path] = None
         self._bin_path: Optional[Path] = None
@@ -16796,7 +16797,12 @@ class ProxyFeature(Feature):
                 if (source_client is not self._client
                         or source_generation != self._child_generation):
                     return
-                await self._handle_event_admitted(event)
+                if self._is_pairing_event(event):
+                    async with self._pairing_event_lock:
+                        await self._apply_pending_recovery_pairing_event()
+                        await self._handle_event_admitted(event)
+                else:
+                    await self._handle_event_admitted(event)
         except _TrafficGateClosedError:
             # A newly published replacement can begin polling while its parent
             # transition's gate is still closed. Its canonical acknowledged
@@ -17516,6 +17522,28 @@ class ProxyFeature(Feature):
         if withdrawal is not None:
             raise withdrawal
 
+    @staticmethod
+    def _is_pairing_event(event: Any) -> bool:
+        kind = _meta_get(event, "type") or _meta_get(event, "event") or _meta_get(event, "kind")
+        payload = _meta_get(event, "payload", event)
+        event_name = (
+            _meta_get(payload, "name") or _meta_get(payload, "event")
+            if kind == "feature/event" else kind
+        )
+        return event_name in {
+            "channel.link_qr", "link_qr", "channel.qr",
+            "channel.link_cleared", "link_cleared",
+        }
+
+    async def _apply_pending_recovery_pairing_event(self) -> None:
+        """Drain the retained status before any newer admitted pairing event."""
+
+        while self._pending_recovery_pairing_event is not None:
+            event, client, generation = self._pending_recovery_pairing_event
+            self._pending_recovery_pairing_event = None
+            if client is self._client and generation == self._child_generation:
+                await self._handle_event_admitted(event)
+
     def _defer_current_pairing_event(
         self, event: Any, source_client: Any, source_generation: int,
     ) -> None:
@@ -17523,16 +17551,7 @@ class ProxyFeature(Feature):
 
         if self._restart_inventory_child_generation != source_generation:
             return
-        kind = _meta_get(event, "type") or _meta_get(event, "event") or _meta_get(event, "kind")
-        payload = _meta_get(event, "payload", event)
-        event_name = (
-            _meta_get(payload, "name") or _meta_get(payload, "event")
-            if kind == "feature/event" else kind
-        )
-        if event_name not in {
-            "channel.link_qr", "link_qr", "channel.qr",
-            "channel.link_cleared", "link_cleared",
-        }:
+        if not self._is_pairing_event(event):
             return
         try:
             detached_event = _snapshot_host_ingress_payload(event)
@@ -17549,14 +17568,8 @@ class ProxyFeature(Feature):
         async def deliver_after_reopen() -> None:
             try:
                 async with self._traffic_gate.admit():
-                    while self._pending_recovery_pairing_event is not None:
-                        pending_event, pending_client, pending_generation = (
-                            self._pending_recovery_pairing_event
-                        )
-                        self._pending_recovery_pairing_event = None
-                        if (pending_client is self._client
-                                and pending_generation == self._child_generation):
-                            await self._handle_event_admitted(pending_event)
+                    async with self._pairing_event_lock:
+                        await self._apply_pending_recovery_pairing_event()
             except (_TrafficGateClosedError, _TrafficGateTerminalError):
                 return
             except asyncio.CancelledError:
