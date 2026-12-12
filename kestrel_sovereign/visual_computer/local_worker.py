@@ -3,8 +3,8 @@
 Only Runtime.admit issues setup, inside its existing ADMIT operation. A setup
 record is not a session or a transferable grant. Successful setup leaves its
 original physical closer in the driver's existing connection table; it leaves
-no continuing setup authority. No remote provider, Human, relay or files API is
-negotiated by this first profile.
+no continuing setup authority. The browser and workspace share authenticated
+worker lanes. This profile has no remote provider, Human transport or relay.
 """
 from __future__ import annotations
 
@@ -38,13 +38,17 @@ from kestrel_sovereign._async_ownership import (
 from kestrel_sovereign.execution_custody import bind_execution_cleanup, execution_terminal_error
 from .docker import DockerBoundary, DockerCommandError, _identity, _json, _now, _record
 from .dispatch import native_dispatch, native_trace
+from .workspace_client import WorkspaceTransferClient, workspace_transfer_id
 from .worker_profile import (
+    BROKER_PORTS, BROWSER_ADMISSION_WAIT_SECONDS, BROWSER_STARTUP_WATCHDOG_SECONDS,
     CONTRACT, DRIVER, LABEL, MAX_REQUEST, OPERATIONS, PRIVATE,
     PROFILE, PROVIDER, TOKEN, WORKER_RETIRE_WAIT_SECONDS, LocalWorkerProfile, _names, container_arguments,
     verify_container,
 )
 
 _ISSUER = object()
+_MAX_RETAINED_WORKSPACE_ATTEMPTS = 64
+_WORKER_INCARNATION_WAIT_SECONDS = 20
 
 
 class _OriginalLocalWorkerAdmission:
@@ -157,10 +161,11 @@ def _original_loopback_endpoints(record, cid, native_instance):
             or type(settings) is not dict):
         raise ResourceUnsupported(failure)
     ports = settings.get("Ports")
-    if type(ports) is not dict or set(ports) != {"41401/tcp", "41402/tcp"}:
+    role_ports = tuple(f"{port}/tcp" for port in BROKER_PORTS)
+    if type(ports) is not dict or set(ports) != set(role_ports):
         raise ResourceUnsupported(failure)
     result = []
-    for port in ("41401/tcp", "41402/tcp"):
+    for port in role_ports:
         bindings = ports[port]
         if (type(bindings) is not list or len(bindings) != 1 or type(bindings[0]) is not dict
                 or set(bindings[0]) != {"HostIp", "HostPort"} or bindings[0]["HostIp"] != "127.0.0.1"):
@@ -208,6 +213,18 @@ class _OriginalLocalWorkerSetup:
         self._key = (scope.tenant_id, scope.principal_id, scope.agent_id, self._record.session_id,
                      None, None, None, self._record.request.request_id, "local-worker-setup")
         self._original_key = self._key
+
+    def _worker_inputs(self):
+        provider = self._host._provider
+        request = self._record.request
+        return provider.boundary, provider.profile, _identity(request.scope, request.request_id)
+
+    async def _before_first_create(self):
+        self._check_original()
+        runtime = self._host._runtime
+        self._record.phase = "acquiring"
+        await runtime.repository.save(runtime.scope(self._context), self._record, self._check_original)
+        self._check_original()
 
     def _require_cleanup_original(self):
         if (type(self) is not _OriginalLocalWorkerSetup or self._binding is not self
@@ -458,9 +475,8 @@ def bind_local_worker_hosts(runtime):
 class _LocalWorkerResources:
     """Original exact resource handles; closing grants no work or restart."""
     def __init__(self, original):
-        self.original, self.boundary = original, original._host._provider.boundary
-        self.profile = original._host._provider.profile
-        self.identity = _identity(original._record.request.scope, original._record.request.request_id)
+        self.original = original
+        self.boundary, self.profile, self.identity = original._worker_inputs()
         self.names = _names(self.identity)
         self.containers, self.images, self.incarnations = {}, {}, {}
         self.volume = self.network = None
@@ -475,12 +491,14 @@ class _LocalWorkerResources:
         self._pending_creates = set()
         self._broker_endpoints = None
         self._mount_sources = {}
+        self._workspace_attempts = set()
         self._close_admission = OwnedTaskAdmission()
         self._original_close_admission, self._binding = self._close_admission, self
 
-    async def _command(self, args, *, data=None):
+    async def _command(self, args, *, data=None, timeout=None):
         self.original._check_original()
-        return await self.boundary.invoke(args, data=data, current=self.original._check_original)
+        options = {} if timeout is None else {"timeout": timeout}
+        return await self.boundary.invoke(args, data=data, current=self.original._check_original, **options)
 
     async def _inspect(self, role, *, current=None):
         cid = self.containers[role]
@@ -569,12 +587,7 @@ class _LocalWorkerResources:
         # Read-only refusals still own no resource. Persist acquiring under the
         # SAME original check immediately before the first possible create;
         # no failed/unknown create can become never-acquired retirement.
-        self.original._check_original()
-        runtime = self.original._host._runtime
-        self.original._record.phase = "acquiring"
-        await runtime.repository.save(runtime.scope(self.original._context),
-            self.original._record, self.original._check_original)
-        self.original._check_original()
+        await self.original._before_first_create()
         self.volume = self.names["volume"]
         await self._create_named("volume", self.volume, ["volume", "create", "--driver", "local", "--opt", "type=tmpfs",
             "--opt", "device=tmpfs", "--opt", "o=size=1048576,uid=10002,gid=10003,mode=0710",
@@ -589,7 +602,7 @@ class _LocalWorkerResources:
         await self._require_absent("network", self.names["network"])
         self.network = self.names["network"]  # Bounded unknown-create discovery only.
         native_id = await self._create_named("network", self.network, ["network", "create", "--driver", "bridge", "--ipv6=false",
-            "--label", LABEL + "=" + self.identity, self.network])
+            "--opt", "com.docker.network.enable_ipv4=true", "--label", LABEL + "=" + self.identity, self.network])
         self.network = self._network_identity = native_id
         network = json.loads(await self._command(["network", "inspect", native_id]))[0]
         if network.get("Id") != native_id or network.get("Name") != self.names["network"]:
@@ -619,7 +632,8 @@ class _LocalWorkerResources:
                     started, self.containers["broker"], self._native_instances["broker"])
             raw = await self._command(["exec", cid, "python", "-B", "-c",
                 "from pathlib import Path;import time;p=Path('" + (PRIVATE if role == "browser" else "/tmp/kestrel-broker") + "/incarnation');"
-                "\nfor _ in range(100):\n if p.is_file():break\n time.sleep(.02)\nelse:raise SystemExit(1)"
+                f" deadline=time.monotonic()+{_WORKER_INCARNATION_WAIT_SECONDS};"
+                "\nwhile not p.is_file():\n if time.monotonic()>=deadline:raise SystemExit(1)\n time.sleep(.05)"
                 "\nprint(p.read_text())"])
             incarnation = raw.decode().strip()
             if TOKEN.fullmatch(incarnation) is None:
@@ -629,9 +643,23 @@ class _LocalWorkerResources:
     async def bootstrap(self, request, credential):
         # Runtime created this genuine SessionRequest after acquiring/saving
         # its lease. This is not an admission-time fabricated session.
+        self.original._require_origin()
+        ca, client, roles, contexts = _tls_material(request.expires_at)
+        endpoints = await self._bootstrap_worker(request, credential, client_ca=ca, client_sha256=client, roles=roles)
+        target_type, transport_type = _transport_types()
+        transports = {}
+        for role, port in zip(("normal", "priority"), endpoints, strict=True):
+            target = target_type(address="127.0.0.1", port=port,
+                server_name=role+".worker.kestrel.invalid", certificate_sha256=roles[role]["sha256"],
+                expires_at=request.expires_at)
+            transports[role] = transport_type(target, contexts[role])
+        self._tls = transports
+
+    async def _bootstrap_worker(self, request, credential, *, client_ca, client_sha256, roles):
         original = self.original
         original._require_origin()
-        if self._broker_endpoints is None:
+        if (self._broker_endpoints is None
+                or (self.profile.fixed_loopback_ports and self._broker_endpoints != BROKER_PORTS)):
             raise ResourceUnsupported("original_loopback_role_endpoint_required")
         payload = request.model_dump(mode="json")
         payload["required_capabilities"] = sorted(request.required_capabilities - {"takeover"})
@@ -643,8 +671,9 @@ class _LocalWorkerResources:
                             data=_json(browser)+b"\n")
         admission_raw = await self._command(["exec", self.containers["browser"], "python", "-B", "-c",
             "from pathlib import Path;import time;p=Path('"+PRIVATE+"/admission.json');"
-            "\nfor _ in range(200):\n if p.is_file():break\n time.sleep(.05)\nelse:raise SystemExit(1)"
-            "\nprint(p.read_text())"])
+            f" deadline=time.monotonic()+{BROWSER_ADMISSION_WAIT_SECONDS};"
+            "\nwhile not p.is_file():\n if time.monotonic()>=deadline:raise SystemExit(1)\n time.sleep(.05)"
+            "\nprint(p.read_text())"], timeout=BROWSER_STARTUP_WATCHDOG_SECONDS)
         try:
             admission = json.loads(admission_raw)
             if (admission["uid"] != 10002 or admission["gid"] != 10003
@@ -656,28 +685,21 @@ class _LocalWorkerResources:
                 raise ValueError
         except (ValueError, TypeError, KeyError):
             raise ResourceUnsupported("original_browser_sandbox_not_proven") from None
-        ca, client, roles, contexts = _tls_material(request.expires_at)
         broker = {"profile": PROFILE, "identity": self.identity, "profile_sha256": self.profile.digest(),
             "browser_incarnation": self.incarnations["browser"], "broker_incarnation": self.incarnations["broker"],
-            "expires_at": request.expires_at.isoformat(), "client_ca": ca, "client_sha256": client, "roles": roles}
+            "expires_at": request.expires_at.isoformat(), "client_ca": client_ca,
+            "client_sha256": client_sha256, "roles": roles}
         await self._command(["exec", "-i", self.containers["broker"], *_program_arguments("broker", "--initialize")],
                             data=_json(broker)+b"\n")
         record = await self._inspect("broker")
         self._require_broker_attachment(record)
         endpoints = self._require_broker_endpoints(record)
-        target_type, transport_type = _transport_types()
-        transports = {}
-        for role, port in zip(("normal", "priority"), endpoints, strict=True):
-            target = target_type(address="127.0.0.1", port=port,
-                server_name=role+".worker.kestrel.invalid", certificate_sha256=roles[role]["sha256"],
-                expires_at=request.expires_at)
-            transports[role] = transport_type(target, contexts[role])
         # Readiness is bounded, content-free and descriptive. It never supplies
         # authority or replaces the subsequent real controller status.
         await self._command(["exec", self.containers["broker"], "python", "-B", "-c",
             "from pathlib import Path;import time;p=Path('/tmp/kestrel-broker/ready');"
             "\nfor _ in range(200):\n if p.is_file() and p.read_text()=='ready':break\n time.sleep(.05)\nelse:raise SystemExit(1)"])
-        self._tls = transports
+        return endpoints
 
     async def open_original(self, request):
         original = self.original
@@ -689,6 +711,7 @@ class _LocalWorkerResources:
         if (session.scope != request.scope or session.session_id != request.session_id
                 or session.lease_id != request.lease_id or session.driver_id != DRIVER
                 or session.expires_at != request.expires_at or session.state != "ready"
+                or not request.required_capabilities - {"takeover"} <= session.capabilities
                 or session.control_epoch != 0 or session.controller != "agent"):
             raise ResourceConflict("original_worker_session_status_differs")
         return session
@@ -973,6 +996,41 @@ class LocalTwoDomainDriver:
         self._setup_host = None
         self._connections = {}
 
+    def workspace_transfer(self):
+        return WorkspaceTransferClient(self._workspace_exchange)
+
+    async def _workspace_exchange(self, session, operation, arguments):
+        transfer_id = workspace_transfer_id(arguments)
+        resources = self._connections.get(session.session_id)
+        if (resources is None or resources.original._record.request.scope != session.scope
+                or resources._connection.lease_id != session.lease_id or session.driver_id != DRIVER):
+            raise ResourceNotFound("original_worker_workspace_unavailable")
+
+        arguments = {"session": session.model_dump(mode="json"), "operation": operation, "arguments": arguments}
+        retained = resources._workspace_attempts
+        if operation in {"release_export", "abort_import"}:
+            if transfer_id not in retained:
+                raise ResourceNotFound("original_worker_transfer_unavailable")
+
+            def current():
+                if self._connections.get(session.session_id) is not resources or resources._closing or resources._closed:
+                    raise ResourceNotFound("original_worker_workspace_unavailable")
+
+            return await self._rpc(session.session_id, "workspace", arguments, current=current)
+
+        async def invoke():
+            async with self._setup_host._runtime.egress.transfer_operation(session, transfer_id) as current:
+                if operation in {"prepare_export", "prepare_import"}:
+                    if transfer_id not in retained and len(retained) >= _MAX_RETAINED_WORKSPACE_ATTEMPTS:
+                        raise ResourceUnsupported("original_worker_transfer_limit")
+                    retained.add(transfer_id)
+                return await self._rpc(session.session_id, "workspace", arguments, current=current)
+
+        outcome = await await_owned_operation(invoke(), name="local-worker-original-workspace",
+                                              cancel_on_caller_cancellation=True, retain_originals=True)
+        from .dispatch import raise_driver_borrow_outcome
+        return raise_driver_borrow_outcome(outcome, operation="local worker original workspace", retain_originals=True)
+
     def _resources_for_lease(self, scope, lease):
         matches = [value for value in self._connections.values()
             if value._connection.lease_id == lease.lease_id
@@ -1037,10 +1095,15 @@ class LocalTwoDomainDriver:
             reason = value["error"]
             if type(reason) is not str:
                 raise ResourceOutcomeUnknown("invalid_private_worker_response") from None
-            if reason in {"stale_control", "stale_observation", "action_conflict", "control_conflict", "control_pending"}:
+            if reason in {"stale_control", "stale_observation", "action_conflict", "control_conflict",
+                          "control_pending", "workspace_conflict"}:
                 raise ResourceConflict(reason)
-            if reason in {"unsupported_request", "unsupported_action", "unsupported_control"}:
+            if reason == "workspace_unavailable":
+                raise ResourceNotFound(reason)
+            if reason in {"unsupported_request", "unsupported_action", "unsupported_control", "workspace_unsupported"}:
                 raise ResourceUnsupported(reason)
+            if reason == "workspace_outcome_unknown":
+                raise ResourceOutcomeUnknown(reason)
             raise ResourceOutcomeUnknown("original_worker_operation_unknown")
         if "result" not in value:
             raise ResourceOutcomeUnknown("original_worker_result_absent")

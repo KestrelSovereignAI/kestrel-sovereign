@@ -329,3 +329,16 @@ origin derives from its unique Docker ownership label and cannot be configured
 through normal settings. Production code has no TLS bypass, custom trust or
 certificate option. This measures owned HTTPS behavior, not public HTTPS
 interoperability.
+
+## Sealing the EC2 appliance
+
+After installing the browser and broker images, the enrollment socket units,
+and the Amazon SSM Agent package, run `seal-ec2-enrollment` as root in the
+guest before clearing cloud-init's build metadata and resetting the machine
+ID. The Amazon Linux on-premises base excludes the EC2 datasource by default.
+The seal script selects EC2 and enables SSM Agent for the next boot.
+
+On EC2, cloud-init retrieves Core's launch user data through IMDSv2, writes
+the per-launch public signer, and starts the loopback enrollment socket. The
+image starts the SSM agent independently. Cold-boot the sealed disk against
+token-required EC2 metadata to verify the exact startup path before upload.

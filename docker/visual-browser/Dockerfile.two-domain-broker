@@ -1,5 +1,5 @@
 FROM mcr.microsoft.com/playwright/python:v1.63.0-noble@sha256:72bd171a9ffc2b4b59532aaa6210e21014d07093120dc25528870c0b840da1f0
-LABEL io.kestrel.local-two-domain.contract="core-sdk046-two-domain-v2"
+LABEL io.kestrel.local-two-domain.contract="core-sdk055-two-domain-workspace-v3"
 COPY wheelhouse/ /opt/kestrel-wheelhouse/
 COPY requirements-two-domain.txt /opt/kestrel-wheelhouse/requirements-two-domain.txt
 RUN cd /opt/kestrel-wheelhouse && sha256sum --strict -c SHA256SUMS \

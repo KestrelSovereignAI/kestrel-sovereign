@@ -336,6 +336,81 @@ The current strict CPU profile does not establish an authenticated isolated remo
 browser. Connect/bootstrap, renewal, remote worker/display transport, native amd64
 admission and physical cloud billing/termination conformance remain unsupported.
 
+### EC2 visual pilot
+
+Core owns the AWS adapter under #3714. The pilot targets a single on-demand
+ARM64 Linux EC2 instance in N. Virginia using the approved AMI and
+digest-pinned browser profile. The Core package registers the opt-in
+`aws-ec2-browser` environment provider and `aws-ssm-browser-v1` computer
+driver. Install the `aws-visual` extra and configure the pair under
+`features.visual_computer` with an explicit cloud-processing grant. The
+provider settings contain the reviewed AWS profile and rates, and the native
+Session Manager executable path, hash, and SDK profile. The runtime derives
+the guest enrollment signer from its original host key and the admitted
+request. The browser driver takes an empty settings table. Configure
+`operation_seconds` and `max_lifetime_seconds` to at least 240 seconds for
+the AWS path. The operator grant and request deadline still apply through
+launch, SSM enrollment, and browser readiness.
+
+The launch compiler checks the boot disk digest and root snapshot bound to the
+approved UEFI ARM64 AMI, original EC2 network descriptions, ready window, and
+total allowance. The first immutable launch-template version describes one
+encrypted 25 GiB root disk with delete-on-termination and a no-ingress group.
+The one-time on-demand Fleet request selects one instance and enables
+termination at the accepted session deadline, rounded down to a whole
+second. The billing approval must leave five minutes after the session
+deadline for asynchronous retirement. The client token binds both
+operations to the exact SDK request. Read back the original active fleet,
+template version, capacity, and termination flag before opening a session.
+Check that the owned running instance matches the fleet membership, approved
+AMI, policy, and attachments. Capture its exact instance, volume, and network
+interface IDs before opening a worker connection. Confirm retirement using
+the original terminated instance and complete, empty results for those
+attachment IDs.
+
+Before the paid trial, qualify the boot disk and verify private authenticated
+control, priority Stop, original input receipts, staged workspace transfer,
+and retirement through the SDK provider and driver. The launch template writes
+the enrollment signer's public key to a root-owned runtime file, starts the
+loopback enrollment socket, and enables the installed SSM agent. Session
+Manager node status confirms management reachability. Browser traffic
+requires the authenticated driver protocol. Core records template and Fleet
+intents and original identifiers on the same encrypted lease as the SSM
+lanes. An ambiguous create is retained for reconciliation. An attachment
+that remains after termination prevents lease release. Cleanup uses the
+original Fleet and durable lease after an interrupted startup. The host
+retains the exact terminal Fleet receipt before checking attachment absence.
+It also checks the caller's AWS account against the lease before it accepts
+resource reads or dispatches cleanup.
+Fleet expiry starts termination independently of the guest and caller.
+Completion and billing settlement require separate native resource receipts.
+
+The EC2 pilot SSM transport uses distinct bootstrap, normal, and priority
+loopback forwards. The guest bootstrap reuses the two-domain
+programs with fixed loopback publications and claims its original lease
+before the first Docker effect. Chromium stores its user state on the guest
+browser's private tmpfs. The host pins TLS 1.3 server certificates
+to that request and EC2 lease. The broker requires an enrolled client
+certificate. The Session Manager plugin receives its short-lived response
+through its child environment. Core commits the original per-lane start
+and close intent on the encrypted lease row before the corresponding SSM
+operation. A missing start acknowledgement retains a starting lane for
+reconciliation. An issued close is reconciled using session history.
+Final release requires drained lanes, terminal history for the original SSM
+sessions, and proof of EC2 attachment retirement. The guest entry point
+accepts one sealed envelope through stdin. An ephemeral guest key and the
+controller signer in an owner-only configuration bind the lease, role
+certificates, and browser credential to that invocation. The host checks
+the plugin executable digest and retains its subprocess until retirement.
+The bootstrap socket activates the fixed guest entry point for one
+connection. The host retains the original stream through the explicit
+retirement acknowledgement. The initial live pilot verified private SSM
+enrollment, Chromium input and observation, HTML export, independent Fleet
+expiry, durable lease release, and artifact verification after cleanup.
+Release qualification must repeat the applicable checks on the shipped
+Core package and its matching appliance. The pilot covers Chromium on
+Linux ARM64 in us-east-1.
+
 The private native preparation stores only a repository-keyed, domain-separated
 fingerprint of the exact request, headers, configuration, source programs and
 original row/request/quote/attempt/preparation identities. Bearer headers and the
@@ -400,9 +475,8 @@ versions to `uv.lock`; the pinned browser image owns its Playwright/pyee pair.
 The worker dependency test rejects unrelated drift from Core's tested lock. The version test checks
 both requirements files so a Core release cannot silently keep an older wheel.
 
-The closed v2 profile and `core-sdk046-two-domain-v2` schema identity refer to
-its original contracts. They do not negotiate an installed SDK version or
-provide a compatibility fallback. Dependency installation requires full package
+The closed v3 profile uses the `core-sdk055-two-domain-workspace-v3` schema
+identity. Both image roles must declare that identity. Dependency installation requires full package
 namespace and RECORD verification; current and minimum Python versions and the
 native worker must be tested against the same candidate. Earlier validation
 retains its original source, package and environment identities.

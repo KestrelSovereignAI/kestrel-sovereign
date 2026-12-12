@@ -24,7 +24,7 @@ from kestrel_sovereign.execution_custody import (
     execution_commit_outcome, execution_evidence_carriers,
     execution_terminal_error, is_execution_control_error,
 )
-from .worker_profile import IPC, MAX_REQUEST, MAX_RESPONSE, PROFILE, TOKEN
+from .worker_profile import BROKER_PORTS, IPC, MAX_REQUEST, MAX_RESPONSE, PROFILE, TOKEN
 from .worker_stream import join_original_writer_close
 
 
@@ -38,7 +38,7 @@ class LaneRole(StrEnum):
 
     @property
     def port(self):
-        return 41401 if self is LaneRole.NORMAL else 41402
+        return BROKER_PORTS[0 if self is LaneRole.NORMAL else 1]
 
     @property
     def socket_name(self):

@@ -88,7 +88,9 @@ class VisualComputerRuntime:
         self._inflight = 0
         self.human = None
         from .local_worker import bind_local_worker_hosts
+        from .aws_driver import bind_aws_visual_adapters
         bind_local_worker_hosts(self)
+        bind_aws_visual_adapters(self)
 
     @staticmethod
     def scope(context):
@@ -297,6 +299,7 @@ class VisualComputerRuntime:
         return await self.repository._accepted_acquisition(scope, custody, lease, check)
 
     async def admit(self, context, request):
+        from .aws_provider import AwsEc2EnvironmentProvider
         async with self.operation(context, VisualAction.ADMIT) as check:
             request = self._request(context, request)
             # Serialize admission by request ID, not a caller-selected resource name.
@@ -312,9 +315,11 @@ class VisualComputerRuntime:
                 if record.phase not in {"admitted", "quoted"}:
                     raise ResourceOutcomeUnknown("existing request requires original-ID reconciliation")
                 native_quote = record.remote_environment is not None
+                aws_managed = False
                 original_setup = None
                 try:
                     provider = self._provider(record)
+                    aws_managed = type(provider) is AwsEc2EnvironmentProvider
                     native_quote = native_quote or (getattr(provider, "native_environment_host_api_version", None) is not None
                         or getattr(provider, "environment_host", None) is not None)
                     custodied = self._custodied_provider(provider)
@@ -361,7 +366,7 @@ class VisualComputerRuntime:
                             admission._active = False
                     if custodied:
                         record = await self._acquire_custodied(context, record, check, provider)
-                    else:
+                    elif not aws_managed:
                         record.phase = "acquiring"
                         await self.repository.save(self.scope(context), record, check)
                     return await self._acquire_open(context, record, check)
@@ -383,7 +388,7 @@ class VisualComputerRuntime:
                         raise
                     try:
                         await self.repository.retire_unacquired(self.scope(context), record, at=self._now(),
-                            guard=check if native_quote else None)
+                            guard=check if native_quote or aws_managed else None)
                     except ResourceConflict:
                         pass  # Acquiring/unknown or a newer owner remains charged.
                     except BaseException as retirement_error:
@@ -392,6 +397,16 @@ class VisualComputerRuntime:
 
     async def _acquire_open(self, context, record, check):
         scope, provider = self.scope(context), self._provider(record)
+        from .aws_provider import AwsEc2EnvironmentProvider
+        if type(provider) is AwsEc2EnvironmentProvider:
+            async with self._lock(record.session_id):
+                latest = await self.repository.get(scope, session_id=record.session_id, guard=check)
+                if latest != record:
+                    raise ResourceConflict("original Core AWS admission changed before launch")
+                with provider._operation(self, record, check):
+                    if record.phase in {"quoted", "acquiring"}:
+                        await self._call(context, check, provider.acquire, record.request, record.quote)
+                    return await self._open_leased(context, record, check, provider)
         # Re-enter only through explicit request reconciliation. The existing
         # deterministic provider contract is idempotent for this exact request
         # and accepted quote. A custody provider never falls through to it.
@@ -404,6 +419,10 @@ class VisualComputerRuntime:
             self._lease(record, lease, acquiring=True)
             record.lease, record.phase = lease, "leased"
             await self.repository.save(scope, record, check)
+        return await self._open_leased(context, record, check, provider)
+
+    async def _open_leased(self, context, record, check, provider):
+        scope = self.scope(context)
         lease = record.lease
         if self._requires_remote_worker_admission(record):
             if record.remote_environment is not None:
@@ -432,7 +451,7 @@ class VisualComputerRuntime:
         await self.repository.save(scope, record, check)
         ready = await self._call(context, check, provider.inspect, scope, record.lease)
         self._lease(record, ready)
-        record.lease, record.phase = ready, "active"
+        record.lease, record.phase, record.last_activity_at = ready, "active", self._now()
         await self.repository.save(scope, record, check)
         self._verified_sessions.add(self._key(scope, record.session_id))
         return session
@@ -866,10 +885,27 @@ class VisualComputerRuntime:
         """
         from kestrel_sovereign.execution_custody import execution_terminal_error
         from .local_worker import LocalTwoDomainProvider
+        from .aws_provider import AwsEc2EnvironmentProvider
         provider = self._provider(record)
         failure = None
         try:
-            if context is not None:
+            if type(provider) is AwsEc2EnvironmentProvider:
+                if context is None:
+                    key = self._key(scope, record.session_id)
+                    serial = self._control_serials.get(key)
+
+                    def current():
+                        if (record.phase != "releasing" or key not in self._fences or
+                                self._control_serials.get(key) != serial):
+                            raise ResourceConflict("original EC2 maintenance release was superseded")
+
+                    async with asyncio.timeout(self.policy.operation_seconds):
+                        with provider._operation(self, record, current):
+                            lease = await provider.release(scope, record.lease)
+                else:
+                    with provider._operation(self, record, check):
+                        lease = await self._call(context, check, provider.release, scope, record.lease)
+            elif context is not None:
                 lease = await self._call(context, check, provider.release, scope, record.lease)
             else:
                 async with asyncio.timeout(self.policy.operation_seconds):
@@ -899,6 +935,8 @@ class VisualComputerRuntime:
             await self.repository.save(scope, record, check)
             if record.phase == "released":
                 await self._discard_released_local_connection(record, check)
+                if type(provider) is AwsEc2EnvironmentProvider:
+                    provider._forget_released(record)
         except BaseException as settlement:
             raise execution_terminal_error(failure, settlement, retain_originals=True)
         return record, failure
@@ -1061,8 +1099,7 @@ class VisualComputerRuntime:
                         pass  # This original remains uncertain below; continue other sessions.
                 uncertain.append(record.session_id)
                 continue
-            if (record.phase != "releasing" and self._now() < record.lease.expires_at
-                    and (self._now()-last).total_seconds() < record.request.idle_ttl_seconds):
+            if not self._maintenance_release_due(record):
                 continue
             fence = self._key(scope, record.session_id)
             sweep_serial = None
@@ -1080,9 +1117,7 @@ class VisualComputerRuntime:
                     if record.lease is None or self._requires_remote_worker_admission(record):
                         uncertain.append(record.session_id)
                         continue
-                    last = record.last_activity_at or record.request.requested_at
-                    if (record.phase != "releasing" and self._now() < record.lease.expires_at
-                            and (self._now()-last).total_seconds() < record.request.idle_ttl_seconds):
+                    if not self._maintenance_release_due(record):
                         # Retire only this sweep's fence. An older safety fence
                         # or a newer Stop/Release remains current; serials stay
                         # monotonic so retained pre-fence borrows stay revoked.
@@ -1104,6 +1139,14 @@ class VisualComputerRuntime:
             except (ResourceError, TimeoutError, OSError):
                 uncertain.append(record.session_id)
         return uncertain
+
+    def _maintenance_release_due(self, record):
+        if record.phase == "releasing" or self._now() >= record.lease.expires_at:
+            return True
+        if record.aws_ec2 is not None and record.phase not in {"active", "fenced"}:
+            return False  # The browser's idle clock starts only after readiness.
+        last = record.last_activity_at or record.request.requested_at
+        return (self._now() - last).total_seconds() >= record.request.idle_ttl_seconds
 
     async def list_sessions(self, context):
         async with self.operation(context, VisualAction.STATUS):

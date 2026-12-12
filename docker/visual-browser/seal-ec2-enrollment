@@ -1,0 +1,10 @@
+#!/bin/sh
+# Run as root in the assembled Amazon Linux worker before clearing its build metadata.
+set -eu
+
+systemctl cat amazon-ssm-agent.service >/dev/null
+install -m 0644 /dev/stdin /etc/cloud/cloud.cfg.d/99-kestrel-ec2.cfg <<'EOF'
+# The Amazon Linux on-premises base excludes Ec2 from its datasource list.
+datasource_list: [ Ec2 ]
+EOF
+systemctl enable amazon-ssm-agent.service

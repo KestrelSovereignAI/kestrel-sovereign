@@ -463,9 +463,9 @@ fenced. Handback requires the operator to confirm that the screen is ready to
 share, retires the human channel, purges retained human frame metadata and obtains
 a fresh agent observation. There is no automatic secret detection or redaction.
 
-## Private local two-domain profile v2
+## Private local two-domain workspace profile v3
 
-The unregistered `local-two-domain-worker-v2` profile keeps the browser offline:
+The unregistered `local-two-domain-worker-v3` profile keeps the browser offline:
 its network mode is `none`, it publishes no ports, and its fixed worker/control
 Unix endpoints share only the nonce-owned IPC volume. The browser sandbox,
 separate UID, capability removal, read-only root and original Host admission
@@ -482,8 +482,8 @@ exit retains UNKNOWN custody and charged capacity.
 The broker is trusted networked code on one fresh, nonce-labelled noninternal
 bridge. Only that broker may attach. Its two fixed container ports publish
 solely to distinct numeric `127.0.0.1` endpoints, authenticated by the original
-host's dedicated mTLS identity and per-role leaf pins. V2 requires both images'
-`core-sdk046-two-domain-v2` contract; it does not retry v1 on another network.
+host's dedicated mTLS identity and per-role leaf pins. V3 requires both images'
+`core-sdk055-two-domain-workspace-v3` contract.
 The supported Docker daemon's measured local bridge flags/options are checked;
 dynamic subnet, gateway and status values are not assumed to be fixed.
 
@@ -492,6 +492,12 @@ host/LAN/public/metadata access, subject to host routing and firewalls. A
 dedicated bridge and mTLS do not contain a compromised broker or promise broker
 outbound isolation. The offline browser is the constrained execution domain;
 no browser proxy, relay or arbitrary navigation path is added.
+
+The normal lane carries staged workspace operations for the original paused
+session. The host borrows the active transfer grant and the worker rechecks the
+scope, lease and control state before returning bytes or installing files.
+Cleanup applies to retained transfer IDs. The priority lane remains for status
+and control.
 
 The original post-start inspect must prove the broker's exact CID/start,
 single network attachment and complete two-port loopback map before application

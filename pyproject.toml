@@ -285,6 +285,10 @@ Documentation = "https://github.com/KestrelSovereignAI/kestrel-sovereign/blob/ma
 Discussions = "https://github.com/KestrelSovereignAI/kestrel-sovereign/discussions"
 
 [project.optional-dependencies]
+aws-visual = [
+    "botocore[crt]>=1.43.124,<2",
+    "kestrel-cloud-runpod==0.17.0",
+]
 # Native inbound MCP publication without requiring the outbound feature package.
 mcp-server = ["mcp>=2.3.0"]
 # Installed native MCP seam tests remain separate from core-only boot tests.
@@ -412,6 +416,7 @@ full = [
 
 [project.scripts]
 kestrel = "kestrel_sovereign.cli:main"
+kestrel-ec2-guest-bootstrap = "kestrel_sovereign.visual_computer.aws_guest_entry:main"
 
 [project.entry-points.pytest11]
 kestrel = "kestrel_sovereign.testing.fixtures"
@@ -429,9 +434,11 @@ kestrel = "kestrel_sovereign.testing.fixtures"
 
 [project.entry-points."kestrel_sovereign.environment_providers"]
 local-docker-browser = "kestrel_sovereign.visual_computer.docker:environment_provider_factory"
+aws-ec2-browser = "kestrel_sovereign.visual_computer.aws_provider:environment_provider_factory"
 
 [project.entry-points."kestrel_sovereign.computer_drivers"]
 local-docker-browser = "kestrel_sovereign.visual_computer.docker:computer_driver_factory"
+aws-ssm-browser-v1 = "kestrel_sovereign.visual_computer.aws_driver:computer_driver_factory"
 
 [dependency-groups]
 dev = [

@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+
+install_root=/usr/local/lib/kestrel-ec2
+private=/run/kestrel-ec2
+if [ "$#" -eq 0 ]; then
+    set -- "$private/enrollment.json"
+elif [ "$#" -ne 1 ] || [ "$1" != --launched ]; then
+    exit 2
+fi
+read -r controller_image < "$install_root/broker-image"
+case "$controller_image" in
+    sha256:*) digest=${controller_image#sha256:} ;;
+    *) exit 1 ;;
+esac
+case "$digest" in *[!a-f0-9]*) exit 1 ;; esac
+test "${#digest}" = 64
+
+exec /usr/local/bin/docker --config "$private/docker-config" --host unix:///run/docker.sock run \
+    --pull=never --rm -i --name kestrel-ec2-bootstrap-control --user 0:0 --network none --read-only \
+    --env "PYTHONPATH=$install_root/installed" --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+    --mount "type=bind,src=$install_root,dst=$install_root,readonly" \
+    --mount "type=bind,src=$private,dst=$private" \
+    --mount type=bind,src=/usr/local/bin/docker,dst=/usr/local/bin/docker,readonly \
+    --mount type=bind,src=/run/docker.sock,dst=/run/docker.sock \
+    --entrypoint python "$controller_image" -B -m kestrel_sovereign.visual_computer.aws_guest_entry \
+    "$@"

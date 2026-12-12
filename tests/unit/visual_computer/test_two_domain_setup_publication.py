@@ -13,7 +13,10 @@ from kestrel_sdk.computer_use import ActionRequest, ComputerSession
 from kestrel_sdk.operator import OperatorAuthorizationError
 from kestrel_sdk.resources import ResourceConflict, ResourceOutcomeUnknown
 from kestrel_sovereign.visual_computer.local_worker import _LocalWorkerResources
-from kestrel_sovereign.visual_computer.worker_profile import DRIVER, OPERATIONS
+from kestrel_sovereign.visual_computer.worker_profile import (
+    BROWSER_ADMISSION_WAIT_SECONDS, BROWSER_STARTUP_WATCHDOG_SECONDS,
+    CHROMIUM_ADMISSION_SECONDS, DRIVER, OPERATIONS, PLAYWRIGHT_STARTUP_SECONDS,
+)
 from kestrel_sovereign.visual_computer.runtime import VisualAction
 from tests.unit.visual_computer.test_local_two_domain_admit import local_setup as local_setup
 
@@ -260,7 +263,7 @@ async def scripted_daemon_maps(local_setup, monkeypatch, measured_created_browse
                 "Options": {"com.docker.network.enable_ipv4": "true"},
                 "Containers": ({cids["broker"]: {}} if "broker" in state["started"] else {})}
 
-    async def invoke(args, *, data=None, current):
+    async def invoke(args, *, data=None, current, timeout=None):
         current()  # Original Host checker, never a replacement permission.
         state["commands"].append(tuple(args))  # No bootstrap stdin/key content.
         resource = state["resources"]
@@ -281,7 +284,8 @@ async def scripted_daemon_maps(local_setup, monkeypatch, measured_created_browse
                        "Options": {"type": "tmpfs", "device": "tmpfs", "o": "size=1048576,uid=10002,gid=10003,mode=0710"}}]
         elif args[:2] == ["network", "create"]:
             assert "--internal" not in args
-            assert args == ["network", "create", "--driver", "bridge", "--ipv6=false", "--label",
+            assert args == ["network", "create", "--driver", "bridge", "--ipv6=false",
+                            "--opt", "com.docker.network.enable_ipv4=true", "--label",
                             LABEL + "=" + resource.identity, resource.names["network"]]
             state["network"] = True
             return (network_id + "\n").encode()
@@ -307,7 +311,14 @@ async def scripted_daemon_maps(local_setup, monkeypatch, measured_created_browse
                 assert data is not None
                 state["initialized"].append(role)
                 return b""
+            if "/tmp/kestrel-broker/ready" in args[-1]:
+                assert role == "broker"
+                assert state["initialized"] == ["browser", "broker"]
+                return b""
             if "admission.json" in args[-1]:
+                assert timeout == BROWSER_STARTUP_WATCHDOG_SECONDS
+                assert PLAYWRIGHT_STARTUP_SECONDS + CHROMIUM_ADMISSION_SECONDS < BROWSER_ADMISSION_WAIT_SECONDS < timeout
+                assert f"deadline=time.monotonic()+{BROWSER_ADMISSION_WAIT_SECONDS}" in args[-1]
                 result = {"uid": 10002, "gid": 10003, "groups": [10003],
                           "capabilities": {key: 0 for key in ("CapEff", "CapBnd", "CapPrm", "CapInh", "CapAmb")},
                           "no_new_privileges": True, "rtprio_limit": [0, 0],

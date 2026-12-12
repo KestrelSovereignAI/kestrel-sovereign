@@ -1,0 +1,8 @@
+[Unit]
+Description=Kestrel EC2 private enrollment socket
+ConditionPathExists=/run/kestrel-ec2/enrollment-signer.pub
+
+[Socket]
+ListenStream=127.0.0.1:41403
+Accept=yes
+MaxConnections=1

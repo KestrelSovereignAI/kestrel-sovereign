@@ -1,7 +1,7 @@
 """Offline browser domain: the existing controller/parser, Unix IPC only.
 
-Installed as a normal Core resource. No TCP listener, network relay, files
-transport or Human transport exists in this profile.
+Installed as a normal Core resource. The bounded workspace transport uses
+the same private browser process. TCP, network relay and Human transport are absent.
 """
 import sys
 from kestrel_sovereign.visual_computer.worker_entry import ProcessLifetime
@@ -21,7 +21,7 @@ from pathlib import Path
 import secrets
 import signal
 
-from controller import BrowserController, Refused, instant
+from controller import BrowserController, Refused
 from sandbox_checks import chromium_evidence, process_evidence
 from wire import MAX_REQUEST, decode, encode
 from worker import Endpoint, bootstrap
@@ -31,7 +31,8 @@ from kestrel_sovereign._async_ownership import (
 from kestrel_sovereign.execution_custody import execution_terminal_error
 from kestrel_sovereign.visual_computer.worker_broker import require_peer
 from kestrel_sovereign.visual_computer.worker_profile import (
-    BROWSER_CLOSE_SECONDS, BROWSER_RETIRE_SECONDS, DRIVER, IPC, PRIVATE, TOKEN,
+    BROWSER_CLOSE_SECONDS, BROWSER_RETIRE_SECONDS, BROWSER_STARTUP_WATCHDOG_SECONDS,
+    CHROMIUM_ADMISSION_SECONDS, DRIVER, IPC, PLAYWRIGHT_STARTUP_SECONDS, PRIVATE, TOKEN,
 )
 from kestrel_sovereign.visual_computer.worker_stream import join_original_writer_close as _join_original_writer_close
 from kestrel_sovereign.visual_computer.worker_publication import publish_record
@@ -178,6 +179,8 @@ async def original_playwright():
     admission. It does not replace its parser, object factory or driver. No
     Chromium Process.wait receipt is invented; kernel/cgroup proof is separate.
     """
+    loop = asyncio.get_running_loop()
+    startup_deadline = loop.time() + PLAYWRIGHT_STARTUP_SECONDS
     from importlib.metadata import version
     from playwright._impl._connection import Connection
     from playwright._impl._object_factory import create_remote_object
@@ -185,7 +188,6 @@ async def original_playwright():
     from playwright.async_api._generated import Playwright as AsyncPlaywright
     if version("playwright") != "1.63.0":
         raise RuntimeError("pinned_playwright_ownership_program_required")
-    loop = asyncio.get_running_loop()
     class OriginalTransport(PipeTransport):
         def __init__(self):
             super().__init__(loop)
@@ -207,7 +209,7 @@ async def original_playwright():
         create_owned_task(connection.run(), admission=pump, retirement_resource=connection,
                           retain_originals=True, name="original-playwright-pump")
         async def ready():
-            async with asyncio.timeout(20):
+            async with asyncio.timeout_at(startup_deadline):
                 done, _ = await asyncio.wait((transport.on_error_future, connection.playwright_future),
                                             return_when=asyncio.FIRST_COMPLETED)
                 if not connection.playwright_future.done():
@@ -305,10 +307,15 @@ async def _main(lifecycle):
     shared = Path(IPC)
     for name, value in (("incarnation", incarnation), ("profile", settings["profile_sha256"])):
         publish_record(shared/name, value.encode("ascii"), mode=0o640)
+    if lifecycle.requested:
+        return
+    # Authenticated initialization begins a fresh, bounded startup phase.
+    # The pre-initialization watchdog still stops an abandoned container.
+    signal.alarm(BROWSER_STARTUP_WATCHDOG_SECONDS)
     async with original_playwright() as playwright:
         browser, failure = None, None
         try:
-            async with asyncio.timeout(20) as startup:
+            async with asyncio.timeout(CHROMIUM_ADMISSION_SECONDS) as startup:
                 async def launch_original():
                     nonlocal browser
                     browser = await playwright.chromium.launch(headless=True, chromium_sandbox=True, channel="chromium")
@@ -324,7 +331,9 @@ async def _main(lifecycle):
                 context = await browser.new_context(viewport={"width": 800, "height": 600}, accept_downloads=False, service_workers="block")
                 page = await context.new_page()
                 controller = BrowserController(page, settings["request"], driver_id=DRIVER,
-                                               workspace_enabled=False, network_enabled=False)
+                                               workspace_enabled=True, network_enabled=False)
+                from workspace import WorkspaceTransport
+                controller.workspace = WorkspaceTransport(controller, directory / "workspace-transfer")
                 if retirement.is_set():
                     controller._fence_retirement()
                 async def deny_socket(connection):
@@ -361,7 +370,7 @@ if __name__ == "__main__":
         if sys.argv[1:] == ["--initialize"]:
             sys.stdout.buffer.write(initialize(sys.stdin.buffer.read(MAX_REQUEST+1)))
         elif not sys.argv[1:]:
-            signal.alarm(45)
+            signal.alarm(BROWSER_STARTUP_WATCHDOG_SECONDS)
             asyncio.run(main(_process_lifetime))
         else:
             raise Refused("fixed_browser_role_required")
