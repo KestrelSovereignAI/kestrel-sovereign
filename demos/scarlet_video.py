@@ -24,6 +24,13 @@ def _identifier(value: object) -> str:
     return value
 
 
+def validate_revision(project_id: str, version_id: str) -> None:
+    """Validate a stage target before claiming an attempt or sending any request."""
+    _identifier(project_id)
+    if _identifier(version_id) == "head":
+        raise ScarletVideoError("Use the saved Scarlet version ID to export a cut.")
+
+
 def _object(response: httpx.Response, key: str) -> dict:
     _require_success(response)
     try:
@@ -49,9 +56,7 @@ class RenderTicket:
     owner: str | None = None
 
     def __post_init__(self) -> None:
-        _identifier(self.project_id)
-        if _identifier(self.version_id) == "head":
-            raise ScarletVideoError("Use the saved Scarlet version ID to export a cut.")
+        validate_revision(self.project_id, self.version_id)
         _identifier(self.render_id)
         if self.owner is not None:
             message = "A retained export requires a canonical owner UUID."
@@ -130,15 +135,14 @@ class ScarletVideo:
     async def request_export(
         self, project_id: str, version_id: str, *, owner: UUID | None = None
     ) -> RenderTicket:
-        if _identifier(version_id) == "head":
-            raise ScarletVideoError("Use the saved Scarlet version ID to export a cut.")
+        validate_revision(project_id, version_id)
         if owner is not None and not isinstance(owner, UUID):
             raise ScarletVideoError("A retained export requires a canonical owner UUID.")
         request: dict[str, object] = {"kind": "export", "quality": "delivery", "version": version_id}
         if owner is not None:
             request["owner"] = str(owner)
             request["export"] = {"name": f"{owner}.mp4", "ticket": 1}
-        response = await self._client.post(f"/api/projects/{_identifier(project_id)}/renders", json=request)
+        response = await self._client.post(f"/api/projects/{project_id}/renders", json=request)
         render = _object(response, "render")
         ticket = RenderTicket(project_id, version_id, _identifier(render.get("id")), str(owner) if owner else None)
         ticket.check(render)

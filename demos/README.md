@@ -194,8 +194,8 @@ and must persist the decision and selected revision before advancing.
 The [design note](../docs/design/AGENT_VIDEO_PRODUCTION.md) distinguishes
 the experimental export stage from the planned editing workflow. For the
 live integration test, use a private checkout with Core test dependencies,
-Workflows with external job links, and the MCP feature with local stdio
-profiles. Set `SCARLET_ENGINE` to the installed engine executable and
+Workflows with external job links, and [the draft MCP implementation](https://github.com/KestrelSovereignAI/kestrel-feature-mcp/pull/86)
+with local stdio profiles. Verify the checkout provides `kestrel_feature_mcp.local`. Set `SCARLET_ENGINE` to the installed engine executable and
 `SCARLET_TEST_CLIP` to an isolated 1920 by 1080, 30 fps demonstration MP4
 at least seven seconds long. Put a visible action between seconds 3 and 7.
 Use a fresh private temporary directory outside git with FFprobe on PATH.

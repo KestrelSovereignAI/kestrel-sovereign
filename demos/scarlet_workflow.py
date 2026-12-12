@@ -8,8 +8,12 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from kestrel_sdk.operator import ExternalEngineJobLink, RunAttempt, RunStage, RunState
 
-from .scarlet_video import RenderTicket, ScarletVideo, ScarletVideoError
-
+from .scarlet_video import (
+    RenderTicket,
+    ScarletVideo,
+    ScarletVideoError,
+    validate_revision,
+)
 
 SCARLET_ENGINE = "scarlet"
 SCARLET_EXPORT = "video.export"
@@ -64,6 +68,7 @@ def recover_render(
 
 def export_stage(run_id: str, project_id: str, version_id: str) -> RunStage:
     """Project an export stage for an exact Scarlet project and saved version."""
+    validate_revision(project_id, version_id)
     selection = sha256(f"{project_id}\0{version_id}".encode()).hexdigest()
     return RunStage(run_id, f"scarlet-export-{selection}", SCARLET_EXPORT)
 

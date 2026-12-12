@@ -60,7 +60,8 @@ original narrated scene layout and produced the review frames.
 
 ## Boundary
 
-The local stdio support in `kestrel-feature-mcp` supervises an approved
+The [draft MCP change](https://github.com/KestrelSovereignAI/kestrel-feature-mcp/pull/86)
+for local stdio supervises an approved
 executable and mounts its allowed tools through the existing dynamic tool
 registry. The host profile specifies the command, working directory, and
 environment. The editor's own permissions and the deployment's process

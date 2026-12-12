@@ -7,7 +7,12 @@ from hashlib import file_digest
 from pathlib import Path
 from typing import Protocol
 
-from demos.scarlet_video import ExportedClip, ScarletVideoError, _identifier
+from demos.scarlet_video import (
+    ExportedClip,
+    ScarletVideoError,
+    _identifier,
+    validate_revision,
+)
 
 
 class EditorTools(Protocol):
@@ -40,12 +45,11 @@ class Scene:
     based_on: str | None = None
 
     def __post_init__(self) -> None:
-        for value in (self.project, self.media, self.clip, self.version):
+        validate_revision(self.project, self.version)
+        for value in (self.media, self.clip):
             _identifier(value)
         if self.based_on is not None and _identifier(self.based_on) in {"head", self.version}:
             raise ScarletVideoError("A change needs a distinct saved parent version.")
-        if self.version == "head":
-            raise ScarletVideoError("The scene requires a saved version.")
 
 
 async def _read(call: EditorTools, name: str, **kwargs: object) -> dict:

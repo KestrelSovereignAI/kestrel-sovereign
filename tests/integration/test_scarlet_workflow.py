@@ -86,6 +86,11 @@ async def test_scarlet_render_is_recoverable_in_original_workflow_attempt(tmp_pa
         service = WorkflowsRunService(backend)
         lease = await _launch_export(service, context, stage)
         lifecycle = service.lifecycle
+        for project, version in (("prj_story", "head"), ("../other", "saved")):
+            with pytest.raises(ScarletVideoError):
+                await start_or_recover_render(service, lease, context, None,
+                                              project_id=project, version_id=version)
+        assert not await lifecycle.list_attempts(lease, stage.stage_id)
         await lifecycle.create_attempt(lease, attempt)
         await lifecycle.transition_stage(lease, attempt.stage_id, RunState.RUNNING)
         with pytest.raises(ScarletVideoError, match="Reconcile"):
