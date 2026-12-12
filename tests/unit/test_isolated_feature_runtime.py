@@ -24376,3 +24376,164 @@ async def test_fenced_recovery_cancellation_does_not_restore_proven_stopped_faca
                 await recovery
         if not feature._stopping:
             await feature.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["direct", "endpoint"])
+async def test_repeated_restart_start_failures_allow_terminal_config_repair(
+    monkeypatch, tmp_path, entry,
+):
+    """A bad current credential cannot strand both config entry points forever."""
+    from tests.utils.async_waits import wait_until
+
+    rotating = asyncio.Event()
+    starts = []
+
+    class RefusingClient(FakeIsolatedClient):
+        async def start(self):
+            starts.append(dict(self.kwargs.get("config") or {}))
+            if rotating.is_set() and not self.kwargs.get("config", {}).get("fresh"):
+                raise isolated_runtime.ProtocolError("old config refused")
+            await super().start()
+
+        async def health(self):
+            return not rotating.is_set()
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=RefusingClient)
+    real_sleep = asyncio.sleep
+
+    async def immediate_sleep(_delay):
+        await real_sleep(0)
+
+    try:
+        await feature.initialize()
+        monkeypatch.setattr(isolated_runtime.asyncio, "sleep", immediate_sleep)
+        rotating.set()
+        await wait_until(lambda: feature._terminal_lifecycle_latched and feature._client is None,
+                         timeout=5, message="Failed starts did not enter repairable terminal state")
+        assert len(starts) == isolated_runtime._SUPERVISOR_START_FAILURE_LIMIT + 1
+        if entry == "endpoint":
+            async with feature.config_transition_ingress_fence():
+                await feature.set_config({"fresh": True})
+        else:
+            await feature.set_config({"fresh": True})
+        assert await feature.get_config() == {"fresh": True}
+        await feature.initialize()
+        assert feature._client is not None
+        assert feature._client.kwargs["config"] == {"fresh": True}
+        assert not feature._traffic_gate.closed
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_explicit_reload_retires_previous_deferred_callback_before_connect(
+    monkeypatch, tmp_path,
+):
+    """A failed inventory's held callback cannot occupy the new child's slot."""
+    from tests.utils.async_waits import wait_until
+
+    class ChannelFeature(FakeChannelFeature):
+        async def handle_inbound(self, message):
+            return SimpleNamespace(durably_admitted=True)
+
+    class AckClient(TelegramChannelClient):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.host_ingress_capabilities = HostIngressCapabilities(
+                names=("telegram-polling-ack", "telegram-polling-nack")
+            )
+
+    agent = Mock(did=_TEST_AGENT_DID, features={"ChannelFeature": ChannelFeature()})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=AckClient)
+    try:
+        await feature.initialize()
+        old = feature._client
+        await feature._close_traffic_gate()
+        await old.event_handler(_acknowledged_telegram_event("telegram:v2:bot:42:update:reload"))
+        await wait_until(
+            lambda: bool(feature._deferred_acknowledged_event_tasks),
+            timeout=1, message="Old callback was not held by the closed gate",
+        )
+        connect = feature._connect_client
+
+        async def connect_without_stale_callback(*args, **kwargs):
+            assert not feature._deferred_acknowledged_event_tasks
+            return await connect(*args, **kwargs)
+
+        monkeypatch.setattr(feature, "_connect_client", connect_without_stale_callback)
+        await feature.reload()
+        assert feature._client is not old
+        assert old.stopped
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_held_ingress_retirement_replays_caller_cancellation(monkeypatch, tmp_path):
+    """Joining an old callback must not erase a supervisor cancellation."""
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_callback():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            entered.set()
+            await release.wait()
+            raise
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=FakeIsolatedClient)
+    task = asyncio.create_task(slow_callback())
+    feature._deferred_acknowledged_event_tasks.add(task)
+    retiring = asyncio.create_task(feature._retire_held_ingress_before_restart())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        retiring.cancel("supervisor interrupted")
+        release.set()
+        with pytest.raises(asyncio.CancelledError) as cancelled:
+            await retiring
+        assert cancelled.value.args == ("supervisor interrupted",)
+        assert task.done()
+    finally:
+        release.set()
+        if not retiring.done():
+            retiring.cancel()
+        await asyncio.gather(retiring, task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_explicit_null_restart_inventory_is_not_read_twice(monkeypatch, tmp_path):
+    """A bounded null reply must not trigger an unbounded second RPC."""
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=FakeIsolatedClient)
+    try:
+        await feature.initialize()
+        client = feature._client
+        calls = 0
+
+        async def unexpected_read():
+            nonlocal calls
+            calls += 1
+            return await FakeIsolatedClient.list_tools(client)
+
+        monkeypatch.setattr(client, "list_tools", unexpected_read)
+        with pytest.raises(isolated_runtime.ProtocolError, match="null tool inventory"):
+            await feature._read_client_tool_inventory(client, advertised=None)
+        assert calls == 0
+    finally:
+        await feature.shutdown()

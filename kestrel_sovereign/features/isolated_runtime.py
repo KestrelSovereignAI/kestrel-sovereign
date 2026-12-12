@@ -664,6 +664,7 @@ _HOSTED_TELEGRAM_INGRESS_OWNER_CAPABILITY = "telegram-hosted-ingress-owner-v1"
 # worker owns one other item; the SDK notification reader naturally applies
 # backpressure to the producer before a third item can allocate host memory.
 _MAX_PENDING_NON_CURSOR_INGRESS_EVENTS = 1
+_INVENTORY_UNSET = object()
 # This value is set only around a host-validated Telegram polling callback.
 # It is task-local rather than part of the child's JSON payload so an isolated
 # service cannot promote an arbitrary notification into the cursor-owning
@@ -759,6 +760,9 @@ _FACADE_LIFECYCLE_CANCELLATION_GRACE = 1.0
 # This intentionally shares the lifecycle-operation grace: both awaitables can
 # retain an SDK facade and must never be detached when they suppress cancel.
 _HEALTH_PROBE_CANCELLATION_GRACE = _FACADE_LIFECYCLE_CANCELLATION_GRACE
+# A persistently unstartable child must enter the existing repairable terminal
+# state instead of holding both config entry points behind recovery forever.
+_SUPERVISOR_START_FAILURE_LIMIT = 3
 # A stop result proves only that the facade has completed its process-retirement
 # contract.  It cannot prove that a legacy facade also completed every RPC it
 # admitted before reporting success.  Keep that second, host-side boundary
@@ -9252,10 +9256,14 @@ class ProxyFeature(Feature):
             self._tools = previous
             raise
 
-    async def _read_client_tool_inventory(self, client, *, advertised=None) -> List[AgentTool]:
-        if advertised is None:
+    async def _read_client_tool_inventory(
+        self, client, *, advertised=_INVENTORY_UNSET,
+    ) -> List[AgentTool]:
+        if advertised is _INVENTORY_UNSET:
             advertised = await _maybe_await(client.list_tools())
         self._assert_child_start_allowed()
+        if advertised is None:
+            raise ProtocolError("isolated feature returned null tool inventory")
         return [IsolatedFeatureTool(self, metadata) for metadata in advertised]
 
     async def _refresh_published_client_inventory(self) -> None:
@@ -10099,6 +10107,7 @@ class ProxyFeature(Feature):
                 if not previous_stop_completed:
                     self._client = previous_client
                 raise
+        await self._retire_held_ingress_before_restart()
         await self._connect_client(
             config,
             register_channel_bridge=register_channel_bridge,
@@ -16084,6 +16093,7 @@ class ProxyFeature(Feature):
         terminal_unwind = False
         try:
             backoff = 1.0
+            consecutive_start_failures = 0
             while not self._stopping:
                 await asyncio.sleep(backoff)
                 require_execution_work(self.agent)
@@ -16272,6 +16282,8 @@ class ProxyFeature(Feature):
                             break
                         await self._retire_held_ingress_before_restart()
                         inventory_pending = False
+                        start_attempted = False
+                        start_completed = False
 
                         try:
                             launch = self._client_catalog_environment
@@ -16290,6 +16302,7 @@ class ProxyFeature(Feature):
                             started = asyncio.get_running_loop().time()
                             self._child_generation += 1
                             self._restart_inventory_child_generation = self._child_generation
+                            start_attempted = True
                             await _await_owned_facade_lifecycle_operation(
                                 client.start(),
                                 name=f"isolated-supervisor-start:{self.name}",
@@ -16300,6 +16313,8 @@ class ProxyFeature(Feature):
                                     task, client
                                 ),
                             )
+                            start_completed = True
+                            consecutive_start_failures = 0
                             inventory_pending = True
                             inventory_unsettled = False
 
@@ -16369,6 +16384,17 @@ class ProxyFeature(Feature):
                                 "Isolated feature %s restart failed", self.name
                             )
                             self._restart_inventory_child_generation = None
+                            if start_attempted and not start_completed:
+                                consecutive_start_failures += 1
+                                if consecutive_start_failures >= _SUPERVISOR_START_FAILURE_LIMIT:
+                                    logger.error(
+                                        "Isolated feature %s stopped after %d failed starts; "
+                                        "correct its config and reinitialize",
+                                        self.name, consecutive_start_failures,
+                                    )
+                                    terminal_unwind = True
+                                    self._latch_terminal_lifecycle()
+                                    break
                             if inventory_pending:
                                 if not isinstance(error, (OSError, EOFError)):
                                     terminal_unwind = True
@@ -17203,10 +17229,13 @@ class ProxyFeature(Feature):
             entry.worker for entry in entries if entry.worker is not None
         )
         pending = (*self._deferred_acknowledged_event_tasks, *workers)
+        withdrawal = None
         for task in pending:
             task.cancel()
         for task in pending:
-            await await_owned_task(task)
+            outcome = await await_owned_task(task, withdrawal)
+            if withdrawal is None:
+                withdrawal = outcome.cancellation
             self._retain_event_ingress_task_control(task)
             self._deferred_acknowledged_event_tasks.discard(task)
             self._event_ingress_tasks.discard(task)
@@ -17217,6 +17246,8 @@ class ProxyFeature(Feature):
         for entry in entries:
             entry.accepting = False
             entry.retired.set()
+        if withdrawal is not None:
+            raise withdrawal
 
     def _defer_current_acknowledged_event(
         self, event: Any, source_client: Any, source_generation: int,
