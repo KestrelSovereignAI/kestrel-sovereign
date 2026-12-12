@@ -179,7 +179,9 @@ def _callable_binding(execute, tool, *, stable):
     stable = stable or (receiver is not None and receiver is not tool and receiver is not wrapper_class)
     freeze = partial(_freeze_binding, retain_containers=True, wrapper=None if stable else tool)
     if isinstance(function, FunctionType):
-        fields = freeze(_wrapper_method_fields(function, wrapper_class.__mro__))
+        fields = freeze(_wrapper_method_fields(
+            function, wrapper_class.__mro__, include_execution_state=not stable,
+        ))
         implementation = (_BindingReference(function), fields) if stable else fields
     else:
         implementation = _BindingReference(function)
@@ -300,9 +302,12 @@ def _freeze_binding(value, ancestors=frozenset(), *, retain_containers=False, wr
 
 
 _EMPTY_CLOSURE_CELL = object()
+_NONEXECUTABLE_CAPTURE = object()
 
 
-def _wrapper_method_fields(method, wrapper_classes, ancestors=frozenset()):
+def _wrapper_method_fields(
+    method, wrapper_classes, ancestors=frozenset(), *, include_execution_state=True,
+):
     """Retain wrapper code through decorators and normalize its own class cell."""
     captures = []
     seen = ancestors | {method}
@@ -315,7 +320,18 @@ def _wrapper_method_fields(method, wrapper_classes, ancestors=frozenset()):
         if name == '__class__' and any(value is cls for cls in wrapper_classes):
             value = (type, value.__module__, value.__qualname__)
         elif value is wrapped and isinstance(value, FunctionType) and value not in seen:
-            value = _wrapper_method_fields(value, wrapper_classes, seen)
+            value = _wrapper_method_fields(
+                value, wrapper_classes, seen,
+                include_execution_state=include_execution_state,
+            )
+        elif (not include_execution_state and not callable(value)
+              and not _executable_binding_entries(
+                  _freeze_binding(value, retain_containers=True)
+              )):
+            # A concrete tool can advance a captured cursor between calls.
+            # Its executable delegates still retain identity and nested
+            # callable entries through the enclosing frozen binding.
+            value = _NONEXECUTABLE_CAPTURE
         captures.append(value)
     return method.__code__, tuple(captures), method.__defaults__, method.__kwdefaults__
 
@@ -341,7 +357,9 @@ def _wrapper_bindings(tool, *, include_execution_state=True):
 
     def method_binding(method, cls, name):
         if isinstance(method, FunctionType) and method.__qualname__ == f"{cls.__qualname__}.{name}":
-            return freeze(_wrapper_method_fields(method, (cls,)))
+            return freeze(_wrapper_method_fields(
+                method, (cls,), include_execution_state=include_execution_state,
+            ))
         return freeze(method)
 
     for depth, cls in enumerate(type(tool).__mro__):

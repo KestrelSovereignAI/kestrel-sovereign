@@ -564,6 +564,36 @@ def test_wrapper_method_binding_handles_empty_closure_cell():
     assert tool_registry._wrapper_method_fields(execute, ()) != selected
 
 
+async def test_concrete_closure_binding_ignores_cursor_but_retains_delegate():
+    """A tool can advance its own state without blessing a new callable."""
+    from kestrel_sovereign.agent import tool_registry
+
+    cursor = 0
+
+    def original(page):
+        return page
+
+    def replacement(page):
+        return page
+
+    delegate = original
+
+    def execute():
+        return delegate(cursor)
+
+    selected = tool_registry._wrapper_method_fields(
+        execute, (), include_execution_state=False,
+    )
+    cursor = 1
+    assert tool_registry._wrapper_method_fields(
+        execute, (), include_execution_state=False,
+    ) == selected
+    delegate = replacement
+    assert tool_registry._wrapper_method_fields(
+        execute, (), include_execution_state=False,
+    ) != selected
+
+
 def test_mounted_tool_rejects_changed_callable_delegate():
     """A direct mount cannot replace the work it delegates after approval."""
     from types import SimpleNamespace
