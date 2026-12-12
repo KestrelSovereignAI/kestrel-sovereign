@@ -4,6 +4,7 @@
  */
 
 import API from './api.js';
+import { renderConstitution } from './constitution-document.mjs';
 import { state, Toast, Modal, truncate, escapeHtml, truncateId, showError } from './ui.js';
 
 // ============================================================================
@@ -31,8 +32,7 @@ export async function loadConstitution() {
         document.getElementById('constitution-hash').title = data.hash || '';
 
         if (data.text) {
-            const html = typeof marked !== 'undefined' ? marked.parse(data.text) : data.text.replace(/\n/g, '<br>');
-            document.getElementById('constitution-content').innerHTML = html;
+            renderConstitution(document.getElementById('constitution-content'), data.text, window.SharedMarkdown);
         } else {
             document.getElementById('constitution-content').innerHTML = '<p style="color: var(--text-secondary);">Constitution text not available.</p>';
         }
