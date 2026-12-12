@@ -87,6 +87,7 @@ from .adapter import LLMAdapter, LLMResponse, ThinkingDelta, ToolCall
 from .call_progress import report_call_progress
 from .cancellation import CancelToken, await_or_cancelled, raise_if_cancelled
 from .codex_app_server import (
+    _CODEX_INFERENCE_FEATURE_ALLOWLIST,
     CodexAppServerClient,
     CodexAppServerError,
     CodexAppServerFrameTooLarge,
@@ -160,7 +161,11 @@ def _unverified_feature_denials(
 ) -> list[str]:
     """Verify the effective config, including Codex 0.177's structured flag."""
     unverified = []
-    for name in required:
+    # The CLI inventory omits legacy aliases. In 0.177.1, for example,
+    # connectors=true can enable apps even with apps=false. Check both
+    # required denials and every effective non-inference key.
+    candidates = set(required) | (features.keys() - _CODEX_INFERENCE_FEATURE_ALLOWLIST.keys())
+    for name in candidates:
         value = features.get(name)
         if value is False:
             continue
