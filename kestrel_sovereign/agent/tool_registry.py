@@ -198,7 +198,35 @@ class _ContainerBinding:
 
     def __eq__(self, other):
         return (isinstance(other, _ContainerBinding)
-                and (self.value is other.value or self.snapshot == other.snapshot))
+                and (self.snapshot == other.snapshot if self.value is not other.value
+                     else _executable_binding_entries(self.snapshot)
+                     == _executable_binding_entries(other.snapshot)))
+
+
+def _executable_binding_entries(value, path=()):
+    """Select callable leaves from a retained mutable wrapper container."""
+    if isinstance(value, _BindingReference):
+        return {path: value} if callable(value.value) else {}
+    if isinstance(value, _ContainerBinding):
+        return _executable_binding_entries(value.snapshot, path)
+    if type(value) is dict:
+        return {
+            entry_path: binding
+            for key, item in value.items()
+            for entry_path, binding in _executable_binding_entries(item, (*path, key)).items()
+        }
+    if type(value) is tuple:
+        if len(value) == 2 and value[0] in (dict, list, tuple):
+            return _executable_binding_entries(value[1], path)
+        if value and value[0] is MethodType:
+            return {path: value}
+    if type(value) in (tuple, list):
+        return {
+            entry_path: binding
+            for index, item in enumerate(value)
+            for entry_path, binding in _executable_binding_entries(item, (*path, index)).items()
+        }
+    return {}
 
 
 _WRAPPER_SELF = object()

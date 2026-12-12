@@ -760,9 +760,9 @@ _FACADE_LIFECYCLE_CANCELLATION_GRACE = 1.0
 # This intentionally shares the lifecycle-operation grace: both awaitables can
 # retain an SDK facade and must never be detached when they suppress cancel.
 _HEALTH_PROBE_CANCELLATION_GRACE = _FACADE_LIFECYCLE_CANCELLATION_GRACE
-# A persistently unstartable child must enter the existing repairable terminal
-# state instead of holding both config entry points behind recovery forever.
-_SUPERVISOR_START_FAILURE_LIMIT = 3
+# A persistently unstartable or uninventoried child must enter the existing
+# repairable terminal state instead of blocking both config entry points.
+_SUPERVISOR_RESTART_FAILURE_LIMIT = 3
 # A stop result proves only that the facade has completed its process-retirement
 # contract.  It cannot prove that a legacy facade also completed every RPC it
 # admitted before reporting success.  Keep that second, host-side boundary
@@ -13462,25 +13462,47 @@ class ProxyFeature(Feature):
 
     @_detached_host_ingress_control()
     async def call_isolated_tool(self, name: str, args: Dict[str, Any], *,
-                                 selected_tool: IsolatedFeatureTool | None = None) -> Dict[str, Any]:
+                                 selected_tool: IsolatedFeatureTool | None = None,
+                                 selected_adapter: "ProxyChannelAdapter" | None = None) -> Dict[str, Any]:
         from kestrel_sovereign.execution_custody import bind_execution_runtime
         from kestrel_sovereign.features.hosted_telegram_dispatch import (
             is_hosted_send, start_dispatch, wait_dispatch,
         )
         from kestrel_sovereign.tools.effect_journal import capture_tool_registration_validator
 
-        validate_registration = (capture_tool_registration_validator(self.agent, selected_tool)
-                                 if selected_tool is not None else None)
         if isinstance(name, str):
             # Flatten accepted string subclasses with the base operation,
             # not an overridable __str__/__eq__ that could hide the actual
             # JSON tool name from the hosted dispatch authority boundary.
             name = str.__str__(name)
+        tool_registration = (capture_tool_registration_validator(self.agent, selected_tool)
+                             if selected_tool is not None else None)
+        if selected_adapter is not None:
+            selected_name = name
+
+            def validate_registration(
+                proxy=self,
+                adapter=selected_adapter,
+                requested_name=selected_name,
+                selected_tool_registration=tool_registration,
+            ) -> None:
+                if selected_tool_registration is not None:
+                    selected_tool_registration()
+                current = proxy._channel_adapter
+                if (current is None
+                        or adapter._send_tool != requested_name
+                        or current._child_generation != adapter._child_generation
+                        or current._channel_type != adapter._channel_type
+                        or current._send_tool != adapter._send_tool
+                        or current.config != adapter.config):
+                    raise ResourceConflict("Original channel bridge changed before dispatch")
+        else:
+            validate_registration = tool_registration
         if is_hosted_send(self, name):
             with ExitStack() as runtime_stack:
                 owner = start_dispatch(self, name, args, runtime_stack=runtime_stack,
                     selected_tool=selected_tool, validate_registration=validate_registration)
-                self = name = args = runtime_stack = selected_tool = validate_registration = None
+                self = name = args = runtime_stack = selected_tool = selected_adapter = validate_registration = None
                 outcome, cancellation = await wait_dispatch(owner)
                 scheduled = owner[1].scheduled_tool
                 owner = None
@@ -16093,7 +16115,7 @@ class ProxyFeature(Feature):
         terminal_unwind = False
         try:
             backoff = 1.0
-            consecutive_start_failures = 0
+            consecutive_restart_failures = 0
             while not self._stopping:
                 await asyncio.sleep(backoff)
                 require_execution_work(self.agent)
@@ -16282,8 +16304,6 @@ class ProxyFeature(Feature):
                             break
                         await self._retire_held_ingress_before_restart()
                         inventory_pending = False
-                        start_attempted = False
-                        start_completed = False
 
                         try:
                             launch = self._client_catalog_environment
@@ -16302,7 +16322,6 @@ class ProxyFeature(Feature):
                             started = asyncio.get_running_loop().time()
                             self._child_generation += 1
                             self._restart_inventory_child_generation = self._child_generation
-                            start_attempted = True
                             await _await_owned_facade_lifecycle_operation(
                                 client.start(),
                                 name=f"isolated-supervisor-start:{self.name}",
@@ -16313,8 +16332,6 @@ class ProxyFeature(Feature):
                                     task, client
                                 ),
                             )
-                            start_completed = True
-                            consecutive_start_failures = 0
                             inventory_pending = True
                             inventory_unsettled = False
 
@@ -16358,6 +16375,7 @@ class ProxyFeature(Feature):
                             self._reload_gen += 1
                             self._schedule_runtime_telemetry(force=True)
                             backoff = 1.0
+                            consecutive_restart_failures = 0
                         except _FacadeLifecycleOperationTimedOut:
                             # A timed-out start can have spawned a child before
                             # its facade stopped responding. It is terminally
@@ -16384,17 +16402,16 @@ class ProxyFeature(Feature):
                                 "Isolated feature %s restart failed", self.name
                             )
                             self._restart_inventory_child_generation = None
-                            if start_attempted and not start_completed:
-                                consecutive_start_failures += 1
-                                if consecutive_start_failures >= _SUPERVISOR_START_FAILURE_LIMIT:
-                                    logger.error(
-                                        "Isolated feature %s stopped after %d failed starts; "
-                                        "correct its config and reinitialize",
-                                        self.name, consecutive_start_failures,
-                                    )
-                                    terminal_unwind = True
-                                    self._latch_terminal_lifecycle()
-                                    break
+                            consecutive_restart_failures += 1
+                            if consecutive_restart_failures >= _SUPERVISOR_RESTART_FAILURE_LIMIT:
+                                logger.error(
+                                    "Isolated feature %s stopped after %d failed restart attempts; "
+                                    "correct its config and reinitialize",
+                                    self.name, consecutive_restart_failures,
+                                )
+                                terminal_unwind = True
+                                self._latch_terminal_lifecycle()
+                                break
                             if inventory_pending:
                                 if not isinstance(error, (OSError, EOFError)):
                                     terminal_unwind = True
@@ -16839,7 +16856,11 @@ class ProxyFeature(Feature):
                     task.add_done_callback(consume)
 
                 try:
-                    queue_entry.events.put_nowait(detached_event)
+                    # Retain the exact host config used when this notification
+                    # entered recovery. A later live apply can keep the same
+                    # child but must not reinterpret old ingress under new
+                    # permissions or routing.
+                    queue_entry.events.put_nowait((detached_event, self._host_config))
                     return
                 except asyncio.QueueFull:
                     if (queue_entry.recovery_ready is not None
@@ -16870,7 +16891,7 @@ class ProxyFeature(Feature):
         """Deliver legacy notifications in source order across finite gate closes."""
 
         while True:
-            detached_event = await queue_entry.events.get()
+            detached_event, source_config = await queue_entry.events.get()
             retire_worker = False
             try:
                 inbound, acknowledgement = self._split_inbound_event_acknowledgement(
@@ -16898,7 +16919,8 @@ class ProxyFeature(Feature):
                         await queue_entry.recovery_ready.wait()
                     async with self._traffic_gate.admit(wait_for_open=False):
                         if (queue_entry.client is not self._client
-                                or queue_entry.generation != self._child_generation):
+                                or queue_entry.generation != self._child_generation
+                                or source_config is not self._host_config):
                             retire_worker = True
                         else:
                             await self._route_inbound(inbound)
@@ -18057,6 +18079,7 @@ class ProxyChannelAdapter(ChannelAdapter):
         super().__init__(config)
         self._proxy = proxy
         self._channel_type = channel_type
+        self._child_generation = proxy._child_generation
         self._send_tool = send_tool
         self._status_tool = status_tool
         # Registered only after the service reports ready; treat as connected
@@ -18085,7 +18108,8 @@ class ProxyChannelAdapter(ChannelAdapter):
     async def send_message(self, to: str, content: str, **kwargs):
         try:
             result = await self._proxy.call_isolated_tool(
-                self._send_tool, {"to": to, "message": content}
+                self._send_tool, {"to": to, "message": content},
+                selected_adapter=self,
             )
             return _delivery_receipt_from_result(self._channel_type, result)
         finally:

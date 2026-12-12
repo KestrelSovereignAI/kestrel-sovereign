@@ -2677,7 +2677,8 @@ class Feature(_SdkFeature):
     def _capture_subagent_catalog_registrations(self, host, tools, *, catalog_ids=None):
         """Capture catalog and lent mount registrations before calling the model."""
         from kestrel_sovereign.agent.tool_registry import (
-            _capture_tool_feature_registration, _feature_catalog_snapshots,
+            _capture_feature_catalog_tool, _capture_tool_feature_registration,
+            _feature_catalog_snapshots,
         )
 
         if not tools:
@@ -2686,6 +2687,13 @@ class Feature(_SdkFeature):
         mounts = {}
         for name, mounted in getattr(host, '_direct_tools', {}).items():
             mounts.setdefault(id(mounted), []).append(name)
+
+        def with_lender_catalog(original, lender_catalog):
+            def require_current():
+                original()
+                lender_catalog()
+            return require_current
+
         registrations = {}
         for tool in tools:
             confirm_selection = catalog_ids is not None and id(tool) not in catalog_ids
@@ -2699,6 +2707,13 @@ class Feature(_SdkFeature):
                     catalog_snapshots=snapshots, confirm_catalog_selection=confirm_selection)
             if registration is None:
                 registration = _capture_tool_feature_registration(host, tool, self)
+                lender = getattr(tool, 'feature', None)
+                if lender is not None and lender is not self and not mounted_names:
+                    lender_catalog = _capture_feature_catalog_tool(
+                        host, lender, tool, None, None, True,
+                    )
+                    if lender_catalog is not None:
+                        registration = with_lender_catalog(registration, lender_catalog)
             registrations[tool.name] = registration
         return registrations
 

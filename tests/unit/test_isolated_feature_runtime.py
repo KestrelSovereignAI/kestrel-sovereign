@@ -24415,7 +24415,7 @@ async def test_repeated_restart_start_failures_allow_terminal_config_repair(
         rotating.set()
         await wait_until(lambda: feature._terminal_lifecycle_latched and feature._client is None,
                          timeout=5, message="Failed starts did not enter repairable terminal state")
-        assert len(starts) == isolated_runtime._SUPERVISOR_START_FAILURE_LIMIT + 1
+        assert len(starts) == isolated_runtime._SUPERVISOR_RESTART_FAILURE_LIMIT + 1
         if entry == "endpoint":
             async with feature.config_transition_ingress_fence():
                 await feature.set_config({"fresh": True})
@@ -24536,4 +24536,171 @@ async def test_explicit_null_restart_inventory_is_not_read_twice(monkeypatch, tm
             await feature._read_client_tool_inventory(client, advertised=None)
         assert calls == 0
     finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_repeated_restart_inventory_failures_allow_terminal_config_repair(
+    monkeypatch, tmp_path,
+):
+    """A running child with no usable inventory cannot strand config repair."""
+    from tests.utils.async_waits import wait_until
+
+    rotating = asyncio.Event()
+    starts = []
+
+    class UninventoriedClient(FakeIsolatedClient):
+        async def start(self):
+            starts.append(dict(self.kwargs.get("config") or {}))
+            await super().start()
+
+        async def health(self):
+            return not rotating.is_set()
+
+        async def list_tools(self):
+            if rotating.is_set() and not self.kwargs.get("config", {}).get("fresh"):
+                raise ConnectionError("inventory unavailable")
+            return await super().list_tools()
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=UninventoriedClient)
+    real_sleep = asyncio.sleep
+
+    async def immediate_sleep(_delay):
+        await real_sleep(0)
+
+    try:
+        await feature.initialize()
+        monkeypatch.setattr(isolated_runtime.asyncio, "sleep", immediate_sleep)
+        rotating.set()
+        await wait_until(
+            lambda: feature._terminal_lifecycle_latched and feature._client is None,
+            timeout=5, message="Failed inventory did not reach repairable terminal state",
+        )
+        assert len(starts) == isolated_runtime._SUPERVISOR_RESTART_FAILURE_LIMIT + 1
+        await feature.set_config({"fresh": True})
+        await feature.initialize()
+        assert feature._client is not None
+        assert feature._client.kwargs["config"] == {"fresh": True}
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", ["changed-send", "new-child"])
+async def test_channel_send_waiting_for_recovery_revalidates_its_bridge(
+    monkeypatch, tmp_path, replacement,
+):
+    """A selected old adapter cannot send its old name to a refreshed child."""
+    from kestrel_sdk.resources import ResourceConflict
+
+    class ChannelFeature(FakeChannelFeature):
+        pass
+
+    class ChangingChannel(FakeIsolatedClient):
+        send_tool = "ping"
+
+        @property
+        def capabilities(self):
+            return {"channel": {"channel_type": "whatsapp", "send_tool": self.send_tool}}
+
+        async def list_tools(self):
+            tools = await super().list_tools()
+            tools.append(dict(tools[0], name="new_send", command_prefix="!new-send"))
+            return tools
+
+    agent = Mock(did=_TEST_AGENT_DID, features={"ChannelFeature": ChannelFeature()})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=ChangingChannel)
+    send = None
+    try:
+        await feature.initialize()
+        client = feature._client
+        old_adapter = feature._channel_adapter
+        await feature._close_traffic_gate()
+        send = asyncio.create_task(old_adapter.send_message("recipient", "hello"))
+        await asyncio.sleep(0)
+        if replacement == "changed-send":
+            client.send_tool = "new_send"
+        else:
+            feature._child_generation += 1
+        tools = await feature._read_client_tool_inventory(client)
+        feature._publish_refreshed_client_inventory(
+            client, tools, None, preserve_registered_channel=True,
+        )
+        assert feature._channel_adapter is not old_adapter
+        await feature._reopen_traffic_gate()
+        with pytest.raises(ResourceConflict, match="channel bridge changed"):
+            await asyncio.wait_for(send, timeout=1)
+        assert client.calls == []
+    finally:
+        if send is not None and not send.done():
+            send.cancel()
+            await asyncio.gather(send, return_exceptions=True)
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_recovery_buffer_drops_event_after_later_live_config_apply(monkeypatch, tmp_path):
+    """A held recovery event cannot cross a subsequent config generation."""
+    from tests.utils.async_waits import wait_until
+
+    class LiveClient(FakeIsolatedClient):
+        supports_config_transition = True
+
+        async def prepare_config_transition(self, _config):
+            return ConfigTransitionResult.applied()
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=LiveClient)
+    ready = asyncio.Event()
+    release = asyncio.Event()
+    delivered = []
+    original_worker = feature._route_non_cursor_inbound_events
+
+    async def delayed_worker(entry):
+        await entry.recovery_ready.wait()
+        ready.set()
+        await release.wait()
+        await original_worker(entry)
+
+    async def record(message):
+        delivered.append((message["id"], dict(feature._host_config)))
+        return SimpleNamespace(durably_admitted=True)
+
+    try:
+        await feature.initialize()
+        feature._route_inbound = record
+        feature._route_non_cursor_inbound_events = delayed_worker
+        await feature._close_traffic_gate()
+        feature._restart_inventory_pending = True
+        feature._restart_inventory_child_generation = feature._child_generation
+        client = feature._client
+        await client.event_handler({
+            "type": "channel.inbound",
+            "payload": {"id": "old-config", "content": "hello"},
+        })
+        feature._restart_inventory_pending = False
+        feature._restart_inventory_child_generation = None
+        await feature._reopen_traffic_gate()
+        await asyncio.wait_for(ready.wait(), timeout=1)
+        await feature.set_config({"scope": "new"})
+        assert feature._client is client
+        release.set()
+        await wait_until(
+            lambda: not feature._non_cursor_event_ingress_queues,
+            timeout=1, message="Held event did not retire",
+        )
+        assert delivered == []
+    finally:
+        release.set()
+        feature._restart_inventory_pending = False
         await feature.shutdown()

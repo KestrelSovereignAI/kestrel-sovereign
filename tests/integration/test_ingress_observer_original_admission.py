@@ -95,6 +95,8 @@ async def test_bounded_ingress_observers_join_without_owning_source(
         _traffic_gate=gate,
         _client=client,
         _child_generation=0,
+        _restart_inventory_child_generation=None,
+        _host_config={},
         _non_cursor_event_ingress_lock=asyncio.Lock(),
         _non_cursor_event_ingress_queues=[entry],
         name="actual-local-ingress-component",
@@ -220,7 +222,9 @@ async def test_bounded_ingress_observers_join_without_owning_source(
         if mode != "join":
             assert queue.get_nowait() is original_event
         else:
-            assert queue.get_nowait() is new_event
+            queued_event, queued_config = queue.get_nowait()
+            assert queued_event is new_event
+            assert queued_config is feature._host_config
         queue.task_done()
     finally:
         # Before-fix runs clean only their exact leaked observers.

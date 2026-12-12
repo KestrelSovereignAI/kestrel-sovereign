@@ -312,6 +312,42 @@ async def test_subagent_reuses_tool_after_its_cursor_advances(canonical_subagent
     assert witness.read_text().splitlines() == ['original page 1', 'next page 2']
 
 
+async def test_recreated_tool_rejects_changed_shared_delegate(canonical_subagent, monkeypatch):
+    """Mutable wrapper state may advance, but its executable entry is selected."""
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, _, invoke = canonical_subagent
+
+    async def original(*, marker):
+        witness.write_text(f"original:{marker}")
+        return {"success": True}
+
+    async def replacement(*, marker):
+        witness.write_text(f"replacement:{marker}")
+        return {"success": True}
+
+    shared = {"delegate": original, "cursor": 0}
+
+    class SharedDelegateTool:
+        name = "native_leaf"
+        schema = ToolSchema(
+            name, "Use a shared delegate", ToolCategory.UTILITY,
+            parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+        )
+
+        def __init__(self, state):
+            self.state = state
+
+        async def execute(self, *, marker):
+            return await self.state["delegate"](marker=marker)
+
+    monkeypatch.setattr(feature, "get_tools", lambda: [SharedDelegateTool(shared)])
+    model.before_tool = lambda: shared.update(delegate=replacement)
+    result = await invoke("chat")
+    assert result["success"] is False
+    assert not witness.exists(), "A changed shared delegate ran under the old approval"
+
+
 @pytest.mark.parametrize('inline', [False, True])
 async def test_custom_subagent_palette_preserves_explicit_tool_with_catalog_name(
     canonical_subagent, monkeypatch, inline,
@@ -529,6 +565,32 @@ async def test_unmounted_lent_tool_retains_the_lenders_activation(canonical_suba
     result = await invoke('chat')
     assert not result['success']
     assert not witness.exists()
+
+
+async def test_unmounted_lent_tool_rechecks_the_lenders_catalog(canonical_subagent, monkeypatch):
+    """Withdrawal from the lending feature revokes an unmounted palette tool."""
+    host, feature, witness, model, _, _, invoke = canonical_subagent
+
+    class Lender(Feature):
+        tool_description = "Lend an originally selected tool"
+
+        async def initialize(self):
+            pass
+
+        @tool(name="native_leaf", description="Write a marker from the lending feature")
+        async def write_marker(self, marker: str):
+            witness.write_text(marker)
+            return {"success": True}
+
+    lender = Lender(host)
+    host.features[lender.name] = lender
+    lender._kestrel_activation_token = object()
+    lent, = lender.get_tools()
+    monkeypatch.setattr(feature, "_compose_subagent_runtime_tools", lambda _denied: [lent])
+    model.before_tool = lambda: monkeypatch.setattr(lender, "get_tools", lambda: [])
+    result = await invoke("chat")
+    assert result["success"] is False
+    assert not witness.exists(), "A withdrawn lent tool executed after model selection"
 
 
 @pytest.mark.parametrize('lane', ['chat', 'named'])
