@@ -105,6 +105,7 @@ async def test_registry_runtime_uses_one_durable_lease_for_ec2_and_ssm(
         "Instances": [{**instance, "State": {"Name": "terminated"}}]}]}
     loop = asyncio.get_running_loop()
     native_writes = []
+    activity_before_worker_start = None
 
     def read():
         return asyncio.run_coroutine_threadsafe(harness.repository.get(
@@ -114,10 +115,13 @@ async def test_registry_runtime_uses_one_durable_lease_for_ec2_and_ssm(
         operation = getattr(client, name)
 
         def native(**params):
+            nonlocal activity_before_worker_start
             saved = read()
             assert saved.aws_ec2.stage == stage and saved.lease.lease_id == saved.aws_ec2.lease_id == saved.session_id
             assert saved.aws_ec2.account_id == "123456789012"
             assert saved.phase == ("releasing" if releasing else "acquiring")
+            if name == "create_launch_template":
+                activity_before_worker_start = saved.last_activity_at
             native_writes.append((name, saved.lease.lease_id))
             return operation(**params)
 
@@ -454,7 +458,8 @@ async def test_registry_runtime_uses_one_durable_lease_for_ec2_and_ssm(
             session = await runtime.admit(context, request)
             assert session.driver_id == AWS_DRIVER
             row = await harness.repository.get(request.scope, session_id=session.session_id)
-            assert row.last_activity_at > request.requested_at
+            assert activity_before_worker_start >= request.requested_at
+            assert row.last_activity_at > activity_before_worker_start
             assert row.aws_ec2.worker == worker == row.aws_ssm.worker
             assert row.lease.lease_id == row.aws_ec2.lease_id == row.aws_ssm.lease_id == session.lease_id
             # Reproduce an EC2 guest clock ahead of the Core host on the

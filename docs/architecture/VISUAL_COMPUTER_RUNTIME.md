@@ -372,8 +372,9 @@ Before the paid trial, qualify the boot disk and verify private authenticated
 control, priority Stop, original input receipts, staged workspace transfer,
 and retirement through the SDK provider and driver. The launch template writes
 the enrollment signer's public key to a root-owned runtime file, starts the
-loopback enrollment socket, and enables the installed SSM agent. Session
-Manager node status confirms management reachability. Browser traffic
+loopback enrollment socket. The appliance starts the installed SSM agent
+after the enrollment socket is active and stops it if the socket goes down.
+Session Manager node status confirms management reachability. Browser traffic
 requires the authenticated driver protocol. Core records template and Fleet
 intents and original identifiers on the same encrypted lease as the SSM
 lanes. An ambiguous create is retained for reconciliation. An attachment

@@ -21,6 +21,28 @@ async def opened(harness, ctx):
 
 
 @pytest.mark.asyncio
+async def test_local_idle_timeout_still_starts_at_admission(harness, monkeypatch):
+    ctx = harness.context()
+    admitted_at = datetime.now(UTC)
+    current_time = admitted_at
+    original_open = harness.adapter.open
+    monkeypatch.setattr(harness.runtime.authority, "clock", lambda: current_time)
+
+    async def open_after_startup(*args):
+        nonlocal current_time
+        session = await original_open(*args)
+        current_time += timedelta(seconds=1)
+        return session
+
+    monkeypatch.setattr(harness.adapter, "open", open_after_startup)
+    with harness.bind(ctx):
+        request = harness.request(ctx, requested_at=admitted_at)
+        session = await harness.runtime.admit(ctx, request)
+    record = await harness.repository.get(request.scope, session_id=session.session_id)
+    assert record.last_activity_at == admitted_at < current_time
+
+
+@pytest.mark.asyncio
 async def test_real_encrypted_custody_and_original_receipt_survive_restart(harness):
     h = harness
     ctx = h.context()

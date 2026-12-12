@@ -540,4 +540,5 @@ exclude = ["kestrel_sovereign/model_discovery_cache.json"]
 "docker/visual-browser/kestrel-appliance-docker.service" = "docker/visual-browser/kestrel-appliance-docker.service"
 "docker/visual-browser/kestrel-ec2-enrollment.socket" = "docker/visual-browser/kestrel-ec2-enrollment.socket"
 "docker/visual-browser/kestrel-ec2-enrollment@.service" = "docker/visual-browser/kestrel-ec2-enrollment@.service"
+"docker/visual-browser/kestrel-ec2-ssm-enrollment.conf" = "docker/visual-browser/kestrel-ec2-ssm-enrollment.conf"
 "docker/visual-browser/seal-ec2-enrollment" = "docker/visual-browser/seal-ec2-enrollment"

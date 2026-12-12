@@ -349,7 +349,9 @@ as root in the build VM. It verifies the payload, pins the local Docker daemon,
 verifies the exact Core package bytes in each loaded ARM64 image, and installs
 the enrollment units and entry point. The enrollment controller runs the
 approved broker image's installed Core package. The installer selects the EC2
-datasource and enables SSM Agent for the next boot.
+datasource and enables SSM Agent for the next boot. The appliance starts the
+enrollment listener after cloud configuration writes the launch signer.
+The SSM agent can run only while that listener is active.
 
 Remove build-only credentials and media, clear cloud-init's build metadata
 and reset the machine ID before sealing the disk. Record the resulting
@@ -357,5 +359,5 @@ disk's SHA-256 and bind that digest to the reviewed snapshot and AMI.
 
 On EC2, cloud-init retrieves Core's launch user data through IMDSv2, writes
 the per-launch public signer, and starts the loopback enrollment socket. The
-image starts the SSM agent independently. Cold-boot the sealed disk against
+image starts the SSM agent after the enrollment socket. Cold-boot the sealed disk against
 token-required EC2 metadata to verify the exact startup path before upload.
