@@ -80,7 +80,7 @@ async def test_bounded_ingress_observers_join_without_owning_source(
     original_event, new_event = object(), object()
     queue.put_nowait(original_event)
     client = object()
-    entry = _NonCursorIngressQueue(client=client, events=queue)
+    entry = _NonCursorIngressQueue(client=client, generation=0, events=queue)
 
     async def native_worker():
         await backend.execute("INSERT INTO ingress_worker_effect VALUES (1)")
@@ -94,6 +94,7 @@ async def test_bounded_ingress_observers_join_without_owning_source(
         _terminal_lifecycle_latched=False,
         _traffic_gate=gate,
         _client=client,
+        _child_generation=0,
         _non_cursor_event_ingress_lock=asyncio.Lock(),
         _non_cursor_event_ingress_queues=[entry],
         name="actual-local-ingress-component",

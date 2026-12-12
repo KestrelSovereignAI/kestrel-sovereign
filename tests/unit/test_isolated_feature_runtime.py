@@ -13264,6 +13264,26 @@ async def test_config_ingress_lease_binds_terminal_lifecycle_generation(
 
 
 @pytest.mark.asyncio
+async def test_config_fence_rebinds_its_own_replacement_for_rollback(monkeypatch, tmp_path):
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=FakeIsolatedClient)
+    original = {"enabled": True, "revision": "original"}
+    try:
+        await feature.persist_config(original)
+        await feature.initialize()
+        async with feature.config_transition_ingress_fence():
+            await feature.set_config({"enabled": True, "revision": "candidate"})
+            await feature.set_config(original)
+        assert feature._host_config == original
+        assert await feature.get_config() == original
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_restart_rejects_old_external_ingress_resume_token(monkeypatch, tmp_path):
     class IngressClient(FakeIsolatedClient):
         host_ingress_capabilities = HostIngressCapabilities(
@@ -17370,8 +17390,9 @@ async def test_channel_inbound_acknowledges_exact_source_only_after_host_deliver
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("restarted", [False, True])
 async def test_current_replacement_acknowledged_event_waits_for_reopened_gate(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, restarted,
 ):
     """A replacement poller cannot lose its first update to Core's closed gate."""
 
@@ -17443,9 +17464,18 @@ async def test_current_replacement_acknowledged_event_waits_for_reopened_gate(
         assert delivered == []
         assert not acknowledged.is_set()
 
+        if restarted:
+            feature._child_generation += 1
         await feature._reopen_traffic_gate()
-        await asyncio.wait_for(acknowledged.wait(), timeout=1)
-        assert delivered == [dedupe_key]
+        if restarted:
+            from tests.utils.async_waits import wait_until
+            await wait_until(lambda: not feature._deferred_acknowledged_event_tasks,
+                             timeout=1, message="Stale deferred ingress did not settle")
+            assert delivered == []
+            assert not acknowledged.is_set()
+        else:
+            await asyncio.wait_for(acknowledged.wait(), timeout=1)
+            assert delivered == [dedupe_key]
     finally:
         await feature.shutdown()
 
@@ -22966,6 +22996,7 @@ async def test_health_restart_republishes_a2a_skill_and_command_inventory(
         provider = manager._providers[feature.name]
         assert manager.get_agent_for_skill('ping') == feature.name
         assert manager.get_agent_for_command('!ping') == (feature.name, 'ping')
+        assert '!ping' in agent._cached_features_prompt
         unhealthy.set()
         await wait_until(lambda: feature._health_restart_count == 1 and not feature._traffic_gate.closed,
                          timeout=6, message='Health restart did not publish the new inventory')
@@ -22975,6 +23006,8 @@ async def test_health_restart_republishes_a2a_skill_and_command_inventory(
         assert manager.get_agent_for_skill('fresh_ping') == feature.name
         assert manager.get_agent_for_command('!ping') is None
         assert manager.get_agent_for_command('!fresh') == (feature.name, 'fresh_ping')
+        assert '!fresh' in agent._cached_features_prompt
+        assert '!ping' not in agent._cached_features_prompt
         assert {skill.id for skill in manager.get_provider_skills()[feature.name]} == {'fresh_ping', 'retained'}
         assert set(manager.get_commands()) == {'!fresh', '!retained'}
     finally:
@@ -23021,6 +23054,54 @@ async def test_malformed_replacement_inventory_seals_waiting_calls(monkeypatch, 
             feature.call_isolated_tool("ping", {"message": "queued"}), timeout=1,
         )
         assert result["success"] is False
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_owns_the_exact_restart_future(monkeypatch, tmp_path):
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+    selected = []
+    original_owner = isolated_runtime._await_owned_facade_lifecycle_operation
+
+    class FutureStartClient(FakeIsolatedClient):
+        starts = 0
+
+        def start(self):
+            self.starts += 1
+            self.started = True
+            if self.starts == 2:
+                completed = asyncio.get_running_loop().create_future()
+                completed.set_result(None)
+                return completed
+            return None
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+    async def observe(operation, **kwargs):
+        if kwargs["name"].startswith("isolated-supervisor-start:"):
+            selected.append(operation)
+        return await original_owner(operation, **kwargs)
+
+    monkeypatch.setattr(isolated_runtime, "_await_owned_facade_lifecycle_operation", observe)
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FutureStartClient)
+    try:
+        await feature.initialize()
+        unhealthy.set()
+        await wait_until(lambda: feature._health_restart_count == 1, timeout=5,
+                         message="Future-backed restart did not finish")
+        assert len(selected) == 1
+        assert isinstance(selected[0], asyncio.Future)
     finally:
         await feature.shutdown()
 
