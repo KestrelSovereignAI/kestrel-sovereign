@@ -152,6 +152,10 @@ VALID_TRANSITIONS: dict[int, frozenset[int]] = {
 }
 
 
+class TaskProviderRouteConflict(ValueError):
+    """A candidate provider cannot claim an existing skill or command route."""
+
+
 class TaskManager:
     """
     High-level task lifecycle management.
@@ -571,7 +575,9 @@ class TaskManager:
                 if (route in skill_routes
                         or self._skill_to_agent.get(route, provider_id) != provider_id
                         or self._reserved_skill_routes.get(route, provider_id) != provider_id):
-                    raise ValueError(f"Task skill is already registered: {route}")
+                    raise TaskProviderRouteConflict(
+                        f"Task skill is already registered: {route}"
+                    )
                 skill_routes[route] = provider_id
             owned = AgentSkill()
             owned.CopyFrom(skill)
@@ -583,7 +589,9 @@ class TaskManager:
             if (skill_id not in skill_ids
                     or (existing and existing[0] != provider_id)
                     or self._reserved_command_routes.get(prefix, provider_id) != provider_id):
-                raise ValueError(f"Invalid or occupied task command: {prefix}")
+                raise TaskProviderRouteConflict(
+                    f"Invalid or occupied task command: {prefix}"
+                )
             command_routes[prefix] = (provider_id, skill_id)
         return copied, skill_routes, command_routes
 

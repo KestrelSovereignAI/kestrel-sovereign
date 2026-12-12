@@ -7600,6 +7600,11 @@ class ProxyFeature(Feature):
         # and the next notification reserving that worker's bounded queue.
         self._non_cursor_event_ingress_lock = asyncio.Lock()
         self._deferred_acknowledged_event_tasks: set[asyncio.Task[None]] = set()
+        # A replacement child may publish a pairing status while its inventory
+        # is still being checked. Retain only the latest status until the gate
+        # reopens; a failed replacement must never alter the visible QR.
+        self._pending_recovery_pairing_event: tuple[Any, Any, int] | None = None
+        self._deferred_pairing_event_task: asyncio.Task[None] | None = None
         self._fenced_recovery_failed = False
         self._venv_path: Optional[Path] = None
         self._bin_path: Optional[Path] = None
@@ -9017,6 +9022,9 @@ class ProxyFeature(Feature):
             task.cancel()
         for task in tuple(self._deferred_acknowledged_event_tasks):
             task.cancel()
+        self._pending_recovery_pairing_event = None
+        if self._deferred_pairing_event_task is not None:
+            self._deferred_pairing_event_task.cancel()
         for task in tuple(self._telemetry_emit_tasks):
             task.cancel()
         for task in tuple(self._telemetry_observer_tasks):
@@ -9847,6 +9855,8 @@ class ProxyFeature(Feature):
                 *self._event_ack_tasks,
                 *self._event_ingress_tasks,
                 *self._deferred_acknowledged_event_tasks,
+                *((self._deferred_pairing_event_task,)
+                  if self._deferred_pairing_event_task is not None else ()),
             )
             if task is not current
         )
@@ -10291,6 +10301,8 @@ class ProxyFeature(Feature):
             or any(not task.done() for task in self._event_ack_tasks)
             or any(not task.done() for task in self._event_ingress_tasks)
             or any(not task.done() for task in self._deferred_acknowledged_event_tasks)
+            or (self._deferred_pairing_event_task is not None
+                and not self._deferred_pairing_event_task.done())
             or self._traffic_gate._active
             or self._terminal_traffic_drain_task is not None
         ):
@@ -11200,6 +11212,8 @@ class ProxyFeature(Feature):
                 raise
             except BaseException as transition_error:
                 body_error = transition_error
+                from kestrel_sovereign.a2a.task_manager import TaskProviderRouteConflict
+
                 if is_execution_control_error(transition_error):
                     await self._quarantine_unreconciled_client(
                         lifecycle_lock_held=True, prior_error=transition_error,
@@ -11233,13 +11247,17 @@ class ProxyFeature(Feature):
                     and promotion.committed
                     and not local_authoritative
                 ):
-                    # An await after the durable promotion (for example child
-                    # replacement) failed.  Re-read/reconcile the active
-                    # generation before surfacing it; no pending stage remains.
+                    # A replacement can advertise a conflicting route only
+                    # after it starts. Restore our exact promoted generation
+                    # before rebuilding the old child. A newer replica's
+                    # generation remains authoritative if its CAS won first.
                     await self._run_owned_transition_cleanup(
                         transition,
                         force=True,
                         preserve_cancellation=False,
+                        restore_promoted=isinstance(
+                            transition_error, TaskProviderRouteConflict,
+                        ),
                     )
                 raise
             finally:
@@ -11423,6 +11441,7 @@ class ProxyFeature(Feature):
         *,
         force: bool,
         preserve_cancellation: bool,
+        restore_promoted: bool = False,
     ) -> None:
         """Run owned abort/reconciliation while protecting its durable outcome.
 
@@ -11434,10 +11453,13 @@ class ProxyFeature(Feature):
 
         async def cleanup() -> None:
             try:
-                await self._abort_and_reconcile_uncommitted_transition(
-                    transition,
-                    force=force,
-                )
+                if restore_promoted:
+                    await self._restore_rejected_promoted_config(transition)
+                else:
+                    await self._abort_and_reconcile_uncommitted_transition(
+                        transition,
+                        force=force,
+                    )
             except BaseException as error:  # noqa: BLE001 - cancellation cleanup fences the proxy
                 self._host_config_loaded = False
                 await self._quarantine_unreconciled_client(
@@ -11454,6 +11476,50 @@ class ProxyFeature(Feature):
         await _await_task_until_complete(
             task,
             preserve_cancellation=preserve_cancellation,
+        )
+
+    async def _restore_rejected_promoted_config(
+        self, transition: _ConfigTransition,
+    ) -> None:
+        """CAS-restore only this rejected generation, then rebuild its winner."""
+
+        authoritative_config = transition.active_config
+        if transition.persistent:
+            state = await self._read_config_state(
+                transition.storage, expected_node_id=transition.config_node_id,
+            )
+            ours = (
+                not state.has_pending
+                and state.node_id == transition.config_node_id
+                and (state.properties or {}).get(_CONFIG_GENERATION_KEY)
+                == transition.generation
+                and self._same_host_config(state.config, transition.next_config)
+            )
+            if ours:
+                restored_properties = self._promoted_properties_from_staged(
+                    state.properties,
+                    config=transition.active_config,
+                    generation=uuid4().hex,
+                )
+                write = await self._write_config_state(
+                    transition.storage, state.properties, restored_properties,
+                    expected_node_id=transition.config_node_id,
+                )
+                if not write.committed:
+                    observed = await self._read_config_state(
+                        transition.storage,
+                        expected_node_id=transition.config_node_id,
+                    )
+                    if observed.properties != restored_properties:
+                        if observed.properties == state.properties:
+                            raise RuntimeError(
+                                "Could not restore the rejected isolated feature config"
+                            ) from write.error
+                        authoritative_config = observed.config
+            else:
+                authoritative_config = state.config
+        await self._reconcile_client_to_authoritative_config(
+            authoritative_config, force=True,
         )
 
     async def _handle_config_authority_change(
@@ -16460,6 +16526,9 @@ class ProxyFeature(Feature):
                             )
                             if pre_start_subscription:
                                 await self._register_event_handler(client)
+                            if not self._supervisor_owns_client_restart(client, gen):
+                                break
+                            self._assert_child_start_allowed()
                             # Only an attempted start invalidates proof of the
                             # prior physical stop. Subscription can fail first.
                             self._forget_terminal_stop_completion(client)
@@ -16735,6 +16804,9 @@ class ProxyFeature(Feature):
             # quiesced child event. Hold exactly that one producer update until
             # the gate reopens; never acknowledge an old or unproven source.
             if source_client is self._client and source_generation == self._child_generation:
+                self._defer_current_pairing_event(
+                    event, source_client, source_generation,
+                )
                 self._defer_current_acknowledged_event(
                     event, source_client, source_generation,
                 )
@@ -17417,7 +17489,12 @@ class ProxyFeature(Feature):
         workers = tuple(
             entry.worker for entry in entries if entry.worker is not None
         )
-        pending = (*self._deferred_acknowledged_event_tasks, *workers)
+        pending = (
+            *self._deferred_acknowledged_event_tasks,
+            *((self._deferred_pairing_event_task,)
+              if self._deferred_pairing_event_task is not None else ()),
+            *workers,
+        )
         withdrawal = None
         for task in pending:
             task.cancel()
@@ -17428,6 +17505,7 @@ class ProxyFeature(Feature):
             self._retain_event_ingress_task_control(task)
             self._deferred_acknowledged_event_tasks.discard(task)
             self._event_ingress_tasks.discard(task)
+        self._pending_recovery_pairing_event = None
         self._non_cursor_event_ingress_queues = [
             entry for entry in self._non_cursor_event_ingress_queues
             if all(entry is not retired for retired in entries)
@@ -17437,6 +17515,68 @@ class ProxyFeature(Feature):
             entry.retired.set()
         if withdrawal is not None:
             raise withdrawal
+
+    def _defer_current_pairing_event(
+        self, event: Any, source_client: Any, source_generation: int,
+    ) -> None:
+        """Apply the latest replacement pairing state after inventory succeeds."""
+
+        if self._restart_inventory_child_generation != source_generation:
+            return
+        kind = _meta_get(event, "type") or _meta_get(event, "event") or _meta_get(event, "kind")
+        payload = _meta_get(event, "payload", event)
+        event_name = (
+            _meta_get(payload, "name") or _meta_get(payload, "event")
+            if kind == "feature/event" else kind
+        )
+        if event_name not in {
+            "channel.link_qr", "link_qr", "channel.qr",
+            "channel.link_cleared", "link_cleared",
+        }:
+            return
+        try:
+            detached_event = _snapshot_host_ingress_payload(event)
+        except (ProtocolError, TypeError, ValueError):
+            logger.warning("Dropping malformed pairing update from isolated feature %s", self.name)
+            return
+        self._pending_recovery_pairing_event = (
+            detached_event, source_client, source_generation,
+        )
+        task = self._deferred_pairing_event_task
+        if task is not None and not task.done():
+            return
+
+        async def deliver_after_reopen() -> None:
+            try:
+                async with self._traffic_gate.admit():
+                    while self._pending_recovery_pairing_event is not None:
+                        pending_event, pending_client, pending_generation = (
+                            self._pending_recovery_pairing_event
+                        )
+                        self._pending_recovery_pairing_event = None
+                        if (pending_client is self._client
+                                and pending_generation == self._child_generation):
+                            await self._handle_event_admitted(pending_event)
+            except (_TrafficGateClosedError, _TrafficGateTerminalError):
+                return
+            except asyncio.CancelledError:
+                raise
+            except BaseException as error:  # noqa: BLE001 - detached event owner
+                if is_execution_control_error(error):
+                    raise
+                logger.warning("Deferred pairing update from isolated feature %s failed", self.name)
+
+        task = asyncio.create_task(
+            deliver_after_reopen(), name=f"isolated-deferred-pairing:{self.name}",
+        )
+        self._deferred_pairing_event_task = task
+
+        def consume(completed: asyncio.Task[None]) -> None:
+            self._retain_event_ingress_task_control(completed)
+            if self._deferred_pairing_event_task is completed:
+                self._deferred_pairing_event_task = None
+
+        task.add_done_callback(consume)
 
     def _defer_current_acknowledged_event(
         self, event: Any, source_client: Any, source_generation: int,

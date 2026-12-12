@@ -18692,6 +18692,99 @@ async def test_recovery_subscribes_post_start_for_on_event_facade(monkeypatch, t
 
 
 @pytest.mark.asyncio
+async def test_pre_start_subscription_rechecks_terminal_intent(monkeypatch, tmp_path):
+    """Shutdown can latch while recovery awaits an opted-in registrar."""
+    paused = asyncio.Event()
+    starts_after_latch = []
+
+    class Client(FakeIsolatedClient):
+        supports_pre_start_event_subscription = True
+        starts = 0
+
+        async def health(self):
+            return False
+
+        async def start(self):
+            self.starts += 1
+            starts_after_latch.append(feature._terminal_lifecycle_latched)
+            await super().start()
+
+        async def set_event_handler(self, handler):
+            if self.starts == 1 and feature._restart_inventory_pending:
+                feature._latch_terminal_lifecycle()
+                paused.set()
+            self.event_handler = handler
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=Client)
+    try:
+        await feature.initialize()
+        supervisor = feature._supervision_task
+        await asyncio.wait_for(paused.wait(), timeout=5)
+        await asyncio.wait_for(supervisor, timeout=5)
+        assert starts_after_latch == [False]
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_recovery_inventory_keeps_current_child_pairing_clear(monkeypatch, tmp_path):
+    """A new child's pairing state waits for its inventory to publish."""
+    from tests.utils.async_waits import wait_until
+
+    emitted = asyncio.Event()
+    release_inventory = asyncio.Event()
+
+    class PairingClient(FakeIsolatedClient):
+        starts = 0
+
+        async def health(self):
+            return self.starts > 1
+
+        async def start(self):
+            self.starts += 1
+            await super().start()
+
+        async def list_tools(self):
+            if self.starts == 2:
+                await self.event_handler({
+                    "type": "channel.link_cleared",
+                    "payload": {"channel_type": "whatsapp"},
+                })
+                emitted.set()
+                await release_inventory.wait()
+            return await super().list_tools()
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=PairingClient)
+    try:
+        await feature.initialize()
+        qr = feature._agent_runtime_dir / "channel_link_artifacts" / "whatsapp_link_qr.png"
+        qr.parent.mkdir(parents=True, exist_ok=True)
+        qr.write_bytes(b"old pairing artifact")
+        await asyncio.wait_for(emitted.wait(), timeout=5)
+        assert qr.exists()
+        release_inventory.set()
+        await wait_until(
+            lambda: feature._health_restart_count == 1 and not feature._traffic_gate.closed,
+            timeout=6, message="Replacement inventory did not publish",
+        )
+        await wait_until(
+            lambda: not qr.exists(), timeout=2,
+            message="Current child's pairing clear was lost",
+        )
+    finally:
+        release_inventory.set()
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_sdk_restart_subscribes_to_each_physical_child():
     """The SDK facade must not reattach an old callback to a new child."""
     from kestrel_sdk.isolated_feature import SubprocessIsolatedFeatureClient
@@ -23704,9 +23797,17 @@ async def test_health_restart_republishes_a2a_skill_and_command_inventory(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("during_promotion", [False, True])
-async def test_live_config_rejects_conflicting_a2a_inventory_before_promotion(
-    native_tool_effect_agent, monkeypatch, tmp_path, during_promotion,
+@pytest.mark.parametrize(
+    "transition_action,during_promotion,newer_during_restore",
+    [
+        (action, during, False)
+        for action in ("applied", "restart", "legacy")
+        for during in (False, True)
+    ] + [("restart", False, True)],
+)
+async def test_config_rejects_conflicting_a2a_inventory_without_persisting(
+    native_tool_effect_agent, monkeypatch, tmp_path,
+    during_promotion, transition_action, newer_during_restore,
 ):
     """A conflicting live inventory cannot become the durable config."""
     from kestrel_sdk.native_a2a.types import AgentSkill
@@ -23715,9 +23816,10 @@ async def test_live_config_rejects_conflicting_a2a_inventory_before_promotion(
 
     old_config = {"enabled": True, "prefix": "!ping"}
     next_config = {"enabled": True, "prefix": "!rival"}
+    newer_config = {"enabled": True, "prefix": "!newer"}
 
     class ConfiguredClient(FakeIsolatedClient):
-        supports_config_transition = True
+        supports_config_transition = transition_action != "legacy"
 
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
@@ -23725,7 +23827,11 @@ async def test_live_config_rejects_conflicting_a2a_inventory_before_promotion(
 
         async def prepare_config_transition(self, config):
             self.prefix = config["prefix"]
-            return ConfigTransitionResult.applied()
+            return (
+                ConfigTransitionResult.restart_required()
+                if transition_action == "restart"
+                else ConfigTransitionResult.applied()
+            )
 
         async def list_tools(self):
             tools = await super().list_tools()
@@ -23749,10 +23855,14 @@ async def test_live_config_rejects_conflicting_a2a_inventory_before_promotion(
         await feature.initialize()
         agent._wire_feature_a2a(feature)
         def claim_rival():
+            class RivalHandler:
+                def get_skill_for_command(self, command):
+                    return None
+
             manager.register_provider(
                 "rival",
                 [AgentSkill(id="rival", name="Rival", description="Rival", tags=["test"])],
-                object(), command_prefixes={"!rival": "rival"},
+                RivalHandler(), command_prefixes={"!rival": "rival"},
             )
 
         if during_promotion:
@@ -23766,14 +23876,37 @@ async def test_live_config_rejects_conflicting_a2a_inventory_before_promotion(
         else:
             claim_rival()
 
+        if newer_during_restore:
+            write = feature._write_config_state
+
+            async def newer_replica_wins_rollback(storage, expected, properties, **kwargs):
+                if (expected is not None and properties is not None
+                        and expected.get("config") == next_config
+                        and properties.get("config") == old_config):
+                    node = agent.storage.nodes[_TEST_CONFIG_NODE_ID]
+                    node.properties = {
+                        **node.properties,
+                        "config": newer_config,
+                        isolated_runtime._CONFIG_GENERATION_KEY: "newer-replica",
+                    }
+                return await write(storage, expected, properties, **kwargs)
+
+            monkeypatch.setattr(feature, "_write_config_state", newer_replica_wins_rollback)
+
         with pytest.raises(ValueError, match="Invalid or occupied task command"):
             await feature.set_config(next_config)
 
-        assert await feature.get_config() == old_config
-        assert agent.storage.nodes[_TEST_CONFIG_NODE_ID].properties["config"] == old_config
-        assert manager.get_agent_for_command("!ping") == (feature.name, "ping")
+        authoritative = newer_config if newer_during_restore else old_config
+        assert await feature.get_config() == authoritative
+        assert agent.storage.nodes[_TEST_CONFIG_NODE_ID].properties["config"] == authoritative
+        assert manager.get_agent_for_command("!ping") == (
+            None if newer_during_restore else (feature.name, "ping")
+        )
+        if newer_during_restore:
+            assert manager.get_agent_for_command("!newer") == (feature.name, "ping")
         assert manager.get_agent_for_command("!rival") == (
-            None if during_promotion else ("rival", "rival")
+            None if during_promotion and transition_action == "applied"
+            else ("rival", "rival")
         )
         assert manager._reserved_command_routes == {}
         assert manager._reserved_skill_routes == {}

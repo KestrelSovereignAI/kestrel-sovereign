@@ -196,7 +196,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/a2a/stores/unified/task_store.py** — Unified TaskStore - Backend-Agnostic Task Persistence.
   - `class TaskInputConflictError`; `class TaskInputUnsupportedError`; `class TaskInputTerminalError`; `class TaskAlreadyExistsError`; `class TaskMutationAuthorizationError`; `class TaskCancellationSnapshot`; `class NativeTaskSnapshot`; `def require_native_task_snapshot(candidate, recipient_agent_id)`; `…`
 - **kestrel_sovereign/a2a/task_manager.py** — TaskManager - Task Lifecycle Management for A2A Protocol.
-  - `class TaskCancellationAuthorizationError`; `class NativeCancellationCommitEvidence`; `class OutboundActorScopeError`; `class TaskManager`; `async def create_task_manager(db_path)`
+  - `class TaskCancellationAuthorizationError`; `class NativeCancellationCommitEvidence`; `class OutboundActorScopeError`; `class TaskProviderRouteConflict`; `class TaskManager`; `async def create_task_manager(db_path)`
 - **kestrel_sovereign/a2a/transport_auth.py** — Dedicated authentication lane for automatic local A2A transport.
   - `class A2ATransportKeyError`; `def ensure_a2a_transport_key(environment)`; `def is_a2a_transport_only_process(environment)`; `def is_peer_directory_request(method, path)`
 - **kestrel_sovereign/agent/__init__.py** — Agent module for Kestrel.
