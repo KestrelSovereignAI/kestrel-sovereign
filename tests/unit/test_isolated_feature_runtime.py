@@ -13013,6 +13013,55 @@ async def test_endpoint_ingress_fence_is_reused_by_real_proxy_config_transition(
 
 
 @pytest.mark.asyncio
+async def test_health_recovery_waits_for_active_config_ingress_drain(monkeypatch, tmp_path):
+    """Recovery cannot revoke the bypass needed by a draining live turn."""
+    unhealthy = asyncio.Event()
+    checked = asyncio.Event()
+    draining = asyncio.Event()
+    release_drain = asyncio.Event()
+
+    class UnhealthyClient(FakeIsolatedClient):
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                checked.set()
+                return False
+            return True
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=UnhealthyClient)
+    fence_task = None
+    try:
+        await feature.initialize()
+        drain = feature._drain_traffic_gate
+
+        async def pause_drain():
+            draining.set()
+            await release_drain.wait()
+            await drain()
+
+        monkeypatch.setattr(feature, "_drain_traffic_gate", pause_drain)
+
+        async def hold_config_fence():
+            async with feature.config_transition_ingress_fence():
+                pass
+
+        fence_task = asyncio.create_task(hold_config_fence())
+        await asyncio.wait_for(draining.wait(), timeout=2)
+        unhealthy.set()
+        await asyncio.wait_for(checked.wait(), timeout=5)
+        await asyncio.sleep(0.1)
+        assert not feature._restart_inventory_pending
+    finally:
+        release_drain.set()
+        if fence_task is not None:
+            await fence_task
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_reload_cannot_invalidate_fence_after_setter_validation(
     monkeypatch, tmp_path
 ):
@@ -18547,6 +18596,34 @@ async def test_sdk_restart_subscribes_to_each_physical_child():
 
 
 @pytest.mark.asyncio
+async def test_event_subscription_is_bounded_and_retains_its_facade(monkeypatch, tmp_path):
+    """A stalled custom subscription cannot hold recovery forever."""
+    class SlowSubscription(FakeIsolatedClient):
+        hold_subscription = False
+
+        async def set_event_handler(self, handler):
+            if self.hold_subscription:
+                await asyncio.Event().wait()
+            self.event_handler = handler
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=SlowSubscription)
+    try:
+        await feature.initialize()
+        client = feature._client
+        client.hold_subscription = True
+        monkeypatch.setattr(isolated_runtime, "_FACADE_LIFECYCLE_OPERATION_TIMEOUT", 0.05)
+        monkeypatch.setattr(isolated_runtime, "_FACADE_LIFECYCLE_CANCELLATION_GRACE", 0.05)
+        with pytest.raises(isolated_runtime._FacadeLifecycleOperationTimedOut):
+            await asyncio.wait_for(feature._register_event_handler(client), timeout=1)
+        assert any(candidate is client for candidate in feature._terminal_retirement_clients)
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("retry_inventory", [False, True])
 async def test_restart_inventory_holds_new_child_legacy_event(
     monkeypatch, tmp_path, retry_inventory,
@@ -23227,7 +23304,7 @@ async def test_health_parent_cancellation_payload_wins_same_turn_as_child(
 @pytest.mark.parametrize('scenario', [
     'changed', 'previously-unverified', 'displaced-channel', 'inventory-retry',
     'inventory-retry-config', 'start-retry-config', 'inventory-eof', 'inventory-retry-idle',
-    'inventory-retry-bypass', 'inventory-retry-live-config',
+    'inventory-retry-bypass', 'inventory-retry-live-config', 'inventory-protocol',
 ])
 async def test_health_restart_refreshes_tools_and_revision_before_reopening(monkeypatch, tmp_path, scenario):
     from kestrel_sdk.resources import ResourceConflict
@@ -23246,12 +23323,15 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
 
         async def start(self):
             self.starts += 1
+            self.stream_failed = False
             await super().start()
             if retry_start and self.starts == 2:
                 failed_restart.set()
                 raise ConnectionError('One failed isolated start')
 
         async def health(self):
+            if getattr(self, 'stream_failed', False):
+                raise ConnectionError('Replacement inventory stream closed')
             if unstable.is_set():
                 unstable.clear()
                 return False
@@ -23266,6 +23346,9 @@ async def test_health_restart_refreshes_tools_and_revision_before_reopening(monk
                 failed_restart.set()
                 if scenario == 'inventory-eof':
                     raise EOFError('Replacement stream closed before inventory')
+                if scenario == 'inventory-protocol':
+                    self.stream_failed = True
+                    raise isolated_runtime.ProtocolError('isolated feature protocol failed')
                 raise ConnectionError('One unavailable tool inventory')
             tools = await super().list_tools()
             if self.starts > 1:

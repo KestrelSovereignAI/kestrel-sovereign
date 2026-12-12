@@ -15394,13 +15394,23 @@ class ProxyFeature(Feature):
             # Inbound cognition itself is separately bounded/owned below.
             await _await_task_until_complete(task, preserve_cancellation=False)
 
+        async def attach_handler(registrar: Callable[[Callable[..., Any]], Any]) -> None:
+            registration = registrar(handle_source_event)
+            if inspect.isawaitable(registration):
+                await _await_owned_facade_lifecycle_operation(
+                    registration,
+                    name=f"isolated-event-subscribe:{self.name}",
+                    on_timeout=lambda: self._fence_terminal_retirement_timeout(target),
+                    on_late_task=lambda task: self._retain_terminal_lifecycle_task(task, target),
+                )
+
         register = (
             getattr(registration_target, "set_event_handler", None)
             or getattr(registration_target, "add_event_handler", None)
             or getattr(registration_target, "subscribe", None)
         )
         if register is not None:
-            await _maybe_await(register(handle_source_event))
+            await attach_handler(register)
             return
 
         on_event = getattr(registration_target, "on_event", None)
@@ -15415,7 +15425,7 @@ class ProxyFeature(Feature):
             return
         first_name = params[0].name
         if first_name in {"handler", "callback", "event_handler"}:
-            await _maybe_await(on_event(handle_source_event))
+            await attach_handler(on_event)
 
     def _start_supervision(self) -> asyncio.Task:
         """Start the supervision loop, registered with the agent's background-task
@@ -16253,6 +16263,12 @@ class ProxyFeature(Feature):
                     if self._stopping or self._reloading or self._reload_gen != gen:
                         backoff = 1.0
                         continue
+                    if self._config_ingress_transition_lock.locked():
+                        # Its finite drain allows nested live-turn tools. A
+                        # health restart would revoke that bypass and wait on
+                        # the same turn, so let the fence finish first.
+                        backoff = 1.0
+                        continue
                     # Mark ownership before draining. A supervisor cancellation
                     # while an admitted tool is active must still run the final
                     # gate boundary below instead of leaving callers blocked.
@@ -16370,6 +16386,7 @@ class ProxyFeature(Feature):
                             break
                         await self._retire_held_ingress_before_restart()
                         inventory_pending = False
+                        inventory_transport_error = False
 
                         try:
                             launch = self._client_catalog_environment
@@ -16428,6 +16445,23 @@ class ProxyFeature(Feature):
                                 raise EOFError(
                                     "isolated feature inventory deadline exceeded"
                                 ) from None
+                            except ProtocolError:
+                                # A cut-off JSON-RPC frame is reported as a
+                                # protocol error by the SDK reader, as is a
+                                # complete but invalid tools/list response.
+                                # Probe the child through the bounded health
+                                # seam: only a failed RPC proves this reader
+                                # cannot serve the inventory response.
+                                try:
+                                    await _await_owned_health_probe(
+                                        client.health(),
+                                        name=f"isolated-inventory-health:{self.name}",
+                                        on_started=self._own_health_probe_task,
+                                        on_late_task=self._retain_terminal_health_probe_task,
+                                    )
+                                except (OSError, ProtocolError, RuntimeError, TimeoutError):
+                                    inventory_transport_error = True
+                                raise
                             tools = await self._read_client_tool_inventory(
                                 client, advertised=advertised,
                             )
@@ -16488,7 +16522,8 @@ class ProxyFeature(Feature):
                                 self._latch_terminal_lifecycle()
                                 break
                             if inventory_pending:
-                                if not isinstance(error, (OSError, EOFError)):
+                                if not (isinstance(error, (OSError, EOFError))
+                                        or inventory_transport_error and isinstance(error, ProtocolError)):
                                     terminal_unwind = True
                                     self._latch_terminal_lifecycle()
                                     break
