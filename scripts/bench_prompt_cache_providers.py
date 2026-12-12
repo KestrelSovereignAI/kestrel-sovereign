@@ -139,13 +139,16 @@ def _wrap(q: str) -> str:
 
 
 async def _probe_openai_compatible(
-    *, name: str, base_url: str, api_key: Optional[str], model: str, turns: int
+    *, name: str, base_url: str, model: str, turns: int, api_key_env: str | None = None
 ) -> ProviderResult:
     """Run the turn-sweep against any OpenAI-compatible endpoint and parse
     usage fields the OpenAI schema provides.
     """
     headers = {}
-    if api_key:
+    if api_key_env is not None:
+        api_key = os.environ.get(api_key_env)
+        if not api_key:
+            return ProviderResult(name=name, status="skipped", reason=f"no {api_key_env}")
         headers["Authorization"] = f"Bearer {api_key}"
 
     async with httpx.AsyncClient(headers=headers, timeout=300.0) as client:
@@ -220,13 +223,12 @@ async def _probe_openai_compatible(
         return ProviderResult(name=name, status="ok", turns=results)
 
 
-async def _probe_anthropic(
-    *, api_key: Optional[str], model: str, turns: int
-) -> ProviderResult:
+async def _probe_anthropic(*, api_key: Optional[str], turns: int) -> ProviderResult:
     if not api_key:
         return ProviderResult(
             name="anthropic", status="skipped", reason="no ANTHROPIC_API_KEY"
         )
+    model = resolve_anthropic_bench_model()
     headers = {
         "x-api-key": api_key,
         "anthropic-version": "2023-06-01",
@@ -303,13 +305,11 @@ async def _probe_all(turns: int, only: Optional[List[str]]) -> List[ProviderResu
     def want(name: str) -> bool:
         return only is None or name in only
 
-    anthropic_model = resolve_anthropic_bench_model() if want("anthropic") else None
     if want("llama_cpp"):
         probes.append(
             _probe_openai_compatible(
                 name="llama_cpp",
                 base_url="http://localhost:8001/v1",
-                api_key=None,
                 model="auto",
                 turns=turns,
             )
@@ -322,7 +322,6 @@ async def _probe_all(turns: int, only: Optional[List[str]]) -> List[ProviderResu
             _probe_openai_compatible(
                 name="ollama",
                 base_url="http://localhost:11434/v1",
-                api_key=None,
                 model=ollama_model,
                 turns=turns,
             )
@@ -332,7 +331,7 @@ async def _probe_all(turns: int, only: Optional[List[str]]) -> List[ProviderResu
             _probe_openai_compatible(
                 name="openai",
                 base_url="https://api.openai.com/v1",
-                api_key=os.environ.get("OPENAI_API_KEY"),
+                api_key_env="OPENAI_API_KEY",
                 model="gpt-4o-mini",
                 turns=turns,
             )
@@ -342,16 +341,15 @@ async def _probe_all(turns: int, only: Optional[List[str]]) -> List[ProviderResu
             _probe_openai_compatible(
                 name="openrouter",
                 base_url="https://openrouter.ai/api/v1",
-                api_key=os.environ.get("OPENROUTER_API_KEY"),
+                api_key_env="OPENROUTER_API_KEY",
                 model="openai/gpt-4o-mini",
                 turns=turns,
             )
         )
-    if anthropic_model is not None:
+    if want("anthropic"):
         probes.append(
             _probe_anthropic(
                 api_key=os.environ.get("ANTHROPIC_API_KEY"),
-                model=anthropic_model,
                 turns=turns,
             )
         )
