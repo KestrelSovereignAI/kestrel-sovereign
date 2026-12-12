@@ -13463,7 +13463,7 @@ class ProxyFeature(Feature):
     @_detached_host_ingress_control()
     async def call_isolated_tool(self, name: str, args: Dict[str, Any], *,
                                  selected_tool: IsolatedFeatureTool | None = None,
-                                 selected_adapter: "ProxyChannelAdapter" | None = None) -> Dict[str, Any]:
+                                 selected_adapter: Optional["ProxyChannelAdapter"] = None) -> Dict[str, Any]:
         from kestrel_sovereign.execution_custody import bind_execution_runtime
         from kestrel_sovereign.features.hosted_telegram_dispatch import (
             is_hosted_send, start_dispatch, wait_dispatch,
