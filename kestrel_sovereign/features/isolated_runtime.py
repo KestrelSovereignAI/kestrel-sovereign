@@ -693,6 +693,7 @@ class _ConfigIngressFenceLease:
     feature: object
     lifecycle_generation: int
     client: object | None
+    child_generation: int
     traffic_gate: object
     owner_task: asyncio.Task[Any] | None
     idle_wake_failed: bool
@@ -2729,6 +2730,7 @@ class _ExternalIngressQuiesce:
     """One acknowledged external-producer pause owned by a config transition."""
 
     client: Any = field(repr=False)
+    child_generation: int = field(repr=False)
     transition_id: str = field(repr=False)
 
 
@@ -7448,6 +7450,7 @@ class ProxyFeature(Feature):
         self._config_ingress_live_turn_bypass_active = False
         self._reload_lock = asyncio.Lock()
         self._reload_gen = 0
+        self._child_generation = 0
         # Resolve at construction, before feature startup/discovery can turn a
         # missing hosted scope into an optional-feature warning and continue.
         self._agent_runtime_dir = agent_runtime_dir(agent)
@@ -9348,6 +9351,7 @@ class ProxyFeature(Feature):
         """
 
         self._assert_child_start_allowed()
+        self._child_generation += 1
         self._client = client
         self._client_catalog_environment = (client, environment_digest) if environment_digest else None
         self._tools = tools
@@ -10483,6 +10487,7 @@ class ProxyFeature(Feature):
             not lease.active
             or lease.feature is not self
             or lease.lifecycle_generation != self._terminal_lifecycle_generation
+            or lease.child_generation != self._child_generation
             or lease.traffic_gate is not self._traffic_gate
         ):
             return False
@@ -10571,6 +10576,7 @@ class ProxyFeature(Feature):
                     feature=self,
                     lifecycle_generation=self._terminal_lifecycle_generation,
                     client=self._client,
+                    child_generation=self._child_generation,
                     traffic_gate=self._traffic_gate,
                     owner_task=asyncio.current_task(),
                     idle_wake_failed=idle_wake_failed,
@@ -10602,6 +10608,7 @@ class ProxyFeature(Feature):
                     feature=self,
                     lifecycle_generation=self._terminal_lifecycle_generation,
                     client=self._client,
+                    child_generation=self._child_generation,
                     traffic_gate=self._traffic_gate,
                     owner_task=asyncio.current_task(),
                     idle_wake_failed=idle_wake_failed,
@@ -12773,6 +12780,7 @@ class ProxyFeature(Feature):
             return None
         return _ExternalIngressQuiesce(
             client=client,
+            child_generation=self._child_generation,
             transition_id=secrets.token_urlsafe(_EXTERNAL_INGRESS_TRANSITION_TOKEN_BYTES),
         )
 
@@ -12834,7 +12842,8 @@ class ProxyFeature(Feature):
         token payload. It is not an agent tool or a general ingress bypass.
         """
 
-        if self._stopping or self._client is not quiesce.client:
+        if (self._stopping or self._client is not quiesce.client
+                or self._child_generation != quiesce.child_generation):
             raise RuntimeError("isolated feature changed during external ingress lifecycle")
         if name not in {_EXTERNAL_INGRESS_QUIESCE, _EXTERNAL_INGRESS_RESUME}:
             raise RuntimeError("invalid external ingress lifecycle operation")
@@ -12911,7 +12920,8 @@ class ProxyFeature(Feature):
     ) -> None:
         """Resume a failed/live-applied transition only after Core reopens its gate."""
 
-        if self._client is not quiesce.client:
+        if (self._client is not quiesce.client
+                or self._child_generation != quiesce.child_generation):
             return
         result = await _await_owned_facade_lifecycle_operation(
             self._call_exact_external_ingress_lifecycle(
@@ -12940,7 +12950,8 @@ class ProxyFeature(Feature):
         if self._stopping:
             await self._seal_traffic_gate()
             return
-        if quiesce is not None and self._client is quiesce.client:
+        if (quiesce is not None and self._client is quiesce.client
+                and self._child_generation == quiesce.child_generation):
             try:
                 await self._resume_external_ingress(quiesce)
             except BaseException:
@@ -15794,6 +15805,8 @@ class ProxyFeature(Feature):
             original = existing.get(tool.name)
             if (original is not None and isinstance(tool, IsolatedFeatureTool)
                     and original._metadata == tool._metadata
+                    and [parameter.name for parameter in original.schema.parameters]
+                    == [parameter.name for parameter in tool.schema.parameters]
                     and json.dumps(original.input_schema, sort_keys=True)
                     == json.dumps(tool.input_schema, sort_keys=True)):
                 tools[index] = original
@@ -16225,6 +16238,7 @@ class ProxyFeature(Feature):
 
                         async def restart_and_read_inventory():
                             nonlocal inventory_pending
+                            self._child_generation += 1
                             await _maybe_await(client.start())
                             inventory_pending = True
                             return await self._read_client_tool_inventory(client)
@@ -16299,7 +16313,7 @@ class ProxyFeature(Feature):
                                 "Isolated feature %s restart failed", self.name
                             )
                             if inventory_pending:
-                                if not isinstance(error, (OSError, EOFError, ProtocolError)):
+                                if not isinstance(error, (OSError, EOFError)):
                                     terminal_unwind = True
                                     self._latch_terminal_lifecycle()
                                     break

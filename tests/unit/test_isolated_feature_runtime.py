@@ -49,6 +49,7 @@ from kestrel_sovereign.features.contribution_runtime import (
 )
 from kestrel_sovereign.features.isolated_runtime import (
     HostedTelegramRouteAttestation,
+    IsolatedFeatureTool,
     IsolatedRuntimeConfigurationError,
     IsolatedRuntimeNamespaceError,
     IsolatedRuntimePreparationError,
@@ -13217,8 +13218,9 @@ async def test_same_proxy_reenable_invalidates_active_config_ingress_lease(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('generation', ['terminal', 'child'])
 async def test_config_ingress_lease_binds_terminal_lifecycle_generation(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, generation,
 ):
     """A newer terminal intent invalidates a lease before client publication moves."""
 
@@ -13244,7 +13246,10 @@ async def test_config_ingress_lease_binds_terminal_lifecycle_generation(
         async with feature.config_transition_ingress_fence():
             # The synchronous generation bump is the revocation edge used by
             # shutdown before it can acquire the reload lock or move _client.
-            feature._terminal_lifecycle_generation += 1
+            if generation == 'terminal':
+                feature._terminal_lifecycle_generation += 1
+            else:
+                feature._child_generation += 1
 
             with pytest.raises(
                 IsolatedRuntimePreparationError,
@@ -13254,6 +13259,30 @@ async def test_config_ingress_lease_binds_terminal_lifecycle_generation(
 
             assert feature._client is client
             assert feature._host_config == old_config
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_restart_rejects_old_external_ingress_resume_token(monkeypatch, tmp_path):
+    class IngressClient(FakeIsolatedClient):
+        host_ingress_capabilities = HostIngressCapabilities(
+            names=("external-ingress-quiesce", "external-ingress-resume"),
+        )
+
+        async def call_host_ingress(self, name, payload=None):
+            pytest.fail(f"Stale ingress token reached the child: {name}")
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=IngressClient)
+    try:
+        await feature.initialize()
+        token = feature._new_external_ingress_quiesce()
+        assert token is not None
+        feature._child_generation += 1
+        await feature._resume_external_ingress(token)
     finally:
         await feature.shutdown()
 
@@ -22952,6 +22981,71 @@ async def test_health_restart_republishes_a2a_skill_and_command_inventory(
         await feature.shutdown()
         agent.task_manager = None
         await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_malformed_replacement_inventory_seals_waiting_calls(monkeypatch, tmp_path):
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+
+    class MalformedClient(FakeIsolatedClient):
+        starts = 0
+
+        async def start(self):
+            self.starts += 1
+            await super().start()
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+        async def list_tools(self):
+            if self.starts > 1:
+                raise isolated_runtime.ProtocolError("tools/list result must contain a tools list")
+            return await super().list_tools()
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=MalformedClient)
+    try:
+        await feature.initialize()
+        unhealthy.set()
+        await wait_until(lambda: feature._traffic_gate.sealed, timeout=5,
+                         message="Malformed inventory did not seal admission")
+        result = await asyncio.wait_for(
+            feature.call_isolated_tool("ping", {"message": "queued"}), timeout=1,
+        )
+        assert result["success"] is False
+    finally:
+        await feature.shutdown()
+
+
+def test_catalog_reuse_preserves_positional_parameter_order(monkeypatch, tmp_path):
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
+    first = {"name": "ordered", "description": "Ordered", "input_schema": {
+        "type": "object", "properties": {"left": {"type": "string"}, "right": {"type": "string"}},
+    }}
+    reversed_order = {"name": "ordered", "description": "Ordered", "input_schema": {
+        "type": "object", "properties": {"right": {"type": "string"}, "left": {"type": "string"}},
+    }}
+    original = IsolatedFeatureTool(feature, first)
+    replacement = IsolatedFeatureTool(feature, reversed_order)
+    feature._tools = [original]
+    monkeypatch.setattr(feature, "_can_reuse_tool_catalog", lambda _: True)
+    refreshed = [replacement]
+
+    feature._reuse_unchanged_catalog_tools(refreshed, None)
+
+    assert refreshed == [replacement]
+    assert [item.name for item in refreshed[0].schema.parameters] == ["right", "left"]
 
 
 @pytest.mark.asyncio
