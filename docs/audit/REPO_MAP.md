@@ -18,8 +18,8 @@ generated: true
 Auto-generated file-tree + per-file purpose index. Always-loaded context for the kestrel-agent
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
-**Generated:** 2026-12-12
-**Scope:** 4037 tracked files (3094 `.py`, 414 `.md`, 529 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Generated:** 2026-12-13
+**Scope:** 4042 tracked files (3097 `.py`, 414 `.md`, 531 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -295,6 +295,8 @@ Repo entry points and standard project files.
   - `def utc_now_iso()`; `def normalize_audit_timestamp(value)`
 - **kestrel_sovereign/auth.py** — Caller context for threading authentication identity into agent operations.
   - `def normalize_api_key(value)`; `class AuthMethod`; `class CallerRole`; `class CallerContext`; `def caller_identity_digest(caller)`; `def current_caller_context()`; `def capture_caller_context_binding()`; `def caller_context_lifetime(caller)`; `…`
+- **kestrel_sovereign/authenticated_channel.py** — A single mutually authenticated, bound and bounded TLS connection.
+  - `class AuthenticatedChannelError`; `class ChannelRole`; `class AuthenticatedChannel`
 - **kestrel_sovereign/await_chain.py** — Where a suspended asyncio task is parked, across task boundaries (#4001).
   - `class AwaitFrame`; `class AwaitNode`; `def task_frames(task)`; `def walk_await_chain(task)`; `def format_await_chain(task)`; `def parked_frames(task)`
 - **kestrel_sovereign/bootstrap/__init__.py** — Bootstrap module for Kestrel agent wake-up and personality discovery.
@@ -1580,6 +1582,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/static/js/artifact_panel.mjs** — (mjs asset)
 - **kestrel_sovereign/static/js/chat.js** — (js asset)
 - **kestrel_sovereign/static/js/chat_scroll.js** — (js asset)
+- **kestrel_sovereign/static/js/constitution-document.mjs** — (mjs asset)
 - **kestrel_sovereign/static/js/conversations.js** — (js asset)
 - **kestrel_sovereign/static/js/database.js** — (js asset)
 - **kestrel_sovereign/static/js/explorers.js** — (js asset)
@@ -2763,6 +2766,7 @@ Repo entry points and standard project files.
 - **tests/frontend/console_mount_cutover.test.mjs** — (mjs asset)
 - **tests/frontend/console_smoke_playwright_config.test.mjs** — (mjs asset)
 - **tests/frontend/console_smoke_proof.test.mjs** — (mjs asset)
+- **tests/frontend/constitution_document.test.mjs** — (mjs asset)
 - **tests/frontend/context_status_model_identity.test.mjs** — (mjs asset)
 - **tests/frontend/conversation_agent_switch.test.mjs** — (mjs asset)
 - **tests/frontend/conversation_pane_embed_first_load.test.mjs** — (mjs asset)
@@ -3320,7 +3324,7 @@ Repo entry points and standard project files.
 - **tests/integration/test_ipfs_status_owner_scope.py** — Agent-local IPFS status discloses only the routed agent's pins (#3226).
   - `def identities()`; `async def agents(db_backend, identities)`; `async def test_agent_local_status_shows_only_own_pins_and_no_node_identity(agents, identities)`; `async def test_a_cid_without_a_receipt_is_never_reported(identities)`; `async def test_daemon_failure_is_a_connection_failure_not_an_ownership_answer(identities)`; `async def test_node_view_refuses_every_non_sovereign_caller(identities, caller)`; `async def test_node_view_gives_the_sovereign_the_whole_daemon(agents, identities)`; `async def test_node_view_finds_the_adapter_on_a_multi_agent_host(identities)`; `…`
 - **tests/integration/test_isolated_feature_config_transition.py** — Real SDK config-transition exchange through the isolated host proxy.
-  - `async def test_proxy_forwards_empty_config_through_real_subprocess_wrapper(monkeypatch, tmp_path)`; `async def test_hosted_idle_retirement_reaps_and_cold_starts_real_subprocess(monkeypatch, tmp_path, publishes_tool)`; `async def test_hosted_idle_monitor_reclaims_and_reprovisions_real_managed_venv(tmp_path)`; `async def test_proxy_uses_negotiated_sdk_transition_before_replacement(monkeypatch, tmp_path, merge_existing)`; `async def test_cancelled_host_ingress_keeps_real_sdk_rpc_admitted_until_child_settles(monkeypatch, tmp_path)`; `async def test_cancelled_host_ingress_replays_original_cancellation_after_late_wire_failure(monkeypatch, tmp_path)`; `async def test_terminal_shutdown_kills_permanently_wedged_subprocess_host_ingress(monkeypatch, tmp_path)`; `async def test_shutdown_cannot_orphan_subprocess_during_unhealthy_supervisor_stop(monkeypatch, tmp_path)`; `…`
+  - `async def test_proxy_forwards_empty_config_through_real_subprocess_wrapper(monkeypatch, tmp_path)`; `async def test_real_sdk_restart_drops_malformed_startup_event_before_inventory(monkeypatch, tmp_path, caplog)`; `async def test_hosted_idle_retirement_reaps_and_cold_starts_real_subprocess(monkeypatch, tmp_path, publishes_tool)`; `async def test_hosted_idle_monitor_reclaims_and_reprovisions_real_managed_venv(tmp_path)`; `async def test_proxy_uses_negotiated_sdk_transition_before_replacement(monkeypatch, tmp_path, merge_existing)`; `async def test_cancelled_host_ingress_keeps_real_sdk_rpc_admitted_until_child_settles(monkeypatch, tmp_path)`; `async def test_cancelled_host_ingress_replays_original_cancellation_after_late_wire_failure(monkeypatch, tmp_path)`; `async def test_terminal_shutdown_kills_permanently_wedged_subprocess_host_ingress(monkeypatch, tmp_path)`; `…`
 - **tests/integration/test_kestrel_feature_github_create_issue.py** — Integration: create_issue via kestrel-feature-github (#1579).
   - `def stub_agent()`; `def scrub_github_tokens(monkeypatch)`; `async def test_create_issue_returns_ok_against_stub_github(stub_agent)`; `async def test_create_issue_bypasses_shell_subprocess(stub_agent)`
 - **tests/integration/test_key_management.py** — Integration Tests for API Key Management System.
@@ -4399,6 +4403,8 @@ Repo entry points and standard project files.
   - `class TestEmailAuthorized`; `class TestJwtSecret`; `class TestBootstrapHostGating`; `async def test_auth_token_is_rate_limited(monkeypatch)`
 - **tests/unit/test_auth_oauth.py** — Unit tests for Google OAuth authentication endpoints and middleware.
   - `def oauth_env()`; `def app(oauth_env)`; `def client(app)`; `class TestOAuthEndpoints`; `class TestEmailAllowlist`; `class TestOAuthDisabled`; `class TestJwtAlgorithmConfusion`
+- **tests/unit/test_authenticated_channel.py** — Real mutually authenticated loopback sockets, no deployed credentials.
+  - `async def test_one_pinned_connection_moves_bounded_bidirectional_frames(tmp_path)`; `async def test_transport_never_admits_wrong_peer_protocol_or_original_commitment(tmp_path, mismatch)`; `async def test_receive_does_not_emit_credit_while_original_output_is_paused(tmp_path)`; `async def test_disconnect_withdraws_input_and_does_not_return_before_original_local_cleanup(tmp_path)`; `async def test_original_operation_refusal_retires_channel_without_another_attempt(tmp_path)`; `async def test_authenticated_peer_does_not_grant_local_native_work(tmp_path, phase)`; `async def test_caller_cancellation_withdraws_and_repeated_cancel_cannot_skip_join(tmp_path)`; `async def test_absolute_deadline_retires_both_ways_and_fresh_connection_is_distinct(tmp_path)`
 - **tests/unit/test_auto_model_selection_contracts.py** — Contracts for auto model selection from config, cache, and discovery.
   - `def test_auto_resolution_uses_selection_hints_over_discovery_order()`; `def test_auto_resolution_prefers_featured_when_no_selection_hints_exist()`; `def test_auto_resolution_avoids_preview_models_when_choosing_fallback()`; `def test_auto_resolution_for_subscription_route_shares_vendor_catalog()`; `def test_openai_plan_auto_stays_native_default_not_openai_api()`; `def test_openai_plan_empty_codex_cache_stays_auto_never_inherits_api_catalog()`; `async def test_openai_plan_inside_running_loop_never_inherits_api_catalog()`; `def test_shipped_llm_config_uses_auto_models_for_primary_routes()`
 - **tests/unit/test_avatar_storage.py** — Unit tests for avatar storage in AsyncFileStore
@@ -4622,7 +4628,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_codex_abandoned_turn.py** — #3552: a Codex turn the caller abandons does not poison the session.
   - `class FakeCodexAppServer`; `async def test_input_suspension_retires_the_still_running_thread_before_next_turn(streamed, interruption, monkeypatch, tmp_path)`; `async def test_an_abandoned_turn_sends_the_next_request_to_a_new_thread(abandon, script, monkeypatch, tmp_path)`; `async def test_a_queued_same_session_request_does_not_get_the_abandoned_thread(monkeypatch, tmp_path)`; `async def test_a_turn_the_app_server_ended_keeps_its_thread(consume, monkeypatch, tmp_path)`; `async def test_closing_a_turn_after_it_ended_keeps_its_thread(monkeypatch, tmp_path)`; `async def test_a_call_cancelled_before_its_turn_started_keeps_the_thread(monkeypatch, tmp_path)`; `async def test_a_stalled_plan_turn_times_out_and_the_next_starts_a_new_thread(turns, delayed_commit_ack, tmp_path, monkeypatch)`
 - **tests/unit/test_codex_adapter.py** — Tests for the OpenAI plan adapter (app-server backed) and registry.
-  - `class TestOpenAIPlanAdapterClass`; `class TestOpenAIPlanListModels`; `class TestEffectiveModelParam`; `class TestMessageHelpers`; `class TestDynamicToolsSpec`; `class TestTurnInputBuilder`; `class TestUsageProjection`; `class TestThreadOccupancy`; `…`
+  - `class TestEffectiveFeatureDenials`; `class TestOpenAIPlanAdapterClass`; `class TestOpenAIPlanListModels`; `class TestEffectiveModelParam`; `class TestMessageHelpers`; `class TestDynamicToolsSpec`; `class TestTurnInputBuilder`; `class TestUsageProjection`; `…`
 - **tests/unit/test_codex_adapter_failure_rewrite.py** — Pre-response failure-result rewrite at the codex adapter (#1563).
   - `def test_codex_rejected_string_renders_as_sandbox_blocked()`; `def test_recovery_hint_per_outcome_distinguishes_user_denied()`; `def test_audit_backed_user_denied_renders_with_respect_hint()`; `def test_empty_raw_error_renders_as_unconfirmed_block()`; `def test_success_result_is_NOT_rewritten()`; `def test_failure_result_with_codex_rejection_is_rewritten()`; `def test_failure_result_missing_explicit_error_field_still_rewrites()`; `async def test_adapter_recent_security_decisions_no_agent_yields_empty()`; `…`
 - **tests/unit/test_codex_adapter_turn_failure_honesty.py** — Codex adapter must raise on upstream turn failures (#1438).
@@ -6000,7 +6006,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_refused_tool_call_recorded_arguments.py** — A refused call is recorded with the arguments its hooks refused (#3953).
   - `async def make_probe(tmp_path, native_tool_effect_agent)`; `async def test_a_refused_call_records_the_rewrite_the_spy_authorized(make_probe, path, kind, in_place, …)`; `async def test_a_redaction_a_later_hook_refused_stays_redacted(make_probe, path, kind, in_place, …)`; `async def test_the_deciding_hooks_own_rewrite_is_what_it_refused(make_probe, path, kind)`; `async def test_a_refused_subagent_dispatch_records_what_its_hooks_refused(make_probe, path, kind, in_place, …)`; `async def test_a_refused_subagent_dispatch_completes_with_what_its_hooks_refused(make_probe, path, kind, in_place, …)`; `async def test_a_refused_subagent_call_records_what_its_hooks_refused(make_probe, path, kind, in_place, …)`; `async def test_a_subagent_call_the_chat_loop_refused_is_recorded_as_policy_denied(make_probe, kind, decision, error_class)`; `…`
 - **tests/unit/test_register_dynamic_tools_atomic.py** — ``register_dynamic_tools`` mounts a batch whole or not at all (#3923).
-  - `def test_concrete_mounted_closure_delegate_change_revokes_selection()`; `def agent()`; `def test_binding_rejects_in_place_tool_change(agent, changed)`; `def populated(agent)`; `def test_rejected_batch_leaves_registry_unchanged(populated, position)`; `def test_rejected_replacement_keeps_the_owners_bindings(populated, position)`; `def test_rejected_replacement_leaves_a_cached_definition_alone(populated)`; `def test_binding_snapshot_failure_leaves_batch_unmounted(populated)`; `…`
+  - `def test_concrete_mounted_closure_delegate_change_revokes_selection()`; `def test_in_place_keyword_default_change_revokes_selected_tool()`; `def test_rebuilt_catalog_shared_dispatch_change_revokes_selection()`; `def test_rebuilt_instance_dispatch_change_revokes_selection()`; `def test_rebuilt_opaque_backend_keeps_original_identity()`; `def test_concrete_instance_dispatch_change_revokes_selection(map_type)`; `def test_dispatch_map_reorder_revokes_selected_route(tuple_keys)`; `def test_concrete_closure_dispatch_change_revokes_selection()`; `…`
 - **tests/unit/test_registered_recall.py** — The generic paged recall read of a registered node type (#4155, rv-4135-1).
   - `async def stores(tmp_path)`; `async def test_recall_types_lists_registry(stores, tmp_path)`; `def test_every_served_type_declares_scope_source_and_canonical_requirement()`; `async def test_every_canonical_required_type_is_served_with_a_mapper(stores)`; `async def test_an_unregistered_or_withheld_type_is_refused(stores, tmp_path)`; `async def test_a_canonical_required_type_governance_calls_ungoverned_is_refused(stores, tmp_path, monkeypatch)`; `async def test_a_canonical_required_type_with_no_mapping_producer_is_refused(stores, tmp_path, monkeypatch, producer_module)`; `async def test_a_governed_type_not_declared_canonical_required_is_refused(stores, tmp_path, monkeypatch)`; `…`
 - **tests/unit/test_release_distribution_inventory.py** — The signed package inventory must survive either publication path unchanged.
@@ -6369,6 +6375,8 @@ Repo entry points and standard project files.
   - `def test_sticky_event_persists_for_repeated_reads()`; `def test_sticky_event_update_and_clear()`
 - **tests/unit/test_stop_authority.py** — Typed Stop requests and the one cancellation authority (#3139).
   - `def test_stop_request_and_outcome_round_trip_exact_wire_values()`; `async def test_authority_rejects_unvalidated_request_before_inventory_or_cancel()`; `def test_addressed_scopes_require_a_target(scope)`; `def test_stop_request_rejects_non_utf8_correlation_identity()`; `def test_stop_request_bounds_correlation_identity_by_encoded_bytes()`; `def test_host_scope_rejects_a_target()`; `async def test_host_fanout_preserves_partial_per_target_outcomes()`; `async def test_agent_stop_cascades_in_authoritative_descendant_order()`; `…`
+- **tests/unit/test_stop_hook_effects.py** — A STOP subscriber can run a real tool after the assistant row was saved.
+  - `async def test_delivered_reply_is_not_checkpointed_again(native_tool_effect_agent, tmp_path, main_tool)`; `async def test_stop_observers_cannot_acknowledge_an_outstanding_turn_or_each_other(parallel)`
 - **tests/unit/test_stop_hook_payload.py** — STOP HookInput enrichment for #1238.
   - `async def test_streaming_stop_hook_carries_user_message_and_response_text_no_tools(native_tool_effect_agent)`; `async def test_streaming_stop_hook_carries_tool_calls_and_results_when_tools_fired(native_tool_effect_agent)`; `async def test_streaming_stop_hook_captures_chained_tool_iterations(native_tool_effect_agent)`; `async def test_streaming_stop_hook_preserves_tool_calls_on_cancel_before_dispatch(native_tool_effect_agent)`; `async def test_streaming_stop_hook_skipped_when_no_hooks_manager(native_tool_effect_agent)`; `async def test_orchestrator_response_accepts_tool_results_out_param(native_tool_effect_agent)`; `def test_handle_orchestrator_response_signature_has_tool_results_kwarg()`
 - **tests/unit/test_stop_owner_clock.py** — The Stop owner lease reads one clock, and production injects none (#4340).
@@ -6939,7 +6947,7 @@ Repo entry points and standard project files.
 - **tests/utils/test_result_analyzer.py** — Test Result Analyzer for Agent Reflection.
   - `class InsightType`; `class TestInsight`; `class TestPattern`; `class TestResultAnalyzer`
 - **tests/utils/tls.py** — Shared real TLS certificate and isolated HTTP server fixtures.
-  - `def make_tls_contexts(directory, hostname)`; `def tls_http_server(context, handler)`
+  - `def make_tls_contexts(directory, hostname)`; `def make_mutual_tls_contexts(directory)`; `def tls_http_server(context, handler)`
 - **tests/utils/tool_schema_corpus.py** — JSON Schemas an isolated service may advertise for structured input (#3925).
 - **tests/utils/training_history.py** — Arrange pre-cutover Runpod tails in the SAME real session lifecycle.
   - `async def start_original_runpod_tail(adapter)`

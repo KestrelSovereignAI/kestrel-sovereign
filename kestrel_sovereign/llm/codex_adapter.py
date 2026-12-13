@@ -87,6 +87,7 @@ from .adapter import LLMAdapter, LLMResponse, ThinkingDelta, ToolCall
 from .call_progress import report_call_progress
 from .cancellation import CancelToken, await_or_cancelled, raise_if_cancelled
 from .codex_app_server import (
+    _CODEX_INFERENCE_FEATURE_ALLOWLIST,
     CodexAppServerClient,
     CodexAppServerError,
     CodexAppServerFrameTooLarge,
@@ -153,6 +154,35 @@ class _CodexTurnSettings:
     configured_reasoning_effort: Optional[str]
     reasoning_effort: Optional[str]
     cwd: str
+
+
+def _unverified_feature_denials(
+    features: dict[str, Any], required: tuple[str, ...],
+) -> list[str]:
+    """Verify the effective config, including Codex 0.177's structured flag."""
+    unverified = []
+    # The CLI inventory omits legacy aliases. In 0.177.1, for example,
+    # connectors=true can enable apps even with apps=false. Check both
+    # required denials and every effective non-inference key.
+    candidates = set(required) | (features.keys() - _CODEX_INFERENCE_FEATURE_ALLOWLIST.keys())
+    for name in candidates:
+        value = features.get(name)
+        if value is False:
+            continue
+        # config/read exposes both a typed parent and the literal dotted
+        # flag. Require both representations to agree. Do not generalize
+        # this schema to future tools or accept other falsey JSON values.
+        if (
+            name == "guardianv3"
+            and isinstance(value, dict)
+            and value.keys() == {"enabled", "shadow_enabled"}
+            and value["enabled"] is False
+            and value["shadow_enabled"] is False
+            and features.get("guardianv3.shadow_enabled") is False
+        ):
+            continue
+        unverified.append(name)
+    return sorted(unverified)
 
 
 def _system_content_text(content: Any) -> str:
@@ -1440,9 +1470,8 @@ class CodexAdapter(LLMAdapter):
                 "codex config/read returned non-object feature settings; "
                 "refusing to start without a verifiable native-tool boundary."
             )
-        enabled_native = sorted(
-            feature for feature in getattr(app, "_disabled_active_features", ())
-            if features.get(feature) is not False
+        enabled_native = _unverified_feature_denials(
+            features, getattr(app, "_disabled_active_features", ()),
         )
         ambient_execution = sorted(
             key for key in ("hooks", "mcp_servers", "notify")

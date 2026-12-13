@@ -77,6 +77,29 @@ def make_tls_contexts(directory: Path, hostname: str = "localhost", *, ip_addres
     client.minimum_version = ssl.TLSVersion.TLSv1_3
     return server, client, cert_file
 
+
+def make_mutual_tls_contexts(directory: Path, *, alpn: str):
+    """Real isolated TLS peers and independent leaf pins; no host trust store."""
+    import hashlib
+
+    listener_root = directory / "listener"
+    connector_root = directory / "connector"
+    listener_root.mkdir()
+    connector_root.mkdir()
+    listener, connector, server_cert = make_tls_contexts(listener_root)
+    _, _, client_cert = make_tls_contexts(connector_root, hostname="disposable-connector")
+    listener.load_verify_locations(cafile=str(client_cert))
+    listener.verify_mode = ssl.CERT_REQUIRED
+    connector.load_cert_chain(client_cert, connector_root / "private-key.pem")
+    for context in (listener, connector):
+        context.maximum_version = ssl.TLSVersion.TLSv1_3
+        context.set_alpn_protocols([alpn])
+
+    def pin(path):
+        return hashlib.sha256(ssl.PEM_cert_to_DER_cert(path.read_text(encoding="ascii"))).hexdigest()
+
+    return listener, connector, pin(client_cert), pin(server_cert)
+
 @contextmanager
 def tls_http_server(context: ssl.SSLContext, handler: type[BaseHTTPRequestHandler]):
     """Own a loopback HTTPS server, bound to an OS-assigned private port."""

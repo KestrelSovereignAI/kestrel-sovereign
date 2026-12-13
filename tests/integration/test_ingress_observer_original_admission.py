@@ -90,12 +90,17 @@ async def test_bounded_ingress_observers_join_without_owning_source(
     worker = create_owned_task(native_worker())
     entry.worker = worker
     gate = SimpleNamespace(closed=False)
-    feature = SimpleNamespace(
+    class IngressComponent(SimpleNamespace):
+        _ingress_config_for_generation = ProxyFeature._ingress_config_for_generation
+
+    feature = IngressComponent(
         _terminal_lifecycle_latched=False,
         _traffic_gate=gate,
         _client=client,
         _child_generation=0,
         _restart_inventory_child_generation=None,
+        _restart_inventory_child_config=None,
+        _live_applied_ingress_config=None,
         _host_config={},
         _non_cursor_event_ingress_lock=asyncio.Lock(),
         _non_cursor_event_ingress_queues=[entry],

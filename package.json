@@ -9,6 +9,7 @@
   "devDependencies": {
     "@playwright/test": "^1.64.1",
     "dompurify": "^3.4.17",
-    "jsdom": "^29.1.1"
+    "jsdom": "^29.1.1",
+    "marked": "11.1.1"
   }
 }
