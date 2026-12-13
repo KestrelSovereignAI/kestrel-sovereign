@@ -6,6 +6,7 @@ handle no owner could retire, and expired the owner's retained bindings even
 though the replacement never mounted.
 """
 
+import asyncio
 from collections import UserDict
 from copy import deepcopy
 from types import SimpleNamespace
@@ -207,6 +208,25 @@ def test_concrete_scalar_dispatch_change_revokes_selection():
         validate()
 
 
+def test_concrete_read_only_scalar_closure_change_revokes_selection():
+    """A concrete method's captured destination stays selected through approval."""
+    destination = "approved"
+
+    class RouteTool(_Tool):
+        async def execute(self):
+            return destination
+
+    tool = RouteTool("sample")
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    destination = "different"
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        validate()
+
+
 def test_instance_assigned_execute_pins_its_wrapper_dispatch_map():
     """A closure over its own tool must retain the fields that execution reads."""
     tool = _Tool("sample")
@@ -339,6 +359,58 @@ def test_recreated_wrapper_pins_read_only_list_route():
     )
     validate()
     routes[0] = "different"
+    with pytest.raises(ResourceConflict, match="Feature catalog tool registration changed"):
+        validate()
+
+
+@pytest.mark.asyncio
+async def test_recreated_wrapper_accepts_new_task_bookkeeping():
+    """An in-flight worker is state even when the handler awaits it by index."""
+    children = []
+
+    def wrapper():
+        class WorkerTool(_Tool):
+            async def execute(self):
+                return await children[0]
+        return WorkerTool("sample")
+
+    host = SimpleNamespace(features={})
+    feature = SimpleNamespace(
+        agent=host, enabled=True, get_tools=lambda: [wrapper()],
+    )
+    host.features["sample"] = feature
+    validate = _capture_tool_feature_registration(
+        host, feature.get_tools()[0], feature, from_catalog=True,
+    )
+    validate()
+    child = asyncio.get_running_loop().create_future()
+    children.append(child)
+    try:
+        validate()
+    finally:
+        child.cancel()
+
+
+def test_recreated_wrapper_rejects_new_list_destination():
+    """An initially empty route list cannot acquire a new destination."""
+    routes = []
+
+    def wrapper():
+        class RouteTool(_Tool):
+            async def execute(self):
+                return routes[0]
+        return RouteTool("sample")
+
+    host = SimpleNamespace(features={})
+    feature = SimpleNamespace(
+        agent=host, enabled=True, get_tools=lambda: [wrapper()],
+    )
+    host.features["sample"] = feature
+    validate = _capture_tool_feature_registration(
+        host, feature.get_tools()[0], feature, from_catalog=True,
+    )
+    validate()
+    routes.append("new destination")
     with pytest.raises(ResourceConflict, match="Feature catalog tool registration changed"):
         validate()
 

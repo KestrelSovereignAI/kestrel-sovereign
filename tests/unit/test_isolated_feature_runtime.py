@@ -19458,6 +19458,55 @@ async def _started_startup_ingress_proxy(monkeypatch, tmp_path, *, agent=None):
 
 
 @pytest.mark.asyncio
+async def test_startup_legacy_backlog_does_not_abort_child(monkeypatch, tmp_path):
+    """A small constructor backlog survives inventory publication in order."""
+    from tests.utils.async_waits import wait_until
+
+    feature = await _started_startup_ingress_proxy(monkeypatch, tmp_path)
+    delivered = []
+
+    async def route(message):
+        delivered.append(message["id"])
+
+    feature._route_inbound = route
+    try:
+        await feature._close_traffic_gate()
+        feature._restart_inventory_child_generation = feature._child_generation
+        startup = isolated_runtime._StartupInboundIngress()
+        for index in range(3):
+            assert feature._buffer_startup_event(startup, {
+                "type": "channel.inbound", "payload": {"id": str(index)},
+            })
+        await feature._replay_startup_ingress(
+            startup, feature._client, feature._host_config,
+        )
+        await feature._reopen_traffic_gate()
+        await wait_until(lambda: len(delivered) == 3, timeout=2,
+                         message="Startup backlog did not route")
+        assert delivered == ["0", "1", "2"]
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_startup_backlog_overflow_is_bounded_and_nonfatal(
+    monkeypatch, tmp_path, caplog,
+):
+    """A producer flood cannot abort inventory or grow the startup buffer."""
+    feature = await _started_startup_ingress_proxy(monkeypatch, tmp_path)
+    try:
+        startup = isolated_runtime._StartupInboundIngress()
+        for index in range(isolated_runtime._MAX_STARTUP_INBOUND_EVENTS + 1):
+            assert feature._buffer_startup_event(startup, {
+                "type": "channel.inbound", "payload": {"id": str(index)},
+            })
+        assert len(startup.events) == isolated_runtime._MAX_STARTUP_INBOUND_EVENTS
+        assert "startup ingress capacity exceeded" in caplog.text
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_startup_invalid_ack_routes_as_legacy_message(monkeypatch, tmp_path):
     """A bad non-Telegram ACK must not turn a deliverable message into a drop."""
     from tests.utils.async_waits import wait_until

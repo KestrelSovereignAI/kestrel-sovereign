@@ -166,14 +166,17 @@ def _tool_implementation(tool, *, concrete):
     declared = getattr(tool, "func", None)
     return (
         _callable_binding(getattr(tool, "execute", None), tool, stable=concrete,
-                          include_dispatch_values=not concrete),
+                          include_dispatch_values=not concrete,
+                          include_scalar_captures=concrete),
         (_callable_binding(declared, tool, stable=concrete,
-                           include_dispatch_values=not concrete)
+                           include_dispatch_values=not concrete,
+                           include_scalar_captures=concrete)
          if declared is not None else None),
     )
 
 
-def _callable_binding(execute, tool, *, stable, include_dispatch_values=False):
+def _callable_binding(execute, tool, *, stable, include_dispatch_values=False,
+                      include_scalar_captures=False):
     applications = []
     while isinstance(execute, partial):
         applications.append(_freeze_binding((execute.args, execute.keywords),
@@ -188,6 +191,7 @@ def _callable_binding(execute, tool, *, stable, include_dispatch_values=False):
         fields = freeze(_wrapper_method_fields(
             function, wrapper_class.__mro__, include_execution_state=False,
             include_dispatch_values=include_dispatch_values,
+            include_scalar_captures=include_scalar_captures,
             wrapper=None if stable else tool,
         ))
         implementation = (_BindingReference(function), fields) if stable else fields
@@ -410,6 +414,15 @@ def _dispatch_map_binding(value, mutable_keys):
     return type(value), identity, selected, delegates
 
 
+def _dispatch_list_binding(value):
+    """Pin list dispatch values while excluding in-flight worker handles."""
+
+    return list, tuple(
+        _freeze_binding(item) for item in value
+        if not isinstance(item, asyncio.Future)
+    )
+
+
 def _append_only_list_uses(method, *, receiver=None, receiver_captures=frozenset()):
     """Prove list accesses are only built-in append and length observations.
 
@@ -453,7 +466,7 @@ def _append_only_list_uses(method, *, receiver=None, receiver_captures=frozenset
 
 def _wrapper_method_fields(
     method, wrapper_classes, ancestors=frozenset(), *, include_execution_state=True,
-    include_dispatch_values=False, wrapper=None,
+    include_dispatch_values=False, include_scalar_captures=False, wrapper=None,
 ):
     """Retain wrapper code through decorators and normalize its own class cell."""
     captures = []
@@ -481,6 +494,7 @@ def _wrapper_method_fields(
                 value, wrapper_classes, seen,
                 include_execution_state=include_execution_state,
                 include_dispatch_values=include_dispatch_values,
+                include_scalar_captures=include_scalar_captures,
                 wrapper=wrapper,
             )
         elif (not include_execution_state and type(value) is list
@@ -490,6 +504,10 @@ def _wrapper_method_fields(
             frozen = _freeze_binding(value, retain_containers=True)
             if isinstance(value, Mapping):
                 value = _dispatch_map_binding(value, subscript_captures.get(name, ()))
+            elif (include_scalar_captures
+                  and type(value) in (str, bytes, bool, int, float, type(None))
+                  and name not in written_captures):
+                value = _freeze_binding(value)
             elif (isinstance(value, BaseException)
                   or ((not include_dispatch_values or name in written_captures)
                       and not isinstance(frozen, _BindingReference)
@@ -504,7 +522,8 @@ def _wrapper_method_fields(
                 # Rebuilt wrappers can share one mutable options container.
                 # Its dispatch values are selected inputs, even when the
                 # rebuilt tool reads the same container object later.
-                value = _freeze_binding(value)
+                value = (_dispatch_list_binding(value) if type(value) is list
+                         else _freeze_binding(value))
         captures.append(value)
     return (method.__code__, tuple(captures),
             _freeze_binding(method.__defaults__),
@@ -592,6 +611,8 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
     def binding_for(name, value):
         if dispatch_value(name, value) and isinstance(value, Mapping):
             return _dispatch_map_binding(value, subscript_fields.get(name, ()))
+        if dispatch_value(name, value) and type(value) is list:
+            return _dispatch_list_binding(value)
         return freeze(value, dispatch=dispatch_value(name, value))
 
     callables = {"execute", "func"}

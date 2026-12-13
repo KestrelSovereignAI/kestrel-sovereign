@@ -665,9 +665,10 @@ _HOSTED_TELEGRAM_INGRESS_OWNER_CAPABILITY = "telegram-hosted-ingress-owner-v1"
 # worker owns one other item; the SDK notification reader naturally applies
 # backpressure to the producer before a third item can allocate host memory.
 _MAX_PENDING_NON_CURSOR_INGRESS_EVENTS = 1
-_MAX_STARTUP_INBOUND_EVENTS = (
-    _MAX_DEFERRED_ACKNOWLEDGED_EVENTS + _MAX_PENDING_NON_CURSOR_INGRESS_EVENTS
-)
+# Inventory discovery can overlap a short burst from a newly started service.
+# Retain that burst until the serial legacy queue has a published owner; a
+# larger producer flood stays bounded and follows the existing drop/log policy.
+_MAX_STARTUP_INBOUND_EVENTS = 16
 _INVENTORY_UNSET = object()
 # This value is set only around a host-validated Telegram polling callback.
 # It is task-local rather than part of the child's JSON payload so an isolated
@@ -9325,7 +9326,11 @@ class ProxyFeature(Feature):
         elif self._is_inbound_event(event):
             if sum(self._is_inbound_event(retained)
                    for retained in startup_ingress.events) >= _MAX_STARTUP_INBOUND_EVENTS:
-                raise RuntimeError("isolated replacement startup ingress capacity exceeded")
+                logger.warning(
+                    "Isolated replacement startup ingress capacity exceeded for %s",
+                    self.name,
+                )
+                return True
         else:
             return False
         startup_ingress.events.append(_snapshot_host_ingress_payload(event))
@@ -9354,8 +9359,6 @@ class ProxyFeature(Feature):
                         self.name,
                     )
                 elif acknowledgement is not None:
-                    if len(self._deferred_acknowledged_event_tasks) >= _MAX_DEFERRED_ACKNOWLEDGED_EVENTS:
-                        raise RuntimeError("isolated replacement startup ingress capacity exceeded")
                     self._defer_current_acknowledged_event(
                         event, client, self._child_generation,
                         selected_config=effective_config,
