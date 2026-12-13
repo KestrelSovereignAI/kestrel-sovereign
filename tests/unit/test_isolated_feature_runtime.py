@@ -19755,6 +19755,56 @@ async def test_startup_legacy_ingress_keeps_idle_child_resident(
 
 
 @pytest.mark.asyncio
+async def test_first_startup_legacy_ingress_remains_serial_while_gate_is_open(
+    monkeypatch, tmp_path,
+):
+    """The open first-start gate must not release each replayed event alone."""
+    from tests.utils.async_waits import wait_until
+
+    class StartupClient(FakeIsolatedClient):
+        on_event = None
+
+        async def list_tools(self):
+            for index in range(3):
+                await self.kwargs["event_handler"]({
+                    "type": "channel.inbound", "payload": {"id": index},
+                })
+            return await super().list_tools()
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=StartupClient)
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    started = []
+    finished = []
+
+    async def route(message):
+        index = message["id"]
+        started.append(index)
+        if index == 0:
+            first_started.set()
+            await release_first.wait()
+        finished.append(index)
+
+    feature._route_inbound = route
+    try:
+        await feature.initialize()
+        await asyncio.wait_for(first_started.wait(), timeout=1)
+        await asyncio.sleep(0)
+        assert started == [0]
+        assert len(feature._non_cursor_event_ingress_queues) == 1
+        release_first.set()
+        await wait_until(lambda: finished == [0, 1, 2], timeout=1,
+                         message="Startup events were not delivered serially")
+    finally:
+        release_first.set()
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_inventory_diagnosis_preserves_health_authority_failure():
     """An authority failure must not become a retryable transport EOF."""
     from kestrel_sdk.isolated_feature import ProtocolError
@@ -21320,7 +21370,7 @@ async def test_recovery_held_legacy_event_does_not_cross_later_config_gate(
 
 @pytest.mark.asyncio
 async def test_recovery_legacy_ingress_rejects_config_aba_after_reopen(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, caplog,
 ):
     """A buffered A event stays stale after live A to B to A transitions."""
     from tests.utils.async_waits import wait_until
@@ -21371,6 +21421,7 @@ async def test_recovery_legacy_ingress_rejects_config_aba_after_reopen(
         await wait_until(lambda: not feature._non_cursor_event_ingress_queues,
                          timeout=1, message="Held queue was not retired")
         assert delivered == []
+        assert "legacy ingress with stale config provenance" in caplog.text
     finally:
         release.set()
         await feature.shutdown()

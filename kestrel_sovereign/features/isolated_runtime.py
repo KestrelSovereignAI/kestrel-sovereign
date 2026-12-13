@@ -17597,6 +17597,8 @@ class ProxyFeature(Feature):
 
                 if (queue_entry.recovery_ready is not None
                         and not queue_entry.recovery_ready.is_set()
+                        and self._restart_inventory_child_generation
+                            != queue_entry.generation
                         and not self._traffic_gate.closed):
                     # Enqueue may have waited on this lock while the gate
                     # reopened. Give a queue published after that reopen the
@@ -17707,7 +17709,7 @@ class ProxyFeature(Feature):
                             allow_equivalent=allow_equivalent_config,
                         ):
                             await self._route_inbound(inbound)
-                        elif isinstance(source_config, _PendingLiveApplyIngress):
+                        else:
                             logger.warning(
                                 "Dropping isolated feature %s legacy ingress with "
                                 "stale config provenance; source has no retry protocol",
