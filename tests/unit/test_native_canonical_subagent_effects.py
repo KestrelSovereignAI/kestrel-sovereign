@@ -431,6 +431,39 @@ async def test_recreated_tool_rejects_changed_scalar_destination(canonical_subag
     assert not witness.exists()
 
 
+async def test_recreated_tool_rejects_changed_closure_destination(canonical_subagent, monkeypatch):
+    """A rebuilt wrapper must keep the destination captured by its method."""
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, _, invoke = canonical_subagent
+    destination = "original"
+
+    def make_tool(target):
+        class DestinationTool:
+            name = "native_leaf"
+            schema = ToolSchema(
+                name, "Use the selected destination", ToolCategory.UTILITY,
+                parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+            )
+
+            async def execute(self, *, marker):
+                witness.write_text(f"{target}:{marker}")
+                return {"success": True}
+
+        return DestinationTool()
+
+    monkeypatch.setattr(feature, "get_tools", lambda: [make_tool(destination)])
+
+    def change_destination():
+        nonlocal destination
+        destination = "replacement"
+
+    model.before_tool = change_destination
+    result = await invoke("chat")
+    assert result["success"] is False
+    assert not witness.exists()
+
+
 async def test_recreated_tool_accepts_equivalent_local_set(canonical_subagent, monkeypatch):
     """Fresh empty state containers do not revoke an unchanged tool."""
     from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema

@@ -9173,7 +9173,7 @@ class ProxyFeature(Feature):
         previous_tools = self._tools
         previous_catalog_context = self._published_catalog_context
         previous_ui_contributions = self._idle_ui_contributions
-        client, tools = await self._start_detached_client(
+        client, tools, startup_events = await self._start_detached_client(
             effective_config, child_environment=child_environment,
             bounded_lifecycle=bounded_lifecycle,
         )
@@ -9224,6 +9224,12 @@ class ProxyFeature(Feature):
             # are visible, a refresh may evict another owner's live binding.
             self._assert_child_start_allowed()
             self._publish_tool_inventory(tools)
+            for event in startup_events:
+                if len(self._deferred_acknowledged_event_tasks) >= _MAX_DEFERRED_ACKNOWLEDGED_EVENTS:
+                    raise RuntimeError("isolated replacement startup ingress capacity exceeded")
+                self._defer_current_acknowledged_event(
+                    event, client, self._child_generation,
+                )
         except BaseException as exc:
             # A client whose event registration failed must not remain
             # reachable through host tools while its caller unwinds.  Shutdown
@@ -9359,11 +9365,33 @@ class ProxyFeature(Feature):
         self._restart_inventory_pending = False
         self._start_idle_monitor()
 
+    async def _await_bounded_client_inventory(
+        self, client: Any, *, operation_name: str,
+    ) -> Any:
+        """Retry a settled inventory timeout; fence an unsettled facade task."""
+        inventory_unsettled = False
+
+        def retain_unsettled_inventory(task: _HostOwnedFacadeOperation) -> None:
+            nonlocal inventory_unsettled
+            inventory_unsettled = True
+            self._retain_terminal_lifecycle_task(task, client)
+
+        try:
+            return await _await_owned_facade_lifecycle_operation(
+                client.list_tools(), name=operation_name,
+                on_late_task=retain_unsettled_inventory,
+            )
+        except _FacadeLifecycleOperationTimedOut:
+            if inventory_unsettled:
+                self._fence_terminal_retirement_timeout(client)
+                raise
+            raise EOFError("isolated feature inventory deadline exceeded") from None
+
     async def _start_detached_client(
         self, config: Optional[Dict[str, Any]] = None, *,
         child_environment: Dict[str, str] | None = None,
         bounded_lifecycle: bool = False,
-    ) -> tuple[Any, List[AgentTool]]:
+    ) -> tuple[Any, List[AgentTool], List[Any]]:
         """Start a child without making it reachable through this proxy.
 
         Keep startup and host publication separate so a newly started child is
@@ -9372,8 +9400,12 @@ class ProxyFeature(Feature):
         """
 
         child_config = self._host_config if config is None else config
+        startup_events: List[Any] = []
         try:
-            client = self._build_client(config=child_config, child_environment=child_environment)
+            client = self._build_client(
+                config=child_config, child_environment=child_environment,
+                startup_events=startup_events,
+            )
         except (
             IsolatedRuntimeNamespaceError,
             IsolatedRuntimeConfigurationError,
@@ -9402,11 +9434,8 @@ class ProxyFeature(Feature):
             # Inside the guard: a refused schema (IsolatedToolSchemaError)
             # must retire this child, which nothing else would reach.
             if bounded_lifecycle:
-                advertised = await _await_owned_facade_lifecycle_operation(
-                    client.list_tools(),
-                    name=f"isolated-replacement-inventory:{self.name}",
-                    on_timeout=lambda: self._fence_terminal_retirement_timeout(client),
-                    on_late_task=lambda task: self._retain_terminal_lifecycle_task(task, client),
+                advertised = await self._await_bounded_client_inventory(
+                    client, operation_name=f"isolated-replacement-inventory:{self.name}",
                 )
                 tools = await self._read_client_tool_inventory(
                     client, advertised=advertised,
@@ -9449,7 +9478,7 @@ class ProxyFeature(Feature):
                     "its runtime contract."
                 ) from exc
             raise
-        return client, tools
+        return client, tools, startup_events
 
     def _publish_client(
         self,
@@ -15404,7 +15433,8 @@ class ProxyFeature(Feature):
         return environment
 
     def _build_client(self, config: Optional[Dict[str, Any]] = None, *,
-                      child_environment: Dict[str, str] | None = None) -> Any:
+                      child_environment: Dict[str, str] | None = None,
+                      startup_events: List[Any] | None = None) -> Any:
         self._assert_child_start_allowed()
         factory = self._client_factory
         if factory is None:
@@ -15441,7 +15471,13 @@ class ProxyFeature(Feature):
             # for its entire physical child. Bind the exact client and the
             # generation it will receive on publication, so a live config
             # close can retain current events without admitting retired ones.
-            if constructor_client is not None:
+            if (constructor_client is not None and startup_events is not None
+                    and constructor_client is not self._client
+                    and self._event_ingress_acknowledgement(event) is not None):
+                if len(startup_events) >= _MAX_DEFERRED_ACKNOWLEDGED_EVENTS:
+                    raise RuntimeError("isolated replacement startup ingress capacity exceeded")
+                startup_events.append(_snapshot_host_ingress_payload(event))
+            elif constructor_client is not None:
                 await self._handle_event(
                     event, source_client=constructor_client,
                     source_generation=constructor_generation,
@@ -16726,26 +16762,11 @@ class ProxyFeature(Feature):
                             if not pre_start_subscription:
                                 await self._register_event_handler(client)
                             inventory_pending = True
-                            inventory_unsettled = False
-
-                            def retain_unsettled_inventory(task: _HostOwnedFacadeOperation) -> None:
-                                nonlocal inventory_unsettled
-                                inventory_unsettled = True
-                                self._retain_terminal_lifecycle_task(task, client)
-
                             try:
-                                advertised = await _await_owned_facade_lifecycle_operation(
-                                    client.list_tools(),
-                                    name=f"isolated-supervisor-inventory:{self.name}",
-                                    on_late_task=retain_unsettled_inventory,
+                                advertised = await self._await_bounded_client_inventory(
+                                    client,
+                                    operation_name=f"isolated-supervisor-inventory:{self.name}",
                                 )
-                            except _FacadeLifecycleOperationTimedOut:
-                                if inventory_unsettled:
-                                    self._fence_terminal_retirement_timeout(client)
-                                    raise
-                                raise EOFError(
-                                    "isolated feature inventory deadline exceeded"
-                                ) from None
                             except ProtocolError:
                                 # A cut-off JSON-RPC frame is reported as a
                                 # protocol error by the SDK reader, as is a

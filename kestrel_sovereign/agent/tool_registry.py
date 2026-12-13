@@ -164,12 +164,15 @@ def _tool_implementation(tool, *, concrete):
     """Snapshot both the execution boundary and any separately bound delegate."""
     declared = getattr(tool, "func", None)
     return (
-        _callable_binding(getattr(tool, "execute", None), tool, stable=concrete),
-        _callable_binding(declared, tool, stable=concrete) if declared is not None else None,
+        _callable_binding(getattr(tool, "execute", None), tool, stable=concrete,
+                          include_dispatch_values=not concrete),
+        (_callable_binding(declared, tool, stable=concrete,
+                           include_dispatch_values=not concrete)
+         if declared is not None else None),
     )
 
 
-def _callable_binding(execute, tool, *, stable):
+def _callable_binding(execute, tool, *, stable, include_dispatch_values=False):
     applications = []
     while isinstance(execute, partial):
         applications.append(_freeze_binding((execute.args, execute.keywords),
@@ -183,6 +186,7 @@ def _callable_binding(execute, tool, *, stable):
     if isinstance(function, FunctionType):
         fields = freeze(_wrapper_method_fields(
             function, wrapper_class.__mro__, include_execution_state=False,
+            include_dispatch_values=include_dispatch_values,
         ))
         implementation = (_BindingReference(function), fields) if stable else fields
     else:
@@ -309,11 +313,16 @@ _NONEXECUTABLE_CAPTURE = object()
 
 def _wrapper_method_fields(
     method, wrapper_classes, ancestors=frozenset(), *, include_execution_state=True,
+    include_dispatch_values=False,
 ):
     """Retain wrapper code through decorators and normalize its own class cell."""
     captures = []
     seen = ancestors | {method}
     wrapped = getattr(method, "__wrapped__", None)
+    written_captures = {
+        instruction.argval for instruction in dis.get_instructions(method)
+        if instruction.opname in ("STORE_DEREF", "DELETE_DEREF")
+    }
     for name, cell in zip(method.__code__.co_freevars, method.__closure__ or ()):
         try:
             value = cell.cell_contents
@@ -326,15 +335,19 @@ def _wrapper_method_fields(
             value = _wrapper_method_fields(
                 value, wrapper_classes, seen,
                 include_execution_state=include_execution_state,
+                include_dispatch_values=include_dispatch_values,
             )
         elif not include_execution_state and not callable(value):
             frozen = _freeze_binding(value, retain_containers=True)
             if (isinstance(value, BaseException)
-                    or (not isinstance(frozen, _BindingReference)
+                    or ((not include_dispatch_values or name in written_captures)
+                        and not isinstance(frozen, _BindingReference)
                         and not _executable_binding_entries(frozen))):
                 # Scalar/container state can advance between calls. An opaque
                 # object is an execution backend until proven otherwise, so
                 # retain its identity even if the object is not callable.
+                # A rebuilt method's read-only captures can instead be
+                # destinations and retain their selected values.
                 value = _NONEXECUTABLE_CAPTURE
         captures.append(value)
     return method.__code__, tuple(captures), method.__defaults__, method.__kwdefaults__
@@ -397,6 +410,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
         if isinstance(method, FunctionType) and method.__qualname__ == f"{cls.__qualname__}.{name}":
             return freeze(_wrapper_method_fields(
                 method, (cls,), include_execution_state=include_execution_state,
+                include_dispatch_values=include_dispatch_values,
             ))
         return freeze(method)
 

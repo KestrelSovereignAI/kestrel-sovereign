@@ -18697,6 +18697,77 @@ async def test_health_restart_rebinds_constructor_only_callback(monkeypatch, tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["start", "inventory"])
+async def test_constructor_only_replacement_retains_acknowledged_start_event(
+    monkeypatch, tmp_path, stage,
+):
+    """An early polling event waits for publication and gate reopening."""
+    from kestrel_sdk.isolated_feature import HostIngressCapabilities
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+    delivered = []
+    completed = []
+    clients = []
+
+    class ChannelFeature(FakeChannelFeature):
+        async def handle_inbound(self, message):
+            delivered.append(message.id)
+            return SimpleNamespace(durably_admitted=True)
+
+    class ConstructorOnlyClient(TelegramChannelClient):
+        on_event = None
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            clients.append(self)
+            self.host_ingress_capabilities = HostIngressCapabilities(
+                names=("telegram-polling-ack", "telegram-polling-nack")
+            )
+
+        async def start(self):
+            await super().start()
+            if len(clients) == 2 and stage == "start":
+                await self.kwargs["event_handler"](_acknowledged_telegram_event(
+                    "telegram:v2:bot:42:update:startup",
+                ))
+
+        async def list_tools(self):
+            if len(clients) == 2 and stage == "inventory":
+                await self.kwargs["event_handler"](_acknowledged_telegram_event(
+                    "telegram:v2:bot:42:update:startup",
+                ))
+            return await super().list_tools()
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+        async def call_host_ingress(self, name, payload=None):
+            completed.append(name)
+            return {"status": "ok", "http_status": 200, "state": "acknowledged"}
+
+    agent = Mock(did=_TEST_AGENT_DID, features={"ChannelFeature": ChannelFeature()})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=ConstructorOnlyClient)
+    try:
+        await feature.initialize()
+        unhealthy.set()
+        await wait_until(lambda: feature._health_restart_count == 1,
+                         timeout=10, message="Replacement did not publish")
+        await wait_until(lambda: bool(delivered) and bool(completed),
+                         timeout=3, message="Startup event was not acknowledged")
+        assert delivered == ["telegram:v2:bot:42:update:startup"]
+        assert completed == ["telegram-polling-ack"]
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("transport_error", [EOFError, BrokenPipeError])
 async def test_constructor_only_recovery_retries_retired_inventory_failure(
     monkeypatch, tmp_path, transport_error,
@@ -18738,6 +18809,52 @@ async def test_constructor_only_recovery_retries_retired_inventory_failure(
         assert clients[1].stopped
         assert feature._client is clients[2]
         assert not feature._traffic_gate.sealed
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_constructor_only_recovery_retries_settled_inventory_timeout(
+    monkeypatch, tmp_path,
+):
+    """A cooperatively cancelled replacement inventory permits a fresh child."""
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+    clients = []
+
+    class ConstructorOnlyClient(FakeIsolatedClient):
+        on_event = None
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            clients.append(self)
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+        async def list_tools(self):
+            if len(clients) == 2:
+                await asyncio.Event().wait()
+            return await super().list_tools()
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=ConstructorOnlyClient)
+    try:
+        await feature.initialize()
+        monkeypatch.setattr(isolated_runtime, "_FACADE_LIFECYCLE_OPERATION_TIMEOUT", 0.02)
+        unhealthy.set()
+        await wait_until(lambda: feature._health_restart_count == 1,
+                         timeout=10, message="Settled timeout did not recover")
+        assert len(clients) == 3
+        assert clients[1].stopped
+        assert feature._client is clients[2]
+        assert not feature._terminal_lifecycle_latched
     finally:
         await feature.shutdown()
 
@@ -18790,6 +18907,7 @@ async def test_constructor_only_recovery_bounds_replacement_lifecycle(
 
     unhealthy = asyncio.Event()
     clients = []
+    inventory_release = asyncio.Event()
 
     class ConstructorOnlyClient(FakeIsolatedClient):
         on_event = None
@@ -18811,7 +18929,10 @@ async def test_constructor_only_recovery_bounds_replacement_lifecycle(
 
         async def list_tools(self):
             if len(clients) == 2 and hang_stage == "inventory":
-                await asyncio.Event().wait()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    await inventory_release.wait()
             return await super().list_tools()
 
     agent = Mock(did=_TEST_AGENT_DID, features={})
@@ -18829,6 +18950,7 @@ async def test_constructor_only_recovery_bounds_replacement_lifecycle(
             feature._reload_lock.release()
         assert feature._traffic_gate.sealed
     finally:
+        inventory_release.set()
         await feature.shutdown()
 
 
