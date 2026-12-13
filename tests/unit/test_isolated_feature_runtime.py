@@ -19561,6 +19561,47 @@ async def test_deferred_ack_drops_after_same_child_config_change(monkeypatch, tm
 
 
 @pytest.mark.asyncio
+async def test_deferred_cursor_retries_after_same_child_config_change(
+    monkeypatch, tmp_path,
+):
+    """A live producer needs NACK when its selected config is superseded."""
+    from tests.utils.async_waits import wait_until
+
+    feature = await _started_startup_ingress_proxy(monkeypatch, tmp_path)
+    delivered = []
+    retries = []
+
+    async def route(message, **_kwargs):
+        delivered.append(message["id"])
+        return SimpleNamespace(durably_admitted=True)
+
+    feature._route_validated_inbound = route
+    feature._schedule_event_ingress_retry = lambda client, request, **_kwargs: (
+        retries.append((client, request.name))
+    )
+    try:
+        await feature._close_traffic_gate()
+        feature._restart_inventory_child_generation = feature._child_generation
+        key = {"dedupe_key": "message-one"}
+        feature._defer_current_acknowledged_event({
+            "type": "channel.inbound",
+            "payload": {
+                "message": {"id": "message-one", "metadata": key},
+                "_host_ingress_ack": {"name": "ack", "payload": key},
+                "_host_ingress_retry": {"name": "retry", "payload": key},
+            },
+        }, feature._client, feature._child_generation)
+        feature._cache_host_config({"label": "later"})
+        await feature._reopen_traffic_gate()
+        await wait_until(lambda: not feature._deferred_acknowledged_event_tasks,
+                         timeout=2, message="Deferred cursor did not settle")
+        assert delivered == []
+        assert retries == [(feature._client, "retry")]
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_startup_ack_waits_for_its_selected_config(monkeypatch, tmp_path):
     """A startup cursor callback can route after its selected config is cached."""
     from tests.utils.async_waits import wait_until

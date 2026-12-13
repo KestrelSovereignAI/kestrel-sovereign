@@ -410,6 +410,47 @@ def _dispatch_map_binding(value, mutable_keys):
     return type(value), identity, selected, delegates
 
 
+def _append_only_list_uses(method, *, receiver=None, receiver_captures=frozenset()):
+    """Prove list accesses are only built-in append and length observations.
+
+    An unfamiliar access leaves the list as a selected dispatch input. This
+    permits an execution history to grow without exempting indexed routes.
+    """
+
+    if method.__globals__.get("len", len) is not len:
+        return {}
+    instructions = tuple(dis.get_instructions(method))
+    uses = {}
+    for index, instruction in enumerate(instructions):
+        source = None
+        length_offset = 1
+        if (instruction.opname == "LOAD_DEREF"
+                and instruction.argval not in receiver_captures):
+            source = ("capture", instruction.argval)
+        elif instruction.opname == "LOAD_ATTR" and index:
+            preceding = instructions[index - 1]
+            if ((preceding.opname.startswith("LOAD_FAST")
+                 and preceding.argval == receiver)
+                    or (preceding.opname == "LOAD_DEREF"
+                        and preceding.argval in receiver_captures)):
+                source = ("field", instruction.argval)
+                length_offset = 2
+        if source is None:
+            continue
+        following = instructions[index + 1] if index + 1 < len(instructions) else None
+        before_length = (instructions[index - length_offset]
+                         if index >= length_offset else None)
+        append = (following is not None
+                  and following.opname in {"LOAD_ATTR", "LOAD_METHOD"}
+                  and following.argval == "append")
+        length = (before_length is not None
+                  and before_length.opname == "LOAD_GLOBAL"
+                  and before_length.argval == "len")
+        was_appended, was_safe = uses.get(source, (False, True))
+        uses[source] = (was_appended or append, was_safe and (append or length))
+    return uses
+
+
 def _wrapper_method_fields(
     method, wrapper_classes, ancestors=frozenset(), *, include_execution_state=True,
     include_dispatch_values=False, wrapper=None,
@@ -423,6 +464,8 @@ def _wrapper_method_fields(
         if instruction.opname in ("STORE_DEREF", "DELETE_DEREF")
     }
     subscript_captures = _subscript_mutation_sources(method)[1]
+    list_uses = _append_only_list_uses(method)
+
     for name, cell in zip(method.__code__.co_freevars, method.__closure__ or ()):
         try:
             value = cell.cell_contents
@@ -440,6 +483,9 @@ def _wrapper_method_fields(
                 include_dispatch_values=include_dispatch_values,
                 wrapper=wrapper,
             )
+        elif (not include_execution_state and type(value) is list
+              and list_uses.get(("capture", name)) == (True, True)):
+            value = _NONEXECUTABLE_CAPTURE
         elif not include_execution_state and not callable(value):
             frozen = _freeze_binding(value, retain_containers=True)
             if isinstance(value, Mapping):
@@ -476,6 +522,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
 
     execution_fields = set()
     written_fields = set()
+    list_field_uses = {}
     subscript_fields = {}
     inspected_methods = set()
     for name in ("execute", "func"):
@@ -496,6 +543,18 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
                     except ValueError:
                         continue
                 instructions = tuple(dis.get_instructions(method))
+                for source, (appended, safe) in _append_only_list_uses(
+                    method, receiver=receiver,
+                    receiver_captures=receiver_captures,
+                ).items():
+                    if source[0] != "field":
+                        continue
+                    prior_appended, prior_safe = list_field_uses.get(
+                        source[1], (False, True)
+                    )
+                    list_field_uses[source[1]] = (
+                        prior_appended or appended, prior_safe and safe,
+                    )
                 for field, keys in _subscript_mutation_sources(
                     method, receiver=receiver,
                     receiver_captures=receiver_captures,
@@ -522,16 +581,18 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
         # not part of the registration merely because they are opaque.
         return name in execution_fields and isinstance(binding, _BindingReference)
 
-    def dispatch_value(name):
+    def dispatch_value(name, value):
         # Every read-only field used by execution is a selected dispatch
         # input, including scalar destinations on a retained concrete handle.
         # Direct writes were removed from execution_fields above.
-        return name in execution_fields
+        return (name in execution_fields
+                and not (type(value) is list
+                         and list_field_uses.get(name) == (True, True)))
 
     def binding_for(name, value):
-        if dispatch_value(name) and isinstance(value, Mapping):
+        if dispatch_value(name, value) and isinstance(value, Mapping):
             return _dispatch_map_binding(value, subscript_fields.get(name, ()))
-        return freeze(value, dispatch=dispatch_value(name))
+        return freeze(value, dispatch=dispatch_value(name, value))
 
     callables = {"execute", "func"}
     bindings = {}
@@ -540,7 +601,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
             continue
         binding = binding_for(name, value)
         if (include_execution_state or callable(value)
-                or dispatch_value(name)
+                or dispatch_value(name, value)
                 or opaque_backend(name, binding)
                 or _executable_binding_entries(binding)):
             bindings[name] = binding
@@ -567,7 +628,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
                     continue
                 binding = binding_for(name, value)
                 if (include_execution_state or callable(value)
-                        or dispatch_value(name)
+                        or dispatch_value(name, value)
                         or opaque_backend(name, binding)
                         or _executable_binding_entries(binding)):
                     bindings[depth, name] = binding
@@ -579,7 +640,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
             else:
                 binding = method_binding(member, cls, name)
                 if (include_execution_state or callable(member)
-                        or dispatch_value(name)
+                        or dispatch_value(name, member)
                         or opaque_backend(name, binding)
                         or _executable_binding_entries(binding)):
                     bindings[depth, name] = binding

@@ -18029,8 +18029,17 @@ class ProxyFeature(Feature):
                     # first gate reopens. Its event must remain unacknowledged
                     # so the producer restarts from the same durable cursor.
                     if (deferred.source_client is not self._client
-                            or deferred.source_generation != self._child_generation
-                            or deferred.config_generation != self._host_config_generation):
+                            or deferred.source_generation != self._child_generation):
+                        return
+                    if deferred.config_generation != self._host_config_generation:
+                        # The same serial producer is still waiting for a
+                        # completion. Retry its cursor under the new config
+                        # without admitting the stale message or sending ACK.
+                        if deferred.retry is not None:
+                            self._schedule_event_ingress_retry(
+                                deferred.source_client, deferred.retry,
+                                source_generation=deferred.source_generation,
+                            )
                         return
                     admission = await self._route_validated_inbound(
                         deferred.message,

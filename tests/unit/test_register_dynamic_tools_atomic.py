@@ -297,6 +297,95 @@ def test_instance_cursor_assignment_from_helper_can_advance():
     validate()
 
 
+def test_recreated_wrapper_can_advance_append_only_capture():
+    """A closure's append-only result history is execution state."""
+    def wrapper(history):
+        class HistoryTool(_Tool):
+            async def execute(self):
+                history.append("used")
+                return len(history)
+        return HistoryTool("sample")
+
+    history = []
+    host = SimpleNamespace(features={})
+    feature = SimpleNamespace(
+        agent=host, enabled=True, get_tools=lambda: [wrapper(history)],
+    )
+    host.features["sample"] = feature
+    validate = _capture_tool_feature_registration(
+        host, feature.get_tools()[0], feature, from_catalog=True,
+    )
+    validate()
+    history.append("used")
+    validate()
+
+
+def test_recreated_wrapper_pins_read_only_list_route():
+    """A list captured only for dispatch remains a selected input."""
+    def wrapper(routes):
+        class RouteTool(_Tool):
+            async def execute(self):
+                return routes[0]
+        return RouteTool("sample")
+
+    routes = ["approved"]
+    host = SimpleNamespace(features={})
+    feature = SimpleNamespace(
+        agent=host, enabled=True, get_tools=lambda: [wrapper(routes)],
+    )
+    host.features["sample"] = feature
+    validate = _capture_tool_feature_registration(
+        host, feature.get_tools()[0], feature, from_catalog=True,
+    )
+    validate()
+    routes[0] = "different"
+    with pytest.raises(ResourceConflict, match="Feature catalog tool registration changed"):
+        validate()
+
+
+def test_concrete_tool_can_advance_append_only_history():
+    """A retained handle does not revoke itself by appending a result."""
+    class HistoryTool(_Tool):
+        def __init__(self):
+            super().__init__("sample")
+            self.history = []
+
+        async def execute(self):
+            self.history.append("used")
+            return len(self.history)
+
+    tool = HistoryTool()
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    tool.history.append("used")
+    validate()
+
+
+def test_concrete_tool_pins_list_route_even_if_it_appends():
+    """Reading an indexed destination keeps an otherwise mutable list pinned."""
+    class RouteTool(_Tool):
+        def __init__(self):
+            super().__init__("sample")
+            self.routes = ["approved"]
+
+        async def execute(self):
+            self.routes.append("used")
+            return self.routes[0]
+
+    tool = RouteTool()
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    tool.routes[0] = "different"
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        validate()
+
+
 @pytest.mark.parametrize("storage", ["closure", "instance"])
 def test_mutable_cursor_does_not_exempt_shared_dispatch_value(storage):
     """A writable cursor cannot let a later destination change pass admission."""
