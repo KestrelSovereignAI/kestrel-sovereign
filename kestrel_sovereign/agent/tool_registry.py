@@ -351,20 +351,23 @@ def _wrapper_bindings(tool, *, include_execution_state=True):
 
     execution_fields = set()
     written_fields = set()
+    inspected_methods = set()
     for name in ("execute", "func"):
         method = getattr(type(tool), name, None)
-        if not isinstance(method, FunctionType) or not method.__code__.co_varnames:
-            continue
-        receiver = method.__code__.co_varnames[0]
-        previous = None
-        for instruction in dis.get_instructions(method):
-            if (previous is not None and previous.opname.startswith("LOAD_FAST")
-                    and previous.argval == receiver):
-                if instruction.opname in ("LOAD_ATTR", "LOAD_METHOD"):
-                    execution_fields.add(instruction.argval)
-                elif instruction.opname == "STORE_ATTR":
-                    written_fields.add(instruction.argval)
-            previous = instruction
+        while isinstance(method, FunctionType) and method not in inspected_methods:
+            inspected_methods.add(method)
+            if method.__code__.co_varnames:
+                receiver = method.__code__.co_varnames[0]
+                previous = None
+                for instruction in dis.get_instructions(method):
+                    if (previous is not None and previous.opname.startswith("LOAD_FAST")
+                            and previous.argval == receiver):
+                        if instruction.opname in ("LOAD_ATTR", "LOAD_METHOD"):
+                            execution_fields.add(instruction.argval)
+                        elif instruction.opname == "STORE_ATTR":
+                            written_fields.add(instruction.argval)
+                    previous = instruction
+            method = getattr(method, "__wrapped__", None)
     execution_fields.difference_update(written_fields)
 
     def opaque_backend(name, binding):

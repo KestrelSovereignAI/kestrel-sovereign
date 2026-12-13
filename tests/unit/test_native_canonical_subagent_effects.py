@@ -748,6 +748,47 @@ async def test_mounted_tool_keeps_binding_after_recording_completion_time():
     require_current()
 
 
+def test_mounted_decorated_tool_rejects_backend_replacement():
+    """A transparent executor wrapper still binds the backend it invokes."""
+    from functools import wraps
+    from types import SimpleNamespace
+
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sdk.tools import ToolCategory, ToolSchema
+    from kestrel_sovereign.agent import tool_registry
+
+    def transparent(method):
+        @wraps(method)
+        async def forward(self):
+            return await method(self)
+        return forward
+
+    class MountedTool:
+        name = "decorated_backend"
+        schema = ToolSchema(name, "Use the bound backend", ToolCategory.UTILITY)
+
+        def __init__(self):
+            self.client = object()
+
+        @transparent
+        async def execute(self):
+            return self.client
+
+    selected = MountedTool()
+    host = SimpleNamespace(
+        _direct_tools={selected.name: selected},
+        _tool_to_feature={selected.name: "owner"},
+        _explored_features={"owner": object()},
+    )
+    require_current = tool_registry._capture_tool_feature_registration(
+        host, selected, tool_name=selected.name,
+    )
+    require_current()
+    selected.client = object()
+    with pytest.raises(ResourceConflict):
+        require_current()
+
+
 @pytest.mark.parametrize('inline', [False, True])
 async def test_custom_subagent_palette_preserves_explicit_tool_with_catalog_name(
     canonical_subagent, monkeypatch, inline,

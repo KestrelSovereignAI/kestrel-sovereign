@@ -9212,15 +9212,18 @@ class ProxyFeature(Feature):
                 client, tools, environment_digest=environment_digest,
             )
             published = True
+            if register_channel_bridge:
+                # Route reservation has already validated the candidate.
+                # Publish the bridge before the SDK can flush buffered inbound
+                # notifications through event registration.
+                self._register_channel_bridge(
+                    effective_config, preserve_registered=preserve_registered_channel,
+                )
             await self._register_event_handler(client)
             # Publish mounts only after event registration succeeds. Once they
             # are visible, a refresh may evict another owner's live binding.
             self._assert_child_start_allowed()
             self._publish_tool_inventory(tools)
-            if register_channel_bridge:
-                self._register_channel_bridge(
-                    effective_config, preserve_registered=preserve_registered_channel,
-                )
         except BaseException as exc:
             # A client whose event registration failed must not remain
             # reachable through host tools while its caller unwinds.  Shutdown
@@ -9459,7 +9462,8 @@ class ProxyFeature(Feature):
 
         Callers hold ``_reload_lock`` whenever replacing a live child.  The
         paired assignments deliberately happen before any event registration.
-        The channel bridge publishes only after route and tool validation.
+        The caller validates candidate routes before publishing either the
+        child or its channel bridge.
         """
 
         self._assert_child_start_allowed()
@@ -11209,6 +11213,7 @@ class ProxyFeature(Feature):
                     # A negotiated hook may already have mutated the old
                     # child. Replacing it from the active config after the
                     # generation-owned abort is the only safe response.
+                    release_live_route_reservation()
                     await self._run_owned_transition_cleanup(
                         transition,
                         force=lifecycle_result is not None,
@@ -13752,6 +13757,7 @@ class ProxyFeature(Feature):
                     selected_tool_registration()
                 current = proxy._channel_adapter
                 if (current is None
+                        or proxy._authoritative_inbound_channel_type() != current._channel_type
                         or adapter._send_tool != requested_name
                         or current._child_generation != adapter._child_generation
                         or current._channel_type != adapter._channel_type

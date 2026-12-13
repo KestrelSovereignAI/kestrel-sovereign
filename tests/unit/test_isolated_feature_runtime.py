@@ -6097,6 +6097,41 @@ async def test_proxy_bridges_channel_capability_into_registry(monkeypatch, tmp_p
 
 
 @pytest.mark.asyncio
+async def test_startup_registration_flushes_inbound_after_bridge_publication(
+    monkeypatch, tmp_path,
+):
+    """A buffered SDK notification reaches the channel during subscription."""
+    from tests.utils.async_waits import wait_until
+
+    channel_feature = FakeChannelFeature()
+    agent = Mock(did=_TEST_AGENT_DID, features={"ChannelFeature": channel_feature})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+
+    class BufferedClient(FakeIsolatedClient):
+        @property
+        def capabilities(self):
+            return {"channel": {"channel_type": "whatsapp", "send_tool": "ping"}}
+
+        async def set_event_handler(self, handler):
+            self.event_handler = handler
+            await handler({"type": "channel.inbound", "payload": {
+                "channel_type": "whatsapp", "direction": "inbound",
+                "sender": "+1", "recipient": "bot", "content": "boot",
+            }})
+
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=BufferedClient)
+    try:
+        await feature.initialize()
+        await wait_until(lambda: len(channel_feature.inbound) == 1,
+                         timeout=1, message="Buffered startup notification was dropped")
+        assert channel_feature.inbound[0].content == "boot"
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_replacement_bridge_uses_effective_config_for_outbound_and_inbound_authorization(
     monkeypatch, tmp_path
 ):
@@ -17129,9 +17164,7 @@ async def test_shutdown_during_event_registration_keeps_initialize_terminal(
         first_child = clients[0]
         assert feature._client is first_child
         assert feature.get_tools()
-        # The channel bridge is published only after event registration and
-        # route validation have completed.
-        assert channel_feature.registry.get("whatsapp") is None
+        assert channel_feature.registry.get("whatsapp") is not None
 
         shutdown_task = asyncio.create_task(feature.shutdown())
         await asyncio.sleep(0)
@@ -24062,6 +24095,74 @@ async def test_health_restart_republishes_a2a_skill_and_command_inventory(
 
 
 @pytest.mark.asyncio
+async def test_failed_live_promotion_releases_route_before_restoring_old_child(
+    native_tool_effect_agent, monkeypatch, tmp_path,
+):
+    """Rollback can reserve the old route after a candidate live apply."""
+    from kestrel_sovereign.a2a.scope import NativeRecipientScope
+    from tests.utils.native_a2a import manager_for
+
+    old_config = {"enabled": True, "prefix": "!ping"}
+    next_config = {"enabled": True, "prefix": "!next"}
+
+    class PromotionFailingStorage(_CASStorage):
+        async def compare_and_swap_node(self, node_id, expected, new_node):
+            if ("pending_config" not in new_node.properties
+                    and new_node.properties.get("config") == next_config):
+                raise OSError("storage offline during promotion")
+            return await super().compare_and_swap_node(node_id, expected, new_node)
+
+    class LiveClient(FakeIsolatedClient):
+        supports_config_transition = True
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.prefix = kwargs["config"].get("prefix", "!ping")
+
+        async def prepare_config_transition(self, config):
+            self.prefix = config["prefix"]
+            return ConfigTransitionResult.applied()
+
+        async def list_tools(self):
+            tools = await super().list_tools()
+            return [{**tools[0], "command_prefix": self.prefix}]
+
+    agent = await native_tool_effect_agent(did=_TEST_AGENT_DID)
+    agent.storage = PromotionFailingStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    manager = manager_for(
+        agent.tool_effect_store.backend, NativeRecipientScope(agent.did),
+        owns_backend=False,
+    )
+    await manager.initialize()
+    agent.task_manager = manager
+    agent._runtime_publication_ready.set()
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=LiveClient)
+    agent.features[feature.name] = feature
+    try:
+        await feature.persist_config(old_config)
+        await feature.initialize()
+        agent._wire_feature_a2a(feature)
+        old_client = feature._client
+
+        with pytest.raises(RuntimeError, match="failed to persist config"):
+            await feature.set_config(next_config)
+
+        assert old_client.stopped is True
+        assert feature._client is not old_client
+        assert await feature.get_config() == old_config
+        assert manager.get_agent_for_command("!ping") == (feature.name, "ping")
+        assert manager.get_agent_for_command("!next") is None
+        assert manager._reserved_command_routes == {}
+        assert not feature._traffic_gate.sealed
+    finally:
+        await feature.shutdown()
+        agent.task_manager = None
+        await manager.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "transition_action,during_promotion,restore_race,check_channel",
     [
@@ -25704,7 +25805,7 @@ async def test_repeated_restart_inventory_failures_allow_terminal_config_repair(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("replacement", ["changed-send", "new-child"])
+@pytest.mark.parametrize("replacement", ["changed-send", "new-child", "displaced"])
 async def test_channel_send_waiting_for_recovery_revalidates_its_bridge(
     monkeypatch, tmp_path, replacement,
 ):
@@ -25739,15 +25840,22 @@ async def test_channel_send_waiting_for_recovery_revalidates_its_bridge(
         await feature._close_traffic_gate()
         send = asyncio.create_task(old_adapter.send_message("recipient", "hello"))
         await asyncio.sleep(0)
-        if replacement == "changed-send":
+        if replacement == "displaced":
+            agent.features["ChannelFeature"].registry.register(
+                SimpleNamespace(channel_type="whatsapp")
+            )
+        elif replacement == "changed-send":
             client.send_tool = "new_send"
         else:
             feature._child_generation += 1
-        tools = await feature._read_client_tool_inventory(client)
-        feature._publish_refreshed_client_inventory(
-            client, tools, None, preserve_registered_channel=True,
-        )
-        assert feature._channel_adapter is not old_adapter
+        if replacement != "displaced":
+            tools = await feature._read_client_tool_inventory(client)
+            feature._publish_refreshed_client_inventory(
+                client, tools, None, preserve_registered_channel=True,
+            )
+            assert feature._channel_adapter is not old_adapter
+        else:
+            assert feature._channel_adapter is old_adapter
         await feature._reopen_traffic_gate()
         with pytest.raises(ResourceConflict, match="channel bridge changed"):
             await asyncio.wait_for(send, timeout=1)
