@@ -567,44 +567,70 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
     list_field_uses = {}
     subscript_fields = {}
     inspected_methods = set()
+    pending_methods = []
     for name in ("execute", "func"):
         bound = getattr(tool, name, None)
-        for member in (getattr(type(tool), name, None), getattr(bound, "__func__", bound)):
-            method = member
-            while isinstance(method, FunctionType) and method not in inspected_methods:
-                inspected_methods.add(method)
-                receiver = (method.__code__.co_varnames[0]
-                            if method.__code__.co_argcount else None)
-                receiver_captures = set()
-                for capture_name, cell in zip(
-                    method.__code__.co_freevars, method.__closure__ or (),
-                ):
-                    try:
-                        if cell.cell_contents is tool:
-                            receiver_captures.add(capture_name)
-                    except ValueError:
-                        continue
-                for source, (appended, safe) in _append_only_list_uses(
-                    method, receiver=receiver,
-                    receiver_captures=receiver_captures,
-                ).items():
-                    if source[0] != "field":
-                        continue
-                    prior_appended, prior_safe = list_field_uses.get(
-                        source[1], (False, True)
-                    )
-                    list_field_uses[source[1]] = (
-                        prior_appended or appended, prior_safe and safe,
-                    )
-                subscript_sources, _, read_attrs, written_attrs = _subscript_mutation_sources(
-                    method, receiver=receiver,
-                    receiver_captures=receiver_captures,
+        pending_methods.extend((
+            (getattr(type(tool), name, None), True),
+            (getattr(bound, "__func__", bound), getattr(bound, "__self__", None) is tool),
+        ))
+    while pending_methods:
+        method, on_tool = pending_methods.pop()
+        if not isinstance(method, FunctionType) or method in inspected_methods:
+            continue
+        inspected_methods.add(method)
+        receiver = (method.__code__.co_varnames[0]
+                    if method.__code__.co_argcount else None)
+        receiver_captures = set()
+        for capture_name, cell in zip(
+            method.__code__.co_freevars, method.__closure__ or (),
+        ):
+            try:
+                if cell.cell_contents is tool:
+                    receiver_captures.add(capture_name)
+            except ValueError:
+                continue
+        on_tool = on_tool or bool(receiver_captures)
+        for source, (appended, safe) in _append_only_list_uses(
+            method, receiver=receiver,
+            receiver_captures=receiver_captures,
+        ).items():
+            if source[0] != "field":
+                continue
+            prior_appended, prior_safe = list_field_uses.get(
+                source[1], (False, True)
+            )
+            list_field_uses[source[1]] = (
+                prior_appended or appended, prior_safe and safe,
+            )
+        subscript_sources, _, read_attrs, written_attrs = _subscript_mutation_sources(
+            method, receiver=receiver,
+            receiver_captures=receiver_captures,
+        )
+        for field, keys in subscript_sources.items():
+            subscript_fields.setdefault(field, set()).update(keys)
+        execution_fields.update(read_attrs)
+        written_fields.update(written_attrs)
+        pending_methods.append((getattr(method, "__wrapped__", None), on_tool))
+        if on_tool:
+            for field in read_attrs:
+                member = next(
+                    (vars(cls)[field] for cls in type(tool).__mro__
+                     if field in vars(cls)), None,
                 )
-                for field, keys in subscript_sources.items():
-                    subscript_fields.setdefault(field, set()).update(keys)
-                execution_fields.update(read_attrs)
-                written_fields.update(written_attrs)
-                method = getattr(method, "__wrapped__", None)
+                if isinstance(member, property):
+                    pending_methods.append((member.fget, True))
+                elif isinstance(member, (staticmethod, classmethod)):
+                    pending_methods.append((member.__func__, True))
+                elif isinstance(member, FunctionType):
+                    pending_methods.append((member, True))
+                else:
+                    bound_helper = getattr(tool, "__dict__", {}).get(field)
+                    while isinstance(bound_helper, partial):
+                        bound_helper = bound_helper.func
+                    if (isinstance(bound_helper, MethodType)
+                            and bound_helper.__self__ is tool):
+                        pending_methods.append((bound_helper.__func__, True))
     execution_fields.difference_update(written_fields)
 
     def opaque_backend(name, binding):

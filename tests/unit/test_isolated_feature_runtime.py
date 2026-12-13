@@ -19507,6 +19507,30 @@ async def test_startup_backlog_overflow_is_bounded_and_nonfatal(
 
 
 @pytest.mark.asyncio
+async def test_malformed_startup_notification_does_not_abort_recovery(
+    monkeypatch, tmp_path, caplog,
+):
+    """One invalid wire payload cannot close the reader before inventory."""
+    feature = await _started_startup_ingress_proxy(monkeypatch, tmp_path)
+    try:
+        startup = isolated_runtime._StartupInboundIngress()
+        nested = {"id": "invalid"}
+        for _ in range(100):
+            nested = [nested]
+        assert feature._buffer_startup_event(startup, {
+            "type": "channel.inbound", "payload": nested,
+        })
+        assert startup.events == []
+        assert "malformed startup ingress" in caplog.text
+        assert feature._buffer_startup_event(startup, {
+            "type": "channel.inbound", "payload": {"id": "valid"},
+        })
+        assert len(startup.events) == 1
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_startup_invalid_ack_routes_as_legacy_message(monkeypatch, tmp_path):
     """A bad non-Telegram ACK must not turn a deliverable message into a drop."""
     from tests.utils.async_waits import wait_until

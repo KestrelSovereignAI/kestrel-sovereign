@@ -276,6 +276,81 @@ def test_concrete_augmented_cursor_advances_without_exempting_route():
         validate()
 
 
+def test_concrete_helper_backend_change_revokes_selection():
+    """An unchanged helper cannot mask a replaced client used by execution."""
+    class HelperTool(_Tool):
+        def __init__(self):
+            super().__init__("sample")
+            self.client = object()
+
+        def deliver(self):
+            return self.client
+
+        async def execute(self):
+            return self.deliver()
+
+    tool = HelperTool()
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    tool.client = object()
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        validate()
+
+
+def test_concrete_nested_helper_backend_change_revokes_selection():
+    """Fields read by transitively called helpers are part of admission."""
+    class HelperTool(_Tool):
+        def __init__(self):
+            super().__init__("sample")
+            self.client = object()
+
+        def backend(self):
+            return self.client
+
+        def deliver(self):
+            return self.backend()
+
+        async def execute(self):
+            return self.deliver()
+
+    tool = HelperTool()
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    tool.client = object()
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        validate()
+
+
+def test_concrete_helper_cursor_can_advance():
+    """Inspecting a helper still exempts its own proven cursor write."""
+    class HelperTool(_Tool):
+        def __init__(self):
+            super().__init__("sample")
+            self.cursor = 0
+
+        def advance(self):
+            self.cursor += 1
+            return self.cursor
+
+        async def execute(self):
+            return self.advance()
+
+    tool = HelperTool()
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    tool.cursor = 1
+    validate()
+
+
 def test_instance_assigned_execute_pins_its_wrapper_dispatch_map():
     """A closure over its own tool must retain the fields that execution reads."""
     tool = _Tool("sample")

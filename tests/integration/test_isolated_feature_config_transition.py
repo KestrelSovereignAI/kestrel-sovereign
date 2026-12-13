@@ -206,6 +206,83 @@ async def test_proxy_forwards_empty_config_through_real_subprocess_wrapper(
 
 
 @pytest.mark.asyncio
+async def test_real_sdk_restart_drops_malformed_startup_event_before_inventory(
+    monkeypatch, tmp_path, caplog,
+):
+    """A malformed SDK notification cannot kill the replacement's reader."""
+    from tests.utils.async_waits import wait_until
+
+    marker = tmp_path / "first-start"
+    service_script = tmp_path / "malformed_startup_service.py"
+    service_script.write_text(
+        "\n".join([
+            f"#!{sys.executable}",
+            "import asyncio",
+            "import os",
+            "from pathlib import Path",
+            "from kestrel_sdk.isolated_feature import IsolatedFeatureService",
+            "from kestrel_sdk.isolated_feature.protocol import ToolMetadata",
+            "",
+            "class StartupService(IsolatedFeatureService):",
+            "    def __init__(self):",
+            "        super().__init__(name='malformed-startup', version='1.0.0')",
+            "        self.register_tool(ToolMetadata(name='ping', description='Probe',",
+            "            input_schema={'type': 'object', 'properties': {}}), self.ping)",
+            "",
+            "    async def configure(self, config):",
+            "        marker = Path(os.environ['STARTUP_MARKER'])",
+            "        if marker.exists():",
+            "            value = {'id': 'invalid'}",
+            "            for _ in range(100):",
+            "                value = [value]",
+            "            await self.emit_event('channel.inbound', value)",
+            "        else:",
+            "            marker.write_text('started')",
+            "",
+            "    async def ping(self, arguments):",
+            "        return {'ready': True}",
+            "",
+            "async def main():",
+            "    await StartupService().run_stdio()",
+            "",
+            "asyncio.run(main())",
+        ])
+    )
+    service_script.chmod(0o755)
+    runtime = InstalledFeatureRuntime(
+        class_name="MalformedStartupFeature",
+        entry_point="test_pkg.feature:MalformedStartupFeature",
+        distribution="test-pkg",
+        runtime="isolated-venv",
+        service="malformed-startup-service",
+    )
+    agent = _hosted_lifecycle_agent(tmp_path)
+    monkeypatch.setenv("STARTUP_MARKER", str(marker))
+    monkeypatch.setenv(
+        "KESTREL_FEATURE_MALFORMEDSTARTUPFEATURE_BIN", str(service_script)
+    )
+    feature = ProxyFeature(agent, runtime)
+    try:
+        await feature.initialize()
+        first_process = feature._client.process
+        assert first_process is not None
+        first_process.kill()
+        await wait_until(
+            lambda: feature._health_restart_count == 1,
+            timeout=20, message="SDK replacement did not publish inventory",
+        )
+        assert "malformed startup ingress" in caplog.text
+        assert feature._client.process is not first_process
+        tool, = feature.get_tools()
+        result = await tool.execute()
+        assert result["success"] is True
+        assert result["result"] == {"ready": True}
+    finally:
+        await feature.shutdown()
+        await KestrelAgent._shutdown_background_tasks(agent)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('publishes_tool', [False, True])
 async def test_hosted_idle_retirement_reaps_and_cold_starts_real_subprocess(
     monkeypatch, tmp_path, publishes_tool,

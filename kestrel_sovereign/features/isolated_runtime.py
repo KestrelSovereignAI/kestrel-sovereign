@@ -9318,12 +9318,19 @@ class ProxyFeature(Feature):
         """Keep both callback sources in one bounded arrival-order buffer."""
         if not startup_ingress.active:
             return False
-        if self._is_pairing_event(event):
+        if not (self._is_pairing_event(event) or self._is_inbound_event(event)):
+            return False
+        try:
+            detached_event = _snapshot_host_ingress_payload(event)
+        except (ProtocolError, TypeError, ValueError):
+            logger.warning("Dropping malformed startup ingress from isolated feature %s", self.name)
+            return True
+        if self._is_pairing_event(detached_event):
             startup_ingress.events = [
                 retained for retained in startup_ingress.events
                 if not self._is_pairing_event(retained)
             ]
-        elif self._is_inbound_event(event):
+        elif self._is_inbound_event(detached_event):
             if sum(self._is_inbound_event(retained)
                    for retained in startup_ingress.events) >= _MAX_STARTUP_INBOUND_EVENTS:
                 logger.warning(
@@ -9332,8 +9339,9 @@ class ProxyFeature(Feature):
                 )
                 return True
         else:
-            return False
-        startup_ingress.events.append(_snapshot_host_ingress_payload(event))
+            logger.warning("Dropping changed startup ingress from isolated feature %s", self.name)
+            return True
+        startup_ingress.events.append(detached_event)
         return True
 
     async def _replay_startup_ingress(
