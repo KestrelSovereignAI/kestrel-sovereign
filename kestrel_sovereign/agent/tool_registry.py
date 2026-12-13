@@ -1242,13 +1242,18 @@ class ToolRegistryMixin:
             bump_registry_generation(self)
         return len(to_remove)
 
-    def _unregister_feature_tool_mounts(self, feature, canonical_owner):
-        """Retire exact lifecycle mounts and return their formerly mounted names."""
+    def _feature_tool_mounts(self, feature):
+        """Identify the exact owner batches and mounted names of a feature."""
         owners = {owner for owner, batch in self._explored_features.items()
                   if isinstance(batch, _OwnerRegistration) and batch.feature is feature}
+        names = {name for name, owner in self._tool_to_feature.items() if owner in owners}
+        return owners, names
+
+    def _unregister_feature_tool_mounts(self, feature, canonical_owner):
+        """Retire exact lifecycle mounts and return their formerly mounted names."""
+        owners, removed = self._feature_tool_mounts(feature)
         if canonical_owner not in self._explored_features:
             self._pinned_features.discard(canonical_owner)
-        removed = {name for name, owner in self._tool_to_feature.items() if owner in owners}
         for owner in owners:
             self.unregister_dynamic_tools(owner)
         return removed

@@ -7884,6 +7884,7 @@ class KestrelAgent(
             getattr(feature, "name", None),
         )
         feature_tool_name = getattr(feature, "tool_name", feature_key)
+        _, original_mounted_names = self._feature_tool_mounts(feature)
         errors: List[BaseException] = []
 
         def retain_failure(error):
@@ -7974,7 +7975,9 @@ class KestrelAgent(
                 self._tool_context_hidden_features.discard(feature_key)
                 self._tool_context_hidden_features.discard(feature.__class__.__name__)
             if isinstance(getattr(self, "_tool_context_hidden_tools", None), set):
-                self._tool_context_hidden_tools.difference_update(to_remove)
+                self._tool_context_hidden_tools.difference_update(
+                    to_remove | original_mounted_names
+                )
         except (Exception, asyncio.CancelledError, BaseExceptionGroup) as exc:
             retain_failure(exc)
             logging.exception(

@@ -19194,6 +19194,129 @@ async def test_replacement_retirement_waits_for_unsettled_inventory_health(
 
 
 @pytest.mark.asyncio
+async def test_fenced_replacement_releases_retired_ack_slot(monkeypatch, tmp_path):
+    """An old gate waiter cannot consume a replacement's startup ACK slot."""
+    from kestrel_sdk.isolated_feature import HostIngressCapabilities
+
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    clients = []
+
+    class ConstructorOnlyClient(TelegramChannelClient):
+        supports_config_transition = True
+        on_event = None
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.replacement_required = False
+            self.host_ingress_capabilities = HostIngressCapabilities(
+                names=("telegram-polling-ack", "telegram-polling-nack")
+            )
+            clients.append(self)
+
+        async def start(self):
+            await super().start()
+            if len(clients) == 2:
+                await self.kwargs["event_handler"](_acknowledged_telegram_event(
+                    "telegram:v2:bot:42:update:new",
+                ))
+
+        async def prepare_config_transition(self, config):
+            await self.kwargs["event_handler"](_acknowledged_telegram_event(
+                "telegram:v2:bot:42:update:old",
+            ))
+            await asyncio.sleep(0)
+            assert feature._deferred_acknowledged_event_tasks
+            self.replacement_required = True
+            raise RuntimeError("original transition response lost")
+
+        async def call_host_ingress(self, name, payload=None):
+            return {"status": "ok", "http_status": 200, "state": "acknowledged"}
+
+    agent = Mock(did=_TEST_AGENT_DID, features={"ChannelFeature": FakeChannelFeature()})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=ConstructorOnlyClient)
+    try:
+        await feature.initialize()
+        with pytest.raises(RuntimeError, match="original transition response lost"):
+            await feature.set_config({"revision": "new"})
+        assert feature._client is clients[1]
+        assert feature._traffic_gate.sealed is False
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_replacement_subscription_uses_effective_config_for_legacy_ingress(
+    monkeypatch, tmp_path,
+):
+    """A reconciled child's startup event survives the host cache update."""
+    from tests.utils.async_waits import wait_until
+
+    storage = _CASStorage()
+    old_config = {"revision": "old"}
+    winner_config = {"revision": "winner"}
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+
+    class ReplacementEventClient(FakeIsolatedClient):
+        async def on_event(self, handler):
+            self.event_handler = handler
+            if self.kwargs["config"] == winner_config:
+                await handler({
+                    "type": "channel.inbound", "payload": {"id": "winner-startup"},
+                })
+
+    def proxy(name, factory):
+        agent = Mock(did=_TEST_AGENT_DID, features={})
+        agent.storage = storage
+        agent.storage_path = str(tmp_path / name / "kestrel_prime.db")
+        return ProxyFeature(agent, _cfg_runtime(), client_factory=factory)
+
+    winner = proxy("winner", FakeIsolatedClient)
+    stale = proxy("stale", ReplacementEventClient)
+    delivered = []
+
+    async def observe(message):
+        delivered.append(message["id"])
+        return SimpleNamespace(durably_admitted=True)
+
+    stale._route_inbound = observe
+    try:
+        await winner.persist_config(old_config)
+        await winner.initialize()
+        await stale.initialize()
+        await winner.set_config(winner_config)
+        await stale.set_config(winner_config)
+        assert stale._client.kwargs["config"] == stale._host_config == winner_config
+        await wait_until(lambda: delivered == ["winner-startup"], timeout=0.5,
+                         message="Replacement legacy ingress was discarded")
+    finally:
+        await stale.shutdown()
+        await winner.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_isolated_unload_releases_hidden_tool_name(
+    native_tool_effect_agent, monkeypatch,
+):
+    """Shutdown must clear a hide even after it withdraws the mounted tool."""
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    agent = await native_tool_effect_agent(did=_TEST_AGENT_DID)
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=FakeIsolatedClient)
+    agent.features[feature.name] = feature
+    try:
+        await feature.initialize()
+        agent._register_explored_feature_tools(feature)
+        assert "ping" in agent._direct_tools
+        agent._tool_context_hidden_tools = {"ping"}
+        await agent._unregister_feature_runtime(feature, unload=True)
+        assert "ping" not in agent._direct_tools
+        assert agent._tool_context_hidden_tools == set()
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_constructor_only_restart_preserves_other_channel_adapter(monkeypatch, tmp_path):
     """A health replacement cannot reclaim a channel owned by another adapter."""
     from tests.utils.async_waits import wait_until

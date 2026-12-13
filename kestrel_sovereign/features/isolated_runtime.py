@@ -7500,6 +7500,7 @@ class ProxyFeature(Feature):
             )
         self._restart_inventory_pending = False
         self._restart_inventory_child_generation: int | None = None
+        self._restart_inventory_child_config: Mapping[str, Any] | None = None
         self._traffic_gate = _TrafficGate(
             before_reset=self._assert_child_start_allowed,
             admission_ready=lambda: not self._restart_inventory_pending,
@@ -9038,6 +9039,7 @@ class ProxyFeature(Feature):
         self._published_catalog_context = None
         self._idle_ui_contributions = None
         self._restart_inventory_child_generation = None
+        self._restart_inventory_child_config = None
         self._idle_resume_event.set()
         for task in tuple(self._event_ack_tasks):
             task.cancel()
@@ -9128,6 +9130,7 @@ class ProxyFeature(Feature):
                         and entry.recovery_ready is not None):
                     entry.recovery_ready.set()
             self._restart_inventory_child_generation = None
+            self._restart_inventory_child_config = None
 
     async def _seal_traffic_gate(self) -> None:
         await self._run_traffic_gate_operation(
@@ -9239,6 +9242,7 @@ class ProxyFeature(Feature):
             )
             published = True
             self._restart_inventory_child_generation = self._child_generation
+            self._restart_inventory_child_config = dict(effective_config)
             if register_channel_bridge:
                 # Route reservation has already validated the candidate.
                 # Publish the bridge before the SDK can flush buffered inbound
@@ -9270,6 +9274,7 @@ class ProxyFeature(Feature):
         except BaseException as exc:
             startup_ingress.close()
             self._restart_inventory_child_generation = None
+            self._restart_inventory_child_config = None
             # A client whose event registration failed must not remain
             # reachable through host tools while its caller unwinds.  Shutdown
             # may already have unpublished and retired this exact client while
@@ -11909,6 +11914,7 @@ class ProxyFeature(Feature):
                 # is never used to initialize a recovery child.
                 target_config = state.config
 
+            await self._retire_held_ingress_before_restart()
             await self._connect_client(target_config)
         except BaseException as recovery_error:
             from kestrel_sovereign.a2a.task_manager import TaskProviderRouteConflict
@@ -16814,6 +16820,7 @@ class ProxyFeature(Feature):
                             started = asyncio.get_running_loop().time()
                             self._child_generation += 1
                             self._restart_inventory_child_generation = self._child_generation
+                            self._restart_inventory_child_config = dict(self._host_config)
                             # The SDK facade persists its handler onto the new
                             # inner client before initialize. Custom facades
                             # opt in to a pre-start subscription explicitly.
@@ -16906,6 +16913,7 @@ class ProxyFeature(Feature):
                                 "Isolated feature %s restart failed", self.name
                             )
                             self._restart_inventory_child_generation = None
+                            self._restart_inventory_child_config = None
                             consecutive_restart_failures += 1
                             if consecutive_restart_failures >= _SUPERVISOR_RESTART_FAILURE_LIMIT:
                                 logger.error(
@@ -17316,6 +17324,9 @@ class ProxyFeature(Feature):
 
         if source_generation is None:
             source_generation = self._child_generation
+        if (selected_config is None
+                and self._restart_inventory_child_generation == source_generation):
+            selected_config = self._restart_inventory_child_config
         source_config = self._host_config if selected_config is None else selected_config
         while True:
             hold_for_recovery = (hold_for_recovery
