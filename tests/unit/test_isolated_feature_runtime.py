@@ -18697,6 +18697,116 @@ async def test_health_restart_rebinds_constructor_only_callback(monkeypatch, tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("message_ids", [
+    ("startup-legacy",),
+    ("startup-legacy", "next-legacy"),
+])
+async def test_constructor_only_replacement_retains_legacy_inventory_event(
+    monkeypatch, tmp_path, message_ids,
+):
+    """An early non-cursor message survives publication and gate reopening."""
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+    delivered = []
+    clients = []
+
+    class ConstructorOnlyClient(FakeIsolatedClient):
+        on_event = None
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            clients.append(self)
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+        async def list_tools(self):
+            if len(clients) == 2:
+                for message_id in message_ids:
+                    await self.kwargs["event_handler"]({
+                        "type": "channel.inbound", "payload": {"id": message_id},
+                    })
+            return await super().list_tools()
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=ConstructorOnlyClient)
+
+    async def record(message):
+        delivered.append(message["id"])
+        return SimpleNamespace(durably_admitted=True)
+
+    try:
+        await feature.initialize()
+        feature._route_inbound = record  # type: ignore[method-assign]
+        unhealthy.set()
+        await wait_until(lambda: feature._health_restart_count == 1,
+                         timeout=10, message="Legacy replacement did not publish")
+        await wait_until(lambda: delivered == list(message_ids),
+                         timeout=3, message="Legacy startup event was lost")
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_constructor_only_replacement_retains_latest_startup_pairing_state(
+    monkeypatch, tmp_path,
+):
+    """Startup QR status is applied after the replacement bridge is published."""
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+    clients = []
+    applied = []
+
+    class ConstructorOnlyClient(FakeIsolatedClient):
+        on_event = None
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            clients.append(self)
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+        async def list_tools(self):
+            if len(clients) == 2:
+                await self.kwargs["event_handler"]({
+                    "type": "channel.link_qr", "payload": {"qr": "superseded"},
+                })
+                await self.kwargs["event_handler"]({
+                    "type": "channel.link_cleared", "payload": {},
+                })
+            return await super().list_tools()
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=ConstructorOnlyClient)
+    try:
+        await feature.initialize()
+        feature._route_link_qr = AsyncMock(side_effect=lambda payload: applied.append("qr"))
+        feature._route_link_cleared = AsyncMock(
+            side_effect=lambda payload: applied.append("cleared"),
+        )
+        unhealthy.set()
+        await wait_until(lambda: feature._health_restart_count == 1,
+                         timeout=10, message="Pairing replacement did not publish")
+        await wait_until(lambda: applied == ["cleared"],
+                         timeout=3, message="Startup pairing state was lost")
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["start", "inventory"])
 @pytest.mark.parametrize("terminal_disposition", [False, True])
 async def test_constructor_only_replacement_retains_acknowledged_start_event(
@@ -18971,8 +19081,9 @@ async def test_constructor_only_recovery_retries_settled_inventory_timeout(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("health_reply", [None, {"status": "restart-required", "ready": False}])
 async def test_constructor_only_recovery_retries_truncated_inventory(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, health_reply,
 ):
     """A failed health probe classifies a truncated inventory as transport loss."""
     from kestrel_sdk.isolated_feature import ProtocolError
@@ -18990,7 +19101,9 @@ async def test_constructor_only_recovery_retries_truncated_inventory(
 
         async def health(self):
             if len(clients) == 2:
-                raise EOFError("replacement transport closed")
+                if health_reply is None:
+                    raise EOFError("replacement transport closed")
+                return health_reply
             if unhealthy.is_set():
                 unhealthy.clear()
                 return False
@@ -19016,6 +19129,68 @@ async def test_constructor_only_recovery_retries_truncated_inventory(
         assert not feature._terminal_lifecycle_latched
     finally:
         await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_replacement_retirement_waits_for_unsettled_inventory_health(
+    monkeypatch, tmp_path,
+):
+    """A retained health RPC cannot overlap the exact facade's physical stop."""
+    from kestrel_sdk.isolated_feature import ProtocolError
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+    release_probe = asyncio.Event()
+    clients = []
+    stop_overlapped_probe = []
+
+    class ConstructorOnlyClient(FakeIsolatedClient):
+        on_event = None
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            clients.append(self)
+
+        async def health(self):
+            if len(clients) == 2:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    await release_probe.wait()
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+        async def list_tools(self):
+            if len(clients) == 2:
+                raise ProtocolError("truncated inventory reply")
+            return await super().list_tools()
+
+        async def stop(self):
+            if len(clients) == 2:
+                stop_overlapped_probe.append(not release_probe.is_set())
+            await super().stop()
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=ConstructorOnlyClient)
+    monkeypatch.setattr(isolated_runtime, "_HEALTH_PROBE_TIMEOUT", 0.02)
+    monkeypatch.setattr(isolated_runtime, "_HEALTH_PROBE_CANCELLATION_GRACE", 0.02)
+    try:
+        await feature.initialize()
+        unhealthy.set()
+        await wait_until(lambda: feature._terminal_lifecycle_latched,
+                         timeout=5, message="Unsettled health did not seal recovery")
+        assert len(clients) == 2
+        assert clients[1] in feature._terminal_retirement_clients
+        assert not stop_overlapped_probe
+    finally:
+        release_probe.set()
+        await feature.shutdown()
+    assert clients[1].stopped
+    assert stop_overlapped_probe == [False]
 
 
 @pytest.mark.asyncio

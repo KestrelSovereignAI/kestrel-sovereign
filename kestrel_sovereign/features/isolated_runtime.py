@@ -665,6 +665,9 @@ _HOSTED_TELEGRAM_INGRESS_OWNER_CAPABILITY = "telegram-hosted-ingress-owner-v1"
 # worker owns one other item; the SDK notification reader naturally applies
 # backpressure to the producer before a third item can allocate host memory.
 _MAX_PENDING_NON_CURSOR_INGRESS_EVENTS = 1
+_MAX_STARTUP_INBOUND_EVENTS = (
+    _MAX_DEFERRED_ACKNOWLEDGED_EVENTS + _MAX_PENDING_NON_CURSOR_INGRESS_EVENTS
+)
 _INVENTORY_UNSET = object()
 # This value is set only around a host-validated Telegram polling callback.
 # It is task-local rather than part of the child's JSON payload so an isolated
@@ -2755,8 +2758,8 @@ class _DeferredAcknowledgedIngress:
 
 
 @dataclass
-class _StartupAcknowledgedIngress:
-    """One detached child's polling envelope before its bridge is available."""
+class _StartupInboundIngress:
+    """Bound inbound events emitted before a detached child is published."""
 
     events: List[Any] = field(default_factory=list, repr=False)
     active: bool = True
@@ -9115,6 +9118,9 @@ class ProxyFeature(Feature):
             self._traffic_gate.reopen(),
             name="reopen",
         )
+        self._release_recovery_ingress_after_reopen()
+
+    def _release_recovery_ingress_after_reopen(self) -> None:
         if not self._traffic_gate.closed:
             for entry in tuple(self._non_cursor_event_ingress_queues):
                 if (entry.client is self._client
@@ -9161,6 +9167,7 @@ class ProxyFeature(Feature):
             self._traffic_gate.reset_and_reopen(),
             name="initialize",
         )
+        self._release_recovery_ingress_after_reopen()
 
     async def _connect_client(
         self,
@@ -9231,6 +9238,7 @@ class ProxyFeature(Feature):
                 client, tools, environment_digest=environment_digest,
             )
             published = True
+            self._restart_inventory_child_generation = self._child_generation
             if register_channel_bridge:
                 # Route reservation has already validated the candidate.
                 # Publish the bridge before the SDK can flush buffered inbound
@@ -9244,13 +9252,24 @@ class ProxyFeature(Feature):
             self._assert_child_start_allowed()
             self._publish_tool_inventory(tools)
             for event in startup_ingress.take():
-                if len(self._deferred_acknowledged_event_tasks) >= _MAX_DEFERRED_ACKNOWLEDGED_EVENTS:
-                    raise RuntimeError("isolated replacement startup ingress capacity exceeded")
-                self._defer_current_acknowledged_event(
-                    event, client, self._child_generation,
-                )
+                if self._is_pairing_event(event):
+                    self._defer_current_pairing_event(
+                        event, client, self._child_generation,
+                    )
+                elif self._startup_acknowledged_event_candidate(event):
+                    if len(self._deferred_acknowledged_event_tasks) >= _MAX_DEFERRED_ACKNOWLEDGED_EVENTS:
+                        raise RuntimeError("isolated replacement startup ingress capacity exceeded")
+                    self._defer_current_acknowledged_event(
+                        event, client, self._child_generation,
+                    )
+                else:
+                    await self._enqueue_non_cursor_inbound_event(
+                        event, client, self._child_generation,
+                        hold_for_recovery=True, selected_config=effective_config,
+                    )
         except BaseException as exc:
             startup_ingress.close()
+            self._restart_inventory_child_generation = None
             # A client whose event registration failed must not remain
             # reachable through host tools while its caller unwinds.  Shutdown
             # may already have unpublished and retired this exact client while
@@ -9290,7 +9309,6 @@ class ProxyFeature(Feature):
                 release_route_reservation()
         self._published_catalog_context = catalog_context
         self._restart_inventory_pending = False
-        self._restart_inventory_child_generation = None
         self._idle_retired = False
         self._idle_resume_event.set()
         # A replacement re-arms a monitor that ended in the prior generation.
@@ -9418,7 +9436,7 @@ class ProxyFeature(Feature):
                 )
             except (OSError, ProtocolError, RuntimeError, TimeoutError):
                 raise EOFError("isolated feature inventory transport failed") from error
-            if healthy is False:
+            if not self._is_healthy_response(healthy):
                 raise EOFError("isolated feature inventory transport failed") from error
             raise
 
@@ -9426,7 +9444,7 @@ class ProxyFeature(Feature):
         self, config: Optional[Dict[str, Any]] = None, *,
         child_environment: Dict[str, str] | None = None,
         bounded_lifecycle: bool = False,
-    ) -> tuple[Any, List[AgentTool], _StartupAcknowledgedIngress]:
+    ) -> tuple[Any, List[AgentTool], _StartupInboundIngress]:
         """Start a child without making it reachable through this proxy.
 
         Keep startup and host publication separate so a newly started child is
@@ -9435,7 +9453,7 @@ class ProxyFeature(Feature):
         """
 
         child_config = self._host_config if config is None else config
-        startup_ingress = _StartupAcknowledgedIngress()
+        startup_ingress = _StartupInboundIngress()
         try:
             client = self._build_client(
                 config=child_config, child_environment=child_environment,
@@ -10076,6 +10094,11 @@ class ProxyFeature(Feature):
             # handle is still waiting behind this lock.
             while self._terminal_retirement_clients:
                 client = self._terminal_retirement_clients[0]
+                if self._has_running_terminal_health_probe_task():
+                    # An unresolved health RPC still owns this facade. Keep
+                    # its exact stop handle private until that RPC settles.
+                    self._terminal_cleanup_uncertain = True
+                    return False
                 if self._has_running_terminal_lifecycle_task(client):
                     # A timeout caller was released only after registering
                     # this exact running stop. Retrying beside it could race
@@ -15472,7 +15495,7 @@ class ProxyFeature(Feature):
 
     def _build_client(self, config: Optional[Dict[str, Any]] = None, *,
                       child_environment: Dict[str, str] | None = None,
-                      startup_ingress: _StartupAcknowledgedIngress | None = None) -> Any:
+                      startup_ingress: _StartupInboundIngress | None = None) -> Any:
         self._assert_child_start_allowed()
         factory = self._client_factory
         if factory is None:
@@ -15511,12 +15534,21 @@ class ProxyFeature(Feature):
             # close can retain current events without admitting retired ones.
             if (constructor_client is not None and startup_ingress is not None
                     and startup_ingress.active
-                    and constructor_client is not self._client
-                    and self._startup_acknowledged_event_candidate(event)):
-                if len(startup_ingress.events) >= _MAX_DEFERRED_ACKNOWLEDGED_EVENTS:
-                    raise RuntimeError("isolated replacement startup ingress capacity exceeded")
-                startup_ingress.events.append(_snapshot_host_ingress_payload(event))
-            elif constructor_client is not None:
+                    and constructor_client is not self._client):
+                if self._is_pairing_event(event):
+                    startup_ingress.events = [
+                        retained for retained in startup_ingress.events
+                        if not self._is_pairing_event(retained)
+                    ]
+                    startup_ingress.events.append(_snapshot_host_ingress_payload(event))
+                    return
+                if self._is_inbound_event(event):
+                    if sum(self._is_inbound_event(retained)
+                           for retained in startup_ingress.events) >= _MAX_STARTUP_INBOUND_EVENTS:
+                        raise RuntimeError("isolated replacement startup ingress capacity exceeded")
+                    startup_ingress.events.append(_snapshot_host_ingress_payload(event))
+                    return
+            if constructor_client is not None:
                 await self._handle_event(
                     event, source_client=constructor_client,
                     source_generation=constructor_generation,
@@ -17277,16 +17309,17 @@ class ProxyFeature(Feature):
     async def _enqueue_non_cursor_inbound_event(
         self, detached_event: Any, source_client: Any,
         source_generation: int | None = None,
+        *, hold_for_recovery: bool = False,
+        selected_config: Mapping[str, Any] | None = None,
     ) -> None:
         """Queue a legacy inbound notification with bounded reader backpressure."""
 
         if source_generation is None:
             source_generation = self._child_generation
-        source_config = self._host_config
+        source_config = self._host_config if selected_config is None else selected_config
         while True:
-            hold_for_recovery = (
-                self._restart_inventory_child_generation == source_generation
-            )
+            hold_for_recovery = (hold_for_recovery
+                                 or self._restart_inventory_child_generation == source_generation)
             if (
                 self._terminal_lifecycle_latched
                 or (self._traffic_gate.closed and not hold_for_recovery)
@@ -17312,7 +17345,8 @@ class ProxyFeature(Feature):
                         client=source_client,
                         generation=source_generation,
                         events=asyncio.Queue(
-                            maxsize=_MAX_PENDING_NON_CURSOR_INGRESS_EVENTS
+                            maxsize=(_MAX_STARTUP_INBOUND_EVENTS if selected_config is not None
+                                     else _MAX_PENDING_NON_CURSOR_INGRESS_EVENTS)
                         ),
                         recovery_ready=asyncio.Event() if hold_for_recovery else None,
                     )
@@ -17348,7 +17382,9 @@ class ProxyFeature(Feature):
                     # entered recovery. A later live apply can keep the same
                     # child but must not reinterpret old ingress under new
                     # permissions or routing.
-                    queue_entry.events.put_nowait((detached_event, source_config))
+                    queue_entry.events.put_nowait((
+                        detached_event, source_config, selected_config is not None,
+                    ))
                     return
                 except asyncio.QueueFull:
                     if (queue_entry.recovery_ready is not None
@@ -17379,7 +17415,7 @@ class ProxyFeature(Feature):
         """Deliver legacy notifications in source order across finite gate closes."""
 
         while True:
-            detached_event, source_config = await queue_entry.events.get()
+            detached_event, source_config, allow_equivalent_config = await queue_entry.events.get()
             retire_worker = False
             try:
                 inbound, acknowledgement = self._split_inbound_event_acknowledgement(
@@ -17409,7 +17445,10 @@ class ProxyFeature(Feature):
                         if (queue_entry.client is not self._client
                                 or queue_entry.generation != self._child_generation):
                             retire_worker = True
-                        elif source_config is self._host_config:
+                        elif (source_config is self._host_config
+                              or (allow_equivalent_config and self._same_host_config(
+                                  source_config, self._host_config,
+                              ))):
                             await self._route_inbound(inbound)
             except (_TrafficGateClosedError, _TrafficGateTerminalError):
                 retire_worker = True
