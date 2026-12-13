@@ -19549,6 +19549,79 @@ async def test_recovery_legacy_event_queued_before_reopen_keeps_config(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("setter", [False, True])
+async def test_reused_replacing_registrar_receives_new_child_startup_cursor_event(
+    monkeypatch, tmp_path, setter,
+):
+    """A replacing registrar must bind the new generation before start emits."""
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+    delivered = []
+    acknowledged = []
+
+    class Client(FakeIsolatedClient):
+        host_ingress_capabilities = HostIngressCapabilities(names=("ack",))
+        starts = 0
+
+        async def start(self):
+            self.starts += 1
+            await super().start()
+            if self.starts == 2:
+                await self.event_handler({
+                    "type": "channel.inbound",
+                    "payload": {
+                        "message": {"id": "boot", "metadata": {"dedupe_key": "boot"}},
+                        "_host_ingress_ack": {
+                            "name": "ack", "payload": {"dedupe_key": "boot"},
+                        },
+                    },
+                })
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+        async def call_host_ingress(self, name, payload=None):
+            acknowledged.append(name)
+            return {"status": "ok", "http_status": 200, "state": "acknowledged"}
+
+    class SetterClient(Client):
+        def set_event_handler(self, handler):
+            self.event_handler = handler
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(
+        agent, _cfg_runtime(), client_factory=SetterClient if setter else Client,
+    )
+
+    async def route(message, **_kwargs):
+        delivered.append(message["id"])
+        return SimpleNamespace(durably_admitted=True)
+
+    feature._route_validated_inbound = route
+    try:
+        await feature.initialize()
+        unhealthy.set()
+        await wait_until(
+            lambda: feature._health_restart_count == 1, timeout=10,
+            message="Replacement did not restart",
+        )
+        await wait_until(
+            lambda: acknowledged == ["ack"], timeout=2,
+            message="Startup cursor event was lost",
+        )
+        assert delivered == ["boot"]
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_startup_legacy_backlog_does_not_abort_child(monkeypatch, tmp_path):
     """A small constructor backlog survives inventory publication in order."""
     from tests.utils.async_waits import wait_until

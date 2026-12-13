@@ -16921,9 +16921,10 @@ class ProxyFeature(Feature):
                             # opt in to a pre-start subscription explicitly.
                             sdk_facade = isinstance(client, SubprocessIsolatedFeatureClient)
                             pre_start_subscription = (
-                                sdk_facade or getattr(
-                                    client, "supports_pre_start_event_subscription", False,
-                                ) is True
+                                sdk_facade
+                                or replaces_handler
+                                or getattr(client, "supports_pre_start_event_subscription", False)
+                                is True
                             )
                             if pre_start_subscription:
                                 await self._register_event_handler(
@@ -17420,6 +17421,10 @@ class ProxyFeature(Feature):
             selected_config is not None
             or self._restart_inventory_child_generation == source_generation
         )
+        selected_launch = (
+            self._restart_inventory_child_generation == source_generation
+            and self._restart_inventory_child_config is not None
+        )
         source_config = self._ingress_config_for_generation(
             source_generation, selected_config,
         )
@@ -17451,7 +17456,8 @@ class ProxyFeature(Feature):
                         client=source_client,
                         generation=source_generation,
                         events=asyncio.Queue(
-                            maxsize=(_MAX_STARTUP_INBOUND_EVENTS if selected_config is not None
+                            maxsize=(_MAX_STARTUP_INBOUND_EVENTS if
+                                     selected_config is not None or selected_launch
                                      else _MAX_PENDING_NON_CURSOR_INGRESS_EVENTS)
                         ),
                         recovery_ready=asyncio.Event() if hold_for_recovery else None,

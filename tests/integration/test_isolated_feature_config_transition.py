@@ -206,6 +206,63 @@ async def test_proxy_forwards_empty_config_through_real_subprocess_wrapper(
 
 
 @pytest.mark.asyncio
+async def test_real_sdk_startup_legacy_burst_survives_inventory_gate(
+    monkeypatch, tmp_path,
+):
+    """Startup notifications received after inventory retain their bounded burst."""
+    from tests.utils.async_waits import wait_until
+
+    service_script = tmp_path / "burst_startup_service.py"
+    service_script.write_text(
+        "\n".join([
+            f"#!{sys.executable}",
+            "import asyncio",
+            "from kestrel_sdk.isolated_feature import IsolatedFeatureService",
+            "",
+            "class StartupService(IsolatedFeatureService):",
+            "    async def configure(self, config):",
+            "        for index in range(5):",
+            "            await self.emit_event('channel.inbound', {'id': str(index)})",
+            "",
+            "async def main():",
+            "    await StartupService(name='burst', version='1.0.0').run_stdio()",
+            "asyncio.run(main())",
+        ])
+    )
+    service_script.chmod(0o755)
+    runtime = InstalledFeatureRuntime(
+        class_name="BurstStartupFeature",
+        entry_point="test_pkg.feature:BurstStartupFeature",
+        distribution="test-pkg",
+        runtime="isolated-venv",
+        service="burst-startup-service",
+    )
+    agent = Mock(
+        did=_TEST_AGENT_DID,
+        storage_path=str(tmp_path / "agent" / "kestrel_prime.db"),
+        features={},
+    )
+    agent.storage = _Storage()
+    monkeypatch.setenv("KESTREL_FEATURE_BURSTSTARTUPFEATURE_BIN", str(service_script))
+    feature = ProxyFeature(agent, runtime)
+    delivered = []
+
+    async def route(message):
+        delivered.append(message["id"])
+
+    feature._route_inbound = route
+    try:
+        await feature.initialize()
+        await wait_until(
+            lambda: len(delivered) == 5, timeout=2,
+            message="SDK startup burst lost legacy ingress",
+        )
+        assert delivered == [str(index) for index in range(5)]
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_real_sdk_restart_drops_malformed_startup_event_before_inventory(
     monkeypatch, tmp_path, caplog,
 ):
