@@ -19317,6 +19317,90 @@ async def test_isolated_unload_releases_hidden_tool_name(
 
 
 @pytest.mark.asyncio
+async def test_inventory_refresh_releases_hidden_tool_name(
+    native_tool_effect_agent, monkeypatch,
+):
+    """A withdrawn mount cannot hide another owner's later name reuse."""
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    agent = await native_tool_effect_agent(did=_TEST_AGENT_DID)
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=FakeIsolatedClient)
+    agent.features[feature.name] = feature
+    try:
+        await feature.initialize()
+        agent._register_explored_feature_tools(feature)
+        assert "ping" in agent._direct_tools
+        agent._tool_context_hidden_tools = {"ping"}
+        agent._refresh_promoted_feature_tools(feature, [])
+        assert "ping" not in agent._direct_tools
+        assert agent._tool_context_hidden_tools == set()
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_startup_legacy_ingress_keeps_idle_child_resident(
+    monkeypatch, tmp_path,
+):
+    """A startup message proves the child has an inbound wake source."""
+    from tests.utils.async_waits import wait_until
+
+    delivered = []
+
+    class StartupClient(FakeIsolatedClient):
+        on_event = None
+
+        async def list_tools(self):
+            await self.kwargs["event_handler"]({
+                "type": "channel.inbound", "payload": {"id": "startup"},
+            })
+            return await super().list_tools()
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    _configure_idle_lifecycle(agent, tmp_path, idle_timeout_seconds=3600)
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", _verified_test_service_bin(tmp_path))
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=StartupClient)
+
+    async def record(message):
+        delivered.append(message["id"])
+        return SimpleNamespace(durably_admitted=True)
+
+    feature._route_inbound = record
+    try:
+        await feature.initialize()
+        await wait_until(lambda: delivered == ["startup"], timeout=1,
+                         message="Startup ingress was not delivered")
+        assert feature._observed_inbound_producer is True
+        feature._last_used_monotonic -= 7200
+        assert await feature._retire_idle_generation(
+            expected_activity_generation=feature._activity_generation,
+            expected_last_used=feature._last_used_monotonic,
+        ) is False
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_inventory_diagnosis_preserves_health_authority_failure():
+    """An authority failure must not become a retryable transport EOF."""
+    from kestrel_sdk.isolated_feature import ProtocolError
+    from kestrel_sovereign.execution_custody import ExecutionAuthorityError
+
+    class FailingClient:
+        async def list_tools(self):
+            raise ProtocolError("truncated inventory")
+
+        def health(self):
+            raise ExecutionAuthorityError("health owner revoked")
+
+    feature = object.__new__(ProxyFeature)
+    with pytest.raises(ExecutionAuthorityError, match="health owner revoked"):
+        await feature._await_bounded_client_inventory(
+            FailingClient(), operation_name="test-inventory",
+        )
+
+
+@pytest.mark.asyncio
 async def test_constructor_only_restart_preserves_other_channel_adapter(monkeypatch, tmp_path):
     """A health replacement cannot reclaim a channel owned by another adapter."""
     from tests.utils.async_waits import wait_until
@@ -19863,6 +19947,64 @@ async def test_recovery_held_legacy_event_does_not_cross_later_config_gate(
     finally:
         release_worker.set()
         feature._restart_inventory_pending = False
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_recovery_legacy_ingress_rejects_config_aba_after_reopen(
+    monkeypatch, tmp_path,
+):
+    """A buffered A event stays stale after live A to B to A transitions."""
+    from tests.utils.async_waits import wait_until
+
+    class LiveClient(FakeIsolatedClient):
+        supports_config_transition = True
+
+        async def prepare_config_transition(self, _config):
+            return ConfigTransitionResult.applied()
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=LiveClient)
+    ready = asyncio.Event()
+    release = asyncio.Event()
+    delivered = []
+    original_worker = feature._route_non_cursor_inbound_events
+
+    async def delayed_worker(entry):
+        assert entry.recovery_ready is not None
+        await entry.recovery_ready.wait()
+        ready.set()
+        await release.wait()
+        await original_worker(entry)
+
+    async def record(message):
+        delivered.append(message["id"])
+        return SimpleNamespace(durably_admitted=True)
+
+    try:
+        await feature.initialize()
+        await feature.set_config({"revision": "A"})
+        feature._route_inbound = record
+        feature._route_non_cursor_inbound_events = delayed_worker
+        await feature._close_traffic_gate()
+        feature._restart_inventory_child_generation = feature._child_generation
+        feature._restart_inventory_child_config = dict(feature._host_config)
+        await feature._client.event_handler({
+            "type": "channel.inbound", "payload": {"id": "held-A"},
+        })
+        await feature._reopen_traffic_gate()
+        await asyncio.wait_for(ready.wait(), timeout=1)
+        await feature.set_config({"revision": "B"})
+        await feature.set_config({"revision": "A"})
+        release.set()
+        await wait_until(lambda: not feature._non_cursor_event_ingress_queues,
+                         timeout=1, message="Held queue was not retired")
+        assert delivered == []
+    finally:
+        release.set()
         await feature.shutdown()
 
 

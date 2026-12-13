@@ -2203,6 +2203,7 @@ class _NonCursorIngressQueue:
     generation: int
     events: asyncio.Queue[Any]
     recovery_ready: asyncio.Event | None = None
+    recovery_config_token: Mapping[str, Any] | None = None
     worker: asyncio.Task[None] | None = None
     accepting: bool = True
     retired: asyncio.Event = field(default_factory=asyncio.Event)
@@ -9127,7 +9128,9 @@ class ProxyFeature(Feature):
             for entry in tuple(self._non_cursor_event_ingress_queues):
                 if (entry.client is self._client
                         and entry.generation == self._child_generation
-                        and entry.recovery_ready is not None):
+                        and entry.recovery_ready is not None
+                        and not entry.recovery_ready.is_set()):
+                    entry.recovery_config_token = self._host_config
                     entry.recovery_ready.set()
             self._restart_inventory_child_generation = None
             self._restart_inventory_child_config = None
@@ -9256,6 +9259,8 @@ class ProxyFeature(Feature):
             self._assert_child_start_allowed()
             self._publish_tool_inventory(tools)
             for event in startup_ingress.take():
+                if self._is_inbound_event(event):
+                    self._record_current_inbound_producer(client, self._child_generation)
                 if self._is_pairing_event(event):
                     self._defer_current_pairing_event(
                         event, client, self._child_generation,
@@ -9439,7 +9444,9 @@ class ProxyFeature(Feature):
                     on_started=self._own_health_probe_task,
                     on_late_task=self._retain_terminal_health_probe_task,
                 )
-            except (OSError, ProtocolError, RuntimeError, TimeoutError):
+            except (OSError, ProtocolError, RuntimeError, TimeoutError) as health_error:
+                if is_execution_control_error(health_error):
+                    raise
                 raise EOFError("isolated feature inventory transport failed") from error
             if not self._is_healthy_response(healthy):
                 raise EOFError("isolated feature inventory transport failed") from error
@@ -17025,6 +17032,15 @@ class ProxyFeature(Feature):
             return status.lower() in {"ready", "ok", "healthy", "running"}
         return False
 
+    def _record_current_inbound_producer(
+        self, source_client: Any, source_generation: int,
+    ) -> None:
+        if source_client is self._client and source_generation == self._child_generation:
+            # Inbound sources must remain resident; record intent before any
+            # detached route can lose a retirement race.
+            self._observed_inbound_producer = True
+            self._record_runtime_activity()
+
     async def _handle_event(self, event: Any, *, source_client: Any = None,
                             source_generation: int | None = None) -> None:
         # SDK event callbacks are externally visible traffic too: an inbound
@@ -17055,16 +17071,7 @@ class ProxyFeature(Feature):
         # that could reach cognition; otherwise cognition calling channels_send
         # can deadlock the reader against its own response stream.
         if self._is_inbound_event(event):
-            if source_client is self._client and source_generation == self._child_generation:
-                # Event names are part of Core's inbound contract even when a
-                # legacy producer omits capability metadata. Once observed,
-                # fail resident: this child has no out-of-process wake source.
-                self._observed_inbound_producer = True
-                # Record admission intent before the detached routing task can
-                # lose a retirement race. There is no await between this write
-                # and the retirement generation/deadline recheck, so a first
-                # inbound event cannot be made stale by closing the idle gate.
-                self._record_runtime_activity()
+            self._record_current_inbound_producer(source_client, source_generation)
             await self._schedule_event_ingress_routing(
                 event, source_client, source_generation,
             )
@@ -17457,9 +17464,11 @@ class ProxyFeature(Feature):
                                 or queue_entry.generation != self._child_generation):
                             retire_worker = True
                         elif (source_config is self._host_config
-                              or (allow_equivalent_config and self._same_host_config(
-                                  source_config, self._host_config,
-                              ))):
+                              or (allow_equivalent_config
+                                  and queue_entry.recovery_config_token is self._host_config
+                                  and self._same_host_config(
+                                      source_config, self._host_config,
+                                  ))):
                             await self._route_inbound(inbound)
             except (_TrafficGateClosedError, _TrafficGateTerminalError):
                 retire_worker = True

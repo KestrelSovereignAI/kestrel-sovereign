@@ -7974,10 +7974,7 @@ class KestrelAgent(
                 self._tool_context_hidden_features.discard(feature_tool_name)
                 self._tool_context_hidden_features.discard(feature_key)
                 self._tool_context_hidden_features.discard(feature.__class__.__name__)
-            if isinstance(getattr(self, "_tool_context_hidden_tools", None), set):
-                self._tool_context_hidden_tools.difference_update(
-                    to_remove | original_mounted_names
-                )
+            self._clear_retired_tool_context_hides(to_remove | original_mounted_names)
         except (Exception, asyncio.CancelledError, BaseExceptionGroup) as exc:
             retain_failure(exc)
             logging.exception(

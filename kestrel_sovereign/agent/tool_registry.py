@@ -1249,6 +1249,12 @@ class ToolRegistryMixin:
         names = {name for name, owner in self._tool_to_feature.items() if owner in owners}
         return owners, names
 
+    def _clear_retired_tool_context_hides(self, names) -> None:
+        """Release context hides when their exact mounted names are retired."""
+        hidden = getattr(self, "_tool_context_hidden_tools", None)
+        if isinstance(hidden, set):
+            hidden.difference_update(names)
+
     def _unregister_feature_tool_mounts(self, feature, canonical_owner):
         """Retire exact lifecycle mounts and return their formerly mounted names."""
         owners, removed = self._feature_tool_mounts(feature)
@@ -1324,6 +1330,7 @@ class ToolRegistryMixin:
         # batch continues to identify bindings for every surviving handle.
         changed = {}
         emptied = set()
+        removed_names = set()
         for name, (tool_owner, tool, definition) in updates.items():
             if tool is not None:
                 self._direct_tools[name] = tool
@@ -1331,6 +1338,7 @@ class ToolRegistryMixin:
             else:
                 del self._direct_tools[name]
                 emptied.add(self._tool_to_feature.pop(name))
+                removed_names.add(name)
             changed[name] = definition
         definitions = []
         for existing in self._direct_tool_defs:
@@ -1339,6 +1347,7 @@ class ToolRegistryMixin:
                 definitions.append(definition)
         definitions.extend(definition for definition in changed.values() if definition is not None)
         self._direct_tool_defs = definitions
+        self._clear_retired_tool_context_hides(removed_names)
         for alias_owner in emptied - set(self._tool_to_feature.values()):
             if not canonical or alias_owner != owner:
                 self.unregister_dynamic_tools(alias_owner)
