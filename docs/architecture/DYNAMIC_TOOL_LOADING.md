@@ -320,6 +320,16 @@ In practice, current tools already use descriptive names (`list_models`, `memory
 
 **Mitigation**: This is already handled. The orchestrator receives tool results as JSON in the `tool` role message regardless of whether the result came from a subagent or direct execution. The `_serialize_tool_result()` function ensures consistent JSON serialization. The subagent path wraps results in `{"success": True, "result": ...}`, and direct calls will use the same wrapper via `tool.execute()` which already returns that format (see `DynamicTool.execute()` in `base.py` line 593).
 
+### Mutable state in retained tool registrations
+
+A retained tool binding pins the selected method, callable delegates, schema, and dispatch inputs. A tool that advances a private dictionary of pagination cursors must declare that field on its class:
+
+```python
+registration_mutable_state_fields = ("cursors",)
+```
+
+The field must be an instance `dict` holding scalar cursor values or callable delegates. Keep destinations, permissions, and other dispatch inputs in separate fields so their changes still expire the binding. Core pins the cursor dictionary's identity and any callable entries while allowing its scalar values to advance across calls. An undeclared `dict.update()` is treated as a possible dispatch change: its argument could name a destination or permission key, so Core cannot safely infer that it wrote only cursor state.
+
 ### Guardrail allowlist drift (#2929)
 
 **Risk**: Every mechanism on this page *mutates the advertised tool list mid-turn* — exploration removes a feature's dispatcher from the schema view, LRU eviction sheds direct tools, and a context profile can hide either. The orchestrator's pre-execution guardrail (`validate_tool_arguments(..., known_tools=...)`) originally took that advertised view as its allowlist, so a name that dispatched successfully one call ago was rejected as "unknown" on the next — before the permission layer, and therefore with no `security_audit_log` row.

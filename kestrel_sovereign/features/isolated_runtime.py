@@ -7383,6 +7383,7 @@ class ProxyFeature(Feature):
         )
         self._client_factory = client_factory
         self._client: Any = None
+        self._sdk_host_event_handler: Callable[[Any], Any] | None = None
         self._tools: List[AgentTool] = []
         # UI capabilities are initialize-handshake metadata, not live child
         # traffic. Preserve the last parsed contribution while an idle child is
@@ -9622,6 +9623,8 @@ class ProxyFeature(Feature):
         self._child_generation += 1
         self._live_applied_ingress_config = None
         self._ack_only_restart_generation = None
+        if self._client is not client:
+            self._sdk_host_event_handler = None
         self._client = client
         self._client_catalog_environment = (client, environment_digest) if environment_digest else None
         self._tools = tools
@@ -9643,6 +9646,7 @@ class ProxyFeature(Feature):
         self._unregister_channel_bridge()
         client = self._client
         self._client = None
+        self._sdk_host_event_handler = None
         self._client_catalog_environment = None
         self._tools = []
         self._published_catalog_context = None
@@ -9658,7 +9662,13 @@ class ProxyFeature(Feature):
         """
 
         self._retain_terminal_retirement_client(client)
-        return await self._retire_terminal_clients()
+        retired = await self._retire_terminal_clients()
+        if not retired:
+            # A detached candidate can fail before publication and before
+            # config rollback starts. Seal synchronously so rollback may
+            # restore storage but cannot launch another child beside it.
+            self._latch_terminal_lifecycle()
+        return retired
 
     def _retain_terminal_retirement_client(self, client: Any) -> None:
         """Keep one unpublished client reachable until terminal stop succeeds.
@@ -15789,13 +15799,15 @@ class ProxyFeature(Feature):
                 if target.client is not None:
                     raise ProtocolError("isolated feature child remained published before restart")
                 # The SDK's facade persists handlers across starts and
-                # installs them before initialize. Replace Core's prior
-                # generation callback while the previous child is stopped;
-                # that child's inner client still retains its old callback.
+                # installs them before initialize. Replace only Core's prior
+                # generation callback; factory subscriptions belong to the
+                # facade and must survive each physical child restart.
                 handlers = getattr(target, "_handlers", None)
                 if type(handlers) is not list:
                     raise ProtocolError("isolated feature restart handlers are unavailable")
-                handlers.clear()
+                prior = getattr(self, "_sdk_host_event_handler", None)
+                if prior is not None:
+                    handlers[:] = [handler for handler in handlers if handler is not prior]
             else:
                 registration_target = target.client
                 if registration_target is None:
@@ -15849,6 +15861,8 @@ class ProxyFeature(Feature):
         register = self._event_handler_registrar(registration_target)
         if register is not None:
             await attach_handler(register)
+            if sdk_restart and isinstance(target, SubprocessIsolatedFeatureClient):
+                self._sdk_host_event_handler = handle_source_event
 
     @staticmethod
     def _event_handler_registrar(client: Any) -> Callable[..., Any] | None:

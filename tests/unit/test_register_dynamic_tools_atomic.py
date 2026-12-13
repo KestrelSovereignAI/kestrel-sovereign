@@ -413,6 +413,62 @@ async def test_declared_per_key_cursor_state_survives_two_calls(from_catalog):
     validate()
 
 
+@pytest.mark.asyncio
+async def test_declared_update_cursor_keeps_direct_registration_current():
+    """A declared cursor map can use update without expiring its binding."""
+    class PagedTool(_Tool):
+        registration_mutable_state_fields = ("cursors",)
+
+        def __init__(self):
+            super().__init__("sample")
+            self.cursors = {}
+            self.destination = "approved"
+
+        async def execute(self, *, collection):
+            page = self.cursors.get(collection, 0) + 1
+            self.cursors.update({collection: page})
+            return page, self.destination
+
+    tool = PagedTool()
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    assert await tool.execute(collection="inbox") == (1, "approved")
+    validate()
+    assert await tool.execute(collection="inbox") == (2, "approved")
+    validate()
+    tool.destination = "different"
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        validate()
+
+
+@pytest.mark.asyncio
+async def test_undeclared_update_map_cannot_be_assumed_cursor_only():
+    """A computed update key may also select a dispatch value."""
+    class MixedTool(_Tool):
+        def __init__(self):
+            super().__init__("sample")
+            self.state = {"destination": 1}
+
+        async def execute(self, *, collection):
+            destination = self.state["destination"]
+            page = self.state.get(collection, 0) + 1
+            self.state.update({collection: page})
+            return destination, page
+
+    tool = MixedTool()
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    assert await tool.execute(collection="inbox") == (1, 1)
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        validate()
+
+
 @pytest.mark.parametrize("tuple_key", [False, True])
 def test_declared_cursor_state_still_pins_callable_delegates(tuple_key):
     """A mutable state declaration cannot replace an executable delegate."""

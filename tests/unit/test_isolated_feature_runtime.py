@@ -14318,6 +14318,65 @@ async def test_fenced_transition_failure_replaces_with_next_config(
 
 
 @pytest.mark.asyncio
+async def test_rejected_candidate_stop_failure_seals_config_rollback(
+    monkeypatch, tmp_path,
+):
+    """A failed candidate stop cannot overlap a restored-config child."""
+    from kestrel_sovereign.a2a.task_manager import TaskProviderRouteConflict
+
+    clients = []
+
+    class RouteOwner:
+        def __init__(self):
+            self.did = _TEST_AGENT_DID
+            self.features = {}
+
+        def _prepare_feature_a2a_refresh(self, feature, *, reserve=False):
+            tools = feature.get_tools()
+            if tools and tools[0].schema.command_prefix == "!rival":
+                raise TaskProviderRouteConflict("rival route already exists")
+            return None
+
+    class Client(FakeIsolatedClient):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.prefix = kwargs["config"].get("prefix")
+            self.fail_stop = self.prefix == "!rival"
+            clients.append(self)
+
+        async def list_tools(self):
+            tools = await super().list_tools()
+            return [{**tools[0], "command_prefix": self.prefix}]
+
+        async def stop(self):
+            if self.fail_stop:
+                raise OSError("candidate stop did not settle")
+            await super().stop()
+
+    agent = RouteOwner()
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=Client)
+    original = {"enabled": True, "prefix": "!original"}
+    try:
+        await feature.persist_config(original)
+        await feature.initialize()
+        with pytest.raises(TaskProviderRouteConflict):
+            await feature.set_config({"enabled": True, "prefix": "!rival"})
+        assert await feature.get_config() == original
+        assert len(clients) == 2
+        assert clients[1].started and not clients[1].stopped
+        assert clients[1] in feature._terminal_retirement_clients
+        assert feature._terminal_lifecycle_latched
+        assert feature._traffic_gate.closed
+    finally:
+        for client in clients:
+            client.fail_stop = False
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_fenced_transition_promotion_failure_restores_active_config_for_restart(
     monkeypatch, tmp_path
 ):
@@ -20576,7 +20635,7 @@ async def test_deferred_pairing_event_waits_for_its_selected_config(monkeypatch,
 
 @pytest.mark.asyncio
 async def test_sdk_restart_subscribes_to_each_physical_child():
-    """The SDK facade must not reattach an old callback to a new child."""
+    """Restart replaces Core's callback but keeps factory subscriptions."""
     from kestrel_sdk.isolated_feature import SubprocessIsolatedFeatureClient
 
     class InnerClient:
@@ -20587,7 +20646,14 @@ async def test_sdk_restart_subscribes_to_each_physical_child():
             self.callbacks.append(callback)
 
     facade = SubprocessIsolatedFeatureClient(command=("unused",))
+    persistent_events = []
+
+    async def persistent(event):
+        persistent_events.append(event)
+
+    facade.on_event(persistent)
     first = InnerClient()
+    first.on_event(persistent)
     facade.client = first
     proxy = object.__new__(ProxyFeature)
     proxy.agent = object()
@@ -20601,14 +20667,34 @@ async def test_sdk_restart_subscribes_to_each_physical_child():
     proxy._handle_event = receive
     await proxy._register_event_handler(facade)
     second = InnerClient()
-    facade.client = second
+    facade.client = None
     proxy._child_generation = 2
-    await proxy._register_event_handler(facade)
-    assert not facade._handlers
-    assert len(first.callbacks) == len(second.callbacks) == 1
-    await first.callbacks[0]("old")
-    await second.callbacks[0]("new")
-    assert received == [("old", facade, 1), ("new", facade, 2)]
+    await proxy._register_event_handler(facade, sdk_restart=True)
+    assert facade._handlers[0] is persistent
+    assert len(facade._handlers) == 2
+    for callback in facade._handlers:
+        second.on_event(callback)
+    facade.client = second
+    third = InnerClient()
+    facade.client = None
+    proxy._child_generation = 3
+    await proxy._register_event_handler(facade, sdk_restart=True)
+    assert facade._handlers[0] is persistent
+    assert len(facade._handlers) == 2
+    for callback in facade._handlers:
+        third.on_event(callback)
+    facade.client = third
+    assert len(first.callbacks) == len(second.callbacks) == len(third.callbacks) == 2
+    for callback in first.callbacks:
+        await callback("old")
+    for callback in second.callbacks:
+        await callback("new")
+    for callback in third.callbacks:
+        await callback("newest")
+    assert received == [
+        ("old", facade, 1), ("new", facade, 2), ("newest", facade, 3),
+    ]
+    assert persistent_events == ["old", "new", "newest"]
 
 
 @pytest.mark.asyncio

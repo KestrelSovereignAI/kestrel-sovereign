@@ -341,6 +341,69 @@ async def test_real_sdk_restart_drops_malformed_startup_event_before_inventory(
 
 
 @pytest.mark.asyncio
+async def test_real_sdk_restart_retains_factory_event_subscription(
+    monkeypatch, tmp_path,
+):
+    """Core's restart callback must leave an SDK factory subscriber installed."""
+    from tests.utils.async_waits import wait_until
+
+    service_script = tmp_path / "subscriber_restart_service.py"
+    service_script.write_text(
+        "\n".join([
+            f"#!{sys.executable}",
+            "import asyncio",
+            "from kestrel_sdk.isolated_feature import IsolatedFeatureService",
+            "",
+            "class Service(IsolatedFeatureService):",
+            "    async def configure(self, config):",
+            "        await self.emit_event('probe', {'ready': True})",
+            "",
+            "asyncio.run(Service(name='subscriber', version='1.0.0').run_stdio())",
+        ])
+    )
+    service_script.chmod(0o755)
+    runtime = InstalledFeatureRuntime(
+        class_name="SubscriberRestartFeature",
+        entry_point="test_pkg.feature:SubscriberRestartFeature",
+        distribution="test-pkg",
+        runtime="isolated-venv",
+        service="subscriber-restart-service",
+    )
+    agent = _hosted_lifecycle_agent(tmp_path)
+    events = []
+
+    def factory(command, **kwargs):
+        for name in (
+            "executable", "event_handler", "notification_handler", "service",
+            "feature_name", "venv_path", "python",
+        ):
+            kwargs.pop(name, None)
+        client = SubprocessIsolatedFeatureClient(command, **kwargs)
+        client.on_event(events.append)
+        return client
+
+    monkeypatch.setenv(
+        "KESTREL_FEATURE_SUBSCRIBERRESTARTFEATURE_BIN", str(service_script)
+    )
+    feature = ProxyFeature(agent, runtime, client_factory=factory)
+    try:
+        await feature.initialize()
+        await wait_until(lambda: len(events) == 1, timeout=3,
+                         message="Factory subscriber missed first child")
+        first_process = feature._client.process
+        assert first_process is not None
+        first_process.kill()
+        await wait_until(
+            lambda: feature._health_restart_count == 1 and len(events) == 2,
+            timeout=20, message="Factory subscriber missed replacement child",
+        )
+        assert [event["type"] for event in events] == ["probe", "probe"]
+    finally:
+        await feature.shutdown()
+        await KestrelAgent._shutdown_background_tasks(agent)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('publishes_tool', [False, True])
 async def test_hosted_idle_retirement_reaps_and_cold_starts_real_subprocess(
     monkeypatch, tmp_path, publishes_tool,
