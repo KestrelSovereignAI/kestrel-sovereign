@@ -229,6 +229,29 @@ def test_rebuilt_shared_cursor_state_can_advance():
     validate()
 
 
+def test_instance_cursor_assignment_can_advance():
+    """A Python 3.14 fused load still identifies the actual cursor write."""
+    class PagedTool(_Tool):
+        def __init__(self):
+            super().__init__("sample")
+            self.state = {"cursor": 0}
+
+        async def execute(self):
+            cursor = self.state["cursor"]
+            next_cursor = cursor + 1
+            self.state["cursor"] = next_cursor
+            return cursor
+
+    tool = PagedTool()
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    tool.state["cursor"] = 1
+    validate()
+
+
 @pytest.mark.parametrize("storage", ["closure", "instance"])
 def test_mutable_cursor_does_not_exempt_shared_dispatch_value(storage):
     """A writable cursor cannot let a later destination change pass admission."""

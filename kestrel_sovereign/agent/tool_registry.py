@@ -343,7 +343,9 @@ def _subscript_mutation_sources(method, *, receiver=None, receiver_captures=froz
         if operation in {"RESUME", "COPY_FREE_VARS", "NOP", "NOT_TAKEN"}:
             continue
         if operation.startswith("LOAD_FAST"):
-            stack.append(("receiver",) if instruction.argval == receiver else None)
+            names = (instruction.argval if type(instruction.argval) is tuple
+                     else (instruction.argval,))
+            stack.extend(("receiver",) if name == receiver else None for name in names)
         elif operation == "LOAD_DEREF":
             stack.append(("receiver",) if instruction.argval in receiver_captures
                          else ("capture", instruction.argval))
