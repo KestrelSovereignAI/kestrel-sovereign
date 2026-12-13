@@ -540,6 +540,9 @@ generation and cannot be routed or ACKed under the candidate. A cursor source
 can retry; an ACK-only source requires a child restart. The same rule applies
 when Core replaces a stale replica's child during reconciliation: a quiesce
 acknowledgment from the retired child cannot prove the replacement is paused.
+A legacy non-cursor event has no retry contract; Core logs and drops it when
+its provenance is stale. Services that need lossless live apply must advertise
+the external quiesce/resume lifecycle or provide cursor completion metadata.
 
 ### 3.4 Layout (same repo, two venvs)
 

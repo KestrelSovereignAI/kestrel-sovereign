@@ -20195,7 +20195,7 @@ async def test_unquiesced_reconciled_child_does_not_ack_inventory_callback(
 @pytest.mark.parametrize("acknowledged_source", [False, True])
 @pytest.mark.parametrize("quiesced", [False, True])
 async def test_event_emitted_inside_config_hook_uses_settled_provenance(
-    monkeypatch, tmp_path, applied, acknowledged_source, quiesced,
+    monkeypatch, tmp_path, caplog, applied, acknowledged_source, quiesced,
 ):
     """Only a paused exact child can attribute a hook event to the candidate."""
     from tests.utils.async_waits import wait_until
@@ -20307,6 +20307,11 @@ async def test_event_emitted_inside_config_hook_uses_settled_provenance(
             await asyncio.sleep(0)
             assert delivered == []
             assert not acknowledged.is_set()
+            if not acknowledged_source:
+                await wait_until(
+                    lambda: "legacy ingress with stale config provenance" in caplog.text,
+                    timeout=1, message="Legacy drop was not observable",
+                )
         assert feature._host_config["label"] == ("new" if applied else "old")
         if expected_delivery:
             assert feature._ack_only_restart_generation is None
@@ -20314,6 +20319,46 @@ async def test_event_emitted_inside_config_hook_uses_settled_provenance(
         if existing_worker is not None:
             existing_worker.cancel()
             await asyncio.gather(existing_worker, return_exceptions=True)
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_legacy_hook_enqueue_waiting_on_lock_releases_after_gate_reopens(
+    monkeypatch, tmp_path,
+):
+    """A hook-selected queue created after reopen must inherit that release."""
+    from tests.utils.async_waits import wait_until
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=FakeIsolatedClient)
+    delivered = []
+
+    async def route(payload):
+        delivered.append(payload["message"]["id"])
+
+    feature._route_inbound = route
+    try:
+        await feature.initialize()
+        await feature._close_traffic_gate_admission()
+        pending = isolated_runtime._PendingLiveApplyIngress(feature._child_generation)
+        feature._pending_live_apply_ingress = pending
+        async with feature._non_cursor_event_ingress_lock:
+            enqueue = asyncio.create_task(feature._enqueue_non_cursor_inbound_event(
+                {"type": "channel.inbound", "payload": {"message": {"id": "late"}}},
+                feature._client, feature._child_generation,
+            ))
+            await asyncio.sleep(0)
+            feature._cache_host_config({"label": "applied"})
+            pending.expected_generation = feature._host_config_generation
+            feature._pending_live_apply_ingress = None
+            await feature._reopen_traffic_gate()
+        await enqueue
+        await wait_until(lambda: delivered == ["late"], timeout=1,
+                         message="Queue missed its already completed gate reopen")
+    finally:
         await feature.shutdown()
 
 

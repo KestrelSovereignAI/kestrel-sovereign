@@ -17538,6 +17538,9 @@ class ProxyFeature(Feature):
             ):
                 return
             async with self._non_cursor_event_ingress_lock:
+                if (source_client is not self._client
+                        or source_generation != self._child_generation):
+                    return
                 if (entered_recovery
                         and self._restart_inventory_child_generation != source_generation):
                     holding_recovery = False
@@ -17591,6 +17594,15 @@ class ProxyFeature(Feature):
                         entry.retired.set()
 
                     task.add_done_callback(consume)
+
+                if (queue_entry.recovery_ready is not None
+                        and not queue_entry.recovery_ready.is_set()
+                        and not self._traffic_gate.closed):
+                    # Enqueue may have waited on this lock while the gate
+                    # reopened. Give a queue published after that reopen the
+                    # same exact config token as queues already registered.
+                    queue_entry.recovery_config_token = self._host_config
+                    queue_entry.recovery_ready.set()
 
                 try:
                     # Retain the exact host config used when this notification
@@ -17695,6 +17707,12 @@ class ProxyFeature(Feature):
                             allow_equivalent=allow_equivalent_config,
                         ):
                             await self._route_inbound(inbound)
+                        elif isinstance(source_config, _PendingLiveApplyIngress):
+                            logger.warning(
+                                "Dropping isolated feature %s legacy ingress with "
+                                "stale config provenance; source has no retry protocol",
+                                self.name,
+                            )
             except (_TrafficGateClosedError, _TrafficGateTerminalError):
                 retire_worker = True
             except asyncio.CancelledError:
