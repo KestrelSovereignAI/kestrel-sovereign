@@ -16894,14 +16894,14 @@ class ProxyFeature(Feature):
                         # client which has since become terminal or stale.
                         if not self._supervisor_owns_client_restart(client, gen):
                             break
-                        await self._retire_held_ingress_before_restart()
                         # The stopped child's callbacks must lose their
-                        # generation before a revision scan can yield. A late
-                        # callback otherwise occupies the replacement's only
-                        # deferred ACK slot while the gate remains closed.
+                        # generation before retirement can yield or run task
+                        # callbacks. Otherwise a late callback can replace
+                        # the cancelled task in the sole deferred ACK slot.
                         self._child_generation += 1
                         self._live_applied_ingress_config = None
                         self._ack_only_restart_generation = None
+                        await self._retire_held_ingress_before_restart()
                         inventory_pending = False
                         startup_ingress = _StartupInboundIngress()
                         try:

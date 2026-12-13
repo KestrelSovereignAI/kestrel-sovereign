@@ -17983,7 +17983,10 @@ async def test_failed_restart_inventory_releases_old_deferred_callback(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_late_old_child_callback_cannot_take_replacement_ack_slot(tmp_path):
+@pytest.mark.parametrize("during_retirement", [False, True])
+async def test_late_old_child_callback_cannot_take_replacement_ack_slot(
+    tmp_path, during_retirement,
+):
     """Retire old callback authority before the replacement revision scan."""
     from tests.utils.async_waits import wait_until
 
@@ -18029,10 +18032,20 @@ async def test_late_old_child_callback_cannot_take_replacement_ack_slot(tmp_path
     feature._route_validated_inbound = route
     await feature._register_event_handler(client)
     old_callback = client.event_handler
+    if during_retirement:
+        retire = feature._retire_held_ingress_before_restart
+
+        async def retire_with_late_callback():
+            await retire()
+            await old_callback(event("old-child"))
+            await asyncio.sleep(0)
+
+        feature._retire_held_ingress_before_restart = retire_with_late_callback
     feature._supervision_task = supervisor = asyncio.create_task(feature._supervise())
     try:
         await asyncio.wait_for(scan_entered.wait(), timeout=4)
-        await old_callback(event("old-child"))
+        if not during_retirement:
+            await old_callback(event("old-child"))
         for _ in range(50):
             await asyncio.sleep(0)
         assert not feature._deferred_acknowledged_event_tasks
