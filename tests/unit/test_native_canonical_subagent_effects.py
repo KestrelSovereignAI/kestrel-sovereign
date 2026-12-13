@@ -253,12 +253,11 @@ async def test_explicit_subagent_tool_can_share_a_catalog_name(canonical_subagen
     assert not witness.exists()
 
 
-@pytest.mark.parametrize('kind', ['concrete', 'recreated-shared', 'recreated-local', 'recreated-closure'])
+@pytest.mark.parametrize('kind', ['concrete', 'recreated-shared', 'recreated-local', 'recreated-class'])
 async def test_subagent_reuses_tool_after_its_cursor_advances(canonical_subagent, monkeypatch, kind):
     from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
 
     _, feature, witness, model, _, _, invoke = canonical_subagent
-    cursor = 0
     shared_state = {'cursor': 0}
     pages = []
 
@@ -270,15 +269,20 @@ async def test_subagent_reuses_tool_after_its_cursor_advances(canonical_subagent
 
     class PageTool:
         name = 'native_leaf'
+        registration_mutable_state_fields = ('cursor',)
         schema = ToolSchema(name, 'Return the next page', ToolCategory.UTILITY,
             parameters=[ToolParameter('marker', 'string', 'Page marker', required=True)])
 
+        def __init__(self):
+            self.cursor = 0
+
         async def execute(self, *, marker):
-            nonlocal cursor
-            cursor += 1
-            return record_page(marker, cursor)
+            self.cursor += 1
+            return record_page(marker, self.cursor)
 
     class RecreatedPageTool(PageTool):
+        registration_mutable_state_fields = ('state',)
+
         def __init__(self, state):
             self.state = state
 
@@ -294,18 +298,22 @@ async def test_subagent_reuses_tool_after_its_cursor_advances(canonical_subagent
             self.cursor += 1
             return record_page(marker, self.cursor)
 
-    def recreated_closure_tool():
-        class RecreatedClosureTool(PageTool):
-            async def execute(self, *, marker):
-                nonlocal cursor
-                cursor += 1
-                return record_page(marker, cursor)
+    def recreated_class_tool():
+        class RecreatedClassTool(PageTool):
+            registration_mutable_state_fields = ('state',)
 
-        return RecreatedClosureTool()
+            def __init__(self):
+                self.state = shared_state
+
+            async def execute(self, *, marker):
+                self.state['cursor'] += 1
+                return record_page(marker, self.state['cursor'])
+
+        return RecreatedClassTool()
 
     selected = PageTool()
     factory = {'concrete': lambda: selected, 'recreated-shared': lambda: RecreatedPageTool(shared_state),
-               'recreated-local': LocalPageTool, 'recreated-closure': recreated_closure_tool}[kind]
+               'recreated-local': LocalPageTool, 'recreated-class': recreated_class_tool}[kind]
     monkeypatch.setattr(feature, 'get_tools', lambda: [factory()])
     finish = model.generate_with_messages
 
