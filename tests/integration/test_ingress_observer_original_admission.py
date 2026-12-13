@@ -101,6 +101,7 @@ async def test_bounded_ingress_observers_join_without_owning_source(
         _restart_inventory_child_generation=None,
         _restart_inventory_child_config=None,
         _live_applied_ingress_config=None,
+        _pending_live_apply_ingress=None,
         _host_config={},
         _non_cursor_event_ingress_lock=asyncio.Lock(),
         _non_cursor_event_ingress_queues=[entry],
