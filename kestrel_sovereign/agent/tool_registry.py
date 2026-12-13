@@ -319,6 +319,29 @@ _EMPTY_CLOSURE_CELL = object()
 _NONEXECUTABLE_CAPTURE = object()
 
 
+def _subscript_mutation_sources(method, *, receiver=None):
+    """Find receiver fields and closure cells used as subscript write targets."""
+    instructions = tuple(dis.get_instructions(method))
+    fields, captures = set(), set()
+    for index, instruction in enumerate(instructions):
+        if instruction.opname != "STORE_SUBSCR":
+            continue
+        for position in range(index - 1, 0, -1):
+            candidate = instructions[position]
+            prior = instructions[position - 1]
+            if candidate.opname in ("STORE_SUBSCR", "RETURN_VALUE"):
+                break
+            if (candidate.opname == "LOAD_ATTR"
+                    and prior.opname.startswith("LOAD_FAST")
+                    and prior.argval == receiver):
+                fields.add(candidate.argval)
+                break
+            if candidate.opname == "LOAD_DEREF":
+                captures.add(candidate.argval)
+                break
+    return fields, captures
+
+
 def _wrapper_method_fields(
     method, wrapper_classes, ancestors=frozenset(), *, include_execution_state=True,
     include_dispatch_values=False,
@@ -331,6 +354,7 @@ def _wrapper_method_fields(
         instruction.argval for instruction in dis.get_instructions(method)
         if instruction.opname in ("STORE_DEREF", "DELETE_DEREF")
     }
+    written_captures.update(_subscript_mutation_sources(method)[1])
     for name, cell in zip(method.__code__.co_freevars, method.__closure__ or ()):
         try:
             value = cell.cell_contents
@@ -357,18 +381,25 @@ def _wrapper_method_fields(
                 # A rebuilt method's read-only captures can instead be
                 # destinations and retain their selected values.
                 value = _NONEXECUTABLE_CAPTURE
+            elif include_dispatch_values:
+                # Rebuilt wrappers can share one mutable options container.
+                # Its dispatch values are selected inputs, even when the
+                # rebuilt tool reads the same container object later.
+                value = _freeze_binding(value)
         captures.append(value)
-    return method.__code__, tuple(captures), method.__defaults__, method.__kwdefaults__
+    return (method.__code__, tuple(captures),
+            _freeze_binding(method.__defaults__),
+            _freeze_binding(method.__kwdefaults__))
 
 
 def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_values=False):
     """Capture bound class and instance values of a recreated plain wrapper."""
     # A rebuilt wrapper can allocate its own lock without changing the
     # delegate that runs under that lock.
-    def freeze(value):
+    def freeze(value, *, dispatch=False):
         if type(value) is asyncio.Lock:
             return asyncio.Lock
-        return _freeze_binding(value, retain_containers=True, wrapper=tool)
+        return _freeze_binding(value, retain_containers=not dispatch, wrapper=tool)
 
     execution_fields = set()
     written_fields = set()
@@ -379,8 +410,12 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
             inspected_methods.add(method)
             if method.__code__.co_varnames:
                 receiver = method.__code__.co_varnames[0]
+                instructions = tuple(dis.get_instructions(method))
+                written_fields.update(
+                    _subscript_mutation_sources(method, receiver=receiver)[0]
+                )
                 previous = None
-                for instruction in dis.get_instructions(method):
+                for instruction in instructions:
                     if (previous is not None and previous.opname.startswith("LOAD_FAST")
                             and previous.argval == receiver):
                         if instruction.opname in ("LOAD_ATTR", "LOAD_METHOD"):
@@ -407,7 +442,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
     for name, value in getattr(tool, "__dict__", {}).items():
         if name in callables:
             continue
-        binding = freeze(value)
+        binding = freeze(value, dispatch=dispatch_value(name))
         if (include_execution_state or callable(value)
                 or dispatch_value(name)
                 or opaque_backend(name, binding)
@@ -420,7 +455,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
                 method, (cls,), include_execution_state=include_execution_state,
                 include_dispatch_values=include_dispatch_values,
             ))
-        return freeze(method)
+        return freeze(method, dispatch=dispatch_value(name))
 
     for depth, cls in enumerate(type(tool).__mro__):
         bindings[depth] = (cls.__module__, cls.__qualname__)
@@ -433,7 +468,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
                     value = member.__get__(tool, type(tool))
                 except AttributeError:
                     continue
-                binding = freeze(value)
+                binding = freeze(value, dispatch=dispatch_value(name))
                 if (include_execution_state or callable(value)
                         or dispatch_value(name)
                         or opaque_backend(name, binding)

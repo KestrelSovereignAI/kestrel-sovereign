@@ -222,9 +222,10 @@ async def test_bounded_ingress_observers_join_without_owning_source(
         if mode != "join":
             assert queue.get_nowait() is original_event
         else:
-            queued_event, queued_config = queue.get_nowait()
+            queued_event, queued_config, allow_equivalent_config = queue.get_nowait()
             assert queued_event is new_event
             assert queued_config is feature._host_config
+            assert allow_equivalent_config is False
         queue.task_done()
     finally:
         # Before-fix runs clean only their exact leaked observers.

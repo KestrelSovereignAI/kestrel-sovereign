@@ -17708,10 +17708,7 @@ async def test_failed_restart_inventory_releases_old_deferred_callback(monkeypat
             await super().start()
             if self.starts in (2, 3):
                 await self.event_handler(_acknowledged_telegram_event(dedupe_key))
-                await wait_until(
-                    lambda: bool(feature._deferred_acknowledged_event_tasks),
-                    timeout=1, message="Restart callback was not held",
-                )
+                assert feature._restart_inventory_child_generation == feature._child_generation
 
         async def list_tools(self):
             if self.starts == 2:
@@ -19398,6 +19395,163 @@ async def test_inventory_diagnosis_preserves_health_authority_failure():
         await feature._await_bounded_client_inventory(
             FailingClient(), operation_name="test-inventory",
         )
+
+
+@pytest.mark.asyncio
+async def test_replacement_keeps_constructor_and_subscription_inbound_order(
+    monkeypatch, tmp_path,
+):
+    """Both startup callback sources use one ordered buffer."""
+    from tests.utils.async_waits import wait_until
+
+    clients = []
+    delivered = []
+
+    class DualCallbackClient(FakeIsolatedClient):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            clients.append(self)
+
+        async def list_tools(self):
+            if len(clients) == 2:
+                await self.kwargs["event_handler"]({
+                    "type": "channel.inbound", "payload": {"id": "older"},
+                })
+            return await super().list_tools()
+
+        async def on_event(self, handler):
+            self.event_handler = handler
+            if len(clients) == 2:
+                await handler({"type": "channel.inbound", "payload": {"id": "newer"}})
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=DualCallbackClient)
+
+    async def record(message):
+        delivered.append(message["id"])
+        return SimpleNamespace(durably_admitted=True)
+
+    try:
+        await feature.initialize()
+        feature._route_inbound = record
+        await feature.reload()
+        assert len(clients) == 2
+        await wait_until(lambda: len(delivered) == 2, timeout=2,
+                         message="Replacement startup messages did not route")
+        assert delivered == ["older", "newer"]
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_replacement_subscription_pairing_clear_supersedes_constructor_qr(
+    monkeypatch, tmp_path,
+):
+    """A later subscription clear wins over an older constructor QR."""
+    from tests.utils.async_waits import wait_until
+
+    clients = []
+    applied = []
+
+    class DualCallbackClient(FakeIsolatedClient):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            clients.append(self)
+
+        async def list_tools(self):
+            if len(clients) == 2:
+                await self.kwargs["event_handler"]({
+                    "type": "channel.link_qr", "payload": {"qr": "old"},
+                })
+            return await super().list_tools()
+
+        async def on_event(self, handler):
+            self.event_handler = handler
+            if len(clients) == 2:
+                await handler({"type": "channel.link_cleared", "payload": {}})
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=DualCallbackClient)
+    try:
+        await feature.initialize()
+        feature._route_link_qr = AsyncMock(side_effect=lambda payload: applied.append("qr"))
+        feature._route_link_cleared = AsyncMock(
+            side_effect=lambda payload: applied.append("cleared"),
+        )
+        await feature.reload()
+        assert len(clients) == 2
+        await wait_until(lambda: bool(applied), timeout=2,
+                         message="Pairing state was not applied")
+        assert applied == ["cleared"]
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_prestart_recovery_classifies_polling_after_bridge_publication(
+    monkeypatch, tmp_path,
+):
+    """A new Telegram child retains its cursor event until the bridge exists."""
+    from tests.utils.async_waits import wait_until
+
+    acknowledgements = []
+    routed = []
+
+    class PrestartClient(FakeIsolatedClient):
+        supports_pre_start_event_subscription = True
+        host_ingress_capabilities = HostIngressCapabilities(
+            names=("telegram-polling-ack", "telegram-polling-nack")
+        )
+        starts = 0
+
+        @property
+        def capabilities(self):
+            if self.starts < 2:
+                return {"inbound_producer": False}
+            return {"channel": {"channel_type": "telegram", "send_tool": "ping"}}
+
+        async def start(self):
+            self.starts += 1
+            await super().start()
+            if self.starts == 2:
+                event = _acknowledged_telegram_event(
+                    "telegram:v2:bot:42:update:startup",
+                )
+                event["payload"]["_telegram_terminal_disposition"] = {
+                    "kind": "unauthorized_sender",
+                }
+                await self.event_handler(event)
+
+        async def health(self):
+            return self.starts > 1
+
+        async def call_host_ingress(self, name, payload=None):
+            acknowledgements.append(name)
+            return {"status": "ok", "http_status": 200, "state": "acknowledged"}
+
+    agent = Mock(did=_TEST_AGENT_DID, features={"ChannelFeature": FakeChannelFeature()})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=PrestartClient)
+    feature._route_validated_inbound = AsyncMock(
+        side_effect=lambda *args, **kwargs: routed.append(kwargs)
+        or SimpleNamespace(durably_admitted=True),
+    )
+    try:
+        await feature.initialize()
+        await wait_until(lambda: feature._health_restart_count == 1,
+                         timeout=10, message="Prestart replacement did not publish")
+        await wait_until(lambda: bool(acknowledgements), timeout=2,
+                         message="Polling completion was lost")
+        assert acknowledgements == ["telegram-polling-ack"]
+        assert len(routed) == 1
+        assert routed[0]["cursor_owned_protocol"] is True
+    finally:
+        await feature.shutdown()
 
 
 @pytest.mark.asyncio

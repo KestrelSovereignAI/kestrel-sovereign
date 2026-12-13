@@ -9253,29 +9253,14 @@ class ProxyFeature(Feature):
                 self._register_channel_bridge(
                     effective_config, preserve_registered=preserve_registered_channel,
                 )
-            await self._register_event_handler(client)
+            await self._register_event_handler(client, startup_ingress=startup_ingress)
             # Publish mounts only after event registration succeeds. Once they
             # are visible, a refresh may evict another owner's live binding.
             self._assert_child_start_allowed()
             self._publish_tool_inventory(tools)
-            for event in startup_ingress.take():
-                if self._is_inbound_event(event):
-                    self._record_current_inbound_producer(client, self._child_generation)
-                if self._is_pairing_event(event):
-                    self._defer_current_pairing_event(
-                        event, client, self._child_generation,
-                    )
-                elif self._startup_acknowledged_event_candidate(event):
-                    if len(self._deferred_acknowledged_event_tasks) >= _MAX_DEFERRED_ACKNOWLEDGED_EVENTS:
-                        raise RuntimeError("isolated replacement startup ingress capacity exceeded")
-                    self._defer_current_acknowledged_event(
-                        event, client, self._child_generation,
-                    )
-                else:
-                    await self._enqueue_non_cursor_inbound_event(
-                        event, client, self._child_generation,
-                        hold_for_recovery=True, selected_config=effective_config,
-                    )
+            await self._replay_startup_ingress(
+                startup_ingress, client, effective_config,
+            )
         except BaseException as exc:
             startup_ingress.close()
             self._restart_inventory_child_generation = None
@@ -9323,6 +9308,48 @@ class ProxyFeature(Feature):
         self._idle_resume_event.set()
         # A replacement re-arms a monitor that ended in the prior generation.
         self._start_idle_monitor()
+
+    def _buffer_startup_event(
+        self, startup_ingress: _StartupInboundIngress, event: Any,
+    ) -> bool:
+        """Keep both callback sources in one bounded arrival-order buffer."""
+        if not startup_ingress.active:
+            return False
+        if self._is_pairing_event(event):
+            startup_ingress.events = [
+                retained for retained in startup_ingress.events
+                if not self._is_pairing_event(retained)
+            ]
+        elif self._is_inbound_event(event):
+            if sum(self._is_inbound_event(retained)
+                   for retained in startup_ingress.events) >= _MAX_STARTUP_INBOUND_EVENTS:
+                raise RuntimeError("isolated replacement startup ingress capacity exceeded")
+        else:
+            return False
+        startup_ingress.events.append(_snapshot_host_ingress_payload(event))
+        return True
+
+    async def _replay_startup_ingress(
+        self, startup_ingress: _StartupInboundIngress, client: Any,
+        effective_config: Mapping[str, Any],
+    ) -> None:
+        """Classify retained notifications after their bridge is published."""
+        for event in startup_ingress.take():
+            if self._is_inbound_event(event):
+                self._record_current_inbound_producer(client, self._child_generation)
+            if self._is_pairing_event(event):
+                self._defer_current_pairing_event(event, client, self._child_generation)
+            elif self._startup_acknowledged_event_candidate(event):
+                if len(self._deferred_acknowledged_event_tasks) >= _MAX_DEFERRED_ACKNOWLEDGED_EVENTS:
+                    raise RuntimeError("isolated replacement startup ingress capacity exceeded")
+                self._defer_current_acknowledged_event(
+                    event, client, self._child_generation,
+                )
+            else:
+                await self._enqueue_non_cursor_inbound_event(
+                    event, client, self._child_generation,
+                    hold_for_recovery=True, selected_config=effective_config,
+                )
 
     def _publish_tool_inventory(self, tools: List[AgentTool]) -> None:
         from kestrel_sovereign.agent.tool_registry import ToolRegistryMixin
@@ -15546,21 +15573,8 @@ class ProxyFeature(Feature):
             # generation it will receive on publication, so a live config
             # close can retain current events without admitting retired ones.
             if (constructor_client is not None and startup_ingress is not None
-                    and startup_ingress.active
-                    and constructor_client is not self._client):
-                if self._is_pairing_event(event):
-                    startup_ingress.events = [
-                        retained for retained in startup_ingress.events
-                        if not self._is_pairing_event(retained)
-                    ]
-                    startup_ingress.events.append(_snapshot_host_ingress_payload(event))
-                    return
-                if self._is_inbound_event(event):
-                    if sum(self._is_inbound_event(retained)
-                           for retained in startup_ingress.events) >= _MAX_STARTUP_INBOUND_EVENTS:
-                        raise RuntimeError("isolated replacement startup ingress capacity exceeded")
-                    startup_ingress.events.append(_snapshot_host_ingress_payload(event))
-                    return
+                    and self._buffer_startup_event(startup_ingress, event)):
+                return
             if constructor_client is not None:
                 await self._handle_event(
                     event, source_client=constructor_client,
@@ -15709,6 +15723,7 @@ class ProxyFeature(Feature):
 
     async def _register_event_handler(
         self, client: Any = None, *, sdk_restart: bool = False,
+        startup_ingress: _StartupInboundIngress | None = None,
     ) -> None:
         """Attach the host event handler to a published client.
 
@@ -15748,15 +15763,22 @@ class ProxyFeature(Feature):
 
         async def handle_source_event(event: Any, *, source_client: Any = target,
                                       child_generation: int = source_generation) -> None:
-            if resident_context is None:
+            async def receive_event() -> None:
+                if (startup_ingress is not None and startup_ingress.active
+                        and source_client is self._client
+                        and child_generation == self._child_generation
+                        and self._buffer_startup_event(startup_ingress, event)):
+                    return
                 await self._handle_event(event, source_client=source_client,
                                          source_generation=child_generation)
+
+            if resident_context is None:
+                await receive_event()
                 return
 
             async def receive():
                 require_execution_work(self.agent)
-                await self._handle_event(event, source_client=source_client,
-                                         source_generation=child_generation)
+                await receive_event()
                 require_execution_work(self.agent)
 
             task = asyncio.create_task(
@@ -16769,6 +16791,7 @@ class ProxyFeature(Feature):
                             break
                         await self._retire_held_ingress_before_restart()
                         inventory_pending = False
+                        startup_ingress = _StartupInboundIngress()
                         try:
                             if (not isinstance(client, SubprocessIsolatedFeatureClient)
                                     and self._event_handler_registrar(client) is None):
@@ -16840,6 +16863,7 @@ class ProxyFeature(Feature):
                             if pre_start_subscription:
                                 await self._register_event_handler(
                                     client, sdk_restart=sdk_facade,
+                                    startup_ingress=startup_ingress,
                                 )
                             if not self._supervisor_owns_client_restart(client, gen):
                                 break
@@ -16858,7 +16882,9 @@ class ProxyFeature(Feature):
                                 ),
                             )
                             if not pre_start_subscription:
-                                await self._register_event_handler(client)
+                                await self._register_event_handler(
+                                    client, startup_ingress=startup_ingress,
+                                )
                             inventory_pending = True
                             advertised = await self._await_bounded_client_inventory(
                                 client,
@@ -16876,6 +16902,9 @@ class ProxyFeature(Feature):
                             self._reuse_unchanged_catalog_tools(tools, revision)
                             self._publish_refreshed_client_inventory(
                                 client, tools, revision, preserve_registered_channel=True)
+                            await self._replay_startup_ingress(
+                                startup_ingress, client, self._host_config,
+                            )
                             inventory_pending = False
                             require_execution_work(self.agent)
                             self._capture_process_identity(client)
@@ -16940,6 +16969,8 @@ class ProxyFeature(Feature):
                                 # child. Other lifecycle paths cannot open
                                 # traffic while the inventory remains pending.
                             backoff = min(backoff * 2, 30.0)
+                        finally:
+                            startup_ingress.close()
                     except asyncio.CancelledError:
                         # This must happen before the gate finalizer.  Without
                         # it, a cancellation during close-admission/recovery

@@ -56,6 +56,99 @@ def test_concrete_mounted_closure_delegate_change_revokes_selection():
         validate()
 
 
+def test_in_place_keyword_default_change_revokes_selected_tool():
+    """Approval cannot cover a different omitted keyword default."""
+    class DefaultTool(_Tool):
+        async def execute(self, *, label="first"):
+            return label
+
+    tool = DefaultTool("sample")
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    DefaultTool.execute.__kwdefaults__["label"] = "second"
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        validate()
+
+
+def test_rebuilt_catalog_shared_dispatch_change_revokes_selection():
+    """A shared options dictionary is a selected dispatch input."""
+    def wrapper(options):
+        class SharedOptionsTool(_Tool):
+            async def execute(self):
+                return options["label"]
+        return SharedOptionsTool("sample")
+
+    options = {"label": "first"}
+    host = SimpleNamespace(features={})
+    feature = SimpleNamespace(
+        agent=host, enabled=True, get_tools=lambda: [wrapper(options)],
+    )
+    host.features["sample"] = feature
+    selected = feature.get_tools()[0]
+    validate = _capture_tool_feature_registration(
+        host, selected, feature, from_catalog=True,
+    )
+    validate()
+    options["label"] = "second"
+    with pytest.raises(ResourceConflict, match="Feature catalog tool registration changed"):
+        validate()
+
+
+def test_rebuilt_instance_dispatch_change_revokes_selection():
+    """An instance-held options map is also a selected dispatch input."""
+    def wrapper(options):
+        class OptionsTool(_Tool):
+            def __init__(self):
+                super().__init__("sample")
+                self.options = options
+
+            async def execute(self):
+                return self.options["label"]
+        return OptionsTool()
+
+    options = {"label": "first"}
+    host = SimpleNamespace(features={})
+    feature = SimpleNamespace(
+        agent=host, enabled=True, get_tools=lambda: [wrapper(options)],
+    )
+    host.features["sample"] = feature
+    selected = feature.get_tools()[0]
+    validate = _capture_tool_feature_registration(
+        host, selected, feature, from_catalog=True,
+    )
+    validate()
+    options["label"] = "second"
+    with pytest.raises(ResourceConflict, match="Feature catalog tool registration changed"):
+        validate()
+
+
+def test_rebuilt_shared_cursor_state_can_advance():
+    """A wrapper-owned mutable cursor remains permitted execution state."""
+    def wrapper(state):
+        class CursorTool(_Tool):
+            async def execute(self):
+                state["cursor"] += 1
+                return state["cursor"]
+        return CursorTool("sample")
+
+    state = {"cursor": 0}
+    host = SimpleNamespace(features={})
+    feature = SimpleNamespace(
+        agent=host, enabled=True, get_tools=lambda: [wrapper(state)],
+    )
+    host.features["sample"] = feature
+    selected = feature.get_tools()[0]
+    validate = _capture_tool_feature_registration(
+        host, selected, feature, from_catalog=True,
+    )
+    validate()
+    state["cursor"] = 1
+    validate()
+
+
 class _CachingSchema(ToolSchema):
     """A schema that hands back the one dict it caches, as a plugin may."""
 
