@@ -533,5 +533,5 @@ exclude = ["kestrel_sovereign/model_discovery_cache.json"]
 constraint-dependencies = [
   "mcp @ https://github.com/KestrelSovereignAI/kestrel-mcp-python-sdk/releases/download/kestrel-mcp-2.3.1.dev19-ttl1-mrtr1/mcp-2.3.1.dev19%2Bg77001c96.ttl1.mrtr1-py3-none-any.whl#sha256=cab67c63418daf7e071208a882022481a2068cbb982120788d41a3c94535bfd5",
   "mcp-types @ https://github.com/KestrelSovereignAI/kestrel-mcp-python-sdk/releases/download/kestrel-mcp-2.3.1.dev19-ttl1-mrtr1/mcp_types-2.3.1.dev19%2Bg77001c96.ttl1.mrtr1-py3-none-any.whl#sha256=144cbc8b1886075e18aa54fbfccd90d4ace8612b37b4c70029d0c51a88bec647",
-  "kestrel-feature-mcp==0.28.3",
+  "kestrel-feature-mcp==0.29.1",
 ]

@@ -17,7 +17,7 @@ resolution-markers = [
 
 [manifest]
 constraints = [
-    { name = "kestrel-feature-mcp", specifier = "==0.28.3" },
+    { name = "kestrel-feature-mcp", specifier = "==0.29.1" },
     { name = "mcp", url = "https://github.com/KestrelSovereignAI/kestrel-mcp-python-sdk/releases/download/kestrel-mcp-2.3.1.dev19-ttl1-mrtr1/mcp-2.3.1.dev19%2Bg77001c96.ttl1.mrtr1-py3-none-any.whl" },
     { name = "mcp-types", url = "https://github.com/KestrelSovereignAI/kestrel-mcp-python-sdk/releases/download/kestrel-mcp-2.3.1.dev19-ttl1-mrtr1/mcp_types-2.3.1.dev19%2Bg77001c96.ttl1.mrtr1-py3-none-any.whl" },
 ]
@@ -2989,7 +2989,7 @@ wheels = [
 
 [[package]]
 name = "kestrel-feature-mcp"
-version = "0.28.3"
+version = "0.29.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -3006,9 +3006,9 @@ dependencies = [
     { name = "rfc3339-validator" },
     { name = "rfc3986-validator" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c8/5d/a17e8e719d6bc5e653a580a9cdd18d3b1205bd8c1cd41396345e2115f019/kestrel_feature_mcp-0.28.3.tar.gz", hash = "sha256:8a93075149318bae7f5eafc362b1486119d96d41288f649f3d8cb1f533051301", size = 1259724, upload-time = "2026-12-11T19:46:44.591Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b2/45/9c66c4e02052c1782d714cbe04aa1aa978cfa8a2cf54d1b0f3b5cd0fd8d5/kestrel_feature_mcp-0.29.1.tar.gz", hash = "sha256:c27f6b16710f22894ddf136311d4e92eed0fe829ccf3493980bc8b047122e354", size = 1269784, upload-time = "2026-12-13T00:53:09.182Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6c/26/e52d6c302797c219059778439b70c012be05cbb2b376e32189f870f3aab7/kestrel_feature_mcp-0.28.3-py3-none-any.whl", hash = "sha256:323973d20dd7e303a139ec3a48ddee0e72f13c0551df0e016bf87b8b275a3f07", size = 687089, upload-time = "2026-12-11T19:46:43.205Z" },
+    { url = "https://files.pythonhosted.org/packages/ae/dd/6561eddf6f0f3dd8144bc6ffe438c3b315aab4c45cd9d5a8e8a56b0246c9/kestrel_feature_mcp-0.29.1-py3-none-any.whl", hash = "sha256:355270b2dbae8a1c37854dc044fa8c5dd6bb46da77286a1047df712e1f44da3d", size = 692992, upload-time = "2026-12-13T00:53:07.629Z" },
 ]
 
 [[package]]
