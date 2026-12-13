@@ -194,8 +194,8 @@ def test_only_facade_stop_callers_select_cleanup_admission():
     assert seen == {
         "stop": 4,
         "_call_exact_external_ingress_lifecycle": 2,
-        "start": 1,
-        "list_tools": 1,
+        "start": 2,
+        "list_tools": 3,
         "registration": 1,
     }
 

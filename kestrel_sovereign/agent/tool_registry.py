@@ -7,6 +7,7 @@ individual tools with LRU eviction.
 """
 
 import asyncio
+import dis
 import hashlib
 import logging
 import re
@@ -317,7 +318,8 @@ def _wrapper_method_fields(
         try:
             value = cell.cell_contents
         except ValueError:
-            value = _EMPTY_CLOSURE_CELL
+            value = (_EMPTY_CLOSURE_CELL if include_execution_state
+                     else _NONEXECUTABLE_CAPTURE)
         if name == '__class__' and any(value is cls for cls in wrapper_classes):
             value = (type, value.__module__, value.__qualname__)
         elif value is wrapped and isinstance(value, FunctionType) and value not in seen:
@@ -327,8 +329,9 @@ def _wrapper_method_fields(
             )
         elif not include_execution_state and not callable(value):
             frozen = _freeze_binding(value, retain_containers=True)
-            if (not isinstance(frozen, _BindingReference)
-                    and not _executable_binding_entries(frozen)):
+            if (isinstance(value, BaseException)
+                    or (not isinstance(frozen, _BindingReference)
+                        and not _executable_binding_entries(frozen))):
                 # Scalar/container state can advance between calls. An opaque
                 # object is an execution backend until proven otherwise, so
                 # retain its identity even if the object is not callable.
@@ -346,6 +349,30 @@ def _wrapper_bindings(tool, *, include_execution_state=True):
             return asyncio.Lock
         return _freeze_binding(value, retain_containers=True, wrapper=tool)
 
+    execution_fields = set()
+    written_fields = set()
+    for name in ("execute", "func"):
+        method = getattr(type(tool), name, None)
+        if not isinstance(method, FunctionType) or not method.__code__.co_varnames:
+            continue
+        receiver = method.__code__.co_varnames[0]
+        previous = None
+        for instruction in dis.get_instructions(method):
+            if (previous is not None and previous.opname.startswith("LOAD_FAST")
+                    and previous.argval == receiver):
+                if instruction.opname in ("LOAD_ATTR", "LOAD_METHOD"):
+                    execution_fields.add(instruction.argval)
+                elif instruction.opname == "STORE_ATTR":
+                    written_fields.add(instruction.argval)
+            previous = instruction
+    execution_fields.difference_update(written_fields)
+
+    def opaque_backend(name, binding):
+        # Only opaque values read by the selected execution method are
+        # dispatch dependencies. Result state and completed timestamps are
+        # not part of the registration merely because they are opaque.
+        return name in execution_fields and isinstance(binding, _BindingReference)
+
     callables = {"execute", "func"}
     bindings = {}
     for name, value in getattr(tool, "__dict__", {}).items():
@@ -353,7 +380,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True):
             continue
         binding = freeze(value)
         if (include_execution_state or callable(value)
-                or isinstance(binding, _BindingReference)
+                or opaque_backend(name, binding)
                 or _executable_binding_entries(binding)):
             bindings[name] = binding
 
@@ -377,7 +404,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True):
                     continue
                 binding = freeze(value)
                 if (include_execution_state or callable(value)
-                        or isinstance(binding, _BindingReference)
+                        or opaque_backend(name, binding)
                         or _executable_binding_entries(binding)):
                     bindings[depth, name] = binding
             elif isinstance(member, (staticmethod, classmethod)):
@@ -388,7 +415,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True):
             else:
                 binding = method_binding(member, cls, name)
                 if (include_execution_state or callable(member)
-                        or isinstance(binding, _BindingReference)
+                        or opaque_backend(name, binding)
                         or _executable_binding_entries(binding)):
                     bindings[depth, name] = binding
     return bindings

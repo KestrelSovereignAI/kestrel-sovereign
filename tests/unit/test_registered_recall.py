@@ -20,6 +20,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from kestrel_sdk.tools.result import ToolResultStatus
+from kestrel_sovereign.a2a.scope import NativeRecipientScope
 from kestrel_sovereign.a2a.task_manager import TaskManager
 from kestrel_sovereign.execution_custody import ExecutionAuthorityError
 from kestrel_sovereign.features import registered_recall
@@ -52,6 +53,7 @@ from kestrel_sovereign.storage.node_type_registry import (
     derive_governance,
     list_node_types,
 )
+from kestrel_sovereign.storage.db.sqlite import SQLiteBackend
 from tests.utils import merge_base_recall
 from tests.utils.recall_storage import governed_storage
 
@@ -547,10 +549,13 @@ async def test_a_store_failure_is_a_failed_result_and_control_is_raised(
 
 def _routed_save(tmp_path):
     """SaveFeature registered through the agent's own wiring on a real TaskManager."""
-    manager = TaskManager.__new__(TaskManager)
-    manager._providers = {}
-    manager._skill_to_agent = {}
-    manager._command_to_skill = {}
+    manager = TaskManager.from_backend(
+        SQLiteBackend(":memory:"),
+        scope=NativeRecipientScope(AGENT),
+        owns_backend=False,
+        include_memory=False,
+        include_feedback=False,
+    )
     save = SaveFeature(_agent(MagicMock(), tmp_path))
     KestrelAgent._wire_feature_a2a(SimpleNamespace(task_manager=manager), save)
     return manager, save

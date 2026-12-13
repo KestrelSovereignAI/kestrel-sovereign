@@ -614,6 +614,36 @@ def test_wrapper_method_binding_handles_empty_closure_cell():
     assert tool_registry._wrapper_method_fields(execute, ()) != selected
 
 
+def test_empty_closure_accepts_state_but_not_a_new_delegate():
+    """Filling an empty cursor cell cannot expire its callable boundary."""
+    from kestrel_sovereign.agent import tool_registry
+
+    def make_wrapper():
+        state: object
+
+        def execute():
+            return state
+
+        def set_state(value):
+            nonlocal state
+            state = value
+
+        return execute, set_state
+
+    execute, set_state = make_wrapper()
+    selected = tool_registry._wrapper_method_fields(
+        execute, (), include_execution_state=False,
+    )
+    set_state([])
+    assert tool_registry._wrapper_method_fields(
+        execute, (), include_execution_state=False,
+    ) == selected
+    set_state(lambda: None)
+    assert tool_registry._wrapper_method_fields(
+        execute, (), include_execution_state=False,
+    ) != selected
+
+
 async def test_concrete_closure_binding_ignores_cursor_but_retains_delegate():
     """A tool can advance its own state without blessing a new callable."""
     from kestrel_sovereign.agent import tool_registry
@@ -681,6 +711,41 @@ def test_mounted_tool_rejects_changed_callable_delegate():
     selected._caller = replacement
     with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
         require_current()
+
+
+@pytest.mark.asyncio
+async def test_mounted_tool_keeps_binding_after_recording_completion_time():
+    """Ordinary opaque result state must not revoke an unchanged mount."""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from kestrel_sdk.tools import ToolCategory, ToolSchema
+    from kestrel_sovereign.agent import tool_registry
+
+    class MountedTool:
+        name = "mounted_result_state"
+        schema = ToolSchema(name, "Record a completed call", ToolCategory.UTILITY)
+
+        def __init__(self):
+            self.completed_at = None
+
+        async def execute(self):
+            self.completed_at = datetime.now(UTC)
+            return {"success": True}
+
+    selected = MountedTool()
+    owner_registration = object()
+    host = SimpleNamespace(
+        _direct_tools={selected.name: selected},
+        _tool_to_feature={selected.name: "owner"},
+        _explored_features={"owner": owner_registration},
+    )
+    require_current = tool_registry._capture_tool_feature_registration(
+        host, selected, tool_name=selected.name,
+    )
+    require_current()
+    await selected.execute()
+    require_current()
 
 
 @pytest.mark.parametrize('inline', [False, True])

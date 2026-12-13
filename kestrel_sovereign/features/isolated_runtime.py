@@ -9149,7 +9149,7 @@ class ProxyFeature(Feature):
         config: Optional[Dict[str, Any]] = None,
         *,
         register_channel_bridge: bool = True,
-        preserve_registered_channel: bool = False,
+        preserve_registered_channel: bool = True,
         preserve_tool_handles: bool = False,
         bounded_lifecycle: bool = False,
     ) -> None:
@@ -9177,6 +9177,7 @@ class ProxyFeature(Feature):
             effective_config, child_environment=child_environment,
             bounded_lifecycle=bounded_lifecycle,
         )
+        release_route_reservation = None
         # A terminal cleanup can latch while a detached start awaits.  Do not
         # publish that child behind a sealed gate; retire it before reporting
         # the terminal lifecycle boundary to the caller.
@@ -9196,26 +9197,30 @@ class ProxyFeature(Feature):
             self._assert_child_start_allowed()
             if preserve_tool_handles:
                 self._reuse_unchanged_catalog_tools(tools, catalog_context)
+            release_route_reservation, _, _ = self._prepare_tool_inventory_projection(
+                tools, reserve_routes=True,
+            )
         except BaseException as error:
             try:
                 await self._retire_detached_client(client)
             except BaseException as cleanup_error:
                 raise execution_terminal_error(error, cleanup_error)
             raise
-        self._publish_client(
-            client,
-            tools,
-            register_channel_bridge=register_channel_bridge,
-            preserve_registered_channel=preserve_registered_channel,
-            channel_config=effective_config,
-            environment_digest=environment_digest,
-        )
+        published = False
         try:
+            self._publish_client(
+                client, tools, environment_digest=environment_digest,
+            )
+            published = True
             await self._register_event_handler(client)
             # Publish mounts only after event registration succeeds. Once they
             # are visible, a refresh may evict another owner's live binding.
             self._assert_child_start_allowed()
             self._publish_tool_inventory(tools)
+            if register_channel_bridge:
+                self._register_channel_bridge(
+                    effective_config, preserve_registered=preserve_registered_channel,
+                )
         except BaseException as exc:
             # A client whose event registration failed must not remain
             # reachable through host tools while its caller unwinds.  Shutdown
@@ -9229,6 +9234,8 @@ class ProxyFeature(Feature):
                     self._published_catalog_context = previous_catalog_context
                     self._idle_ui_contributions = previous_ui_contributions
                 await self._retire_detached_client(unpublished_client)
+            elif not published:
+                await self._retire_detached_client(client)
             if isinstance(
                 exc,
                 (
@@ -9249,6 +9256,9 @@ class ProxyFeature(Feature):
                     "prepared."
                 ) from exc
             raise
+        finally:
+            if release_route_reservation is not None:
+                release_route_reservation()
         self._published_catalog_context = catalog_context
         self._restart_inventory_pending = False
         self._restart_inventory_child_generation = None
@@ -9443,17 +9453,13 @@ class ProxyFeature(Feature):
         client: Any,
         tools: List[AgentTool],
         *,
-        register_channel_bridge: bool,
-        preserve_registered_channel: bool,
-        channel_config: Dict[str, Any],
         environment_digest: bytes,
     ) -> None:
         """Atomically make a started child available to host traffic.
 
         Callers hold ``_reload_lock`` whenever replacing a live child.  The
-        paired assignments deliberately happen before any event registration:
-        once an event can enter the host, the child and its advertised tools are
-        already the single live proxy state.
+        paired assignments deliberately happen before any event registration.
+        The channel bridge publishes only after route and tool validation.
         """
 
         self._assert_child_start_allowed()
@@ -9466,10 +9472,6 @@ class ProxyFeature(Feature):
         )
         if not self._terminal_lifecycle_latched and not self._stopping:
             self._terminal_cleanup_uncertain = False
-        if register_channel_bridge:
-            self._register_channel_bridge(
-                channel_config, preserve_registered=preserve_registered_channel,
-            )
 
     def _unpublish_client(self, expected_client: Any = None) -> Any:
         """Remove the current child from host-visible proxy state.
@@ -11024,6 +11026,12 @@ class ProxyFeature(Feature):
             lifecycle_result: Optional[ConfigTransitionResult] = None
             live_applied_tools: List[AgentTool] | None = None
             release_route_reservation: Callable[[], None] | None = None
+            def release_live_route_reservation() -> None:
+                nonlocal release_route_reservation
+                if release_route_reservation is not None:
+                    release_route_reservation()
+                    release_route_reservation = None
+
             local_authoritative = False
             external_ingress_quiesce: _ExternalIngressQuiesce | None = None
             body_error: BaseException | None = None
@@ -11235,6 +11243,7 @@ class ProxyFeature(Feature):
                     self._raise_promotion_failure(promotion)
             except _ConfigAuthorityChanged as authority_error:
                 body_error = authority_error
+                release_live_route_reservation()
                 staged_transition = transition or getattr(
                     authority_error, "transition", None
                 )
@@ -11245,6 +11254,7 @@ class ProxyFeature(Feature):
                 ) from authority_error
             except asyncio.CancelledError as cancellation_error:
                 body_error = cancellation_error
+                release_live_route_reservation()
                 if is_execution_control_error(cancellation_error):
                     await self._quarantine_unreconciled_client(
                         lifecycle_lock_held=True, prior_error=cancellation_error,
@@ -11279,6 +11289,7 @@ class ProxyFeature(Feature):
                 raise
             except BaseException as transition_error:
                 body_error = transition_error
+                release_live_route_reservation()
                 from kestrel_sovereign.a2a.task_manager import TaskProviderRouteConflict
 
                 if is_execution_control_error(transition_error):
@@ -11334,8 +11345,7 @@ class ProxyFeature(Feature):
                 # source has either resumed or been terminally quarantined.
                 finalizer_error: BaseException | None = None
                 try:
-                    if release_route_reservation is not None:
-                        release_route_reservation()
+                    release_live_route_reservation()
                     if self._fenced_recovery_failed:
                         await self._quarantine_unreconciled_client(lifecycle_lock_held=True)
                     # Cancellation can arrive while the exact producer is

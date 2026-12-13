@@ -17129,7 +17129,9 @@ async def test_shutdown_during_event_registration_keeps_initialize_terminal(
         first_child = clients[0]
         assert feature._client is first_child
         assert feature.get_tools()
-        assert channel_feature.registry.get("whatsapp") is not None
+        # The channel bridge is published only after event registration and
+        # route validation have completed.
+        assert channel_feature.registry.get("whatsapp") is None
 
         shutdown_task = asyncio.create_task(feature.shutdown())
         await asyncio.sleep(0)
@@ -17155,6 +17157,7 @@ async def test_shutdown_during_event_registration_keeps_initialize_terminal(
         assert feature._client is clients[1]
         assert feature._supervision_task is not None
         assert feature._traffic_gate.sealed is False
+        assert channel_feature.registry.get("whatsapp") is not None
     finally:
         release_registration.set()
         for task in (initialize_task, shutdown_task):
@@ -24060,16 +24063,18 @@ async def test_health_restart_republishes_a2a_skill_and_command_inventory(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "transition_action,during_promotion,restore_race",
+    "transition_action,during_promotion,restore_race,check_channel",
     [
-        (action, during, None)
+        (action, during, None, False)
         for action in ("applied", "restart", "legacy")
         for during in (False, True)
-    ] + [("restart", False, "committed"), ("restart", False, "pending")],
+    ] + [("restart", False, "committed", False),
+         ("restart", False, "pending", False),
+         ("restart", False, None, True)],
 )
 async def test_config_rejects_conflicting_a2a_inventory_without_persisting(
     native_tool_effect_agent, monkeypatch, tmp_path,
-    during_promotion, transition_action, restore_race,
+    during_promotion, transition_action, restore_race, check_channel,
 ):
     """A conflicting live inventory cannot become the durable config."""
     from kestrel_sdk.native_a2a.types import AgentSkill
@@ -24082,6 +24087,12 @@ async def test_config_rejects_conflicting_a2a_inventory_without_persisting(
 
     class ConfiguredClient(FakeIsolatedClient):
         supports_config_transition = transition_action != "legacy"
+
+        @property
+        def capabilities(self):
+            if check_channel:
+                return {"channel": {"channel_type": "whatsapp", "send_tool": "ping"}}
+            return super().capabilities
 
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
@@ -24102,6 +24113,17 @@ async def test_config_rejects_conflicting_a2a_inventory_without_persisting(
     agent = await native_tool_effect_agent(did=_TEST_AGENT_DID)
     agent.storage = _CASStorage()
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    channel = FakeChannelFeature() if check_channel else None
+    registered_adapters = []
+    if channel is not None:
+        agent.features["ChannelFeature"] = channel
+        register_adapter = channel.registry.register
+
+        def record_adapter(adapter):
+            registered_adapters.append(adapter)
+            register_adapter(adapter)
+
+        monkeypatch.setattr(channel.registry, "register", record_adapter)
     manager = manager_for(
         agent.tool_effect_store.backend, NativeRecipientScope(agent.did),
         owns_backend=False,
@@ -24116,6 +24138,10 @@ async def test_config_rejects_conflicting_a2a_inventory_without_persisting(
         await feature.persist_config(old_config)
         await feature.initialize()
         agent._wire_feature_a2a(feature)
+        if channel is not None:
+            other_adapter = SimpleNamespace(channel_type="whatsapp")
+            channel.registry.register(other_adapter)
+            prior_adapter_count = len(registered_adapters)
         def claim_rival():
             class RivalHandler:
                 def get_skill_for_command(self, command):
@@ -24177,6 +24203,9 @@ async def test_config_rejects_conflicting_a2a_inventory_without_persisting(
         authoritative = newer_config if restore_race == "committed" else old_config
         assert await feature.get_config() == authoritative
         assert agent.storage.nodes[_TEST_CONFIG_NODE_ID].properties["config"] == authoritative
+        if channel is not None:
+            assert channel.registry.get("whatsapp") is other_adapter
+            assert len(registered_adapters) == prior_adapter_count
         if restore_race == "pending":
             assert agent.storage.nodes[_TEST_CONFIG_NODE_ID].properties["pending_config"] == newer_config
         assert manager.get_agent_for_command("!ping") == (
