@@ -18987,6 +18987,60 @@ async def test_sdk_restart_subscribes_before_startup_notifications_overflow(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("registration", ["add_event_handler", "subscribe"])
+async def test_additive_event_subscription_replaces_facade_on_recovery(
+    monkeypatch, tmp_path, registration,
+):
+    """Two restarts cannot leave stale callbacks on a reused facade."""
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+    clients = []
+
+    class AdditiveClient(FakeIsolatedClient):
+        on_event = None
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.handlers = []
+            clients.append(self)
+
+        def add_event_handler(self, handler):
+            self.handlers.append(handler)
+
+        def subscribe(self, handler):
+            self.handlers.append(handler)
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+    if registration == "subscribe":
+        AdditiveClient.add_event_handler = None
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=AdditiveClient)
+    try:
+        await feature.initialize()
+        for expected in (1, 2):
+            unhealthy.set()
+            await wait_until(
+                lambda: feature._health_restart_count == expected,
+                timeout=15, message="Additive facade did not recover",
+            )
+        assert len(clients) == 3
+        assert all(len(client.handlers) == 1 for client in clients)
+        assert all(client.stopped for client in clients[:-1])
+        assert feature._client is clients[-1]
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("transport_error", [EOFError, BrokenPipeError])
 async def test_constructor_only_recovery_retries_retired_inventory_failure(
     monkeypatch, tmp_path, transport_error,
@@ -19600,7 +19654,7 @@ async def test_startup_malformed_telegram_pair_is_not_legacy_ingress(
 
 @pytest.mark.asyncio
 async def test_deferred_ack_drops_after_same_child_config_change(monkeypatch, tmp_path):
-    """A buffered cursor event cannot route under a later live config."""
+    """An ACK-only producer must restart after its selected config expires."""
     from tests.utils.async_waits import wait_until
 
     feature = await _started_startup_ingress_proxy(monkeypatch, tmp_path)
@@ -19612,6 +19666,7 @@ async def test_deferred_ack_drops_after_same_child_config_change(monkeypatch, tm
 
     feature._route_validated_inbound = route
     try:
+        source_client = feature._client
         await feature._close_traffic_gate()
         feature._restart_inventory_child_generation = feature._child_generation
         event = {
@@ -19629,6 +19684,11 @@ async def test_deferred_ack_drops_after_same_child_config_change(monkeypatch, tm
         await wait_until(lambda: not feature._deferred_acknowledged_event_tasks,
                          timeout=2, message="Deferred callback did not settle")
         assert delivered == []
+        await wait_until(
+            lambda: feature._health_restart_count == 1,
+            timeout=5, message="ACK-only producer remained stalled",
+        )
+        assert source_client.stopped
     finally:
         await feature.shutdown()
 

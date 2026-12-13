@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, fields
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import PosixPath, PurePath, PurePosixPath, PureWindowsPath, WindowsPath
 from types import FunctionType, MemberDescriptorType, MethodType
 from typing import Any, Callable, Collection, Dict, List
@@ -338,6 +338,12 @@ def _loaded_local_names(instruction):
             else (instruction.argval,))
 
 
+@lru_cache(maxsize=4096)
+def _bytecode_instructions(code):
+    """Cache immutable bytecode decoding without retaining live closures."""
+    return tuple(dis.get_instructions(code))
+
+
 def _subscript_mutation_sources(method, *, receiver=None, receiver_captures=frozenset()):
     """Find map writes and receiver fields only when bytecode proves targets.
 
@@ -347,7 +353,7 @@ def _subscript_mutation_sources(method, *, receiver=None, receiver_captures=froz
     fields, captures = {}, {}
     read_fields, written_fields = set(), set()
     stack = []
-    for instruction in dis.get_instructions(method):
+    for instruction in _bytecode_instructions(method.__code__):
         operation = instruction.opname
         if instruction.is_jump_target:
             stack.clear()
@@ -455,7 +461,7 @@ def _append_only_list_uses(method, *, receiver=None, receiver_captures=frozenset
 
     if method.__globals__.get("len", len) is not len:
         return {}
-    instructions = tuple(dis.get_instructions(method))
+    instructions = _bytecode_instructions(method.__code__)
     uses = {}
     for index, instruction in enumerate(instructions):
         source = None
@@ -496,7 +502,7 @@ def _wrapper_method_fields(
     seen = ancestors | {method}
     wrapped = getattr(method, "__wrapped__", None)
     written_captures = {
-        instruction.argval for instruction in dis.get_instructions(method)
+        instruction.argval for instruction in _bytecode_instructions(method.__code__)
         if instruction.opname in ("STORE_DEREF", "DELETE_DEREF")
     }
     subscript_captures = _subscript_mutation_sources(method)[1]

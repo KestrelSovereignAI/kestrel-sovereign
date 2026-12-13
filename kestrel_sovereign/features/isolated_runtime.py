@@ -7484,6 +7484,7 @@ class ProxyFeature(Feature):
         self._reload_lock = asyncio.Lock()
         self._reload_gen = 0
         self._child_generation = 0
+        self._ack_only_restart_generation: int | None = None
         # Resolve at construction, before feature startup/discovery can turn a
         # missing hosted scope into an optional-feature warning and continue.
         self._agent_runtime_dir = agent_runtime_dir(agent)
@@ -9618,6 +9619,7 @@ class ProxyFeature(Feature):
 
         self._assert_child_start_allowed()
         self._child_generation += 1
+        self._ack_only_restart_generation = None
         self._client = client
         self._client_catalog_environment = (client, environment_digest) if environment_digest else None
         self._tools = tools
@@ -16637,7 +16639,11 @@ class ProxyFeature(Feature):
                 # then "restart" the freshly launched client.
                 gen = self._reload_gen
                 client = self._client
-                if not self._restart_inventory_pending:
+                ack_only_restart = (
+                    client is not None
+                    and self._ack_only_restart_generation == self._child_generation
+                )
+                if not self._restart_inventory_pending and not ack_only_restart:
                     try:
                         if client is None:
                             raise RuntimeError(
@@ -16820,12 +16826,16 @@ class ProxyFeature(Feature):
                         inventory_pending = False
                         startup_ingress = _StartupInboundIngress()
                         try:
+                            registrar = self._event_handler_registrar(client)
                             if (not isinstance(client, SubprocessIsolatedFeatureClient)
-                                    and self._event_handler_registrar(client) is None):
-                                # A constructor-only callback is bound to one
-                                # physical generation. Reusing this facade
-                                # would discard the replacement's events; a
-                                # new facade gets a new exact-child callback.
+                                    and (registrar is None or getattr(
+                                        registrar, "__name__", None,
+                                    ) in {"add_event_handler", "subscribe"})):
+                                # Constructor-only callbacks and additive
+                                # subscriptions belong to one physical child.
+                                # Reusing this facade would either lose new
+                                # events or retain every old generation's
+                                # callback, so give each child a fresh facade.
                                 self._unpublish_client(client)
                                 self._forget_terminal_stop_completion(client)
                                 started = asyncio.get_running_loop().time()
@@ -16876,6 +16886,7 @@ class ProxyFeature(Feature):
                                 break
                             started = asyncio.get_running_loop().time()
                             self._child_generation += 1
+                            self._ack_only_restart_generation = None
                             self._restart_inventory_child_generation = self._child_generation
                             self._restart_inventory_child_config = dict(self._host_config)
                             # The SDK facade persists its handler onto the new
@@ -18051,6 +18062,12 @@ class ProxyFeature(Feature):
                                 deferred.source_client, deferred.retry,
                                 source_generation=deferred.source_generation,
                             )
+                        else:
+                            # The child has no NACK operation and may be
+                            # serially waiting for this ACK. Ask supervision
+                            # to replace this exact generation after traffic
+                            # admission exits, so its durable cursor replays.
+                            self._ack_only_restart_generation = deferred.source_generation
                         return
                     admission = await self._route_validated_inbound(
                         deferred.message,
