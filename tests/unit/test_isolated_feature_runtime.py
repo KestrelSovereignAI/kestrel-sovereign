@@ -15305,12 +15305,14 @@ async def test_live_apply_blocks_tools_and_drops_stale_legacy_inbound_until_prom
     The client intentionally mutates its local mode before reporting ``applied``.
     Promotion is then held at the durable write boundary while a direct tool,
     the generic channel adapter, and an SDK inbound callback all try to enter.
-    Tool/channel calls wait for the finite transition. The legacy SDK callback
+    Tool/channel calls wait for the finite transition. The selected channel
+    send is refused after its backend config changes. The legacy SDK callback
     has no producer cursor or NACK, so a callback from the old child is stale
     once the live gate closes and must not replay under the promoted config.
     """
 
     from kestrel_sdk.channels import ChannelMessage, MessageDirection
+    from kestrel_sdk.resources import ResourceConflict
 
     old_config = {"mode": "old", "enabled": True}
     next_config = {"mode": "next", "enabled": True}
@@ -15394,9 +15396,10 @@ async def test_live_apply_blocks_tools_and_drops_stale_legacy_inbound_until_prom
         release_promotion.set()
         await update
         assert (await tool_call)["success"] is True
-        assert (await channel_send).status.value == "success"
+        with pytest.raises(ResourceConflict, match="channel bridge changed"):
+            await channel_send
         await inbound_callback
-        assert client.effects == [("ping", "next"), ("whatsapp_send", "next")]
+        assert client.effects == [("ping", "next")]
         await asyncio.sleep(0)
         assert channel_feature.inbound == []
     finally:
@@ -15407,8 +15410,9 @@ async def test_live_apply_blocks_tools_and_drops_stale_legacy_inbound_until_prom
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rival_registered", [False, True])
 async def test_live_apply_republishes_config_dependent_tool_and_channel_inventory(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, rival_registered,
 ):
     """A successful in-process transition refreshes every host advertisement."""
 
@@ -15450,14 +15454,21 @@ async def test_live_apply_republishes_config_dependent_tool_and_channel_inventor
         old_adapter = channel_feature.registry.get("whatsapp")
         assert [tool.name for tool in feature.get_tools()] == ["old_tool"]
         assert old_adapter._send_tool == "old_send"
+        if rival_registered:
+            rival_adapter = SimpleNamespace(channel_type="whatsapp")
+            channel_feature.registry.register(rival_adapter)
 
         await feature.set_config(next_config)
 
         new_adapter = channel_feature.registry.get("whatsapp")
         assert feature._client.stopped is False
         assert [tool.name for tool in feature.get_tools()] == ["next_tool"]
-        assert new_adapter is not old_adapter
-        assert new_adapter._send_tool == "next_send"
+        if rival_registered:
+            assert new_adapter is rival_adapter
+            assert feature._channel_adapter is None
+        else:
+            assert new_adapter is not old_adapter
+            assert new_adapter._send_tool == "next_send"
     finally:
         await feature.shutdown()
 
@@ -25805,7 +25816,7 @@ async def test_repeated_restart_inventory_failures_allow_terminal_config_repair(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("replacement", ["changed-send", "new-child", "displaced"])
+@pytest.mark.parametrize("replacement", ["changed-send", "new-child", "displaced", "same-config"])
 async def test_channel_send_waiting_for_recovery_revalidates_its_bridge(
     monkeypatch, tmp_path, replacement,
 ):
@@ -25827,6 +25838,10 @@ async def test_channel_send_waiting_for_recovery_revalidates_its_bridge(
             tools.append(dict(tools[0], name="new_send", command_prefix="!new-send"))
             return tools
 
+        async def call_tool(self, name, args):
+            self.calls.append((name, args))
+            return {"ok": True, "data": {"message_id": "sent"}}
+
     agent = Mock(did=_TEST_AGENT_DID, features={"ChannelFeature": ChannelFeature()})
     agent.storage = _CASStorage()
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
@@ -25846,7 +25861,7 @@ async def test_channel_send_waiting_for_recovery_revalidates_its_bridge(
             )
         elif replacement == "changed-send":
             client.send_tool = "new_send"
-        else:
+        elif replacement == "new-child":
             feature._child_generation += 1
         if replacement != "displaced":
             tools = await feature._read_client_tool_inventory(client)
@@ -25857,9 +25872,13 @@ async def test_channel_send_waiting_for_recovery_revalidates_its_bridge(
         else:
             assert feature._channel_adapter is old_adapter
         await feature._reopen_traffic_gate()
-        with pytest.raises(ResourceConflict, match="channel bridge changed"):
-            await asyncio.wait_for(send, timeout=1)
-        assert client.calls == []
+        if replacement == "same-config":
+            assert (await asyncio.wait_for(send, timeout=1)).status.value == "success"
+            assert client.calls == [("ping", {"to": "recipient", "message": "hello"})]
+        else:
+            with pytest.raises(ResourceConflict, match="channel bridge changed"):
+                await asyncio.wait_for(send, timeout=1)
+            assert client.calls == []
     finally:
         if send is not None and not send.done():
             send.cancel()
@@ -25894,6 +25913,7 @@ async def test_recovery_buffer_drops_event_after_later_live_config_apply(
     ready = asyncio.Event()
     release = asyncio.Event()
     delivered = []
+    third_callback = None
     async def record(message):
         delivered.append((message["id"], json.dumps(feature._host_config, sort_keys=True)))
         return SimpleNamespace(durably_admitted=True)
@@ -25928,15 +25948,28 @@ async def test_recovery_buffer_drops_event_after_later_live_config_apply(
         feature._restart_inventory_child_generation = None
         await feature._reopen_traffic_gate()
         await asyncio.wait_for(ready.wait(), timeout=1)
+        await client.event_handler({
+            "type": "channel.inbound",
+            "payload": {"id": "queued-old", "content": "hello"},
+        })
+        third_callback = asyncio.create_task(client.event_handler({
+            "type": "channel.inbound",
+            "payload": {"id": "backpressured-old", "content": "hello"},
+        }))
+        await asyncio.sleep(0)
+        assert not third_callback.done()
         await feature.set_config(next_config)
         assert feature._client is client
+        release.set()
+        await asyncio.wait_for(third_callback, timeout=1)
         await client.event_handler({
             "type": "channel.inbound",
             "payload": {"id": "new-config", "content": "hello"},
         })
-        release.set()
         expected = ([] if changed else [
             ("old-config", json.dumps(initial_config, sort_keys=True)),
+            ("queued-old", json.dumps(initial_config, sort_keys=True)),
+            ("backpressured-old", json.dumps(initial_config, sort_keys=True)),
         ]) + [
             ("new-config", json.dumps(next_config, sort_keys=True)),
         ]
@@ -25950,6 +25983,9 @@ async def test_recovery_buffer_drops_event_after_later_live_config_apply(
         )
     finally:
         release.set()
+        if third_callback is not None and not third_callback.done():
+            third_callback.cancel()
+            await asyncio.gather(third_callback, return_exceptions=True)
         feature._restart_inventory_pending = False
         await feature.shutdown()
 

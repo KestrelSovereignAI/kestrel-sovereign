@@ -9349,7 +9349,7 @@ class ProxyFeature(Feature):
 
     def _publish_refreshed_client_inventory(self, client, tools: List[AgentTool],
                                             context: _ToolCatalogContext | None, *,
-                                            preserve_registered_channel: bool = False) -> None:
+                                            preserve_registered_channel: bool = True) -> None:
         if self._client is not client:
             raise RuntimeError("isolated feature client changed during inventory refresh")
         self._publish_tool_inventory(tools)
@@ -13659,6 +13659,7 @@ class ProxyFeature(Feature):
             send_tool=str(send_tool),
             status_tool=channel.get("status_tool"),
             config=self._channel_config(str(channel_type), config),
+            config_token=self._host_config if config is None else config,
         )
         registry.register(adapter)
         self._channel_adapter = adapter
@@ -13762,6 +13763,7 @@ class ProxyFeature(Feature):
                         or current._child_generation != adapter._child_generation
                         or current._channel_type != adapter._channel_type
                         or current._send_tool != adapter._send_tool
+                        or current._config_token is not adapter._config_token
                         or current.config != adapter.config):
                     raise ResourceConflict("Original channel bridge changed before dispatch")
         else:
@@ -17226,6 +17228,7 @@ class ProxyFeature(Feature):
 
         if source_generation is None:
             source_generation = self._child_generation
+        source_config = self._host_config
         while True:
             hold_for_recovery = (
                 self._restart_inventory_child_generation == source_generation
@@ -17291,7 +17294,7 @@ class ProxyFeature(Feature):
                     # entered recovery. A later live apply can keep the same
                     # child but must not reinterpret old ingress under new
                     # permissions or routing.
-                    queue_entry.events.put_nowait((detached_event, self._host_config))
+                    queue_entry.events.put_nowait((detached_event, source_config))
                     return
                 except asyncio.QueueFull:
                     if (queue_entry.recovery_ready is not None
@@ -18580,6 +18583,7 @@ class ProxyChannelAdapter(ChannelAdapter):
         send_tool: str,
         status_tool: Optional[str] = None,
         config: Any = None,
+        config_token: Any = None,
     ):
         super().__init__(config)
         self._proxy = proxy
@@ -18587,6 +18591,7 @@ class ProxyChannelAdapter(ChannelAdapter):
         self._child_generation = proxy._child_generation
         self._send_tool = send_tool
         self._status_tool = status_tool
+        self._config_token = config_token
         # Registered only after the service reports ready; treat as connected
         # until told otherwise. The send receipt carries the real per-send truth.
         self._connected = True

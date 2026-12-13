@@ -398,6 +398,39 @@ async def test_recreated_tool_rejects_changed_backend(canonical_subagent, monkey
     assert not witness.exists()
 
 
+async def test_recreated_tool_rejects_changed_scalar_destination(canonical_subagent, monkeypatch):
+    """A rebuilt wrapper cannot silently redirect a selected scalar target."""
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, _, invoke = canonical_subagent
+    destination = "original"
+
+    class DestinationTool:
+        name = "native_leaf"
+        schema = ToolSchema(
+            name, "Use the selected destination", ToolCategory.UTILITY,
+            parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+        )
+
+        def __init__(self, target):
+            self.destination = target
+
+        async def execute(self, *, marker):
+            witness.write_text(f"{self.destination}:{marker}")
+            return {"success": True}
+
+    monkeypatch.setattr(feature, "get_tools", lambda: [DestinationTool(destination)])
+
+    def change_destination():
+        nonlocal destination
+        destination = "replacement"
+
+    model.before_tool = change_destination
+    result = await invoke("chat")
+    assert result["success"] is False
+    assert not witness.exists()
+
+
 async def test_recreated_tool_accepts_equivalent_local_set(canonical_subagent, monkeypatch):
     """Fresh empty state containers do not revoke an unchanged tool."""
     from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema

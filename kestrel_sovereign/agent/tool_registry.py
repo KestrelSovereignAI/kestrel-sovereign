@@ -340,7 +340,7 @@ def _wrapper_method_fields(
     return method.__code__, tuple(captures), method.__defaults__, method.__kwdefaults__
 
 
-def _wrapper_bindings(tool, *, include_execution_state=True):
+def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_values=False):
     """Capture bound class and instance values of a recreated plain wrapper."""
     # A rebuilt wrapper can allocate its own lock without changing the
     # delegate that runs under that lock.
@@ -376,6 +376,11 @@ def _wrapper_bindings(tool, *, include_execution_state=True):
         # not part of the registration merely because they are opaque.
         return name in execution_fields and isinstance(binding, _BindingReference)
 
+    def dispatch_value(name):
+        # Recreated wrappers must preserve scalar/container targets read by
+        # execute, while the same retained instance may advance its state.
+        return include_dispatch_values and name in execution_fields
+
     callables = {"execute", "func"}
     bindings = {}
     for name, value in getattr(tool, "__dict__", {}).items():
@@ -383,6 +388,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True):
             continue
         binding = freeze(value)
         if (include_execution_state or callable(value)
+                or dispatch_value(name)
                 or opaque_backend(name, binding)
                 or _executable_binding_entries(binding)):
             bindings[name] = binding
@@ -407,6 +413,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True):
                     continue
                 binding = freeze(value)
                 if (include_execution_state or callable(value)
+                        or dispatch_value(name)
                         or opaque_backend(name, binding)
                         or _executable_binding_entries(binding)):
                     bindings[depth, name] = binding
@@ -418,6 +425,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True):
             else:
                 binding = method_binding(member, cls, name)
                 if (include_execution_state or callable(member)
+                        or dispatch_value(name)
                         or opaque_backend(name, binding)
                         or _executable_binding_entries(binding)):
                     bindings[depth, name] = binding
@@ -480,7 +488,7 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalo
     concrete = published is tool or (published is not None and second is published)
     execution_contract = _tool_execution_contract(tool, concrete=concrete)
     wrapper_bindings = None if concrete else _wrapper_bindings(
-        tool, include_execution_state=False,
+        tool, include_execution_state=False, include_dispatch_values=True,
     )
     retained_bindings = _wrapper_bindings(tool, include_execution_state=False)
 
@@ -495,7 +503,7 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalo
         if concrete:
             return False
         return _wrapper_bindings(
-            candidate, include_execution_state=False,
+            candidate, include_execution_state=False, include_dispatch_values=True,
         ) == wrapper_bindings
 
     if confirm_catalog_selection and not matches(published):
