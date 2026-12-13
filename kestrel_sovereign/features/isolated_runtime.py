@@ -16845,20 +16845,31 @@ class ProxyFeature(Feature):
                         startup_ingress = _StartupInboundIngress()
                         try:
                             registrar = self._event_handler_registrar(client)
+                            replaces_on_registration = (
+                                registrar is not None
+                                and getattr(
+                                    getattr(registrar, "__func__", registrar),
+                                    "replaces_existing_handler", False,
+                                ) is True
+                            )
                             replaces_handler = (
                                 registrar is not None
                                 and (
                                     getattr(registrar, "__name__", None) == "set_event_handler"
-                                    or getattr(
-                                        getattr(registrar, "__func__", registrar),
-                                        "replaces_existing_handler", False,
-                                    ) is True
+                                    or replaces_on_registration
                                 )
                             )
+                            pre_start_subscription = (
+                                isinstance(client, SubprocessIsolatedFeatureClient)
+                                or replaces_on_registration
+                                or getattr(
+                                    client, "supports_pre_start_event_subscription", False,
+                                ) is True
+                            )
                             if (not isinstance(client, SubprocessIsolatedFeatureClient)
-                                    and not replaces_handler):
-                                # Only an explicit replacement contract can
-                                # reuse a facade across physical children.
+                                    and (not replaces_handler or not pre_start_subscription)):
+                                # Reuse requires both a replacing registrar
+                                # and permission to bind it before child start.
                                 # Reusing this facade would either lose new
                                 # events or retain every old generation's
                                 # callback, so give each child a fresh facade.
@@ -16920,12 +16931,6 @@ class ProxyFeature(Feature):
                             # inner client before initialize. Custom facades
                             # opt in to a pre-start subscription explicitly.
                             sdk_facade = isinstance(client, SubprocessIsolatedFeatureClient)
-                            pre_start_subscription = (
-                                sdk_facade
-                                or replaces_handler
-                                or getattr(client, "supports_pre_start_event_subscription", False)
-                                is True
-                            )
                             if pre_start_subscription:
                                 await self._register_event_handler(
                                     client, sdk_restart=sdk_facade,
@@ -17425,20 +17430,32 @@ class ProxyFeature(Feature):
             self._restart_inventory_child_generation == source_generation
             and self._restart_inventory_child_config is not None
         )
+        initial_sdk_startup = (
+            isinstance(source_client, SubprocessIsolatedFeatureClient)
+            and bool(self._initialization_attempts)
+        )
+        entered_recovery = self._restart_inventory_child_generation == source_generation
         source_config = self._ingress_config_for_generation(
             source_generation, selected_config,
         )
         while True:
-            hold_for_recovery = (hold_for_recovery
-                                 or self._restart_inventory_child_generation == source_generation)
+            wait_for_reopen = False
+            if (entered_recovery
+                    and self._restart_inventory_child_generation != source_generation):
+                hold_for_recovery = False
+            holding_recovery = (hold_for_recovery
+                                or self._restart_inventory_child_generation == source_generation)
             if (
                 self._terminal_lifecycle_latched
-                or (self._traffic_gate.closed and not hold_for_recovery)
+                or (self._traffic_gate.closed and not holding_recovery)
                 or source_client is not self._client
                 or source_generation != self._child_generation
             ):
                 return
             async with self._non_cursor_event_ingress_lock:
+                if (entered_recovery
+                        and self._restart_inventory_child_generation != source_generation):
+                    holding_recovery = False
                 queue_entry = next(
                     (
                         entry
@@ -17460,7 +17477,7 @@ class ProxyFeature(Feature):
                                      selected_config is not None or selected_launch
                                      else _MAX_PENDING_NON_CURSOR_INGRESS_EVENTS)
                         ),
-                        recovery_ready=asyncio.Event() if hold_for_recovery else None,
+                        recovery_ready=asyncio.Event() if holding_recovery else None,
                     )
                     task = self._track_resident_ingress_task(
                         self._route_non_cursor_inbound_events(queue_entry),
@@ -17498,25 +17515,40 @@ class ProxyFeature(Feature):
                 except asyncio.QueueFull:
                     if (queue_entry.recovery_ready is not None
                             and not queue_entry.recovery_ready.is_set()):
-                        logger.warning(
-                            "Dropping isolated feature %s legacy ingress: "
-                            "recovery buffer full",
-                            self.name,
-                        )
-                        return
+                        if not initial_sdk_startup:
+                            logger.warning(
+                                "Dropping isolated feature %s legacy ingress: "
+                                "recovery buffer full",
+                                self.name,
+                            )
+                            return
+                        # The SDK serially drains its own finite startup
+                        # buffer after registration. Wait for initial gate
+                        # publication, then backpressure that exact reader.
+                        wait_for_reopen = True
                     # A worker owns one current callback and this queue holds
                     # one later callback. Wait outside the lock so the worker
                     # can drain it; no third item allocates host memory.
                     pass
 
+            observers = [queue_entry.events.join, queue_entry.retired.wait]
+            if wait_for_reopen:
+                observers.append(queue_entry.recovery_ready.wait)
             await gather_owned(
-                (operation() for operation in
-                 (queue_entry.events.join, queue_entry.retired.wait)),
+                (operation() for operation in observers),
                 return_when=asyncio.FIRST_COMPLETED,
                 retain_originals=True,
                 isolate_control_originals=True,
                 name_prefix="isolated-non-cursor-ingress-observer",
             )
+            if (selected_for_recovery
+                    and queue_entry.recovery_config_token is self._host_config
+                    and self._same_host_config(source_config, self._host_config)):
+                # A source blocked behind the full startup queue can resume
+                # after its recovery gate has opened. Preserve that exact
+                # reopen proof when it enters a fresh, ordinary queue.
+                source_config = self._host_config
+                selected_for_recovery = False
 
     async def _route_non_cursor_inbound_events(
         self, queue_entry: _NonCursorIngressQueue

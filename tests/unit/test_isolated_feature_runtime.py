@@ -19561,6 +19561,7 @@ async def test_reused_replacing_registrar_receives_new_child_startup_cursor_even
     acknowledged = []
 
     class Client(FakeIsolatedClient):
+        supports_pre_start_event_subscription = True
         host_ingress_capabilities = HostIngressCapabilities(names=("ack",))
         starts = 0
 
@@ -19617,6 +19618,59 @@ async def test_reused_replacing_registrar_receives_new_child_startup_cursor_even
             message="Startup cursor event was lost",
         )
         assert delivered == ["boot"]
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_poststart_only_setter_gets_new_facade_on_recovery(
+    monkeypatch, tmp_path,
+):
+    """A replacing setter that requires a live child cannot be reused."""
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+    clients = []
+
+    class RunningSetter(FakeIsolatedClient):
+        starts = 0
+
+        async def start(self):
+            self.starts += 1
+            await super().start()
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+        def set_event_handler(self, handler):
+            if not self.started or self.stopped:
+                raise RuntimeError("subscription requires a running child")
+            self.event_handler = handler
+
+    def factory(**kwargs):
+        client = RunningSetter(**kwargs)
+        clients.append(client)
+        return client
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=factory)
+    try:
+        await feature.initialize()
+        original = feature._client
+        unhealthy.set()
+        await wait_until(
+            lambda: feature._health_restart_count == 1, timeout=10,
+            message="Post-start setter blocked recovery",
+        )
+        assert feature._client is not original
+        assert len(clients) == 2
+        assert clients[1].event_handler is not None
     finally:
         await feature.shutdown()
 

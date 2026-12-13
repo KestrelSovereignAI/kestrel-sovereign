@@ -206,8 +206,9 @@ async def test_proxy_forwards_empty_config_through_real_subprocess_wrapper(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("event_count", [5, 24])
 async def test_real_sdk_startup_legacy_burst_survives_inventory_gate(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, event_count,
 ):
     """Startup notifications received after inventory retain their bounded burst."""
     from tests.utils.async_waits import wait_until
@@ -221,7 +222,7 @@ async def test_real_sdk_startup_legacy_burst_survives_inventory_gate(
             "",
             "class StartupService(IsolatedFeatureService):",
             "    async def configure(self, config):",
-            "        for index in range(5):",
+            f"        for index in range({event_count}):",
             "            await self.emit_event('channel.inbound', {'id': str(index)})",
             "",
             "async def main():",
@@ -254,10 +255,10 @@ async def test_real_sdk_startup_legacy_burst_survives_inventory_gate(
     try:
         await feature.initialize()
         await wait_until(
-            lambda: len(delivered) == 5, timeout=2,
+            lambda: len(delivered) == event_count, timeout=3,
             message="SDK startup burst lost legacy ingress",
         )
-        assert delivered == [str(index) for index in range(5)]
+        assert delivered == [str(index) for index in range(event_count)]
     finally:
         await feature.shutdown()
 
