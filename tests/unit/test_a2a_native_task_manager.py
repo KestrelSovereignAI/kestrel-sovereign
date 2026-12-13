@@ -72,6 +72,20 @@ async def manager(native_a2a_backend_factory):
         await instance.close()
 
 
+def test_feature_command_prefixes_reject_duplicate_claims():
+    from types import SimpleNamespace
+
+    from kestrel_sovereign.a2a.task_manager import TaskProviderRouteConflict
+    from kestrel_sovereign.kestrel_agent import KestrelAgent
+
+    tools = [
+        SimpleNamespace(name=name, schema=SimpleNamespace(command_prefix="!same"))
+        for name in ("first", "second")
+    ]
+    with pytest.raises(TaskProviderRouteConflict, match="Duplicate task command"):
+        KestrelAgent._feature_command_prefixes(tools)
+
+
 def request(context_id="opaque-context", **metadata):
     return SendMessageRequest(
         tenant="tenant",

@@ -14196,7 +14196,10 @@ async def test_terminal_volatile_config_survives_failed_initialize_and_retry(
 
 
 @pytest.mark.asyncio
-async def test_fenced_transition_failure_replaces_with_next_config(monkeypatch, tmp_path):
+@pytest.mark.parametrize("route_rejected", [False, True])
+async def test_fenced_transition_failure_replaces_with_next_config(
+    monkeypatch, tmp_path, route_rejected,
+):
     """An unknown lifecycle outcome follows the SDK's required replacement path."""
 
     old_config = {"enabled": True, "token": "old-token"}
@@ -14233,15 +14236,33 @@ async def test_fenced_transition_failure_replaces_with_next_config(monkeypatch, 
     await feature.persist_config(old_config)
     await feature.initialize()
 
-    with pytest.raises(ConfigTransitionError, match="config transition failed"):
+    if route_rejected:
+        from kestrel_sovereign.a2a.task_manager import TaskProviderRouteConflict
+
+        connect = feature._connect_client
+
+        async def reject_candidate(config, **kwargs):
+            if config == next_config:
+                raise TaskProviderRouteConflict("candidate command is occupied")
+            return await connect(config, **kwargs)
+
+        monkeypatch.setattr(feature, "_connect_client", reject_candidate)
+
+    with pytest.raises((ConfigTransitionError, TaskProviderRouteConflict) if route_rejected
+                       else ConfigTransitionError):
         await feature.set_config(next_config)
 
     # A cancellation or transport break can leave the child partly transitioned;
     # the SDK marks that state explicitly. The apply still fails to its caller,
     # but the host must not keep using that fenced old process.
     assert clients[0].stopped is True
-    assert clients[1].kwargs["config"] == next_config
-    assert feature._host_config == next_config
+    if route_rejected:
+        assert await feature.get_config() == old_config
+        assert agent.storage.nodes[_TEST_CONFIG_NODE_ID].properties["config"] == old_config
+        assert feature._traffic_gate.sealed
+    else:
+        assert clients[1].kwargs["config"] == next_config
+        assert feature._host_config == next_config
 
 
 @pytest.mark.asyncio
@@ -17500,8 +17521,9 @@ async def test_channel_inbound_acknowledges_exact_source_only_after_host_deliver
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("constructor_callback", [False, True])
 async def test_current_replacement_acknowledged_event_waits_for_reopened_gate(
-    monkeypatch, tmp_path, restarted,
+    monkeypatch, tmp_path, restarted, constructor_callback,
 ):
     """A replacement poller cannot lose its first update to Core's closed gate."""
 
@@ -17515,6 +17537,8 @@ async def test_current_replacement_acknowledged_event_waits_for_reopened_gate(
             return SimpleNamespace(durably_admitted=True)
 
     class AckClient(TelegramChannelClient):
+        on_event = None if constructor_callback else FakeIsolatedClient.on_event
+
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
             self.host_ingress_capabilities = HostIngressCapabilities(
@@ -17540,7 +17564,11 @@ async def test_current_replacement_acknowledged_event_waits_for_reopened_gate(
     try:
         await feature.initialize()
         await feature._close_traffic_gate()
-        await feature._client.event_handler(
+        callback = (
+            feature._client.kwargs["event_handler"]
+            if constructor_callback else feature._client.event_handler
+        )
+        await callback(
             {
                 "type": "channel.inbound",
                 "payload": {
@@ -18561,7 +18589,7 @@ async def test_health_restart_rejects_old_child_notification_on_reused_facade(
 
 @pytest.mark.asyncio
 async def test_constructor_event_callback_cannot_buffer_during_recovery(monkeypatch, tmp_path):
-    """An unbound factory callback cannot prove which child sent an event."""
+    """A factory callback retains its original physical child generation."""
     delivered = []
 
     agent = Mock(did=_TEST_AGENT_DID, features={})
@@ -18578,6 +18606,7 @@ async def test_constructor_event_callback_cannot_buffer_during_recovery(monkeypa
         feature._route_inbound = record  # type: ignore[method-assign]
         callback = feature._client.kwargs["event_handler"]
         await feature._close_traffic_gate()
+        feature._child_generation += 1
         feature._restart_inventory_child_generation = feature._child_generation
         await callback({"type": "channel.inbound", "payload": {"id": "old"}})
         await feature._reopen_traffic_gate()
@@ -23833,16 +23862,16 @@ async def test_health_restart_republishes_a2a_skill_and_command_inventory(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "transition_action,during_promotion,newer_during_restore",
+    "transition_action,during_promotion,restore_race",
     [
-        (action, during, False)
+        (action, during, None)
         for action in ("applied", "restart", "legacy")
         for during in (False, True)
-    ] + [("restart", False, True)],
+    ] + [("restart", False, "committed"), ("restart", False, "pending")],
 )
 async def test_config_rejects_conflicting_a2a_inventory_without_persisting(
     native_tool_effect_agent, monkeypatch, tmp_path,
-    during_promotion, transition_action, newer_during_restore,
+    during_promotion, transition_action, restore_race,
 ):
     """A conflicting live inventory cannot become the durable config."""
     from kestrel_sdk.native_a2a.types import AgentSkill
@@ -23911,19 +23940,35 @@ async def test_config_rejects_conflicting_a2a_inventory_without_persisting(
         else:
             claim_rival()
 
-        if newer_during_restore:
+        if restore_race is not None:
             write = feature._write_config_state
+            injected = False
 
             async def newer_replica_wins_rollback(storage, expected, properties, **kwargs):
+                nonlocal injected
                 if (expected is not None and properties is not None
                         and expected.get("config") == next_config
-                        and properties.get("config") == old_config):
+                        and properties.get("config") == old_config
+                        and not injected):
+                    injected = True
                     node = agent.storage.nodes[_TEST_CONFIG_NODE_ID]
-                    node.properties = {
-                        **node.properties,
-                        "config": newer_config,
-                        isolated_runtime._CONFIG_GENERATION_KEY: "newer-replica",
-                    }
+                    if restore_race == "committed":
+                        node.properties = {
+                            **node.properties,
+                            "config": newer_config,
+                            isolated_runtime._CONFIG_GENERATION_KEY: "newer-replica",
+                        }
+                    else:
+                        node.properties = {
+                            **node.properties,
+                            "pending_config": newer_config,
+                            isolated_runtime._PENDING_GENERATION_KEY: "newer-stage",
+                            isolated_runtime._PENDING_OWNER_KEY: "replica-b",
+                            isolated_runtime._PENDING_LEASE_EXPIRES_AT_KEY: (
+                                isolated_runtime._utc_now()
+                                + isolated_runtime._PENDING_CONFIG_LEASE_TTL
+                            ).isoformat(),
+                        }
                 return await write(storage, expected, properties, **kwargs)
 
             monkeypatch.setattr(feature, "_write_config_state", newer_replica_wins_rollback)
@@ -23931,13 +23976,15 @@ async def test_config_rejects_conflicting_a2a_inventory_without_persisting(
         with pytest.raises(ValueError, match="Invalid or occupied task command"):
             await feature.set_config(next_config)
 
-        authoritative = newer_config if newer_during_restore else old_config
+        authoritative = newer_config if restore_race == "committed" else old_config
         assert await feature.get_config() == authoritative
         assert agent.storage.nodes[_TEST_CONFIG_NODE_ID].properties["config"] == authoritative
+        if restore_race == "pending":
+            assert agent.storage.nodes[_TEST_CONFIG_NODE_ID].properties["pending_config"] == newer_config
         assert manager.get_agent_for_command("!ping") == (
-            None if newer_during_restore else (feature.name, "ping")
+            None if restore_race == "committed" else (feature.name, "ping")
         )
-        if newer_during_restore:
+        if restore_race == "committed":
             assert manager.get_agent_for_command("!newer") == (feature.name, "ping")
         assert manager.get_agent_for_command("!rival") == (
             None if during_promotion and transition_action == "applied"
@@ -23951,6 +23998,110 @@ async def test_config_rejects_conflicting_a2a_inventory_without_persisting(
         await feature.shutdown()
         agent.task_manager = None
         await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_live_config_inventory_timeout_restores_prior_config(monkeypatch, tmp_path):
+    """A child that stops answering tools/list cannot hold a staged config."""
+    cancelled = asyncio.Event()
+
+    class HungInventoryClient(FakeIsolatedClient):
+        supports_config_transition = True
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.inventory_reads = 0
+
+        async def prepare_config_transition(self, config):
+            return ConfigTransitionResult.applied()
+
+        async def list_tools(self):
+            self.inventory_reads += 1
+            if self.inventory_reads > 1:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+            return await super().list_tools()
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=HungInventoryClient)
+    old_config = {"enabled": True, "prefix": "!ping"}
+    next_config = {"enabled": True, "prefix": "!next"}
+    try:
+        await feature.persist_config(old_config)
+        await feature.initialize()
+        monkeypatch.setattr(isolated_runtime, "_FACADE_LIFECYCLE_OPERATION_TIMEOUT", 0.02)
+
+        with pytest.raises(TimeoutError, match="inventory deadline exceeded"):
+            await asyncio.wait_for(feature.set_config(next_config), timeout=1)
+
+        assert cancelled.is_set()
+        assert await feature.get_config() == old_config
+        assert not feature._traffic_gate.closed
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_live_config_inventory_keeps_stage_lease_active(monkeypatch, tmp_path):
+    """The stage heartbeat continues while the applied child lists tools."""
+    from tests.utils.async_waits import wait_until
+
+    inventory_started = asyncio.Event()
+    release_inventory = asyncio.Event()
+
+    class SlowInventoryClient(FakeIsolatedClient):
+        supports_config_transition = True
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.inventory_reads = 0
+
+        async def prepare_config_transition(self, config):
+            return ConfigTransitionResult.applied()
+
+        async def list_tools(self):
+            self.inventory_reads += 1
+            if self.inventory_reads > 1:
+                inventory_started.set()
+                await release_inventory.wait()
+            return await super().list_tools()
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=SlowInventoryClient)
+    old_config = {"enabled": True, "prefix": "!ping"}
+    next_config = {"enabled": True, "prefix": "!next"}
+    try:
+        await feature.persist_config(old_config)
+        await feature.initialize()
+        monkeypatch.setattr(feature, "_lease_heartbeat_interval", lambda: 0.01)
+        renew = feature._renew_transition_lease
+        renewals = 0
+
+        async def record_renewal(transition):
+            nonlocal renewals
+            await renew(transition)
+            renewals += 1
+
+        monkeypatch.setattr(feature, "_renew_transition_lease", record_renewal)
+        apply = asyncio.create_task(feature.set_config(next_config))
+        await asyncio.wait_for(inventory_started.wait(), timeout=2)
+        await wait_until(lambda: renewals >= 2, timeout=2,
+                         message="Stage lease stopped before inventory settled")
+        release_inventory.set()
+        await asyncio.wait_for(apply, timeout=2)
+        assert await feature.get_config() == next_config
+    finally:
+        release_inventory.set()
+        await feature.shutdown()
 
 
 @pytest.mark.asyncio

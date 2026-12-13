@@ -72,6 +72,15 @@ class _CachingTool(_Tool):
         self.schema = _CachingSchema(name, f"{name} tool", ToolCategory.UTILITY)
 
 
+class _SecondReadFailsSchema(ToolSchema):
+    def to_openai_format(self):
+        reads = self.__dict__.get("_reads", 0) + 1
+        self.__dict__["_reads"] = reads
+        if reads == 2:
+            raise RuntimeError("schema changed during binding capture")
+        return super().to_openai_format()
+
+
 class _MalformedSchema:
     model_visible = True
 
@@ -232,6 +241,24 @@ def test_rejected_replacement_leaves_a_cached_definition_alone(populated):
     advertised = [d["function"]["name"] for d in agent._direct_tool_defs]
     assert "view_update" not in agent._direct_tools
     assert not [name for name in advertised if "view_update" in name]
+    _assert_no_orphans(agent)
+
+
+def test_binding_snapshot_failure_leaves_batch_unmounted(populated):
+    agent, bindings = populated
+    tool = _Tool("unstable")
+    tool.schema = _SecondReadFailsSchema(
+        tool.name, "unstable tool", ToolCategory.UTILITY,
+    )
+    before = _snapshot(agent)
+
+    with pytest.raises(RuntimeError, match="binding capture"):
+        agent.register_dynamic_tools(
+            "unstable-owner", [tool], on_registered=lambda _tool, _binding: None,
+        )
+
+    assert _snapshot(agent) == before
+    assert all(binding.is_current for binding in bindings)
     _assert_no_orphans(agent)
 
 

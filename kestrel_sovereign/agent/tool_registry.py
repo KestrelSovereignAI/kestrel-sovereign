@@ -76,7 +76,8 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
                                        require_registered=False, for_binding=False,
                                        from_catalog=False, catalog_snapshots=None,
                                        catalog_resolver=None, permission_key=None,
-                                       confirm_catalog_selection=False, mounted_contract=None):
+                                       confirm_catalog_selection=False, mounted_contract=None,
+                                       mounted_bindings=None):
     """Retain the exposing Feature, mount owner, and wrapper's bound Feature.
 
     A plain mounted tool has no Feature, but its direct-tool entry and owner
@@ -119,8 +120,8 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
     originals = tuple(originals)
     if tool is not None and (direct_selected or not from_catalog) and mounted_contract is None:
         mounted_contract = _tool_execution_contract(tool, concrete=True)
-    mounted_bindings = (_wrapper_bindings(tool, include_execution_state=False)
-                        if tool is not None and mounted_contract is not None else None)
+    if mounted_bindings is None and tool is not None and mounted_contract is not None:
+        mounted_bindings = _wrapper_bindings(tool, include_execution_state=False)
     require_catalog = (_capture_feature_catalog_tool(
         host, feature, tool, catalog_snapshots, catalog_resolver, confirm_catalog_selection)
         if from_catalog else None)
@@ -180,7 +181,7 @@ def _callable_binding(execute, tool, *, stable):
     freeze = partial(_freeze_binding, retain_containers=True, wrapper=None if stable else tool)
     if isinstance(function, FunctionType):
         fields = freeze(_wrapper_method_fields(
-            function, wrapper_class.__mro__, include_execution_state=not stable,
+            function, wrapper_class.__mro__, include_execution_state=False,
         ))
         implementation = (_BindingReference(function), fields) if stable else fields
     else:
@@ -445,7 +446,9 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalo
     # while retaining the exact object for concrete catalogs.
     concrete = published is tool or (published is not None and second is published)
     execution_contract = _tool_execution_contract(tool, concrete=concrete)
-    wrapper_bindings = None if concrete else _wrapper_bindings(tool)
+    wrapper_bindings = None if concrete else _wrapper_bindings(
+        tool, include_execution_state=False,
+    )
     retained_bindings = _wrapper_bindings(tool, include_execution_state=False)
 
     def matches(candidate):
@@ -458,7 +461,9 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalo
             return _wrapper_bindings(candidate, include_execution_state=False) == retained_bindings
         if concrete:
             return False
-        return _wrapper_bindings(candidate) == wrapper_bindings
+        return _wrapper_bindings(
+            candidate, include_execution_state=False,
+        ) == wrapper_bindings
 
     if confirm_catalog_selection and not matches(published):
         return None
@@ -1091,7 +1096,9 @@ class ToolRegistryMixin:
             actions = capture_native_actions(tool)
             contract = (_tool_execution_contract(tool, concrete=True, schema_definition=definition)
                         if on_registered is not None else None)
-            prepared.append((name, tool, tool_def, visible, actions, contract))
+            bindings = (_wrapper_bindings(tool, include_execution_state=False)
+                        if on_registered is not None else None)
+            prepared.append((name, tool, tool_def, visible, actions, contract, bindings))
         previous = self._explored_features.get(owner)
         if feature is None:
             feature = _activating_mount_feature(self)
@@ -1117,14 +1124,15 @@ class ToolRegistryMixin:
         self._explored_features[owner] = registration
         if pin:
             self._pinned_features.add(owner)
-        for name, tool, tool_def, visible, _, _ in prepared:
+        for name, tool, tool_def, visible, _, _, _ in prepared:
             self._direct_tools[name] = tool
             if visible:
                 self._direct_tool_defs.append(tool_def)
             self._tool_to_feature[name] = owner
         bump_registry_generation(self)
         self._maybe_evict_direct_tools()
-        retained = [(name, tool, actions, contract) for name, tool, _, _, actions, contract in prepared
+        retained = [(name, tool, actions, contract, bindings)
+                    for name, tool, _, _, actions, contract, bindings in prepared
                     if self._direct_tools.get(name) is tool]
         registered = len(retained)
         logging.info(
@@ -1132,14 +1140,15 @@ class ToolRegistryMixin:
             f"tools for '{owner}'. Total: {len(self._direct_tools)}"
         )
         if on_registered is not None:
-            for name, tool, actions, contract in retained:
+            for name, tool, actions, contract, bindings in retained:
                 permission_key = self._security_feature_name_for_tool(name, publishing_feature=feature)
                 on_registered(tool, _GovernedToolBinding(
                     self, name, owner, registration, tool,
                     permission_key,
                     validate_feature_registration=_capture_tool_feature_registration(
                         self, tool, tool_name=name,
-                        for_binding=True, permission_key=permission_key, mounted_contract=contract),
+                        for_binding=True, permission_key=permission_key,
+                        mounted_contract=contract, mounted_bindings=bindings),
                     native_actions=actions, registration_id=registration_id,
                 ))
         return registered

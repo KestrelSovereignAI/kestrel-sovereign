@@ -721,6 +721,7 @@ _active_config_ingress_fence: ContextVar[
 _PENDING_CONFIG_LEASE_TTL = timedelta(minutes=2)
 _PENDING_CONFIG_CLOCK_SKEW = timedelta(seconds=30)
 _PENDING_CLEANUP_WRITE_ATTEMPTS = 2
+_REJECTED_CONFIG_RESTORE_ATTEMPTS = 3
 _TERMINAL_TRAFFIC_ERROR = "isolated feature traffic is unavailable"
 
 # The locked SDK 0.36.0 has no public stop-budget export.  Its private
@@ -11106,25 +11107,47 @@ class ProxyFeature(Feature):
                     # work against a candidate it no longer owns.
                     await self._renew_transition_lease(transition)
                     transition_attempted = True
-                    lifecycle_result = await self._prepare_config_transition_with_lease(
-                        transition
-                    )
-                    transition_succeeded = True
-                    if lifecycle_result.action == CONFIG_TRANSITION_APPLIED:
+                    async def preflight_live_apply(result: ConfigTransitionResult) -> None:
+                        nonlocal live_applied_tools, release_route_reservation
+                        if result.action != CONFIG_TRANSITION_APPLIED:
+                            return
                         # The hook has already adopted this candidate in the
                         # child. Validate its host routes while the durable
                         # active config can still be restored on rejection.
+                        # Keep the stage heartbeat alive through this bounded
+                        # child read, before promotion can end that lease.
                         client = self._client
                         if client is None:
                             raise RuntimeError(
                                 "isolated feature client is unavailable after live config apply"
                             )
-                        live_applied_tools = await self._read_client_tool_inventory(client)
+                        def retain_unsettled_inventory(task: _HostOwnedFacadeOperation) -> None:
+                            self._retain_terminal_lifecycle_task(task, client)
+                            self._fence_terminal_retirement_timeout(client)
+
+                        try:
+                            advertised = await _await_owned_facade_lifecycle_operation(
+                                client.list_tools(),
+                                name=f"isolated-config-inventory:{self.name}",
+                                on_late_task=retain_unsettled_inventory,
+                            )
+                        except _FacadeLifecycleOperationTimedOut:
+                            raise TimeoutError(
+                                "isolated feature live config inventory deadline exceeded"
+                            ) from None
+                        live_applied_tools = await self._read_client_tool_inventory(
+                            client, advertised=advertised,
+                        )
                         release_route_reservation, _, _ = (
                             self._prepare_tool_inventory_projection(
                                 live_applied_tools, reserve_routes=True,
                             )
                         )
+
+                    lifecycle_result = await self._prepare_config_transition_with_lease(
+                        transition, after_hook=preflight_live_apply,
+                    )
+                    transition_succeeded = True
 
                 # A legacy service has no preparation phase; a supported
                 # service reaches this point only after its preparation
@@ -11480,7 +11503,7 @@ class ProxyFeature(Feature):
         )
 
     async def _restore_rejected_promoted_config(
-        self, transition: _ConfigTransition,
+        self, transition: _ConfigTransition, *, reconcile: bool = True,
     ) -> None:
         """CAS-restore only this rejected generation, then rebuild its winner."""
 
@@ -11489,39 +11512,52 @@ class ProxyFeature(Feature):
             state = await self._read_config_state(
                 transition.storage, expected_node_id=transition.config_node_id,
             )
-            ours = (
-                not state.has_pending
-                and state.node_id == transition.config_node_id
-                and (state.properties or {}).get(_CONFIG_GENERATION_KEY)
-                == transition.generation
-                and self._same_host_config(state.config, transition.next_config)
-            )
-            if ours:
-                restored_properties = self._promoted_properties_from_staged(
-                    state.properties,
-                    config=transition.active_config,
-                    generation=uuid4().hex,
+            def active_generation_is_ours(candidate: _ConfigState) -> bool:
+                return (
+                    candidate.node_id == transition.config_node_id
+                    and (candidate.properties or {}).get(_CONFIG_GENERATION_KEY)
+                    == transition.generation
+                    and self._same_host_config(candidate.config, transition.next_config)
                 )
+
+            last_write_error = None
+            for _ in range(_REJECTED_CONFIG_RESTORE_ATTEMPTS):
+                if not active_generation_is_ours(state):
+                    authoritative_config = state.config
+                    break
+                # A newer replica may have staged on top of our rejected
+                # active generation. Preserve its pending lease while changing
+                # only the generation we own. Its next CAS will see the new
+                # base and must revalidate instead of promoting stale work.
+                restored_properties = dict(state.properties)
+                restored_properties["config"] = dict(transition.active_config)
+                restored_properties[_CONFIG_GENERATION_KEY] = uuid4().hex
                 write = await self._write_config_state(
                     transition.storage, state.properties, restored_properties,
                     expected_node_id=transition.config_node_id,
                 )
-                if not write.committed:
-                    observed = await self._read_config_state(
-                        transition.storage,
-                        expected_node_id=transition.config_node_id,
-                    )
-                    if observed.properties != restored_properties:
-                        if observed.properties == state.properties:
-                            raise RuntimeError(
-                                "Could not restore the rejected isolated feature config"
-                            ) from write.error
-                        authoritative_config = observed.config
+                if write.committed:
+                    break
+                last_write_error = write.error
+                state = await self._read_config_state(
+                    transition.storage,
+                    expected_node_id=transition.config_node_id,
+                )
+                if state.properties == restored_properties:
+                    break
             else:
+                if active_generation_is_ours(state):
+                    raise RuntimeError(
+                        "Could not restore the rejected isolated feature config"
+                    ) from last_write_error
                 authoritative_config = state.config
-        await self._reconcile_client_to_authoritative_config(
-            authoritative_config, force=True,
-        )
+        if reconcile:
+            await self._reconcile_client_to_authoritative_config(
+                authoritative_config, force=True,
+            )
+        else:
+            self._cache_host_config(authoritative_config)
+            self._host_config_loaded = True
 
     async def _handle_config_authority_change(
         self,
@@ -11679,6 +11715,7 @@ class ProxyFeature(Feature):
 
         active_client = self._unpublish_client()
         active_stop_completed = False
+        promotion = None
         try:
             if active_client is not None:
                 stop_marker = None
@@ -11726,6 +11763,8 @@ class ProxyFeature(Feature):
 
             await self._connect_client(target_config)
         except BaseException as recovery_error:
+            from kestrel_sovereign.a2a.task_manager import TaskProviderRouteConflict
+
             # A partially restored old client must be visible only to the
             # cleanup/quarantine path, never to traffic (the gate is closed).
             if (
@@ -11742,6 +11781,11 @@ class ProxyFeature(Feature):
             # physically quarantine first, retaining that original receipt.
             if not is_execution_control_error(recovery_error):
                 try:
+                    if (promotion is not None and promotion.committed
+                            and isinstance(recovery_error, TaskProviderRouteConflict)):
+                        await self._restore_rejected_promoted_config(
+                            transition, reconcile=False,
+                        )
                     await self._clear_owned_pending_before_quarantine(transition)
                 except BaseException as error:
                     cleanup_error = error
@@ -12884,12 +12928,16 @@ class ProxyFeature(Feature):
         return result
 
     async def _prepare_config_transition_with_lease(
-        self, transition: _ConfigTransition
+        self, transition: _ConfigTransition, *,
+        after_hook: Callable[[ConfigTransitionResult], Awaitable[None]] | None = None,
     ) -> ConfigTransitionResult | None:
-        """Run the external hook while continuously proving stage ownership."""
+        """Run the hook and its optional preflight under one renewable stage."""
 
         if not transition.persistent:
-            return await self._prepare_config_transition(transition.next_config)
+            result = await self._prepare_config_transition(transition.next_config)
+            if after_hook is not None:
+                await after_hook(result)
+            return result
 
         stop_heartbeat = asyncio.Event()
         heartbeat_admission, hook_admission = OwnedTaskAdmission(), OwnedTaskAdmission()
@@ -12924,6 +12972,8 @@ class ProxyFeature(Feature):
             if failure is not None:
                 raise failure
             result = hook.result()
+            if after_hook is not None:
+                await after_hook(result)
         except BaseException as error:
             failures.append(error)
 
@@ -15321,6 +15371,25 @@ class ProxyFeature(Feature):
             elif self._hosted_telegram_startup_attested:
                 capabilities.append(_HOSTED_TELEGRAM_INGRESS_OWNER_CAPABILITY)
             child_config[_HOST_RUNTIME_CAPABILITIES_FIELD] = capabilities
+        constructor_client = None
+        constructor_generation = self._child_generation + 1
+
+        async def handle_constructor_event(event: Any) -> None:
+            # A facade without a later subscription API uses this callback
+            # for its entire physical child. Bind the exact client and the
+            # generation it will receive on publication, so a live config
+            # close can retain current events without admitting retired ones.
+            if constructor_client is not None:
+                await self._handle_event(
+                    event, source_client=constructor_client,
+                    source_generation=constructor_generation,
+                )
+
+        def bind_constructor_client(client: Any) -> Any:
+            nonlocal constructor_client
+            constructor_client = client
+            return client
+
         kwargs = {
             "feature_name": self.name,
             "service": (
@@ -15334,8 +15403,8 @@ class ProxyFeature(Feature):
             # Hosted execution is deliberately rooted in its tenant workspace.
             # Standalone execution retains the SDK's historical inherited cwd.
             "cwd": str(runtime_dir / "work") if hosted else None,
-            "event_handler": self._handle_event,
-            "notification_handler": self._handle_event,
+            "event_handler": handle_constructor_event,
+            "notification_handler": handle_constructor_event,
             # An empty object is an explicit effective config: the SDK sends
             # ``config`` only when this value is not ``None``, and its service
             # then calls ``configure({})``. Do not collapse it into a missing
@@ -15386,8 +15455,8 @@ class ProxyFeature(Feature):
         if "command" not in params:
             try:
                 if accepted:
-                    return factory(**accepted)
-                return factory()
+                    return bind_constructor_client(factory(**accepted))
+                return bind_constructor_client(factory())
             except (TypeError, ValueError) as exc:
                 if hosted:
                     raise IsolatedRuntimeConfigurationError(
@@ -15401,13 +15470,13 @@ class ProxyFeature(Feature):
         accepted.pop("command", None)
         command = self._service_command()
         try:
-            return factory(command, **accepted)
+            return bind_constructor_client(factory(command, **accepted))
         except (TypeError, ValueError) as exc:
             if hosted:
                 raise IsolatedRuntimeConfigurationError(
                     reason=_CONFIGURATION_HOSTED_CLIENT_FACTORY,
                 ) from exc
-            return factory(command)
+            return bind_constructor_client(factory(command))
 
     def _service_command(self) -> List[str]:
         """Build the argv to launch the isolated service.

@@ -243,7 +243,7 @@ class _BackgroundShutdownControl(RuntimeError):
 from kestrel_sdk.hooks.base import HookEvent, HookInput
 
 from kestrel_sovereign.a2a.scope import NativeRecipientScope
-from kestrel_sovereign.a2a.task_manager import TaskManager
+from kestrel_sovereign.a2a.task_manager import TaskManager, TaskProviderRouteConflict
 
 from kestrel_sovereign.agent import ContextBuilder, ContextManager
 from kestrel_sovereign.agent.backup import BackupMixin
@@ -7571,11 +7571,17 @@ class KestrelAgent(
 
     @staticmethod
     def _feature_command_prefixes(tools) -> dict[str, str]:
-        return {
-            tool.schema.command_prefix: tool.name
-            for tool in tools
-            if tool.schema.command_prefix
-        }
+        prefixes = {}
+        for tool in tools:
+            prefix = tool.schema.command_prefix
+            if not prefix:
+                continue
+            if prefix in prefixes:
+                raise TaskProviderRouteConflict(
+                    f"Duplicate task command in feature inventory: {prefix}"
+                )
+            prefixes[prefix] = tool.name
+        return prefixes
 
     def _prepare_feature_a2a_refresh(
         self, feature: "Feature", *, reserve: bool = False,

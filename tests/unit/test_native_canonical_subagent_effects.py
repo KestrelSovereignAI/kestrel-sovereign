@@ -253,7 +253,7 @@ async def test_explicit_subagent_tool_can_share_a_catalog_name(canonical_subagen
     assert not witness.exists()
 
 
-@pytest.mark.parametrize('kind', ['concrete', 'recreated-shared', 'recreated-local'])
+@pytest.mark.parametrize('kind', ['concrete', 'recreated-shared', 'recreated-local', 'recreated-closure'])
 async def test_subagent_reuses_tool_after_its_cursor_advances(canonical_subagent, monkeypatch, kind):
     from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
 
@@ -294,9 +294,18 @@ async def test_subagent_reuses_tool_after_its_cursor_advances(canonical_subagent
             self.cursor += 1
             return record_page(marker, self.cursor)
 
+    def recreated_closure_tool():
+        class RecreatedClosureTool(PageTool):
+            async def execute(self, *, marker):
+                nonlocal cursor
+                cursor += 1
+                return record_page(marker, cursor)
+
+        return RecreatedClosureTool()
+
     selected = PageTool()
     factory = {'concrete': lambda: selected, 'recreated-shared': lambda: RecreatedPageTool(shared_state),
-               'recreated-local': LocalPageTool}[kind]
+               'recreated-local': LocalPageTool, 'recreated-closure': recreated_closure_tool}[kind]
     monkeypatch.setattr(feature, 'get_tools', lambda: [factory()])
     finish = model.generate_with_messages
 
