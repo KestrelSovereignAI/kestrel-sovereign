@@ -14483,6 +14483,76 @@ async def test_rejected_candidate_stop_failure_seals_config_rollback(
 
 
 @pytest.mark.asyncio
+async def test_cancelled_writer_rebuilds_after_candidate_stops_cleanly(monkeypatch, tmp_path):
+    """Caller cancellation cannot seal a child whose stop already completed."""
+    from kestrel_sovereign.a2a.task_manager import TaskProviderRouteConflict
+
+    stopping = asyncio.Event()
+    release_stop = asyncio.Event()
+    clients = []
+
+    class RouteOwner:
+        def __init__(self):
+            self.did = _TEST_AGENT_DID
+            self.features = {}
+
+        def _prepare_feature_a2a_refresh(self, feature, *, reserve=False):
+            if any(tool.schema.command_prefix == "!rival" for tool in feature.get_tools()):
+                raise TaskProviderRouteConflict("rival route already exists")
+
+    class Client(FakeIsolatedClient):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            clients.append(self)
+
+        async def list_tools(self):
+            tools = await super().list_tools()
+            return [{**tools[0], "command_prefix": self.kwargs["config"].get("prefix")}]
+
+        async def stop(self):
+            if self.kwargs["config"].get("prefix") == "!rival":
+                stopping.set()
+                await release_stop.wait()
+            await super().stop()
+
+    agent = RouteOwner()
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=Client)
+    original = {"enabled": True, "prefix": "!original"}
+    writer = None
+    try:
+        await feature.persist_config(original)
+        await feature.initialize()
+        writer = asyncio.create_task(
+            feature.set_config({"enabled": True, "prefix": "!rival"})
+        )
+        await asyncio.wait_for(stopping.wait(), timeout=2)
+        writer.cancel("caller withdrew")
+        await asyncio.sleep(0)
+        release_stop.set()
+        with pytest.raises(TaskProviderRouteConflict):
+            await writer
+        assert clients[1].stopped is True
+        assert feature._terminal_retirement_clients == []
+        assert await feature.get_config() == original
+        assert feature._terminal_lifecycle_latched is False
+        assert len(clients) == 3
+        assert feature._client is clients[2]
+    finally:
+        release_stop.set()
+        if writer is not None and not writer.done():
+            writer.cancel()
+            await asyncio.gather(writer, return_exceptions=True)
+        if feature._terminal_lifecycle_latched:
+            with contextlib.suppress(RuntimeError):
+                await feature.shutdown()
+        else:
+            await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_fenced_transition_promotion_failure_restores_active_config_for_restart(
     monkeypatch, tmp_path
 ):
@@ -17912,6 +17982,74 @@ async def test_failed_restart_inventory_releases_old_deferred_callback(monkeypat
         await feature.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_late_old_child_callback_cannot_take_replacement_ack_slot(tmp_path):
+    """Retire old callback authority before the replacement revision scan."""
+    from tests.utils.async_waits import wait_until
+
+    scan_entered = asyncio.Event()
+    release_scan = asyncio.Event()
+    delivered = []
+
+    def event(label):
+        key = {"dedupe_key": label}
+        return {
+            "type": "channel.inbound",
+            "payload": {
+                "message": {"id": label, "metadata": key},
+                "_host_ingress_ack": {"name": "ack", "payload": key},
+            },
+        }
+
+    class Client(FakeIsolatedClient):
+        async def health(self):
+            return False
+
+        async def start(self):
+            await self.event_handler(event("new-child"))
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    feature = ProxyFeature(agent, _cfg_runtime())
+    client = Client()
+    feature._client = client
+    feature._client_catalog_environment = (client, b"initial-env")
+    feature._schedule_runtime_telemetry = lambda **kwargs: None
+
+    async def scan(*args):
+        scan_entered.set()
+        await release_scan.wait()
+        return None
+
+    async def route(message, **kwargs):
+        delivered.append(message["id"])
+        return SimpleNamespace(durably_admitted=True)
+
+    feature._capture_tool_catalog_context_owned = scan
+    feature._route_validated_inbound = route
+    await feature._register_event_handler(client)
+    old_callback = client.event_handler
+    feature._supervision_task = supervisor = asyncio.create_task(feature._supervise())
+    try:
+        await asyncio.wait_for(scan_entered.wait(), timeout=4)
+        await old_callback(event("old-child"))
+        for _ in range(50):
+            await asyncio.sleep(0)
+        assert not feature._deferred_acknowledged_event_tasks
+        release_scan.set()
+        await wait_until(
+            lambda: feature._health_restart_count == 1
+            and not feature._traffic_gate.closed
+            and not feature._deferred_acknowledged_event_tasks,
+            timeout=4, message="Replacement did not reopen",
+        )
+        assert delivered == ["new-child"]
+    finally:
+        release_scan.set()
+        await feature.shutdown()
+        await asyncio.gather(supervisor, return_exceptions=True)
+
+
 def _acknowledged_telegram_event(dedupe_key: str) -> dict:
     """Build the exact private ingress envelope shared by polling and hosted dedupe."""
 
@@ -20037,6 +20175,80 @@ async def test_live_applied_config_owns_inventory_callback_after_reconciliation(
     finally:
         await stale.shutdown()
         await remote.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("applied", [False, True])
+async def test_event_emitted_inside_config_hook_uses_settled_provenance(
+    monkeypatch, tmp_path, applied,
+):
+    """A hook event follows its settled old or newly applied config."""
+    from tests.utils.async_waits import wait_until
+
+    deferred = asyncio.Event()
+    acknowledged = asyncio.Event()
+    delivered = []
+
+    class LiveClient(FakeIsolatedClient):
+        supports_config_transition = True
+        host_ingress_capabilities = HostIngressCapabilities(names=("ack",))
+
+        async def prepare_config_transition(self, config):
+            if applied:
+                self.effective_config = config
+            key = {"dedupe_key": "candidate-event"}
+            await self.event_handler({
+                "type": "channel.inbound",
+                "payload": {
+                    "message": {"id": "candidate-event", "metadata": key},
+                    "_host_ingress_ack": {"name": "ack", "payload": key},
+                },
+            })
+            await asyncio.wait_for(deferred.wait(), timeout=1)
+            if not applied:
+                raise ConfigTransitionError("transition rejected")
+            return ConfigTransitionResult.applied()
+
+        async def call_host_ingress(self, name, payload=None):
+            acknowledged.set()
+            return {"status": "ok", "http_status": 200, "state": "acknowledged"}
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=LiveClient)
+
+    async def route(message, **kwargs):
+        delivered.append(message["id"])
+        return SimpleNamespace(durably_admitted=True)
+
+    feature._route_validated_inbound = route
+    original_defer = feature._defer_current_acknowledged_event
+
+    def record_deferred(*args, **kwargs):
+        original_defer(*args, **kwargs)
+        deferred.set()
+
+    feature._defer_current_acknowledged_event = record_deferred
+    try:
+        await feature.persist_config({"label": "old"})
+        await feature.initialize()
+        if applied:
+            await feature.set_config({"label": "new"})
+        else:
+            with pytest.raises(ConfigTransitionError, match="transition rejected"):
+                await feature.set_config({"label": "new"})
+        await wait_until(
+            lambda: bool(delivered), timeout=2,
+            message="Hook event was discarded after config settlement",
+        )
+        await asyncio.wait_for(acknowledged.wait(), timeout=2)
+        assert delivered == ["candidate-event"]
+        assert feature._host_config["label"] == ("new" if applied else "old")
+        assert feature._ack_only_restart_generation is None
+    finally:
+        await feature.shutdown()
 
 
 @pytest.mark.asyncio

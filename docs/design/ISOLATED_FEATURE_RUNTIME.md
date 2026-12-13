@@ -531,6 +531,13 @@ fails closed and leaves the exact child under the established terminal/reaping
 ownership rules. Services which do not advertise both names, including legacy
 SDK/services, keep the existing safe replacement path unchanged.
 
+A live-apply hook may emit an acknowledged event after switching resources but
+before its `applied` reply. Core retains that event behind the closed gate and
+resolves its config generation from the hook result before routing or ACK. A
+service that emits during the hook must quiesce old-resource producers before
+the switch; otherwise an old event and a new event on the same child have no
+distinguishable config provenance on the wire.
+
 ### 3.4 Layout (same repo, two venvs)
 
 Isolation is a **venv** boundary, not a **repo** boundary. Default layout keeps

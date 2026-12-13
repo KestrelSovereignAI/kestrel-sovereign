@@ -2748,6 +2748,14 @@ class _ExternalIngressQuiesce:
     transition_id: str = field(repr=False)
 
 
+@dataclass(slots=True)
+class _PendingLiveApplyIngress:
+    """Resolve an event emitted during the SDK hook after its outcome is known."""
+
+    child_generation: int
+    expected_generation: int | None = None
+
+
 @dataclass(frozen=True)
 class _DeferredAcknowledgedIngress:
     """One detached, bounded polling event held behind a finite gate."""
@@ -2756,7 +2764,7 @@ class _DeferredAcknowledgedIngress:
     acknowledgement: _HostIngressRequest
     source_client: Any = field(repr=False)
     source_generation: int
-    config_generation: int
+    config_generation: int | _PendingLiveApplyIngress
     retry: _HostIngressRequest | None = None
     telegram_terminal_disposition: str | None = None
 
@@ -7488,6 +7496,7 @@ class ProxyFeature(Feature):
         self._reload_gen = 0
         self._child_generation = 0
         self._live_applied_ingress_config: tuple[int, Mapping[str, Any]] | None = None
+        self._pending_live_apply_ingress: _PendingLiveApplyIngress | None = None
         self._ack_only_restart_generation: int | None = None
         # Resolve at construction, before feature startup/discovery can turn a
         # missing hosted scope into an optional-feature warning and continue.
@@ -9664,15 +9673,13 @@ class ProxyFeature(Feature):
         """
 
         self._retain_terminal_retirement_client(client)
-        retired = False
         try:
-            retired = await self._retire_terminal_clients()
-            return retired
+            return await self._retire_terminal_clients()
         finally:
-            if not retired:
-                # This also covers a stop that raises cancellation. Rollback
-                # may restore storage, but it cannot launch another child
-                # beside an unretired candidate.
+            if self._terminal_retirement_clients:
+                # An owned stop may finish and release the exact handle even
+                # when its waiting writer is cancelled before receiving True.
+                # Latch only if a client still needs retirement.
                 self._latch_terminal_lifecycle()
 
     def _retain_terminal_retirement_client(self, client: Any) -> None:
@@ -11341,6 +11348,8 @@ class ProxyFeature(Feature):
                     # its expired stage could still invoke external live-apply
                     # work against a candidate it no longer owns.
                     await self._renew_transition_lease(transition)
+                    pending_ingress = _PendingLiveApplyIngress(self._child_generation)
+                    self._pending_live_apply_ingress = pending_ingress
                     transition_attempted = True
                     async def preflight_live_apply(result: ConfigTransitionResult) -> None:
                         nonlocal lifecycle_result, transition_succeeded
@@ -11351,7 +11360,14 @@ class ProxyFeature(Feature):
                         lifecycle_result = result
                         transition_succeeded = True
                         if result.action != CONFIG_TRANSITION_APPLIED:
+                            pending_ingress.expected_generation = self._host_config_generation
                             return
+                        pending_ingress.expected_generation = (
+                            self._host_config_generation
+                            + int(not self._same_host_config(
+                                transition.next_config, self._host_config,
+                            ))
+                        )
                         # The child has already adopted the candidate before
                         # its inventory can emit callbacks. Keep that selected
                         # config separate from the child's launch config until
@@ -11392,9 +11408,15 @@ class ProxyFeature(Feature):
                             )
                         )
 
-                    lifecycle_result = await self._prepare_config_transition_with_lease(
-                        transition, after_hook=preflight_live_apply,
-                    )
+                    try:
+                        lifecycle_result = await self._prepare_config_transition_with_lease(
+                            transition, after_hook=preflight_live_apply,
+                        )
+                    finally:
+                        if pending_ingress.expected_generation is None:
+                            pending_ingress.expected_generation = self._host_config_generation
+                        if self._pending_live_apply_ingress is pending_ingress:
+                            self._pending_live_apply_ingress = None
                     transition_succeeded = True
 
                 # A legacy service has no preparation phase; a supported
@@ -16873,6 +16895,13 @@ class ProxyFeature(Feature):
                         if not self._supervisor_owns_client_restart(client, gen):
                             break
                         await self._retire_held_ingress_before_restart()
+                        # The stopped child's callbacks must lose their
+                        # generation before a revision scan can yield. A late
+                        # callback otherwise occupies the replacement's only
+                        # deferred ACK slot while the gate remains closed.
+                        self._child_generation += 1
+                        self._live_applied_ingress_config = None
+                        self._ack_only_restart_generation = None
                         inventory_pending = False
                         startup_ingress = _StartupInboundIngress()
                         try:
@@ -16954,9 +16983,6 @@ class ProxyFeature(Feature):
                             if not self._supervisor_owns_client_restart(client, gen):
                                 break
                             started = asyncio.get_running_loop().time()
-                            self._child_generation += 1
-                            self._live_applied_ingress_config = None
-                            self._ack_only_restart_generation = None
                             self._restart_inventory_child_generation = self._child_generation
                             self._restart_inventory_child_config = dict(self._host_config)
                             # The SDK facade persists its handler onto the new
@@ -18093,9 +18119,16 @@ class ProxyFeature(Feature):
     def _selected_ingress_config_generation(
         self, source_generation: int,
         selected_config: Mapping[str, Any] | None,
-    ) -> int:
+    ) -> int | _PendingLiveApplyIngress:
         """Pin a buffered callback to its selected config, including A → B → A."""
 
+        pending = self._pending_live_apply_ingress
+        if (selected_config is None and pending is not None
+                and pending.child_generation == source_generation):
+            # The service can emit after switching resources but before its
+            # APPLIED reply. Keep the event closed and resolve its generation
+            # only after the SDK hook outcome is known.
+            return pending
         selected_config = self._ingress_config_for_generation(
             source_generation, selected_config,
         )
@@ -18167,7 +18200,10 @@ class ProxyFeature(Feature):
                     if (deferred.source_client is not self._client
                             or deferred.source_generation != self._child_generation):
                         return
-                    if deferred.config_generation != self._host_config_generation:
+                    selected_generation = deferred.config_generation
+                    if isinstance(selected_generation, _PendingLiveApplyIngress):
+                        selected_generation = selected_generation.expected_generation
+                    if selected_generation != self._host_config_generation:
                         # The same serial producer is still waiting for a
                         # completion. Retry its cursor under the new config
                         # without admitting the stale message or sending ACK.
