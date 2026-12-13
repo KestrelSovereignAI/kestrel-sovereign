@@ -704,6 +704,7 @@ class _ConfigIngressFenceLease:
     owner_task: asyncio.Task[Any] | None
     idle_wake_failed: bool
     requires_closed_gate: bool
+    quiesce: "_ExternalIngressQuiesce | None" = None
     active: bool = True
     authorized_task: asyncio.Task[Any] | None = None
     transition_started: bool = False
@@ -2753,6 +2754,7 @@ class _PendingLiveApplyIngress:
     """Resolve an event emitted during the SDK hook after its outcome is known."""
 
     child_generation: int
+    candidate_proven: bool = False
     expected_generation: int | None = None
 
 
@@ -7643,7 +7645,9 @@ class ProxyFeature(Feature):
         # A replacement child may publish a pairing status while its inventory
         # is still being checked. Retain only the latest status until the gate
         # reopens; a failed replacement must never alter the visible QR.
-        self._pending_recovery_pairing_event: tuple[Any, Any, int, int] | None = None
+        self._pending_recovery_pairing_event: tuple[
+            Any, Any, int, int | _PendingLiveApplyIngress
+        ] | None = None
         self._deferred_pairing_event_task: asyncio.Task[None] | None = None
         self._pairing_event_lock = asyncio.Lock()
         self._fenced_recovery_failed = False
@@ -10932,6 +10936,7 @@ class ProxyFeature(Feature):
                     owner_task=asyncio.current_task(),
                     idle_wake_failed=idle_wake_failed,
                     requires_closed_gate=True,
+                    quiesce=external_ingress_quiesce,
                 )
                 self._config_ingress_lease = lease
                 token = _active_config_ingress_fence.set(lease)
@@ -11348,7 +11353,18 @@ class ProxyFeature(Feature):
                     # its expired stage could still invoke external live-apply
                     # work against a candidate it no longer owns.
                     await self._renew_transition_lease(transition)
-                    pending_ingress = _PendingLiveApplyIngress(self._child_generation)
+                    quiesce = (
+                        inherited.quiesce if _ingress_fenced
+                        else external_ingress_quiesce
+                    )
+                    pending_ingress = _PendingLiveApplyIngress(
+                        self._child_generation,
+                        candidate_proven=(
+                            quiesce is not None
+                            and quiesce.client is self._client
+                            and quiesce.child_generation == self._child_generation
+                        ),
+                    )
                     self._pending_live_apply_ingress = pending_ingress
                     transition_attempted = True
                     async def preflight_live_apply(result: ConfigTransitionResult) -> None:
@@ -11363,10 +11379,12 @@ class ProxyFeature(Feature):
                             pending_ingress.expected_generation = self._host_config_generation
                             return
                         pending_ingress.expected_generation = (
-                            self._host_config_generation
-                            + int(not self._same_host_config(
-                                transition.next_config, self._host_config,
-                            ))
+                            self._host_config_generation + int(
+                                pending_ingress.candidate_proven
+                                and not self._same_host_config(
+                                    transition.next_config, self._host_config,
+                                )
+                            )
                         )
                         # The child has already adopted the candidate before
                         # its inventory can emit callbacks. Keep that selected
@@ -17480,9 +17498,15 @@ class ProxyFeature(Feature):
 
         if source_generation is None:
             source_generation = self._child_generation
+        pending = self._pending_live_apply_ingress
+        pending_live_apply = (
+            selected_config is None and pending is not None
+            and pending.child_generation == source_generation
+        )
         selected_for_recovery = (
             selected_config is not None
             or self._restart_inventory_child_generation == source_generation
+            or pending_live_apply
         )
         selected_launch = (
             self._restart_inventory_child_generation == source_generation
@@ -17493,16 +17517,19 @@ class ProxyFeature(Feature):
             and bool(self._initialization_attempts)
         )
         entered_recovery = self._restart_inventory_child_generation == source_generation
-        source_config = self._ingress_config_for_generation(
-            source_generation, selected_config,
+        source_config = (
+            pending if pending_live_apply
+            else self._ingress_config_for_generation(source_generation, selected_config)
         )
         while True:
             wait_for_reopen = False
             if (entered_recovery
                     and self._restart_inventory_child_generation != source_generation):
                 hold_for_recovery = False
-            holding_recovery = (hold_for_recovery
-                                or self._restart_inventory_child_generation == source_generation)
+            holding_recovery = (
+                hold_for_recovery or pending_live_apply
+                or self._restart_inventory_child_generation == source_generation
+            )
             if (
                 self._terminal_lifecycle_latched
                 or (self._traffic_gate.closed and not holding_recovery)
@@ -17523,6 +17550,9 @@ class ProxyFeature(Feature):
                         and entry.accepting
                         and entry.worker is not None
                         and not entry.worker.done()
+                        and (not holding_recovery
+                             or (entry.recovery_ready is not None
+                                 and not entry.recovery_ready.is_set()))
                     ),
                     None,
                 )
@@ -17533,6 +17563,7 @@ class ProxyFeature(Feature):
                         events=asyncio.Queue(
                             maxsize=(_MAX_STARTUP_INBOUND_EVENTS if
                                      selected_config is not None or selected_launch
+                                     or pending_live_apply
                                      else _MAX_PENDING_NON_CURSOR_INGRESS_EVENTS)
                         ),
                         recovery_ready=asyncio.Event() if holding_recovery else None,
@@ -17600,13 +17631,28 @@ class ProxyFeature(Feature):
                 name_prefix="isolated-non-cursor-ingress-observer",
             )
             if (selected_for_recovery
-                    and queue_entry.recovery_config_token is self._host_config
-                    and self._same_host_config(source_config, self._host_config)):
+                    and self._queued_ingress_config_is_current(
+                        source_config, queue_entry, allow_equivalent=True,
+                    )):
                 # A source blocked behind the full startup queue can resume
                 # after its recovery gate has opened. Preserve that exact
                 # reopen proof when it enters a fresh, ordinary queue.
                 source_config = self._host_config
                 selected_for_recovery = False
+
+    def _queued_ingress_config_is_current(
+        self, source_config: Mapping[str, Any] | _PendingLiveApplyIngress,
+        queue_entry: _NonCursorIngressQueue, *, allow_equivalent: bool,
+    ) -> bool:
+        """Prove a queued event's config after its recovery gate opens."""
+
+        if source_config is self._host_config:
+            return True
+        if not allow_equivalent or queue_entry.recovery_config_token is not self._host_config:
+            return False
+        if isinstance(source_config, _PendingLiveApplyIngress):
+            return source_config.expected_generation == self._host_config_generation
+        return self._same_host_config(source_config, self._host_config)
 
     async def _route_non_cursor_inbound_events(
         self, queue_entry: _NonCursorIngressQueue
@@ -17644,12 +17690,10 @@ class ProxyFeature(Feature):
                         if (queue_entry.client is not self._client
                                 or queue_entry.generation != self._child_generation):
                             retire_worker = True
-                        elif (source_config is self._host_config
-                              or (allow_equivalent_config
-                                  and queue_entry.recovery_config_token is self._host_config
-                                  and self._same_host_config(
-                                      source_config, self._host_config,
-                                  ))):
+                        elif self._queued_ingress_config_is_current(
+                            source_config, queue_entry,
+                            allow_equivalent=allow_equivalent_config,
+                        ):
                             await self._route_inbound(inbound)
             except (_TrafficGateClosedError, _TrafficGateTerminalError):
                 retire_worker = True
@@ -18044,6 +18088,8 @@ class ProxyFeature(Feature):
         while self._pending_recovery_pairing_event is not None:
             event, client, generation, config_generation = self._pending_recovery_pairing_event
             self._pending_recovery_pairing_event = None
+            if isinstance(config_generation, _PendingLiveApplyIngress):
+                config_generation = config_generation.expected_generation
             if (client is self._client
                     and generation == self._child_generation
                     and config_generation == self._host_config_generation):

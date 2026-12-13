@@ -20133,10 +20133,10 @@ async def test_startup_malformed_telegram_pair_is_not_legacy_ingress(
 
 
 @pytest.mark.asyncio
-async def test_live_applied_config_owns_inventory_callback_after_reconciliation(
+async def test_unquiesced_reconciled_child_does_not_ack_inventory_callback(
     monkeypatch, tmp_path,
 ):
-    """A callback from the applied candidate survives a stale replica repair."""
+    """A new unquiesced child cannot assign an in-flight callback to C."""
     storage = _CASStorage()
     delivered = []
 
@@ -20183,8 +20183,8 @@ async def test_live_applied_config_owns_inventory_callback_after_reconciliation(
         await remote.set_config({"label": "remote"})
         await stale.set_config({"label": "new"})
         await asyncio.sleep(0)
-        assert delivered == ["event"]
-        assert stale._ack_only_restart_generation is None
+        assert delivered == []
+        assert stale._ack_only_restart_generation == stale._child_generation
     finally:
         await stale.shutdown()
         await remote.shutdown()
@@ -20192,37 +20192,50 @@ async def test_live_applied_config_owns_inventory_callback_after_reconciliation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("applied", [False, True])
+@pytest.mark.parametrize("acknowledged_source", [False, True])
+@pytest.mark.parametrize("quiesced", [False, True])
 async def test_event_emitted_inside_config_hook_uses_settled_provenance(
-    monkeypatch, tmp_path, applied,
+    monkeypatch, tmp_path, applied, acknowledged_source, quiesced,
 ):
-    """A hook event follows its settled old or newly applied config."""
+    """Only a paused exact child can attribute a hook event to the candidate."""
     from tests.utils.async_waits import wait_until
 
     deferred = asyncio.Event()
     acknowledged = asyncio.Event()
     delivered = []
+    selected = []
 
     class LiveClient(FakeIsolatedClient):
         supports_config_transition = True
-        host_ingress_capabilities = HostIngressCapabilities(names=("ack",))
+        host_ingress_capabilities = HostIngressCapabilities(
+            names=(("ack", "external-ingress-quiesce", "external-ingress-resume")
+                   if quiesced else ("ack",))
+        )
 
         async def prepare_config_transition(self, config):
-            if applied:
+            if applied and quiesced:
                 self.effective_config = config
             key = {"dedupe_key": "candidate-event"}
             await self.event_handler({
                 "type": "channel.inbound",
                 "payload": {
                     "message": {"id": "candidate-event", "metadata": key},
-                    "_host_ingress_ack": {"name": "ack", "payload": key},
+                    **({"_host_ingress_ack": {"name": "ack", "payload": key}}
+                       if acknowledged_source else {}),
                 },
             })
+            selected.append(feature._pending_live_apply_ingress)
             await asyncio.wait_for(deferred.wait(), timeout=1)
             if not applied:
                 raise ConfigTransitionError("transition rejected")
+            if not quiesced:
+                self.effective_config = config
             return ConfigTransitionResult.applied()
 
         async def call_host_ingress(self, name, payload=None):
+            if name in ("external-ingress-quiesce", "external-ingress-resume"):
+                return {"status": "ok", "http_status": 200,
+                        "state": "quiesced" if name.endswith("quiesce") else "resumed"}
             acknowledged.set()
             return {"status": "ok", "http_status": 200, "state": "acknowledged"}
 
@@ -20236,31 +20249,71 @@ async def test_event_emitted_inside_config_hook_uses_settled_provenance(
         delivered.append(message["id"])
         return SimpleNamespace(durably_admitted=True)
 
+    async def route_legacy(payload):
+        delivered.append(payload["message"]["id"])
+
     feature._route_validated_inbound = route
+    feature._route_inbound = route_legacy
     original_defer = feature._defer_current_acknowledged_event
+    original_enqueue = feature._enqueue_non_cursor_inbound_event
 
     def record_deferred(*args, **kwargs):
         original_defer(*args, **kwargs)
         deferred.set()
 
+    async def record_enqueued(*args, **kwargs):
+        await original_enqueue(*args, **kwargs)
+        deferred.set()
+
     feature._defer_current_acknowledged_event = record_deferred
+    feature._enqueue_non_cursor_inbound_event = record_enqueued
+    existing_worker = None
     try:
         await feature.persist_config({"label": "old"})
         await feature.initialize()
+        if applied and quiesced and not acknowledged_source:
+            # A legacy queue may already have an idle worker when the hook
+            # emits. That worker was created while the gate was open.
+            existing_queue = isolated_runtime._NonCursorIngressQueue(
+                client=feature._client, generation=feature._child_generation,
+                events=asyncio.Queue(maxsize=1),
+            )
+            existing_worker = asyncio.create_task(
+                feature._route_non_cursor_inbound_events(existing_queue)
+            )
+            existing_queue.worker = existing_worker
+            feature._non_cursor_event_ingress_queues.append(existing_queue)
+            await asyncio.sleep(0)
         if applied:
             await feature.set_config({"label": "new"})
         else:
             with pytest.raises(ConfigTransitionError, match="transition rejected"):
                 await feature.set_config({"label": "new"})
-        await wait_until(
-            lambda: bool(delivered), timeout=2,
-            message="Hook event was discarded after config settlement",
+        expected_delivery = not applied or quiesced
+        assert len(selected) == 1
+        assert selected[0].expected_generation == (
+            feature._host_config_generation if expected_delivery else
+            feature._host_config_generation - 1
         )
-        await asyncio.wait_for(acknowledged.wait(), timeout=2)
-        assert delivered == ["candidate-event"]
+        if expected_delivery:
+            await wait_until(
+                lambda: bool(delivered), timeout=2,
+                message="Hook event was discarded after config settlement",
+            )
+            if acknowledged_source:
+                await asyncio.wait_for(acknowledged.wait(), timeout=2)
+            assert delivered == ["candidate-event"]
+        else:
+            await asyncio.sleep(0)
+            assert delivered == []
+            assert not acknowledged.is_set()
         assert feature._host_config["label"] == ("new" if applied else "old")
-        assert feature._ack_only_restart_generation is None
+        if expected_delivery:
+            assert feature._ack_only_restart_generation is None
     finally:
+        if existing_worker is not None:
+            existing_worker.cancel()
+            await asyncio.gather(existing_worker, return_exceptions=True)
         await feature.shutdown()
 
 
@@ -20960,6 +21013,41 @@ async def test_deferred_pairing_event_waits_for_its_selected_config(monkeypatch,
         await feature._reopen_traffic_gate()
         await wait_until(lambda: not qr.exists(), timeout=2,
                          message="Selected replacement pairing state was lost")
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_deferred_pairing_event_resolves_live_apply_generation(monkeypatch, tmp_path):
+    """Pairing status emitted inside an applied hook survives gate reopening."""
+    from tests.utils.async_waits import wait_until
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=FakeIsolatedClient)
+    try:
+        await feature.initialize()
+        qr = feature._agent_runtime_dir / "channel_link_artifacts" / "whatsapp_link_qr.png"
+        qr.parent.mkdir(parents=True, exist_ok=True)
+        qr.write_bytes(b"prior pairing artifact")
+        await feature._close_traffic_gate_admission()
+        feature._restart_inventory_child_generation = feature._child_generation
+        pending = isolated_runtime._PendingLiveApplyIngress(feature._child_generation)
+        feature._pending_live_apply_ingress = pending
+        feature._defer_current_pairing_event(
+            {"type": "channel.link_cleared", "payload": {"channel_type": "whatsapp"}},
+            feature._client, feature._child_generation,
+        )
+        assert qr.exists()
+        assert feature._pending_recovery_pairing_event[3] is pending
+        feature._pending_live_apply_ingress = None
+        feature._cache_host_config({"replacement": "new"})
+        pending.expected_generation = feature._host_config_generation
+        await feature._reopen_traffic_gate()
+        await wait_until(lambda: not qr.exists(), timeout=2,
+                         message="Pairing update lost after live apply")
     finally:
         await feature.shutdown()
 

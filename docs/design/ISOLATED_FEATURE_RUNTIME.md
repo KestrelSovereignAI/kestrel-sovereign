@@ -531,12 +531,15 @@ fails closed and leaves the exact child under the established terminal/reaping
 ownership rules. Services which do not advertise both names, including legacy
 SDK/services, keep the existing safe replacement path unchanged.
 
-A live-apply hook may emit an acknowledged event after switching resources but
-before its `applied` reply. Core retains that event behind the closed gate and
-resolves its config generation from the hook result before routing or ACK. A
-service that emits during the hook must quiesce old-resource producers before
-the switch; otherwise an old event and a new event on the same child have no
-distinguishable config provenance on the wire.
+A live-apply hook may emit an event after switching resources but before its
+`applied` reply. Core retains that event behind the closed gate and resolves
+its config generation from the hook result. It attributes the event to the
+candidate only when Core successfully quiesced that exact child and generation
+before the hook. Otherwise an event selected during the hook retains the old
+generation and cannot be routed or ACKed under the candidate. A cursor source
+can retry; an ACK-only source requires a child restart. The same rule applies
+when Core replaces a stale replica's child during reconciliation: a quiesce
+acknowledgment from the retired child cannot prove the replacement is paused.
 
 ### 3.4 Layout (same repo, two venvs)
 
