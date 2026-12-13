@@ -331,6 +331,7 @@ def _freeze_binding(value, ancestors=frozenset(), *, retain_containers=False, wr
 
 _EMPTY_CLOSURE_CELL = object()
 _NONEXECUTABLE_CAPTURE = object()
+_MUTABLE_SCALAR_STATE = object()
 
 
 def _loaded_local_names(instruction):
@@ -558,10 +559,10 @@ def _wrapper_method_fields(
 def _wrapper_bindings(tool, *, include_execution_state=True,
                       include_dispatch_values=False, retain_mutable_state_identity=True):
     """Capture bound class and instance values of a recreated plain wrapper."""
-    # Tool authors may explicitly identify exact dicts used as advancing
-    # execution state (for example, per-argument pagination cursors). Their
-    # container identity and executable members remain selected bindings;
-    # ordinary scalar route fields never qualify for this exemption.
+    # Tool authors may explicitly identify fields used as advancing
+    # execution state (for example, pagination cursors). Dictionary identity
+    # and executable members remain selected bindings; undeclared scalar
+    # route fields never qualify for this exemption.
     mutable_state_fields = getattr(type(tool), "registration_mutable_state_fields", ())
     if (type(mutable_state_fields) not in (tuple, frozenset)
             or any(type(name) is not str for name in mutable_state_fields)):
@@ -665,7 +666,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True,
     def binding_for(name, value):
         if name in mutable_state_fields:
             if type(value) is not dict:
-                return type(value)
+                return _MUTABLE_SCALAR_STATE
             return _mutable_state_map_binding(
                 value, wrapper=tool,
                 retain_identity=retain_mutable_state_identity,
@@ -1442,8 +1443,12 @@ class ToolRegistryMixin:
             actions = capture_native_actions(tool)
             contract = (_tool_execution_contract(tool, concrete=True, schema_definition=definition)
                         if on_registered is not None else None)
-            bindings = (_wrapper_bindings(tool, include_execution_state=False)
-                        if on_registered is not None else None)
+            bindings = (
+                _wrapper_bindings(
+                    tool, include_execution_state=False, include_dispatch_values=True,
+                )
+                if on_registered is not None else None
+            )
             prepared.append((name, tool, tool_def, visible, actions, contract, bindings))
         previous = self._explored_features.get(owner)
         if feature is None:

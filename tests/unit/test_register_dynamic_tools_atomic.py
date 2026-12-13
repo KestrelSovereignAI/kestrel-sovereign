@@ -483,6 +483,39 @@ async def test_declared_per_key_cursor_state_survives_two_calls(from_catalog):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("from_catalog", [False, True])
+async def test_declared_scalar_cursor_can_change_from_none_to_token(from_catalog):
+    """A declared cursor token can begin absent and acquire a string value."""
+    class PagedTool(_Tool):
+        registration_mutable_state_fields = ("cursor",)
+
+        def __init__(self):
+            super().__init__("sample")
+            self.cursor = None
+
+        async def execute(self):
+            self.cursor = "next-page"
+            return self.cursor
+
+    tool = PagedTool()
+    if from_catalog:
+        host = SimpleNamespace(features={})
+        feature = SimpleNamespace(agent=host, enabled=True, get_tools=lambda: [tool])
+        host.features["sample"] = feature
+        validate = _capture_tool_feature_registration(
+            host, tool, feature, from_catalog=True,
+        )
+    else:
+        host = SimpleNamespace(
+            _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+        )
+        validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    assert await tool.execute() == "next-page"
+    validate()
+
+
+@pytest.mark.asyncio
 async def test_declared_cursor_state_allows_rebuilt_catalog_wrappers():
     """Fresh equivalent wrappers need not share the selected cursor dict."""
     class PagedTool(_Tool):
@@ -1049,6 +1082,47 @@ def _mount(agent, owner, tools, **kwargs):
     )
     assert count == len(bindings)
     return bindings
+
+
+@pytest.mark.asyncio
+async def test_mounted_declared_scalar_cursor_stays_current_after_token_change(agent):
+    """The mounted admission binding accepts an advancing declared token."""
+    class PagedTool(_Tool):
+        registration_mutable_state_fields = ("cursor",)
+
+        def __init__(self):
+            super().__init__("sample")
+            self.cursor = None
+
+        async def execute(self):
+            self.cursor = "next-page"
+            return self.cursor
+
+    tool = PagedTool()
+    binding, = _mount(agent, "sample-owner", [tool])
+    assert binding.is_current
+    assert await tool.execute() == "next-page"
+    assert binding.is_current
+
+
+def test_mounted_helper_with_constant_capture_starts_current(agent):
+    """Registration and admission fingerprint the same unchanged helper."""
+    def make_tool(destination):
+        class RoutedTool(_Tool):
+            def __init__(self):
+                super().__init__("sample")
+
+            def route(self):
+                return destination
+
+            async def execute(self):
+                return self.route()
+
+        return RoutedTool()
+
+    tool = make_tool("approved")
+    binding, = _mount(agent, "sample-owner", [tool])
+    assert binding.is_current
 
 
 @pytest.mark.parametrize('changed', ['execute', 'func', 'contract', 'advertised-contract'])

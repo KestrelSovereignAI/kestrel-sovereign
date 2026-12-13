@@ -707,6 +707,7 @@ class _ConfigIngressFenceLease:
     active: bool = True
     authorized_task: asyncio.Task[Any] | None = None
     transition_started: bool = False
+    recovery_claimed: bool = False
 
 
 # The generic feature-config endpoint owns this task-local lease only after it
@@ -7476,6 +7477,7 @@ class ProxyFeature(Feature):
         # skip restarting the freshly launched one.
         self._reloading = False
         self._config_ingress_transition_lock = asyncio.Lock()
+        self._config_ingress_lease: _ConfigIngressFenceLease | None = None
         # A config PATCH closes child admission before it queues for the
         # agent's conversation lock.  The exact live turn that owns that lock
         # may still reach an isolated tool after the close; let only that turn
@@ -10924,6 +10926,7 @@ class ProxyFeature(Feature):
                     idle_wake_failed=idle_wake_failed,
                     requires_closed_gate=True,
                 )
+                self._config_ingress_lease = lease
                 token = _active_config_ingress_fence.set(lease)
                 try:
                     yield lease
@@ -10932,6 +10935,7 @@ class ProxyFeature(Feature):
                     raise
                 finally:
                     lease.active = False
+                    self._config_ingress_lease = None
                     _active_config_ingress_fence.reset(token)
                     token = None
             except BaseException as exc:  # noqa: BLE001 - finalizer still owns gate
@@ -10958,7 +10962,7 @@ class ProxyFeature(Feature):
                             gate_closed = True
                             await self._close_traffic_gate_admission()
                             await self._drain_traffic_gate()
-                        if gate_closed:
+                        if gate_closed and not (lease is not None and lease.recovery_claimed):
                             await self._finalize_external_ingress_transition(
                                 external_ingress_quiesce
                             )
@@ -16731,11 +16735,22 @@ class ProxyFeature(Feature):
                         backoff = 1.0
                         continue
                     if self._config_ingress_transition_lock.locked():
-                        # Its finite drain allows nested live-turn tools. A
-                        # health restart would revoke that bypass and wait on
-                        # the same turn, so let the fence finish first.
-                        backoff = 1.0
-                        continue
+                        lease = self._config_ingress_lease
+                        if (lease is None or not lease.active
+                                or lease.authorized_task is not None
+                                or lease.transition_started):
+                            # The drain or actual setter owns the child. Only
+                            # an unclaimed, already-drained lease can yield
+                            # to health recovery without crossing a write.
+                            backoff = 1.0
+                            continue
+                        # The endpoint is waiting for a conversation turn
+                        # that may itself be wedged in this child. Revoke its
+                        # lease and live-turn bypass before stopping the
+                        # child; the endpoint will refuse the stale update.
+                        lease.recovery_claimed = True
+                        lease.active = False
+                        self._config_ingress_live_turn_bypass_active = False
                     # Mark ownership before draining. A supervisor cancellation
                     # while an admitted tool is active must still run the final
                     # gate boundary below instead of leaving callers blocked.

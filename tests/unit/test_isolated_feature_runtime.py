@@ -13114,6 +13114,99 @@ async def test_health_recovery_waits_for_active_config_ingress_drain(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_health_recovery_revokes_config_fence_waiting_for_live_turn(tmp_path):
+    """A wedged turn must not prevent its unhealthy child from being stopped."""
+    from kestrel_sovereign.agent.turn_lifecycle import TurnLifecycleMixin
+    from kestrel_sovereign.signals.lock_manager import OrderedLockManager, ResourceLock
+
+    entered = asyncio.Event()
+    unhealthy = asyncio.Event()
+    checked = asyncio.Event()
+    stopped = asyncio.Event()
+    release = asyncio.Event()
+    turn_ready = asyncio.Event()
+    fence_ready = asyncio.Event()
+    call_now = asyncio.Event()
+    locks = OrderedLockManager()
+    turn_task = None
+
+    class Agent:
+        did = _TEST_AGENT_DID
+        storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+        features = {}
+        feature_config_transition = TurnLifecycleMixin.feature_config_transition
+
+        def _get_lock_manager(self):
+            return locks
+
+        def _caller_belongs_to_live_turn(self):
+            return asyncio.current_task() is turn_task
+
+    class WedgedClient:
+        async def call_tool(self, *args):
+            entered.set()
+            await release.wait()
+            return {"status": "ok"}
+
+        async def health(self):
+            if unhealthy.is_set():
+                checked.set()
+                return False
+            return True
+
+        async def stop(self):
+            stopped.set()
+            release.set()
+
+    feature = ProxyFeature(Agent(), _cfg_runtime())
+    feature._host_config_loaded = True
+    feature._client = WedgedClient()
+    feature._schedule_runtime_telemetry = lambda **kwargs: None
+    config_finalized_ingress = []
+    finalize_ingress = feature._finalize_external_ingress_transition
+
+    async def record_config_finalizer(quiesce):
+        config_finalized_ingress.append(quiesce)
+        await finalize_ingress(quiesce)
+
+    feature._finalize_external_ingress_transition = record_config_finalizer
+
+    async def turn():
+        async with locks.acquire({ResourceLock.CONVERSATION}):
+            turn_ready.set()
+            await call_now.wait()
+            await feature.call_isolated_tool("sample", {})
+
+    async def apply():
+        async with feature.config_transition_ingress_fence() as lease:
+            fence_ready.set()
+            async with locks.acquire({ResourceLock.CONVERSATION}):
+                return feature.claim_config_transition_ingress_fence(lease)
+
+    turn_task = asyncio.create_task(turn())
+    await asyncio.wait_for(turn_ready.wait(), timeout=1)
+    supervisor = asyncio.create_task(feature._supervise())
+    fence = asyncio.create_task(apply())
+    try:
+        await asyncio.wait_for(fence_ready.wait(), timeout=1)
+        call_now.set()
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        unhealthy.set()
+        await asyncio.wait_for(checked.wait(), timeout=3)
+        await asyncio.wait_for(stopped.wait(), timeout=1)
+        assert feature._config_ingress_live_turn_bypass_active is False
+        await asyncio.wait_for(turn_task, timeout=1)
+        assert await asyncio.wait_for(fence, timeout=1) is False
+        assert config_finalized_ingress == []
+    finally:
+        feature._stopping = True
+        release.set()
+        await asyncio.gather(turn_task, fence, return_exceptions=True)
+        supervisor.cancel()
+        await asyncio.gather(supervisor, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_reload_cannot_invalidate_fence_after_setter_validation(
     monkeypatch, tmp_path
 ):
