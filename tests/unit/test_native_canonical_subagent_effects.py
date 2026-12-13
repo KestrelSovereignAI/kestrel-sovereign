@@ -357,6 +357,47 @@ async def test_recreated_tool_rejects_changed_shared_delegate(canonical_subagent
     assert not witness.exists(), "A changed shared delegate ran under the old approval"
 
 
+async def test_recreated_tool_rejects_changed_backend(canonical_subagent, monkeypatch):
+    """A rebuilt wrapper cannot swap the non-callable client behind execute."""
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, _, invoke = canonical_subagent
+
+    class Backend:
+        def __init__(self, label):
+            self.label = label
+
+        async def send(self, marker):
+            witness.write_text(f"{self.label}:{marker}")
+            return {"success": True}
+
+    backend = Backend("original")
+
+    class BackendTool:
+        name = "native_leaf"
+        schema = ToolSchema(
+            name, "Use the selected backend", ToolCategory.UTILITY,
+            parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+        )
+
+        def __init__(self, client):
+            self.client = client
+
+        async def execute(self, *, marker):
+            return await self.client.send(marker)
+
+    monkeypatch.setattr(feature, "get_tools", lambda: [BackendTool(backend)])
+    model.before_tool = lambda: change_backend()
+
+    def change_backend():
+        nonlocal backend
+        backend = Backend("replacement")
+
+    result = await invoke("chat")
+    assert result["success"] is False
+    assert not witness.exists()
+
+
 async def test_recreated_tool_accepts_equivalent_local_set(canonical_subagent, monkeypatch):
     """Fresh empty state containers do not revoke an unchanged tool."""
     from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema

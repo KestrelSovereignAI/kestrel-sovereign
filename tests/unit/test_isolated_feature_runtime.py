@@ -11522,6 +11522,20 @@ def test_isolated_child_env_strips_shadowing_vars(monkeypatch, tmp_path):
     assert env["PATH"].split(os.pathsep)[0] == str(_venv_bin_dir(venv))
 
 
+def test_verified_standalone_launch_excludes_external_pycache(monkeypatch, tmp_path):
+    """An idle catalog revision cannot miss bytecode in an inherited cache."""
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(tmp_path / "external-cache"))
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    feature = ProxyFeature(agent, _idle_test_runtime(), client_factory=FakeIsolatedClient)
+    feature._idle_timeout_seconds = 3600
+
+    env = feature._child_launch_environment(tmp_path / "runtime")
+
+    assert "PYTHONPYCACHEPREFIX" not in env
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+
+
 def test_build_client_passes_stripped_env(monkeypatch, tmp_path):
     """``_build_client`` must hand the stripped env to the client factory."""
     monkeypatch.setenv("PYTHONPATH", "/host/site-packages")
@@ -18636,7 +18650,10 @@ async def test_health_restart_rebinds_constructor_only_callback(monkeypatch, tmp
 
 
 @pytest.mark.asyncio
-async def test_constructor_only_recovery_retries_retired_inventory_failure(monkeypatch, tmp_path):
+@pytest.mark.parametrize("transport_error", [EOFError, BrokenPipeError])
+async def test_constructor_only_recovery_retries_retired_inventory_failure(
+    monkeypatch, tmp_path, transport_error,
+):
     """A failed replacement is retired before a fresh facade is retried."""
     from tests.utils.async_waits import wait_until
 
@@ -18658,7 +18675,7 @@ async def test_constructor_only_recovery_retries_retired_inventory_failure(monke
 
         async def list_tools(self):
             if len(clients) == 2:
-                raise EOFError("replacement inventory was cut off")
+                raise transport_error("replacement inventory was cut off")
             return await super().list_tools()
 
     agent = Mock(did=_TEST_AGENT_DID, features={})
@@ -18674,6 +18691,44 @@ async def test_constructor_only_recovery_retries_retired_inventory_failure(monke
         assert clients[1].stopped
         assert feature._client is clients[2]
         assert not feature._traffic_gate.sealed
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_constructor_only_restart_preserves_other_channel_adapter(monkeypatch, tmp_path):
+    """A health replacement cannot reclaim a channel owned by another adapter."""
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+
+    class ConstructorOnlyChannel(FakeIsolatedClient):
+        on_event = None
+
+        @property
+        def capabilities(self):
+            return {"channel": {"channel_type": "whatsapp", "send_tool": "ping"}}
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+    channel = FakeChannelFeature()
+    agent = Mock(did=_TEST_AGENT_DID, features={"ChannelFeature": channel})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=ConstructorOnlyChannel)
+    try:
+        await feature.initialize()
+        other = SimpleNamespace(channel_type="whatsapp")
+        channel.registry.register(other)
+        unhealthy.set()
+        await wait_until(lambda: feature._health_restart_count == 1,
+                         timeout=15, message="Replacement did not publish")
+        assert channel.registry.get("whatsapp") is other
+        assert feature._channel_adapter is None
     finally:
         await feature.shutdown()
 

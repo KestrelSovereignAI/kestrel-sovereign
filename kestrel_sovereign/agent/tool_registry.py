@@ -325,14 +325,14 @@ def _wrapper_method_fields(
                 value, wrapper_classes, seen,
                 include_execution_state=include_execution_state,
             )
-        elif (not include_execution_state and not callable(value)
-              and not _executable_binding_entries(
-                  _freeze_binding(value, retain_containers=True)
-              )):
-            # A concrete tool can advance a captured cursor between calls.
-            # Its executable delegates still retain identity and nested
-            # callable entries through the enclosing frozen binding.
-            value = _NONEXECUTABLE_CAPTURE
+        elif not include_execution_state and not callable(value):
+            frozen = _freeze_binding(value, retain_containers=True)
+            if (not isinstance(frozen, _BindingReference)
+                    and not _executable_binding_entries(frozen)):
+                # Scalar/container state can advance between calls. An opaque
+                # object is an execution backend until proven otherwise, so
+                # retain its identity even if the object is not callable.
+                value = _NONEXECUTABLE_CAPTURE
         captures.append(value)
     return method.__code__, tuple(captures), method.__defaults__, method.__kwdefaults__
 
@@ -353,6 +353,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True):
             continue
         binding = freeze(value)
         if (include_execution_state or callable(value)
+                or isinstance(binding, _BindingReference)
                 or _executable_binding_entries(binding)):
             bindings[name] = binding
 
@@ -376,6 +377,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True):
                     continue
                 binding = freeze(value)
                 if (include_execution_state or callable(value)
+                        or isinstance(binding, _BindingReference)
                         or _executable_binding_entries(binding)):
                     bindings[depth, name] = binding
             elif isinstance(member, (staticmethod, classmethod)):
@@ -386,6 +388,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True):
             else:
                 binding = method_binding(member, cls, name)
                 if (include_execution_state or callable(member)
+                        or isinstance(binding, _BindingReference)
                         or _executable_binding_entries(binding)):
                     bindings[depth, name] = binding
     return bindings

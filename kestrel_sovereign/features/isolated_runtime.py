@@ -9149,6 +9149,7 @@ class ProxyFeature(Feature):
         config: Optional[Dict[str, Any]] = None,
         *,
         register_channel_bridge: bool = True,
+        preserve_registered_channel: bool = False,
         preserve_tool_handles: bool = False,
         bounded_lifecycle: bool = False,
     ) -> None:
@@ -9205,6 +9206,7 @@ class ProxyFeature(Feature):
             client,
             tools,
             register_channel_bridge=register_channel_bridge,
+            preserve_registered_channel=preserve_registered_channel,
             channel_config=effective_config,
             environment_digest=environment_digest,
         )
@@ -9410,7 +9412,9 @@ class ProxyFeature(Feature):
                 ) from exc
             if is_execution_control_error(exc):
                 raise
-            if bounded_lifecycle and isinstance(exc, (EOFError, _FacadeLifecycleOperationTimedOut)):
+            if bounded_lifecycle and isinstance(
+                exc, (EOFError, OSError, _FacadeLifecycleOperationTimedOut)
+            ):
                 raise
             if isinstance(
                 exc,
@@ -9440,6 +9444,7 @@ class ProxyFeature(Feature):
         tools: List[AgentTool],
         *,
         register_channel_bridge: bool,
+        preserve_registered_channel: bool,
         channel_config: Dict[str, Any],
         environment_digest: bytes,
     ) -> None:
@@ -9462,7 +9467,9 @@ class ProxyFeature(Feature):
         if not self._terminal_lifecycle_latched and not self._stopping:
             self._terminal_cleanup_uncertain = False
         if register_channel_bridge:
-            self._register_channel_bridge(channel_config)
+            self._register_channel_bridge(
+                channel_config, preserve_registered=preserve_registered_channel,
+            )
 
     def _unpublish_client(self, expected_client: Any = None) -> Any:
         """Remove the current child from host-visible proxy state.
@@ -15373,7 +15380,8 @@ class ProxyFeature(Feature):
         )
         if self._idle_timeout_seconds is not None:
             # Keep the measured executable inventory stable across starts.
-            # An existing bytecode file can still be imported and is measured.
+            # An inherited external cache is outside that measured inventory.
+            environment.pop('PYTHONPYCACHEPREFIX', None)
             environment['PYTHONDONTWRITEBYTECODE'] = '1'
         return environment
 
@@ -16624,10 +16632,12 @@ class ProxyFeature(Feature):
                                 while True:
                                     try:
                                         await self._connect_client(
-                                            self._host_config, bounded_lifecycle=True,
+                                            self._host_config,
+                                            bounded_lifecycle=True,
+                                            preserve_registered_channel=True,
                                         )
                                         break
-                                    except EOFError:
+                                    except (EOFError, OSError):
                                         # The bounded startup retired the
                                         # candidate before exposing this
                                         # transport error. Retry with a new
