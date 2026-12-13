@@ -13181,7 +13181,19 @@ async def test_health_recovery_revokes_config_fence_waiting_for_live_turn(tmp_pa
         async with feature.config_transition_ingress_fence() as lease:
             fence_ready.set()
             async with locks.acquire({ResourceLock.CONVERSATION}):
-                return feature.claim_config_transition_ingress_fence(lease)
+                claimed = feature.claim_config_transition_ingress_fence(lease)
+                with pytest.raises(
+                    IsolatedRuntimePreparationError,
+                    match="changed during config ingress transition",
+                ):
+                    await asyncio.wait_for(feature.set_config({}), timeout=0.5)
+                with pytest.raises(
+                    IsolatedRuntimePreparationError,
+                    match="changed during config ingress transition",
+                ):
+                    async with feature.config_transition_ingress_fence():
+                        pass
+                return claimed
 
     turn_task = asyncio.create_task(turn())
     await asyncio.wait_for(turn_ready.wait(), timeout=1)

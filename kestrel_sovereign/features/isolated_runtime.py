@@ -10867,7 +10867,7 @@ class ProxyFeature(Feature):
             ):
                 yield inherited
                 return
-            if inherited.active:
+            if inherited.active or inherited.recovery_claimed:
                 raise IsolatedRuntimeConfigGenerationChanged(
                     "Isolated feature changed during config ingress transition."
                 )
@@ -11091,7 +11091,7 @@ class ProxyFeature(Feature):
                     inherited.client = self._client
                     inherited.child_generation = self._child_generation
                     inherited.transition_started = False
-            if inherited.active:
+            if inherited.active or inherited.recovery_claimed:
                 # Waiting for the lock here would deadlock with the outer task
                 # that owns it. Fail closed; the endpoint returns a retryable
                 # generation conflict after the outer boundary unwinds.
