@@ -326,45 +326,61 @@ _NONEXECUTABLE_CAPTURE = object()
 
 
 def _subscript_mutation_sources(method, *, receiver=None, receiver_captures=frozenset()):
-    """Find unambiguous literal keys written through wrapper-owned maps.
+    """Find literal map writes only when bytecode proves the store's target.
 
-    A write to one map entry does not make every other entry execution state.
-    Unclear or computed targets get no exemption from the binding snapshot.
+    Unknown instructions clear the abstract stack, so an unfamiliar Python
+    opcode can only remove a mutable-state exemption, never grant one.
     """
-    instructions = tuple(dis.get_instructions(method))
     fields, captures = {}, {}
-    start = 0
-    for index, instruction in enumerate(instructions):
-        if instruction.opname != "STORE_SUBSCR":
-            if instruction.opname == "RETURN_VALUE" or "JUMP" in instruction.opname:
-                start = index + 1
+    stack = []
+    for instruction in dis.get_instructions(method):
+        operation = instruction.opname
+        if instruction.is_jump_target:
+            stack.clear()
+        if "JUMP" in operation or operation == "RETURN_VALUE":
+            stack.clear()
             continue
-        candidates = []
-        computed_source = False
-        for position in range(start, index - 1):
-            candidate = instructions[position]
-            key = instructions[position + 1]
-            if (candidate.opname == "LOAD_ATTR"
-                    and position > 0
-                    and ((prior := instructions[position - 1]).opname.startswith("LOAD_FAST")
-                         and prior.argval == receiver
-                         or prior.opname == "LOAD_DEREF"
-                         and prior.argval in receiver_captures)):
-                source = fields, candidate.argval
-            elif candidate.opname == "LOAD_DEREF":
-                if candidate.argval in receiver_captures and key.opname == "LOAD_ATTR":
-                    continue
-                source = captures, candidate.argval
+        if operation in {"RESUME", "COPY_FREE_VARS", "NOP", "NOT_TAKEN"}:
+            continue
+        if operation.startswith("LOAD_FAST"):
+            stack.append(("receiver",) if instruction.argval == receiver else None)
+        elif operation == "LOAD_DEREF":
+            stack.append(("receiver",) if instruction.argval in receiver_captures
+                         else ("capture", instruction.argval))
+        elif operation in {"LOAD_CONST", "LOAD_SMALL_INT"}:
+            stack.append(("literal", instruction.argval))
+        elif operation == "LOAD_ATTR" and stack:
+            source = stack.pop()
+            stack.append(("field", instruction.argval)
+                         if source == ("receiver",) else None)
+        elif operation == "COPY" and len(stack) >= instruction.arg:
+            stack.append(stack[-instruction.arg])
+        elif operation == "DUP_TOP" and stack:
+            stack.append(stack[-1])
+        elif operation == "DUP_TOP_TWO" and len(stack) >= 2:
+            stack.extend(stack[-2:])
+        elif operation == "SWAP" and len(stack) >= instruction.arg:
+            stack[-1], stack[-instruction.arg] = stack[-instruction.arg], stack[-1]
+        elif operation == "ROT_TWO" and len(stack) >= 2:
+            stack[-2], stack[-1] = stack[-1], stack[-2]
+        elif operation == "ROT_THREE" and len(stack) >= 3:
+            stack[-3:] = [stack[-1], stack[-3], stack[-2]]
+        elif (operation == "BINARY_OP" or operation.startswith("BINARY_")
+              or operation.startswith("INPLACE_")) and len(stack) >= 2:
+            stack[-2:] = [None]
+        elif operation == "STORE_SUBSCR":
+            if len(stack) >= 3:
+                target, key = stack[-2:]
+                if (target is not None and key is not None
+                        and key[0] == "literal" and type(key[1]) is str):
+                    targets = fields if target[0] == "field" else captures
+                    if target[0] in {"field", "capture"}:
+                        targets.setdefault(target[1], set()).add(key[1])
+                del stack[-3:]
             else:
-                continue
-            if key.opname == "LOAD_CONST" and type(key.argval) is str:
-                candidates.append((*source, key.argval))
-            else:
-                computed_source = True
-        if len(candidates) == 1 and not computed_source:
-            targets, name, key = candidates[0]
-            targets.setdefault(name, set()).add(key)
-        start = index + 1
+                stack.clear()
+        else:
+            stack.clear()
     return fields, captures
 
 

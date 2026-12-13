@@ -292,6 +292,30 @@ def test_computed_state_write_does_not_exempt_read_destination():
         validate()
 
 
+def test_unrelated_subscript_write_does_not_exempt_dispatch_read():
+    """The literal read key is not the target of a write to a call argument."""
+    def wrapper(state):
+        class OtherTargetTool(_Tool):
+            async def execute(self, output):
+                output["cursor"] = state["destination"]
+                return state["destination"]
+        return OtherTargetTool("sample")
+
+    state = {"destination": "approved"}
+    host = SimpleNamespace(features={})
+    feature = SimpleNamespace(
+        agent=host, enabled=True, get_tools=lambda: [wrapper(state)],
+    )
+    host.features["sample"] = feature
+    validate = _capture_tool_feature_registration(
+        host, feature.get_tools()[0], feature, from_catalog=True,
+    )
+    validate()
+    state["destination"] = "different"
+    with pytest.raises(ResourceConflict, match="Feature catalog tool registration changed"):
+        validate()
+
+
 class _CachingSchema(ToolSchema):
     """A schema that hands back the one dict it caches, as a plugin may."""
 
