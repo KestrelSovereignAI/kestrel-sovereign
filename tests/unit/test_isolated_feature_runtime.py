@@ -18,6 +18,7 @@ import types
 import weakref
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import Context, ContextVar
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from importlib import metadata as importlib_metadata
@@ -19441,6 +19442,206 @@ async def test_replacement_keeps_constructor_and_subscription_inbound_order(
         await wait_until(lambda: len(delivered) == 2, timeout=2,
                          message="Replacement startup messages did not route")
         assert delivered == ["older", "newer"]
+    finally:
+        await feature.shutdown()
+
+
+async def _started_startup_ingress_proxy(monkeypatch, tmp_path, *, agent=None):
+    if agent is None:
+        agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=FakeIsolatedClient)
+    await feature.initialize()
+    return feature
+
+
+@pytest.mark.asyncio
+async def test_startup_invalid_ack_routes_as_legacy_message(monkeypatch, tmp_path):
+    """A bad non-Telegram ACK must not turn a deliverable message into a drop."""
+    from tests.utils.async_waits import wait_until
+
+    feature = await _started_startup_ingress_proxy(monkeypatch, tmp_path)
+    delivered = []
+
+    async def route(message):
+        delivered.append(message["id"])
+
+    feature._route_inbound = route
+    try:
+        await feature._close_traffic_gate()
+        feature._restart_inventory_child_generation = feature._child_generation
+        startup = isolated_runtime._StartupInboundIngress()
+        feature._buffer_startup_event(startup, {
+            "type": "channel.inbound",
+            "payload": {
+                "message": {"id": "message-one", "metadata": {"dedupe_key": "message-one"}},
+                "_host_ingress_ack": {"name": "ack", "payload": {"dedupe_key": "other"}},
+            },
+        })
+        await feature._replay_startup_ingress(
+            startup, feature._client, feature._host_config,
+        )
+        await feature._reopen_traffic_gate()
+        await wait_until(lambda: delivered, timeout=2,
+                         message="Malformed ACK discarded a legacy message")
+        assert delivered == ["message-one"]
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_startup_malformed_telegram_pair_is_not_legacy_ingress(
+    monkeypatch, tmp_path,
+):
+    """A malformed Telegram cursor pair cannot bypass ACK and retry validation."""
+    feature = await _started_startup_ingress_proxy(monkeypatch, tmp_path)
+    delivered = []
+    feature._authoritative_inbound_channel_type = lambda: "telegram"
+
+    async def route(message):
+        delivered.append(message["id"])
+
+    feature._route_inbound = route
+    try:
+        await feature._close_traffic_gate()
+        startup = isolated_runtime._StartupInboundIngress()
+        feature._buffer_startup_event(startup, {
+            "type": "channel.inbound",
+            "payload": {
+                "message": {"id": "message-one", "metadata": {"dedupe_key": "message-one"}},
+                "_host_ingress_ack": {"name": "ack", "payload": {"dedupe_key": "message-one"}},
+            },
+        })
+        await feature._replay_startup_ingress(
+            startup, feature._client, feature._host_config,
+        )
+        await feature._reopen_traffic_gate()
+        assert delivered == []
+        assert not feature._deferred_acknowledged_event_tasks
+        assert not feature._non_cursor_event_ingress_queues
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_deferred_ack_drops_after_same_child_config_change(monkeypatch, tmp_path):
+    """A buffered cursor event cannot route under a later live config."""
+    from tests.utils.async_waits import wait_until
+
+    feature = await _started_startup_ingress_proxy(monkeypatch, tmp_path)
+    delivered = []
+
+    async def route(message, **_kwargs):
+        delivered.append(message["id"])
+        return SimpleNamespace(durably_admitted=True)
+
+    feature._route_validated_inbound = route
+    try:
+        await feature._close_traffic_gate()
+        feature._restart_inventory_child_generation = feature._child_generation
+        event = {
+            "type": "channel.inbound",
+            "payload": {
+                "message": {"id": "message-one", "metadata": {"dedupe_key": "message-one"}},
+                "_host_ingress_ack": {"name": "ack", "payload": {"dedupe_key": "message-one"}},
+            },
+        }
+        feature._defer_current_acknowledged_event(
+            event, feature._client, feature._child_generation,
+        )
+        feature._cache_host_config({"label": "later"})
+        await feature._reopen_traffic_gate()
+        await wait_until(lambda: not feature._deferred_acknowledged_event_tasks,
+                         timeout=2, message="Deferred callback did not settle")
+        assert delivered == []
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_startup_ack_waits_for_its_selected_config(monkeypatch, tmp_path):
+    """A startup cursor callback can route after its selected config is cached."""
+    from tests.utils.async_waits import wait_until
+
+    feature = await _started_startup_ingress_proxy(monkeypatch, tmp_path)
+    delivered = []
+
+    async def route(message, **_kwargs):
+        delivered.append(message["id"])
+        return SimpleNamespace(durably_admitted=False)
+
+    feature._route_validated_inbound = route
+    try:
+        await feature._close_traffic_gate()
+        feature._restart_inventory_child_generation = feature._child_generation
+        selected_config = {"label": "replacement"}
+        feature._restart_inventory_child_config = selected_config
+        startup = isolated_runtime._StartupInboundIngress()
+        feature._buffer_startup_event(startup, {
+            "type": "channel.inbound",
+            "payload": {
+                "message": {"id": "message-one", "metadata": {"dedupe_key": "message-one"}},
+                "_host_ingress_ack": {"name": "ack", "payload": {"dedupe_key": "message-one"}},
+            },
+        })
+        await feature._replay_startup_ingress(
+            startup, feature._client, selected_config,
+        )
+        feature._cache_host_config(selected_config)
+        await feature._reopen_traffic_gate()
+        await wait_until(lambda: delivered, timeout=2,
+                         message="Selected startup callback did not route")
+        assert delivered == ["message-one"]
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_startup_ack_replay_uses_resident_task_context(monkeypatch, tmp_path):
+    """The deferred ingress task must leave a finite config request context."""
+    from tests.utils.async_waits import wait_until
+
+    request_marker = ContextVar("startup_request_marker", default="resident")
+
+    class ResidentAgent(Mock):
+        def _track_runtime_task(self, coro, *, name):
+            return asyncio.create_task(coro, name=name, context=Context())
+
+    feature = await _started_startup_ingress_proxy(
+        monkeypatch, tmp_path,
+        agent=ResidentAgent(did=_TEST_AGENT_DID, features={}),
+    )
+    observed = []
+
+    async def route(_message, **_kwargs):
+        observed.append(request_marker.get())
+        return SimpleNamespace(durably_admitted=False)
+
+    feature._route_validated_inbound = route
+    try:
+        await feature._close_traffic_gate()
+        feature._restart_inventory_child_generation = feature._child_generation
+        startup = isolated_runtime._StartupInboundIngress()
+        feature._buffer_startup_event(startup, {
+            "type": "channel.inbound",
+            "payload": {
+                "message": {"id": "message-one", "metadata": {"dedupe_key": "message-one"}},
+                "_host_ingress_ack": {"name": "ack", "payload": {"dedupe_key": "message-one"}},
+            },
+        })
+        marker = request_marker.set("config-request")
+        try:
+            await feature._replay_startup_ingress(
+                startup, feature._client, feature._host_config,
+            )
+        finally:
+            request_marker.reset(marker)
+        await feature._reopen_traffic_gate()
+        await wait_until(lambda: observed, timeout=2,
+                         message="Deferred startup message did not route")
+        assert observed == ["resident"]
     finally:
         await feature.shutdown()
 

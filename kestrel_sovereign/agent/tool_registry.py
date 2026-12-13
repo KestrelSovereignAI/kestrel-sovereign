@@ -370,6 +370,11 @@ def _subscript_mutation_sources(method, *, receiver=None, receiver_captures=froz
         elif (operation == "BINARY_OP" or operation.startswith("BINARY_")
               or operation.startswith("INPLACE_")) and len(stack) >= 2:
             stack[-2:] = [None]
+        elif operation == "CALL":
+            # A simple assignment evaluates its value before its target.
+            # Keep the opaque return value so a later literal target/key pair
+            # can still be proven; discard any earlier partial target stack.
+            stack[:] = [None]
         elif operation == "STORE_SUBSCR":
             if len(stack) >= 3:
                 target, key = stack[-2:]
@@ -517,16 +522,16 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
         # not part of the registration merely because they are opaque.
         return name in execution_fields and isinstance(binding, _BindingReference)
 
-    def dispatch_value(name, value):
-        # Recreated wrappers must preserve scalar/container targets read by
-        # execute, while the same retained instance may advance its state.
-        return (name in execution_fields
-                and (include_dispatch_values or isinstance(value, Mapping)))
+    def dispatch_value(name):
+        # Every read-only field used by execution is a selected dispatch
+        # input, including scalar destinations on a retained concrete handle.
+        # Direct writes were removed from execution_fields above.
+        return name in execution_fields
 
     def binding_for(name, value):
-        if dispatch_value(name, value) and isinstance(value, Mapping):
+        if dispatch_value(name) and isinstance(value, Mapping):
             return _dispatch_map_binding(value, subscript_fields.get(name, ()))
-        return freeze(value, dispatch=dispatch_value(name, value))
+        return freeze(value, dispatch=dispatch_value(name))
 
     callables = {"execute", "func"}
     bindings = {}
@@ -535,7 +540,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
             continue
         binding = binding_for(name, value)
         if (include_execution_state or callable(value)
-                or dispatch_value(name, value)
+                or dispatch_value(name)
                 or opaque_backend(name, binding)
                 or _executable_binding_entries(binding)):
             bindings[name] = binding
@@ -562,7 +567,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
                     continue
                 binding = binding_for(name, value)
                 if (include_execution_state or callable(value)
-                        or dispatch_value(name, value)
+                        or dispatch_value(name)
                         or opaque_backend(name, binding)
                         or _executable_binding_entries(binding)):
                     bindings[depth, name] = binding
@@ -574,7 +579,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
             else:
                 binding = method_binding(member, cls, name)
                 if (include_execution_state or callable(member)
-                        or dispatch_value(name, member)
+                        or dispatch_value(name)
                         or opaque_backend(name, binding)
                         or _executable_binding_entries(binding)):
                     bindings[depth, name] = binding

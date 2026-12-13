@@ -2754,6 +2754,7 @@ class _DeferredAcknowledgedIngress:
     acknowledgement: _HostIngressRequest
     source_client: Any = field(repr=False)
     source_generation: int
+    config_generation: int
     retry: _HostIngressRequest | None = None
     telegram_terminal_disposition: str | None = None
 
@@ -9343,17 +9344,27 @@ class ProxyFeature(Feature):
                     event, client, self._child_generation,
                     selected_config=effective_config,
                 )
-            elif self._startup_acknowledged_event_candidate(event):
-                if len(self._deferred_acknowledged_event_tasks) >= _MAX_DEFERRED_ACKNOWLEDGED_EVENTS:
-                    raise RuntimeError("isolated replacement startup ingress capacity exceeded")
-                self._defer_current_acknowledged_event(
-                    event, client, self._child_generation,
-                )
             else:
-                await self._enqueue_non_cursor_inbound_event(
-                    event, client, self._child_generation,
-                    hold_for_recovery=True, selected_config=effective_config,
+                acknowledgement, _, malformed_telegram = self._inbound_completion_protocol(
+                    event
                 )
+                if malformed_telegram:
+                    logger.warning(
+                        "Dropping malformed Telegram polling ingress from isolated feature %s",
+                        self.name,
+                    )
+                elif acknowledgement is not None:
+                    if len(self._deferred_acknowledged_event_tasks) >= _MAX_DEFERRED_ACKNOWLEDGED_EVENTS:
+                        raise RuntimeError("isolated replacement startup ingress capacity exceeded")
+                    self._defer_current_acknowledged_event(
+                        event, client, self._child_generation,
+                        selected_config=effective_config,
+                    )
+                else:
+                    await self._enqueue_non_cursor_inbound_event(
+                        event, client, self._child_generation,
+                        hold_for_recovery=True, selected_config=effective_config,
+                    )
 
     def _publish_tool_inventory(self, tools: List[AgentTool]) -> None:
         from kestrel_sovereign.agent.tool_registry import ToolRegistryMixin
@@ -17188,23 +17199,15 @@ class ProxyFeature(Feature):
                 self.name,
             )
             return
-        data = self._inbound_event_data(detached_event)
-        _inbound, acknowledgement = self._split_inbound_event_acknowledgement(data)
-        retry = self._inbound_event_retry_completion(data)
+        acknowledgement, retry, malformed_telegram = self._inbound_completion_protocol(
+            detached_event
+        )
         # Telegram descriptors are an all-or-nothing, host-validated cursor
         # protocol.  A malformed pair must not silently fall through to the
         # legacy notification path (where it could bypass the paired
         # ACK/NACK/fencing checks).  Other channels retain their established
         # compatibility handling.
-        if (
-            self._authoritative_inbound_channel_type() == "telegram"
-            and type(data) is dict
-            and (
-                _EVENT_HOST_INGRESS_ACK_FIELD in data
-                or _EVENT_HOST_INGRESS_RETRY_FIELD in data
-            )
-            and (acknowledgement is None or retry is None)
-        ):
+        if malformed_telegram:
             logger.warning(
                 "Dropping malformed Telegram polling ingress from isolated feature %s",
                 self.name,
@@ -17337,10 +17340,7 @@ class ProxyFeature(Feature):
                         source_client, retry, source_generation=source_generation,
                     )
 
-        tracker = getattr(self.agent, "_track_runtime_task", None)
-        if not callable(getattr(type(self.agent), "_track_runtime_task", None)):
-            tracker = asyncio.create_task
-        task = tracker(
+        task = self._track_resident_ingress_task(
             route(), name=f"isolated-event-ingress-route:{self.name}"
         )
         self._event_ingress_tasks.add(task)
@@ -17404,10 +17404,7 @@ class ProxyFeature(Feature):
                         ),
                         recovery_ready=asyncio.Event() if hold_for_recovery else None,
                     )
-                    tracker = getattr(self.agent, "_track_runtime_task", None)
-                    if not callable(getattr(type(self.agent), "_track_runtime_task", None)):
-                        tracker = asyncio.create_task
-                    task = tracker(
+                    task = self._track_resident_ingress_task(
                         self._route_non_cursor_inbound_events(queue_entry),
                         name=f"isolated-non-cursor-ingress-route:{self.name}",
                     )
@@ -17812,33 +17809,39 @@ class ProxyFeature(Feature):
     ) -> _HostIngressRequest | None:
         """Return a valid acknowledgement descriptor only for inbound events."""
 
-        kind = _meta_get(event, "type") or _meta_get(event, "event") or _meta_get(event, "kind")
-        payload = _meta_get(event, "payload", event)
-        if kind == "feature/event":
-            event_name = _meta_get(payload, "name") or _meta_get(payload, "event")
-            data = _meta_get(payload, "data", payload)
-        else:
-            event_name = kind
-            data = payload
-        if event_name not in {"channel.inbound", "inbound", "message.inbound"}:
+        if not self._is_inbound_event(event):
             return None
-        _, acknowledgement = self._split_inbound_event_acknowledgement(data)
+        acknowledgement, _, _ = self._inbound_completion_protocol(event)
         return acknowledgement
 
-    @staticmethod
-    def _startup_acknowledged_event_candidate(event: Any) -> bool:
-        """Identify an ACK envelope before the detached child's bridge exists."""
+    def _inbound_completion_protocol(
+        self, event: Any,
+    ) -> tuple[_HostIngressRequest | None, _HostIngressRequest | None, bool]:
+        """Classify the same validated completion protocol for live and startup ingress."""
 
-        kind = _meta_get(event, "type") or _meta_get(event, "event") or _meta_get(event, "kind")
-        payload = _meta_get(event, "payload", event)
-        if kind == "feature/event":
-            event_name = _meta_get(payload, "name") or _meta_get(payload, "event")
-            payload = _meta_get(payload, "data", payload)
-        else:
-            event_name = kind
-        return (event_name in {"channel.inbound", "inbound", "message.inbound"}
-                and type(payload) is dict
-                and _EVENT_HOST_INGRESS_ACK_FIELD in payload)
+        data = self._inbound_event_data(event)
+        _, acknowledgement = self._split_inbound_event_acknowledgement(data)
+        retry = self._inbound_event_retry_completion(data)
+        malformed_telegram = (
+            self._authoritative_inbound_channel_type() == "telegram"
+            and type(data) is dict
+            and (
+                _EVENT_HOST_INGRESS_ACK_FIELD in data
+                or _EVENT_HOST_INGRESS_RETRY_FIELD in data
+            )
+            and (acknowledgement is None or retry is None)
+        )
+        return acknowledgement, retry, malformed_telegram
+
+    def _track_resident_ingress_task(
+        self, coroutine: Awaitable[None], *, name: str,
+    ) -> asyncio.Task[None]:
+        """Transfer detached ingress from a finite request to the resident owner."""
+
+        tracker = getattr(self.agent, "_track_runtime_task", None)
+        if not callable(getattr(type(self.agent), "_track_runtime_task", None)):
+            tracker = asyncio.create_task
+        return tracker(coroutine, name=name)
 
     async def _retire_held_ingress_before_restart(self) -> None:
         """Retire old gate waiters after drain, before starting another child."""
@@ -17913,12 +17916,8 @@ class ProxyFeature(Feature):
         except (ProtocolError, TypeError, ValueError):
             logger.warning("Dropping malformed pairing update from isolated feature %s", self.name)
             return
-        if selected_config is None:
-            selected_config = self._restart_inventory_child_config
-        if selected_config is None:
-            selected_config = self._host_config
-        config_generation = self._host_config_generation + int(
-            not self._same_host_config(selected_config, self._host_config)
+        config_generation = self._selected_ingress_config_generation(
+            source_generation, selected_config,
         )
         self._pending_recovery_pairing_event = (
             detached_event, source_client, source_generation, config_generation,
@@ -17941,7 +17940,7 @@ class ProxyFeature(Feature):
                     raise
                 logger.warning("Deferred pairing update from isolated feature %s failed", self.name)
 
-        task = asyncio.create_task(
+        task = self._track_resident_ingress_task(
             deliver_after_reopen(), name=f"isolated-deferred-pairing:{self.name}",
         )
         self._deferred_pairing_event_task = task
@@ -17953,8 +17952,24 @@ class ProxyFeature(Feature):
 
         task.add_done_callback(consume)
 
+    def _selected_ingress_config_generation(
+        self, source_generation: int,
+        selected_config: Mapping[str, Any] | None,
+    ) -> int:
+        """Pin a buffered callback to its selected config, including A → B → A."""
+
+        if (selected_config is None
+                and self._restart_inventory_child_generation == source_generation):
+            selected_config = self._restart_inventory_child_config
+        if selected_config is None:
+            selected_config = self._host_config
+        return self._host_config_generation + int(
+            not self._same_host_config(selected_config, self._host_config)
+        )
+
     def _defer_current_acknowledged_event(
         self, event: Any, source_client: Any, source_generation: int,
+        *, selected_config: Mapping[str, Any] | None = None,
     ) -> None:
         """Hold one new-child polling event until a finite gate reopens."""
 
@@ -17986,6 +18001,9 @@ class ProxyFeature(Feature):
             acknowledgement=acknowledgement,
             source_client=source_client,
             source_generation=source_generation,
+            config_generation=self._selected_ingress_config_generation(
+                source_generation, selected_config,
+            ),
             retry=retry,
             telegram_terminal_disposition=self._telegram_terminal_disposition(
                 payload,
@@ -18011,7 +18029,8 @@ class ProxyFeature(Feature):
                     # first gate reopens. Its event must remain unacknowledged
                     # so the producer restarts from the same durable cursor.
                     if (deferred.source_client is not self._client
-                            or deferred.source_generation != self._child_generation):
+                            or deferred.source_generation != self._child_generation
+                            or deferred.config_generation != self._host_config_generation):
                         return
                     admission = await self._route_validated_inbound(
                         deferred.message,
@@ -18060,7 +18079,7 @@ class ProxyFeature(Feature):
                         source_generation=deferred.source_generation,
                     )
 
-        task = asyncio.create_task(
+        task = self._track_resident_ingress_task(
             deliver_after_reopen(),
             name=f"isolated-deferred-ingress:{self.name}",
         )

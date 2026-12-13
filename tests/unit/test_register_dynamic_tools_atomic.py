@@ -186,6 +186,27 @@ def test_concrete_closure_dispatch_change_revokes_selection():
         validate()
 
 
+def test_concrete_scalar_dispatch_change_revokes_selection():
+    """A retained handle pins a read-only scalar routing field."""
+    class RouteTool(_Tool):
+        def __init__(self):
+            super().__init__("sample")
+            self.destination = "approved"
+
+        async def execute(self):
+            return self.destination
+
+    tool = RouteTool()
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    tool.destination = "different"
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        validate()
+
+
 def test_instance_assigned_execute_pins_its_wrapper_dispatch_map():
     """A closure over its own tool must retain the fields that execution reads."""
     tool = _Tool("sample")
@@ -241,6 +262,30 @@ def test_instance_cursor_assignment_can_advance():
             next_cursor = cursor + 1
             self.state["cursor"] = next_cursor
             return cursor
+
+    tool = PagedTool()
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    tool.state["cursor"] = 1
+    validate()
+
+
+def test_instance_cursor_assignment_from_helper_can_advance():
+    """A helper result is still assigned to the wrapper's cursor key."""
+    def next_cursor():
+        return 1
+
+    class PagedTool(_Tool):
+        def __init__(self):
+            super().__init__("sample")
+            self.state = {"cursor": 0}
+
+        async def execute(self):
+            self.state["cursor"] = next_cursor()
+            return self.state["cursor"]
 
     tool = PagedTool()
     host = SimpleNamespace(
