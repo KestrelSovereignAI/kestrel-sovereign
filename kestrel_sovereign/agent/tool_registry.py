@@ -428,19 +428,37 @@ def _dispatch_map_binding(value, mutable_keys):
     """Pin map dispatch values while allowing only known state keys to advance."""
     entries = tuple((key, _freeze_binding(item)) for key, item in value.items())
     if all(type(key) is str for key, _ in entries):
-        selected = {key: item for key, item in entries if key not in mutable_keys}
+        selected = tuple((key, item) for key, item in entries
+                         if key not in mutable_keys)
         full = dict, dict(entries)
     else:
-        selected = _SetBinding(tuple(
+        selected = tuple(
             (_freeze_binding(key), item)
             for key, item in entries if key not in mutable_keys
-        ))
+        )
         full = _SetBinding(tuple(
             (_freeze_binding(key), item) for key, item in entries
         ))
     identity = _BindingReference(value) if type(value) is not dict else None
     delegates = _executable_binding_entries(full) if mutable_keys else {}
     return type(value), identity, selected, delegates
+
+
+def _mutable_state_map_binding(value, *, wrapper):
+    """Keep cursor values mutable while pinning the map and its delegates."""
+
+    delegates = []
+    for key, item in value.items():
+        if callable(item):
+            delegates.append((
+                _freeze_binding(key),
+                _freeze_binding(item, retain_containers=True, wrapper=wrapper),
+            ))
+        elif type(item) not in (str, bytes, bool, int, float, type(None)):
+            raise TypeError(
+                "registration mutable state values must be scalar cursors or callable delegates"
+            )
+    return _BindingReference(value), _SetBinding(tuple(delegates))
 
 
 def _dispatch_list_binding(value):
@@ -668,6 +686,8 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
                          and list_field_uses.get(name) == (True, True)))
 
     def binding_for(name, value):
+        if name in mutable_state_fields:
+            return _mutable_state_map_binding(value, wrapper=tool)
         if dispatch_value(name, value) and isinstance(value, Mapping):
             return _dispatch_map_binding(value, subscript_fields.get(name, ()))
         if dispatch_value(name, value) and type(value) is list:
@@ -680,7 +700,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
         if name in callables:
             continue
         binding = binding_for(name, value)
-        if (include_execution_state or callable(value)
+        if (include_execution_state or name in mutable_state_fields or callable(value)
                 or dispatch_value(name, value)
                 or opaque_backend(name, binding)
                 or _executable_binding_entries(binding)):

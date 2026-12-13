@@ -17416,6 +17416,10 @@ class ProxyFeature(Feature):
 
         if source_generation is None:
             source_generation = self._child_generation
+        selected_for_recovery = (
+            selected_config is not None
+            or self._restart_inventory_child_generation == source_generation
+        )
         source_config = self._ingress_config_for_generation(
             source_generation, selected_config,
         )
@@ -17482,7 +17486,7 @@ class ProxyFeature(Feature):
                     # child but must not reinterpret old ingress under new
                     # permissions or routing.
                     queue_entry.events.put_nowait((
-                        detached_event, source_config, selected_config is not None,
+                        detached_event, source_config, selected_for_recovery,
                     ))
                     return
                 except asyncio.QueueFull:

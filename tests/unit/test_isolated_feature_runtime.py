@@ -19518,6 +19518,37 @@ async def _started_startup_ingress_proxy(monkeypatch, tmp_path, *, agent=None):
 
 
 @pytest.mark.asyncio
+async def test_recovery_legacy_event_queued_before_reopen_keeps_config(
+    monkeypatch, tmp_path,
+):
+    """A replacement callback just before reopen retains recovery provenance."""
+    from tests.utils.async_waits import wait_until
+
+    feature = await _started_startup_ingress_proxy(monkeypatch, tmp_path)
+    delivered = []
+
+    async def route(message):
+        delivered.append(message["id"])
+        return SimpleNamespace(durably_admitted=True)
+
+    feature._route_inbound = route
+    try:
+        await feature._close_traffic_gate()
+        await feature._replace_client()
+        assert feature._traffic_gate.closed
+        await feature._client.event_handler({
+            "type": "channel.inbound", "payload": {"id": "before-reopen"},
+        })
+        await feature._reopen_traffic_gate()
+        await wait_until(
+            lambda: delivered == ["before-reopen"], timeout=2,
+            message="Replacement ingress was lost before reopen",
+        )
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_startup_legacy_backlog_does_not_abort_child(monkeypatch, tmp_path):
     """A small constructor backlog survives inventory publication in order."""
     from tests.utils.async_waits import wait_until

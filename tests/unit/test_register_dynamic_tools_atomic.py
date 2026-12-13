@@ -168,6 +168,32 @@ def test_concrete_instance_dispatch_change_revokes_selection(map_type):
         validate()
 
 
+@pytest.mark.parametrize("tuple_keys", [False, True])
+def test_dispatch_map_reorder_revokes_selected_route(tuple_keys):
+    """Iteration order is a selected input when it picks a backend."""
+    first = ("first",) if tuple_keys else "first"
+    second = ("second",) if tuple_keys else "second"
+
+    class OrderedTool(_Tool):
+        def __init__(self):
+            super().__init__("sample")
+            self.backends = {first: object(), second: object()}
+
+        async def execute(self):
+            return next(iter(self.backends.values()))
+
+    tool = OrderedTool()
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    old = tool.backends.pop(first)
+    tool.backends[first] = old
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        validate()
+
+
 def test_concrete_closure_dispatch_change_revokes_selection():
     """A retained handle must also pin a read-only closure map."""
     options = {"destination": "approved"}
@@ -387,17 +413,20 @@ async def test_declared_per_key_cursor_state_survives_two_calls(from_catalog):
     validate()
 
 
-def test_declared_cursor_state_still_pins_callable_delegates():
+@pytest.mark.parametrize("tuple_key", [False, True])
+def test_declared_cursor_state_still_pins_callable_delegates(tuple_key):
     """A mutable state declaration cannot replace an executable delegate."""
+    key = ("next",) if tuple_key else "next"
+
     class RoutedTool(_Tool):
         registration_mutable_state_fields = ("cursors",)
 
         def __init__(self):
             super().__init__("sample")
-            self.cursors = {"next": lambda: "first"}
+            self.cursors = {key: lambda: "first"}
 
         async def execute(self):
-            return self.cursors["next"]()
+            return self.cursors[key]()
 
     tool = RoutedTool()
     host = SimpleNamespace(
@@ -405,7 +434,7 @@ def test_declared_cursor_state_still_pins_callable_delegates():
     )
     validate = _capture_tool_feature_registration(host, tool)
     validate()
-    tool.cursors["next"] = lambda: "different"
+    tool.cursors[key] = lambda: "different"
     with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
         validate()
 
@@ -426,6 +455,25 @@ def test_mutable_state_declaration_cannot_exempt_scalar_backend():
         _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
     )
     with pytest.raises(TypeError, match="instance dictionaries"):
+        _capture_tool_feature_registration(host, tool)
+
+
+def test_mutable_state_declaration_rejects_opaque_backend_in_map():
+    class RoutedTool(_Tool):
+        registration_mutable_state_fields = ("cursors",)
+
+        def __init__(self):
+            super().__init__("sample")
+            self.cursors = {("next",): object()}
+
+        async def execute(self):
+            return self.cursors[("next",)]
+
+    tool = RoutedTool()
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    with pytest.raises(TypeError, match="scalar cursors or callable delegates"):
         _capture_tool_feature_registration(host, tool)
 
 
