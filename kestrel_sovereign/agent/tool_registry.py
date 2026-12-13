@@ -329,13 +329,23 @@ _EMPTY_CLOSURE_CELL = object()
 _NONEXECUTABLE_CAPTURE = object()
 
 
+def _loaded_local_names(instruction):
+    """Decode ordinary and fused local loads in supported Python bytecode."""
+
+    if not instruction.opname.startswith("LOAD_FAST"):
+        return ()
+    return (instruction.argval if type(instruction.argval) is tuple
+            else (instruction.argval,))
+
+
 def _subscript_mutation_sources(method, *, receiver=None, receiver_captures=frozenset()):
-    """Find literal map writes only when bytecode proves the store's target.
+    """Find map writes and receiver fields only when bytecode proves targets.
 
     Unknown instructions clear the abstract stack, so an unfamiliar Python
     opcode can only remove a mutable-state exemption, never grant one.
     """
     fields, captures = {}, {}
+    read_fields, written_fields = set(), set()
     stack = []
     for instruction in dis.get_instructions(method):
         operation = instruction.opname
@@ -347,16 +357,17 @@ def _subscript_mutation_sources(method, *, receiver=None, receiver_captures=froz
         if operation in {"RESUME", "COPY_FREE_VARS", "NOP", "NOT_TAKEN"}:
             continue
         if operation.startswith("LOAD_FAST"):
-            names = (instruction.argval if type(instruction.argval) is tuple
-                     else (instruction.argval,))
+            names = _loaded_local_names(instruction)
             stack.extend(("receiver",) if name == receiver else None for name in names)
         elif operation == "LOAD_DEREF":
             stack.append(("receiver",) if instruction.argval in receiver_captures
                          else ("capture", instruction.argval))
         elif operation in {"LOAD_CONST", "LOAD_SMALL_INT"}:
             stack.append(("literal", instruction.argval))
-        elif operation == "LOAD_ATTR" and stack:
+        elif operation in {"LOAD_ATTR", "LOAD_METHOD"} and stack:
             source = stack.pop()
+            if source == ("receiver",):
+                read_fields.add(instruction.argval)
             stack.append(("field", instruction.argval)
                          if source == ("receiver",) else None)
         elif operation == "COPY" and len(stack) >= instruction.arg:
@@ -390,9 +401,21 @@ def _subscript_mutation_sources(method, *, receiver=None, receiver_captures=froz
                 del stack[-3:]
             else:
                 stack.clear()
+        elif operation == "STORE_ATTR":
+            if len(stack) >= 2 and stack[-1] == ("receiver",):
+                written_fields.add(instruction.argval)
+            if len(stack) >= 2:
+                del stack[-2:]
+            else:
+                stack.clear()
+        elif operation == "DELETE_ATTR":
+            if stack and stack[-1] == ("receiver",):
+                written_fields.add(instruction.argval)
+            if stack:
+                stack.pop()
         else:
             stack.clear()
-    return fields, captures
+    return fields, captures, read_fields, written_fields
 
 
 def _dispatch_map_binding(value, mutable_keys):
@@ -442,8 +465,8 @@ def _append_only_list_uses(method, *, receiver=None, receiver_captures=frozenset
             source = ("capture", instruction.argval)
         elif instruction.opname == "LOAD_ATTR" and index:
             preceding = instructions[index - 1]
-            if ((preceding.opname.startswith("LOAD_FAST")
-                 and preceding.argval == receiver)
+            if ((_loaded_local_names(preceding)
+                 and _loaded_local_names(preceding)[-1] == receiver)
                     or (preceding.opname == "LOAD_DEREF"
                         and preceding.argval in receiver_captures)):
                 source = ("field", instruction.argval)
@@ -561,7 +584,6 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
                             receiver_captures.add(capture_name)
                     except ValueError:
                         continue
-                instructions = tuple(dis.get_instructions(method))
                 for source, (appended, safe) in _append_only_list_uses(
                     method, receiver=receiver,
                     receiver_captures=receiver_captures,
@@ -574,23 +596,14 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
                     list_field_uses[source[1]] = (
                         prior_appended or appended, prior_safe and safe,
                     )
-                for field, keys in _subscript_mutation_sources(
+                subscript_sources, _, read_attrs, written_attrs = _subscript_mutation_sources(
                     method, receiver=receiver,
                     receiver_captures=receiver_captures,
-                )[0].items():
+                )
+                for field, keys in subscript_sources.items():
                     subscript_fields.setdefault(field, set()).update(keys)
-                previous = None
-                for instruction in instructions:
-                    if (previous is not None
-                            and (previous.opname.startswith("LOAD_FAST")
-                                 and previous.argval == receiver
-                                 or previous.opname == "LOAD_DEREF"
-                                 and previous.argval in receiver_captures)):
-                        if instruction.opname in ("LOAD_ATTR", "LOAD_METHOD"):
-                            execution_fields.add(instruction.argval)
-                        elif instruction.opname == "STORE_ATTR":
-                            written_fields.add(instruction.argval)
-                    previous = instruction
+                execution_fields.update(read_attrs)
+                written_fields.update(written_attrs)
                 method = getattr(method, "__wrapped__", None)
     execution_fields.difference_update(written_fields)
 

@@ -227,6 +227,55 @@ def test_concrete_read_only_scalar_closure_change_revokes_selection():
         validate()
 
 
+def test_concrete_fused_local_load_pins_route():
+    """Python 3.14 may load a call argument and self in one opcode."""
+    def send(value, destination):
+        return value, destination
+
+    class RouteTool(_Tool):
+        def __init__(self):
+            super().__init__("sample")
+            self.destination = "approved"
+
+        async def execute(self, value):
+            return send(value, self.destination)
+
+    tool = RouteTool()
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    tool.destination = "different"
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        validate()
+
+
+def test_concrete_augmented_cursor_advances_without_exempting_route():
+    """An in-place attribute write is state; a separate route stays pinned."""
+    class PagedTool(_Tool):
+        def __init__(self):
+            super().__init__("sample")
+            self.cursor = 0
+            self.destination = "approved"
+
+        async def execute(self):
+            self.cursor += 1
+            return self.cursor, self.destination
+
+    tool = PagedTool()
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    tool.cursor = 1
+    validate()
+    tool.destination = "different"
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        validate()
+
+
 def test_instance_assigned_execute_pins_its_wrapper_dispatch_map():
     """A closure over its own tool must retain the fields that execution reads."""
     tool = _Tool("sample")
