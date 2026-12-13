@@ -328,7 +328,7 @@ A retained tool binding pins the selected method, callable delegates, schema, an
 registration_mutable_state_fields = ("cursors",)
 ```
 
-The field must be an instance `dict` holding scalar cursor values or callable delegates. Keep destinations, permissions, and other dispatch inputs in separate fields so their changes still expire the binding. Core pins the cursor dictionary's identity and any callable entries while allowing its scalar values to advance across calls. An undeclared `dict.update()` is treated as a possible dispatch change: its argument could name a destination or permission key, so Core cannot safely infer that it wrote only cursor state.
+The field must be an instance `dict` holding scalar cursor values or callable delegates, or a scalar cursor field such as an `int`. Keep destinations, permissions, and other dispatch inputs in separate fields so their changes still expire the binding. Core pins the selected wrapper's cursor dictionary identity and callable entries while allowing its scalar values to advance. Catalogs that rebuild equivalent wrappers may use distinct declared cursor dictionaries; a closure-only cursor dictionary must be moved to a declared instance field. Undeclared field and dictionary writes, including `dict.update()`, are treated as possible dispatch changes: they may also change a destination or permission value.
 
 ### Guardrail allowlist drift (#2929)
 

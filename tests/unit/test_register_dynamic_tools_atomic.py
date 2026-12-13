@@ -75,6 +75,71 @@ def test_in_place_keyword_default_change_revokes_selected_tool():
         validate()
 
 
+def test_literal_map_write_does_not_exempt_dispatch_destination():
+    """Writing a fixed key does not prove its value is only cursor state."""
+    class RoutedTool(_Tool):
+        def __init__(self):
+            super().__init__("sample")
+            self.options = {"destination": "approved"}
+
+        async def execute(self):
+            destination = self.options["destination"]
+            self.options["destination"] = destination
+            return destination
+
+    tool = RoutedTool()
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    tool.options["destination"] = "different"
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        validate()
+
+
+def test_scalar_write_does_not_exempt_dispatch_destination():
+    """Reassigning a selected scalar does not make it cursor state."""
+    class RoutedTool(_Tool):
+        def __init__(self):
+            super().__init__("sample")
+            self.destination = "approved"
+
+        async def execute(self):
+            destination = self.destination
+            self.destination = destination
+            return destination
+
+    tool = RoutedTool()
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    tool.destination = "different"
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        validate()
+
+
+def test_concrete_tool_pins_captured_list_destinations():
+    """An in-place captured route change expires its concrete selection."""
+    destinations = ["approved"]
+
+    class RoutedTool(_Tool):
+        async def execute(self):
+            return destinations[0]
+
+    tool = RoutedTool("sample")
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    destinations[0] = "different"
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        validate()
+
+
 def test_rebuilt_catalog_shared_dispatch_change_revokes_selection():
     """A shared options dictionary is a selected dispatch input."""
     def wrapper(options):
@@ -278,8 +343,10 @@ def test_concrete_fused_local_load_pins_route():
 
 
 def test_concrete_augmented_cursor_advances_without_exempting_route():
-    """An in-place attribute write is state; a separate route stays pinned."""
+    """A declared scalar cursor advances while a separate route stays pinned."""
     class PagedTool(_Tool):
+        registration_mutable_state_fields = ("cursor",)
+
         def __init__(self):
             super().__init__("sample")
             self.cursor = 0
@@ -354,8 +421,10 @@ def test_concrete_nested_helper_backend_change_revokes_selection():
 
 
 def test_concrete_helper_cursor_can_advance():
-    """Inspecting a helper still exempts its own proven cursor write."""
+    """A helper can advance a declared scalar cursor."""
     class HelperTool(_Tool):
+        registration_mutable_state_fields = ("cursor",)
+
         def __init__(self):
             super().__init__("sample")
             self.cursor = 0
@@ -411,6 +480,38 @@ async def test_declared_per_key_cursor_state_survives_two_calls(from_catalog):
     validate()
     assert await tool.execute(collection="inbox") == 2
     validate()
+
+
+@pytest.mark.asyncio
+async def test_declared_cursor_state_allows_rebuilt_catalog_wrappers():
+    """Fresh equivalent wrappers need not share the selected cursor dict."""
+    class PagedTool(_Tool):
+        registration_mutable_state_fields = ("cursors",)
+
+        def __init__(self):
+            super().__init__("sample")
+            self.cursors = {}
+
+        async def execute(self, *, collection):
+            page = self.cursors.get(collection, 0) + 1
+            self.cursors[collection] = page
+            return page
+
+    host = SimpleNamespace(features={})
+    feature = SimpleNamespace(
+        agent=host, enabled=True, get_tools=lambda: [PagedTool()],
+    )
+    host.features["sample"] = feature
+    selected = feature.get_tools()[0]
+    validate = _capture_tool_feature_registration(
+        host, selected, feature, from_catalog=True,
+    )
+    validate()
+    assert await selected.execute(collection="inbox") == 1
+    validate()
+    selected.cursors = {}
+    with pytest.raises(ResourceConflict, match="Feature catalog tool registration changed"):
+        validate()
 
 
 @pytest.mark.asyncio
@@ -552,8 +653,8 @@ def test_instance_assigned_execute_pins_its_wrapper_dispatch_map():
         validate()
 
 
-def test_rebuilt_shared_cursor_state_can_advance():
-    """A wrapper-owned mutable cursor remains permitted execution state."""
+def test_undeclared_rebuilt_shared_cursor_change_is_refused():
+    """A closure map needs an explicit owned field before it can change."""
     def wrapper(state):
         class CursorTool(_Tool):
             async def execute(self):
@@ -573,12 +674,15 @@ def test_rebuilt_shared_cursor_state_can_advance():
     )
     validate()
     state["cursor"] = 1
-    validate()
+    with pytest.raises(ResourceConflict, match="Feature catalog tool registration changed"):
+        validate()
 
 
 def test_instance_cursor_assignment_can_advance():
-    """A Python 3.14 fused load still identifies the actual cursor write."""
+    """A declared map permits a Python 3.14 fused cursor write."""
     class PagedTool(_Tool):
+        registration_mutable_state_fields = ("state",)
+
         def __init__(self):
             super().__init__("sample")
             self.state = {"cursor": 0}
@@ -600,11 +704,13 @@ def test_instance_cursor_assignment_can_advance():
 
 
 def test_instance_cursor_assignment_from_helper_can_advance():
-    """A helper result is still assigned to the wrapper's cursor key."""
+    """A declared cursor map can receive a helper result."""
     def next_cursor():
         return 1
 
     class PagedTool(_Tool):
+        registration_mutable_state_fields = ("state",)
+
         def __init__(self):
             super().__init__("sample")
             self.state = {"cursor": 0}
@@ -767,26 +873,29 @@ def test_concrete_tool_pins_list_route_even_if_it_appends():
 @pytest.mark.parametrize("storage", ["closure", "instance"])
 def test_mutable_cursor_does_not_exempt_shared_dispatch_value(storage):
     """A writable cursor cannot let a later destination change pass admission."""
-    def wrapper(state):
+    def wrapper(cursors, routing):
         class MixedStateTool(_Tool):
+            registration_mutable_state_fields = ("cursors",)
+
             def __init__(self):
                 super().__init__("sample")
+                self.cursors = cursors
                 if storage == "instance":
-                    self.state = state
+                    self.destination = routing["destination"]
 
             async def execute(self):
+                self.cursors["cursor"] += 1
                 if storage == "instance":
-                    self.state["cursor"] += 1
-                    return self.state["destination"]
-                state["cursor"] += 1
-                return state["destination"]
+                    return self.destination
+                return routing["destination"]
 
         return MixedStateTool()
 
-    state = {"cursor": 0, "destination": "approved"}
+    cursors = {"cursor": 0}
+    routing = {"destination": "approved"}
     host = SimpleNamespace(features={})
     feature = SimpleNamespace(
-        agent=host, enabled=True, get_tools=lambda: [wrapper(state)],
+        agent=host, enabled=True, get_tools=lambda: [wrapper(cursors, routing)],
     )
     host.features["sample"] = feature
     selected = feature.get_tools()[0]
@@ -794,9 +903,9 @@ def test_mutable_cursor_does_not_exempt_shared_dispatch_value(storage):
         host, selected, feature, from_catalog=True,
     )
     validate()
-    state["cursor"] = 1
+    cursors["cursor"] = 1
     validate()
-    state["destination"] = "different"
+    routing["destination"] = "different"
     with pytest.raises(ResourceConflict, match="Feature catalog tool registration changed"):
         validate()
 

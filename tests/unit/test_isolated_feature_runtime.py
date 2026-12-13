@@ -14318,8 +14318,9 @@ async def test_fenced_transition_failure_replaces_with_next_config(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stop_error", [OSError, asyncio.CancelledError])
 async def test_rejected_candidate_stop_failure_seals_config_rollback(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, stop_error,
 ):
     """A failed candidate stop cannot overlap a restored-config child."""
     from kestrel_sovereign.a2a.task_manager import TaskProviderRouteConflict
@@ -14350,7 +14351,7 @@ async def test_rejected_candidate_stop_failure_seals_config_rollback(
 
         async def stop(self):
             if self.fail_stop:
-                raise OSError("candidate stop did not settle")
+                raise stop_error("candidate stop did not settle")
             await super().stop()
 
     agent = RouteOwner()

@@ -123,7 +123,9 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
     if tool is not None and (direct_selected or not from_catalog) and mounted_contract is None:
         mounted_contract = _tool_execution_contract(tool, concrete=True)
     if mounted_bindings is None and tool is not None and mounted_contract is not None:
-        mounted_bindings = _wrapper_bindings(tool, include_execution_state=False)
+        mounted_bindings = _wrapper_bindings(
+            tool, include_execution_state=False, include_dispatch_values=True,
+        )
     require_catalog = (_capture_feature_catalog_tool(
         host, feature, tool, catalog_snapshots, catalog_resolver, confirm_catalog_selection)
         if from_catalog else None)
@@ -139,7 +141,9 @@ def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=No
             raise ResourceConflict("Original direct tool registration changed")
         if mounted_contract is not None and (
             _tool_execution_contract(tool, concrete=True) != mounted_contract
-            or _wrapper_bindings(tool, include_execution_state=False) != mounted_bindings
+            or _wrapper_bindings(
+                tool, include_execution_state=False, include_dispatch_values=True,
+            ) != mounted_bindings
         ):
             if direct_selected:
                 raise ResourceConflict("Original direct tool registration changed")
@@ -166,10 +170,10 @@ def _tool_implementation(tool, *, concrete):
     declared = getattr(tool, "func", None)
     return (
         _callable_binding(getattr(tool, "execute", None), tool, stable=concrete,
-                          include_dispatch_values=not concrete,
+                          include_dispatch_values=True,
                           include_scalar_captures=concrete),
         (_callable_binding(declared, tool, stable=concrete,
-                           include_dispatch_values=not concrete,
+                           include_dispatch_values=True,
                            include_scalar_captures=concrete)
          if declared is not None else None),
     )
@@ -344,14 +348,9 @@ def _bytecode_instructions(code):
     return tuple(dis.get_instructions(code))
 
 
-def _subscript_mutation_sources(method, *, receiver=None, receiver_captures=frozenset()):
-    """Find map writes and receiver fields only when bytecode proves targets.
-
-    Unknown instructions clear the abstract stack, so an unfamiliar Python
-    opcode can only remove a mutable-state exemption, never grant one.
-    """
-    fields, captures = {}, {}
-    read_fields, written_fields = set(), set()
+def _receiver_field_reads(method, *, receiver=None, receiver_captures=frozenset()):
+    """Find receiver field reads through supported Python bytecode forms."""
+    read_fields = set()
     stack = []
     for instruction in _bytecode_instructions(method.__code__):
         operation = instruction.opname
@@ -398,53 +397,36 @@ def _subscript_mutation_sources(method, *, receiver=None, receiver_captures=froz
             stack[:] = [None]
         elif operation == "STORE_SUBSCR":
             if len(stack) >= 3:
-                target, key = stack[-2:]
-                if (target is not None and key is not None
-                        and key[0] == "literal" and type(key[1]) is str):
-                    targets = fields if target[0] == "field" else captures
-                    if target[0] in {"field", "capture"}:
-                        targets.setdefault(target[1], set()).add(key[1])
                 del stack[-3:]
             else:
                 stack.clear()
         elif operation == "STORE_ATTR":
-            if len(stack) >= 2 and stack[-1] == ("receiver",):
-                written_fields.add(instruction.argval)
             if len(stack) >= 2:
                 del stack[-2:]
             else:
                 stack.clear()
         elif operation == "DELETE_ATTR":
-            if stack and stack[-1] == ("receiver",):
-                written_fields.add(instruction.argval)
             if stack:
                 stack.pop()
         else:
             stack.clear()
-    return fields, captures, read_fields, written_fields
+    return read_fields
 
 
-def _dispatch_map_binding(value, mutable_keys):
-    """Pin map dispatch values while allowing only known state keys to advance."""
+def _dispatch_map_binding(value):
+    """Pin every map dispatch value, including literal write targets."""
     entries = tuple((key, _freeze_binding(item)) for key, item in value.items())
     if all(type(key) is str for key, _ in entries):
-        selected = tuple((key, item) for key, item in entries
-                         if key not in mutable_keys)
-        full = dict, dict(entries)
+        selected = entries
     else:
         selected = tuple(
-            (_freeze_binding(key), item)
-            for key, item in entries if key not in mutable_keys
-        )
-        full = _SetBinding(tuple(
             (_freeze_binding(key), item) for key, item in entries
-        ))
+        )
     identity = _BindingReference(value) if type(value) is not dict else None
-    delegates = _executable_binding_entries(full) if mutable_keys else {}
-    return type(value), identity, selected, delegates
+    return type(value), identity, selected
 
 
-def _mutable_state_map_binding(value, *, wrapper):
+def _mutable_state_map_binding(value, *, wrapper, retain_identity=True):
     """Keep cursor values mutable while pinning the map and its delegates."""
 
     delegates = []
@@ -458,7 +440,7 @@ def _mutable_state_map_binding(value, *, wrapper):
             raise TypeError(
                 "registration mutable state values must be scalar cursors or callable delegates"
             )
-    return _BindingReference(value), _SetBinding(tuple(delegates))
+    return (_BindingReference(value) if retain_identity else dict), _SetBinding(tuple(delegates))
 
 
 def _dispatch_list_binding(value):
@@ -519,11 +501,6 @@ def _wrapper_method_fields(
     captures = []
     seen = ancestors | {method}
     wrapped = getattr(method, "__wrapped__", None)
-    written_captures = {
-        instruction.argval for instruction in _bytecode_instructions(method.__code__)
-        if instruction.opname in ("STORE_DEREF", "DELETE_DEREF")
-    }
-    subscript_captures = _subscript_mutation_sources(method)[1]
     list_uses = _append_only_list_uses(method)
 
     for name, cell in zip(method.__code__.co_freevars, method.__closure__ or ()):
@@ -550,13 +527,14 @@ def _wrapper_method_fields(
         elif not include_execution_state and not callable(value):
             frozen = _freeze_binding(value, retain_containers=True)
             if isinstance(value, Mapping):
-                value = _dispatch_map_binding(value, subscript_captures.get(name, ()))
+                # A literal write inside execute does not prove the same key
+                # was only cursor state; pin every captured dispatch value.
+                value = _dispatch_map_binding(value)
             elif (include_scalar_captures
-                  and type(value) in (str, bytes, bool, int, float, type(None))
-                  and name not in written_captures):
+                  and type(value) in (str, bytes, bool, int, float, type(None))):
                 value = _freeze_binding(value)
             elif (isinstance(value, BaseException)
-                  or ((not include_dispatch_values or name in written_captures)
+                  or (not include_dispatch_values
                       and not isinstance(frozen, _BindingReference)
                       and not _executable_binding_entries(frozen))):
                 # Scalar/container state can advance between calls. An opaque
@@ -577,7 +555,8 @@ def _wrapper_method_fields(
             _freeze_binding(method.__kwdefaults__))
 
 
-def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_values=False):
+def _wrapper_bindings(tool, *, include_execution_state=True,
+                      include_dispatch_values=False, retain_mutable_state_identity=True):
     """Capture bound class and instance values of a recreated plain wrapper."""
     # Tool authors may explicitly identify exact dicts used as advancing
     # execution state (for example, per-argument pagination cursors). Their
@@ -589,8 +568,13 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
         raise TypeError("registration_mutable_state_fields must be exact string names")
     mutable_state_fields = frozenset(mutable_state_fields)
     instance_fields = getattr(tool, "__dict__", {})
-    if any(type(instance_fields.get(name)) is not dict for name in mutable_state_fields):
-        raise TypeError("registration mutable state fields must be instance dictionaries")
+    scalar_types = (str, bytes, bool, int, float, type(None))
+    if any(
+        name not in instance_fields
+        or type(instance_fields[name]) not in (dict, *scalar_types)
+        for name in mutable_state_fields
+    ):
+        raise TypeError("registration mutable state fields must be instance dictionaries or scalars")
 
     # A rebuilt wrapper can allocate its own lock without changing the
     # delegate that runs under that lock.
@@ -600,9 +584,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
         return _freeze_binding(value, retain_containers=not dispatch, wrapper=tool)
 
     execution_fields = set()
-    written_fields = set()
     list_field_uses = {}
-    subscript_fields = {}
     inspected_methods = set()
     pending_methods = []
     for name in ("execute", "func"):
@@ -640,14 +622,11 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
             list_field_uses[source[1]] = (
                 prior_appended or appended, prior_safe and safe,
             )
-        subscript_sources, _, read_attrs, written_attrs = _subscript_mutation_sources(
+        read_attrs = _receiver_field_reads(
             method, receiver=receiver,
             receiver_captures=receiver_captures,
         )
-        for field, keys in subscript_sources.items():
-            subscript_fields.setdefault(field, set()).update(keys)
         execution_fields.update(read_attrs)
-        written_fields.update(written_attrs)
         pending_methods.append((getattr(method, "__wrapped__", None), on_tool))
         if on_tool:
             for field in read_attrs:
@@ -668,8 +647,6 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
                     if (isinstance(bound_helper, MethodType)
                             and bound_helper.__self__ is tool):
                         pending_methods.append((bound_helper.__func__, True))
-    execution_fields.difference_update(written_fields)
-
     def opaque_backend(name, binding):
         # Only opaque values read by the selected execution method are
         # dispatch dependencies. Result state and completed timestamps are
@@ -679,7 +656,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
     def dispatch_value(name, value):
         # Every read-only field used by execution is a selected dispatch
         # input, including scalar destinations on a retained concrete handle.
-        # Direct writes were removed from execution_fields above.
+        # A write alone does not prove that a read value is only cursor state.
         return (name in execution_fields
                 and name not in mutable_state_fields
                 and not (type(value) is list
@@ -687,9 +664,15 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
 
     def binding_for(name, value):
         if name in mutable_state_fields:
-            return _mutable_state_map_binding(value, wrapper=tool)
+            if type(value) is not dict:
+                return type(value)
+            return _mutable_state_map_binding(
+                value, wrapper=tool,
+                retain_identity=retain_mutable_state_identity,
+            )
         if dispatch_value(name, value) and isinstance(value, Mapping):
-            return _dispatch_map_binding(value, subscript_fields.get(name, ()))
+            # Only the explicit mutable-state declaration can exempt values.
+            return _dispatch_map_binding(value)
         if dispatch_value(name, value) and type(value) is list:
             return _dispatch_list_binding(value)
         return freeze(value, dispatch=dispatch_value(name, value))
@@ -804,8 +787,11 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalo
     execution_contract = _tool_execution_contract(tool, concrete=concrete)
     wrapper_bindings = None if concrete else _wrapper_bindings(
         tool, include_execution_state=False, include_dispatch_values=True,
+        retain_mutable_state_identity=False,
     )
-    retained_bindings = _wrapper_bindings(tool, include_execution_state=False)
+    retained_bindings = _wrapper_bindings(
+        tool, include_execution_state=False, include_dispatch_values=concrete,
+    )
 
     def matches(candidate):
         if (candidate is None or candidate.name != name or (concrete and candidate is not tool)
@@ -814,11 +800,15 @@ def _capture_feature_catalog_tool(host, feature, tool, catalog_snapshots, catalo
         if candidate is tool:
             # Keep checking retained delegates and schema after the tool
             # starts using its own state, such as a pagination cursor.
-            return _wrapper_bindings(candidate, include_execution_state=False) == retained_bindings
+            return _wrapper_bindings(
+                candidate, include_execution_state=False,
+                include_dispatch_values=concrete,
+            ) == retained_bindings
         if concrete:
             return False
         return _wrapper_bindings(
             candidate, include_execution_state=False, include_dispatch_values=True,
+            retain_mutable_state_identity=False,
         ) == wrapper_bindings
 
     if confirm_catalog_selection and not matches(published):

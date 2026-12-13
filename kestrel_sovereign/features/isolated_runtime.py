@@ -9662,13 +9662,16 @@ class ProxyFeature(Feature):
         """
 
         self._retain_terminal_retirement_client(client)
-        retired = await self._retire_terminal_clients()
-        if not retired:
-            # A detached candidate can fail before publication and before
-            # config rollback starts. Seal synchronously so rollback may
-            # restore storage but cannot launch another child beside it.
-            self._latch_terminal_lifecycle()
-        return retired
+        retired = False
+        try:
+            retired = await self._retire_terminal_clients()
+            return retired
+        finally:
+            if not retired:
+                # This also covers a stop that raises cancellation. Rollback
+                # may restore storage, but it cannot launch another child
+                # beside an unretired candidate.
+                self._latch_terminal_lifecycle()
 
     def _retain_terminal_retirement_client(self, client: Any) -> None:
         """Keep one unpublished client reachable until terminal stop succeeds.
