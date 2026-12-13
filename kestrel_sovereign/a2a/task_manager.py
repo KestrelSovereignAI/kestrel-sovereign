@@ -156,6 +156,15 @@ class TaskProviderRouteConflict(ValueError):
     """A candidate provider cannot claim an existing skill or command route."""
 
 
+def command_prefixes_equivalent(first: str, second: str) -> bool:
+    """Use the SDK resolver's word rules to identify the same command route."""
+
+    return bool(
+        resolve_command_prefix(first, ((second, True),))
+        and resolve_command_prefix(second, ((first, True),))
+    )
+
+
 class TaskManager:
     """
     High-level task lifecycle management.
@@ -585,10 +594,22 @@ class TaskManager:
         command_routes: dict[str, tuple[str, str]] = {}
         skill_ids = {item.id for item in copied}
         for prefix, skill_id in (command_prefixes or {}).items():
-            existing = self._command_to_skill.get(prefix)
-            if (skill_id not in skill_ids
-                    or (existing and existing[0] != provider_id)
-                    or self._reserved_command_routes.get(prefix, provider_id) != provider_id):
+            occupied = any(
+                command_prefixes_equivalent(prefix, route)
+                and registration[0] != provider_id
+                for route, registration in self._command_to_skill.items()
+            )
+            reserved = any(
+                command_prefixes_equivalent(prefix, route)
+                and owner != provider_id
+                for route, owner in self._reserved_command_routes.items()
+            )
+            duplicate = any(
+                command_prefixes_equivalent(prefix, route)
+                for route in command_routes
+            )
+            if (skill_id not in skill_ids or not prefix.strip()
+                    or occupied or reserved or duplicate):
                 raise TaskProviderRouteConflict(
                     f"Invalid or occupied task command: {prefix}"
                 )

@@ -11108,7 +11108,13 @@ class ProxyFeature(Feature):
                     await self._renew_transition_lease(transition)
                     transition_attempted = True
                     async def preflight_live_apply(result: ConfigTransitionResult) -> None:
+                        nonlocal lifecycle_result, transition_succeeded
                         nonlocal live_applied_tools, release_route_reservation
+                        # The hook has settled even if a later host preflight
+                        # fails. Its child may already be running the candidate,
+                        # so rejection must force a physical reconciliation.
+                        lifecycle_result = result
+                        transition_succeeded = True
                         if result.action != CONFIG_TRANSITION_APPLIED:
                             return
                         # The hook has already adopted this candidate in the
@@ -15581,28 +15587,32 @@ class ProxyFeature(Feature):
                     on_late_task=lambda task: self._retain_terminal_lifecycle_task(task, target),
                 )
 
-        register = (
-            getattr(registration_target, "set_event_handler", None)
-            or getattr(registration_target, "add_event_handler", None)
-            or getattr(registration_target, "subscribe", None)
-        )
+        register = self._event_handler_registrar(registration_target)
         if register is not None:
             await attach_handler(register)
-            return
 
-        on_event = getattr(registration_target, "on_event", None)
-        if on_event is None:
-            return
+    @staticmethod
+    def _event_handler_registrar(client: Any) -> Callable[..., Any] | None:
+        """Find the facade's post-construction event subscription contract."""
+
+        for name in ("set_event_handler", "add_event_handler", "subscribe"):
+            registrar = getattr(client, name, None)
+            if callable(registrar):
+                return registrar
+        on_event = getattr(client, "on_event", None)
+        if not callable(on_event):
+            return None
         try:
             signature = inspect.signature(on_event)
             params = list(signature.parameters.values())
         except (TypeError, ValueError):
-            return
+            return None
         if not params:
-            return
+            return None
         first_name = params[0].name
         if first_name in {"handler", "callback", "event_handler"}:
-            await attach_handler(on_event)
+            return on_event
+        return None
 
     def _start_supervision(self) -> asyncio.Task:
         """Start the supervision loop, registered with the agent's background-task
@@ -16572,6 +16582,27 @@ class ProxyFeature(Feature):
                         inventory_transport_error = False
 
                         try:
+                            if (not isinstance(client, SubprocessIsolatedFeatureClient)
+                                    and self._event_handler_registrar(client) is None):
+                                # A constructor-only callback is bound to one
+                                # physical generation. Reusing this facade
+                                # would discard the replacement's events; a
+                                # new facade gets a new exact-child callback.
+                                self._unpublish_client(client)
+                                started = asyncio.get_running_loop().time()
+                                await self._connect_client(self._host_config)
+                                self._assert_child_start_allowed()
+                                require_execution_work(self.agent)
+                                self._capture_process_identity(self._client)
+                                self._last_cold_start_seconds = (
+                                    asyncio.get_running_loop().time() - started
+                                )
+                                self._health_restart_count += 1
+                                self._reload_gen += 1
+                                self._schedule_runtime_telemetry(force=True)
+                                backoff = 1.0
+                                consecutive_restart_failures = 0
+                                continue
                             launch = self._client_catalog_environment
                             revision = None
                             if launch is not None and launch[0] is client:
@@ -16697,6 +16728,13 @@ class ProxyFeature(Feature):
                                 terminal_unwind = True
                                 self._latch_terminal_lifecycle()
                                 raise
+                            if self._client is not client:
+                                # Constructor-only replacement unpublished the
+                                # stopped facade. A failed new publication has
+                                # no safe child to reopen for traffic.
+                                terminal_unwind = True
+                                self._latch_terminal_lifecycle()
+                                break
                             logger.warning(
                                 "Isolated feature %s restart failed", self.name
                             )

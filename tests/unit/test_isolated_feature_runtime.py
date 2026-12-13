@@ -18588,6 +18588,52 @@ async def test_health_restart_rejects_old_child_notification_on_reused_facade(
 
 
 @pytest.mark.asyncio
+async def test_health_restart_rebinds_constructor_only_callback(monkeypatch, tmp_path):
+    """A restarted child receives events without accepting its retired callback."""
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+    delivered = []
+
+    class ConstructorOnlyClient(FakeIsolatedClient):
+        on_event = None
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=ConstructorOnlyClient)
+
+    async def record(message):
+        delivered.append(message["id"])
+        return SimpleNamespace(durably_admitted=True)
+
+    def inbound(message_id):
+        return {"type": "channel.inbound", "payload": {"id": message_id}}
+
+    try:
+        await feature.initialize()
+        old_client = feature._client
+        old_callback = old_client.kwargs["event_handler"]
+        feature._route_inbound = record  # type: ignore[method-assign]
+        unhealthy.set()
+        await wait_until(lambda: feature._health_restart_count == 1,
+                         timeout=15, message="Replacement child did not publish")
+        assert feature._client is not old_client
+        await old_callback(inbound("retired"))
+        await feature._client.kwargs["event_handler"](inbound("replacement"))
+        await wait_until(lambda: delivered == ["replacement"],
+                         timeout=2, message="Replacement event did not route")
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_constructor_event_callback_cannot_buffer_during_recovery(monkeypatch, tmp_path):
     """A factory callback retains its original physical child generation."""
     delivered = []
@@ -24011,8 +24057,10 @@ async def test_live_config_inventory_timeout_restores_prior_config(monkeypatch, 
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
             self.inventory_reads = 0
+            self.current_config = kwargs["config"]
 
         async def prepare_config_transition(self, config):
+            self.current_config = config
             return ConfigTransitionResult.applied()
 
         async def list_tools(self):
@@ -24042,6 +24090,7 @@ async def test_live_config_inventory_timeout_restores_prior_config(monkeypatch, 
 
         assert cancelled.is_set()
         assert await feature.get_config() == old_config
+        assert feature._client.current_config == old_config
         assert not feature._traffic_gate.closed
     finally:
         await feature.shutdown()
