@@ -6,6 +6,7 @@ handle no owner could retire, and expired the owner's retained bindings even
 though the replacement never mounted.
 """
 
+from collections import UserDict
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -125,6 +126,85 @@ def test_rebuilt_instance_dispatch_change_revokes_selection():
         validate()
 
 
+def test_rebuilt_opaque_backend_keeps_original_identity():
+    """Recreating a wrapper around the same backend must preserve admission."""
+    backend = object()
+
+    def wrapper():
+        class BackendTool(_Tool):
+            async def execute(self):
+                return backend
+        return BackendTool("sample")
+
+    host = SimpleNamespace(features={})
+    feature = SimpleNamespace(agent=host, enabled=True, get_tools=lambda: [wrapper()])
+    host.features["sample"] = feature
+    validate = _capture_tool_feature_registration(
+        host, feature.get_tools()[0], feature, from_catalog=True,
+    )
+    validate()
+
+
+@pytest.mark.parametrize("map_type", [dict, UserDict])
+def test_concrete_instance_dispatch_change_revokes_selection(map_type):
+    """A retained handle cannot use a new destination after approval."""
+    class OptionsTool(_Tool):
+        def __init__(self):
+            super().__init__("sample")
+            self.options = map_type({"destination": "approved"})
+
+        async def execute(self):
+            return self.options["destination"]
+
+    tool = OptionsTool()
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    tool.options["destination"] = "different"
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        validate()
+
+
+def test_concrete_closure_dispatch_change_revokes_selection():
+    """A retained handle must also pin a read-only closure map."""
+    options = {"destination": "approved"}
+
+    class OptionsTool(_Tool):
+        async def execute(self):
+            return options["destination"]
+
+    tool = OptionsTool("sample")
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    options["destination"] = "different"
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        validate()
+
+
+def test_instance_assigned_execute_pins_its_wrapper_dispatch_map():
+    """A closure over its own tool must retain the fields that execution reads."""
+    tool = _Tool("sample")
+    tool.options = {"destination": "approved"}
+
+    async def execute():
+        return tool.options["destination"]
+
+    tool.execute = execute
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    tool.options["destination"] = "different"
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        validate()
+
+
 def test_rebuilt_shared_cursor_state_can_advance():
     """A wrapper-owned mutable cursor remains permitted execution state."""
     def wrapper(state):
@@ -147,6 +227,69 @@ def test_rebuilt_shared_cursor_state_can_advance():
     validate()
     state["cursor"] = 1
     validate()
+
+
+@pytest.mark.parametrize("storage", ["closure", "instance"])
+def test_mutable_cursor_does_not_exempt_shared_dispatch_value(storage):
+    """A writable cursor cannot let a later destination change pass admission."""
+    def wrapper(state):
+        class MixedStateTool(_Tool):
+            def __init__(self):
+                super().__init__("sample")
+                if storage == "instance":
+                    self.state = state
+
+            async def execute(self):
+                if storage == "instance":
+                    self.state["cursor"] += 1
+                    return self.state["destination"]
+                state["cursor"] += 1
+                return state["destination"]
+
+        return MixedStateTool()
+
+    state = {"cursor": 0, "destination": "approved"}
+    host = SimpleNamespace(features={})
+    feature = SimpleNamespace(
+        agent=host, enabled=True, get_tools=lambda: [wrapper(state)],
+    )
+    host.features["sample"] = feature
+    selected = feature.get_tools()[0]
+    validate = _capture_tool_feature_registration(
+        host, selected, feature, from_catalog=True,
+    )
+    validate()
+    state["cursor"] = 1
+    validate()
+    state["destination"] = "different"
+    with pytest.raises(ResourceConflict, match="Feature catalog tool registration changed"):
+        validate()
+
+
+def test_computed_state_write_does_not_exempt_read_destination():
+    """A computed write target must not make an unrelated read-only key mutable."""
+    key = "cursor"
+
+    def wrapper(state):
+        class MixedStateTool(_Tool):
+            async def execute(self):
+                state[key] = state["destination"]
+                return state["destination"]
+        return MixedStateTool("sample")
+
+    state = {"cursor": "initial", "destination": "approved"}
+    host = SimpleNamespace(features={})
+    feature = SimpleNamespace(
+        agent=host, enabled=True, get_tools=lambda: [wrapper(state)],
+    )
+    host.features["sample"] = feature
+    validate = _capture_tool_feature_registration(
+        host, feature.get_tools()[0], feature, from_catalog=True,
+    )
+    validate()
+    state["destination"] = "different"
+    with pytest.raises(ResourceConflict, match="Feature catalog tool registration changed"):
+        validate()
 
 
 class _CachingSchema(ToolSchema):

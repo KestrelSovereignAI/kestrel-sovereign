@@ -13,6 +13,7 @@ import logging
 import re
 import time
 from collections import Counter
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -187,6 +188,7 @@ def _callable_binding(execute, tool, *, stable, include_dispatch_values=False):
         fields = freeze(_wrapper_method_fields(
             function, wrapper_class.__mro__, include_execution_state=False,
             include_dispatch_values=include_dispatch_values,
+            wrapper=None if stable else tool,
         ))
         implementation = (_BindingReference(function), fields) if stable else fields
     else:
@@ -275,6 +277,10 @@ _WRAPPER_CLASS = object()
 
 def _freeze_binding(value, ancestors=frozenset(), *, retain_containers=False, wrapper=None):
     """Retain opaque targets by identity and copy ordinary metadata by value."""
+    if isinstance(value, (_BindingReference, _ContainerBinding, _SetBinding)):
+        # Method fields already contain binding tokens. Rewrapping a token
+        # would compare the temporary token's identity, not its target.
+        return value
     if wrapper is not None and value is wrapper:
         return _WRAPPER_SELF
     kind = type(value)
@@ -319,32 +325,71 @@ _EMPTY_CLOSURE_CELL = object()
 _NONEXECUTABLE_CAPTURE = object()
 
 
-def _subscript_mutation_sources(method, *, receiver=None):
-    """Find receiver fields and closure cells used as subscript write targets."""
+def _subscript_mutation_sources(method, *, receiver=None, receiver_captures=frozenset()):
+    """Find unambiguous literal keys written through wrapper-owned maps.
+
+    A write to one map entry does not make every other entry execution state.
+    Unclear or computed targets get no exemption from the binding snapshot.
+    """
     instructions = tuple(dis.get_instructions(method))
-    fields, captures = set(), set()
+    fields, captures = {}, {}
+    start = 0
     for index, instruction in enumerate(instructions):
         if instruction.opname != "STORE_SUBSCR":
+            if instruction.opname == "RETURN_VALUE" or "JUMP" in instruction.opname:
+                start = index + 1
             continue
-        for position in range(index - 1, 0, -1):
+        candidates = []
+        computed_source = False
+        for position in range(start, index - 1):
             candidate = instructions[position]
-            prior = instructions[position - 1]
-            if candidate.opname in ("STORE_SUBSCR", "RETURN_VALUE"):
-                break
+            key = instructions[position + 1]
             if (candidate.opname == "LOAD_ATTR"
-                    and prior.opname.startswith("LOAD_FAST")
-                    and prior.argval == receiver):
-                fields.add(candidate.argval)
-                break
-            if candidate.opname == "LOAD_DEREF":
-                captures.add(candidate.argval)
-                break
+                    and position > 0
+                    and ((prior := instructions[position - 1]).opname.startswith("LOAD_FAST")
+                         and prior.argval == receiver
+                         or prior.opname == "LOAD_DEREF"
+                         and prior.argval in receiver_captures)):
+                source = fields, candidate.argval
+            elif candidate.opname == "LOAD_DEREF":
+                if candidate.argval in receiver_captures and key.opname == "LOAD_ATTR":
+                    continue
+                source = captures, candidate.argval
+            else:
+                continue
+            if key.opname == "LOAD_CONST" and type(key.argval) is str:
+                candidates.append((*source, key.argval))
+            else:
+                computed_source = True
+        if len(candidates) == 1 and not computed_source:
+            targets, name, key = candidates[0]
+            targets.setdefault(name, set()).add(key)
+        start = index + 1
     return fields, captures
+
+
+def _dispatch_map_binding(value, mutable_keys):
+    """Pin map dispatch values while allowing only known state keys to advance."""
+    entries = tuple((key, _freeze_binding(item)) for key, item in value.items())
+    if all(type(key) is str for key, _ in entries):
+        selected = {key: item for key, item in entries if key not in mutable_keys}
+        full = dict, dict(entries)
+    else:
+        selected = _SetBinding(tuple(
+            (_freeze_binding(key), item)
+            for key, item in entries if key not in mutable_keys
+        ))
+        full = _SetBinding(tuple(
+            (_freeze_binding(key), item) for key, item in entries
+        ))
+    identity = _BindingReference(value) if type(value) is not dict else None
+    delegates = _executable_binding_entries(full) if mutable_keys else {}
+    return type(value), identity, selected, delegates
 
 
 def _wrapper_method_fields(
     method, wrapper_classes, ancestors=frozenset(), *, include_execution_state=True,
-    include_dispatch_values=False,
+    include_dispatch_values=False, wrapper=None,
 ):
     """Retain wrapper code through decorators and normalize its own class cell."""
     captures = []
@@ -354,7 +399,7 @@ def _wrapper_method_fields(
         instruction.argval for instruction in dis.get_instructions(method)
         if instruction.opname in ("STORE_DEREF", "DELETE_DEREF")
     }
-    written_captures.update(_subscript_mutation_sources(method)[1])
+    subscript_captures = _subscript_mutation_sources(method)[1]
     for name, cell in zip(method.__code__.co_freevars, method.__closure__ or ()):
         try:
             value = cell.cell_contents
@@ -363,18 +408,23 @@ def _wrapper_method_fields(
                      else _NONEXECUTABLE_CAPTURE)
         if name == '__class__' and any(value is cls for cls in wrapper_classes):
             value = (type, value.__module__, value.__qualname__)
+        elif wrapper is not None and value is wrapper:
+            value = _WRAPPER_SELF
         elif value is wrapped and isinstance(value, FunctionType) and value not in seen:
             value = _wrapper_method_fields(
                 value, wrapper_classes, seen,
                 include_execution_state=include_execution_state,
                 include_dispatch_values=include_dispatch_values,
+                wrapper=wrapper,
             )
         elif not include_execution_state and not callable(value):
             frozen = _freeze_binding(value, retain_containers=True)
-            if (isinstance(value, BaseException)
-                    or ((not include_dispatch_values or name in written_captures)
-                        and not isinstance(frozen, _BindingReference)
-                        and not _executable_binding_entries(frozen))):
+            if isinstance(value, Mapping):
+                value = _dispatch_map_binding(value, subscript_captures.get(name, ()))
+            elif (isinstance(value, BaseException)
+                  or ((not include_dispatch_values or name in written_captures)
+                      and not isinstance(frozen, _BindingReference)
+                      and not _executable_binding_entries(frozen))):
                 # Scalar/container state can advance between calls. An opaque
                 # object is an execution backend until proven otherwise, so
                 # retain its identity even if the object is not callable.
@@ -403,27 +453,44 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
 
     execution_fields = set()
     written_fields = set()
+    subscript_fields = {}
     inspected_methods = set()
     for name in ("execute", "func"):
-        method = getattr(type(tool), name, None)
-        while isinstance(method, FunctionType) and method not in inspected_methods:
-            inspected_methods.add(method)
-            if method.__code__.co_varnames:
-                receiver = method.__code__.co_varnames[0]
+        bound = getattr(tool, name, None)
+        for member in (getattr(type(tool), name, None), getattr(bound, "__func__", bound)):
+            method = member
+            while isinstance(method, FunctionType) and method not in inspected_methods:
+                inspected_methods.add(method)
+                receiver = (method.__code__.co_varnames[0]
+                            if method.__code__.co_argcount else None)
+                receiver_captures = set()
+                for capture_name, cell in zip(
+                    method.__code__.co_freevars, method.__closure__ or (),
+                ):
+                    try:
+                        if cell.cell_contents is tool:
+                            receiver_captures.add(capture_name)
+                    except ValueError:
+                        continue
                 instructions = tuple(dis.get_instructions(method))
-                written_fields.update(
-                    _subscript_mutation_sources(method, receiver=receiver)[0]
-                )
+                for field, keys in _subscript_mutation_sources(
+                    method, receiver=receiver,
+                    receiver_captures=receiver_captures,
+                )[0].items():
+                    subscript_fields.setdefault(field, set()).update(keys)
                 previous = None
                 for instruction in instructions:
-                    if (previous is not None and previous.opname.startswith("LOAD_FAST")
-                            and previous.argval == receiver):
+                    if (previous is not None
+                            and (previous.opname.startswith("LOAD_FAST")
+                                 and previous.argval == receiver
+                                 or previous.opname == "LOAD_DEREF"
+                                 and previous.argval in receiver_captures)):
                         if instruction.opname in ("LOAD_ATTR", "LOAD_METHOD"):
                             execution_fields.add(instruction.argval)
                         elif instruction.opname == "STORE_ATTR":
                             written_fields.add(instruction.argval)
                     previous = instruction
-            method = getattr(method, "__wrapped__", None)
+                method = getattr(method, "__wrapped__", None)
     execution_fields.difference_update(written_fields)
 
     def opaque_backend(name, binding):
@@ -432,19 +499,25 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
         # not part of the registration merely because they are opaque.
         return name in execution_fields and isinstance(binding, _BindingReference)
 
-    def dispatch_value(name):
+    def dispatch_value(name, value):
         # Recreated wrappers must preserve scalar/container targets read by
         # execute, while the same retained instance may advance its state.
-        return include_dispatch_values and name in execution_fields
+        return (name in execution_fields
+                and (include_dispatch_values or isinstance(value, Mapping)))
+
+    def binding_for(name, value):
+        if dispatch_value(name, value) and isinstance(value, Mapping):
+            return _dispatch_map_binding(value, subscript_fields.get(name, ()))
+        return freeze(value, dispatch=dispatch_value(name, value))
 
     callables = {"execute", "func"}
     bindings = {}
     for name, value in getattr(tool, "__dict__", {}).items():
         if name in callables:
             continue
-        binding = freeze(value, dispatch=dispatch_value(name))
+        binding = binding_for(name, value)
         if (include_execution_state or callable(value)
-                or dispatch_value(name)
+                or dispatch_value(name, value)
                 or opaque_backend(name, binding)
                 or _executable_binding_entries(binding)):
             bindings[name] = binding
@@ -454,8 +527,9 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
             return freeze(_wrapper_method_fields(
                 method, (cls,), include_execution_state=include_execution_state,
                 include_dispatch_values=include_dispatch_values,
+                wrapper=tool,
             ))
-        return freeze(method, dispatch=dispatch_value(name))
+        return binding_for(name, method)
 
     for depth, cls in enumerate(type(tool).__mro__):
         bindings[depth] = (cls.__module__, cls.__qualname__)
@@ -468,9 +542,9 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
                     value = member.__get__(tool, type(tool))
                 except AttributeError:
                     continue
-                binding = freeze(value, dispatch=dispatch_value(name))
+                binding = binding_for(name, value)
                 if (include_execution_state or callable(value)
-                        or dispatch_value(name)
+                        or dispatch_value(name, value)
                         or opaque_backend(name, binding)
                         or _executable_binding_entries(binding)):
                     bindings[depth, name] = binding
@@ -482,7 +556,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
             else:
                 binding = method_binding(member, cls, name)
                 if (include_execution_state or callable(member)
-                        or dispatch_value(name)
+                        or dispatch_value(name, member)
                         or opaque_backend(name, binding)
                         or _executable_binding_entries(binding)):
                     bindings[depth, name] = binding

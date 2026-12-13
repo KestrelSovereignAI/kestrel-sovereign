@@ -19897,6 +19897,7 @@ async def test_new_pairing_event_follows_retained_recovery_state(monkeypatch, tm
         }
         feature._pending_recovery_pairing_event = (
             old_qr, feature._client, feature._child_generation,
+            feature._host_config_generation,
         )
 
         await feature._handle_event({
@@ -19906,6 +19907,69 @@ async def test_new_pairing_event_follows_retained_recovery_state(monkeypatch, tm
 
         assert feature._pending_recovery_pairing_event is None
         assert not qr.exists()
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_deferred_pairing_event_drops_after_live_config_change(monkeypatch, tmp_path):
+    """A startup QR belongs to its config even if the same child stays mounted."""
+    import base64
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=FakeIsolatedClient)
+    try:
+        await feature.initialize()
+        qr = feature._agent_runtime_dir / "channel_link_artifacts" / "whatsapp_link_qr.png"
+        prior = {
+            "type": "channel.link_qr",
+            "payload": {
+                "channel_type": "whatsapp",
+                "png_b64": base64.b64encode(b"\x89PNG\r\n\x1a\nold").decode("ascii"),
+            },
+        }
+        feature._pending_recovery_pairing_event = (
+            prior, feature._client, feature._child_generation,
+            feature._host_config_generation,
+        )
+        feature._cache_host_config({"replacement": "new"})
+        await feature._apply_pending_recovery_pairing_event()
+        assert not qr.exists()
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_deferred_pairing_event_waits_for_its_selected_config(monkeypatch, tmp_path):
+    """A replacement child may report pairing before its config is cached."""
+    from tests.utils.async_waits import wait_until
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=FakeIsolatedClient)
+    try:
+        await feature.initialize()
+        qr = feature._agent_runtime_dir / "channel_link_artifacts" / "whatsapp_link_qr.png"
+        qr.parent.mkdir(parents=True, exist_ok=True)
+        qr.write_bytes(b"prior pairing artifact")
+        await feature._close_traffic_gate_admission()
+        feature._restart_inventory_child_generation = feature._child_generation
+        selected_config = {"replacement": "new"}
+        feature._restart_inventory_child_config = selected_config
+        feature._defer_current_pairing_event(
+            {"type": "channel.link_cleared", "payload": {"channel_type": "whatsapp"}},
+            feature._client, feature._child_generation,
+        )
+        assert qr.exists()
+        feature._cache_host_config(selected_config)
+        await feature._reopen_traffic_gate()
+        await wait_until(lambda: not qr.exists(), timeout=2,
+                         message="Selected replacement pairing state was lost")
     finally:
         await feature.shutdown()
 

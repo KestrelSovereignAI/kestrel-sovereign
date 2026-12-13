@@ -7627,7 +7627,7 @@ class ProxyFeature(Feature):
         # A replacement child may publish a pairing status while its inventory
         # is still being checked. Retain only the latest status until the gate
         # reopens; a failed replacement must never alter the visible QR.
-        self._pending_recovery_pairing_event: tuple[Any, Any, int] | None = None
+        self._pending_recovery_pairing_event: tuple[Any, Any, int, int] | None = None
         self._deferred_pairing_event_task: asyncio.Task[None] | None = None
         self._pairing_event_lock = asyncio.Lock()
         self._fenced_recovery_failed = False
@@ -7670,6 +7670,7 @@ class ProxyFeature(Feature):
         # offline and atomically backfill their canonical path.
         self._venv_relocated_this_startup = False
         self._host_config: Dict[str, Any] = {}
+        self._host_config_generation = 0
         self._hosted_telegram_startup_attested = False
         self._hosted_telegram_outbound_authority = None
         self._hosted_telegram_outbound_timeout = 30.0
@@ -9338,7 +9339,10 @@ class ProxyFeature(Feature):
             if self._is_inbound_event(event):
                 self._record_current_inbound_producer(client, self._child_generation)
             if self._is_pairing_event(event):
-                self._defer_current_pairing_event(event, client, self._child_generation)
+                self._defer_current_pairing_event(
+                    event, client, self._child_generation,
+                    selected_config=effective_config,
+                )
             elif self._startup_acknowledged_event_candidate(event):
                 if len(self._deferred_acknowledged_event_tasks) >= _MAX_DEFERRED_ACKNOWLEDGED_EVENTS:
                     raise RuntimeError("isolated replacement startup ingress capacity exceeded")
@@ -10955,6 +10959,7 @@ class ProxyFeature(Feature):
         next_config = dict(config)
         if not self._same_host_config(next_config, self._host_config):
             self._host_config = next_config
+            self._host_config_generation += 1
 
     @_detached_host_ingress_control()
     async def get_config(self) -> Dict:
@@ -17886,13 +17891,16 @@ class ProxyFeature(Feature):
         """Drain the retained status before any newer admitted pairing event."""
 
         while self._pending_recovery_pairing_event is not None:
-            event, client, generation = self._pending_recovery_pairing_event
+            event, client, generation, config_generation = self._pending_recovery_pairing_event
             self._pending_recovery_pairing_event = None
-            if client is self._client and generation == self._child_generation:
+            if (client is self._client
+                    and generation == self._child_generation
+                    and config_generation == self._host_config_generation):
                 await self._handle_event_admitted(event)
 
     def _defer_current_pairing_event(
         self, event: Any, source_client: Any, source_generation: int,
+        *, selected_config: Mapping[str, Any] | None = None,
     ) -> None:
         """Apply the latest replacement pairing state after inventory succeeds."""
 
@@ -17905,8 +17913,15 @@ class ProxyFeature(Feature):
         except (ProtocolError, TypeError, ValueError):
             logger.warning("Dropping malformed pairing update from isolated feature %s", self.name)
             return
+        if selected_config is None:
+            selected_config = self._restart_inventory_child_config
+        if selected_config is None:
+            selected_config = self._host_config
+        config_generation = self._host_config_generation + int(
+            not self._same_host_config(selected_config, self._host_config)
+        )
         self._pending_recovery_pairing_event = (
-            detached_event, source_client, source_generation,
+            detached_event, source_client, source_generation, config_generation,
         )
         task = self._deferred_pairing_event_task
         if task is not None and not task.done():
