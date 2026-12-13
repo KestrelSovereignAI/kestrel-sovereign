@@ -258,6 +258,8 @@ def _executable_binding_entries(value, path=()):
             return _executable_binding_entries(value[1], path)
         if value and value[0] is MethodType:
             return {path: value}
+        if value and value[0] is partial:
+            return {path: value}
     if type(value) in (tuple, list):
         return {
             entry_path: binding
@@ -296,6 +298,12 @@ def _freeze_binding(value, ancestors=frozenset(), *, retain_containers=False, wr
     def freeze(item):
         return _freeze_binding(item, seen, retain_containers=retain_containers, wrapper=wrapper)
 
+    if isinstance(value, partial):
+        # A partial is an executable delegate whose mutable keywords can
+        # redirect a selected call without changing the partial's identity.
+        return (partial, freeze(value.func),
+                _freeze_binding(value.args, seen, wrapper=wrapper),
+                _freeze_binding(value.keywords, seen, wrapper=wrapper))
     if isinstance(value, dict) and all(type(key) is str for key in value):
         snapshot = dict, {key: freeze(item) for key, item in value.items()}
     elif kind in (list, tuple):

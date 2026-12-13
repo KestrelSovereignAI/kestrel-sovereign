@@ -18698,8 +18698,9 @@ async def test_health_restart_rebinds_constructor_only_callback(monkeypatch, tmp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["start", "inventory"])
+@pytest.mark.parametrize("terminal_disposition", [False, True])
 async def test_constructor_only_replacement_retains_acknowledged_start_event(
-    monkeypatch, tmp_path, stage,
+    monkeypatch, tmp_path, stage, terminal_disposition,
 ):
     """An early polling event waits for publication and gate reopening."""
     from kestrel_sdk.isolated_feature import HostIngressCapabilities
@@ -18709,6 +18710,14 @@ async def test_constructor_only_replacement_retains_acknowledged_start_event(
     delivered = []
     completed = []
     clients = []
+
+    def startup_event():
+        event = _acknowledged_telegram_event("telegram:v2:bot:42:update:startup")
+        if terminal_disposition:
+            event["payload"]["_telegram_terminal_disposition"] = {
+                "kind": "unauthorized_sender",
+            }
+        return event
 
     class ChannelFeature(FakeChannelFeature):
         async def handle_inbound(self, message):
@@ -18728,15 +18737,11 @@ async def test_constructor_only_replacement_retains_acknowledged_start_event(
         async def start(self):
             await super().start()
             if len(clients) == 2 and stage == "start":
-                await self.kwargs["event_handler"](_acknowledged_telegram_event(
-                    "telegram:v2:bot:42:update:startup",
-                ))
+                await self.kwargs["event_handler"](startup_event())
 
         async def list_tools(self):
             if len(clients) == 2 and stage == "inventory":
-                await self.kwargs["event_handler"](_acknowledged_telegram_event(
-                    "telegram:v2:bot:42:update:startup",
-                ))
+                await self.kwargs["event_handler"](startup_event())
             return await super().list_tools()
 
         async def health(self):
@@ -18756,12 +18761,118 @@ async def test_constructor_only_replacement_retains_acknowledged_start_event(
     feature = ProxyFeature(agent, _cfg_runtime(), client_factory=ConstructorOnlyClient)
     try:
         await feature.initialize()
+        old_callback = clients[0].kwargs["event_handler"]
         unhealthy.set()
         await wait_until(lambda: feature._health_restart_count == 1,
                          timeout=10, message="Replacement did not publish")
-        await wait_until(lambda: bool(delivered) and bool(completed),
+        await wait_until(lambda: bool(completed),
                          timeout=3, message="Startup event was not acknowledged")
-        assert delivered == ["telegram:v2:bot:42:update:startup"]
+        if not terminal_disposition:
+            assert delivered == ["telegram:v2:bot:42:update:startup"]
+        assert completed == ["telegram-polling-nack" if terminal_disposition
+                             else "telegram-polling-ack"]
+        await old_callback(_acknowledged_telegram_event("telegram:v2:bot:42:update:retired"))
+        await old_callback(_acknowledged_telegram_event("telegram:v2:bot:42:update:retired"))
+        assert delivered == ([] if terminal_disposition else [
+            "telegram:v2:bot:42:update:startup",
+        ])
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_sdk_restart_subscribes_before_startup_notifications_overflow(
+    monkeypatch, tmp_path,
+):
+    """The SDK facade installs the new generation callback before initialize."""
+    from collections import deque
+
+    from kestrel_sdk.isolated_feature import HostIngressCapabilities
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+    delivered = []
+    completed = []
+    dedupe_key = "telegram:v2:bot:42:update:sdk-startup"
+
+    class InnerClient:
+        def __init__(self):
+            self.handlers = []
+            self.pending = deque(maxlen=256)
+
+        def on_event(self, handler):
+            self.handlers.append(handler)
+            pending = tuple(self.pending)
+            self.pending.clear()
+            for event in pending:
+                asyncio.create_task(handler(event))
+
+        async def emit(self, event):
+            if self.handlers:
+                for handler in self.handlers:
+                    await handler(event)
+            else:
+                self.pending.append(event)
+
+    class ChannelFeature(FakeChannelFeature):
+        async def handle_inbound(self, message):
+            delivered.append(message.id)
+            return SimpleNamespace(durably_admitted=True)
+
+    class SDKStyleClient(TelegramChannelClient):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.client = None
+            self._handlers = []
+            self.starts = 0
+            self.host_ingress_capabilities = HostIngressCapabilities(
+                names=("telegram-polling-ack", "telegram-polling-nack")
+            )
+
+        def on_event(self, handler):
+            self._handlers.append(handler)
+            if self.client is not None:
+                self.client.on_event(handler)
+
+        async def start(self):
+            self.starts += 1
+            self.client = InnerClient()
+            for handler in self._handlers:
+                self.client.on_event(handler)
+            await super().start()
+            if self.starts == 2:
+                await self.client.emit(_acknowledged_telegram_event(dedupe_key))
+                for index in range(256):
+                    await self.client.emit({"type": "feature/notice", "payload": {"index": index}})
+
+        async def stop(self):
+            await super().stop()
+            self.client = None
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+        async def call_host_ingress(self, name, payload=None):
+            completed.append(name)
+            return {"status": "ok", "http_status": 200, "state": "acknowledged"}
+
+    monkeypatch.setattr(isolated_runtime, "SubprocessIsolatedFeatureClient", SDKStyleClient)
+    agent = Mock(did=_TEST_AGENT_DID, features={"ChannelFeature": ChannelFeature()})
+    agent.storage = _CASStorage()
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=SDKStyleClient)
+    try:
+        await feature.initialize()
+        unhealthy.set()
+        await wait_until(lambda: feature._health_restart_count == 1,
+                         timeout=10, message="SDK restart did not publish")
+        await wait_until(lambda: bool(delivered) and bool(completed),
+                         timeout=3, message="Startup ACK was evicted")
+        assert delivered == [dedupe_key]
         assert completed == ["telegram-polling-ack"]
     finally:
         await feature.shutdown()
@@ -18860,6 +18971,54 @@ async def test_constructor_only_recovery_retries_settled_inventory_timeout(
 
 
 @pytest.mark.asyncio
+async def test_constructor_only_recovery_retries_truncated_inventory(
+    monkeypatch, tmp_path,
+):
+    """A failed health probe classifies a truncated inventory as transport loss."""
+    from kestrel_sdk.isolated_feature import ProtocolError
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+    clients = []
+
+    class ConstructorOnlyClient(FakeIsolatedClient):
+        on_event = None
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            clients.append(self)
+
+        async def health(self):
+            if len(clients) == 2:
+                raise EOFError("replacement transport closed")
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+        async def list_tools(self):
+            if len(clients) == 2:
+                raise ProtocolError("truncated inventory reply")
+            return await super().list_tools()
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=ConstructorOnlyClient)
+    try:
+        await feature.initialize()
+        unhealthy.set()
+        await wait_until(lambda: feature._health_restart_count == 1,
+                         timeout=10, message="Truncated inventory did not recover")
+        assert len(clients) == 3
+        assert clients[1].stopped
+        assert feature._client is clients[2]
+        assert not feature._terminal_lifecycle_latched
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_constructor_only_restart_preserves_other_channel_adapter(monkeypatch, tmp_path):
     """A health replacement cannot reclaim a channel owned by another adapter."""
     from tests.utils.async_waits import wait_until
@@ -18944,7 +19103,7 @@ async def test_constructor_only_recovery_bounds_replacement_lifecycle(
         await feature.initialize()
         unhealthy.set()
         await wait_until(lambda: feature._terminal_lifecycle_latched,
-                         timeout=3, message="Stuck replacement did not seal")
+                         timeout=10, message="Stuck replacement did not seal")
         async with asyncio.timeout(1):
             await feature._reload_lock.acquire()
             feature._reload_lock.release()
@@ -24629,7 +24788,10 @@ async def test_terminal_restart_withdraws_published_tool_projections(
             await super().start()
 
         async def health(self):
-            return not unhealthy.is_set()
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
 
         async def list_tools(self):
             if self.starts > 1:

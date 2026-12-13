@@ -464,6 +464,38 @@ async def test_recreated_tool_rejects_changed_closure_destination(canonical_suba
     assert not witness.exists()
 
 
+async def test_concrete_tool_rejects_changed_partial_destination(canonical_subagent, monkeypatch):
+    """A retained delegate cannot change its bound destination after selection."""
+    from functools import partial
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, _, invoke = canonical_subagent
+
+    def deliver(*, destination, marker):
+        witness.write_text(f"{destination}:{marker}")
+        return {"success": True}
+
+    class DestinationTool:
+        name = "native_leaf"
+        schema = ToolSchema(
+            name, "Use the selected destination", ToolCategory.UTILITY,
+            parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+        )
+
+        def __init__(self):
+            self.delegate = partial(deliver, destination="original")
+
+        async def execute(self, *, marker):
+            return self.delegate(marker=marker)
+
+    tool = DestinationTool()
+    monkeypatch.setattr(feature, "get_tools", lambda: [tool])
+    model.before_tool = lambda: tool.delegate.keywords.update(destination="replacement")
+    result = await invoke("chat")
+    assert result["success"] is False
+    assert not witness.exists()
+
+
 async def test_recreated_tool_accepts_equivalent_local_set(canonical_subagent, monkeypatch):
     """Fresh empty state containers do not revoke an unchanged tool."""
     from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema

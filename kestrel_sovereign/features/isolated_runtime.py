@@ -2755,6 +2755,24 @@ class _DeferredAcknowledgedIngress:
 
 
 @dataclass
+class _StartupAcknowledgedIngress:
+    """One detached child's polling envelope before its bridge is available."""
+
+    events: List[Any] = field(default_factory=list, repr=False)
+    active: bool = True
+
+    def take(self) -> tuple[Any, ...]:
+        self.active = False
+        events = tuple(self.events)
+        self.events.clear()
+        return events
+
+    def close(self) -> None:
+        self.active = False
+        self.events.clear()
+
+
+@dataclass
 class _ConfigWriteResult:
     """The direct result of one graph write, before ambiguity is reconciled."""
 
@@ -9173,7 +9191,7 @@ class ProxyFeature(Feature):
         previous_tools = self._tools
         previous_catalog_context = self._published_catalog_context
         previous_ui_contributions = self._idle_ui_contributions
-        client, tools, startup_events = await self._start_detached_client(
+        client, tools, startup_ingress = await self._start_detached_client(
             effective_config, child_environment=child_environment,
             bounded_lifecycle=bounded_lifecycle,
         )
@@ -9201,6 +9219,7 @@ class ProxyFeature(Feature):
                 tools, reserve_routes=True,
             )
         except BaseException as error:
+            startup_ingress.close()
             try:
                 await self._retire_detached_client(client)
             except BaseException as cleanup_error:
@@ -9224,13 +9243,14 @@ class ProxyFeature(Feature):
             # are visible, a refresh may evict another owner's live binding.
             self._assert_child_start_allowed()
             self._publish_tool_inventory(tools)
-            for event in startup_events:
+            for event in startup_ingress.take():
                 if len(self._deferred_acknowledged_event_tasks) >= _MAX_DEFERRED_ACKNOWLEDGED_EVENTS:
                     raise RuntimeError("isolated replacement startup ingress capacity exceeded")
                 self._defer_current_acknowledged_event(
                     event, client, self._child_generation,
                 )
         except BaseException as exc:
+            startup_ingress.close()
             # A client whose event registration failed must not remain
             # reachable through host tools while its caller unwinds.  Shutdown
             # may already have unpublished and retired this exact client while
@@ -9386,12 +9406,27 @@ class ProxyFeature(Feature):
                 self._fence_terminal_retirement_timeout(client)
                 raise
             raise EOFError("isolated feature inventory deadline exceeded") from None
+        except ProtocolError as error:
+            # A truncated transport frame and a complete invalid inventory
+            # both surface as ProtocolError. Only failed child health proves
+            # this was a transport loss that a fresh child may retry.
+            try:
+                healthy = await _await_owned_health_probe(
+                    client.health(), name=f"{operation_name}-health",
+                    on_started=self._own_health_probe_task,
+                    on_late_task=self._retain_terminal_health_probe_task,
+                )
+            except (OSError, ProtocolError, RuntimeError, TimeoutError):
+                raise EOFError("isolated feature inventory transport failed") from error
+            if healthy is False:
+                raise EOFError("isolated feature inventory transport failed") from error
+            raise
 
     async def _start_detached_client(
         self, config: Optional[Dict[str, Any]] = None, *,
         child_environment: Dict[str, str] | None = None,
         bounded_lifecycle: bool = False,
-    ) -> tuple[Any, List[AgentTool], List[Any]]:
+    ) -> tuple[Any, List[AgentTool], _StartupAcknowledgedIngress]:
         """Start a child without making it reachable through this proxy.
 
         Keep startup and host publication separate so a newly started child is
@@ -9400,11 +9435,11 @@ class ProxyFeature(Feature):
         """
 
         child_config = self._host_config if config is None else config
-        startup_events: List[Any] = []
+        startup_ingress = _StartupAcknowledgedIngress()
         try:
             client = self._build_client(
                 config=child_config, child_environment=child_environment,
-                startup_events=startup_events,
+                startup_ingress=startup_ingress,
             )
         except (
             IsolatedRuntimeNamespaceError,
@@ -9412,8 +9447,10 @@ class ProxyFeature(Feature):
             IsolatedRuntimePreparationError,
             _TerminalLifecyclePermitRevoked,
         ):
+            startup_ingress.close()
             raise
         except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            startup_ingress.close()
             raise IsolatedRuntimePreparationError(
                 "Isolated feature child process could not be prepared."
             ) from exc
@@ -9444,6 +9481,7 @@ class ProxyFeature(Feature):
                 tools = await self._read_client_tool_inventory(client)
             self._last_cold_start_seconds = asyncio.get_running_loop().time() - started
         except BaseException as exc:
+            startup_ingress.close()
             try:
                 retired = await self._retire_detached_client(client)
             except BaseException as cleanup_error:
@@ -9478,7 +9516,7 @@ class ProxyFeature(Feature):
                     "its runtime contract."
                 ) from exc
             raise
-        return client, tools, startup_events
+        return client, tools, startup_ingress
 
     def _publish_client(
         self,
@@ -15434,7 +15472,7 @@ class ProxyFeature(Feature):
 
     def _build_client(self, config: Optional[Dict[str, Any]] = None, *,
                       child_environment: Dict[str, str] | None = None,
-                      startup_events: List[Any] | None = None) -> Any:
+                      startup_ingress: _StartupAcknowledgedIngress | None = None) -> Any:
         self._assert_child_start_allowed()
         factory = self._client_factory
         if factory is None:
@@ -15471,12 +15509,13 @@ class ProxyFeature(Feature):
             # for its entire physical child. Bind the exact client and the
             # generation it will receive on publication, so a live config
             # close can retain current events without admitting retired ones.
-            if (constructor_client is not None and startup_events is not None
+            if (constructor_client is not None and startup_ingress is not None
+                    and startup_ingress.active
                     and constructor_client is not self._client
-                    and self._event_ingress_acknowledgement(event) is not None):
-                if len(startup_events) >= _MAX_DEFERRED_ACKNOWLEDGED_EVENTS:
+                    and self._startup_acknowledged_event_candidate(event)):
+                if len(startup_ingress.events) >= _MAX_DEFERRED_ACKNOWLEDGED_EVENTS:
                     raise RuntimeError("isolated replacement startup ingress capacity exceeded")
-                startup_events.append(_snapshot_host_ingress_payload(event))
+                startup_ingress.events.append(_snapshot_host_ingress_payload(event))
             elif constructor_client is not None:
                 await self._handle_event(
                     event, source_client=constructor_client,
@@ -15623,7 +15662,9 @@ class ProxyFeature(Feature):
             ]
         return [service.console_executable]
 
-    async def _register_event_handler(self, client: Any = None) -> None:
+    async def _register_event_handler(
+        self, client: Any = None, *, sdk_restart: bool = False,
+    ) -> None:
         """Attach the host event handler to a published client.
 
         Accepting the client explicitly lets fenced recovery keep a started
@@ -15637,9 +15678,21 @@ class ProxyFeature(Feature):
         # keeps the old callback and the next child gets a new one.
         registration_target = target
         if isinstance(target, SubprocessIsolatedFeatureClient):
-            registration_target = target.client
-            if registration_target is None:
-                raise ProtocolError("isolated feature child is unavailable for event registration")
+            if sdk_restart:
+                if target.client is not None:
+                    raise ProtocolError("isolated feature child remained published before restart")
+                # The SDK's facade persists handlers across starts and
+                # installs them before initialize. Replace Core's prior
+                # generation callback while the previous child is stopped;
+                # that child's inner client still retains its old callback.
+                handlers = getattr(target, "_handlers", None)
+                if type(handlers) is not list:
+                    raise ProtocolError("isolated feature restart handlers are unavailable")
+                handlers.clear()
+            else:
+                registration_target = target.client
+                if registration_target is None:
+                    raise ProtocolError("isolated feature child is unavailable for event registration")
         resident_context = None
         if callable(getattr(type(self.agent), "_runtime_owner_context", None)):
             # Registration follows exact-client publication while every boot
@@ -16671,8 +16724,6 @@ class ProxyFeature(Feature):
                             break
                         await self._retire_held_ingress_before_restart()
                         inventory_pending = False
-                        inventory_transport_error = False
-
                         try:
                             if (not isinstance(client, SubprocessIsolatedFeatureClient)
                                     and self._event_handler_registrar(client) is None):
@@ -16731,18 +16782,19 @@ class ProxyFeature(Feature):
                             started = asyncio.get_running_loop().time()
                             self._child_generation += 1
                             self._restart_inventory_child_generation = self._child_generation
-                            # A custom facade may explicitly permit callback
-                            # registration while stopped. Otherwise preserve
-                            # the startup contract: subscribe after start.
-                            # The SDK buffers notifications on its inner client
-                            # until the post-start subscription is installed.
+                            # The SDK facade persists its handler onto the new
+                            # inner client before initialize. Custom facades
+                            # opt in to a pre-start subscription explicitly.
                             sdk_facade = isinstance(client, SubprocessIsolatedFeatureClient)
                             pre_start_subscription = (
-                                not sdk_facade
-                                and getattr(client, "supports_pre_start_event_subscription", False) is True
+                                sdk_facade or getattr(
+                                    client, "supports_pre_start_event_subscription", False,
+                                ) is True
                             )
                             if pre_start_subscription:
-                                await self._register_event_handler(client)
+                                await self._register_event_handler(
+                                    client, sdk_restart=sdk_facade,
+                                )
                             if not self._supervisor_owns_client_restart(client, gen):
                                 break
                             self._assert_child_start_allowed()
@@ -16762,28 +16814,10 @@ class ProxyFeature(Feature):
                             if not pre_start_subscription:
                                 await self._register_event_handler(client)
                             inventory_pending = True
-                            try:
-                                advertised = await self._await_bounded_client_inventory(
-                                    client,
-                                    operation_name=f"isolated-supervisor-inventory:{self.name}",
-                                )
-                            except ProtocolError:
-                                # A cut-off JSON-RPC frame is reported as a
-                                # protocol error by the SDK reader, as is a
-                                # complete but invalid tools/list response.
-                                # Probe the child through the bounded health
-                                # seam: only a failed RPC proves this reader
-                                # cannot serve the inventory response.
-                                try:
-                                    await _await_owned_health_probe(
-                                        client.health(),
-                                        name=f"isolated-inventory-health:{self.name}",
-                                        on_started=self._own_health_probe_task,
-                                        on_late_task=self._retain_terminal_health_probe_task,
-                                    )
-                                except (OSError, ProtocolError, RuntimeError, TimeoutError):
-                                    inventory_transport_error = True
-                                raise
+                            advertised = await self._await_bounded_client_inventory(
+                                client,
+                                operation_name=f"isolated-supervisor-inventory:{self.name}",
+                            )
                             tools = await self._read_client_tool_inventory(
                                 client, advertised=advertised,
                             )
@@ -16851,8 +16885,7 @@ class ProxyFeature(Feature):
                                 self._latch_terminal_lifecycle()
                                 break
                             if inventory_pending:
-                                if not (isinstance(error, (OSError, EOFError))
-                                        or inventory_transport_error and isinstance(error, ProtocolError)):
+                                if not isinstance(error, (OSError, EOFError)):
                                     terminal_unwind = True
                                     self._latch_terminal_lifecycle()
                                     break
@@ -17696,6 +17729,21 @@ class ProxyFeature(Feature):
             return None
         _, acknowledgement = self._split_inbound_event_acknowledgement(data)
         return acknowledgement
+
+    @staticmethod
+    def _startup_acknowledged_event_candidate(event: Any) -> bool:
+        """Identify an ACK envelope before the detached child's bridge exists."""
+
+        kind = _meta_get(event, "type") or _meta_get(event, "event") or _meta_get(event, "kind")
+        payload = _meta_get(event, "payload", event)
+        if kind == "feature/event":
+            event_name = _meta_get(payload, "name") or _meta_get(payload, "event")
+            payload = _meta_get(payload, "data", payload)
+        else:
+            event_name = kind
+        return (event_name in {"channel.inbound", "inbound", "message.inbound"}
+                and type(payload) is dict
+                and _EVENT_HOST_INGRESS_ACK_FIELD in payload)
 
     async def _retire_held_ingress_before_restart(self) -> None:
         """Retire old gate waiters after drain, before starting another child."""

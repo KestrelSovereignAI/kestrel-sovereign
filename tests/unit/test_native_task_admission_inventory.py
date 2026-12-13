@@ -195,9 +195,18 @@ def test_only_facade_stop_callers_select_cleanup_admission():
         "stop": 4,
         "_call_exact_external_ingress_lifecycle": 2,
         "start": 2,
-        "list_tools": 3,
+        "list_tools": 2,
         "registration": 1,
     }
+    # One bounded inventory owner is shared by constructor-only replacement
+    # and the in-place supervisor restart.
+    shared_inventory_calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "_await_bounded_client_inventory"
+    ]
+    assert len(shared_inventory_calls) == 2
 
 
 def test_retirement_inventory_detects_removed_cleanup_admission_guards():
