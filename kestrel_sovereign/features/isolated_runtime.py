@@ -7484,6 +7484,7 @@ class ProxyFeature(Feature):
         self._reload_lock = asyncio.Lock()
         self._reload_gen = 0
         self._child_generation = 0
+        self._live_applied_ingress_config: tuple[int, Mapping[str, Any]] | None = None
         self._ack_only_restart_generation: int | None = None
         # Resolve at construction, before feature startup/discovery can turn a
         # missing hosted scope into an optional-feature warning and continue.
@@ -9619,6 +9620,7 @@ class ProxyFeature(Feature):
 
         self._assert_child_start_allowed()
         self._child_generation += 1
+        self._live_applied_ingress_config = None
         self._ack_only_restart_generation = None
         self._client = client
         self._client_catalog_environment = (client, environment_digest) if environment_digest else None
@@ -10981,6 +10983,15 @@ class ProxyFeature(Feature):
         """
 
         next_config = dict(config)
+        live_applied = self._live_applied_ingress_config
+        if (live_applied is not None
+                and live_applied[0] == self._child_generation
+                and self._same_host_config(next_config, live_applied[1])):
+            # Callbacks emitted after the SDK hook selected this candidate
+            # already hold its detached mapping. Publish that same mapping
+            # identity when the durable commit succeeds so later normal
+            # ingress is not mistaken for stale pre-apply traffic.
+            next_config = live_applied[1]
         if not self._same_host_config(next_config, self._host_config):
             self._host_config = next_config
             self._host_config_generation += 1
@@ -11324,6 +11335,13 @@ class ProxyFeature(Feature):
                         transition_succeeded = True
                         if result.action != CONFIG_TRANSITION_APPLIED:
                             return
+                        # The child has already adopted the candidate before
+                        # its inventory can emit callbacks. Keep that selected
+                        # config separate from the child's launch config until
+                        # a later physical replacement changes generations.
+                        self._live_applied_ingress_config = (
+                            self._child_generation, dict(transition.next_config),
+                        )
                         # The hook has already adopted this candidate in the
                         # child. Validate its host routes while the durable
                         # active config can still be restored on rejection.
@@ -16827,12 +16845,20 @@ class ProxyFeature(Feature):
                         startup_ingress = _StartupInboundIngress()
                         try:
                             registrar = self._event_handler_registrar(client)
+                            replaces_handler = (
+                                registrar is not None
+                                and (
+                                    getattr(registrar, "__name__", None) == "set_event_handler"
+                                    or getattr(
+                                        getattr(registrar, "__func__", registrar),
+                                        "replaces_existing_handler", False,
+                                    ) is True
+                                )
+                            )
                             if (not isinstance(client, SubprocessIsolatedFeatureClient)
-                                    and (registrar is None or getattr(
-                                        registrar, "__name__", None,
-                                    ) in {"add_event_handler", "subscribe"})):
-                                # Constructor-only callbacks and additive
-                                # subscriptions belong to one physical child.
+                                    and not replaces_handler):
+                                # Only an explicit replacement contract can
+                                # reuse a facade across physical children.
                                 # Reusing this facade would either lose new
                                 # events or retain every old generation's
                                 # callback, so give each child a fresh facade.
@@ -16886,6 +16912,7 @@ class ProxyFeature(Feature):
                                 break
                             started = asyncio.get_running_loop().time()
                             self._child_generation += 1
+                            self._live_applied_ingress_config = None
                             self._ack_only_restart_generation = None
                             self._restart_inventory_child_generation = self._child_generation
                             self._restart_inventory_child_config = dict(self._host_config)
@@ -17389,10 +17416,9 @@ class ProxyFeature(Feature):
 
         if source_generation is None:
             source_generation = self._child_generation
-        if (selected_config is None
-                and self._restart_inventory_child_generation == source_generation):
-            selected_config = self._restart_inventory_child_config
-        source_config = self._host_config if selected_config is None else selected_config
+        source_config = self._ingress_config_for_generation(
+            source_generation, selected_config,
+        )
         while True:
             hold_for_recovery = (hold_for_recovery
                                  or self._restart_inventory_child_generation == source_generation)
@@ -17974,17 +18000,31 @@ class ProxyFeature(Feature):
 
         task.add_done_callback(consume)
 
+    def _ingress_config_for_generation(
+        self, source_generation: int,
+        selected_config: Mapping[str, Any] | None,
+    ) -> Mapping[str, Any]:
+        """Select the config adopted by the exact child when it emitted."""
+        if selected_config is not None:
+            return selected_config
+        live_applied = self._live_applied_ingress_config
+        if live_applied is not None and live_applied[0] == source_generation:
+            return live_applied[1]
+        if self._restart_inventory_child_generation == source_generation:
+            launch_config = self._restart_inventory_child_config
+            if launch_config is not None:
+                return launch_config
+        return self._host_config
+
     def _selected_ingress_config_generation(
         self, source_generation: int,
         selected_config: Mapping[str, Any] | None,
     ) -> int:
         """Pin a buffered callback to its selected config, including A → B → A."""
 
-        if (selected_config is None
-                and self._restart_inventory_child_generation == source_generation):
-            selected_config = self._restart_inventory_child_config
-        if selected_config is None:
-            selected_config = self._host_config
+        selected_config = self._ingress_config_for_generation(
+            source_generation, selected_config,
+        )
         return self._host_config_generation + int(
             not self._same_host_config(selected_config, self._host_config)
         )

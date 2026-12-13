@@ -561,6 +561,19 @@ def _wrapper_method_fields(
 
 def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_values=False):
     """Capture bound class and instance values of a recreated plain wrapper."""
+    # Tool authors may explicitly identify exact dicts used as advancing
+    # execution state (for example, per-argument pagination cursors). Their
+    # container identity and executable members remain selected bindings;
+    # ordinary scalar route fields never qualify for this exemption.
+    mutable_state_fields = getattr(type(tool), "registration_mutable_state_fields", ())
+    if (type(mutable_state_fields) not in (tuple, frozenset)
+            or any(type(name) is not str for name in mutable_state_fields)):
+        raise TypeError("registration_mutable_state_fields must be exact string names")
+    mutable_state_fields = frozenset(mutable_state_fields)
+    instance_fields = getattr(tool, "__dict__", {})
+    if any(type(instance_fields.get(name)) is not dict for name in mutable_state_fields):
+        raise TypeError("registration mutable state fields must be instance dictionaries")
+
     # A rebuilt wrapper can allocate its own lock without changing the
     # delegate that runs under that lock.
     def freeze(value, *, dispatch=False):
@@ -650,6 +663,7 @@ def _wrapper_bindings(tool, *, include_execution_state=True, include_dispatch_va
         # input, including scalar destinations on a retained concrete handle.
         # Direct writes were removed from execution_fields above.
         return (name in execution_fields
+                and name not in mutable_state_fields
                 and not (type(value) is list
                          and list_field_uses.get(name) == (True, True)))
 

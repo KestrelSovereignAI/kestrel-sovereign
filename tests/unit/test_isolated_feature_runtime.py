@@ -357,6 +357,8 @@ class FakeIsolatedClient:
     def on_event(self, handler):
         self.event_handler = handler
 
+    on_event.replaces_existing_handler = True
+
 
 class TelegramChannelClient(FakeIsolatedClient):
     """An isolated client which explicitly negotiates the Telegram bridge."""
@@ -18987,7 +18989,7 @@ async def test_sdk_restart_subscribes_before_startup_notifications_overflow(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("registration", ["add_event_handler", "subscribe"])
+@pytest.mark.parametrize("registration", ["add_event_handler", "subscribe", "on_event"])
 async def test_additive_event_subscription_replaces_facade_on_recovery(
     monkeypatch, tmp_path, registration,
 ):
@@ -18998,8 +19000,6 @@ async def test_additive_event_subscription_replaces_facade_on_recovery(
     clients = []
 
     class AdditiveClient(FakeIsolatedClient):
-        on_event = None
-
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
             self.handlers = []
@@ -19011,6 +19011,9 @@ async def test_additive_event_subscription_replaces_facade_on_recovery(
         def subscribe(self, handler):
             self.handlers.append(handler)
 
+        def on_event(self, handler):
+            self.handlers.append(handler)
+
         async def health(self):
             if unhealthy.is_set():
                 unhealthy.clear()
@@ -19019,6 +19022,9 @@ async def test_additive_event_subscription_replaces_facade_on_recovery(
 
     if registration == "subscribe":
         AdditiveClient.add_event_handler = None
+    elif registration == "on_event":
+        AdditiveClient.add_event_handler = None
+        AdditiveClient.subscribe = None
 
     agent = Mock(did=_TEST_AGENT_DID, features={})
     agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
@@ -19653,6 +19659,64 @@ async def test_startup_malformed_telegram_pair_is_not_legacy_ingress(
 
 
 @pytest.mark.asyncio
+async def test_live_applied_config_owns_inventory_callback_after_reconciliation(
+    monkeypatch, tmp_path,
+):
+    """A callback from the applied candidate survives a stale replica repair."""
+    storage = _CASStorage()
+    delivered = []
+
+    class LiveClient(FakeIsolatedClient):
+        supports_config_transition = True
+
+        async def prepare_config_transition(self, config):
+            self.emit_candidate = config.get("label") == "new"
+            return ConfigTransitionResult.applied()
+
+        async def list_tools(self):
+            if getattr(self, "emit_candidate", False):
+                self.emit_candidate = False
+                key = {"dedupe_key": "event"}
+                await self.event_handler({
+                    "type": "channel.inbound",
+                    "payload": {
+                        "message": {"id": "event", "metadata": key},
+                        "_host_ingress_ack": {"name": "ack", "payload": key},
+                    },
+                })
+            return await super().list_tools()
+
+        async def call_host_ingress(self, name, payload=None):
+            return {"status": "ok", "http_status": 200}
+
+    def proxy():
+        agent = Mock(did=_TEST_AGENT_DID, features={})
+        agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+        agent.storage = storage
+        return ProxyFeature(agent, _cfg_runtime(), client_factory=LiveClient)
+
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    stale, remote = proxy(), proxy()
+
+    async def route(message, **_kwargs):
+        delivered.append(message["id"])
+        return SimpleNamespace(durably_admitted=True)
+
+    stale._route_validated_inbound = route
+    try:
+        await stale.initialize()
+        await remote.initialize()
+        await remote.set_config({"label": "remote"})
+        await stale.set_config({"label": "new"})
+        await asyncio.sleep(0)
+        assert delivered == ["event"]
+        assert stale._ack_only_restart_generation is None
+    finally:
+        await stale.shutdown()
+        await remote.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_deferred_ack_drops_after_same_child_config_change(monkeypatch, tmp_path):
     """An ACK-only producer must restart after its selected config expires."""
     from tests.utils.async_waits import wait_until
@@ -20145,12 +20209,15 @@ async def test_recovery_subscribes_post_start_for_on_event_facade(monkeypatch, t
     feature = ProxyFeature(agent, _cfg_runtime(), client_factory=RunningFacade)
     try:
         await feature.initialize()
+        old_client = feature._client
         unhealthy.set()
         await wait_until(
             lambda: feature._health_restart_count == 1,
             timeout=10, message="Post-start subscription prevented recovery",
         )
-        assert feature._client.starts == 2
+        assert old_client.stopped
+        assert feature._client is not old_client
+        assert feature._client.starts == 1
         assert feature._client.event_handler is not None
         assert not feature._traffic_gate.sealed
     finally:

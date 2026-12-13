@@ -351,6 +351,84 @@ def test_concrete_helper_cursor_can_advance():
     validate()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_catalog", [False, True])
+async def test_declared_per_key_cursor_state_survives_two_calls(from_catalog):
+    """An owned cursor map can advance without changing its selected tool."""
+    class PagedTool(_Tool):
+        registration_mutable_state_fields = ("cursors",)
+
+        def __init__(self):
+            super().__init__("sample")
+            self.cursors = {}
+
+        async def execute(self, *, collection):
+            page = self.cursors.get(collection, 0) + 1
+            self.cursors[collection] = page
+            return page
+
+    tool = PagedTool()
+    if from_catalog:
+        host = SimpleNamespace(features={})
+        feature = SimpleNamespace(agent=host, enabled=True, get_tools=lambda: [tool])
+        host.features["sample"] = feature
+        validate = _capture_tool_feature_registration(
+            host, tool, feature, from_catalog=True,
+        )
+    else:
+        host = SimpleNamespace(
+            _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+        )
+        validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    assert await tool.execute(collection="inbox") == 1
+    validate()
+    assert await tool.execute(collection="inbox") == 2
+    validate()
+
+
+def test_declared_cursor_state_still_pins_callable_delegates():
+    """A mutable state declaration cannot replace an executable delegate."""
+    class RoutedTool(_Tool):
+        registration_mutable_state_fields = ("cursors",)
+
+        def __init__(self):
+            super().__init__("sample")
+            self.cursors = {"next": lambda: "first"}
+
+        async def execute(self):
+            return self.cursors["next"]()
+
+    tool = RoutedTool()
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    validate = _capture_tool_feature_registration(host, tool)
+    validate()
+    tool.cursors["next"] = lambda: "different"
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        validate()
+
+
+def test_mutable_state_declaration_cannot_exempt_scalar_backend():
+    class RoutedTool(_Tool):
+        registration_mutable_state_fields = ("client",)
+
+        def __init__(self):
+            super().__init__("sample")
+            self.client = object()
+
+        async def execute(self):
+            return self.client
+
+    tool = RoutedTool()
+    host = SimpleNamespace(
+        _direct_tools={"sample": tool}, _tool_to_feature={}, _explored_features={},
+    )
+    with pytest.raises(TypeError, match="instance dictionaries"):
+        _capture_tool_feature_registration(host, tool)
+
+
 def test_instance_assigned_execute_pins_its_wrapper_dispatch_map():
     """A closure over its own tool must retain the fields that execution reads."""
     tool = _Tool("sample")
