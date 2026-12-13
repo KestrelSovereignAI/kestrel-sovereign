@@ -9150,6 +9150,7 @@ class ProxyFeature(Feature):
         *,
         register_channel_bridge: bool = True,
         preserve_tool_handles: bool = False,
+        bounded_lifecycle: bool = False,
     ) -> None:
         """Build + start the isolated client from its effective config, then
         wire event handling, tools, and the channel bridge.
@@ -9171,7 +9172,10 @@ class ProxyFeature(Feature):
         previous_tools = self._tools
         previous_catalog_context = self._published_catalog_context
         previous_ui_contributions = self._idle_ui_contributions
-        client, tools = await self._start_detached_client(effective_config, child_environment=child_environment)
+        client, tools = await self._start_detached_client(
+            effective_config, child_environment=child_environment,
+            bounded_lifecycle=bounded_lifecycle,
+        )
         # A terminal cleanup can latch while a detached start awaits.  Do not
         # publish that child behind a sealed gate; retire it before reporting
         # the terminal lifecycle boundary to the caller.
@@ -9343,6 +9347,7 @@ class ProxyFeature(Feature):
     async def _start_detached_client(
         self, config: Optional[Dict[str, Any]] = None, *,
         child_environment: Dict[str, str] | None = None,
+        bounded_lifecycle: bool = False,
     ) -> tuple[Any, List[AgentTool]]:
         """Start a child without making it reachable through this proxy.
 
@@ -9368,19 +9373,44 @@ class ProxyFeature(Feature):
         try:
             started = asyncio.get_running_loop().time()
             self._assert_child_start_allowed()
-            await _maybe_await(client.start())
+            if bounded_lifecycle:
+                await _await_owned_facade_lifecycle_operation(
+                    client.start(),
+                    name=f"isolated-replacement-start:{self.name}",
+                    on_timeout=lambda: self._fence_terminal_retirement_timeout(client),
+                    on_late_task=lambda task: self._retain_terminal_lifecycle_task(task, client),
+                )
+            else:
+                await _maybe_await(client.start())
             self._assert_child_start_allowed()
             self._capture_process_identity(client)
             # Inside the guard: a refused schema (IsolatedToolSchemaError)
             # must retire this child, which nothing else would reach.
-            tools = await self._read_client_tool_inventory(client)
+            if bounded_lifecycle:
+                advertised = await _await_owned_facade_lifecycle_operation(
+                    client.list_tools(),
+                    name=f"isolated-replacement-inventory:{self.name}",
+                    on_timeout=lambda: self._fence_terminal_retirement_timeout(client),
+                    on_late_task=lambda task: self._retain_terminal_lifecycle_task(task, client),
+                )
+                tools = await self._read_client_tool_inventory(
+                    client, advertised=advertised,
+                )
+            else:
+                tools = await self._read_client_tool_inventory(client)
             self._last_cold_start_seconds = asyncio.get_running_loop().time() - started
         except BaseException as exc:
             try:
-                await self._retire_detached_client(client)
+                retired = await self._retire_detached_client(client)
             except BaseException as cleanup_error:
                 raise execution_terminal_error(exc, cleanup_error)
+            if bounded_lifecycle and not retired:
+                raise _FacadeLifecycleOperationTimedOut(
+                    "isolated replacement retirement did not settle"
+                ) from exc
             if is_execution_control_error(exc):
+                raise
+            if bounded_lifecycle and isinstance(exc, (EOFError, _FacadeLifecycleOperationTimedOut)):
                 raise
             if isinstance(
                 exc,
@@ -16589,8 +16619,30 @@ class ProxyFeature(Feature):
                                 # would discard the replacement's events; a
                                 # new facade gets a new exact-child callback.
                                 self._unpublish_client(client)
+                                self._forget_terminal_stop_completion(client)
                                 started = asyncio.get_running_loop().time()
-                                await self._connect_client(self._host_config)
+                                while True:
+                                    try:
+                                        await self._connect_client(
+                                            self._host_config, bounded_lifecycle=True,
+                                        )
+                                        break
+                                    except EOFError:
+                                        # The bounded startup retired the
+                                        # candidate before exposing this
+                                        # transport error. Retry with a new
+                                        # facade only when no exact child or
+                                        # lifecycle task remains unsettled.
+                                        if (self._client is not None
+                                                or self._terminal_retirement_clients
+                                                or self._terminal_cleanup_uncertain):
+                                            raise
+                                        consecutive_restart_failures += 1
+                                        if consecutive_restart_failures >= _SUPERVISOR_RESTART_FAILURE_LIMIT:
+                                            raise
+                                        backoff = min(backoff * 2, 30.0)
+                                        await asyncio.sleep(backoff)
+                                        self._assert_child_start_allowed()
                                 self._assert_child_start_allowed()
                                 require_execution_work(self.agent)
                                 self._capture_process_identity(self._client)

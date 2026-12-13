@@ -18625,10 +18625,107 @@ async def test_health_restart_rebinds_constructor_only_callback(monkeypatch, tmp
         await wait_until(lambda: feature._health_restart_count == 1,
                          timeout=15, message="Replacement child did not publish")
         assert feature._client is not old_client
+        assert not any(marker.client() is old_client for marker in
+                       feature._terminal_stop_completed_client_markers)
         await old_callback(inbound("retired"))
         await feature._client.kwargs["event_handler"](inbound("replacement"))
         await wait_until(lambda: delivered == ["replacement"],
                          timeout=2, message="Replacement event did not route")
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_constructor_only_recovery_retries_retired_inventory_failure(monkeypatch, tmp_path):
+    """A failed replacement is retired before a fresh facade is retried."""
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+    clients = []
+
+    class ConstructorOnlyClient(FakeIsolatedClient):
+        on_event = None
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            clients.append(self)
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+        async def list_tools(self):
+            if len(clients) == 2:
+                raise EOFError("replacement inventory was cut off")
+            return await super().list_tools()
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=ConstructorOnlyClient)
+    try:
+        await feature.initialize()
+        unhealthy.set()
+        await wait_until(lambda: feature._health_restart_count == 1,
+                         timeout=15, message="Replacement did not recover")
+        assert len(clients) == 3
+        assert clients[1].stopped
+        assert feature._client is clients[2]
+        assert not feature._traffic_gate.sealed
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hang_stage", ["start", "inventory"])
+async def test_constructor_only_recovery_bounds_replacement_lifecycle(
+    monkeypatch, tmp_path, hang_stage,
+):
+    """A stuck replacement cannot hold the reload lock indefinitely."""
+    from tests.utils.async_waits import wait_until
+
+    unhealthy = asyncio.Event()
+    clients = []
+
+    class ConstructorOnlyClient(FakeIsolatedClient):
+        on_event = None
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            clients.append(self)
+
+        async def health(self):
+            if unhealthy.is_set():
+                unhealthy.clear()
+                return False
+            return True
+
+        async def start(self):
+            if len(clients) == 2 and hang_stage == "start":
+                await asyncio.Event().wait()
+            await super().start()
+
+        async def list_tools(self):
+            if len(clients) == 2 and hang_stage == "inventory":
+                await asyncio.Event().wait()
+            return await super().list_tools()
+
+    agent = Mock(did=_TEST_AGENT_DID, features={})
+    agent.storage_path = str(tmp_path / "agent" / "kestrel_prime.db")
+    monkeypatch.setenv("KESTREL_FEATURE_TESTFEATURE_BIN", "/bin/test-service")
+    feature = ProxyFeature(agent, _cfg_runtime(), client_factory=ConstructorOnlyClient)
+    monkeypatch.setattr(isolated_runtime, "_FACADE_LIFECYCLE_OPERATION_TIMEOUT", 0.02)
+    try:
+        await feature.initialize()
+        unhealthy.set()
+        await wait_until(lambda: feature._terminal_lifecycle_latched,
+                         timeout=3, message="Stuck replacement did not seal")
+        async with asyncio.timeout(1):
+            await feature._reload_lock.acquire()
+            feature._reload_lock.release()
+        assert feature._traffic_gate.sealed
     finally:
         await feature.shutdown()
 
