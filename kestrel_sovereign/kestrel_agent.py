@@ -7491,7 +7491,9 @@ class KestrelAgent(
                 f"'{feature.name}'"
             )
 
-    async def _register_runtime_feature_permissions(self, feature: "Feature") -> None:
+    async def _register_runtime_feature_permissions(
+        self, feature: "Feature", *, tools: Optional[List[Any]] = None,
+    ) -> None:
         """Apply one runtime-enabled feature's permissions before exposure.
 
         Boot uses ``SecurityFeature.post_all_features_loaded`` once discovery
@@ -7510,7 +7512,10 @@ class KestrelAgent(
             or not bool(getattr(security, "enabled", True))
         ):
             return
-        await security.register_feature_tools(feature.name, feature)
+        if tools is None:
+            await security.register_feature_tools(feature.name, feature)
+        else:
+            await security.register_feature_tools(feature.name, feature, tools=tools)
 
     def _wire_feature_a2a(self, feature: "Feature") -> None:
         """Register a feature's native skills with the host task manager.

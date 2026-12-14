@@ -9,7 +9,7 @@ import asyncio
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 from kestrel_sovereign.features.base import Feature, tool
 from kestrel_sovereign.features.enum_coerce import normalize_choice as _normalize_choice
@@ -245,7 +245,7 @@ def default_permission_for_tool(
     """
     return _DEFAULT_PERMISSION_BY_TOOL.get(feature_name, {}).get(tool_name)
 from kestrel_sdk.hooks.base import Hook
-from kestrel_sdk.tools.base import ToolCategory
+from kestrel_sdk.tools.base import AgentTool, ToolCategory
 from kestrel_sdk.tools.result import ToolResult
 
 from kestrel_sovereign.execution_custody import is_execution_control_error
@@ -575,6 +575,7 @@ class SecurityFeature(Feature):
         feature: Feature,
         *,
         is_demo_server: Optional[bool] = None,
+        tools: Optional[Sequence[AgentTool]] = None,
     ) -> None:
         """Register one feature's tool and dispatch permission rows.
 
@@ -590,15 +591,11 @@ class SecurityFeature(Feature):
         assert_sdk_permission_level_parity()
         from kestrel_sovereign.features.isolated_runtime import ProxyFeature
 
+        inventory = feature.get_tools() if tools is None else tools
         if isinstance(feature, ProxyFeature):
-            owners_by_tool: Dict[str, set[str]] = {}
-            for candidate in self.agent.features.values():
-                if not isinstance(candidate, ProxyFeature):
-                    continue
-                tool_names = (candidate.tool_name, *(tool.name for tool in candidate.get_tools()))
-                for name in tool_names:
-                    owners_by_tool.setdefault(name, set()).add(candidate.name)
-            await self.permission_store.reconcile_isolated_proxy_permissions(owners_by_tool)
+            await self.permission_store.reconcile_isolated_proxy_permissions(
+                feature_name, {feature.tool_name, *(tool.name for tool in inventory)},
+            )
         if is_demo_server is None:
             is_demo_server = os.environ.get(
                 "KESTREL_DEMO_SERVER", ""
@@ -642,7 +639,7 @@ class SecurityFeature(Feature):
         # rather than replace, Sovereign's static rails. The static map
         # includes destructive approval floors and established ALLOW
         # migrations needed by unattended reconciliation.
-        for tool_obj in feature.get_tools():
+        for tool_obj in inventory:
             static_override = default_permission_for_tool(
                 feature_name, tool_obj.name
             )
