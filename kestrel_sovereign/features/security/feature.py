@@ -911,7 +911,7 @@ class SecurityFeature(Feature):
         try:
             if tool_name:
                 await self.permission_store.set_permission(
-                    feature_name, tool_name, perm_level
+                    feature_name, tool_name, perm_level, operator_edit=True,
                 )
                 return ToolResult.ok(
                     confirmation=self._format_permission_confirmation(

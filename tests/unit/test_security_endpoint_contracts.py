@@ -125,6 +125,7 @@ def test_retired_proxy_permissions_are_read_only_over_http(tmp_path):
         await store.initialize()
         await store.register_tool("ProxyFeature", "record", PermissionLevel.DENY)
         await store.register_tool("ProbeFeature", "record", PermissionLevel.ASK)
+        await store.register_tool("probe_feature", "record", PermissionLevel.ALLOW)
 
     asyncio.run(seed_permissions())
     security = SimpleNamespace(permission_store=store)
@@ -150,11 +151,13 @@ def test_retired_proxy_permissions_are_read_only_over_http(tmp_path):
                     assert "named feature" in refused.json()["detail"]
                 applied = client.post(
                     "/api/security/permissions", headers=_api_headers(),
-                    json={"feature": "ProbeFeature", "tool": "record", "level": "auto"},
+                    json={"feature": "ProbeFeature", "tool": "record", "level": "ask"},
                 )
                 assert applied.status_code == 200
         assert asyncio.run(store.get_permission("ProxyFeature", "record")) is PermissionLevel.DENY
-        assert asyncio.run(store.get_permission("ProbeFeature", "record")) is PermissionLevel.AUTO
+        assert asyncio.run(store.get_permission("ProbeFeature", "record")) is PermissionLevel.ASK
+        asyncio.run(store.reconcile_isolated_proxy_permissions("ProbeFeature", {"record"}))
+        assert asyncio.run(store.get_permission("probe_feature", "record")) is PermissionLevel.ASK
     finally:
         _restore_app(app, original)
 
