@@ -165,6 +165,21 @@ feature, instead of importing the class it instantiates a **proxy `Feature`**:
 4. On-demand provision: `uv venv` + `uv pip install` of the service project
    (opt-in; gives true "feature brings its own venv" UX).
 
+#### Operator permissions
+
+The permission tree, feature dispatch and tool hooks use the registered
+feature name for isolated services. An operator can grant a specific tool
+permission without enabling global Auto. The dispatch entry and each called
+tool keep their own permission.
+
+When an agent loads an isolated feature, Core reconciles old tool permissions
+stored under the shared `ProxyFeature` name. It moves a row only if the tool
+has a unique owner in the loaded features and the permission history. An
+existing feature-specific decision takes precedence unless the legacy row
+requires an explicit approval or denial. Ambiguous legacy grants remain
+inactive for operator review. Hard restrictions on ambiguous rows still
+apply to matching isolated tools.
+
 #### Rolling config authority and operator boundary
 
 An isolated proxy's durable config is DID-scoped for new agents.  Older

@@ -489,7 +489,7 @@ async def _complete_feature_deferred_result(
         hook_event_name=HookEvent.POST_TOOL_USE.value,
         tool_name=tool_name,
         tool_input=tool_input,
-        feature_name=type(feature).__name__,
+        feature_name=feature.name,
         tool_response=result,
         execution_time_ms=int((time.time() - exec_start) * 1000),
     )
@@ -2427,7 +2427,7 @@ class Feature(_SdkFeature):
                         hook_event_name=HookEvent.PRE_TOOL_USE.value,
                         tool_name=tool_name,
                         tool_input=args,
-                        feature_name=type(self).__name__,
+                        feature_name=self.name,
                     )
                     hook_output = await hooks_manager.execute_hooks(
                         HookEvent.PRE_TOOL_USE, hook_input,
@@ -2564,7 +2564,7 @@ class Feature(_SdkFeature):
                         hook_event_name=HookEvent.POST_TOOL_USE.value,
                         tool_name=tool_name,
                         tool_input=effective_args,
-                        feature_name=type(self).__name__,
+                        feature_name=self.name,
                         tool_response=(
                             serialized
                             if isinstance(serialized, dict)
