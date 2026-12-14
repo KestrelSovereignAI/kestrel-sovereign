@@ -13,7 +13,9 @@ import pytest
 import pytest_asyncio
 import tempfile
 import os
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, AsyncMock
 from datetime import datetime, timedelta, timezone
 
@@ -1792,6 +1794,22 @@ class TestSecurityFeature:
         agent._agent_manager = None
         agent.agent_manager = None
         return SpawnFeature(agent)
+
+    @pytest.mark.asyncio
+    async def test_core_permission_registration_needs_no_isolated_runtime(self, tmp_path, monkeypatch):
+        from kestrel_sovereign.features.base import feature_hook_name
+
+        monkeypatch.setitem(sys.modules, "kestrel_sovereign.features.isolated_runtime", None)
+        agent = SimpleNamespace(storage_path=str(tmp_path / "security.db"))
+        security = SecurityFeature(agent)
+        spawn = SpawnFeature(agent)
+        agent.features = {spawn.name: spawn}
+        await security.initialize()
+        await security.post_all_features_loaded(agent)
+        assert feature_hook_name(spawn) == "SpawnFeature"
+        assert await security.permission_store.get_permission(
+            "SpawnFeature", "terminate_child",
+        ) is PermissionLevel.ALWAYS_ASK
 
     @pytest.mark.asyncio
     async def test_terminate_child_registers_on_static_always_ask_rail(

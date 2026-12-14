@@ -4,6 +4,7 @@ import sys
 import time
 from types import SimpleNamespace
 
+import aiosqlite
 import pytest
 from kestrel_sdk.llm import ToolCall
 
@@ -24,6 +25,7 @@ async def test_isolated_dispatch_and_leaf_use_visible_permission_rows(
 ):
     effect = tmp_path / "permission-probe.txt"
     reveal = tmp_path / "reveal-late-tool"
+    replacement = tmp_path / "reveal-on-restart"
     service = tmp_path / "permission_probe_service"
     service.write_text(
         f"#!{sys.executable}\n"
@@ -37,15 +39,23 @@ async def test_isolated_dispatch_and_leaf_use_visible_permission_rows(
         "class ProbeService(IsolatedFeatureService):\n"
         "    async def get_tools(self):\n"
         "        tools = await super().get_tools()\n"
-        f"        if not Path({str(reveal)!r}).is_file():\n"
-        "            return [tool for tool in tools if tool.name != 'permission_probe_late']\n"
-        "        return tools\n"
+        "        visible = set(visible_tools())\n"
+        "        return [tool for tool in tools if tool.name in visible]\n"
+        "def visible_tools():\n"
+        "    yield 'permission_probe_record'\n"
+        f"    if Path({str(reveal)!r}).is_file():\n"
+        "        yield 'permission_probe_late'\n"
+        f"    if Path({str(replacement)!r}).is_file():\n"
+        "        yield 'permission_probe_replacement'\n"
         "service = ProbeService(name='permission-probe', version='1.0.0')\n"
         "service.register_tool(ToolMetadata(name='permission_probe_record', "
         "description='Record a test effect', input_schema={'type': 'object', "
         "'properties': {}}), record)\n"
         "service.register_tool(ToolMetadata(name='permission_probe_late', "
         "description='Record a late test effect', input_schema={'type': 'object', "
+        "'properties': {}}), record)\n"
+        "service.register_tool(ToolMetadata(name='permission_probe_replacement', "
+        "description='Record a replacement test effect', input_schema={'type': 'object', "
         "'properties': {}}), record)\n"
         "asyncio.run(service.run_stdio())\n",
         encoding="utf-8",
@@ -73,8 +83,10 @@ async def test_isolated_dispatch_and_leaf_use_visible_permission_rows(
         tools = {tool.name: tool for tool in feature.get_tools()}
         leaf, = tools
         dispatch = feature.tool_name
-        await store.set_permission("ProxyFeature", leaf, PermissionLevel.DENY)
-        await store.set_permission("ProxyFeature", "permission_probe_late", PermissionLevel.DENY)
+        await store.register_tool("ProxyFeature", leaf, PermissionLevel.DENY)
+        await store.register_tool("ProxyFeature", "permission_probe_late", PermissionLevel.DENY)
+        replacement_tool = "permission_probe_replacement"
+        await store.register_tool("ProxyFeature", replacement_tool, PermissionLevel.DENY)
         # Runtime enable admits a staged feature before it joins the registry.
         await security.register_feature_tools(feature.name, feature)
         assert await store.get_permission(feature.name, leaf) is PermissionLevel.DENY
@@ -129,13 +141,18 @@ async def test_isolated_dispatch_and_leaf_use_visible_permission_rows(
         assert f"{feature.name}.{leaf}" in denied_leaf["error"]
         assert not effect.exists()
 
-        # Only the canonical row can block this scheduled action. The legacy
-        # row allows it and global Auto is on for this isolated fixture.
+        # Remove this fixture's old row so the scheduled action can only be
+        # blocked by the canonical DENY when global Auto is on.
         database = agent.tool_effect_store.database
         scheduler = SchedulerFeature(agent)
         scheduler._db, scheduler._agent_id = database, agent.did
         runner = SchedulerRunner(database, agent.did, scheduler._lookup_and_run_tool)
-        await store.set_permission("ProxyFeature", leaf, PermissionLevel.AUTO)
+        async with aiosqlite.connect(store.db_path) as db:
+            await db.execute(
+                "DELETE FROM security_permissions WHERE feature_name = ? AND tool_name = ?",
+                ("ProxyFeature", leaf),
+            )
+            await db.commit()
         await store.set_global_auto_mode_scope("always")
         try:
             await seed_occurrence(SimpleNamespace(database=database), runner, leaf, {})
@@ -161,9 +178,16 @@ async def test_isolated_dispatch_and_leaf_use_visible_permission_rows(
         assert late in {tool.name for tool in feature.get_tools()}
         assert await store.get_permission(feature.name, late) is PermissionLevel.DENY
 
+        replacement.touch()
+        previous_client = feature._client
+        await feature.reload()
+        assert feature._client is not previous_client
+        assert replacement_tool in {tool.name for tool in feature.get_tools()}
+        assert await store.get_permission(feature.name, replacement_tool) is PermissionLevel.DENY
+
         await store.set_permission(feature.name, dispatch, PermissionLevel.AUTO)
         await store.set_permission(feature.name, leaf, PermissionLevel.AUTO)
-        assert await agent._get_denied_tools(feature.name) == {late}
+        assert await agent._get_denied_tools(feature.name) == {late, replacement_tool}
         tools = {tool.name: tool for tool in feature.get_tools()}
         assert (await execute_leaf())["status"] == "ok"
         assert effect.read_text(encoding="utf-8") == "called\n"
