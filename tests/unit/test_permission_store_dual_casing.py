@@ -151,6 +151,20 @@ async def test_isolated_permission_reconciliation_refuses_ambiguous_grant(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_explicit_bulk_permission_clears_stale_session_and_alias_grants(tmp_path):
+    store = PermissionStore(str(tmp_path / "perms.db"))
+    await store.initialize()
+    await store.set_permission("ProbeFeature", "read", PermissionLevel.AUTO)
+    await store.set_permission("probe_feature", "read", PermissionLevel.ALLOW)
+    await store.set_permission("ProbeFeature", "read", PermissionLevel.ALLOW, scope="session")
+
+    await store.set_feature_permission("ProbeFeature", PermissionLevel.ASK)
+
+    assert await store.get_permission("ProbeFeature", "read") is PermissionLevel.ASK
+    assert await store.get_permission("probe_feature", "read") is PermissionLevel.ASK
+
+
+@pytest.mark.asyncio
 async def test_get_permission_finds_pascalcase_when_queried_snake(tmp_path):
     """Legacy snake-cased callers reading a PascalCase row still get ALLOW.
 

@@ -176,9 +176,10 @@ Before a new isolated tool inventory becomes callable, Core carries forward
 old `DENY` and `ALWAYS_ASK` restrictions stored under the shared
 `ProxyFeature` name. It preserves the legacy records for rollback and applies
 each restriction revision once per matching feature. A later Console
-decision therefore survives a restart. The Console shows the legacy group as
-read-only because its records do not identify which service received the
-approval. Edit the permission through the feature's own group.
+decision replaces earlier alias rules and supersedes any current legacy
+restriction, even when the feature is disabled. The Console shows the legacy
+group as read-only because its records do not identify which service received
+the approval. Edit the permission through the feature's own group.
 
 #### Rolling config authority and operator boundary
 

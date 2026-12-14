@@ -624,7 +624,8 @@ class PermissionStore:
                     feature_name TEXT NOT NULL,
                     tool_name TEXT NOT NULL,
                     legacy_feature_name TEXT NOT NULL,
-                    legacy_revision TEXT NOT NULL,
+                    legacy_level TEXT NOT NULL,
+                    legacy_updated_at TEXT NOT NULL,
                     PRIMARY KEY (feature_name, tool_name, legacy_feature_name)
                 )
             """)
@@ -828,26 +829,25 @@ class PermissionStore:
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute("BEGIN IMMEDIATE")
             cursor = await db.execute(
-                "SELECT legacy.feature_name, legacy.tool_name, legacy.level, "
-                "legacy.updated_at, applied.legacy_revision "
+                "SELECT legacy.tool_name, legacy.level "
                 "FROM security_permissions AS legacy "
                 "LEFT JOIN security_proxy_permission_reconciliations AS applied "
                 "ON applied.feature_name = ? AND applied.tool_name = legacy.tool_name "
                 "AND applied.legacy_feature_name = legacy.feature_name "
-                "WHERE legacy.feature_name IN (?, ?) AND legacy.level IN (?, ?)",
+                "AND applied.legacy_level = legacy.level "
+                "AND applied.legacy_updated_at = legacy.updated_at "
+                "WHERE applied.feature_name IS NULL "
+                "AND legacy.feature_name IN (?, ?) AND legacy.level IN (?, ?)",
                 (feature_name, *_LEGACY_PROXY_PERMISSION_GROUPS,
                  PermissionLevel.DENY.value, PermissionLevel.ALWAYS_ASK.value),
             )
-            restrictions: Dict[str, List[tuple[str, str, str]]] = {}
-            for name, tool, level, updated_at, applied_revision in await cursor.fetchall():
-                revision = json.dumps((level, updated_at))
-                if tool in tool_names and revision != applied_revision:
-                    restrictions.setdefault(tool, []).append((name, level, revision))
+            restrictions: Dict[str, List[PermissionLevel]] = {}
+            for tool, level in await cursor.fetchall():
+                if tool in tool_names:
+                    restrictions.setdefault(tool, []).append(PermissionLevel(level))
 
-            for tool, rows in restrictions.items():
-                legacy_level = _resolve_levels(
-                    [PermissionLevel(level) for _, level, _ in rows],
-                )
+            for tool, levels in restrictions.items():
+                legacy_level = _resolve_levels(levels)
                 cursor = await db.execute(
                     f"SELECT 1 FROM security_permissions WHERE feature_name IN ({placeholders}) "
                     "AND tool_name = ? AND level = ?",
@@ -863,15 +863,24 @@ class PermissionStore:
                         "WHERE security_permissions.level != excluded.level",
                         (feature_name, tool, legacy_level.value, "Migrated isolated tool permission"),
                     )
-                await db.executemany(
-                    "INSERT INTO security_proxy_permission_reconciliations "
-                    "(feature_name, tool_name, legacy_feature_name, legacy_revision) "
-                    "VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT(feature_name, tool_name, legacy_feature_name) DO UPDATE SET "
-                    "legacy_revision = excluded.legacy_revision",
-                    [(feature_name, tool, name, revision) for name, _, revision in rows],
-                )
+                await self._record_legacy_proxy_revisions(db, [feature_name], tool)
             await db.commit()
+
+    async def _record_legacy_proxy_revisions(
+        self, db: aiosqlite.Connection, feature_names: list[str], tool_name: str,
+    ) -> None:
+        """Record the old decisions applied or superseded in this transaction."""
+        await db.executemany(
+            "INSERT INTO security_proxy_permission_reconciliations "
+            "(feature_name, tool_name, legacy_feature_name, legacy_level, legacy_updated_at) "
+            "SELECT ?, tool_name, feature_name, level, updated_at FROM security_permissions "
+            "WHERE tool_name = ? AND feature_name IN (?, ?) AND level IN (?, ?) "
+            "ON CONFLICT(feature_name, tool_name, legacy_feature_name) DO UPDATE SET "
+            "legacy_level = excluded.legacy_level, legacy_updated_at = excluded.legacy_updated_at",
+            [(name, tool_name, *_LEGACY_PROXY_PERMISSION_GROUPS,
+              PermissionLevel.DENY.value, PermissionLevel.ALWAYS_ASK.value)
+             for name in feature_names],
+        )
 
     async def get_permission(
         self,
@@ -1005,6 +1014,8 @@ class PermissionStore:
         level: PermissionLevel,
         scope: str = "always",
         reason: Optional[str] = None,
+        *,
+        operator_edit: bool = False,
     ) -> None:
         """
         Set permission for a tool.
@@ -1015,6 +1026,8 @@ class PermissionStore:
             level: Permission level to set
             scope: "always" (persistent), "session" (in-memory only), "once" (no storage)
             reason: Optional reason for the permission change
+            operator_edit: Replace the prior policy for all aliases and
+                supersede old shared proxy rules in the same transaction.
         """
         _require_editable_permission_group(feature_name)
         key = f"{feature_name}.{tool_name}"
@@ -1024,6 +1037,7 @@ class PermissionStore:
             logger.info(f"Set session permission: {key} = {level.value}")
 
         elif scope == "always":
+            variants = sorted(self.feature_name_variants(feature_name)) if operator_edit else []
             async with aiosqlite.connect(self.db_path) as db:
                 await db.execute("""
                     INSERT INTO security_permissions
@@ -1034,8 +1048,19 @@ class PermissionStore:
                                   reason = excluded.reason,
                                   updated_at = CURRENT_TIMESTAMP
                 """, (feature_name, tool_name, level.value, reason))
+                if variants:
+                    placeholders = ",".join("?" for _ in variants)
+                    await db.execute(
+                        f"UPDATE security_permissions SET level = ?, reason = ?, "
+                        f"updated_at = CURRENT_TIMESTAMP WHERE feature_name IN ({placeholders}) "
+                        "AND tool_name = ?",
+                        (level.value, reason, *variants, tool_name),
+                    )
+                    await self._record_legacy_proxy_revisions(db, variants, tool_name)
                 await db.commit()
 
+            for name in variants:
+                self._session_overrides.pop(f"{name}.{tool_name}", None)
             logger.info(f"Set persistent permission: {key} = {level.value}")
 
         # scope == "once" - no storage, just allow this execution
@@ -1087,7 +1112,8 @@ class PermissionStore:
                 tool.tool_name,
                 level,
                 scope="always",
-                reason=reason
+                reason=reason,
+                operator_edit=True,
             )
 
         logger.info(f"Set feature permission: {canonical_name} = {level.value}")

@@ -256,7 +256,9 @@ async def set_tool_permission(request: Request, data: SetPermissionRequest):
 
     try:
         if data.tool:
-            await security.permission_store.set_permission(data.feature, data.tool, level)
+            await security.permission_store.set_permission(
+                data.feature, data.tool, level, operator_edit=True,
+            )
             response = {"success": True, "message": f"Set {data.feature}.{data.tool} to {data.level}"}
         else:
             await security.permission_store.set_feature_permission(
