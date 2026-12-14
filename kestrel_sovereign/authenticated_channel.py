@@ -273,7 +273,15 @@ class AuthenticatedChannel(asyncio.Protocol):
             return
         self._changed.set()
 
-    async def send(self, payload: bytes) -> None:
+    async def send(
+        self, payload: bytes, *, before_write: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        """Send one frame; revalidate a protected write after any backpressure.
+
+        The original owner's optional guard must be safe to recheck. A
+        refusal retires the channel; neither a queued frame nor a prior
+        successful check is permission to emit when pressure clears.
+        """
         self.require_live()
         if type(payload) is not bytes or not 0 < len(payload) <= self._max_payload:
             raise ValueError("channel payload is outside the configured bound")
@@ -281,15 +289,28 @@ class AuthenticatedChannel(asyncio.Protocol):
             raise AuthenticatedChannelError("channel already has an original sender")
         self._sending = True
         try:
-            while self._paused or self._awaiting_credit:
+            while True:
+                while self._paused or self._awaiting_credit:
+                    self.require_live()
+                    self._changed.clear()
+                    await self._changed.wait()
                 self.require_live()
-                self._changed.clear()
-                await self._changed.wait()
-            self.require_live()
-            self._awaiting_credit = True
-            assert self._session is not None
-            self._write(_MESSAGE, self._session + payload)
-            self.require_live()
+                if before_write is not None:
+                    try:
+                        await before_write()
+                    except BaseException:
+                        self.withdraw()
+                        raise
+                    self.require_live()
+                    if self._paused or self._awaiting_credit:
+                        continue
+                # No scheduling boundary between the final check and
+                # synchronous handoff to the original TLS transport.
+                self._awaiting_credit = True
+                assert self._session is not None
+                self._write(_MESSAGE, self._session + payload)
+                self.require_live()
+                return
         except asyncio.CancelledError:
             self.withdraw()
             raise
