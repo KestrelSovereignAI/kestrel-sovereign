@@ -502,7 +502,7 @@ async def test_native_codex_envelope_audit_refusal_withholds_reply_and_breadcrum
 
 @pytest.mark.asyncio
 async def test_prebody_native_audit_uncertainty_fences_the_original_input(make_host, tmp_path):
-    from kestrel_sovereign.tools.effect_journal import execute_tool_effect
+    from tests.unit.test_tool_effect_execution import execute_tool_effect
 
     host = await make_host(decide=(DISPATCHER, HookOutput.deny('Denied before native work')))
     await host.backend.execute(

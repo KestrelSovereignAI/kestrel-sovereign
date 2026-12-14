@@ -7606,6 +7606,8 @@ class KestrelAgent(
         :meth:`_register_feature` (which additionally handles first-load
         discovery and the mandatory-feature readiness contract).
         """
+        feature._kestrel_activation_pending = True
+        feature._kestrel_activation_token = object()
         require_feature_lifecycle_integrity(self)
         if prepared_contributions is None:
             try:
@@ -7664,7 +7666,13 @@ class KestrelAgent(
             feature.enabled = True
             bump_registry_generation(self)
             self._cached_features_prompt = self._build_features_prompt_section()
+            # Every fallible commit step has completed. New tool selections
+            # can now use this activation's permissions and hooks.
+            feature._kestrel_activation_pending = False
         except (Exception, asyncio.CancelledError, BaseExceptionGroup) as activation_error:
+            # Revoke every capture made during a commit that did not finish.
+            feature._kestrel_activation_pending = True
+            feature._kestrel_activation_token = object()
             # Atomic activation: undo whatever partially registered so a failed
             # enable can't strand hooks / sources / tools. Soft teardown keeps
             # the instance loaded (re-enable-able). If exact-inverse drift makes
@@ -7813,6 +7821,10 @@ class KestrelAgent(
             What the teardown reported: ``RELEASED``, or the outcome
             ``feature.shutdown()`` returned when that was not ``RELEASED``.
         """
+        # Revoke pending selections before the first awaited teardown step.
+        # initialize() may set enabled=True during a later reactivation.
+        feature._kestrel_activation_pending = True
+        feature._kestrel_activation_token = object()
         feature_key = next(
             (key for key, value in self.features.items() if value is feature),
             getattr(feature, "name", None),

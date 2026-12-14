@@ -22,13 +22,23 @@ from kestrel_sovereign.tool_effect_store import (
 from kestrel_sovereign.tools.effect_journal import (
     ToolEffectJournalUnavailable, ToolEffectOutcomeUnconfirmed,
     ToolEffectPrivacyRefused, admit_tool_effect_turn, bind_tool_effect_turn,
-    execute_tool_effect, logical_operation_key, require_persistent_tool_effects,
+    execute_tool_effect as _execute_tool_effect, logical_operation_key,
+    require_persistent_tool_effects,
 )
 from kestrel_sovereign.turn_scope import capture_turn_scope
 from kestrel_sovereign.testing.fixtures import native_tool_effect_agent as native_tool_effect_agent
 
 
 pytestmark = pytest.mark.timeout(30)
+
+
+def _static_registration() -> None:
+    """The synthetic registrations in this component suite never change."""
+
+
+async def execute_tool_effect(owner, **kwargs):
+    kwargs.setdefault("validate_registration", _static_registration)
+    return await _execute_tool_effect(owner, **kwargs)
 
 
 @pytest_asyncio.fixture
@@ -42,6 +52,22 @@ async def admit(owner, key="owned-op"):
         client_key=key, request={"input": "owned-input", "session_id": None},
         invocation_id="owned-invocation",
     )
+
+
+@pytest.mark.asyncio
+async def test_component_effect_without_selected_registration_validator_is_refused(owner, tmp_path):
+    turn = await admit(owner)
+    witness = tmp_path / "effect"
+
+    async def effect():
+        witness.write_text("executed")
+
+    with bind_tool_effect_turn((turn, None)):
+        with pytest.raises(TypeError, match="registration validation is required"):
+            await _execute_tool_effect(owner, registration="unvalidated-tool", arguments={},
+                                       execute=effect)
+    await turn.close()
+    assert not witness.exists()
 
 
 @pytest.mark.asyncio
@@ -196,17 +222,20 @@ async def test_root_close_preserves_an_original_terminal_error_with_uncertain_ef
 
 @pytest.mark.asyncio
 async def test_registration_withdrawal_after_claim_ack_cannot_start_an_effect(owner, tmp_path, monkeypatch):
-    from kestrel_sovereign.agent.tool_allowlist import bump_registry_generation
-
     turn = await admit(owner)
     original = owner.tool_effect_store.claim
     witness = tmp_path / 'must-not-execute'
+    selected = {'current': True}
 
     async def withdraw_after_ack(*args, **kwargs):
         claim = await original(*args, **kwargs)
         assert owner.tool_effect_store.database.owns_open_transaction is False
-        bump_registry_generation(owner)
+        selected['current'] = False
         return claim
+
+    def validate_selected():
+        if not selected['current']:
+            raise ResourceConflict('Original file tool registration changed')
 
     async def effect():
         witness.write_text('unpermitted effect')
@@ -214,7 +243,8 @@ async def test_registration_withdrawal_after_claim_ack_cannot_start_an_effect(ow
     monkeypatch.setattr(owner.tool_effect_store, 'claim', withdraw_after_ack)
     with bind_tool_effect_turn((turn, None)):
         with pytest.raises(ResourceConflict, match='registration changed'):
-            await execute_tool_effect(owner, registration='original-file-tool', arguments={}, execute=effect)
+            await execute_tool_effect(owner, registration='original-file-tool', arguments={},
+                execute=effect, validate_registration=validate_selected)
     await turn.close()
     assert not witness.exists()
     assert await owner.tool_effect_store.database.fetchone('SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
@@ -429,27 +459,31 @@ async def test_native_fixture_refuses_two_primary_database_owners(owner, native_
 
 
 @pytest.mark.asyncio
-async def test_prepared_native_registration_keeps_its_original_generation(owner, tmp_path):
-    from kestrel_sovereign.agent.tool_allowlist import bump_registry_generation, registry_generation
+async def test_prepared_native_registration_keeps_its_original_identity(owner, tmp_path):
     from kestrel_sovereign.tools.effect_journal import bind_tool_effect_registration
     from tests.utils.native_tool_effects import drive_native
 
-    witness = tmp_path / 'stale-prepared-generation-effect'
-    selected_generation = registry_generation(owner)
+    witness = tmp_path / 'stale-prepared-registration-effect'
+    selected = {'current': True}
+
+    def validate_selected():
+        if not selected['current']:
+            raise ResourceConflict('Original prepared registration changed')
+
     async def effect():
-        witness.write_text('stale prepared generation executed')
+        witness.write_text('stale prepared registration executed')
         return {'success': True}
 
     async def operation():
-        with bind_tool_effect_registration(owner, selected_generation, lambda: None):
-            bump_registry_generation(owner)
+        with bind_tool_effect_registration(owner, 0, validate_selected):
+            selected['current'] = False
             try:
                 await execute_tool_effect(owner, registration='prepared-file', arguments={}, execute=effect)
             except ResourceConflict:
                 pass
 
     await drive_native(owner, operation)
-    assert not witness.exists(), 'Prepared native registration refreshed its original generation'
+    assert not witness.exists(), 'Prepared native registration lost its original identity'
     assert await owner.tool_effect_store.database.fetchone(
         'SELECT state FROM tool_effect_claims') == ('NOT_EXECUTED',)
 
