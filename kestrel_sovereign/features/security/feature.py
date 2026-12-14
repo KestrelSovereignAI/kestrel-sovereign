@@ -11,7 +11,7 @@ import os
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Sequence
 
-from kestrel_sovereign.features.base import Feature, tool
+from kestrel_sovereign.features.base import Feature, is_isolated_proxy_feature, tool
 from kestrel_sovereign.features.enum_coerce import normalize_choice as _normalize_choice
 from kestrel_sovereign.features.security.permissions import (
     SEARCH_TOOL_NAME,
@@ -589,10 +589,8 @@ class SecurityFeature(Feature):
         # not consume even a currently familiar value unless the *complete*
         # declaration and enforcement vocabularies still agree.
         assert_sdk_permission_level_parity()
-        from kestrel_sovereign.features.isolated_runtime import ProxyFeature
-
         inventory = feature.get_tools() if tools is None else tools
-        if isinstance(feature, ProxyFeature):
+        if is_isolated_proxy_feature(feature):
             await self.permission_store.reconcile_isolated_proxy_permissions(
                 feature_name, {feature.tool_name, *(tool.name for tool in inventory)},
             )
@@ -830,7 +828,8 @@ class SecurityFeature(Feature):
         tools_count = 0
         for feature in tree:
             icon = state_icon.get(feature.rollup_state, "?")
-            lines.append(f"  {icon} {feature.feature_name} [{feature.rollup_state}]")
+            read_only = " (legacy, read-only)" if feature.read_only else ""
+            lines.append(f"  {icon} {feature.feature_name} [{feature.rollup_state}]{read_only}")
             tools_struct = []
             for tool_obj in feature.tools:
                 tool_icon = level_icon.get(tool_obj.level.value, "?")
@@ -843,6 +842,7 @@ class SecurityFeature(Feature):
             features_data.append({
                 "feature_name": feature.feature_name,
                 "rollup_state": feature.rollup_state,
+                "read_only": feature.read_only,
                 "tools": tools_struct,
             })
 

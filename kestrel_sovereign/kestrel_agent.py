@@ -49,7 +49,7 @@ from kestrel_sovereign.features import (
     discover_features,
     verify_mandatory_feature_set,
 )
-from kestrel_sovereign.features.base import Feature
+from kestrel_sovereign.features.base import Feature, is_isolated_proxy_feature
 from kestrel_sovereign.features.config_validation import validate_feature_config
 from kestrel_sovereign.features.privacy import PrivacyAgent
 from kestrel_sovereign.kestrel_config.constants import SHUTDOWN_TIMEOUT
@@ -7266,7 +7266,6 @@ class KestrelAgent(
             isolated_runtime = sys.modules.get(
                 "kestrel_sovereign.features.isolated_runtime"
             )
-            proxy_type = getattr(isolated_runtime, "ProxyFeature", None)
             configuration_error = getattr(
                 isolated_runtime,
                 "IsolatedRuntimeConfigurationError",
@@ -7277,10 +7276,7 @@ class KestrelAgent(
                 "IsolatedRuntimePreparationError",
                 None,
             )
-            is_isolated_feature = isinstance(proxy_type, type) and isinstance(
-                feature, proxy_type
-            )
-            if not is_isolated_feature:
+            if not is_isolated_proxy_feature(feature):
                 raise
             if isinstance(configuration_error, type) and isinstance(
                 exc, configuration_error

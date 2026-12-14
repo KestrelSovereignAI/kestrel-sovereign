@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 from uuid import uuid4
 from contextvars import ContextVar
@@ -274,11 +275,16 @@ def is_flat_toolresult_envelope(value: Any) -> bool:
     return False
 
 
+def is_isolated_proxy_feature(feature: object) -> bool:
+    """Recognize an existing proxy without importing the optional runtime."""
+    runtime = sys.modules.get("kestrel_sovereign.features.isolated_runtime")
+    proxy_type = getattr(runtime, "ProxyFeature", None)
+    return isinstance(proxy_type, type) and isinstance(feature, proxy_type)
+
+
 def feature_hook_name(feature: Any) -> str:
     """Use the registered identity for an isolated feature's policy hooks."""
-    from kestrel_sovereign.features.isolated_runtime import ProxyFeature
-
-    return feature.name if isinstance(feature, ProxyFeature) else type(feature).__name__
+    return feature.name if is_isolated_proxy_feature(feature) else type(feature).__name__
 
 
 def orchestrator_result_cap() -> int:

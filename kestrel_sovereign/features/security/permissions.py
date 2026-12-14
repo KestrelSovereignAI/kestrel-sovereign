@@ -217,6 +217,18 @@ def _decode_unicode_escapes(text):
 
 
 logger = logging.getLogger(__name__)
+_LEGACY_PROXY_PERMISSION_GROUPS = ("ProxyFeature", "proxy_feature")
+
+
+class RetiredPermissionGroupError(ValueError):
+    """Raised when a write targets the retired shared proxy group."""
+
+
+def _require_editable_permission_group(feature_name: str) -> None:
+    if feature_name in _LEGACY_PROXY_PERMISSION_GROUPS:
+        raise RetiredPermissionGroupError(
+            "Legacy proxy permissions are read-only. Edit the named feature's permission group."
+        )
 
 
 class UnknownFeatureError(ValueError):
@@ -304,6 +316,10 @@ class FeaturePermissions:
     """
     feature_name: str
     tools: List[ToolPermission]
+
+    @property
+    def read_only(self) -> bool:
+        return self.feature_name in _LEGACY_PROXY_PERMISSION_GROUPS
 
     @property
     def rollup_state(self) -> str:
@@ -607,8 +623,9 @@ class PermissionStore:
                 CREATE TABLE IF NOT EXISTS security_proxy_permission_reconciliations (
                     feature_name TEXT NOT NULL,
                     tool_name TEXT NOT NULL,
+                    legacy_feature_name TEXT NOT NULL,
                     legacy_revision TEXT NOT NULL,
-                    PRIMARY KEY (feature_name, tool_name)
+                    PRIMARY KEY (feature_name, tool_name, legacy_feature_name)
                 )
             """)
 
@@ -806,34 +823,31 @@ class PermissionStore:
         legacy grant never raises that level. A hard restriction is applied
         once per observed revision to each matching owner.
         """
-        legacy_names = ("ProxyFeature", "proxy_feature")
         variants = sorted(self.feature_name_variants(feature_name))
         placeholders = ",".join("?" for _ in variants)
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute("BEGIN IMMEDIATE")
             cursor = await db.execute(
-                "SELECT feature_name, tool_name, level, updated_at "
-                "FROM security_permissions WHERE feature_name IN (?, ?) AND level IN (?, ?) "
-                "ORDER BY feature_name",
-                (*legacy_names, PermissionLevel.DENY.value, PermissionLevel.ALWAYS_ASK.value),
+                "SELECT legacy.feature_name, legacy.tool_name, legacy.level, "
+                "legacy.updated_at, applied.legacy_revision "
+                "FROM security_permissions AS legacy "
+                "LEFT JOIN security_proxy_permission_reconciliations AS applied "
+                "ON applied.feature_name = ? AND applied.tool_name = legacy.tool_name "
+                "AND applied.legacy_feature_name = legacy.feature_name "
+                "WHERE legacy.feature_name IN (?, ?) AND legacy.level IN (?, ?)",
+                (feature_name, *_LEGACY_PROXY_PERMISSION_GROUPS,
+                 PermissionLevel.DENY.value, PermissionLevel.ALWAYS_ASK.value),
             )
             restrictions: Dict[str, List[tuple[str, str, str]]] = {}
-            for name, tool, level, updated_at in await cursor.fetchall():
-                if tool in tool_names:
-                    restrictions.setdefault(tool, []).append((name, level, updated_at))
+            for name, tool, level, updated_at, applied_revision in await cursor.fetchall():
+                revision = json.dumps((level, updated_at))
+                if tool in tool_names and revision != applied_revision:
+                    restrictions.setdefault(tool, []).append((name, level, revision))
 
             for tool, rows in restrictions.items():
-                revision = json.dumps(rows)
                 legacy_level = _resolve_levels(
                     [PermissionLevel(level) for _, level, _ in rows],
                 )
-                cursor = await db.execute(
-                    "SELECT legacy_revision FROM security_proxy_permission_reconciliations "
-                    "WHERE feature_name = ? AND tool_name = ?",
-                    (feature_name, tool),
-                )
-                if await cursor.fetchone() == (revision,):
-                    continue
                 cursor = await db.execute(
                     f"SELECT 1 FROM security_permissions WHERE feature_name IN ({placeholders}) "
                     "AND tool_name = ? AND level = ?",
@@ -849,12 +863,13 @@ class PermissionStore:
                         "WHERE security_permissions.level != excluded.level",
                         (feature_name, tool, legacy_level.value, "Migrated isolated tool permission"),
                     )
-                await db.execute(
+                await db.executemany(
                     "INSERT INTO security_proxy_permission_reconciliations "
-                    "(feature_name, tool_name, legacy_revision) VALUES (?, ?, ?) "
-                    "ON CONFLICT(feature_name, tool_name) DO UPDATE SET "
+                    "(feature_name, tool_name, legacy_feature_name, legacy_revision) "
+                    "VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(feature_name, tool_name, legacy_feature_name) DO UPDATE SET "
                     "legacy_revision = excluded.legacy_revision",
-                    (feature_name, tool, revision),
+                    [(feature_name, tool, name, revision) for name, _, revision in rows],
                 )
             await db.commit()
 
@@ -1001,6 +1016,7 @@ class PermissionStore:
             scope: "always" (persistent), "session" (in-memory only), "once" (no storage)
             reason: Optional reason for the permission change
         """
+        _require_editable_permission_group(feature_name)
         key = f"{feature_name}.{tool_name}"
 
         if scope == "session":
@@ -1048,6 +1064,7 @@ class PermissionStore:
         # Resolve the target group with the SAME casing/alias resolution the
         # read path uses, so an alias spelling (``task_feature``) matches the
         # canonical tree group (``TaskFeature``) instead of finding nothing.
+        _require_editable_permission_group(feature_name)
         variants = self.feature_name_variants(feature_name)
         tree = await self.get_permission_tree()
         feature = next((f for f in tree if f.feature_name in variants), None)
