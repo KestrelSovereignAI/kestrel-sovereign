@@ -2,8 +2,10 @@
 
 import ast
 from collections import OrderedDict
+import errno
 import hashlib
 import inspect
+import logging
 import os
 from pathlib import Path, PureWindowsPath
 import subprocess
@@ -240,6 +242,99 @@ async def test_a3_unavailable_descriptor_identity_retains_literal(tmp_path, monk
     ))
     async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
         await _assert_dispatcher_refuses(root, storage, before.hash, literal)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layout", ["current", "upgraded"])
+async def test_new_readable_extra_with_failed_descriptor_metadata_stays_in_the_hash(
+    tmp_path, monkeypatch, caplog, layout,
+):
+    """#4440: a readable file whose fstat fails is hashed, never dropped.
+
+    "current" checks that the added bytes cannot be omitted into a false
+    match with the earlier receipt. "upgraded" checks the same while the
+    historical reader would otherwise look for a substitute source.
+    """
+    root = tmp_path / "checkout"
+    _legacy_checkout(root, "relative")
+    (root / "my-constitution.md").symlink_to(OLD)
+    # Configured, but absent when the receipt was written.
+    extras = [OLD, "my-constitution.md", "added.md"]
+    before, properties = await _persist_legacy(tmp_path / "agent.db", root, extras)
+    if layout == "upgraded":
+        _upgrade(root)
+    paths = doctrine.resolve_anchored_paths(project_root=root, extra_paths=extras)
+    # Without the new file, the receipt verifies (via the historical reader
+    # in the upgraded layout).
+    assert doctrine.read_doctrine_bundle_for_receipt(
+        project_root=root, paths=paths, bootstrap_files=OrderedDict(),
+        anchored_hash=before.hash,
+    )[0].hash == before.hash
+
+    added = root / "added.md"
+    added.write_bytes(b"Doctrine added after the receipt was written.\n")
+    added_identity = added.stat()
+    real_fstat = os.fstat
+    failed_descriptors = []
+
+    def eio_for_added_file(fd):
+        info = real_fstat(fd)
+        if (info.st_dev, info.st_ino) == (added_identity.st_dev, added_identity.st_ino):
+            failed_descriptors.append(fd)
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return info
+
+    monkeypatch.setattr(source_identity, "os", SimpleNamespace(
+        fstat=eio_for_added_file, stat=os.stat, path=os.path,
+    ))
+    real_reader = doctrine._read_doctrine_identity
+    opened = []
+    identities = {}
+
+    def recording_reader(path):
+        opened.append(path)
+        data, identity = real_reader(path)
+        identities[path] = identity
+        return data, identity
+
+    monkeypatch.setattr(doctrine, "_read_doctrine_identity", recording_reader)
+    caplog.set_level(logging.WARNING, logger=doctrine.__name__)
+    caplog.clear()
+    snapshot, contents = doctrine.read_doctrine_bundle_for_receipt(
+        project_root=root, paths=paths, bootstrap_files=OrderedDict(),
+        anchored_hash=before.hash,
+    )
+
+    assert len(failed_descriptors) == 1
+    # The new file is drift from the receipt written before it existed.
+    assert snapshot.hash != before.hash
+    # Ordered retention: every readable selection, the new file last, with
+    # the bytes read from its own path.
+    assert [path for path, _ in contents] == paths
+    assert [data for _, data in contents] == [path.read_bytes() for path in paths]
+    assert contents[-1] == (added, added.read_bytes())
+    assert snapshot.files == [str(path) for path in paths]
+    assert snapshot.total_bytes == sum(len(path.read_bytes()) for path in paths)
+    # Only the new file's identity is unknown, and the snapshot then claims
+    # no verified source targets.
+    assert [path for path, identity in identities.items() if identity is None] == [added]
+    assert snapshot.source_targets == []
+    # No substitution: only the literal selections were opened, and no
+    # historical mapping was applied.
+    assert opened == paths
+    assert "historical reader mapping" not in caplog.text
+    assert snapshot.hash == doctrine._hash_doctrine_contents(
+        [(path, path.read_bytes()) for path in paths], OrderedDict(),
+    ).hash
+
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        with pytest.raises(doctrine.DoctrineBundleDriftError) as drift:
+            await doctrine.verify_doctrine_bundle(
+                _agent(storage, root), project_root=root, bootstrap_files=OrderedDict(),
+            )
+        assert drift.value.live_hash == snapshot.hash
+        await _assert_dispatcher_refuses(root, storage, before.hash, snapshot)
+        assert (await storage.get_node(DID)).properties == properties
 
 
 @pytest.mark.asyncio

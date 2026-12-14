@@ -1217,7 +1217,7 @@ class TestStrictStreamingAuditBuffering:
         assert any(getattr(h, "mode", None) == "strict" for h in enabled)
 
     @pytest.mark.asyncio
-    async def test_strict_to_disable_midturn_still_audits_that_turn(self, *, native_tool_effect_agent):
+    async def test_strict_to_disable_midturn_still_audits_that_turn(self, *, native_tool_effect_agent, monkeypatch):
         """#2674 (self-review P1): a tool that calls ``audit_disable`` mid-turn
         drops the hook from the live enabled list. But the turn was BUFFERED
         because it was strict at turn start, so enforcement must still run the
@@ -1235,6 +1235,10 @@ class TestStrictStreamingAuditBuffering:
             add_convo_calls, mode="strict", register_hook=False,
             audit_response={"risk_level": 3, "reasoning": "unsafe"},
         native_tool_effect_agent=native_tool_effect_agent))
+        # This assertion exercises the chat auditor. An operator's decision
+        # route would call a different service instead of get_audit_response.
+        monkeypatch.setenv("KESTREL_RESPONSE_AUDIT_BACKEND", "chat")
+        monkeypatch.delenv("KESTREL_RESPONSE_AUDIT_DECISION_MODEL", raising=False)
         feature = ResponseAuditFeature(agent)
         feature._mode = "skip"
         feature._hook = None

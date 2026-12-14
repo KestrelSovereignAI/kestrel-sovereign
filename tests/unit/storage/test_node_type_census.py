@@ -441,7 +441,7 @@ def test_real_tree_write_sites(real_tree_sites):
         ("kestrel_sovereign.agent.constitution",
          "ConstitutionMixin._persist_governance_receipt_node_owned.write", "node"),
         ("kestrel_sovereign.agent.doctrine_bundle", "anchor_doctrine_bundle", "agent_node"),
-        ("kestrel_sovereign.agent.doctrine_bundle", "reanchor_doctrine_bundle.swap_receipt", "agent_node"),
+        ("kestrel_sovereign.agent.doctrine_bundle", "reanchor_doctrine_bundle", "agent_node"),
         ("kestrel_sovereign.identity.birth_record", "replicate_birth_record", "node"),
         ("kestrel_sovereign.identity.birth_record", "replicate_birth_record", "agent_node"),
     } <= dynamic

@@ -78,6 +78,7 @@ from kestrel_sovereign.storage.db.interface import TransactionError
 from kestrel_sovereign.execution_custody import is_execution_control_error
 from kestrel_sovereign.source_identity import (
     read_file_identity as _read_doctrine_identity,
+    read_regular_file_identity as _read_ratifiable_identity,
     verified_source_target as _verified_doctrine_target,
 )
 
@@ -243,13 +244,21 @@ def doctrine_input_roles(
     project_root: Path,
     extra_paths: Optional[List[str]],
     bootstrap_sources: Optional[dict[str, str]] = None,
+    resolved_paths: Optional[List[Path]] = None,
 ) -> dict[str, Any]:
-    """Record the checkout root and exact source of each receipt entry."""
+    """Record the checkout root and exact source of each receipt entry.
+
+    ``resolved_paths`` is the checkout selection already resolved from
+    ``project_root`` and ``extra_paths``; without it they are resolved here.
+    """
     names = list(bootstrap_files)
     if names and snapshot.files[-len(names):] != names:
         raise DoctrineBundleError("Doctrine snapshot does not match loaded bootstrap inputs")
     checkout = list(snapshot.files[:len(snapshot.files) - len(names)])
-    paths = resolve_anchored_paths(project_root=project_root, extra_paths=extra_paths)
+    paths = (
+        resolved_paths if resolved_paths is not None
+        else resolve_anchored_paths(project_root=project_root, extra_paths=extra_paths)
+    )
     defaults: List[str] = []
     extras: List[str] = []
     cursor = 0
@@ -289,6 +298,7 @@ def doctrine_candidate_source_token(
     extra_paths: Optional[List[str]],
     bootstrap_sources: Optional[dict[str, str]] = None,
     bootstrap_source_pairs: Optional[dict[str, tuple[str, Optional[str]]]] = None,
+    resolved_paths: Optional[List[Path]] = None,
 ) -> str:
     """Bind a candidate hash to the exact paths shown in its preview."""
     source_pairs = (
@@ -307,6 +317,7 @@ def doctrine_candidate_source_token(
         "roles": doctrine_input_roles(
             snapshot, bootstrap_files, project_root=project_root,
             extra_paths=extra_paths, bootstrap_sources=bootstrap_sources,
+            resolved_paths=resolved_paths,
         ),
         "configured_extras": list(extra_paths or []),
         "bootstrap_source_pairs": [[name, *source_pairs[name]] for name in bootstrap_files],
@@ -540,9 +551,15 @@ async def ratifiable_bootstrap_snapshot(
 def require_current_bootstrap_snapshot(
     agent: Any, snapshot: RatifiableBootstrapSnapshot,
 ) -> None:
-    """Check that the live loader still serves the validated inputs."""
+    """Check that the live loader's cache still serves the validated inputs.
+
+    Callers hold receipt-write locks or are about to report a write, so this
+    never reads bootstrap sources: an invalidated cache is a change.
+    """
+    loader = _runtime_bootstrap_loader(agent)
     if (
-        _runtime_bootstrap_loader(agent) is None
+        loader is None
+        or not loader._loaded
         or _bootstrap_snapshot_now(agent) != replace(snapshot, durable_file_order=None)
     ):
         raise DoctrineBundleError(
@@ -604,14 +621,22 @@ def compute_ratifiable_doctrine_bundle(
     bootstrap_config_loaded: bool = True,
     canonical_soul_read_failed: bool = False,
     durably_configured_bootstrap_names: Optional[set[str]] = None,
+    resolved_paths: Optional[List[Path]] = None,
 ) -> DoctrineBundleSnapshot:
     """Measure a candidate only when all required inputs can enter prompts.
 
     The ordinary reader tolerates missing or unreadable paths for historical
     receipts. Ratification must be stricter: it must never bless a digest made
-    by silently omitting a required checkout file or an unreadable extra.
+    by silently omitting a required checkout file or an unreadable extra, and
+    it reads each source as a regular file without blocking, so a FIFO or
+    other special file is refused rather than awaited.
+    ``resolved_paths`` is the selection already resolved from ``project_root``
+    and ``extra_paths``; without it they are resolved here.
     """
-    paths = resolve_anchored_paths(project_root=project_root, extra_paths=extra_paths)
+    paths = (
+        list(resolved_paths) if resolved_paths is not None
+        else resolve_anchored_paths(project_root=project_root, extra_paths=extra_paths)
+    )
     validate_doctrine_injection_names(paths)
     if not bootstrap_config_loaded:
         raise DoctrineBundleError("Bootstrap configuration did not load; ratification refused")
@@ -899,7 +924,7 @@ def compute_ratifiable_doctrine_bundle(
     source_targets: List[str] = []
     for position, path in enumerate(paths):
         try:
-            content, opened_identity = _read_doctrine_identity(path)
+            content, opened_identity = _read_ratifiable_identity(path)
         except FileNotFoundError as exc:
             if position < len(DEFAULT_ANCHORED_PATHS):
                 raise DoctrineBundleError(
@@ -994,6 +1019,40 @@ def compute_ratifiable_doctrine_bundle(
     )
 
 
+def _remeasure_selected_doctrine(
+    paths: List[Path], bootstrap_files: OrderedDict[str, str],
+) -> DoctrineBundleSnapshot:
+    """Read an already validated candidate's selected sources again.
+
+    Ratification calls this while it holds the receipt-write locks, so it
+    selects nothing anew: each selected path is read as a regular file
+    without blocking and its target is verified again, and a path that is
+    missing stays omitted. The caller compares the result with the candidate
+    it validated before taking the locks.
+    """
+    contents: List[Tuple[Path, bytes]] = []
+    source_targets: List[str] = []
+    for path in paths:
+        try:
+            content, opened_identity = _read_ratifiable_identity(path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise DoctrineBundleError(
+                f"Doctrine file cannot be read: {path}: {exc}"
+            ) from exc
+        target = _verified_doctrine_target(path, opened_identity)
+        if target is None:
+            raise DoctrineBundleError(
+                f"Doctrine source target could not be verified while reading: {path}"
+            )
+        contents.append((path, content))
+        source_targets.append(target)
+    return _hash_doctrine_contents(
+        contents, bootstrap_files, source_targets=source_targets,
+    )
+
+
 def _runtime_bootstrap_loader(agent: Any) -> Any | None:
     """Accept the real loader, not a mock's invented attributes."""
     from kestrel_sovereign.features.bootstrap.loader import BootstrapLoader
@@ -1060,7 +1119,7 @@ async def require_canonical_soul_for_reanchor(
         if loader._agent_data_path is not None:
             seed = loader._agent_data_path / "SOUL.md"
             try:
-                raw, opened_identity = _read_doctrine_identity(seed)
+                raw, opened_identity = _read_ratifiable_identity(seed)
             except FileNotFoundError:
                 return None
             except OSError as exc:
@@ -1585,6 +1644,11 @@ async def reanchor_doctrine_bundle(
         await require_canonical_soul_for_reanchor(agent, bootstrap_files)
 
     extra_paths = expected_properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
+    # Select the checkout inputs once. The recheck under the receipt-write
+    # locks reads these same paths rather than selecting inputs again.
+    selected_paths = resolve_anchored_paths(
+        project_root=project_root, extra_paths=extra_paths,
+    )
     bootstrap_sources = (
         live_bootstrap.sources if live_bootstrap is not None
         else bootstrap_sources_for_agent(agent, bootstrap_files)
@@ -1594,22 +1658,23 @@ async def reanchor_doctrine_bundle(
         else bootstrap_source_pairs_for_agent(agent, bootstrap_files)
     )
 
-    def measure_candidate() -> tuple[DoctrineBundleSnapshot, str]:
-        candidate = compute_ratifiable_doctrine_bundle(
-            project_root=project_root, extra_paths=extra_paths,
-            bootstrap_files=bootstrap_files,
-            previously_anchored_files=expected_properties.get(PROP_BUNDLE_FILES),
-            previous_input_roles=expected_properties.get(PROP_BUNDLE_INPUT_ROLES),
-            **ratification_loader_kwargs(agent, live_bootstrap),
-        )
-        token = doctrine_candidate_source_token(
+    def source_token_for(candidate: DoctrineBundleSnapshot) -> str:
+        return doctrine_candidate_source_token(
             candidate, bootstrap_files, project_root=project_root,
             extra_paths=extra_paths, bootstrap_sources=bootstrap_sources,
             bootstrap_source_pairs=bootstrap_source_pairs,
+            resolved_paths=selected_paths,
         )
-        return candidate, token
 
-    snapshot, source_token = measure_candidate()
+    snapshot = compute_ratifiable_doctrine_bundle(
+        project_root=project_root, extra_paths=extra_paths,
+        bootstrap_files=bootstrap_files,
+        previously_anchored_files=expected_properties.get(PROP_BUNDLE_FILES),
+        previous_input_roles=expected_properties.get(PROP_BUNDLE_INPUT_ROLES),
+        resolved_paths=selected_paths,
+        **ratification_loader_kwargs(agent, live_bootstrap),
+    )
+    source_token = source_token_for(snapshot)
     if expected_source_token is not None and expected_source_token != source_token:
         raise DoctrineBundleError(
             "Doctrine source paths changed after preview; request a new candidate"
@@ -1626,6 +1691,7 @@ async def reanchor_doctrine_bundle(
         snapshot, bootstrap_files, project_root=project_root,
         extra_paths=extra_paths,
         bootstrap_sources=bootstrap_sources,
+        resolved_paths=selected_paths,
     )
     previous_roles = agent_node.properties.get(PROP_BUNDLE_INPUT_ROLES)
     source_changed = (
@@ -1694,7 +1760,8 @@ async def reanchor_doctrine_bundle(
     check_canonical_soul = live_bootstrap is not None and callable(canonical_getter)
     write_nodes = [agent.agent_id]
     if check_canonical_soul:
-        # Use the same graph write set as SOUL publication.
+        # SOUL publication locks this same graph write set, so another process
+        # cannot publish a new SOUL between the check and the receipt swap.
         write_nodes.append(f"{agent.agent_id}#soul")
     try:
         async with agent.storage.transaction(immediate=True):
@@ -1704,7 +1771,10 @@ async def reanchor_doctrine_bundle(
             try:
                 if live_bootstrap is not None:
                     require_current_bootstrap_snapshot(agent, live_bootstrap)
-                locked_candidate, locked_source_token = measure_candidate()
+                locked_candidate = _remeasure_selected_doctrine(
+                    selected_paths, bootstrap_files,
+                )
+                locked_source_token = source_token_for(locked_candidate)
             except (OSError, ValueError) as exc:
                 raise DoctrineBundleError(f"Doctrine candidate could not be rechecked: {exc}") from exc
             if locked_candidate.hash != snapshot.hash or locked_source_token != source_token:

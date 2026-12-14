@@ -671,8 +671,17 @@ If verification after a write fails, the command
 reports that the anchor changed but does not claim success. Restore the
 intended checkout bytes and inspect a new candidate before any further
 ratification. The command uses the running agent's bootstrap cache, including
-rendered sections. It rechecks the candidate hash and source token after taking
-the receipt-write locks and checks the live bootstrap again after the final
+rendered sections. The candidate measurement and the recheck under the
+receipt-write locks read each checkout doctrine file, configured extra and
+`SOUL.md` seed as a regular file without waiting: a FIFO or other special file
+is refused, and the locks are released. The command's other reads do not have
+this guarantee. The current receipt's status, read before the candidate, and
+the verification after a write use the ordinary doctrine reader, which can
+wait on a FIFO that is already in the checkout when the command runs. After
+taking the receipt-write locks, ratification reads the already selected inputs
+again, compares the cached live bootstrap with what was validated, and refuses
+unless the candidate hash and source token still match; request a fresh preview
+after such a refusal. It checks the live bootstrap again after the final
 identity read. These are point-in-time checks. A later external edit can cause
 doctrine drift and needs its own preview and ratification.
 
