@@ -35,6 +35,7 @@ from kestrel_sdk.storage.database import TransactionError
 from kestrel_sdk.resources import ResourceOutcomeUnknown
 from kestrel_sdk.native_a2a.utils.source_ownership import SourceAcquisition, SourceWithdrawal, WakeableSource
 
+from kestrel_sovereign.tool_effect_errors import ToolInputSuspended
 from kestrel_sovereign.turn_scope import capture_turn_scope, turn_scoped
 
 if TYPE_CHECKING:
@@ -278,8 +279,7 @@ def is_host_control_error(error: BaseException | None) -> bool:
         return True
     if error is None:
         return False
-    from kestrel_sovereign.tools.effect_journal import _is_tool_input_control
-    return _is_tool_input_control(error)
+    return any(issubclass(type(node), ToolInputSuspended) for node in execution_evidence_carriers(error))
 
 
 def is_tool_execution_terminal_error(error: BaseException | None) -> bool:

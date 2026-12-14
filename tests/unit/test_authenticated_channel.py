@@ -1,7 +1,10 @@
 """Real mutually authenticated loopback sockets, no deployed credentials."""
 
 import asyncio
+import subprocess
+import sys
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import pytest
 
@@ -164,6 +167,40 @@ async def test_disconnect_withdraws_input_and_does_not_return_before_original_lo
                     await listener.receive()
             finally:
                 confirm.set()
+
+
+def test_original_disconnect_does_not_load_the_agent_tool_or_storage_stack(tmp_path):
+    checkout = Path(__file__).resolve().parents[2]
+    script = """
+import asyncio
+import importlib.abc
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+unavailable = (
+    'kestrel_sovereign.tools.effect_journal', 'kestrel_sovereign.tool_effect_store',
+    'kestrel_sovereign.storage', 'kestrel_sovereign.llm', 'openai',
+)
+
+class StandaloneWorkerImports(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if any(fullname == name or fullname.startswith(name + '.') for name in unavailable):
+            raise ModuleNotFoundError('standalone worker cannot import ' + fullname, name=fullname)
+
+assert not any(name in sys.modules for name in unavailable)
+sys.meta_path.insert(0, StandaloneWorkerImports())
+from tests.unit.test_authenticated_channel import (
+    test_disconnect_withdraws_input_and_does_not_return_before_original_local_cleanup,
+)
+asyncio.run(test_disconnect_withdraws_input_and_does_not_return_before_original_local_cleanup(Path.cwd()))
+assert not any(name in sys.modules for name in unavailable)
+"""
+    outcome = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(checkout)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=20, check=False,
+    )
+    assert outcome.returncode == 0, outcome.stdout + outcome.stderr
 
 
 async def test_original_operation_refusal_retires_channel_without_another_attempt(tmp_path):
