@@ -1112,7 +1112,8 @@ async def _run_tool_execution(host, operation, *, execution, dispatch_meta,
 
 
 async def _execute_feature_subagent(host, feature, dispatch, arguments, *,
-        selected_generation, execution, dispatch_meta, audit_args, session_id,
+        selected_generation, validate_feature_registration, execution,
+        dispatch_meta, audit_args, session_id,
         adapter, dispatch_start, dispatch_id):
     """Journal a custom dispatcher as one opaque effect.
 
@@ -1131,17 +1132,12 @@ async def _execute_feature_subagent(host, feature, dispatch, arguments, *,
     _record_tool_arguments(dispatch_meta, audit_args, execution)
 
     def validate():
-        from kestrel_sovereign.agent.tool_allowlist import registry_generation
-        if registry_generation(host) != selected_generation:
-            raise ResourceConflict("Original feature dispatcher registry changed")
         current = feature.execute_as_subagent
         same_dispatch = (current is dispatch or (
             type(current) is MethodType and type(dispatch) is MethodType
             and current.__self__ is dispatch.__self__
             and current.__func__ is dispatch.__func__))
-        from kestrel_sovereign.agent.tool_registry import _require_original_feature_registration
-
-        _require_original_feature_registration(host, feature, registered=True)
+        validate_feature_registration()
         if not same_dispatch:
             raise ResourceConflict("Original feature dispatcher registration changed")
 
@@ -2326,7 +2322,7 @@ class OrchestratorEngineMixin:
 
         registration_validator = _capture_tool_feature_registration(self, found_tool,
             found_feature if found_feature is not None else self._feature_for_tool_owner(
-                self._tool_to_feature.get(tool_name)))
+                self._tool_to_feature.get(tool_name)), tool_name=tool_name)
 
         # --- PRE_TOOL_USE hook ---
         # The real HookManager threads input through the hook chain,
@@ -2572,6 +2568,9 @@ class OrchestratorEngineMixin:
 
         selected_generation = registry_generation(self)
         feature_dispatch = feature.execute_as_subagent
+        from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
+        validate_feature_registration = _capture_tool_feature_registration(
+            self, None, feature, require_registered=True)
 
         async def _recorded(row_args, result, *, status=None, error_class=None,
                             error_message=None):
@@ -2763,7 +2762,9 @@ class OrchestratorEngineMixin:
                 result = await _execute_feature_subagent(
                     self, feature, feature_dispatch,
                     dict(task=task, context=context, denied_tools=denied_tools),
-                    selected_generation=selected_generation, execution=execution,
+                    selected_generation=selected_generation,
+                    validate_feature_registration=validate_feature_registration,
+                    execution=execution,
                     dispatch_meta=dispatch_meta, audit_args=effective_args,
                     session_id=session_id, adapter=adapter,
                     dispatch_start=dispatch_start, dispatch_id=call_context.ledger_id)
@@ -3424,6 +3425,9 @@ class OrchestratorEngineMixin:
 
         selected_generation = registry_generation(self)
         feature_dispatch = feature.execute_as_subagent
+        from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
+        validate_feature_registration = _capture_tool_feature_registration(
+            self, None, feature, require_registered=True)
         execution = _ToolExecution()
         if dispatch_meta is None:
             dispatch_meta = {}
@@ -3510,7 +3514,9 @@ class OrchestratorEngineMixin:
                     r = await _execute_feature_subagent(
                         self, f, feature_dispatch,
                         dict(task=task, context=context, denied_tools=dt, model_override=em),
-                        selected_generation=selected_generation, execution=execution,
+                        selected_generation=selected_generation,
+                        validate_feature_registration=validate_feature_registration,
+                        execution=execution,
                         dispatch_meta=dispatch_meta, audit_args=effective_args,
                         session_id=session_id,
                         adapter=f"{type(f).__name__}.execute_as_subagent",
@@ -3756,7 +3762,7 @@ class OrchestratorEngineMixin:
 
         registration_validator = _capture_tool_feature_registration(self, tool,
             feature if feature is not None else self._feature_for_tool_owner(
-                self._tool_to_feature.get(tool_name)))
+                self._tool_to_feature.get(tool_name)), tool_name=tool_name)
 
         async def _failed(error_message, *, error_class, status="error"):
             if dispatch_meta is not None:

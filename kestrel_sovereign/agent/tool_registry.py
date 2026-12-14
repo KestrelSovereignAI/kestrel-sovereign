@@ -32,38 +32,69 @@ from kestrel_sovereign.tools.result_contract import enforce_tool_result_contract
 from kestrel_sovereign.tools.execution_outcome import TOOL_OUTCOME_UNCONFIRMED
 
 
-def _require_original_feature_registration(host, feature, *, registered):
-    """Validate the original Feature, independently of its concrete producer."""
+def _require_original_feature_registration(host, feature, *, registered, activation_token):
+    """Validate the original Feature and its runtime activation."""
     if (getattr(feature, "agent", None) is not host
             or getattr(feature, "enabled", True) is not True
+            or getattr(feature, "_kestrel_activation_pending", False) is True
+            or getattr(feature, "_kestrel_activation_token", None) is not activation_token
             or (registered and not any(value is feature
                 for value in getattr(host, "features", {}).values()))):
         raise ResourceConflict("Original feature ownership or registration changed")
 
 
-def _capture_tool_feature_registration(host, tool, feature=None):
+def _capture_tool_feature_registration(host, tool, feature=None, *, tool_name=None,
+                                       require_registered=False):
     """Retain both the exposing Feature and a wrapper's actual bound Feature.
 
-    A plain mounted tool has no Feature. Feature-less registrations remain
-    governed by their existing owner batch and registry generation. A Feature
-    mounted only through a tool batch retains that batch as its registration;
-    a loaded Feature must also remain in its original host's feature map.
+    A plain mounted tool has no Feature, but its direct-tool entry and owner
+    batch still identify the selected registration. A loaded Feature must also
+    remain in its original host's feature map.
     """
+    direct_name = tool_name if tool_name is not None else (
+        getattr(tool, "name", None) if tool is not None else None
+    )
+    direct_tools = getattr(host, "_direct_tools", {})
+    direct_selected = (tool is not None and direct_name is not None
+                       and direct_tools.get(direct_name) is tool)
+    direct_owner = host._tool_to_feature.get(direct_name) if direct_selected else None
+    direct_batch = host._explored_features.get(direct_owner) if direct_selected else None
     attached = getattr(tool, "feature", None)
     originals = []
-    for selected in (feature, attached):
-        if selected is not None and not any(value is selected for value, _ in originals):
-            registered = any(value is selected for value in getattr(host, "features", {}).values())
-            originals.append((selected, registered))
-    if not originals:
-        return None
+    for selected, required in ((feature, require_registered), (attached, False)):
+        if selected is not None and not any(value is selected for value, _, _ in originals):
+            if getattr(selected, "_kestrel_activation_pending", False) is True:
+                def require_committed_selection():
+                    raise ResourceConflict("Tool was selected before feature activation committed")
+
+                return require_committed_selection
+            registered = required or any(
+                value is selected for value in getattr(host, "features", {}).values())
+            activation_token = getattr(selected, "_kestrel_activation_token", None)
+            originals.append((selected, registered, activation_token))
+    if not originals and not direct_selected:
+        def require_stable_selection():
+            raise ResourceConflict("Selected tool has no stable registration")
+
+        return require_stable_selection
     originals = tuple(originals)
 
     def require_current():
-        for selected, registered in originals:
-            _require_original_feature_registration(host, selected, registered=registered)
+        if direct_selected and (
+            host._direct_tools.get(direct_name) is not tool
+            or host._tool_to_feature.get(direct_name) != direct_owner
+            or host._explored_features.get(direct_owner) is not direct_batch
+        ):
+            raise ResourceConflict("Original direct tool registration changed")
+        for selected, registered, activation_token in originals:
+            _require_original_feature_registration(host, selected, registered=registered,
+                activation_token=activation_token)
         if attached is not None and getattr(tool, "feature", None) is not attached:
             raise ResourceConflict("Original concrete tool feature changed")
+        if attached is not None and getattr(tool, "name", None) in getattr(
+            attached, "disabled_skills", ()
+        ):
+            raise ResourceConflict("Original concrete tool registration changed")
 
     return require_current
 
@@ -695,7 +726,7 @@ class ToolRegistryMixin:
                     self, name, owner, registration, tool,
                     self._security_feature_name_for_tool(name),
                     validate_feature_registration=_capture_tool_feature_registration(
-                        self, tool, self._feature_for_tool_owner(owner)),
+                        self, tool, self._feature_for_tool_owner(owner), tool_name=name),
                     native_actions=actions, registration_id=registration_id,
                 ))
         return registered
