@@ -770,12 +770,22 @@ class AdvisoryExecutionFence:
 
 @dataclass(eq=False)
 class ExecutionCustody:
-    """One admission shared by reference across all captured task contexts."""
+    """One original fence with shared, irreversible retirement state."""
 
     fence: ExecutionFence
     _denial: str | None = field(default=None, init=False)
     _uncertain_commit: str | None = field(default=None, init=False)
     _acknowledged_commits: tuple[AcknowledgedExecutionCommit, ...] = field(default=(), init=False)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "fence" and "fence" in vars(self):
+            raise ExecutionAuthorityError("original execution fence cannot be replaced")
+        object.__setattr__(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name == "fence":
+            raise ExecutionAuthorityError("original execution fence cannot be removed")
+        object.__delattr__(self, name)
 
     def preserve_commit_uncertainty(self, outcome: str) -> None:
         if outcome not in {"committed", "unknown"}:
