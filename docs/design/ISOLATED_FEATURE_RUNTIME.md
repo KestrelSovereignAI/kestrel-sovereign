@@ -167,18 +167,18 @@ feature, instead of importing the class it instantiates a **proxy `Feature`**:
 
 #### Operator permissions
 
-The permission tree, feature dispatch and tool hooks use the registered
-feature name for isolated services. An operator can grant a specific tool
-permission without enabling global Auto. The dispatch entry and each called
-tool keep their own permission.
+The permission tree, feature dispatch, scheduled ticks and tool hooks use the
+registered feature name for isolated services. An operator can grant a
+specific tool permission without enabling global Auto. The dispatch entry and
+each called tool keep their own permission.
 
-When an agent loads an isolated feature, Core reconciles old tool permissions
-stored under the shared `ProxyFeature` name. It moves a row only if the tool
-has a unique owner in the loaded features and the permission history. An
-existing feature-specific decision takes precedence unless the legacy row
-requires an explicit approval or denial. Ambiguous legacy grants remain
-inactive for operator review. Hard restrictions on ambiguous rows still
-apply to matching isolated tools.
+Before a new isolated tool inventory becomes callable, Core carries forward
+old `DENY` and `ALWAYS_ASK` restrictions stored under the shared
+`ProxyFeature` name. It preserves the legacy records for rollback and applies
+each restriction revision once per matching feature. A later Console
+decision therefore survives a restart. Legacy grants remain available for
+operator review because their records do not identify which service received
+the approval. Grant approval through the feature's own permission group.
 
 #### Rolling config authority and operator boundary
 

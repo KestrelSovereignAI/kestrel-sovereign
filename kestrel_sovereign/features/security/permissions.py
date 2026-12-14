@@ -604,6 +604,15 @@ class PermissionStore:
             """)
 
             await db.execute("""
+                CREATE TABLE IF NOT EXISTS security_proxy_permission_reconciliations (
+                    feature_name TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    legacy_revision TEXT NOT NULL,
+                    PRIMARY KEY (feature_name, tool_name)
+                )
+            """)
+
+            await db.execute("""
                 CREATE TABLE IF NOT EXISTS security_audit_log (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     feature_name TEXT,
@@ -787,93 +796,66 @@ class PermissionStore:
         return upserts
 
     async def reconcile_isolated_proxy_permissions(
-        self, owners_by_tool: Dict[str, set[str]],
+        self, feature_name: str, tool_names: set[str],
     ) -> None:
-        """Move attributable permissions out of the retired shared proxy name.
+        """Reconcile restrictions previously stored under the shared proxy name.
 
         The old rows identify a tool, with no record of its owning feature.
-        A permissive row can be moved only when the loaded tools and the
-        registered permission history agree on its owner. Hard restrictions
-        still apply to matching isolated owners when the old row is ambiguous.
-        Keep ambiguous rows for operator reconciliation.
+        Retain them for rollback and operator review. An isolated feature's
+        existing permission may reflect an explicit Console decision, so a
+        legacy grant never raises that level. A hard restriction is applied
+        once per observed revision to each matching owner.
         """
-        if not owners_by_tool:
-            return
-
         legacy_names = ("ProxyFeature", "proxy_feature")
+        variants = sorted(self.feature_name_variants(feature_name))
+        placeholders = ",".join("?" for _ in variants)
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute("BEGIN IMMEDIATE")
             cursor = await db.execute(
-                "SELECT tool_name, level FROM security_permissions "
-                "WHERE feature_name IN (?, ?)",
-                legacy_names,
+                "SELECT feature_name, tool_name, level, updated_at "
+                "FROM security_permissions WHERE feature_name IN (?, ?) AND level IN (?, ?) "
+                "ORDER BY feature_name",
+                (*legacy_names, PermissionLevel.DENY.value, PermissionLevel.ALWAYS_ASK.value),
             )
-            legacy_by_tool: Dict[str, List[PermissionLevel]] = {}
-            for tool, raw_level in await cursor.fetchall():
-                if tool in owners_by_tool:
-                    legacy_by_tool.setdefault(tool, []).append(PermissionLevel(raw_level))
+            restrictions: Dict[str, List[tuple[str, str, str]]] = {}
+            for name, tool, level, updated_at in await cursor.fetchall():
+                if tool in tool_names:
+                    restrictions.setdefault(tool, []).append((name, level, updated_at))
 
-            for tool, legacy_levels in legacy_by_tool.items():
-                owners = owners_by_tool[tool]
+            for tool, rows in restrictions.items():
+                revision = json.dumps(rows)
+                legacy_level = _resolve_levels(
+                    [PermissionLevel(level) for _, level, _ in rows],
+                )
                 cursor = await db.execute(
-                    "SELECT feature_name, level FROM security_permissions "
-                    "WHERE tool_name = ? AND feature_name NOT IN (?, ?)",
-                    (tool, *legacy_names),
+                    "SELECT legacy_revision FROM security_proxy_permission_reconciliations "
+                    "WHERE feature_name = ? AND tool_name = ?",
+                    (feature_name, tool),
                 )
-                registered = await cursor.fetchall()
-                variants = {
-                    owner: self.feature_name_variants(owner) for owner in owners
-                }
-                unambiguous = len(owners) == 1 and all(
-                    any(name in names for names in variants.values())
-                    for name, _ in registered
-                )
-                legacy_level = _most_permissive(legacy_levels)
-                if not unambiguous and legacy_level not in (
-                    PermissionLevel.DENY, PermissionLevel.ALWAYS_ASK,
-                ):
-                    logger.warning(
-                        "Legacy isolated permission for %s has no unique owner; "
-                        "operator reconciliation is required.",
-                        tool,
-                    )
+                if await cursor.fetchone() == (revision,):
                     continue
-
-                for owner, names in variants.items():
-                    current = [
-                        PermissionLevel(level) for name, level in registered
-                        if name in names
-                    ]
-                    if current:
-                        # A Console row may be an explicit operator decision.
-                        # Preserve it unless the old row adds a hard restriction.
-                        canonical_level = _most_permissive(current)
-                        level = compose_restrictive_permission(
-                            canonical_level, legacy_level,
-                        )
-                        if level == canonical_level:
-                            continue
-                    else:
-                        level = legacy_level
+                cursor = await db.execute(
+                    f"SELECT 1 FROM security_permissions WHERE feature_name IN ({placeholders}) "
+                    "AND tool_name = ? AND level = ?",
+                    (*variants, tool, PermissionLevel.DENY.value),
+                )
+                if await cursor.fetchone() is None:
                     await db.execute(
                         "INSERT INTO security_permissions "
                         "(feature_name, tool_name, level, reason) VALUES (?, ?, ?, ?) "
                         "ON CONFLICT(feature_name, tool_name) DO UPDATE SET "
-                        "level = excluded.level, updated_at = CURRENT_TIMESTAMP",
-                        (owner, tool, level.value, "Migrated isolated tool permission"),
+                        "level = excluded.level, reason = excluded.reason, "
+                        "updated_at = CURRENT_TIMESTAMP "
+                        "WHERE security_permissions.level != excluded.level",
+                        (feature_name, tool, legacy_level.value, "Migrated isolated tool permission"),
                     )
-                if unambiguous:
-                    await db.execute(
-                        "DELETE FROM security_permissions "
-                        "WHERE feature_name IN (?, ?) AND tool_name = ?",
-                        (*legacy_names, tool),
-                    )
-                else:
-                    logger.warning(
-                        "Retaining legacy isolated restriction for %s until its "
-                        "owner is resolved.",
-                        tool,
-                    )
+                await db.execute(
+                    "INSERT INTO security_proxy_permission_reconciliations "
+                    "(feature_name, tool_name, legacy_revision) VALUES (?, ?, ?) "
+                    "ON CONFLICT(feature_name, tool_name) DO UPDATE SET "
+                    "legacy_revision = excluded.legacy_revision",
+                    (feature_name, tool, revision),
+                )
             await db.commit()
 
     async def get_permission(

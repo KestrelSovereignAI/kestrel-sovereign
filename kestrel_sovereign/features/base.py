@@ -274,6 +274,13 @@ def is_flat_toolresult_envelope(value: Any) -> bool:
     return False
 
 
+def feature_hook_name(feature: Any) -> str:
+    """Use the registered identity for an isolated feature's policy hooks."""
+    from kestrel_sovereign.features.isolated_runtime import ProxyFeature
+
+    return feature.name if isinstance(feature, ProxyFeature) else type(feature).__name__
+
+
 def orchestrator_result_cap() -> int:
     """The orchestrator's per-tool-result cap (``MAX_TOOL_RESULT_CHARS``).
 
@@ -489,7 +496,7 @@ async def _complete_feature_deferred_result(
         hook_event_name=HookEvent.POST_TOOL_USE.value,
         tool_name=tool_name,
         tool_input=tool_input,
-        feature_name=feature.name,
+        feature_name=feature_hook_name(feature),
         tool_response=result,
         execution_time_ms=int((time.time() - exec_start) * 1000),
     )
@@ -2427,7 +2434,7 @@ class Feature(_SdkFeature):
                         hook_event_name=HookEvent.PRE_TOOL_USE.value,
                         tool_name=tool_name,
                         tool_input=args,
-                        feature_name=self.name,
+                        feature_name=feature_hook_name(self),
                     )
                     hook_output = await hooks_manager.execute_hooks(
                         HookEvent.PRE_TOOL_USE, hook_input,
@@ -2564,7 +2571,7 @@ class Feature(_SdkFeature):
                         hook_event_name=HookEvent.POST_TOOL_USE.value,
                         tool_name=tool_name,
                         tool_input=effective_args,
-                        feature_name=self.name,
+                        feature_name=feature_hook_name(self),
                         tool_response=(
                             serialized
                             if isinstance(serialized, dict)
