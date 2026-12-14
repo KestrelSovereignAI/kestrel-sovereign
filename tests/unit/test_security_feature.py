@@ -1796,6 +1796,22 @@ class TestSecurityFeature:
         return SpawnFeature(agent)
 
     @pytest.mark.asyncio
+    async def test_security_set_replaces_alias_grants_and_refuses_retired_groups(self, tmp_path):
+        security = SecurityFeature(SimpleNamespace(storage_path=str(tmp_path / "security.db")))
+        await security.initialize()
+        store = security.permission_store
+        await store.register_tool("ProxyFeature", "read", PermissionLevel.DENY)
+        await store.register_tool("ProbeFeature", "read", PermissionLevel.ALLOW)
+        await store.register_tool("probe_feature", "read", PermissionLevel.AUTO)
+
+        refused = await security.set_permission("Proxy_Feature", "read", "auto")
+        assert "read-only" in refused.error
+        result = await security.set_permission("ProbeFeature", "read", "ask")
+        assert result.data["level"] == "ask"
+        assert await store.get_permission("ProxyFeature", "read") is PermissionLevel.DENY
+        assert await store.get_permission("probe_feature", "read") is PermissionLevel.ASK
+
+    @pytest.mark.asyncio
     async def test_core_permission_registration_needs_no_isolated_runtime(self, tmp_path, monkeypatch):
         from kestrel_sovereign.features.base import feature_hook_name
 
