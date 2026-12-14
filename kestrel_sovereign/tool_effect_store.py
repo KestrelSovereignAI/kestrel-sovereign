@@ -26,10 +26,17 @@ from kestrel_sdk.resources import ResourceConflict, ResourceError
 from kestrel_sdk.security.encryption import get_fernet
 from kestrel_sovereign.a2a.scope import NativeRecipientScope
 from kestrel_sovereign.a2a.media import encode_inline_json
-from kestrel_sovereign.a2a.stores.unified.base import NativeStoreConflict, UnifiedStoreBase
+from kestrel_sovereign.a2a.stores.unified.base import UnifiedStoreBase
+from kestrel_sovereign.native_store_errors import NativeStoreConflict as NativeStoreConflict
 from kestrel_sovereign.security.envelope_keys import resolve_envelope_key
 from kestrel_sovereign.storage.async_database import AsyncDatabase
 from kestrel_sovereign.storage.initialization_errors import repository_initialization_errors
+from kestrel_sovereign.tool_effect_errors import (
+    ToolEffectAttemptClosed as ToolEffectAttemptClosed,
+    ToolEffectAttemptSuperseded as ToolEffectAttemptSuperseded,
+    ToolEffectOperationConflict as ToolEffectOperationConflict,
+    ToolEffectReconciliationRequired as ToolEffectReconciliationRequired,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -39,28 +46,8 @@ class ToolEffectIntegrityError(ResourceError):
     """The original journal cannot be opened; replacement would permit replay."""
 
 
-class ToolEffectOperationConflict(NativeStoreConflict):
-    """An operation key was reused with different input."""
-
-
-class ToolEffectAttemptSuperseded(NativeStoreConflict):
-    """This execution attempt no longer owns admission."""
-
-
-class ToolEffectAttemptClosed(NativeStoreConflict):
-    """The original attempt still exists but no longer admits this work."""
-
-
 class ToolEffectClaimConflict(NativeStoreConflict):
     """A settlement does not match an original unsettled claim."""
-
-
-class ToolEffectReconciliationRequired(NativeStoreConflict):
-    """An existing operation cannot authorize another execution of its input."""
-
-    def __init__(self, counts: dict[str, int]):
-        super().__init__("tool effect operation requires reconciliation")
-        self.counts = counts
 
 
 class ToolEffectReadmissionRefused(ToolEffectReconciliationRequired):
