@@ -39,13 +39,16 @@ from tests.integration.test_isolated_feature_config_transition import (
     _QueueWriter,
     _SDKWireClient,
 )
+from tests.unit.test_isolated_feature_runtime import FakeChannelFeature
 
 
 class DispatchService(IsolatedFeatureService):
     """Supported external protocol fixture, no mocked native host state."""
 
-    def __init__(self, events):
+    def __init__(self, events, *, channel_bridge=False):
         super().__init__(name="hosted-dispatch-wire", version="1")
+        if channel_bridge:
+            self.advertise_channel(channel_type="telegram", send_tool="telegram_send")
         self.events = events
         self.activation_entered = asyncio.Event()
         self.activation_release = asyncio.Event()
@@ -102,9 +105,14 @@ class WireClient(_SDKWireClient):
     def supports_tool_execution_context(self):
         return self._rpc.supports_tool_execution_context
 
+    @property
+    def capabilities(self):
+        return self._rpc.capabilities
+
 
 @asynccontextmanager
-async def sdk_host(tmp_path, monkeypatch, factory, *, timeout=30, expected_unknown=False, expected_denied=False):
+async def sdk_host(tmp_path, monkeypatch, factory, *, timeout=30, expected_unknown=False,
+                   expected_denied=False, channel_bridge=False):
     backend = SQLiteBackend(str(tmp_path / "route.db"))
     await backend.connect()
     store = ChannelRouteOwnershipStore(backend)
@@ -112,7 +120,7 @@ async def sdk_host(tmp_path, monkeypatch, factory, *, timeout=30, expected_unkno
 
     def client_factory(**kwargs):
         host_reader, service_reader = _QueueReader(), _QueueReader()
-        service = DispatchService(events)
+        service = DispatchService(events, channel_bridge=channel_bridge)
         services.append(service)
         tasks.append(asyncio.create_task(service.serve(service_reader, _QueueWriter(host_reader))))
         rpc = IsolatedFeatureClient(host_reader, _QueueWriter(service_reader))
@@ -121,6 +129,8 @@ async def sdk_host(tmp_path, monkeypatch, factory, *, timeout=30, expected_unkno
         return client
 
     agent = _hosted_lifecycle_agent(tmp_path)
+    if channel_bridge:
+        agent.features["ChannelFeature"] = FakeChannelFeature()
     binding = HostedTelegramBinding("tenant", agent.did, "123", "555", "g" * 43)
     authority = factory(binding, events) if factory is not None else None
     set_hosted_telegram_route_attestation_resolver(agent, lambda _: HostedTelegramRouteAttestation(
@@ -187,6 +197,39 @@ async def test_actual_sdk_first_send_prepares_before_send_and_confirms_before_re
 
 
 @pytest.mark.asyncio
+async def test_hosted_send_revalidates_after_child_activation(tmp_path, monkeypatch):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.tools import effect_journal
+
+    async with sdk_host(tmp_path, monkeypatch, ordinary_authority) as (proxy, services, _, events):
+        tool, = proxy.get_tools()
+        active = True
+
+        def require_original():
+            if not active:
+                raise ResourceConflict('Original registration changed before send')
+
+        monkeypatch.setattr(effect_journal, 'capture_tool_registration_validator',
+                            lambda owner, selected: require_original)
+        service = services[0]
+        service.activation_release.clear()
+        sending = asyncio.create_task(tool.execute(to='555', message='controlled'))
+        try:
+            await asyncio.wait_for(service.activation_entered.wait(), 3)
+            active = False
+            service.activation_release.set()
+            with pytest.raises(ResourceConflict, match='registration changed'):
+                await asyncio.wait_for(sending, 3)
+        finally:
+            service.activation_release.set()
+            if not sending.done():
+                sending.cancel()
+                await asyncio.gather(sending, return_exceptions=True)
+        assert service.sends == []
+        assert events == ['authority-enter', 'activate', 'authority-exit']
+
+
+@pytest.mark.asyncio
 async def test_missing_host_authority_never_uses_activated_legacy_send(tmp_path, monkeypatch):
     async with sdk_host(tmp_path, monkeypatch, None) as (proxy, services, _, events):
         services[0].activated = True  # Negative control: persistent binding grants no host authority.
@@ -212,14 +255,18 @@ async def test_refused_or_malformed_activation_never_calls_tool(tmp_path, monkey
 
 @pytest.mark.asyncio
 async def test_actual_bridge_and_replacement_both_traverse_current_authority(tmp_path, monkeypatch):
-    async with sdk_host(tmp_path, monkeypatch, ordinary_authority) as (proxy, services, clients, events):
-        adapter = ProxyChannelAdapter(proxy, channel_type="telegram", send_tool="telegram_send")
+    async with sdk_host(tmp_path, monkeypatch, ordinary_authority, channel_bridge=True) as (proxy, services, clients, events):
+        adapter = proxy._channel_adapter
+        assert isinstance(adapter, ProxyChannelAdapter)
         first = await adapter.send_message("555", "first")
         assert first.message_id == "777"
         await proxy.reload()
         assert clients[0].stopped and len(services) == 2
         assert services[1].activated is False
-        second = await adapter.send_message("555", "second")
+        replacement = proxy._channel_adapter
+        assert isinstance(replacement, ProxyChannelAdapter)
+        assert replacement is not adapter
+        second = await replacement.send_message("555", "second")
         assert second.message_id == "777"
         assert [len(service.sends) for service in services] == [1, 1]
         assert events == ["authority-enter", "activate", "send", "authority-exit"] * 2
@@ -630,6 +677,23 @@ async def test_scheduler_revocation_during_activation_prevents_actual_provider_d
         finally:
             service.activation_release.set()
             await asyncio.gather(operation, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_scheduler_stale_hosted_tool_is_a_known_pre_send_refusal(tmp_path, monkeypatch):
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sovereign.features.scheduler.runner import bind_scheduler_execution_scope
+
+    async with sdk_host(tmp_path, monkeypatch, ordinary_authority) as (proxy, services, _, events):
+        original, = proxy.get_tools()
+        await proxy.reload()
+        assert original is not proxy.get_tools()[0]
+
+        with bind_scheduler_execution_scope(scheduled_scope()):
+            with pytest.raises(ResourceConflict, match='Isolated tool registration changed'):
+                await original.execute(to='555', message='withdrawn')
+        assert events == []
+        assert all(service.sends == [] for service in services)
 
 
 def test_host_admission_annotations_resolve_on_eager_annotation_python():

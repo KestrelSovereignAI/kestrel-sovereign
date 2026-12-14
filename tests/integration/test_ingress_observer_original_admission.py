@@ -80,7 +80,7 @@ async def test_bounded_ingress_observers_join_without_owning_source(
     original_event, new_event = object(), object()
     queue.put_nowait(original_event)
     client = object()
-    entry = _NonCursorIngressQueue(client=client, events=queue)
+    entry = _NonCursorIngressQueue(client=client, generation=0, events=queue)
 
     async def native_worker():
         await backend.execute("INSERT INTO ingress_worker_effect VALUES (1)")
@@ -90,10 +90,19 @@ async def test_bounded_ingress_observers_join_without_owning_source(
     worker = create_owned_task(native_worker())
     entry.worker = worker
     gate = SimpleNamespace(closed=False)
-    feature = SimpleNamespace(
+    class IngressComponent(SimpleNamespace):
+        _ingress_config_for_generation = ProxyFeature._ingress_config_for_generation
+
+    feature = IngressComponent(
         _terminal_lifecycle_latched=False,
         _traffic_gate=gate,
         _client=client,
+        _child_generation=0,
+        _restart_inventory_child_generation=None,
+        _restart_inventory_child_config=None,
+        _live_applied_ingress_config=None,
+        _pending_live_apply_ingress=None,
+        _host_config={},
         _non_cursor_event_ingress_lock=asyncio.Lock(),
         _non_cursor_event_ingress_queues=[entry],
         name="actual-local-ingress-component",
@@ -219,7 +228,10 @@ async def test_bounded_ingress_observers_join_without_owning_source(
         if mode != "join":
             assert queue.get_nowait() is original_event
         else:
-            assert queue.get_nowait() is new_event
+            queued_event, queued_config, allow_equivalent_config = queue.get_nowait()
+            assert queued_event is new_event
+            assert queued_config is feature._host_config
+            assert allow_equivalent_config is False
         queue.task_done()
     finally:
         # Before-fix runs clean only their exact leaked observers.

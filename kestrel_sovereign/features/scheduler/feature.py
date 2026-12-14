@@ -1281,17 +1281,13 @@ class SchedulerFeature(Feature):
         host = self.agent
         selected_generation = registry_generation(host)
         require_scheduler = _capture_tool_feature_registration(host, None, self)
-        require_feature = _capture_tool_feature_registration(host, agent_tool, feature)
-        selected_function = getattr(agent_tool, 'func', agent_tool.execute)
+        require_feature = _capture_tool_feature_registration(host, agent_tool, feature, from_catalog=True)
 
         def validate_registration():
             require_scheduler()
-            if require_feature is not None:
-                require_feature()
+            require_feature()
             owner, current, _disabled, current_feature = self._resolve_scheduled_tool(agent_tool.name)
-            same_tool = current is agent_tool or (current is not None
-                and getattr(current, 'func', current.execute) == selected_function)
-            if owner != feature_name or current_feature is not feature or not same_tool:
+            if owner != feature_name or current_feature is not feature or current is None:
                 raise ResourceConflict('Scheduled tool registration changed before execution')
 
         validate_registration()
@@ -1343,7 +1339,7 @@ class SchedulerFeature(Feature):
                 registration=['scheduler', feature_name, agent_tool.name],
                 arguments=approved, expected_generation=selected_generation,
                 validate_registration=validate_registration,
-                execute=lambda: agent_tool.execute(**approved))
+                execute=lambda: agent_tool.execute(**approved), selected_tool=agent_tool)
             try:
                 if hooks_manager is not None:
                     from kestrel_sdk.hooks.base import HookEvent, HookInput

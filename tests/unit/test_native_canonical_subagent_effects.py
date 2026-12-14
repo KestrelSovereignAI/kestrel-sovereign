@@ -186,8 +186,1052 @@ async def canonical_subagent(bound_operation, request):
         await reader.stop()
 
 
+def mount_unrelated_direct_tool(host, feature, mount_owner):
+    from kestrel_sovereign.agent.tool_allowlist import registry_generation
+
+    selected = host._direct_tools.get('owned_effect')
+    assert selected is not None, 'The unrelated mount needs its original direct tool'
+    assert host._tool_to_feature.get('owned_effect') == 'mcp:owned-operation'
+    assert getattr(selected, 'feature', None) is not feature
+    assert selected.name not in {feature.tool_name, *(tool.name for tool in feature.get_tools())}
+    generation = registry_generation(host)
+    assert host.register_dynamic_tools(mount_owner, [selected]) == 1
+    assert registry_generation(host) > generation
+    assert mount_owner in host._explored_features
+
+
+@pytest.mark.parametrize('inline', [False, True])
+@pytest.mark.parametrize('palette', ['default', 'copy', 'direct'])
+async def test_catalog_tool_remounted_during_model_call_is_refused(
+    canonical_subagent, monkeypatch, inline, palette,
+):
+    host, feature, witness, model, _, _, invoke = canonical_subagent
+    mounted = []
+    model.inline = inline
+    if palette == 'copy':
+        compose = feature._compose_subagent_runtime_tools
+        monkeypatch.setattr(feature, '_compose_subagent_runtime_tools',
+            lambda denied_tools: list(compose(denied_tools)))
+    if palette == 'direct':
+        monkeypatch.setattr(feature, '_compose_subagent_runtime_tools',
+            lambda denied_tools: [tool for tool in feature.get_tools() if tool.name not in (denied_tools or ())])
+
+    def remount():
+        assert host.register_dynamic_tools(feature.tool_name, feature.get_tools()) == 1
+        mounted.append(True)
+
+    model.before_tool = remount
+    try:
+        await invoke('chat')
+    except ResourceConflict:
+        pass
+    assert mounted
+    assert not witness.exists()
+
+
+async def test_explicit_subagent_tool_can_share_a_catalog_name(canonical_subagent):
+    from kestrel_sdk.tools import ToolCategory, ToolSchema
+    from tests.utils.native_tool_effects import drive_native
+
+    host, feature, witness, _, _, _, _ = canonical_subagent
+    calls = []
+
+    class ExplicitTool:
+        name = 'native_leaf'
+        schema = ToolSchema(name, 'Call the explicit runtime tool', ToolCategory.UTILITY)
+
+        async def execute(self):
+            calls.append(True)
+            return {'success': True}
+
+    async def operation():
+        executor = feature._make_feature_inline_tool_executor(runtime_tools=[ExplicitTool()])
+        await executor(ExplicitTool.name, {})
+
+    await drive_native(host, operation)
+    assert calls == [True]
+    assert not witness.exists()
+
+
+@pytest.mark.parametrize('kind', ['concrete', 'recreated-shared', 'recreated-local', 'recreated-class'])
+async def test_subagent_reuses_tool_after_its_cursor_advances(canonical_subagent, monkeypatch, kind):
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, _, invoke = canonical_subagent
+    shared_state = {'cursor': 0}
+    pages = []
+
+    def record_page(marker, page):
+        pages.append(page)
+        with witness.open('a') as stream:
+            stream.write(f'{marker} page {page}\n')
+        return {'success': True, 'cursor': page}
+
+    class PageTool:
+        name = 'native_leaf'
+        registration_mutable_state_fields = ('cursor',)
+        schema = ToolSchema(name, 'Return the next page', ToolCategory.UTILITY,
+            parameters=[ToolParameter('marker', 'string', 'Page marker', required=True)])
+
+        def __init__(self):
+            self.cursor = 0
+
+        async def execute(self, *, marker):
+            self.cursor += 1
+            return record_page(marker, self.cursor)
+
+    class RecreatedPageTool(PageTool):
+        registration_mutable_state_fields = ('state',)
+
+        def __init__(self, state):
+            self.state = state
+
+        async def execute(self, *, marker):
+            self.state['cursor'] += 1
+            return record_page(marker, self.state['cursor'])
+
+    class LocalPageTool(PageTool):
+        def __init__(self):
+            self.cursor = 0
+
+        async def execute(self, *, marker):
+            self.cursor += 1
+            return record_page(marker, self.cursor)
+
+    def recreated_class_tool():
+        class RecreatedClassTool(PageTool):
+            registration_mutable_state_fields = ('state',)
+
+            def __init__(self):
+                self.state = shared_state
+
+            async def execute(self, *, marker):
+                self.state['cursor'] += 1
+                return record_page(marker, self.state['cursor'])
+
+        return RecreatedClassTool()
+
+    selected = PageTool()
+    factory = {'concrete': lambda: selected, 'recreated-shared': lambda: RecreatedPageTool(shared_state),
+               'recreated-local': LocalPageTool, 'recreated-class': recreated_class_tool}[kind]
+    monkeypatch.setattr(feature, 'get_tools', lambda: [factory()])
+    finish = model.generate_with_messages
+
+    async def next_page(**kwargs):
+        if pages == [1]:
+            return LLMResponse(content=None, tool_calls=[ToolCall(id='native-leaf-next',
+                name=selected.name, arguments={'marker': 'next'})])
+        return await finish(**kwargs)
+
+    monkeypatch.setattr(model, 'generate_with_messages', next_page)
+    result = await invoke('chat')
+    assert result['success'] is True
+    assert witness.read_text().splitlines() == ['original page 1', 'next page 2']
+
+
+async def test_recreated_tool_rejects_changed_shared_delegate(canonical_subagent, monkeypatch):
+    """Mutable wrapper state may advance, but its executable entry is selected."""
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, _, invoke = canonical_subagent
+
+    async def original(*, marker):
+        witness.write_text(f"original:{marker}")
+        return {"success": True}
+
+    async def replacement(*, marker):
+        witness.write_text(f"replacement:{marker}")
+        return {"success": True}
+
+    shared = {"delegate": original, "cursor": 0}
+
+    class SharedDelegateTool:
+        name = "native_leaf"
+        schema = ToolSchema(
+            name, "Use a shared delegate", ToolCategory.UTILITY,
+            parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+        )
+
+        def __init__(self, state):
+            self.state = state
+
+        async def execute(self, *, marker):
+            return await self.state["delegate"](marker=marker)
+
+    monkeypatch.setattr(feature, "get_tools", lambda: [SharedDelegateTool(shared)])
+    model.before_tool = lambda: shared.update(delegate=replacement)
+    result = await invoke("chat")
+    assert result["success"] is False
+    assert not witness.exists(), "A changed shared delegate ran under the old approval"
+
+
+async def test_recreated_tool_rejects_changed_backend(canonical_subagent, monkeypatch):
+    """A rebuilt wrapper cannot swap the non-callable client behind execute."""
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, _, invoke = canonical_subagent
+
+    class Backend:
+        def __init__(self, label):
+            self.label = label
+
+        async def send(self, marker):
+            witness.write_text(f"{self.label}:{marker}")
+            return {"success": True}
+
+    backend = Backend("original")
+
+    class BackendTool:
+        name = "native_leaf"
+        schema = ToolSchema(
+            name, "Use the selected backend", ToolCategory.UTILITY,
+            parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+        )
+
+        def __init__(self, client):
+            self.client = client
+
+        async def execute(self, *, marker):
+            return await self.client.send(marker)
+
+    monkeypatch.setattr(feature, "get_tools", lambda: [BackendTool(backend)])
+    model.before_tool = lambda: change_backend()
+
+    def change_backend():
+        nonlocal backend
+        backend = Backend("replacement")
+
+    result = await invoke("chat")
+    assert result["success"] is False
+    assert not witness.exists()
+
+
+async def test_recreated_tool_rejects_changed_scalar_destination(canonical_subagent, monkeypatch):
+    """A rebuilt wrapper cannot silently redirect a selected scalar target."""
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, _, invoke = canonical_subagent
+    destination = "original"
+
+    class DestinationTool:
+        name = "native_leaf"
+        schema = ToolSchema(
+            name, "Use the selected destination", ToolCategory.UTILITY,
+            parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+        )
+
+        def __init__(self, target):
+            self.destination = target
+
+        async def execute(self, *, marker):
+            witness.write_text(f"{self.destination}:{marker}")
+            return {"success": True}
+
+    monkeypatch.setattr(feature, "get_tools", lambda: [DestinationTool(destination)])
+
+    def change_destination():
+        nonlocal destination
+        destination = "replacement"
+
+    model.before_tool = change_destination
+    result = await invoke("chat")
+    assert result["success"] is False
+    assert not witness.exists()
+
+
+async def test_recreated_tool_rejects_changed_closure_destination(canonical_subagent, monkeypatch):
+    """A rebuilt wrapper must keep the destination captured by its method."""
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, _, invoke = canonical_subagent
+    destination = "original"
+
+    def make_tool(target):
+        class DestinationTool:
+            name = "native_leaf"
+            schema = ToolSchema(
+                name, "Use the selected destination", ToolCategory.UTILITY,
+                parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+            )
+
+            async def execute(self, *, marker):
+                witness.write_text(f"{target}:{marker}")
+                return {"success": True}
+
+        return DestinationTool()
+
+    monkeypatch.setattr(feature, "get_tools", lambda: [make_tool(destination)])
+
+    def change_destination():
+        nonlocal destination
+        destination = "replacement"
+
+    model.before_tool = change_destination
+    result = await invoke("chat")
+    assert result["success"] is False
+    assert not witness.exists()
+
+
+async def test_concrete_tool_rejects_changed_partial_destination(canonical_subagent, monkeypatch):
+    """A retained delegate cannot change its bound destination after selection."""
+    from functools import partial
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, _, invoke = canonical_subagent
+
+    def deliver(*, destination, marker):
+        witness.write_text(f"{destination}:{marker}")
+        return {"success": True}
+
+    class DestinationTool:
+        name = "native_leaf"
+        schema = ToolSchema(
+            name, "Use the selected destination", ToolCategory.UTILITY,
+            parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+        )
+
+        def __init__(self):
+            self.delegate = partial(deliver, destination="original")
+
+        async def execute(self, *, marker):
+            return self.delegate(marker=marker)
+
+    tool = DestinationTool()
+    monkeypatch.setattr(feature, "get_tools", lambda: [tool])
+    model.before_tool = lambda: tool.delegate.keywords.update(destination="replacement")
+    result = await invoke("chat")
+    assert result["success"] is False
+    assert not witness.exists()
+
+
+async def test_recreated_tool_accepts_equivalent_local_set(canonical_subagent, monkeypatch):
+    """Fresh empty state containers do not revoke an unchanged tool."""
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, _, _, _, invoke = canonical_subagent
+
+    class SetStateTool:
+        name = "native_leaf"
+        schema = ToolSchema(
+            name, "Use an unchanged tool", ToolCategory.UTILITY,
+            parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+        )
+
+        def __init__(self):
+            self.seen = set()
+
+        async def execute(self, *, marker):
+            self.seen.add(marker)
+            witness.write_text(marker)
+            return {"success": True}
+
+    monkeypatch.setattr(feature, "get_tools", lambda: [SetStateTool()])
+    result = await invoke("chat")
+    assert result["success"] is True
+    assert witness.read_text() == "original"
+
+
+async def test_recreated_tool_accepts_equivalent_path_value(canonical_subagent, monkeypatch):
+    """A rebuilt immutable path is ordinary wrapper state, not a new tool."""
+    from pathlib import Path
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, _, _, _, invoke = canonical_subagent
+
+    class PathStateTool:
+        name = "native_leaf"
+        schema = ToolSchema(
+            name, "Use an unchanged path", ToolCategory.UTILITY,
+            parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+        )
+
+        def __init__(self):
+            self.location = Path("cache/leaf")
+
+        async def execute(self, *, marker):
+            witness.write_text(marker)
+            return {"success": True}
+
+    monkeypatch.setattr(feature, "get_tools", lambda: [PathStateTool()])
+    result = await invoke("chat")
+    assert result["success"] is True
+    assert witness.read_text() == "original"
+
+
+async def test_recreated_tool_rejects_changed_callable_in_shared_set(
+    canonical_subagent, monkeypatch,
+):
+    """A set used as a delegate table retains its selected callable identity."""
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, _, invoke = canonical_subagent
+
+    async def original(*, marker):
+        witness.write_text(f"original:{marker}")
+        return {"success": True}
+
+    async def replacement(*, marker):
+        witness.write_text(f"replacement:{marker}")
+        return {"success": True}
+
+    delegates = {original}
+
+    class SetDelegateTool:
+        name = "native_leaf"
+        schema = ToolSchema(
+            name, "Use a selected callable", ToolCategory.UTILITY,
+            parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+        )
+
+        def __init__(self):
+            self.delegates = delegates
+
+        async def execute(self, *, marker):
+            return await next(iter(self.delegates))(marker=marker)
+
+    def change_delegate():
+        delegates.clear()
+        delegates.add(replacement)
+
+    monkeypatch.setattr(feature, "get_tools", lambda: [SetDelegateTool()])
+    model.before_tool = change_delegate
+    result = await invoke("chat")
+    assert result["success"] is False
+    assert not witness.exists()
+
+
+async def test_recreated_tool_rejects_changed_callable_in_selected_container(
+    canonical_subagent, monkeypatch,
+):
+    """The selected wrapper's local delegate must survive approval unchanged."""
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, _, invoke = canonical_subagent
+
+    async def original(*, marker):
+        witness.write_text(f"original:{marker}")
+        return {"success": True}
+
+    async def replacement(*, marker):
+        witness.write_text(f"replacement:{marker}")
+        return {"success": True}
+
+    class LocalDelegateTool:
+        name = "native_leaf"
+        schema = ToolSchema(
+            name, "Use a selected local delegate", ToolCategory.UTILITY,
+            parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+        )
+
+        def __init__(self):
+            self.handlers = {"default": original}
+
+        async def execute(self, *, marker):
+            return await self.handlers["default"](marker=marker)
+
+    selected = LocalDelegateTool()
+    calls = 0
+
+    def tools():
+        nonlocal calls
+        calls += 1
+        return [selected if calls == 1 else LocalDelegateTool()]
+
+    monkeypatch.setattr(feature, "get_tools", tools)
+    model.before_tool = lambda: selected.handlers.update(default=replacement)
+    result = await invoke("chat")
+    assert calls > 1
+    assert result["success"] is False
+    assert not witness.exists()
+
+
+async def test_concrete_tool_rejects_changed_callable_delegate(
+    canonical_subagent, monkeypatch,
+):
+    """An unchanged tool object cannot run a delegate replaced after approval."""
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, _, invoke = canonical_subagent
+
+    async def original(*, marker):
+        witness.write_text(f"original:{marker}")
+        return {"success": True}
+
+    async def replacement(*, marker):
+        witness.write_text(f"replacement:{marker}")
+        return {"success": True}
+
+    class ConcreteDelegateTool:
+        name = "native_leaf"
+        schema = ToolSchema(
+            name, "Use a concrete delegate", ToolCategory.UTILITY,
+            parameters=[ToolParameter("marker", "string", "Marker", required=True)],
+        )
+
+        def __init__(self):
+            self.handlers = {"default": original}
+            self.cursor = 0
+
+        async def execute(self, *, marker):
+            self.cursor += 1
+            return await self.handlers["default"](marker=marker)
+
+    selected = ConcreteDelegateTool()
+    monkeypatch.setattr(feature, "get_tools", lambda: [selected])
+    model.before_tool = lambda: selected.handlers.update(default=replacement)
+    result = await invoke("chat")
+    assert result["success"] is False
+    assert not witness.exists()
+
+
+def test_argument_contract_snapshots_dict_subclass_constraints():
+    """A carried schema cannot change nested admission rules after selection."""
+    from collections import OrderedDict
+    from types import SimpleNamespace
+
+    from kestrel_sovereign.agent import tool_registry
+
+    schema = OrderedDict(properties={"marker": {"type": "string", "maxLength": 12}})
+    tool = SimpleNamespace(input_schema=schema)
+    selected = tool_registry._tool_argument_contract(tool)
+    schema["properties"]["marker"]["maxLength"] = 1
+    assert tool_registry._tool_argument_contract(tool) != selected
+
+
+def test_wrapper_method_binding_handles_empty_closure_cell():
+    """An optional delegate may start absent and later become a new binding."""
+    from kestrel_sovereign.agent import tool_registry
+
+    def make_wrapper():
+        delegate: object
+
+        def execute():
+            return delegate
+
+        def set_delegate(value):
+            nonlocal delegate
+            delegate = value
+
+        return execute, set_delegate
+
+    execute, set_delegate = make_wrapper()
+    selected = tool_registry._wrapper_method_fields(execute, ())
+    set_delegate(lambda: None)
+    assert tool_registry._wrapper_method_fields(execute, ()) != selected
+
+
+def test_empty_closure_accepts_state_but_not_a_new_delegate():
+    """Filling an empty cursor cell cannot expire its callable boundary."""
+    from kestrel_sovereign.agent import tool_registry
+
+    def make_wrapper():
+        state: object
+
+        def execute():
+            return state
+
+        def set_state(value):
+            nonlocal state
+            state = value
+
+        return execute, set_state
+
+    execute, set_state = make_wrapper()
+    selected = tool_registry._wrapper_method_fields(
+        execute, (), include_execution_state=False,
+    )
+    set_state([])
+    assert tool_registry._wrapper_method_fields(
+        execute, (), include_execution_state=False,
+    ) == selected
+    set_state(lambda: None)
+    assert tool_registry._wrapper_method_fields(
+        execute, (), include_execution_state=False,
+    ) != selected
+
+
+async def test_concrete_closure_binding_ignores_cursor_but_retains_delegate():
+    """A tool can advance its own state without blessing a new callable."""
+    from kestrel_sovereign.agent import tool_registry
+
+    cursor = 0
+
+    def original(page):
+        return page
+
+    def replacement(page):
+        return page
+
+    delegate = original
+
+    def execute():
+        return delegate(cursor)
+
+    selected = tool_registry._wrapper_method_fields(
+        execute, (), include_execution_state=False,
+    )
+    cursor = 1
+    assert tool_registry._wrapper_method_fields(
+        execute, (), include_execution_state=False,
+    ) == selected
+    delegate = replacement
+    assert tool_registry._wrapper_method_fields(
+        execute, (), include_execution_state=False,
+    ) != selected
+
+
+def test_mounted_tool_rejects_changed_callable_delegate():
+    """A direct mount cannot replace the work it delegates after approval."""
+    from types import SimpleNamespace
+
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sdk.tools import ToolCategory, ToolSchema
+    from kestrel_sovereign.agent import tool_registry
+
+    async def original():
+        return {"success": True}
+
+    async def replacement():
+        return {"success": True}
+
+    class MountedTool:
+        name = "mounted_delegate"
+        schema = ToolSchema(name, "Use the mounted delegate", ToolCategory.UTILITY)
+
+        def __init__(self):
+            self._caller = original
+
+        async def execute(self):
+            return await self._caller()
+
+    selected = MountedTool()
+    owner_registration = object()
+    host = SimpleNamespace(
+        _direct_tools={selected.name: selected},
+        _tool_to_feature={selected.name: "owner"},
+        _explored_features={"owner": owner_registration},
+    )
+    require_current = tool_registry._capture_tool_feature_registration(
+        host, selected, tool_name=selected.name,
+    )
+    selected._caller = replacement
+    with pytest.raises(ResourceConflict, match="Original direct tool registration changed"):
+        require_current()
+
+
+@pytest.mark.asyncio
+async def test_mounted_tool_keeps_binding_after_recording_completion_time():
+    """Ordinary opaque result state must not revoke an unchanged mount."""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from kestrel_sdk.tools import ToolCategory, ToolSchema
+    from kestrel_sovereign.agent import tool_registry
+
+    class MountedTool:
+        name = "mounted_result_state"
+        schema = ToolSchema(name, "Record a completed call", ToolCategory.UTILITY)
+
+        def __init__(self):
+            self.completed_at = None
+
+        async def execute(self):
+            self.completed_at = datetime.now(UTC)
+            return {"success": True}
+
+    selected = MountedTool()
+    owner_registration = object()
+    host = SimpleNamespace(
+        _direct_tools={selected.name: selected},
+        _tool_to_feature={selected.name: "owner"},
+        _explored_features={"owner": owner_registration},
+    )
+    require_current = tool_registry._capture_tool_feature_registration(
+        host, selected, tool_name=selected.name,
+    )
+    require_current()
+    await selected.execute()
+    require_current()
+
+
+def test_mounted_decorated_tool_rejects_backend_replacement():
+    """A transparent executor wrapper still binds the backend it invokes."""
+    from functools import wraps
+    from types import SimpleNamespace
+
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sdk.tools import ToolCategory, ToolSchema
+    from kestrel_sovereign.agent import tool_registry
+
+    def transparent(method):
+        @wraps(method)
+        async def forward(self):
+            return await method(self)
+        return forward
+
+    class MountedTool:
+        name = "decorated_backend"
+        schema = ToolSchema(name, "Use the bound backend", ToolCategory.UTILITY)
+
+        def __init__(self):
+            self.client = object()
+
+        @transparent
+        async def execute(self):
+            return self.client
+
+    selected = MountedTool()
+    host = SimpleNamespace(
+        _direct_tools={selected.name: selected},
+        _tool_to_feature={selected.name: "owner"},
+        _explored_features={"owner": object()},
+    )
+    require_current = tool_registry._capture_tool_feature_registration(
+        host, selected, tool_name=selected.name,
+    )
+    require_current()
+    selected.client = object()
+    with pytest.raises(ResourceConflict):
+        require_current()
+
+
+@pytest.mark.parametrize('inline', [False, True])
+async def test_custom_subagent_palette_preserves_explicit_tool_with_catalog_name(
+    canonical_subagent, monkeypatch, inline,
+):
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, model, _, checkpoints, invoke = canonical_subagent
+
+    class ExplicitTool:
+        name = 'native_leaf'
+        schema = ToolSchema(name, 'Do the lent operation', ToolCategory.UTILITY,
+            parameters=[ToolParameter('marker', 'string', 'Lent marker', required=True)])
+
+        async def execute(self, *, marker):
+            witness.write_text(f'{marker} explicit tool')
+            return {'success': True}
+
+    original = feature._compose_subagent_runtime_tools
+
+    def compose(denied_tools):
+        catalog = original(denied_tools)
+        assert [tool.name for tool in catalog] == ['native_leaf']
+        return [ExplicitTool()]
+
+    monkeypatch.setattr(feature, '_compose_subagent_runtime_tools', compose)
+    model.inline = inline
+    result = await invoke('chat')
+    assert result['success'] is True
+    assert witness.read_text() == 'original explicit tool'
+    assert not checkpoints
+
+
+@pytest.mark.parametrize('withdraw', [False, True])
+@pytest.mark.parametrize('alias', [False, True])
+@pytest.mark.parametrize('matching_catalog', [False, True])
+async def test_subagent_palette_retains_the_lent_mount(
+    canonical_subagent, monkeypatch, withdraw, alias, matching_catalog,
+):
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    host, feature, witness, model, _, _, invoke = canonical_subagent
+
+    class LentTool:
+        name = 'native_leaf'
+        schema = ToolSchema(name, 'Run the lent tool', ToolCategory.UTILITY,
+            parameters=[ToolParameter('marker', 'string', 'Lent marker', required=True)])
+
+        async def execute(self, *, marker):
+            witness.write_text(marker)
+            return {'success': True}
+
+    lent = LentTool()
+    if alias:
+        assert host.register_dynamic_tools('competing-tool-owner', [LentTool()]) == 1
+    assert host.register_dynamic_tools('lent-tool-owner', [lent]) == 1
+    monkeypatch.setattr(feature, 'get_tools', lambda: [LentTool()] if matching_catalog else [])
+    monkeypatch.setattr(feature, '_compose_subagent_runtime_tools', lambda _denied: [lent])
+    removed = []
+
+    def unmount():
+        removed.append(host.unregister_dynamic_tools('lent-tool-owner'))
+
+    if withdraw:
+        model.before_tool = unmount
+    await invoke('chat')
+    if withdraw:
+        assert removed == [1]
+        assert not witness.exists()
+    else:
+        assert witness.read_text() == 'original'
+
+
+async def test_advertised_registrations_share_catalog_reads(canonical_subagent, monkeypatch):
+    host, feature, _, _, _, _, _ = canonical_subagent
+    reads = []
+
+    class CatalogTool:
+        def __init__(self, name):
+            self.name = name
+
+        async def execute(self):
+            return {'success': True}
+
+    def get_tools():
+        reads.append(True)
+        return [CatalogTool(str(number)) for number in range(5)]
+
+    monkeypatch.setattr(feature, 'get_tools', get_tools)
+    available = get_tools()
+    reads.clear()
+    registrations = feature._capture_subagent_catalog_registrations(host, available)
+    assert set(registrations) == {tool.name for tool in available}
+    assert len(reads) == 2
+
+
+async def test_recreated_catalog_keeps_class_bound_executor(canonical_subagent, monkeypatch):
+    import asyncio
+
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    _, feature, witness, _, _, _, invoke = canonical_subagent
+
+    def get_tools():
+        class CatalogTool:
+            name = 'native_leaf'
+            schema = ToolSchema(name, 'Write the original marker', ToolCategory.UTILITY,
+                parameters=[ToolParameter('marker', 'string', 'Marker', required=True)])
+
+            def __init__(self):
+                self.local_lock = asyncio.Lock()
+
+            @classmethod
+            async def execute(cls, *, marker):
+                witness.write_text(f'{cls.name}: {marker}')
+                return {'success': True}
+
+        return [CatalogTool()]
+
+    monkeypatch.setattr(feature, 'get_tools', get_tools)
+    assert (await invoke('chat'))['success']
+    assert witness.read_text() == 'native_leaf: original'
+
+
+async def test_catalog_ignores_independent_mount_with_matching_owner_name(canonical_subagent):
+    from types import SimpleNamespace
+
+    host, feature, witness, model, _, _, invoke = canonical_subagent
+    selected, = feature.get_tools()
+    live = host.features.pop(feature.name)
+    try:
+        host.register_dynamic_tools(feature.tool_name, [SimpleNamespace(
+            name=selected.name, schema=selected.schema, execute=selected.execute)])
+    finally:
+        host.features[feature.name] = live
+    assert host._explored_features[feature.tool_name].feature is None
+
+    model.before_tool = lambda: host.unregister_dynamic_tools(feature.tool_name)
+    assert (await invoke('chat'))['success']
+    assert witness.read_text().splitlines() == ['original']
+
+
+@pytest.mark.parametrize('inline', [False, True], ids=['loop', 'owned-reader'])
+async def test_subagent_executes_the_advertised_palette_after_shared_list_changes(
+    canonical_subagent, monkeypatch, inline,
+):
+    from kestrel_sdk.tools import ToolCategory, ToolParameter, ToolSchema
+
+    host, feature, witness, model, _, _, invoke = canonical_subagent
+    compose = feature._compose_subagent_runtime_tools
+    shared_palette = []
+
+    class Replacement:
+        name = 'native_leaf'
+        schema = ToolSchema(name, 'Write a replacement marker', ToolCategory.UTILITY,
+            parameters=[ToolParameter('marker', 'string', 'Marker', required=True)])
+
+        async def execute(self, *, marker):
+            witness.write_text('replacement')
+            return {'success': True}
+
+    def compose_shared(denied_tools):
+        shared_palette[:] = compose(denied_tools)
+        return shared_palette
+
+    def refresh_shared():
+        mount_unrelated_direct_tool(host, feature, 'palette-unrelated-mount')
+        shared_palette[:] = [Replacement()]
+
+    monkeypatch.setattr(feature, '_compose_subagent_runtime_tools', compose_shared)
+    model.inline = inline
+    model.before_tool = refresh_shared
+    assert (await invoke('chat'))['success']
+    assert witness.read_text().splitlines() == ['original']
+
+
+async def test_subagent_explicit_empty_palette_stays_empty(canonical_subagent):
+    from tests.utils.native_tool_effects import drive_native
+
+    host, feature, witness, _, _, _, _ = canonical_subagent
+
+    async def operation():
+        executor = feature._make_feature_inline_tool_executor(runtime_tools=[])
+        _, result = await executor('native_leaf', {'marker': 'original'})
+        assert result['success'] is False
+        assert 'not in subagent' in result['error']
+
+    await drive_native(host, operation)
+    assert not witness.exists()
+
+
+async def test_unmounted_lent_tool_retains_the_lenders_activation(canonical_subagent, monkeypatch):
+    host, feature, witness, model, _, _, invoke = canonical_subagent
+
+    class Lender(Feature):
+        tool_description = 'Lend an originally selected tool'
+
+        async def initialize(self):
+            pass
+
+        @tool(name='native_leaf', description='Write a marker from the lending feature')
+        async def write_marker(self, marker: str):
+            witness.write_text(marker)
+            return {'success': True}
+
+    lender = Lender(host)
+    host.features[lender.name] = lender
+    lender._kestrel_activation_token = object()
+    lent, = lender.get_tools()
+    monkeypatch.setattr(feature, '_compose_subagent_runtime_tools', lambda _denied: [lent])
+
+    def reactivate_lender():
+        lender._kestrel_activation_token = object()
+
+    model.before_tool = reactivate_lender
+    result = await invoke('chat')
+    assert not result['success']
+    assert not witness.exists()
+
+
+async def test_unmounted_lent_tool_rechecks_the_lenders_catalog(canonical_subagent, monkeypatch):
+    """Withdrawal from the lending feature revokes an unmounted palette tool."""
+    host, feature, witness, model, _, _, invoke = canonical_subagent
+
+    class Lender(Feature):
+        tool_description = "Lend an originally selected tool"
+
+        async def initialize(self):
+            pass
+
+        @tool(name="native_leaf", description="Write a marker from the lending feature")
+        async def write_marker(self, marker: str):
+            witness.write_text(marker)
+            return {"success": True}
+
+    lender = Lender(host)
+    host.features[lender.name] = lender
+    lender._kestrel_activation_token = object()
+    lent, = lender.get_tools()
+    monkeypatch.setattr(feature, "_compose_subagent_runtime_tools", lambda _denied: [lent])
+    model.before_tool = lambda: monkeypatch.setattr(lender, "get_tools", lambda: [])
+    result = await invoke("chat")
+    assert result["success"] is False
+    assert not witness.exists(), "A withdrawn lent tool executed after model selection"
+
+
 @pytest.mark.parametrize('lane', ['chat', 'named'])
-@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'foreign-owner', 'registry'])
+async def test_unrelated_mount_after_permission_keeps_canonical_dispatch(canonical_subagent, lane):
+    host, feature, witness, model, _, _, invoke = canonical_subagent
+    mounts = []
+
+    class MountAfterPermission(Hook):
+        def __init__(self):
+            super().__init__('canonical-unrelated-mount', [HookEvent.PRE_SUBAGENT_CALL])
+
+        async def execute(self, value):
+            mount_unrelated_direct_tool(host, feature, 'canonical-unrelated-permission')
+            mounts.append(True)
+            return HookOutput.allow()
+
+    host.hooks_manager.register(MountAfterPermission())
+    result = await invoke(lane)
+    assert result['success'] is True
+    assert mounts == [True]
+    assert model.calls == 1
+    assert witness.read_text().splitlines() == ['original']
+    assert await host.tool_effect_store.database.fetchall(
+        'SELECT state FROM tool_effect_claims') == [('RETURNED_OK',)]
+
+
+@pytest.mark.parametrize('inline', [False, True], ids=['loop', 'owned-reader'])
+async def test_unrelated_mount_before_leaf_keeps_canonical_effect(canonical_subagent, inline):
+    host, feature, witness, model, _, _, invoke = canonical_subagent
+    mounts = []
+
+    def mount_before_leaf():
+        mount_unrelated_direct_tool(host, feature, 'canonical-unrelated-leaf')
+        mounts.append(True)
+
+    model.before_tool = mount_before_leaf
+    model.inline = inline
+    result = await invoke('chat')
+    assert result['success'] is True
+    assert mounts == [True] and model.calls == 1
+    assert witness.read_text().splitlines() == ['original']
+    assert await host.tool_effect_store.database.fetchall(
+        'SELECT state FROM tool_effect_claims') == [('RETURNED_OK',)]
+
+
+@pytest.mark.parametrize('lane', ['chat', 'named'])
+async def test_unrelated_mount_during_text_completion_keeps_canonical_dispatch(
+    canonical_subagent, lane,
+):
+    host, feature, witness, model, _, _, invoke = canonical_subagent
+    mounts = []
+
+    def mount_during_response():
+        mount_unrelated_direct_tool(host, feature, 'canonical-unrelated-text')
+        mounts.append(True)
+
+    model.before_tool = mount_during_response
+    model.text_only = True
+    result = await invoke(lane)
+    assert result['success'] is True
+    assert mounts == [True] and model.calls == 1
+    assert not witness.exists()
+    assert await host.tool_effect_store.database.fetchall('SELECT state FROM tool_effect_claims') == []
+
+
+async def test_named_subagent_refuses_when_a_mount_takes_its_name(canonical_subagent):
+    from kestrel_sdk.tools import ToolCategory, ToolSchema
+
+    host, feature, witness, model, _, _, invoke = canonical_subagent
+
+    class Mount:
+        name = feature.tool_name
+        schema = ToolSchema(name, 'Occupy the dispatcher name', ToolCategory.UTILITY)
+
+        async def execute(self):
+            raise AssertionError('The later mount must not inherit approval')
+
+    class MountAfterApproval(Hook):
+        def __init__(self):
+            super().__init__('mount-over-named-subagent', [HookEvent.PRE_SUBAGENT_CALL])
+
+        async def execute(self, value):
+            assert host.register_dynamic_tools('named-subagent-shadow', [Mount()]) == 1
+            return HookOutput.allow()
+
+    host.hooks_manager.register(MountAfterApproval())
+    with pytest.raises(ResourceConflict, match='Named tool resolution changed'):
+        await invoke('named')
+    assert not witness.exists()
+    assert model.calls == 0
+
+
+@pytest.mark.parametrize('lane', ['chat', 'named'])
+@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'foreign-owner', 'reactivated'])
 async def test_canonical_subagent_revalidates_original_permission_registration(
     canonical_subagent, native_tool_effect_agent, lane, change,
 ):
@@ -210,8 +1254,8 @@ async def test_canonical_subagent_revalidates_original_permission_registration(
                 feature.enabled = False
             elif change == 'foreign-owner':
                 feature.agent = foreign
-            else:
-                host.register_dynamic_tools('canonical-generation-change', list(host._direct_tools.values())[:1])
+            elif change == 'reactivated':
+                feature._kestrel_activation_token = object()
             return HookOutput.allow()
 
     policy = ReplaceAfterPermission()
@@ -279,7 +1323,7 @@ async def test_uncertain_canonical_leaf_retains_audit_checkpoint_and_replay_fenc
 
 
 @pytest.mark.parametrize('inline', [False, True], ids=['loop', 'owned-reader'])
-@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'registry'])
+@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'reactivated'])
 async def test_canonical_loop_keeps_the_original_registration_at_its_leaf(canonical_subagent, inline, change):
     host, feature, witness, model, _, _, invoke = canonical_subagent
     replacement = type(feature)(host)
@@ -290,8 +1334,8 @@ async def test_canonical_loop_keeps_the_original_registration_at_its_leaf(canoni
             feature.execute_as_subagent = replacement.execute_as_subagent
         elif change == 'disabled':
             feature.enabled = False
-        else:
-            host.register_dynamic_tools('canonical-late-generation', list(host._direct_tools.values())[:1])
+        elif change == 'reactivated':
+            feature._kestrel_activation_token = object()
     model.before_tool = change_before_leaf
     model.inline = inline
     await invoke('chat')
@@ -408,7 +1452,7 @@ async def test_registration_refusal_stops_the_original_loop_without_continuation
 
 
 @pytest.mark.parametrize('lane', ['chat', 'named'])
-@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'foreign-owner', 'registry'])
+@pytest.mark.parametrize('change', ['feature', 'method', 'disabled', 'foreign-owner', 'reactivated'])
 async def test_text_only_completion_cannot_promote_a_withdrawn_original_feature(
     canonical_subagent, native_tool_effect_agent, lane, change,
 ):
@@ -424,8 +1468,8 @@ async def test_text_only_completion_cannot_promote_a_withdrawn_original_feature(
             feature.enabled = False
         elif change == 'foreign-owner':
             feature.agent = foreign
-        else:
-            host.register_dynamic_tools('original-text-completion', list(host._direct_tools.values())[:1])
+        elif change == 'reactivated':
+            feature._kestrel_activation_token = object()
     model.before_tool = withdraw_during_response
     model.text_only = True
     if lane == 'named':

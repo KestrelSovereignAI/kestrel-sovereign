@@ -206,8 +206,207 @@ async def test_proxy_forwards_empty_config_through_real_subprocess_wrapper(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("event_count", [5, 24])
+async def test_real_sdk_startup_legacy_burst_survives_inventory_gate(
+    monkeypatch, tmp_path, event_count,
+):
+    """Startup notifications received after inventory retain their bounded burst."""
+    from tests.utils.async_waits import wait_until
+
+    service_script = tmp_path / "burst_startup_service.py"
+    service_script.write_text(
+        "\n".join([
+            f"#!{sys.executable}",
+            "import asyncio",
+            "from kestrel_sdk.isolated_feature import IsolatedFeatureService",
+            "",
+            "class StartupService(IsolatedFeatureService):",
+            "    async def configure(self, config):",
+            f"        for index in range({event_count}):",
+            "            await self.emit_event('channel.inbound', {'id': str(index)})",
+            "",
+            "async def main():",
+            "    await StartupService(name='burst', version='1.0.0').run_stdio()",
+            "asyncio.run(main())",
+        ])
+    )
+    service_script.chmod(0o755)
+    runtime = InstalledFeatureRuntime(
+        class_name="BurstStartupFeature",
+        entry_point="test_pkg.feature:BurstStartupFeature",
+        distribution="test-pkg",
+        runtime="isolated-venv",
+        service="burst-startup-service",
+    )
+    agent = Mock(
+        did=_TEST_AGENT_DID,
+        storage_path=str(tmp_path / "agent" / "kestrel_prime.db"),
+        features={},
+    )
+    agent.storage = _Storage()
+    monkeypatch.setenv("KESTREL_FEATURE_BURSTSTARTUPFEATURE_BIN", str(service_script))
+    feature = ProxyFeature(agent, runtime)
+    delivered = []
+
+    async def route(message):
+        delivered.append(message["id"])
+
+    feature._route_inbound = route
+    try:
+        await feature.initialize()
+        await wait_until(
+            lambda: len(delivered) == event_count, timeout=3,
+            message="SDK startup burst lost legacy ingress",
+        )
+        assert delivered == [str(index) for index in range(event_count)]
+    finally:
+        await feature.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_real_sdk_restart_drops_malformed_startup_event_before_inventory(
+    monkeypatch, tmp_path, caplog,
+):
+    """A malformed SDK notification cannot kill the replacement's reader."""
+    from tests.utils.async_waits import wait_until
+
+    marker = tmp_path / "first-start"
+    service_script = tmp_path / "malformed_startup_service.py"
+    service_script.write_text(
+        "\n".join([
+            f"#!{sys.executable}",
+            "import asyncio",
+            "import os",
+            "from pathlib import Path",
+            "from kestrel_sdk.isolated_feature import IsolatedFeatureService",
+            "from kestrel_sdk.isolated_feature.protocol import ToolMetadata",
+            "",
+            "class StartupService(IsolatedFeatureService):",
+            "    def __init__(self):",
+            "        super().__init__(name='malformed-startup', version='1.0.0')",
+            "        self.register_tool(ToolMetadata(name='ping', description='Probe',",
+            "            input_schema={'type': 'object', 'properties': {}}), self.ping)",
+            "",
+            "    async def configure(self, config):",
+            "        marker = Path(os.environ['STARTUP_MARKER'])",
+            "        if marker.exists():",
+            "            value = {'id': 'invalid'}",
+            "            for _ in range(100):",
+            "                value = [value]",
+            "            await self.emit_event('channel.inbound', value)",
+            "        else:",
+            "            marker.write_text('started')",
+            "",
+            "    async def ping(self, arguments):",
+            "        return {'ready': True}",
+            "",
+            "async def main():",
+            "    await StartupService().run_stdio()",
+            "",
+            "asyncio.run(main())",
+        ])
+    )
+    service_script.chmod(0o755)
+    runtime = InstalledFeatureRuntime(
+        class_name="MalformedStartupFeature",
+        entry_point="test_pkg.feature:MalformedStartupFeature",
+        distribution="test-pkg",
+        runtime="isolated-venv",
+        service="malformed-startup-service",
+    )
+    agent = _hosted_lifecycle_agent(tmp_path)
+    monkeypatch.setenv("STARTUP_MARKER", str(marker))
+    monkeypatch.setenv(
+        "KESTREL_FEATURE_MALFORMEDSTARTUPFEATURE_BIN", str(service_script)
+    )
+    feature = ProxyFeature(agent, runtime)
+    try:
+        await feature.initialize()
+        first_process = feature._client.process
+        assert first_process is not None
+        first_process.kill()
+        await wait_until(
+            lambda: feature._health_restart_count == 1,
+            timeout=20, message="SDK replacement did not publish inventory",
+        )
+        assert "malformed startup ingress" in caplog.text
+        assert feature._client.process is not first_process
+        tool, = feature.get_tools()
+        result = await tool.execute()
+        assert result["success"] is True
+        assert result["result"] == {"ready": True}
+    finally:
+        await feature.shutdown()
+        await KestrelAgent._shutdown_background_tasks(agent)
+
+
+@pytest.mark.asyncio
+async def test_real_sdk_restart_retains_factory_event_subscription(
+    monkeypatch, tmp_path,
+):
+    """Core's restart callback must leave an SDK factory subscriber installed."""
+    from tests.utils.async_waits import wait_until
+
+    service_script = tmp_path / "subscriber_restart_service.py"
+    service_script.write_text(
+        "\n".join([
+            f"#!{sys.executable}",
+            "import asyncio",
+            "from kestrel_sdk.isolated_feature import IsolatedFeatureService",
+            "",
+            "class Service(IsolatedFeatureService):",
+            "    async def configure(self, config):",
+            "        await self.emit_event('probe', {'ready': True})",
+            "",
+            "asyncio.run(Service(name='subscriber', version='1.0.0').run_stdio())",
+        ])
+    )
+    service_script.chmod(0o755)
+    runtime = InstalledFeatureRuntime(
+        class_name="SubscriberRestartFeature",
+        entry_point="test_pkg.feature:SubscriberRestartFeature",
+        distribution="test-pkg",
+        runtime="isolated-venv",
+        service="subscriber-restart-service",
+    )
+    agent = _hosted_lifecycle_agent(tmp_path)
+    events = []
+
+    def factory(command, **kwargs):
+        for name in (
+            "executable", "event_handler", "notification_handler", "service",
+            "feature_name", "venv_path", "python",
+        ):
+            kwargs.pop(name, None)
+        client = SubprocessIsolatedFeatureClient(command, **kwargs)
+        client.on_event(events.append)
+        return client
+
+    monkeypatch.setenv(
+        "KESTREL_FEATURE_SUBSCRIBERRESTARTFEATURE_BIN", str(service_script)
+    )
+    feature = ProxyFeature(agent, runtime, client_factory=factory)
+    try:
+        await feature.initialize()
+        await wait_until(lambda: len(events) == 1, timeout=3,
+                         message="Factory subscriber missed first child")
+        first_process = feature._client.process
+        assert first_process is not None
+        first_process.kill()
+        await wait_until(
+            lambda: feature._health_restart_count == 1 and len(events) == 2,
+            timeout=20, message="Factory subscriber missed replacement child",
+        )
+        assert [event["type"] for event in events] == ["probe", "probe"]
+    finally:
+        await feature.shutdown()
+        await KestrelAgent._shutdown_background_tasks(agent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('publishes_tool', [False, True])
 async def test_hosted_idle_retirement_reaps_and_cold_starts_real_subprocess(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, publishes_tool,
 ):
     """Idle lifecycle telemetry and restart evidence come from a real child."""
 
@@ -218,15 +417,22 @@ async def test_hosted_idle_retirement_reaps_and_cold_starts_real_subprocess(
                 f"#!{sys.executable}",
                 "import asyncio",
                 "from kestrel_sdk.isolated_feature import IsolatedFeatureService",
+                "from kestrel_sdk.isolated_feature.protocol import ToolMetadata",
                 "",
                 "class IdleLifecycleService(IsolatedFeatureService):",
                 "    def __init__(self):",
                 "        super().__init__(name='idle-lifecycle', version='1.0.0')",
                 "        self.advertise_inbound_producer(False)",
                 "        self.register_host_ingress('poke', self.poke)",
+                f"        if {publishes_tool!r}:",
+                "            self.register_tool(ToolMetadata(name='ping', description='Owned probe',",
+                "                input_schema={'type': 'object', 'properties': {}}), self.ping)",
                 "",
                 "    async def poke(self, payload):",
                 "        return {'generation': payload['generation']}",
+                "",
+                "    async def ping(self, arguments):",
+                "        return {'marker': 'resident child'}",
                 "",
                 "async def main():",
                 "    await IdleLifecycleService().run_stdio()",
@@ -277,6 +483,17 @@ async def test_hosted_idle_retirement_reaps_and_cold_starts_real_subprocess(
             expected_activity_generation=feature._activity_generation,
             expected_last_used=feature._last_used_monotonic,
         )
+
+        if publishes_tool:
+            assert not retired
+            assert feature._idle_monitor_task is None
+            assert first_process.returncode is None
+            tool, = feature.get_tools()
+            result = await tool.execute()
+            assert result['success'] is True
+            assert result['result']['marker'] == 'resident child'
+            assert feature._client.process is first_process
+            return
 
         assert retired is True
         assert first_process.returncode is not None

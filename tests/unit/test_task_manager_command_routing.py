@@ -17,7 +17,9 @@ from kestrel_sdk.features.base import Feature as SdkFeature
 from kestrel_sdk.native_a2a.types import AgentSkill
 
 from kestrel_sovereign.a2a.task_manager import TaskManager
+from kestrel_sovereign.a2a.scope import NativeRecipientScope
 from kestrel_sovereign.features.base import Feature as CoreFeature
+from kestrel_sovereign.storage.db.sqlite import SQLiteBackend
 
 # A feature subclasses one base or the other: core's ``Feature`` (e.g.
 # kestrel-feature-features, which owns ``!feature-add``) or the SDK's (most
@@ -64,11 +66,13 @@ class _FeatureFallback:
 
 
 def _manager() -> TaskManager:
-    manager = TaskManager.__new__(TaskManager)
-    manager._providers = {}
-    manager._skill_to_agent = {}
-    manager._command_to_skill = {}
-    return manager
+    return TaskManager.from_backend(
+        SQLiteBackend(":memory:"),
+        scope=NativeRecipientScope("did:kestrel:command-routing-test"),
+        owns_backend=False,
+        include_memory=False,
+        include_feedback=False,
+    )
 
 
 def _register(manager, provider_id, prefixes, handler=None):
@@ -144,10 +148,10 @@ def test_the_table_and_the_feature_fallback_share_one_resolver(monkeypatch, base
         calls.append(command)
         return None
 
-    monkeypatch.setattr(task_manager_module, "resolve_command_prefix", spy)
-    monkeypatch.setattr(sdk_feature_module, "resolve_command_prefix", spy)
     manager = _manager()
     _register(manager, "save", dict(RECALL), _FeatureFallback(RECALL, base))
+    monkeypatch.setattr(task_manager_module, "resolve_command_prefix", spy)
+    monkeypatch.setattr(sdk_feature_module, "resolve_command_prefix", spy)
 
     assert manager.get_agent_for_command("!recall types") is None
     assert calls == ["!recall types", "!recall types"]

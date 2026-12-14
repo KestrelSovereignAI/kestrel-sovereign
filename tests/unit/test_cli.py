@@ -1172,8 +1172,9 @@ class TestCmdTerminateInProcessHost:
             SERVER_TERMINATE_TIMEOUT_SECONDS,
         )
 
-        _repoint_ports(multi_agent_env, host=_free_port(), claw=_free_port(),
-                       testbot=_free_port())
+        with _listener_on() as host_port, _listener_on() as claw_port:
+            _repoint_ports(multi_agent_env, host=host_port, claw=claw_port,
+                           testbot=_free_port())
         args = build_parser().parse_args(["terminate"])
 
         with _running_host(multi_agent_env) as host, \

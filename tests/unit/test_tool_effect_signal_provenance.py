@@ -20,7 +20,7 @@ from kestrel_sovereign.signals import (
 )
 from kestrel_sovereign.signals.effect_provenance import signal_effect_provenance
 from kestrel_sovereign.signals.sources import a2a_task_submitted, channels
-from kestrel_sovereign.tools.effect_journal import execute_tool_effect
+from tests.unit.test_tool_effect_execution import execute_tool_effect
 from tests.unit.test_durable_signal_delivery import _channel_signal
 from tests.unit.test_tool_effect_execution import owner as owner
 from tests.unit.test_tool_effect_invocation import governed

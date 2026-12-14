@@ -152,6 +152,19 @@ VALID_TRANSITIONS: dict[int, frozenset[int]] = {
 }
 
 
+class TaskProviderRouteConflict(ValueError):
+    """A candidate provider cannot claim an existing skill or command route."""
+
+
+def command_prefixes_equivalent(first: str, second: str) -> bool:
+    """Use the SDK resolver's word rules to identify the same command route."""
+
+    return bool(
+        resolve_command_prefix(first, ((second, True),))
+        and resolve_command_prefix(second, ((first, True),))
+    )
+
+
 class TaskManager:
     """
     High-level task lifecycle management.
@@ -272,13 +285,19 @@ class TaskManager:
         self._subscribers: dict[str, list[asyncio.Queue]] = {}
 
         # Feature providers expose skills; they do not mint peer Agent Cards.
-        self._providers: dict[str, tuple[tuple[AgentSkill, ...], TaskHandler]] = {}
+        self._providers: dict[str, tuple[list[AgentSkill], TaskHandler]] = {}
 
         # Skill -> agent mapping for fast lookup
         self._skill_to_agent: dict[str, str] = {}
 
         # Command prefix -> (agent_id, skill_id) mapping
         self._command_to_skill: dict[str, tuple[str, str]] = {}
+        # A live feature config transition reserves candidate routes across
+        # its durable storage await. These are unavailable to other providers
+        # until the candidate is published or the transition is reconciled.
+        self._reserved_skill_routes: dict[str, str] = {}
+        self._reserved_command_routes: dict[str, str] = {}
+        self._route_reservation_tokens: dict[str, object] = {}
 
         # Background skill executions started by execute_skill(sync=False).
         self._execution_tasks: set[asyncio.Task[None]] = set()
@@ -542,36 +561,132 @@ class TaskManager:
             raise ValueError("A task provider requires a concrete registration ID")
         if provider_id in self._providers:
             raise ValueError(f"Task provider is already registered: {provider_id}")
-        copied = []
+        copied, routes, prefixes = self._prepare_provider_projection(
+            provider_id, skills, command_prefixes,
+        )
+        self._providers[provider_id] = (copied, handler)
+        self._skill_to_agent.update(routes)
+        self._command_to_skill.update(prefixes)
+
+    def _prepare_provider_projection(
+        self,
+        provider_id: str,
+        skills: Sequence[AgentSkill],
+        command_prefixes: dict[str, str] | None,
+    ) -> tuple[list[AgentSkill], dict[str, str], dict[str, tuple[str, str]]]:
+        copied: list[AgentSkill] = []
+        skill_routes: dict[str, str] = {}
         for skill in skills:
             if not isinstance(skill, AgentSkill):
                 raise TypeError("Task providers require official A2A skills")
             validate_proto_required_fields(skill)
-            if skill.id in self._skill_to_agent or any(
-                item.id == skill.id for item in copied
-            ):
-                raise ValueError(f"Task skill is already registered: {skill.id}")
+            for route in (skill.id, f"{provider_id}.{skill.id}"):
+                if (route in skill_routes
+                        or self._skill_to_agent.get(route, provider_id) != provider_id
+                        or self._reserved_skill_routes.get(route, provider_id) != provider_id):
+                    raise TaskProviderRouteConflict(
+                        f"Task skill is already registered: {route}"
+                    )
+                skill_routes[route] = provider_id
             owned = AgentSkill()
             owned.CopyFrom(skill)
             copied.append(owned)
-        prefixes = dict(command_prefixes or {})
+        command_routes: dict[str, tuple[str, str]] = {}
         skill_ids = {item.id for item in copied}
-        for prefix, skill_id in prefixes.items():
-            if prefix in self._command_to_skill or skill_id not in skill_ids:
-                raise ValueError(f"Invalid or occupied task command: {prefix}")
-        self._providers[provider_id] = (tuple(copied), handler)
-        for skill in copied:
-            self._skill_to_agent[f"{provider_id}.{skill.id}"] = provider_id
-            self._skill_to_agent[skill.id] = provider_id
-        for prefix, skill_id in prefixes.items():
-            self._command_to_skill[prefix] = (provider_id, skill_id)
+        for prefix, skill_id in (command_prefixes or {}).items():
+            occupied = any(
+                command_prefixes_equivalent(prefix, route)
+                and registration[0] != provider_id
+                for route, registration in self._command_to_skill.items()
+            )
+            reserved = any(
+                command_prefixes_equivalent(prefix, route)
+                and owner != provider_id
+                for route, owner in self._reserved_command_routes.items()
+            )
+            duplicate = any(
+                command_prefixes_equivalent(prefix, route)
+                for route in command_routes
+            )
+            if (skill_id not in skill_ids or not prefix.strip()
+                    or occupied or reserved or duplicate):
+                raise TaskProviderRouteConflict(
+                    f"Invalid or occupied task command: {prefix}"
+                )
+            command_routes[prefix] = (provider_id, skill_id)
+        return copied, skill_routes, command_routes
+
+    def _reserve_provider_refresh(
+        self,
+        provider_id: str,
+        handler: TaskHandler,
+        skills: Sequence[AgentSkill],
+        command_prefixes: dict[str, str],
+    ) -> Callable[[], None] | None:
+        """Hold candidate routes while the provider commits a live config."""
+
+        registered = self._providers.get(provider_id)
+        if registered is None or registered[1] is not handler:
+            return None
+        if provider_id in self._route_reservation_tokens:
+            raise RuntimeError("Task provider already owns a route reservation")
+        _, routes, prefixes = self._prepare_provider_projection(
+            provider_id, skills, command_prefixes,
+        )
+        token = object()
+        self._route_reservation_tokens[provider_id] = token
+        self._reserved_skill_routes.update(dict.fromkeys(routes, provider_id))
+        self._reserved_command_routes.update(dict.fromkeys(prefixes, provider_id))
+
+        def release() -> None:
+            if self._route_reservation_tokens.get(provider_id) is not token:
+                return
+            del self._route_reservation_tokens[provider_id]
+            for route in routes:
+                if self._reserved_skill_routes.get(route) == provider_id:
+                    del self._reserved_skill_routes[route]
+            for prefix in prefixes:
+                if self._reserved_command_routes.get(prefix) == provider_id:
+                    del self._reserved_command_routes[prefix]
+
+        return release
+
+    def _prepare_provider_refresh(
+        self,
+        provider_id: str,
+        handler: TaskHandler,
+        skills: Sequence[AgentSkill],
+        command_prefixes: dict[str, str],
+    ) -> Callable[[], None] | None:
+        """Validate replacement metadata before its synchronous publication."""
+        registered = self._providers.get(provider_id)
+        if registered is None or registered[1] is not handler:
+            return None
+        copied, routes, prefixes = self._prepare_provider_projection(
+            provider_id, skills, command_prefixes,
+        )
+
+        def publish() -> None:
+            if self._providers.get(provider_id) is not registered:
+                raise RuntimeError("Task provider changed during inventory refresh")
+            self._remove_provider_routes(provider_id, registered[0])
+            # Existing admissions still own this provider registration. Each
+            # admission validates its selected skill separately.
+            registered[0][:] = copied
+            self._skill_to_agent.update(routes)
+            self._command_to_skill.update(prefixes)
+
+        return publish
 
     def unregister_provider(self, provider_id: str) -> None:
         """Retire a feature's skills and command routes together."""
         registered = self._providers.pop(provider_id, None)
         if registered is None:
             return
-        for skill in registered[0]:
+        self._remove_provider_routes(provider_id, registered[0])
+
+    def _remove_provider_routes(self, provider_id: str, skills: list[AgentSkill]) -> None:
+        for skill in skills:
             self._skill_to_agent.pop(f"{provider_id}.{skill.id}", None)
             self._skill_to_agent.pop(skill.id, None)
         for command, registration in list(self._command_to_skill.items()):
@@ -692,6 +807,24 @@ class TaskManager:
         selected_generation = registry_generation(original_host) if original_host is not None else None
         require_feature = (_capture_tool_feature_registration(original_host, None, handler)
             if original_host is not None else None)
+        get_tool = getattr(handler, "_get_tool_by_name", None)
+        selected_skill = get_tool(skill_id) if callable(get_tool) else None
+        require_skill_registration = None
+        if original_host is not None and callable(get_tool):
+            def resolve_current_skill():
+                resolver = getattr(handler, "_get_tool_by_name", None)
+                return resolver(skill_id) if callable(resolver) else None
+
+            if selected_skill is None:
+                def require_skill_absent():
+                    if resolve_current_skill() is not None:
+                        raise ResourceConflict('Task skill registration changed during admission')
+
+                require_skill_registration = require_skill_absent
+            else:
+                require_skill_registration = _capture_tool_feature_registration(
+                    original_host, selected_skill, handler, from_catalog=True,
+                    catalog_resolver=resolve_current_skill)
 
         def require_original_registration():
             if self._providers.get(agent_id) is not registration:
@@ -700,8 +833,8 @@ class TaskManager:
                 require_feature()
                 if handler.handle_task != selected_handler:
                     raise ResourceConflict('Task provider handler changed during admission')
-                if registry_generation(original_host) != selected_generation:
-                    raise ResourceConflict('Task provider generation changed during admission')
+            if require_skill_registration is not None:
+                require_skill_registration()
 
         execution_registration = (
             bind_tool_effect_registration(original_host, selected_generation, require_original_registration)
@@ -735,6 +868,8 @@ class TaskManager:
 
         async def execute_selected_handler(task, *, arguments):
             if not opaque_feature_handler:
+                if original_host is not None:
+                    return await selected_handler(task, arguments=arguments, _selected_tool=selected_skill)
                 return await selected_handler(task, arguments=arguments)
 
             handler_baseline = Task.FromString(task.SerializeToString())
@@ -791,9 +926,7 @@ class TaskManager:
                 coerce_declared_tool_arguments,
                 hook_rewrite_argument_error,
             )
-            get_tool = getattr(handler, "_get_tool_by_name", None)
-            tool = get_tool(skill_id) if callable(get_tool) else None
-            args, argument_error = coerce_declared_tool_arguments(skill_id, tool, args)
+            args, argument_error = coerce_declared_tool_arguments(skill_id, selected_skill, args)
             denied_reason = None
             if self.hooks_manager and argument_error is None:
                 from kestrel_sdk.hooks.base import HookEvent, HookInput
@@ -819,7 +952,7 @@ class TaskManager:
                 else:
                     # A rewrite the tool's wrapper would still coerce is not what
                     # the tool would run with (#3921).
-                    argument_error = hook_rewrite_argument_error(skill_id, tool, args)
+                    argument_error = hook_rewrite_argument_error(skill_id, selected_skill, args)
             # Local arguments are passed explicitly to the handler. Their durable
             # input representation must also retain exact JSON types and strings.
             argument_part = Part(

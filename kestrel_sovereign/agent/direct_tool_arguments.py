@@ -226,12 +226,15 @@ def _carried_json_schema(tool: Any) -> Any:
     return None if any(value is None for value in values) else _NOT_CARRIED
 
 
-def _declared_parameters(tool: Any) -> Optional[_DeclaredParameters]:
-    """The parameters ``tool`` advertises, or ``None`` when unknowable."""
+def _declared_parameter_source(tool: Any) -> Any:
     original = _carried_json_schema(tool)
     if original is not _NOT_CARRIED:
-        return None if original is None else _json_schema_parameters(original)
-    parameters = getattr(getattr(tool, "schema", None), "parameters", None)
+        return original
+    return getattr(getattr(tool, "schema", None), "parameters", None)
+
+
+def _declared_parameters(parameters: Any) -> Optional[_DeclaredParameters]:
+    """The parameters a declaration advertises, or ``None`` when unknowable."""
     if isinstance(parameters, (list, tuple)):
         names = tuple(getattr(parameter, "name", None) for parameter in parameters)
         if not all(isinstance(name, str) for name in names):
@@ -268,6 +271,20 @@ def _wrapper_coerced_parameters(tool: Any) -> Optional[List[ToolParameter]]:
     return parameters
 
 
+def tool_argument_contract(tool: Any) -> tuple:
+    """Sources for parameter admission and wrapper coercion, for snapshotting."""
+    source = _declared_parameter_source(tool)
+    declared = _declared_parameters(source)
+    coerced = _wrapper_coerced_parameters(tool)
+    return (
+        source if isinstance(source, dict) else None,
+        (declared.names, declared.required, declared.patterns) if declared is not None else None,
+        None if coerced is None else tuple(
+            (parameter.name, parameter.type, parameter.nullable) for parameter in coerced
+        ),
+    )
+
+
 def coerce_declared_tool_arguments(
     tool_name: str,
     tool: Any,
@@ -287,7 +304,7 @@ def coerce_declared_tool_arguments(
     """
     if isinstance(arguments, dict):
         arguments = deepcopy(arguments)
-    declared = _declared_parameters(tool)
+    declared = _declared_parameters(_declared_parameter_source(tool))
     if declared is not None and isinstance(arguments, dict) and any(
         name not in arguments for name in declared.required
     ):
@@ -470,7 +487,7 @@ def normalize_direct_tool_arguments(
         value is not of its declared type, and the call must not run. A
         refused call gets back the arguments it supplied.
     """
-    declared = _declared_parameters(tool)
+    declared = _declared_parameters(_declared_parameter_source(tool))
     if declared is None or not isinstance(arguments, dict):
         return coerce_declared_tool_arguments(tool_name, tool, arguments)
     rejected = [name for name in arguments if not declared.accepts(name)]

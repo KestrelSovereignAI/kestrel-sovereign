@@ -502,7 +502,7 @@ class _IsolatedService:
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
 
-    async def call_isolated_tool(self, name: str, args: dict) -> dict:
+    async def call_isolated_tool(self, name: str, args: dict, *, selected_tool=None) -> dict:
         self.calls.append((name, dict(args)))
         return {"success": True}
 

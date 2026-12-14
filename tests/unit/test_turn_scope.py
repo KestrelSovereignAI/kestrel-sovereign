@@ -538,6 +538,46 @@ async def test_nested_feature_executor_carries_turn_scope_across_second_reader(n
 
 
 @pytest.mark.asyncio
+async def test_explicit_subagent_palette_replacement_revokes_selection(native_tool_effect_agent):
+    from kestrel_sdk.hooks.base import Hook, HookEvent, HookOutput
+    from kestrel_sdk.resources import ResourceConflict
+    from kestrel_sdk.tools import ToolSchema, ToolCategory
+    from tests.utils.native_tool_effects import drive_native
+
+    host = await native_tool_effect_agent(did='did:test:subagent-palette-change')
+    feature = _Subagent(host)
+    host.features[feature.name] = feature
+    entered = []
+
+    class Probe:
+        name = 'probe'
+        schema = ToolSchema(name, 'Record the selected palette tool', ToolCategory.UTILITY)
+
+        async def execute(self):
+            entered.append(self)
+            return {'ok': True}
+
+    original = Probe()
+    replacement = Probe()
+    palette = {original.name: original}
+
+    class ReplacePaletteTool(Hook):
+        def __init__(self):
+            super().__init__('replace-explicit-palette-tool', [HookEvent.PRE_TOOL_USE])
+
+        async def execute(self, value):
+            palette[original.name] = replacement
+            return HookOutput.allow()
+
+    host.hooks_manager.register(ReplacePaletteTool())
+    with pytest.raises(ResourceConflict, match='Subagent palette tool registration changed'):
+        await drive_native(host, lambda: feature._execute_subagent_tool(tool_name=original.name,
+            args={}, tools_by_name=palette, session_id='palette-change-session'))
+    assert palette[original.name] is replacement
+    assert not entered
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("through_feature_reader", [False, True])
 async def test_exact_inference_offer_is_observed_after_original_reader_handoff(
     native_tool_effect_agent, through_feature_reader,

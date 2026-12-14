@@ -72,6 +72,68 @@ async def manager(native_a2a_backend_factory):
         await instance.close()
 
 
+def test_feature_command_prefixes_reject_duplicate_claims():
+    from types import SimpleNamespace
+
+    from kestrel_sovereign.a2a.task_manager import TaskProviderRouteConflict
+    from kestrel_sovereign.kestrel_agent import KestrelAgent
+
+    tools = [
+        SimpleNamespace(name=name, schema=SimpleNamespace(command_prefix="!same"))
+        for name in ("first", "second")
+    ]
+    with pytest.raises(TaskProviderRouteConflict, match="Duplicate task command"):
+        KestrelAgent._feature_command_prefixes(tools)
+
+
+def test_feature_command_prefixes_reject_equivalent_claims():
+    from types import SimpleNamespace
+
+    from kestrel_sovereign.a2a.task_manager import TaskProviderRouteConflict
+    from kestrel_sovereign.kestrel_agent import KestrelAgent
+
+    tools = [
+        SimpleNamespace(name="first", schema=SimpleNamespace(command_prefix="!list things")),
+        SimpleNamespace(name="second", schema=SimpleNamespace(command_prefix="!List  things")),
+    ]
+    with pytest.raises(TaskProviderRouteConflict, match="Duplicate task command"):
+        KestrelAgent._feature_command_prefixes(tools)
+
+
+async def test_provider_refresh_rejects_equivalent_command_claim(manager):
+    from kestrel_sdk.native_a2a.types import AgentSkill
+
+    from kestrel_sovereign.a2a.task_manager import TaskProviderRouteConflict
+
+    first, second = CompletingProvider(), CompletingProvider()
+    first_skill = AgentSkill(id="first", name="First", description="First", tags=["test"])
+    second_skill = AgentSkill(id="second", name="Second", description="Second", tags=["test"])
+    third_skill = AgentSkill(id="third", name="Third", description="Third", tags=["test"])
+    manager.register_provider("first", [first_skill], first,
+                              {"!list things": "first"})
+    manager.register_provider("second", [second_skill], second,
+                              {"!other": "second"})
+
+    with pytest.raises(TaskProviderRouteConflict, match="occupied task command"):
+        manager.register_provider("third", [third_skill], CompletingProvider(),
+                                  {"!List  things": "third"})
+    with pytest.raises(TaskProviderRouteConflict, match="occupied task command"):
+        manager._reserve_provider_refresh("second", second, [second_skill],
+                                          {"!List  things": "second"})
+    with pytest.raises(TaskProviderRouteConflict, match="occupied task command"):
+        manager._prepare_provider_refresh("second", second, [second_skill],
+                                          {"!List  things": "second"})
+    assert manager.get_agent_for_command("!List  things") == ("first", "first")
+    assert manager.get_commands() == {"!list things": "First", "!other": "Second"}
+
+    # A genuinely more specific prefix keeps the SDK resolver's longest rule.
+    publish = manager._prepare_provider_refresh("second", second, [second_skill],
+                                                 {"!list things more": "second"})
+    assert publish is not None
+    publish()
+    assert manager.get_agent_for_command("!LIST THINGS MORE") == ("second", "second")
+
+
 def request(context_id="opaque-context", **metadata):
     return SendMessageRequest(
         tenant="tenant",

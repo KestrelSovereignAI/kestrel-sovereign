@@ -40,11 +40,13 @@ import weakref
 from concurrent.futures import Executor, Future
 from contextlib import ExitStack, asynccontextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from csv import Error as CSVError
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import wraps
 from importlib import metadata as importlib_metadata
+from importlib.machinery import SOURCE_SUFFIXES
 from pathlib import Path
 from queue import Empty, Full, Queue
 from types import MappingProxyType, TracebackType
@@ -64,10 +66,12 @@ from kestrel_sdk.isolated_feature import (
     HostIngressUnknownNameError,
     HostIngressUnsupportedError,
     ProtocolError,
+    SubprocessIsolatedFeatureClient,
     validate_host_ingress_name,
     validate_host_ingress_payload,
 )
 from kestrel_sdk.tools.base import AgentTool, ToolCategory, ToolParameter, ToolSchema
+from kestrel_sdk.resources import ResourceConflict
 
 from kestrel_sovereign._async_ownership import (
     OwnedTaskAdmission,
@@ -287,12 +291,12 @@ def _hosted_provisioning_timeout_seconds() -> float:
     return value
 
 
-class _TelemetryObserverSubmissionError(RuntimeError):
-    """The bounded observer infrastructure could not admit a callback."""
+class _AdvisoryExecutorSubmissionError(RuntimeError):
+    """The bounded advisory executor could not admit work."""
 
 
 class _BoundedDaemonExecutor(Executor):
-    """Small daemon pool reserved for advisory host callbacks.
+    """Small daemon pool for advisory work.
 
     Standard ``ThreadPoolExecutor`` workers are non-daemon and can let a
     hostile synchronous observer acquire interpreter-exit ownership. These
@@ -302,8 +306,10 @@ class _BoundedDaemonExecutor(Executor):
 
     _STOP = object()
 
-    def __init__(self, *, max_workers: int, queue_capacity: int) -> None:
+    def __init__(self, *, max_workers: int, queue_capacity: int,
+                 thread_name: str = 'kestrel-telemetry-observer') -> None:
         self._max_workers = max_workers
+        self._thread_name = thread_name
         self._work: Queue[object] = Queue(maxsize=queue_capacity)
         self._threads: list[threading.Thread] = []
         self._lock = threading.Lock()
@@ -318,7 +324,7 @@ class _BoundedDaemonExecutor(Executor):
                 for index in range(self._max_workers):
                     thread = threading.Thread(
                         target=self._worker,
-                        name=f"kestrel-telemetry-observer-{index}",
+                        name=f"{self._thread_name}-{index}",
                         daemon=True,
                     )
                     thread.start()
@@ -390,16 +396,16 @@ class _BoundedDaemonExecutor(Executor):
             self._start_workers()
         except BaseException as exc:  # noqa: BLE001 - Future owns startup outcome
             future.set_exception(
-                _TelemetryObserverSubmissionError(
-                    f"telemetry observer executor could not start: {exc}"
+                _AdvisoryExecutorSubmissionError(
+                    f"{self._thread_name} executor could not start: {exc}"
                 )
             )
             return future
         with self._lock:
             if self._shutdown:
                 future.set_exception(
-                    _TelemetryObserverSubmissionError(
-                        "telemetry observer executor stopped"
+                    _AdvisoryExecutorSubmissionError(
+                        f"{self._thread_name} executor stopped"
                     )
                 )
                 return future
@@ -408,8 +414,8 @@ class _BoundedDaemonExecutor(Executor):
                 self._work.put_nowait((future, fn, args, kwargs))
             except Full:
                 future.set_exception(
-                    _TelemetryObserverSubmissionError(
-                        "telemetry observer executor saturated"
+                    _AdvisoryExecutorSubmissionError(
+                        f"{self._thread_name} executor saturated"
                     )
                 )
         return future
@@ -474,7 +480,7 @@ class _AgentTelemetryObserverAdmission:
             if active is not None and not active.done():
                 refused: Future[Any] = Future()
                 refused.set_exception(
-                    _TelemetryObserverSubmissionError(
+                    _AdvisoryExecutorSubmissionError(
                         "telemetry observer agent submission already active"
                     )
                 )
@@ -495,6 +501,11 @@ _TELEMETRY_OBSERVER_EXECUTOR = _BoundedDaemonExecutor(
     max_workers=4,
     queue_capacity=8,
 )
+_TOOL_CATALOG_SCAN_EXECUTOR = _BoundedDaemonExecutor(
+    max_workers=4, queue_capacity=8, thread_name='kestrel-tool-catalog',
+)
+_TOOL_CATALOG_SCAN_TIMEOUT = 2.0
+_TOOL_CATALOG_DIGEST_CHUNK_BYTES = 256 * 1024
 
 
 def _measure_directory_tree_bytes(
@@ -654,6 +665,11 @@ _HOSTED_TELEGRAM_INGRESS_OWNER_CAPABILITY = "telegram-hosted-ingress-owner-v1"
 # worker owns one other item; the SDK notification reader naturally applies
 # backpressure to the producer before a third item can allocate host memory.
 _MAX_PENDING_NON_CURSOR_INGRESS_EVENTS = 1
+# Inventory discovery can overlap a short burst from a newly started service.
+# Retain that burst until the serial legacy queue has a published owner; a
+# larger producer flood stays bounded and follows the existing drop/log policy.
+_MAX_STARTUP_INBOUND_EVENTS = 16
+_INVENTORY_UNSET = object()
 # This value is set only around a host-validated Telegram polling callback.
 # It is task-local rather than part of the child's JSON payload so an isolated
 # service cannot promote an arbitrary notification into the cursor-owning
@@ -683,13 +699,16 @@ class _ConfigIngressFenceLease:
     feature: object
     lifecycle_generation: int
     client: object | None
+    child_generation: int
     traffic_gate: object
     owner_task: asyncio.Task[Any] | None
     idle_wake_failed: bool
     requires_closed_gate: bool
+    quiesce: "_ExternalIngressQuiesce | None" = None
     active: bool = True
     authorized_task: asyncio.Task[Any] | None = None
     transition_started: bool = False
+    recovery_claimed: bool = False
 
 
 # The generic feature-config endpoint owns this task-local lease only after it
@@ -708,6 +727,7 @@ _active_config_ingress_fence: ContextVar[
 _PENDING_CONFIG_LEASE_TTL = timedelta(minutes=2)
 _PENDING_CONFIG_CLOCK_SKEW = timedelta(seconds=30)
 _PENDING_CLEANUP_WRITE_ATTEMPTS = 2
+_REJECTED_CONFIG_RESTORE_ATTEMPTS = 3
 _TERMINAL_TRAFFIC_ERROR = "isolated feature traffic is unavailable"
 
 # The locked SDK 0.36.0 has no public stop-budget export.  Its private
@@ -748,6 +768,9 @@ _FACADE_LIFECYCLE_CANCELLATION_GRACE = 1.0
 # This intentionally shares the lifecycle-operation grace: both awaitables can
 # retain an SDK facade and must never be detached when they suppress cancel.
 _HEALTH_PROBE_CANCELLATION_GRACE = _FACADE_LIFECYCLE_CANCELLATION_GRACE
+# A persistently unstartable or uninventoried child must enter the existing
+# repairable terminal state instead of blocking both config entry points.
+_SUPERVISOR_RESTART_FAILURE_LIMIT = 3
 # A stop result proves only that the facade has completed its process-retirement
 # contract.  It cannot prove that a legacy facade also completed every RPC it
 # admitted before reporting success.  Keep that second, host-side boundary
@@ -1761,12 +1784,17 @@ class _TrafficGate:
     unrelated calls when no transition is taking place.
     """
 
-    def __init__(self, *, before_reset: Callable[[], None] | None = None) -> None:
+    def __init__(self, *, before_reset: Callable[[], None] | None = None,
+                 admission_ready: Callable[[], bool] | None = None) -> None:
         self._condition = asyncio.Condition()
         self._closed = False
         self._sealed = False
         self._active = 0
         self._before_reset = before_reset
+        self._admission_ready = admission_ready
+
+    def _is_admission_ready(self) -> bool:
+        return self._admission_ready is None or self._admission_ready()
 
     @property
     def closed(self) -> bool:
@@ -1801,12 +1829,12 @@ class _TrafficGate:
             self._closed = True
 
     async def close_if_idle(self) -> bool:
-        """Atomically close admission only when no work is already admitted."""
+        """Close admission only when the idle caller can take ownership."""
 
         async with self._condition:
             if self._sealed:
                 raise _TrafficGateTerminalError()
-            if self._active:
+            if self._active or not self._is_admission_ready():
                 return False
             self._closed = True
             return True
@@ -1842,7 +1870,7 @@ class _TrafficGate:
             # A terminal proxy may only be reset by an explicit successful
             # initialize.  Cleanup for a cancelled transition must never turn
             # a quarantine/shutdown into an accidental reopen.
-            if not self._sealed:
+            if not self._sealed and self._is_admission_ready():
                 self._closed = False
                 self._condition.notify_all()
 
@@ -1856,6 +1884,8 @@ class _TrafficGate:
             # condition and the stale initializer then reopens traffic.
             if self._before_reset is not None:
                 self._before_reset()
+            if not self._is_admission_ready():
+                return
             self._sealed = False
             self._closed = False
             self._condition.notify_all()
@@ -1874,17 +1904,19 @@ class _TrafficGate:
         allow_while_closed: bool | Callable[[], bool] = False,
     ):
         async with self._condition:
-            while self._closed and not self._sealed:
-                # Resolve dynamic authority only after taking the gate lock.
-                # Computing it at the call site would leave a scheduling gap
-                # where a config transition could close admission afterward.
-                may_bypass = (
-                    allow_while_closed()
-                    if callable(allow_while_closed)
-                    else allow_while_closed
-                )
-                if may_bypass:
-                    break
+            while not self._sealed:
+                # Resolve both recovery and config authority under the gate
+                # lock. An active turn can bypass only a finite config fence.
+                if self._is_admission_ready():
+                    if not self._closed:
+                        break
+                    may_bypass = (
+                        allow_while_closed()
+                        if callable(allow_while_closed)
+                        else allow_while_closed
+                    )
+                    if may_bypass:
+                        break
                 if not wait_for_open:
                     raise _TrafficGateClosedError()
                 await self._condition.wait()
@@ -1925,7 +1957,7 @@ _HOST_INGRESS_UNKNOWN_NAME = "unknown-name"
 _HOST_INGRESS_TERMINAL = "terminal"
 _HOST_INGRESS_CANCELLED = "cancelled"
 _HOST_INGRESS_CONTROL = "execution-control"
-
+_HOST_INGRESS_REGISTRATION_CHANGED = "tool-registration-changed"
 # A valid JSON tree whose encoded form fits the SDK's 64 KiB wire limit can
 # contain at most this many nodes: a flat list of one-character JSON scalars
 # is the densest possible tree (one byte per scalar plus one separator per
@@ -1934,6 +1966,10 @@ _HOST_INGRESS_CONTROL = "execution-control"
 # nesting limits below; this is solely a traversal/allocation safety fence.
 _HOST_INGRESS_SNAPSHOT_NODE_BUDGET = MAX_HOST_INGRESS_PAYLOAD_BYTES // 2
 _HOST_INGRESS_SNAPSHOT_DEPTH_BUDGET = 32
+
+
+class _IsolatedToolRegistrationConflict(ResourceConflict):
+    """A host-side registration refusal before any service tool RPC."""
 
 
 @dataclass(frozen=True)
@@ -2012,6 +2048,7 @@ class _HostIngressAdmission:
     dispatch_expiry: Callable[[], _HostIngressOutcome] | None = field(default=None, repr=False)
     dispatch_expired: bool = False
     provider_rpc_started: bool = False
+    tool_registration_refused: bool = False
     physical_client_retired: asyncio.Future | None = field(default=None, repr=False)
     scheduled_tool: bool = False
 
@@ -2166,7 +2203,10 @@ class _NonCursorIngressQueue:
     """One bounded, serial legacy ingress queue owned by an exact child."""
 
     client: Any
+    generation: int
     events: asyncio.Queue[Any]
+    recovery_ready: asyncio.Event | None = None
+    recovery_config_token: Mapping[str, Any] | None = None
     worker: asyncio.Task[None] | None = None
     accepting: bool = True
     retired: asyncio.Event = field(default_factory=asyncio.Event)
@@ -2635,6 +2675,8 @@ def _deliver_host_ingress_outcome(
         raise HostIngressUnknownNameError("host ingress name is not available")
     if outcome.status == _HOST_INGRESS_TERMINAL:
         raise HostIngressError("host ingress is unavailable")
+    if outcome.status == _HOST_INGRESS_REGISTRATION_CHANGED:
+        raise _IsolatedToolRegistrationConflict("Isolated tool registration changed before dispatch")
     if outcome.status == _HOST_INGRESS_CANCELLED:
         raise asyncio.CancelledError()
     raise HostIngressError("host ingress failed")
@@ -2703,7 +2745,17 @@ class _ExternalIngressQuiesce:
     """One acknowledged external-producer pause owned by a config transition."""
 
     client: Any = field(repr=False)
+    child_generation: int = field(repr=False)
     transition_id: str = field(repr=False)
+
+
+@dataclass(slots=True)
+class _PendingLiveApplyIngress:
+    """Resolve an event emitted during the SDK hook after its outcome is known."""
+
+    child_generation: int
+    candidate_proven: bool = False
+    expected_generation: int | None = None
 
 
 @dataclass(frozen=True)
@@ -2713,8 +2765,28 @@ class _DeferredAcknowledgedIngress:
     message: dict[str, Any]
     acknowledgement: _HostIngressRequest
     source_client: Any = field(repr=False)
+    source_generation: int
+    config_generation: int | _PendingLiveApplyIngress
     retry: _HostIngressRequest | None = None
     telegram_terminal_disposition: str | None = None
+
+
+@dataclass
+class _StartupInboundIngress:
+    """Bound inbound events emitted before a detached child is published."""
+
+    events: List[Any] = field(default_factory=list, repr=False)
+    active: bool = True
+
+    def take(self) -> tuple[Any, ...]:
+        self.active = False
+        events = tuple(self.events)
+        self.events.clear()
+        return events
+
+    def close(self) -> None:
+        self.active = False
+        self.events.clear()
 
 
 @dataclass
@@ -6217,6 +6289,31 @@ def _console_script_path(venv_path: Path, service: str) -> Path:
     return _venv_bin_dir(venv_path) / executable
 
 
+def _console_launcher_venv(executable: Path) -> Path | None:
+    """Prove the launcher invokes the interpreter of its own installed venv."""
+    venv = executable.parent.parent
+    if executable.parent != _venv_bin_dir(venv) or not (venv / 'pyvenv.cfg').is_file():
+        return None
+    python = _venv_python(venv)
+    with executable.open('rb') as stream:
+        shebang = stream.readline(4096)
+        if shebang == b'#!/bin/sh\n':
+            # uv emits this trampoline when a direct shebang would overflow
+            # the platform's limit. Require its exact exec and quoting.
+            interpreter = os.fsencode(python)
+            exec_line = b"'''exec' '" + interpreter + b"' \"$0\" \"$@\"\n"
+            if (b"'" not in interpreter and stream.readline(4096) == exec_line
+                    and stream.readline(4096) == b"' '''\n" and python.is_file()):
+                return venv
+            return None
+    if not shebang.startswith(b'#!'):
+        return None
+    interpreter = Path(os.fsdecode(shebang[2:].strip()))
+    if interpreter.is_absolute() and interpreter.parent == python.parent and interpreter.samefile(python):
+        return venv
+    return None
+
+
 # Interpreter-behavior env vars that would let the HOST Python installation
 # shadow the isolated venv's packages, defeating the isolation the runtime
 # exists for (F023). Standalone feature config/secrets ride through the general
@@ -7160,6 +7257,18 @@ def _maybe_await(value: Any) -> Awaitable[Any]:
     return _wrapped()
 
 
+@dataclass(frozen=True, slots=True)
+class _ToolCatalogContext:
+    config_digest: bytes
+    environment_digest: bytes
+    venv_path: Path
+    bin_path: Path | None
+    executable_identity: tuple[int, int, int, int, int]
+    venv_identity: tuple[int, int]
+    service_revision: bytes
+    reclaim_generation: int
+
+
 class IsolatedFeatureTool(AgentTool):
     """Tool wrapper that forwards execution to an isolated feature service."""
 
@@ -7222,7 +7331,7 @@ class IsolatedFeatureTool(AgentTool):
         return _ServiceInputToolSchema(**fields, input_schema=input_schema)
 
     async def execute(self, **kwargs) -> Dict[str, Any]:
-        return await self._feature.call_isolated_tool(self.name, kwargs)
+        return await self._feature.call_isolated_tool(self.name, kwargs, selected_tool=self)
 
 
 class ProxyFeature(Feature):
@@ -7285,6 +7394,7 @@ class ProxyFeature(Feature):
         )
         self._client_factory = client_factory
         self._client: Any = None
+        self._sdk_host_event_handler: Callable[[Any], Any] | None = None
         self._tools: List[AgentTool] = []
         # UI capabilities are initialize-handshake metadata, not live child
         # traffic. Preserve the last parsed contribution while an idle child is
@@ -7377,6 +7487,7 @@ class ProxyFeature(Feature):
         # skip restarting the freshly launched one.
         self._reloading = False
         self._config_ingress_transition_lock = asyncio.Lock()
+        self._config_ingress_lease: _ConfigIngressFenceLease | None = None
         # A config PATCH closes child admission before it queues for the
         # agent's conversation lock.  The exact live turn that owns that lock
         # may still reach an isolated tool after the close; let only that turn
@@ -7385,6 +7496,10 @@ class ProxyFeature(Feature):
         self._config_ingress_live_turn_bypass_active = False
         self._reload_lock = asyncio.Lock()
         self._reload_gen = 0
+        self._child_generation = 0
+        self._live_applied_ingress_config: tuple[int, Mapping[str, Any]] | None = None
+        self._pending_live_apply_ingress: _PendingLiveApplyIngress | None = None
+        self._ack_only_restart_generation: int | None = None
         # Resolve at construction, before feature startup/discovery can turn a
         # missing hosted scope into an optional-feature warning and continue.
         self._agent_runtime_dir = agent_runtime_dir(agent)
@@ -7402,7 +7517,13 @@ class ProxyFeature(Feature):
             self._service_target = _validated_isolated_service_target(
                 self.runtime.service
             )
-        self._traffic_gate = _TrafficGate(before_reset=self._assert_child_start_allowed)
+        self._restart_inventory_pending = False
+        self._restart_inventory_child_generation: int | None = None
+        self._restart_inventory_child_config: Mapping[str, Any] | None = None
+        self._traffic_gate = _TrafficGate(
+            before_reset=self._assert_child_start_allowed,
+            admission_ready=lambda: not self._restart_inventory_pending,
+        )
         agent_attributes = getattr(agent, "__dict__", {})
         default_idle_timeout: float | None = (
             agent_attributes.get("isolated_runtime_idle_timeout_seconds")
@@ -7456,6 +7577,8 @@ class ProxyFeature(Feature):
                 )
         self._idle_monitor_task: asyncio.Task[None] | None = None
         self._idle_retired = False
+        self._published_catalog_context: _ToolCatalogContext | None = None
+        self._client_catalog_environment: tuple[Any, bytes] | None = None
         self._activity_generation = 0
         self._last_used_monotonic: float | None = None
         self._last_used_at: datetime | None = None
@@ -7519,6 +7642,14 @@ class ProxyFeature(Feature):
         # and the next notification reserving that worker's bounded queue.
         self._non_cursor_event_ingress_lock = asyncio.Lock()
         self._deferred_acknowledged_event_tasks: set[asyncio.Task[None]] = set()
+        # A replacement child may publish a pairing status while its inventory
+        # is still being checked. Retain only the latest status until the gate
+        # reopens; a failed replacement must never alter the visible QR.
+        self._pending_recovery_pairing_event: tuple[
+            Any, Any, int, int | _PendingLiveApplyIngress
+        ] | None = None
+        self._deferred_pairing_event_task: asyncio.Task[None] | None = None
+        self._pairing_event_lock = asyncio.Lock()
         self._fenced_recovery_failed = False
         self._venv_path: Optional[Path] = None
         self._bin_path: Optional[Path] = None
@@ -7559,6 +7690,7 @@ class ProxyFeature(Feature):
         # offline and atomically backfill their canonical path.
         self._venv_relocated_this_startup = False
         self._host_config: Dict[str, Any] = {}
+        self._host_config_generation = 0
         self._hosted_telegram_startup_attested = False
         self._hosted_telegram_outbound_authority = None
         self._hosted_telegram_outbound_timeout = 30.0
@@ -8066,7 +8198,7 @@ class ProxyFeature(Feature):
                             # Future that no worker can reach. Classify this as
                             # Core observer-capacity unavailability rather than
                             # blaming callback code which never ran.
-                            raise _TelemetryObserverSubmissionError(
+                            raise _AdvisoryExecutorSubmissionError(
                                 "telemetry observer worker unavailable before "
                                 "the delivery deadline"
                             ) from exc
@@ -8103,7 +8235,7 @@ class ProxyFeature(Feature):
                 infrastructure_unavailable = False
                 try:
                     completed.result()
-                except _TelemetryObserverSubmissionError:
+                except _AdvisoryExecutorSubmissionError:
                     failed = True
                     infrastructure_unavailable = True
                     if not self._telemetry_observer_warning_emitted:
@@ -8859,7 +8991,7 @@ class ProxyFeature(Feature):
                 and self._host_config_loaded
             )
             if not preserve_volatile_terminal_config:
-                self._host_config = {}
+                self._cache_host_config({})
                 self._host_config_loaded = False
             self._prepare_runtime_workspace()
             self._venv_path, self._bin_path = self.resolve_runtime_paths()
@@ -8926,7 +9058,10 @@ class ProxyFeature(Feature):
         self._terminal_lifecycle_latched = True
         self._stopping = True
         self._idle_retired = False
+        self._published_catalog_context = None
         self._idle_ui_contributions = None
+        self._restart_inventory_child_generation = None
+        self._restart_inventory_child_config = None
         self._idle_resume_event.set()
         for task in tuple(self._event_ack_tasks):
             task.cancel()
@@ -8934,6 +9069,9 @@ class ProxyFeature(Feature):
             task.cancel()
         for task in tuple(self._deferred_acknowledged_event_tasks):
             task.cancel()
+        self._pending_recovery_pairing_event = None
+        if self._deferred_pairing_event_task is not None:
+            self._deferred_pairing_event_task.cancel()
         for task in tuple(self._telemetry_emit_tasks):
             task.cancel()
         for task in tuple(self._telemetry_observer_tasks):
@@ -9004,6 +9142,19 @@ class ProxyFeature(Feature):
             self._traffic_gate.reopen(),
             name="reopen",
         )
+        self._release_recovery_ingress_after_reopen()
+
+    def _release_recovery_ingress_after_reopen(self) -> None:
+        if not self._traffic_gate.closed:
+            for entry in tuple(self._non_cursor_event_ingress_queues):
+                if (entry.client is self._client
+                        and entry.generation == self._child_generation
+                        and entry.recovery_ready is not None
+                        and not entry.recovery_ready.is_set()):
+                    entry.recovery_config_token = self._host_config
+                    entry.recovery_ready.set()
+            self._restart_inventory_child_generation = None
+            self._restart_inventory_child_config = None
 
     async def _seal_traffic_gate(self) -> None:
         await self._run_traffic_gate_operation(
@@ -9043,12 +9194,16 @@ class ProxyFeature(Feature):
             self._traffic_gate.reset_and_reopen(),
             name="initialize",
         )
+        self._release_recovery_ingress_after_reopen()
 
     async def _connect_client(
         self,
         config: Optional[Dict[str, Any]] = None,
         *,
         register_channel_bridge: bool = True,
+        preserve_registered_channel: bool = True,
+        preserve_tool_handles: bool = False,
+        bounded_lifecycle: bool = False,
     ) -> None:
         """Build + start the isolated client from its effective config, then
         wire event handling, tools, and the channel bridge.
@@ -9061,36 +9216,76 @@ class ProxyFeature(Feature):
         """
         self._assert_child_start_allowed()
         effective_config = self._host_config if config is None else config
-        client, tools = await self._start_detached_client(effective_config)
+        child_environment = self._child_launch_environment(self._feature_runtime_dir())
+        config_digest, environment_digest = b'', b''
+        if self._idle_timeout_seconds is not None:
+            config_digest = self._tool_catalog_mapping_digest(effective_config)
+            environment_digest = self._tool_catalog_mapping_digest(child_environment)
+        catalog_context = await self._capture_tool_catalog_context_owned(config_digest, environment_digest)
+        previous_tools = self._tools
+        previous_catalog_context = self._published_catalog_context
+        previous_ui_contributions = self._idle_ui_contributions
+        client, tools, startup_ingress = await self._start_detached_client(
+            effective_config, child_environment=child_environment,
+            bounded_lifecycle=bounded_lifecycle,
+        )
+        release_route_reservation = None
         # A terminal cleanup can latch while a detached start awaits.  Do not
         # publish that child behind a sealed gate; retire it before reporting
         # the terminal lifecycle boundary to the caller.
         try:
+            if catalog_context is not None:
+                # A producer is resident regardless of its launch revision.
+                # Subscribe promptly: the SDK's finite pre-subscription buffer
+                # can overflow while a second filesystem scan is in flight.
+                if self._owns_inbound_producer(client):
+                    catalog_context = None
+                else:
+                    started_context = await self._capture_tool_catalog_context_owned(
+                        config_digest, environment_digest,
+                    )
+                    if catalog_context != started_context:
+                        catalog_context = None
             self._assert_child_start_allowed()
+            if preserve_tool_handles:
+                self._reuse_unchanged_catalog_tools(tools, catalog_context)
+            release_route_reservation, _, _ = self._prepare_tool_inventory_projection(
+                tools, reserve_routes=True,
+            )
         except BaseException as error:
+            startup_ingress.close()
             try:
                 await self._retire_detached_client(client)
             except BaseException as cleanup_error:
                 raise execution_terminal_error(error, cleanup_error)
             raise
-        self._publish_client(
-            client,
-            tools,
-            register_channel_bridge=register_channel_bridge,
-            channel_config=effective_config,
-        )
-        # Publishing a new generation is the construction boundary for
-        # initialize, reload, replacement recovery, and idle wake. An in-place
-        # health restart reuses the existing facade and re-arms separately.
-        self._idle_retired = False
-        self._idle_resume_event.set()
-        # A replacement publication is the recovery boundary for an idle
-        # monitor that terminated unexpectedly in the prior generation. The
-        # helper is idempotent while the existing monitor remains live.
-        self._start_idle_monitor()
+        published = False
         try:
-            await self._register_event_handler(client)
+            self._publish_client(
+                client, tools, environment_digest=environment_digest,
+            )
+            published = True
+            self._restart_inventory_child_generation = self._child_generation
+            self._restart_inventory_child_config = dict(effective_config)
+            if register_channel_bridge:
+                # Route reservation has already validated the candidate.
+                # Publish the bridge before the SDK can flush buffered inbound
+                # notifications through event registration.
+                self._register_channel_bridge(
+                    effective_config, preserve_registered=preserve_registered_channel,
+                )
+            await self._register_event_handler(client, startup_ingress=startup_ingress)
+            # Publish mounts only after event registration succeeds. Once they
+            # are visible, a refresh may evict another owner's live binding.
+            self._assert_child_start_allowed()
+            self._publish_tool_inventory(tools)
+            await self._replay_startup_ingress(
+                startup_ingress, client, effective_config,
+            )
         except BaseException as exc:
+            startup_ingress.close()
+            self._restart_inventory_child_generation = None
+            self._restart_inventory_child_config = None
             # A client whose event registration failed must not remain
             # reachable through host tools while its caller unwinds.  Shutdown
             # may already have unpublished and retired this exact client while
@@ -9098,7 +9293,13 @@ class ProxyFeature(Feature):
             # it from publication owns this additional retirement attempt.
             unpublished_client = self._unpublish_client(client)
             if unpublished_client is client:
+                if self._idle_retired:
+                    self._tools = previous_tools
+                    self._published_catalog_context = previous_catalog_context
+                    self._idle_ui_contributions = previous_ui_contributions
                 await self._retire_detached_client(unpublished_client)
+            elif not published:
+                await self._retire_detached_client(client)
             if isinstance(
                 exc,
                 (
@@ -9119,13 +9320,136 @@ class ProxyFeature(Feature):
                     "prepared."
                 ) from exc
             raise
-        # Registration is an awaited post-publication operation.  Shutdown may
-        # have latched while it was in flight and be waiting for this lifecycle
-        # owner to release ``_reload_lock``.  Do not let that terminal cycle
-        # reset admission, start supervision, or report initialization success.
-        self._assert_child_start_allowed()
+        finally:
+            if release_route_reservation is not None:
+                release_route_reservation()
+        self._published_catalog_context = catalog_context
+        self._restart_inventory_pending = False
+        self._idle_retired = False
+        self._idle_resume_event.set()
+        # A replacement re-arms a monitor that ended in the prior generation.
+        self._start_idle_monitor()
 
-    async def _refresh_published_client_inventory(self) -> None:
+    def _buffer_startup_event(
+        self, startup_ingress: _StartupInboundIngress, event: Any,
+    ) -> bool:
+        """Keep both callback sources in one bounded arrival-order buffer."""
+        if not startup_ingress.active:
+            return False
+        if not (self._is_pairing_event(event) or self._is_inbound_event(event)):
+            return False
+        try:
+            detached_event = _snapshot_host_ingress_payload(event)
+        except (ProtocolError, TypeError, ValueError):
+            logger.warning("Dropping malformed startup ingress from isolated feature %s", self.name)
+            return True
+        if self._is_pairing_event(detached_event):
+            startup_ingress.events = [
+                retained for retained in startup_ingress.events
+                if not self._is_pairing_event(retained)
+            ]
+        elif self._is_inbound_event(detached_event):
+            if sum(self._is_inbound_event(retained)
+                   for retained in startup_ingress.events) >= _MAX_STARTUP_INBOUND_EVENTS:
+                logger.warning(
+                    "Isolated replacement startup ingress capacity exceeded for %s",
+                    self.name,
+                )
+                return True
+        else:
+            logger.warning("Dropping changed startup ingress from isolated feature %s", self.name)
+            return True
+        startup_ingress.events.append(detached_event)
+        return True
+
+    async def _replay_startup_ingress(
+        self, startup_ingress: _StartupInboundIngress, client: Any,
+        effective_config: Mapping[str, Any],
+    ) -> None:
+        """Classify retained notifications after their bridge is published."""
+        for event in startup_ingress.take():
+            if self._is_inbound_event(event):
+                self._record_current_inbound_producer(client, self._child_generation)
+            if self._is_pairing_event(event):
+                self._defer_current_pairing_event(
+                    event, client, self._child_generation,
+                    selected_config=effective_config,
+                )
+            else:
+                acknowledgement, _, malformed_telegram = self._inbound_completion_protocol(
+                    event
+                )
+                if malformed_telegram:
+                    logger.warning(
+                        "Dropping malformed Telegram polling ingress from isolated feature %s",
+                        self.name,
+                    )
+                elif acknowledgement is not None:
+                    self._defer_current_acknowledged_event(
+                        event, client, self._child_generation,
+                        selected_config=effective_config,
+                    )
+                else:
+                    await self._enqueue_non_cursor_inbound_event(
+                        event, client, self._child_generation,
+                        hold_for_recovery=True, selected_config=effective_config,
+                    )
+
+    def _publish_tool_inventory(self, tools: List[AgentTool]) -> None:
+        from kestrel_sovereign.agent.tool_registry import ToolRegistryMixin
+
+        publish_skills, refresh_prompt, prompt = self._prepare_tool_inventory_projection(
+            tools
+        )
+        previous = self._tools
+        self._tools = tools
+        try:
+            if isinstance(self.agent, ToolRegistryMixin):
+                self.agent._refresh_promoted_feature_tools(self, tools)
+            if publish_skills is not None:
+                publish_skills()
+            if refresh_prompt:
+                self.agent._cached_features_prompt = prompt
+        except BaseException:
+            self._tools = previous
+            raise
+
+    def _prepare_tool_inventory_projection(
+        self, tools: List[AgentTool], *, reserve_routes: bool = False,
+    ) -> tuple[Callable[[], None] | None, bool, str | None]:
+        """Validate candidate host projections without publishing the tools."""
+
+        previous = self._tools
+        self._tools = tools
+        try:
+            prepare = getattr(type(self.agent), "_prepare_feature_a2a_refresh", None)
+            prompt_builder = getattr(type(self.agent), "_build_features_prompt_section", None)
+            refresh_prompt = (
+                prompt_builder is not None
+                and "_cached_features_prompt" in vars(self.agent)
+            )
+            prompt = prompt_builder(self.agent) if refresh_prompt else None
+            route_action = (
+                prepare(self.agent, self, reserve=reserve_routes)
+                if prepare is not None else None
+            )
+            return route_action, refresh_prompt, prompt
+        finally:
+            self._tools = previous
+
+    async def _read_client_tool_inventory(
+        self, client, *, advertised=_INVENTORY_UNSET,
+    ) -> List[AgentTool]:
+        if advertised is _INVENTORY_UNSET:
+            advertised = await _maybe_await(client.list_tools())
+        self._assert_child_start_allowed()
+        if advertised is None:
+            raise ProtocolError("isolated feature returned null tool inventory")
+        return [IsolatedFeatureTool(self, metadata) for metadata in advertised]
+
+    async def _refresh_published_client_inventory(
+        self, tools: List[AgentTool] | None = None,
+    ) -> None:
         """Republish tools and channel capability after a live apply.
 
         A negotiated ``applied`` hook keeps the same process, but its config can
@@ -9138,17 +9462,72 @@ class ProxyFeature(Feature):
         client = self._client
         if client is None:
             raise RuntimeError("isolated feature client is unavailable after live config apply")
-        advertised_tools = await _maybe_await(client.list_tools())
-        refreshed_tools = [IsolatedFeatureTool(self, meta) for meta in advertised_tools]
+        refreshed_tools = (
+            await self._read_client_tool_inventory(client) if tools is None else tools
+        )
+        # A live config apply can publish the replacement's inventory even
+        # if health recovery never verified its launch revision.
+        context = None if self._restart_inventory_pending else self._published_catalog_context
+        if context is not None:
+            context = replace(context, config_digest=self._tool_catalog_mapping_digest(self._host_config))
+        self._publish_refreshed_client_inventory(client, refreshed_tools, context)
+
+    def _publish_refreshed_client_inventory(self, client, tools: List[AgentTool],
+                                            context: _ToolCatalogContext | None, *,
+                                            preserve_registered_channel: bool = True) -> None:
         if self._client is not client:
             raise RuntimeError("isolated feature client changed during inventory refresh")
+        self._publish_tool_inventory(tools)
         self._unregister_channel_bridge()
-        self._tools = refreshed_tools
-        self._register_channel_bridge()
+        self._published_catalog_context = context
+        self._register_channel_bridge(preserve_registered=preserve_registered_channel)
+        self._restart_inventory_pending = False
+        self._start_idle_monitor()
+
+    async def _await_bounded_client_inventory(
+        self, client: Any, *, operation_name: str,
+    ) -> Any:
+        """Retry a settled inventory timeout; fence an unsettled facade task."""
+        inventory_unsettled = False
+
+        def retain_unsettled_inventory(task: _HostOwnedFacadeOperation) -> None:
+            nonlocal inventory_unsettled
+            inventory_unsettled = True
+            self._retain_terminal_lifecycle_task(task, client)
+
+        try:
+            return await _await_owned_facade_lifecycle_operation(
+                client.list_tools(), name=operation_name,
+                on_late_task=retain_unsettled_inventory,
+            )
+        except _FacadeLifecycleOperationTimedOut:
+            if inventory_unsettled:
+                self._fence_terminal_retirement_timeout(client)
+                raise
+            raise EOFError("isolated feature inventory deadline exceeded") from None
+        except ProtocolError as error:
+            # A truncated transport frame and a complete invalid inventory
+            # both surface as ProtocolError. Only failed child health proves
+            # this was a transport loss that a fresh child may retry.
+            try:
+                healthy = await _await_owned_health_probe(
+                    client.health(), name=f"{operation_name}-health",
+                    on_started=self._own_health_probe_task,
+                    on_late_task=self._retain_terminal_health_probe_task,
+                )
+            except (OSError, ProtocolError, RuntimeError, TimeoutError) as health_error:
+                if is_execution_control_error(health_error):
+                    raise
+                raise EOFError("isolated feature inventory transport failed") from error
+            if not self._is_healthy_response(healthy):
+                raise EOFError("isolated feature inventory transport failed") from error
+            raise
 
     async def _start_detached_client(
-        self, config: Optional[Dict[str, Any]] = None
-    ) -> tuple[Any, List[AgentTool]]:
+        self, config: Optional[Dict[str, Any]] = None, *,
+        child_environment: Dict[str, str] | None = None,
+        bounded_lifecycle: bool = False,
+    ) -> tuple[Any, List[AgentTool], _StartupInboundIngress]:
         """Start a child without making it reachable through this proxy.
 
         Keep startup and host publication separate so a newly started child is
@@ -9157,39 +9536,66 @@ class ProxyFeature(Feature):
         """
 
         child_config = self._host_config if config is None else config
+        startup_ingress = _StartupInboundIngress()
         try:
-            client = self._build_client(config=child_config)
+            client = self._build_client(
+                config=child_config, child_environment=child_environment,
+                startup_ingress=startup_ingress,
+            )
         except (
             IsolatedRuntimeNamespaceError,
             IsolatedRuntimeConfigurationError,
             IsolatedRuntimePreparationError,
             _TerminalLifecyclePermitRevoked,
         ):
+            startup_ingress.close()
             raise
         except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            startup_ingress.close()
             raise IsolatedRuntimePreparationError(
                 "Isolated feature child process could not be prepared."
             ) from exc
         try:
             started = asyncio.get_running_loop().time()
             self._assert_child_start_allowed()
-            await _maybe_await(client.start())
+            if bounded_lifecycle:
+                await _await_owned_facade_lifecycle_operation(
+                    client.start(),
+                    name=f"isolated-replacement-start:{self.name}",
+                    on_timeout=lambda: self._fence_terminal_retirement_timeout(client),
+                    on_late_task=lambda task: self._retain_terminal_lifecycle_task(task, client),
+                )
+            else:
+                await _maybe_await(client.start())
             self._assert_child_start_allowed()
             self._capture_process_identity(client)
-            advertised_tools = await _maybe_await(client.list_tools())
-            self._assert_child_start_allowed()
             # Inside the guard: a refused schema (IsolatedToolSchemaError)
             # must retire this child, which nothing else would reach.
-            tools: List[AgentTool] = [
-                IsolatedFeatureTool(self, meta) for meta in advertised_tools
-            ]
+            if bounded_lifecycle:
+                advertised = await self._await_bounded_client_inventory(
+                    client, operation_name=f"isolated-replacement-inventory:{self.name}",
+                )
+                tools = await self._read_client_tool_inventory(
+                    client, advertised=advertised,
+                )
+            else:
+                tools = await self._read_client_tool_inventory(client)
             self._last_cold_start_seconds = asyncio.get_running_loop().time() - started
         except BaseException as exc:
+            startup_ingress.close()
             try:
-                await self._retire_detached_client(client)
+                retired = await self._retire_detached_client(client)
             except BaseException as cleanup_error:
                 raise execution_terminal_error(exc, cleanup_error)
+            if bounded_lifecycle and not retired:
+                raise _FacadeLifecycleOperationTimedOut(
+                    "isolated replacement retirement did not settle"
+                ) from exc
             if is_execution_control_error(exc):
+                raise
+            if bounded_lifecycle and isinstance(
+                exc, (EOFError, OSError, _FacadeLifecycleOperationTimedOut)
+            ):
                 raise
             if isinstance(
                 exc,
@@ -9211,34 +9617,37 @@ class ProxyFeature(Feature):
                     "its runtime contract."
                 ) from exc
             raise
-        return client, tools
+        return client, tools, startup_ingress
 
     def _publish_client(
         self,
         client: Any,
         tools: List[AgentTool],
         *,
-        register_channel_bridge: bool,
-        channel_config: Dict[str, Any],
+        environment_digest: bytes,
     ) -> None:
         """Atomically make a started child available to host traffic.
 
         Callers hold ``_reload_lock`` whenever replacing a live child.  The
-        paired assignments deliberately happen before any event registration:
-        once an event can enter the host, the child and its advertised tools are
-        already the single live proxy state.
+        paired assignments deliberately happen before any event registration.
+        The caller validates candidate routes before publishing either the
+        child or its channel bridge.
         """
 
         self._assert_child_start_allowed()
+        self._child_generation += 1
+        self._live_applied_ingress_config = None
+        self._ack_only_restart_generation = None
+        if self._client is not client:
+            self._sdk_host_event_handler = None
         self._client = client
+        self._client_catalog_environment = (client, environment_digest) if environment_digest else None
         self._tools = tools
         self._idle_ui_contributions = self._ui_contributions_from_capabilities(
             self._client_capabilities()
         )
         if not self._terminal_lifecycle_latched and not self._stopping:
             self._terminal_cleanup_uncertain = False
-        if register_channel_bridge:
-            self._register_channel_bridge(channel_config)
 
     def _unpublish_client(self, expected_client: Any = None) -> Any:
         """Remove the current child from host-visible proxy state.
@@ -9252,7 +9661,10 @@ class ProxyFeature(Feature):
         self._unregister_channel_bridge()
         client = self._client
         self._client = None
+        self._sdk_host_event_handler = None
+        self._client_catalog_environment = None
         self._tools = []
+        self._published_catalog_context = None
         return client
 
     async def _retire_detached_client(self, client: Any) -> bool:
@@ -9265,7 +9677,14 @@ class ProxyFeature(Feature):
         """
 
         self._retain_terminal_retirement_client(client)
-        return await self._retire_terminal_clients()
+        try:
+            return await self._retire_terminal_clients()
+        finally:
+            if self._terminal_retirement_clients:
+                # An owned stop may finish and release the exact handle even
+                # when its waiting writer is cancelled before receiving True.
+                # Latch only if a client still needs retirement.
+                self._latch_terminal_lifecycle()
 
     def _retain_terminal_retirement_client(self, client: Any) -> None:
         """Keep one unpublished client reachable until terminal stop succeeds.
@@ -9661,6 +10080,8 @@ class ProxyFeature(Feature):
                 *self._event_ack_tasks,
                 *self._event_ingress_tasks,
                 *self._deferred_acknowledged_event_tasks,
+                *((self._deferred_pairing_event_task,)
+                  if self._deferred_pairing_event_task is not None else ()),
             )
             if task is not current
         )
@@ -9768,6 +10189,11 @@ class ProxyFeature(Feature):
             # handle is still waiting behind this lock.
             while self._terminal_retirement_clients:
                 client = self._terminal_retirement_clients[0]
+                if self._has_running_terminal_health_probe_task():
+                    # An unresolved health RPC still owns this facade. Keep
+                    # its exact stop handle private until that RPC settles.
+                    self._terminal_cleanup_uncertain = True
+                    return False
                 if self._has_running_terminal_lifecycle_task(client):
                     # A timeout caller was released only after registering
                     # this exact running stop. Retrying beside it could race
@@ -9952,6 +10378,7 @@ class ProxyFeature(Feature):
                 if not previous_stop_completed:
                     self._client = previous_client
                 raise
+        await self._retire_held_ingress_before_restart()
         await self._connect_client(
             config,
             register_channel_bridge=register_channel_bridge,
@@ -10104,6 +10531,8 @@ class ProxyFeature(Feature):
             or any(not task.done() for task in self._event_ack_tasks)
             or any(not task.done() for task in self._event_ingress_tasks)
             or any(not task.done() for task in self._deferred_acknowledged_event_tasks)
+            or (self._deferred_pairing_event_task is not None
+                and not self._deferred_pairing_event_task.done())
             or self._traffic_gate._active
             or self._terminal_traffic_drain_task is not None
         ):
@@ -10213,6 +10642,14 @@ class ProxyFeature(Feature):
         )
         if not already_stopped:
             self._retain_terminal_retirement_client(client)
+        # Transfer the exact stop handle before the fallible projection update.
+        # A projection failure cannot prevent physical retirement; report it
+        # after the bounded stop and drain so a later cleanup can retry it.
+        projection_error = None
+        try:
+            self._publish_tool_inventory([])
+        except Exception as error:
+            projection_error = error
         health_probe_running = self._has_running_terminal_health_probe_task()
         if health_probe_running and not self._terminal_cleanup_uncertain:
             health_probe_running = not await self._cancel_terminal_health_probe()
@@ -10285,6 +10722,8 @@ class ProxyFeature(Feature):
         self._terminal_cleanup_uncertain = (
             self._has_running_terminal_health_probe_task()
         )
+        if projection_error is not None:
+            raise projection_error
 
     def get_tools(self) -> List[AgentTool]:
         return list(self._tools)
@@ -10362,6 +10801,7 @@ class ProxyFeature(Feature):
             not lease.active
             or lease.feature is not self
             or lease.lifecycle_generation != self._terminal_lifecycle_generation
+            or lease.child_generation != self._child_generation
             or lease.traffic_gate is not self._traffic_gate
         ):
             return False
@@ -10438,7 +10878,7 @@ class ProxyFeature(Feature):
             ):
                 yield inherited
                 return
-            if inherited.active:
+            if inherited.active or inherited.recovery_claimed:
                 raise IsolatedRuntimeConfigGenerationChanged(
                     "Isolated feature changed during config ingress transition."
                 )
@@ -10450,6 +10890,7 @@ class ProxyFeature(Feature):
                     feature=self,
                     lifecycle_generation=self._terminal_lifecycle_generation,
                     client=self._client,
+                    child_generation=self._child_generation,
                     traffic_gate=self._traffic_gate,
                     owner_task=asyncio.current_task(),
                     idle_wake_failed=idle_wake_failed,
@@ -10463,29 +10904,41 @@ class ProxyFeature(Feature):
                     _active_config_ingress_fence.reset(token)
                 return
 
-            external_ingress_quiesce = self._new_external_ingress_quiesce()
+            external_ingress_quiesce = None
             gate_closed = False
             body_error: BaseException | None = None
             token = None
             lease = None
             try:
-                if external_ingress_quiesce is not None:
-                    await self._quiesce_external_ingress(
-                        external_ingress_quiesce
-                    )
-                self._config_ingress_live_turn_bypass_active = True
-                gate_closed = True
-                await self._close_traffic_gate_admission()
+                # Hold the lifecycle lock through quiesce and the close edge.
+                # Recovery cannot close admission between the open-gate check
+                # and the producer's acknowledgement.
+                async with self._reload_lock:
+                    if self._restart_inventory_pending:
+                        raise IsolatedRuntimeConfigGenerationChanged(
+                            "Isolated feature restart inventory is still pending."
+                        )
+                    external_ingress_quiesce = self._new_external_ingress_quiesce()
+                    if external_ingress_quiesce is not None:
+                        await self._quiesce_external_ingress(
+                            external_ingress_quiesce
+                        )
+                    self._config_ingress_live_turn_bypass_active = True
+                    gate_closed = True
+                    await self._close_traffic_gate_admission()
                 await self._drain_traffic_gate()
                 lease = _ConfigIngressFenceLease(
                     feature=self,
                     lifecycle_generation=self._terminal_lifecycle_generation,
                     client=self._client,
+                    child_generation=self._child_generation,
                     traffic_gate=self._traffic_gate,
                     owner_task=asyncio.current_task(),
                     idle_wake_failed=idle_wake_failed,
                     requires_closed_gate=True,
+                    quiesce=external_ingress_quiesce,
                 )
+                self._config_ingress_lease = lease
                 token = _active_config_ingress_fence.set(lease)
                 try:
                     yield lease
@@ -10494,6 +10947,7 @@ class ProxyFeature(Feature):
                     raise
                 finally:
                     lease.active = False
+                    self._config_ingress_lease = None
                     _active_config_ingress_fence.reset(token)
                     token = None
             except BaseException as exc:  # noqa: BLE001 - finalizer still owns gate
@@ -10520,7 +10974,7 @@ class ProxyFeature(Feature):
                             gate_closed = True
                             await self._close_traffic_gate_admission()
                             await self._drain_traffic_gate()
-                        if gate_closed:
+                        if gate_closed and not (lease is not None and lease.recovery_claimed):
                             await self._finalize_external_ingress_transition(
                                 external_ingress_quiesce
                             )
@@ -10542,6 +10996,34 @@ class ProxyFeature(Feature):
                         )
                     if body_error is None:
                         raise
+
+    @staticmethod
+    def _same_host_config(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+        """Compare effective JSON values, including number and boolean types."""
+
+        return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+    def _cache_host_config(self, config: Mapping[str, Any]) -> None:
+        """Keep the applied-config identity stable across equivalent writes.
+
+        Queued legacy ingress carries this exact mapping as its config token.
+        A real A → B → A transition gets a fresh mapping, while a no-op write
+        preserves the token and cannot drop an already queued notification.
+        """
+
+        next_config = dict(config)
+        live_applied = self._live_applied_ingress_config
+        if (live_applied is not None
+                and live_applied[0] == self._child_generation
+                and self._same_host_config(next_config, live_applied[1])):
+            # Callbacks emitted after the SDK hook selected this candidate
+            # already hold its detached mapping. Publish that same mapping
+            # identity when the durable commit succeeds so later normal
+            # ingress is not mistaken for stale pre-apply traffic.
+            next_config = live_applied[1]
+        if not self._same_host_config(next_config, self._host_config):
+            self._host_config = next_config
+            self._host_config_generation += 1
 
     @_detached_host_ingress_control()
     async def get_config(self) -> Dict:
@@ -10574,7 +11056,7 @@ class ProxyFeature(Feature):
             # later PATCH can mistake the stale child for the durable winner
             # and invoke a transition hook against stale resources.
             if self._client is None:
-                self._host_config = dict(state.config)
+                self._cache_host_config(state.config)
                 self._host_config_loaded = True
             return dict(state.config)
 
@@ -10619,8 +11101,9 @@ class ProxyFeature(Feature):
                     # may legitimately replace the client while the lease owns
                     # the still-closed gate.
                     inherited.client = self._client
+                    inherited.child_generation = self._child_generation
                     inherited.transition_started = False
-            if inherited.active:
+            if inherited.active or inherited.recovery_claimed:
                 # Waiting for the lock here would deadlock with the outer task
                 # that owns it. Fail closed; the endpoint returns a retryable
                 # generation conflict after the outer boundary unwinds.
@@ -10718,6 +11201,10 @@ class ProxyFeature(Feature):
                     validate_effective_config=_validate_effective_config,
                     expected_commit=_expected_commit,
                 )
+            if self._restart_inventory_pending:
+                raise IsolatedRuntimeConfigGenerationChanged(
+                    "Isolated feature restart inventory is still pending."
+                )
             if self._idle_retired and not idle_wake_failed:
                 # A very short idle deadline can retire again between the wake
                 # and this lock acquisition. Refuse this attempt rather than
@@ -10739,6 +11226,14 @@ class ProxyFeature(Feature):
             promotion: Optional[_PromotionResolution] = None
             transition_settled = False
             lifecycle_result: Optional[ConfigTransitionResult] = None
+            live_applied_tools: List[AgentTool] | None = None
+            release_route_reservation: Callable[[], None] | None = None
+            def release_live_route_reservation() -> None:
+                nonlocal release_route_reservation
+                if release_route_reservation is not None:
+                    release_route_reservation()
+                    release_route_reservation = None
+
             local_authoritative = False
             external_ingress_quiesce: _ExternalIngressQuiesce | None = None
             body_error: BaseException | None = None
@@ -10772,10 +11267,14 @@ class ProxyFeature(Feature):
                 # that child reachable on A indefinitely.
                 reconcile_can_retire_client = (
                     self._client is not None
-                    and self._host_config != transition.active_config
+                    and not self._same_host_config(
+                        self._host_config, transition.active_config,
+                    )
                 )
                 if (
-                    transition.next_config == transition.active_config
+                    self._same_host_config(
+                        transition.next_config, transition.active_config,
+                    )
                     and not reconcile_can_retire_client
                 ):
                     promotion = await self._promote_config(transition)
@@ -10788,7 +11287,7 @@ class ProxyFeature(Feature):
                         transition_settled = True
                         self._raise_promotion_failure(promotion)
                     transition_settled = True
-                    self._host_config = dict(transition.next_config)
+                    self._cache_host_config(transition.next_config)
                     self._host_config_loaded = True
                     local_authoritative = True
                     if promotion.error is not None:
@@ -10823,7 +11322,9 @@ class ProxyFeature(Feature):
                 )
                 if (
                     self._client is None
-                    or transition.next_config == transition.active_config
+                    or self._same_host_config(
+                        transition.next_config, transition.active_config,
+                    )
                 ):
                     promotion = await self._promote_config(transition)
                     if not promotion.committed:
@@ -10835,7 +11336,7 @@ class ProxyFeature(Feature):
                         transition_settled = True
                         self._raise_promotion_failure(promotion)
                     transition_settled = True
-                    self._host_config = dict(transition.next_config)
+                    self._cache_host_config(transition.next_config)
                     self._host_config_loaded = True
                     local_authoritative = True
                     if promotion.error is not None:
@@ -10852,10 +11353,88 @@ class ProxyFeature(Feature):
                     # its expired stage could still invoke external live-apply
                     # work against a candidate it no longer owns.
                     await self._renew_transition_lease(transition)
-                    transition_attempted = True
-                    lifecycle_result = await self._prepare_config_transition_with_lease(
-                        transition
+                    quiesce = (
+                        inherited.quiesce if _ingress_fenced
+                        else external_ingress_quiesce
                     )
+                    pending_ingress = _PendingLiveApplyIngress(
+                        self._child_generation,
+                        candidate_proven=(
+                            quiesce is not None
+                            and quiesce.client is self._client
+                            and quiesce.child_generation == self._child_generation
+                        ),
+                    )
+                    self._pending_live_apply_ingress = pending_ingress
+                    transition_attempted = True
+                    async def preflight_live_apply(result: ConfigTransitionResult) -> None:
+                        nonlocal lifecycle_result, transition_succeeded
+                        nonlocal live_applied_tools, release_route_reservation
+                        # The hook has settled even if a later host preflight
+                        # fails. Its child may already be running the candidate,
+                        # so rejection must force a physical reconciliation.
+                        lifecycle_result = result
+                        transition_succeeded = True
+                        if result.action != CONFIG_TRANSITION_APPLIED:
+                            pending_ingress.expected_generation = self._host_config_generation
+                            return
+                        pending_ingress.expected_generation = (
+                            self._host_config_generation + int(
+                                pending_ingress.candidate_proven
+                                and not self._same_host_config(
+                                    transition.next_config, self._host_config,
+                                )
+                            )
+                        )
+                        # The child has already adopted the candidate before
+                        # its inventory can emit callbacks. Keep that selected
+                        # config separate from the child's launch config until
+                        # a later physical replacement changes generations.
+                        self._live_applied_ingress_config = (
+                            self._child_generation, dict(transition.next_config),
+                        )
+                        # The hook has already adopted this candidate in the
+                        # child. Validate its host routes while the durable
+                        # active config can still be restored on rejection.
+                        # Keep the stage heartbeat alive through this bounded
+                        # child read, before promotion can end that lease.
+                        client = self._client
+                        if client is None:
+                            raise RuntimeError(
+                                "isolated feature client is unavailable after live config apply"
+                            )
+                        def retain_unsettled_inventory(task: _HostOwnedFacadeOperation) -> None:
+                            self._retain_terminal_lifecycle_task(task, client)
+                            self._fence_terminal_retirement_timeout(client)
+
+                        try:
+                            advertised = await _await_owned_facade_lifecycle_operation(
+                                client.list_tools(),
+                                name=f"isolated-config-inventory:{self.name}",
+                                on_late_task=retain_unsettled_inventory,
+                            )
+                        except _FacadeLifecycleOperationTimedOut:
+                            raise TimeoutError(
+                                "isolated feature live config inventory deadline exceeded"
+                            ) from None
+                        live_applied_tools = await self._read_client_tool_inventory(
+                            client, advertised=advertised,
+                        )
+                        release_route_reservation, _, _ = (
+                            self._prepare_tool_inventory_projection(
+                                live_applied_tools, reserve_routes=True,
+                            )
+                        )
+
+                    try:
+                        lifecycle_result = await self._prepare_config_transition_with_lease(
+                            transition, after_hook=preflight_live_apply,
+                        )
+                    finally:
+                        if pending_ingress.expected_generation is None:
+                            pending_ingress.expected_generation = self._host_config_generation
+                        if self._pending_live_apply_ingress is pending_ingress:
+                            self._pending_live_apply_ingress = None
                     transition_succeeded = True
 
                 # A legacy service has no preparation phase; a supported
@@ -10867,6 +11446,7 @@ class ProxyFeature(Feature):
                     # A negotiated hook may already have mutated the old
                     # child. Replacing it from the active config after the
                     # generation-owned abort is the only safe response.
+                    release_live_route_reservation()
                     await self._run_owned_transition_cleanup(
                         transition,
                         force=lifecycle_result is not None,
@@ -10876,7 +11456,7 @@ class ProxyFeature(Feature):
                     self._raise_promotion_failure(promotion)
 
                 transition_settled = True
-                self._host_config = dict(transition.next_config)
+                self._cache_host_config(transition.next_config)
                 self._host_config_loaded = True
 
                 if lifecycle_result is None:
@@ -10887,7 +11467,7 @@ class ProxyFeature(Feature):
                     # The service atomically adopted the config in-process.
                     # Its channel bridge still carries host-side config (enabled
                     # and sender filters), so refresh that forwarding adapter.
-                    await self._refresh_published_client_inventory()
+                    await self._refresh_published_client_inventory(live_applied_tools)
                 else:
                     # The SDK validates result actions; the non-live outcome is
                     # the normal prepare-then-restart protocol.
@@ -10901,6 +11481,7 @@ class ProxyFeature(Feature):
                     self._raise_promotion_failure(promotion)
             except _ConfigAuthorityChanged as authority_error:
                 body_error = authority_error
+                release_live_route_reservation()
                 staged_transition = transition or getattr(
                     authority_error, "transition", None
                 )
@@ -10911,6 +11492,7 @@ class ProxyFeature(Feature):
                 ) from authority_error
             except asyncio.CancelledError as cancellation_error:
                 body_error = cancellation_error
+                release_live_route_reservation()
                 if is_execution_control_error(cancellation_error):
                     await self._quarantine_unreconciled_client(
                         lifecycle_lock_held=True, prior_error=cancellation_error,
@@ -10945,6 +11527,9 @@ class ProxyFeature(Feature):
                 raise
             except BaseException as transition_error:
                 body_error = transition_error
+                release_live_route_reservation()
+                from kestrel_sovereign.a2a.task_manager import TaskProviderRouteConflict
+
                 if is_execution_control_error(transition_error):
                     await self._quarantine_unreconciled_client(
                         lifecycle_lock_held=True, prior_error=transition_error,
@@ -10978,13 +11563,17 @@ class ProxyFeature(Feature):
                     and promotion.committed
                     and not local_authoritative
                 ):
-                    # An await after the durable promotion (for example child
-                    # replacement) failed.  Re-read/reconcile the active
-                    # generation before surfacing it; no pending stage remains.
+                    # A replacement can advertise a conflicting route only
+                    # after it starts. Restore our exact promoted generation
+                    # before rebuilding the old child. A newer replica's
+                    # generation remains authoritative if its CAS won first.
                     await self._run_owned_transition_cleanup(
                         transition,
                         force=True,
                         preserve_cancellation=False,
+                        restore_promoted=isinstance(
+                            transition_error, TaskProviderRouteConflict,
+                        ),
                     )
                 raise
             finally:
@@ -10994,6 +11583,7 @@ class ProxyFeature(Feature):
                 # source has either resumed or been terminally quarantined.
                 finalizer_error: BaseException | None = None
                 try:
+                    release_live_route_reservation()
                     if self._fenced_recovery_failed:
                         await self._quarantine_unreconciled_client(lifecycle_lock_held=True)
                     # Cancellation can arrive while the exact producer is
@@ -11089,7 +11679,7 @@ class ProxyFeature(Feature):
             # privacy has no durable row, so retain a boolean marker telling the
             # next initialize to use this existing in-memory value instead of
             # clearing it. The value itself is not duplicated.
-            self._host_config = dict(transition.next_config)
+            self._cache_host_config(transition.next_config)
             self._host_config_loaded = True
             self._volatile_terminal_config_pending_initialize = (
                 not transition.persistent
@@ -11166,6 +11756,7 @@ class ProxyFeature(Feature):
         *,
         force: bool,
         preserve_cancellation: bool,
+        restore_promoted: bool = False,
     ) -> None:
         """Run owned abort/reconciliation while protecting its durable outcome.
 
@@ -11177,10 +11768,13 @@ class ProxyFeature(Feature):
 
         async def cleanup() -> None:
             try:
-                await self._abort_and_reconcile_uncommitted_transition(
-                    transition,
-                    force=force,
-                )
+                if restore_promoted:
+                    await self._restore_rejected_promoted_config(transition)
+                else:
+                    await self._abort_and_reconcile_uncommitted_transition(
+                        transition,
+                        force=force,
+                    )
             except BaseException as error:  # noqa: BLE001 - cancellation cleanup fences the proxy
                 self._host_config_loaded = False
                 await self._quarantine_unreconciled_client(
@@ -11198,6 +11792,63 @@ class ProxyFeature(Feature):
             task,
             preserve_cancellation=preserve_cancellation,
         )
+
+    async def _restore_rejected_promoted_config(
+        self, transition: _ConfigTransition, *, reconcile: bool = True,
+    ) -> None:
+        """CAS-restore only this rejected generation, then rebuild its winner."""
+
+        authoritative_config = transition.active_config
+        if transition.persistent:
+            state = await self._read_config_state(
+                transition.storage, expected_node_id=transition.config_node_id,
+            )
+            def active_generation_is_ours(candidate: _ConfigState) -> bool:
+                return (
+                    candidate.node_id == transition.config_node_id
+                    and (candidate.properties or {}).get(_CONFIG_GENERATION_KEY)
+                    == transition.generation
+                    and self._same_host_config(candidate.config, transition.next_config)
+                )
+
+            last_write_error = None
+            for _ in range(_REJECTED_CONFIG_RESTORE_ATTEMPTS):
+                if not active_generation_is_ours(state):
+                    authoritative_config = state.config
+                    break
+                # A newer replica may have staged on top of our rejected
+                # active generation. Preserve its pending lease while changing
+                # only the generation we own. Its next CAS will see the new
+                # base and must revalidate instead of promoting stale work.
+                restored_properties = dict(state.properties)
+                restored_properties["config"] = dict(transition.active_config)
+                restored_properties[_CONFIG_GENERATION_KEY] = uuid4().hex
+                write = await self._write_config_state(
+                    transition.storage, state.properties, restored_properties,
+                    expected_node_id=transition.config_node_id,
+                )
+                if write.committed:
+                    break
+                last_write_error = write.error
+                state = await self._read_config_state(
+                    transition.storage,
+                    expected_node_id=transition.config_node_id,
+                )
+                if state.properties == restored_properties:
+                    break
+            else:
+                if active_generation_is_ours(state):
+                    raise RuntimeError(
+                        "Could not restore the rejected isolated feature config"
+                    ) from last_write_error
+                authoritative_config = state.config
+        if reconcile:
+            await self._reconcile_client_to_authoritative_config(
+                authoritative_config, force=True,
+            )
+        else:
+            self._cache_host_config(authoritative_config)
+            self._host_config_loaded = True
 
     async def _handle_config_authority_change(
         self,
@@ -11226,7 +11877,7 @@ class ProxyFeature(Feature):
             state = await self._read_config_state(storage)
             if transition is None:
                 if self._client is None:
-                    self._host_config = dict(state.config)
+                    self._cache_host_config(state.config)
                     self._host_config_loaded = True
                     return
                 await self._reconcile_client_to_authoritative_config_with_ingress_fence(
@@ -11238,7 +11889,7 @@ class ProxyFeature(Feature):
             # A scoped candidate may have committed before the visible legacy
             # row was revalidated.  Cache the legacy active config for a later
             # explicit initialize, then retire the potentially divergent child.
-            self._host_config = dict(state.config)
+            self._cache_host_config(state.config)
             self._host_config_loaded = True
         except BaseException as authority_error:
             self._host_config_loaded = False
@@ -11355,6 +12006,7 @@ class ProxyFeature(Feature):
 
         active_client = self._unpublish_client()
         active_stop_completed = False
+        promotion = None
         try:
             if active_client is not None:
                 stop_marker = None
@@ -11400,8 +12052,11 @@ class ProxyFeature(Feature):
                 # is never used to initialize a recovery child.
                 target_config = state.config
 
+            await self._retire_held_ingress_before_restart()
             await self._connect_client(target_config)
         except BaseException as recovery_error:
+            from kestrel_sovereign.a2a.task_manager import TaskProviderRouteConflict
+
             # A partially restored old client must be visible only to the
             # cleanup/quarantine path, never to traffic (the gate is closed).
             if (
@@ -11418,6 +12073,11 @@ class ProxyFeature(Feature):
             # physically quarantine first, retaining that original receipt.
             if not is_execution_control_error(recovery_error):
                 try:
+                    if (promotion is not None and promotion.committed
+                            and isinstance(recovery_error, TaskProviderRouteConflict)):
+                        await self._restore_rejected_promoted_config(
+                            transition, reconcile=False,
+                        )
                     await self._clear_owned_pending_before_quarantine(transition)
                 except BaseException as error:
                     cleanup_error = error
@@ -11429,7 +12089,7 @@ class ProxyFeature(Feature):
                 raise execution_terminal_error(recovery_error, cleanup_error)
             raise
 
-        self._host_config = dict(target_config)
+        self._cache_host_config(target_config)
         self._host_config_loaded = True
 
     async def _clear_owned_pending_before_quarantine(
@@ -11466,7 +12126,7 @@ class ProxyFeature(Feature):
                 owner=transition.owner,
             )
             if cleanup.cleared:
-                self._host_config = dict(cleanup.state.config)
+                self._cache_host_config(cleanup.state.config)
                 self._host_config_loaded = True
         except BaseException as error:  # noqa: BLE001 - quarantine remains the fallback
             self._host_config_loaded = False
@@ -11551,7 +12211,9 @@ class ProxyFeature(Feature):
                 validate_effective_config(dict(effective_pending_config))
             if expected_commit is not None and (
                 expected_commit.persistent
-                or self._host_config != expected_commit.config
+                or not self._same_host_config(
+                    self._host_config, expected_commit.config,
+                )
             ):
                 raise _ConfigRevisionSuperseded(
                     f"Cannot roll back config for isolated feature {self.name}: "
@@ -11584,7 +12246,9 @@ class ProxyFeature(Feature):
                     or state.node_id != expected_commit.node_id
                     or (state.properties or {}).get(_CONFIG_GENERATION_KEY)
                     != expected_commit.generation
-                    or state.config != expected_commit.config
+                    or not self._same_host_config(
+                        state.config, expected_commit.config,
+                    )
                 ):
                     await self._reconcile_client_to_authoritative_config_with_ingress_fence(
                         state.config,
@@ -12353,7 +13017,7 @@ class ProxyFeature(Feature):
             # otherwise cache the durable value for the later explicit
             # initialize.
             if self._client is None:
-                self._host_config = authoritative_config
+                self._cache_host_config(authoritative_config)
                 self._host_config_loaded = True
             return
         try:
@@ -12366,15 +13030,17 @@ class ProxyFeature(Feature):
             # can reopen.  A failed rebuild still follows the quarantine path
             # below while the caller retains the lifecycle lock.
             if force or (
-                self._client is not None and self._host_config != authoritative_config
+                self._client is not None and not self._same_host_config(
+                    self._host_config, authoritative_config,
+                )
             ):
                 await self._replace_client(authoritative_config)
         except BaseException:
             await self._quarantine_unreconciled_client(lifecycle_lock_held=True)
-            self._host_config = authoritative_config
+            self._cache_host_config(authoritative_config)
             self._host_config_loaded = True
             raise
-        self._host_config = authoritative_config
+        self._cache_host_config(authoritative_config)
         self._host_config_loaded = True
 
     async def _reconcile_client_to_authoritative_config_with_ingress_fence(
@@ -12554,12 +13220,16 @@ class ProxyFeature(Feature):
         return result
 
     async def _prepare_config_transition_with_lease(
-        self, transition: _ConfigTransition
+        self, transition: _ConfigTransition, *,
+        after_hook: Callable[[ConfigTransitionResult], Awaitable[None]] | None = None,
     ) -> ConfigTransitionResult | None:
-        """Run the external hook while continuously proving stage ownership."""
+        """Run the hook and its optional preflight under one renewable stage."""
 
         if not transition.persistent:
-            return await self._prepare_config_transition(transition.next_config)
+            result = await self._prepare_config_transition(transition.next_config)
+            if after_hook is not None:
+                await after_hook(result)
+            return result
 
         stop_heartbeat = asyncio.Event()
         heartbeat_admission, hook_admission = OwnedTaskAdmission(), OwnedTaskAdmission()
@@ -12594,6 +13264,8 @@ class ProxyFeature(Feature):
             if failure is not None:
                 raise failure
             result = hook.result()
+            if after_hook is not None:
+                await after_hook(result)
         except BaseException as error:
             failures.append(error)
 
@@ -12652,15 +13324,17 @@ class ProxyFeature(Feature):
             return None
         return _ExternalIngressQuiesce(
             client=client,
+            child_generation=self._child_generation,
             transition_id=secrets.token_urlsafe(_EXTERNAL_INGRESS_TRANSITION_TOKEN_BYTES),
         )
 
-    def _has_negotiated_external_ingress_lifecycle(self) -> bool:
+    def _has_negotiated_external_ingress_lifecycle(self, client: Any | None = None) -> bool:
         """Return capability support without minting transition state."""
 
-        if self._client is None:
+        target = self._client if client is None else client
+        if target is None:
             return False
-        capabilities = self._host_ingress_capabilities()
+        capabilities = self._host_ingress_capabilities(target)
         return capabilities is not None and {
             _EXTERNAL_INGRESS_QUIESCE,
             _EXTERNAL_INGRESS_RESUME,
@@ -12713,7 +13387,8 @@ class ProxyFeature(Feature):
         token payload. It is not an agent tool or a general ingress bypass.
         """
 
-        if self._stopping or self._client is not quiesce.client:
+        if (self._stopping or self._client is not quiesce.client
+                or self._child_generation != quiesce.child_generation):
             raise RuntimeError("isolated feature changed during external ingress lifecycle")
         if name not in {_EXTERNAL_INGRESS_QUIESCE, _EXTERNAL_INGRESS_RESUME}:
             raise RuntimeError("invalid external ingress lifecycle operation")
@@ -12790,7 +13465,8 @@ class ProxyFeature(Feature):
     ) -> None:
         """Resume a failed/live-applied transition only after Core reopens its gate."""
 
-        if self._client is not quiesce.client:
+        if (self._client is not quiesce.client
+                or self._child_generation != quiesce.child_generation):
             return
         result = await _await_owned_facade_lifecycle_operation(
             self._call_exact_external_ingress_lifecycle(
@@ -12819,7 +13495,8 @@ class ProxyFeature(Feature):
         if self._stopping:
             await self._seal_traffic_gate()
             return
-        if quiesce is not None and self._client is quiesce.client:
+        if (quiesce is not None and self._client is quiesce.client
+                and self._child_generation == quiesce.child_generation):
             try:
                 await self._resume_external_ingress(quiesce)
             except BaseException:
@@ -12862,20 +13539,21 @@ class ProxyFeature(Feature):
 
         if self._host_config_loaded:
             return
-        self._host_config = await self._load_host_config()
+        self._cache_host_config(await self._load_host_config())
         self._host_config_loaded = True
 
     # ------------------------------------------------------------------
     # Channel bridge
     # ------------------------------------------------------------------
 
-    def _client_capabilities(self) -> Dict[str, Any]:
+    def _client_capabilities(self, client: Any | None = None) -> Dict[str, Any]:
         # Prefer the wrapper's passthrough; fall back to the inner JSON-RPC
         # client, where SubprocessIsolatedFeatureClient stores capabilities after
         # initialize (covers SDK builds without the wrapper-level property).
-        caps = getattr(self._client, "capabilities", None)
+        target = self._client if client is None else client
+        caps = getattr(target, "capabilities", None)
         if not isinstance(caps, dict) or not caps:
-            inner = getattr(self._client, "client", None)
+            inner = getattr(target, "client", None)
             inner_caps = getattr(inner, "capabilities", None)
             if isinstance(inner_caps, dict):
                 caps = inner_caps
@@ -13175,7 +13853,7 @@ class ProxyFeature(Feature):
         )
 
     def _register_channel_bridge(
-        self, config: Optional[Dict[str, Any]] = None
+        self, config: Optional[Dict[str, Any]] = None, *, preserve_registered: bool = False,
     ) -> None:
         """If the service advertises a channel capability, register a forwarding
         ``ChannelAdapter`` so the generic channels API works against this
@@ -13205,12 +13883,17 @@ class ProxyFeature(Feature):
             )
             return
 
+        if preserve_registered:
+            get_adapter = getattr(registry, 'get', None)
+            if not callable(get_adapter) or get_adapter(str(channel_type)) is not None:
+                return
         adapter = ProxyChannelAdapter(
             self,
             channel_type=str(channel_type),
             send_tool=str(send_tool),
             status_tool=channel.get("status_tool"),
             config=self._channel_config(str(channel_type), config),
+            config_token=self._host_config if config is None else config,
         )
         registry.register(adapter)
         self._channel_adapter = adapter
@@ -13280,36 +13963,82 @@ class ProxyFeature(Feature):
         )
 
     @_detached_host_ingress_control()
-    async def call_isolated_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    async def call_isolated_tool(self, name: str, args: Dict[str, Any], *,
+                                 selected_tool: IsolatedFeatureTool | None = None,
+                                 selected_adapter: Optional["ProxyChannelAdapter"] = None) -> Dict[str, Any]:
         from kestrel_sovereign.execution_custody import bind_execution_runtime
         from kestrel_sovereign.features.hosted_telegram_dispatch import (
             is_hosted_send, start_dispatch, wait_dispatch,
         )
+        from kestrel_sovereign.tools.effect_journal import capture_tool_registration_validator
+
         if isinstance(name, str):
             # Flatten accepted string subclasses with the base operation,
             # not an overridable __str__/__eq__ that could hide the actual
             # JSON tool name from the hosted dispatch authority boundary.
             name = str.__str__(name)
+        tool_registration = (capture_tool_registration_validator(self.agent, selected_tool)
+                             if selected_tool is not None else None)
+        if selected_adapter is not None:
+            selected_name = name
+
+            def validate_registration(
+                proxy=self,
+                adapter=selected_adapter,
+                requested_name=selected_name,
+                selected_tool_registration=tool_registration,
+            ) -> None:
+                if selected_tool_registration is not None:
+                    selected_tool_registration()
+                current = proxy._channel_adapter
+                if (current is None
+                        or proxy._authoritative_inbound_channel_type() != current._channel_type
+                        or adapter._send_tool != requested_name
+                        or current._child_generation != adapter._child_generation
+                        or current._channel_type != adapter._channel_type
+                        or current._send_tool != adapter._send_tool
+                        or current._config_token is not adapter._config_token
+                        or current.config != adapter.config):
+                    raise ResourceConflict("Original channel bridge changed before dispatch")
+        else:
+            validate_registration = tool_registration
         if is_hosted_send(self, name):
             with ExitStack() as runtime_stack:
-                owner = start_dispatch(self, name, args, runtime_stack=runtime_stack)
-                self = name = args = runtime_stack = None
+                owner = start_dispatch(self, name, args, runtime_stack=runtime_stack,
+                    selected_tool=selected_tool, validate_registration=validate_registration)
+                self = name = args = runtime_stack = selected_tool = selected_adapter = validate_registration = tool_registration = None
                 outcome, cancellation = await wait_dispatch(owner)
                 scheduled = owner[1].scheduled_tool
                 owner = None
-                if outcome.status not in {_HOST_INGRESS_SUCCESS, _HOST_INGRESS_CANCELLED, _HOST_INGRESS_CONTROL}:
+                if outcome.status not in {_HOST_INGRESS_SUCCESS, _HOST_INGRESS_CANCELLED,
+                                          _HOST_INGRESS_CONTROL, _HOST_INGRESS_REGISTRATION_CHANGED}:
                     if scheduled:
                         raise SchedulerExecutionContextUnavailable("scheduled hosted Telegram dispatch is unavailable")
                     return {"status": "error", "error": "hosted Telegram dispatch is unavailable",
                             "tool": "telegram_send", "success": False}
                 return _deliver_host_ingress_outcome(outcome, cancellation)
         with bind_execution_runtime(self.agent):
-            return await self._call_isolated_tool_owned(name, args)
+            return await self._call_isolated_tool_owned(name, args, selected_tool=selected_tool,
+                                                        validate_registration=validate_registration)
 
-    async def _call_isolated_tool_owned(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    async def _call_isolated_tool_owned(self, name: str, args: Dict[str, Any], *,
+                                        selected_tool: IsolatedFeatureTool | None = None,
+                                        validate_registration: Callable[[], None] | None = None) -> Dict[str, Any]:
         context = _scheduled_tool_execution_context()
         requested_at = asyncio.get_running_loop().time()
         experienced_wake = False
+
+        def require_selected_registration():
+            try:
+                if validate_registration is not None:
+                    validate_registration()
+                if selected_tool is not None and not any(tool is selected_tool for tool in self._tools):
+                    raise ResourceConflict("Isolated tool registration changed before dispatch")
+            except ResourceConflict:
+                from kestrel_sovereign.features.hosted_telegram_dispatch import record_registration_refusal
+                record_registration_refusal(self)
+                raise
+
         # The gate keeps a selected client alive through the complete RPC.  It
         # is shared (not a reload mutex), so unrelated calls remain concurrent
         # whenever no config transition is active.
@@ -13322,6 +14051,7 @@ class ProxyFeature(Feature):
                     if self._client is None and self._idle_retired:
                         wake_idle = True
                     else:
+                        require_selected_registration()
                         # This preflight belongs *inside* admission. Otherwise a
                         # terminal shutdown with no published client would leak a
                         # scheduler-specific error instead of the stable fail-closed
@@ -13338,7 +14068,7 @@ class ProxyFeature(Feature):
                         self._record_runtime_activity()
                         try:
                             result = await self._call_isolated_tool_admitted(
-                                name, args, context
+                                name, args, context, require_selected_registration=require_selected_registration,
                             )
                         finally:
                             self._record_runtime_activity()
@@ -13463,6 +14193,8 @@ class ProxyFeature(Feature):
         name: str,
         args: Dict[str, Any],
         context: Any | None,
+        *,
+        require_selected_registration: Callable[[], None] | None = None,
     ) -> Dict[str, Any]:
         """Dispatch one tool after :meth:`call_isolated_tool` admitted traffic."""
 
@@ -13484,7 +14216,8 @@ class ProxyFeature(Feature):
                 raise RuntimeError("isolated feature client is unavailable")
             from kestrel_sovereign.features.hosted_telegram_dispatch import is_hosted_send, dispatch_admitted
             if is_hosted_send(self, name):
-                result = await dispatch_admitted(self, args, context)
+                result = await dispatch_admitted(self, args, context,
+                                                 require_selected_registration=require_selected_registration)
             elif context is None:
                 # Preserve the existing wire format for chat/API/legacy calls.
                 result = await _maybe_await(self._client.call_tool(name, args))
@@ -13518,7 +14251,7 @@ class ProxyFeature(Feature):
                 "result": result,
                 "tool": name,
             }
-        except (SchedulerExecutionContextUnavailable, SchedulerAuthorityRevoked):
+        except (SchedulerExecutionContextUnavailable, SchedulerAuthorityRevoked, _IsolatedToolRegistrationConflict):
             raise
         except Exception as exc:  # noqa: BLE001
             from kestrel_sovereign.execution_custody import is_execution_control_error
@@ -14891,12 +15624,25 @@ class ProxyFeature(Feature):
         if completed.returncode != 0:
             raise subprocess.CalledProcessError(completed.returncode, completed.argv)
 
-    def _build_client(self, config: Optional[Dict[str, Any]] = None) -> Any:
+    def _child_launch_environment(self, runtime_dir: Path) -> Dict[str, str]:
+        hosted = self._runtime_is_hosted()
+        environment = _isolated_child_env(
+            self._venv_path, runtime_dir=runtime_dir if hosted else None, hosted=hosted,
+            feature_name=self.name, feature_distribution=self.runtime.distribution,
+        )
+        if self._idle_timeout_seconds is not None:
+            # Keep the measured executable inventory stable across starts.
+            # An inherited external cache is outside that measured inventory.
+            environment.pop('PYTHONPYCACHEPREFIX', None)
+            environment['PYTHONDONTWRITEBYTECODE'] = '1'
+        return environment
+
+    def _build_client(self, config: Optional[Dict[str, Any]] = None, *,
+                      child_environment: Dict[str, str] | None = None,
+                      startup_ingress: _StartupInboundIngress | None = None) -> Any:
         self._assert_child_start_allowed()
         factory = self._client_factory
         if factory is None:
-            from kestrel_sdk.isolated_feature import SubprocessIsolatedFeatureClient
-
             factory = SubprocessIsolatedFeatureClient
 
         runtime_dir = self._feature_runtime_dir()
@@ -14922,6 +15668,28 @@ class ProxyFeature(Feature):
             elif self._hosted_telegram_startup_attested:
                 capabilities.append(_HOSTED_TELEGRAM_INGRESS_OWNER_CAPABILITY)
             child_config[_HOST_RUNTIME_CAPABILITIES_FIELD] = capabilities
+        constructor_client = None
+        constructor_generation = self._child_generation + 1
+
+        async def handle_constructor_event(event: Any) -> None:
+            # A facade without a later subscription API uses this callback
+            # for its entire physical child. Bind the exact client and the
+            # generation it will receive on publication, so a live config
+            # close can retain current events without admitting retired ones.
+            if (constructor_client is not None and startup_ingress is not None
+                    and self._buffer_startup_event(startup_ingress, event)):
+                return
+            if constructor_client is not None:
+                await self._handle_event(
+                    event, source_client=constructor_client,
+                    source_generation=constructor_generation,
+                )
+
+        def bind_constructor_client(client: Any) -> Any:
+            nonlocal constructor_client
+            constructor_client = client
+            return client
+
         kwargs = {
             "feature_name": self.name,
             "service": (
@@ -14935,8 +15703,8 @@ class ProxyFeature(Feature):
             # Hosted execution is deliberately rooted in its tenant workspace.
             # Standalone execution retains the SDK's historical inherited cwd.
             "cwd": str(runtime_dir / "work") if hosted else None,
-            "event_handler": self._handle_event,
-            "notification_handler": self._handle_event,
+            "event_handler": handle_constructor_event,
+            "notification_handler": handle_constructor_event,
             # An empty object is an explicit effective config: the SDK sends
             # ``config`` only when this value is not ``None``, and its service
             # then calls ``configure({})``. Do not collapse it into a missing
@@ -14944,13 +15712,8 @@ class ProxyFeature(Feature):
             "config": child_config,
             # Launch env with interpreter-shadowing vars stripped (F023) so the
             # host PYTHONPATH/VIRTUAL_ENV can't defeat the venv isolation.
-            "env": _isolated_child_env(
-                self._venv_path,
-                runtime_dir=runtime_dir if hosted else None,
-                hosted=hosted,
-                feature_name=self.name,
-                feature_distribution=self.runtime.distribution,
-            ),
+            "env": (self._child_launch_environment(runtime_dir)
+                    if child_environment is None else child_environment),
         }
         kwargs = {key: value for key, value in kwargs.items() if value is not None}
 
@@ -14992,8 +15755,8 @@ class ProxyFeature(Feature):
         if "command" not in params:
             try:
                 if accepted:
-                    return factory(**accepted)
-                return factory()
+                    return bind_constructor_client(factory(**accepted))
+                return bind_constructor_client(factory())
             except (TypeError, ValueError) as exc:
                 if hosted:
                     raise IsolatedRuntimeConfigurationError(
@@ -15007,13 +15770,13 @@ class ProxyFeature(Feature):
         accepted.pop("command", None)
         command = self._service_command()
         try:
-            return factory(command, **accepted)
+            return bind_constructor_client(factory(command, **accepted))
         except (TypeError, ValueError) as exc:
             if hosted:
                 raise IsolatedRuntimeConfigurationError(
                     reason=_CONFIGURATION_HOSTED_CLIENT_FACTORY,
                 ) from exc
-            return factory(command)
+            return bind_constructor_client(factory(command))
 
     def _service_command(self) -> List[str]:
         """Build the argv to launch the isolated service.
@@ -15062,7 +15825,10 @@ class ProxyFeature(Feature):
             ]
         return [service.console_executable]
 
-    async def _register_event_handler(self, client: Any = None) -> None:
+    async def _register_event_handler(
+        self, client: Any = None, *, sdk_restart: bool = False,
+        startup_ingress: _StartupInboundIngress | None = None,
+    ) -> None:
         """Attach the host event handler to a published client.
 
         Accepting the client explicitly lets fenced recovery keep a started
@@ -15070,6 +15836,29 @@ class ProxyFeature(Feature):
         """
 
         target = self._client if client is None else client
+        source_generation = self._child_generation
+        # The SDK facade survives restarts, but its inner client belongs to
+        # one physical child. Subscribe to that inner client so an old reader
+        # keeps the old callback and the next child gets a new one.
+        registration_target = target
+        if isinstance(target, SubprocessIsolatedFeatureClient):
+            if sdk_restart:
+                if target.client is not None:
+                    raise ProtocolError("isolated feature child remained published before restart")
+                # The SDK's facade persists handlers across starts and
+                # installs them before initialize. Replace only Core's prior
+                # generation callback; factory subscriptions belong to the
+                # facade and must survive each physical child restart.
+                handlers = getattr(target, "_handlers", None)
+                if type(handlers) is not list:
+                    raise ProtocolError("isolated feature restart handlers are unavailable")
+                prior = getattr(self, "_sdk_host_event_handler", None)
+                if prior is not None:
+                    handlers[:] = [handler for handler in handlers if handler is not prior]
+            else:
+                registration_target = target.client
+                if registration_target is None:
+                    raise ProtocolError("isolated feature child is unavailable for event registration")
         resident_context = None
         if callable(getattr(type(self.agent), "_runtime_owner_context", None)):
             # Registration follows exact-client publication while every boot
@@ -15078,14 +15867,24 @@ class ProxyFeature(Feature):
             # the SDK reader. Retain only the same immutable runtime root.
             resident_context = self.agent._runtime_owner_context()
 
-        async def handle_source_event(event: Any, *, source_client: Any = target) -> None:
+        async def handle_source_event(event: Any, *, source_client: Any = target,
+                                      child_generation: int = source_generation) -> None:
+            async def receive_event() -> None:
+                if (startup_ingress is not None and startup_ingress.active
+                        and source_client is self._client
+                        and child_generation == self._child_generation
+                        and self._buffer_startup_event(startup_ingress, event)):
+                    return
+                await self._handle_event(event, source_client=source_client,
+                                         source_generation=child_generation)
+
             if resident_context is None:
-                await self._handle_event(event, source_client=source_client)
+                await receive_event()
                 return
 
             async def receive():
                 require_execution_work(self.agent)
-                await self._handle_event(event, source_client=source_client)
+                await receive_event()
                 require_execution_work(self.agent)
 
             task = asyncio.create_task(
@@ -15096,28 +15895,44 @@ class ProxyFeature(Feature):
             # Inbound cognition itself is separately bounded/owned below.
             await _await_task_until_complete(task, preserve_cancellation=False)
 
-        register = (
-            getattr(target, "set_event_handler", None)
-            or getattr(target, "add_event_handler", None)
-            or getattr(target, "subscribe", None)
-        )
-        if register is not None:
-            await _maybe_await(register(handle_source_event))
-            return
+        async def attach_handler(registrar: Callable[[Callable[..., Any]], Any]) -> None:
+            registration = registrar(handle_source_event)
+            if inspect.isawaitable(registration):
+                await _await_owned_facade_lifecycle_operation(
+                    registration,
+                    name=f"isolated-event-subscribe:{self.name}",
+                    on_timeout=lambda: self._fence_terminal_retirement_timeout(target),
+                    on_late_task=lambda task: self._retain_terminal_lifecycle_task(task, target),
+                )
 
-        on_event = getattr(target, "on_event", None)
-        if on_event is None:
-            return
+        register = self._event_handler_registrar(registration_target)
+        if register is not None:
+            await attach_handler(register)
+            if sdk_restart and isinstance(target, SubprocessIsolatedFeatureClient):
+                self._sdk_host_event_handler = handle_source_event
+
+    @staticmethod
+    def _event_handler_registrar(client: Any) -> Callable[..., Any] | None:
+        """Find the facade's post-construction event subscription contract."""
+
+        for name in ("set_event_handler", "add_event_handler", "subscribe"):
+            registrar = getattr(client, name, None)
+            if callable(registrar):
+                return registrar
+        on_event = getattr(client, "on_event", None)
+        if not callable(on_event):
+            return None
         try:
             signature = inspect.signature(on_event)
             params = list(signature.parameters.values())
         except (TypeError, ValueError):
-            return
+            return None
         if not params:
-            return
+            return None
         first_name = params[0].name
         if first_name in {"handler", "callback", "event_handler"}:
-            await _maybe_await(on_event(handle_source_event))
+            return on_event
+        return None
 
     def _start_supervision(self) -> asyncio.Task:
         """Start the supervision loop, registered with the agent's background-task
@@ -15146,6 +15961,10 @@ class ProxyFeature(Feature):
 
     def _start_idle_monitor(self) -> None:
         if self._idle_timeout_seconds is None:
+            return
+        if not self._can_retire_tool_catalog():
+            logger.info("Hosted isolated runtime %s remains resident because its tool revision could not be verified",
+                        self.name)
             return
         if self._owns_inbound_producer():
             if self._inbound_producer_role_is_ambiguous():
@@ -15196,20 +16015,23 @@ class ProxyFeature(Feature):
         else:
             self._idle_monitor_task = asyncio.create_task(coro, name=name)
 
-    def _owns_inbound_producer(self) -> bool:
+    def _owns_inbound_producer(self, client: Any | None = None) -> bool:
         """Return whether retiring this child would remove its only wake source."""
 
-        if self._client is None:
+        target = self._client if client is None else client
+        if target is None:
             return False
         if self._hosted_telegram_startup_attested or self._observed_inbound_producer:
             return True
         try:
-            capabilities = self._client_capabilities()
+            capabilities = self._client_capabilities(target)
             if "channel" in capabilities:
                 return True
-            if self._has_negotiated_external_ingress_lifecycle():
+            if self._has_negotiated_external_ingress_lifecycle(target):
                 return True
-            declaration = self._inbound_producer_declaration(capabilities)
+            declaration = self._inbound_producer_declaration(
+                capabilities, client=target,
+            )
             if declaration is False:
                 return False
             if declaration is True:
@@ -15225,18 +16047,20 @@ class ProxyFeature(Feature):
             return True
 
     def _inbound_producer_declaration(
-        self, capabilities: Mapping[str, Any] | None = None
+        self, capabilities: Mapping[str, Any] | None = None,
+        *, client: Any | None = None,
     ) -> bool | None:
         """Read the SDK-normalized declaration, with a test-double fallback."""
 
-        for target in (self._client, getattr(self._client, "client", None)):
+        selected = self._client if client is None else client
+        for target in (selected, getattr(selected, "client", None)):
             if target is None:
                 continue
             declaration = getattr(target, "inbound_producer_declaration", None)
             if declaration is True or declaration is False:
                 return declaration
         raw = (
-            self._client_capabilities() if capabilities is None else capabilities
+            self._client_capabilities(selected) if capabilities is None else capabilities
         ).get(INBOUND_PRODUCER_CAPABILITY)
         return raw if raw is True or raw is False else None
 
@@ -15287,6 +16111,8 @@ class ProxyFeature(Feature):
                                 self.name,
                             )
                             return
+                        if not self._can_retire_tool_catalog():
+                            return
                         if self._owns_inbound_producer():
                             logger.warning(
                                 "Hosted isolated runtime %s stopped idle monitoring "
@@ -15326,7 +16152,7 @@ class ProxyFeature(Feature):
         async with self._reload_lock:
             if self._stopping or self._idle_retired or self._client is None:
                 return False
-            if self._owns_inbound_producer():
+            if not self._can_retire_tool_catalog() or self._owns_inbound_producer():
                 return False
             self._reloading = True
             reopened = False
@@ -15346,6 +16172,7 @@ class ProxyFeature(Feature):
                     return False
                 client = self._client
                 self._client = None
+                self._client_catalog_environment = None
                 retired = await self._retire_detached_client(client)
                 if not retired:
                     self._latch_terminal_lifecycle()
@@ -15523,16 +16350,19 @@ class ProxyFeature(Feature):
                     self._venv_path, self._bin_path = self.resolve_runtime_paths()
                     if self._bin_path is None:
                         await self._ensure_venv_without_blocking_event_loop()
+                        if (self._last_cache_hit is not True
+                                and not self._is_reclaimed_catalog(self._published_catalog_context)):
+                            self._published_catalog_context = None
                     # A newly constructed child must read the current durable
                     # generation. Another replica may have changed config while
                     # this process was idle; the memoized prior child config is
                     # never authority for a cold wake.
-                    self._host_config = {}
+                    self._cache_host_config({})
                     self._host_config_loaded = False
                     await self._ensure_host_config_loaded()
                     if self._is_telegram_runtime():
                         await self._resolve_hosted_telegram_startup_attestation()
-                    await self._connect_client()
+                    await self._connect_client(preserve_tool_handles=True)
                     self._assert_child_start_allowed()
                     self._reload_gen += 1
                     self._idle_wake_count += 1
@@ -15586,10 +16416,289 @@ class ProxyFeature(Feature):
                 refresh_environment=refresh_environment_after_wake,
             )
 
+    @staticmethod
+    def _tool_catalog_mapping_digest(mapping: Dict[str, Any]) -> bytes:
+        return hashlib.sha256(json.dumps(mapping, sort_keys=True).encode()).digest()
+
+    @staticmethod
+    def _tool_catalog_file_identity(path: Path) -> tuple[int, int, int, int, int]:
+        info = path.stat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def _can_retire_tool_catalog(self) -> bool:
+        """Retire a tool publisher only when an unchanged wake can keep its handles."""
+        return not self._tools or self._published_catalog_context is not None
+
+    def _is_reclaimed_catalog(self, context: _ToolCatalogContext | None) -> bool:
+        return (context is not None and self._runtime_venv_is_core_managed()
+                and self._workspace_reclaim_generation > context.reclaim_generation)
+
+    def _can_reuse_tool_catalog(self, current: _ToolCatalogContext | None) -> bool:
+        original = self._published_catalog_context
+        if current is None or original is None:
+            return False
+        if current == original:
+            return True
+        if not self._is_reclaimed_catalog(original):
+            return False
+        # Core reclaimed this workspace. The replacement may use new inodes
+        # only when the installed service and its launch contract are identical.
+        return current == replace(original, venv_identity=current.venv_identity,
+                                   executable_identity=current.executable_identity,
+                                   reclaim_generation=current.reclaim_generation)
+
+    def _reuse_unchanged_catalog_tools(self, tools: List[AgentTool], context: _ToolCatalogContext | None) -> None:
+        if not self._can_reuse_tool_catalog(context):
+            return
+        existing = {tool.name: tool for tool in self._tools if isinstance(tool, IsolatedFeatureTool)}
+        for index, tool in enumerate(tools):
+            original = existing.get(tool.name)
+            if (original is not None and isinstance(tool, IsolatedFeatureTool)
+                    and original._metadata == tool._metadata
+                    and [parameter.name for parameter in original.schema.parameters]
+                    == [parameter.name for parameter in tool.schema.parameters]
+                    and json.dumps(original.input_schema, sort_keys=True)
+                    == json.dumps(tool.input_schema, sort_keys=True)):
+                tools[index] = original
+
+    def _installed_service_revision(self, venv_path: Path, target: _IsolatedServiceTarget,
+                                    executable: Path, deadline: float) -> bytes | None:
+        """Read the files reachable from the venv without importing plugin code."""
+        def require_scan_time():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Tool catalog revision scan expired')
+
+        def realpath(path):
+            # strict realpath reports symlink loops as OSError on all of our
+            # supported Python versions.
+            require_scan_time()
+            return Path(os.path.realpath(path, strict=True))
+
+        def record_files(distribution):
+            try:
+                entries = distribution.files
+            except (CSVError, TypeError):
+                # Malformed RECORD rows cannot establish a launch revision.
+                return None
+            return {realpath(file.locate()) for file in entries or ()}
+
+        venv = realpath(venv_path)
+        interpreter_config = (venv / 'pyvenv.cfg').read_text(encoding='utf-8')
+        settings = {}
+        for line in interpreter_config.splitlines():
+            key, separator, value = line.partition('=')
+            if separator:
+                settings.setdefault(key.strip().lower(), []).append(value.strip())
+        if [value.lower() for value in settings.get('include-system-site-packages', ())] != ['false']:
+            return None
+        roots = ([venv / 'Lib' / 'site-packages'] if os.name == 'nt'
+                 else list(venv.glob('lib/python*/site-packages')))
+        if len(roots) != 1:
+            return None
+        site_packages, = roots
+        if (site_packages / 'sitecustomize').exists() or any(site_packages.glob('sitecustomize.*')):
+            return None
+        distributions = tuple(importlib_metadata.Distribution.discover(
+            name=self.runtime.distribution, path=[str(site_packages)]))
+        if len(distributions) != 1:
+            return None
+        distribution, = distributions
+        if not distribution.read_text('RECORD'):
+            return None
+        files = record_files(distribution)
+        if not files or not all(path.is_relative_to(venv) and path.is_file() for path in files):
+            return None
+
+        module = target.module
+        if module is None:
+            try:
+                entries = distribution.entry_points.select(group='console_scripts', name=target.console_executable)
+            except (TypeError, ValueError):
+                return None
+            if len(entries) != 1 or realpath(executable) not in files:
+                return None
+            entry, = entries
+            try:
+                module = _validated_isolated_service_target(entry.value).module
+            except IsolatedRuntimeConfigurationError:
+                return None
+            if module is None:
+                return None
+        package = site_packages
+        parent_sources = []
+        parents, _, leaf = module.rpartition('.')
+        for name in parents.split('.') if parents else ():
+            package /= name
+            initializer = package / '__init__.py'
+            if initializer.is_file():
+                parent_sources.append(initializer)
+        package_source = package / leaf / '__init__.py'
+        source = package_source if package_source.is_file() else package / f'{leaf}.py'
+        if not all(realpath(path) in files for path in (*parent_sources, source)):
+            return None
+
+        def digest(path: Path) -> str:
+            require_scan_time()
+            checksum = hashlib.sha256()
+            with path.open('rb') as stream:
+                for chunk in iter(lambda: stream.read(_TOOL_CATALOG_DIGEST_CHUNK_BYTES), b''):
+                    require_scan_time()
+                    checksum.update(chunk)
+            return checksum.hexdigest()
+
+        installed_records = []
+        for installed in importlib_metadata.Distribution.discover(path=[str(site_packages)]):
+            record = installed.read_text('RECORD')
+            name = installed.metadata.get('Name')
+            version = installed.metadata.get('Version')
+            if not record or not name or not version:
+                return None
+            direct_url = installed.read_text('direct_url.json')
+            if direct_url is not None:
+                url_metadata = json.loads(direct_url)
+                if not isinstance(url_metadata, dict):
+                    return None
+                directory = url_metadata.get('dir_info', {})
+                if not isinstance(directory, dict) or directory.get('editable') is True:
+                    return None
+            installed_records.append((name, version, hashlib.sha256(record.encode()).hexdigest()))
+            installed_files = record_files(installed)
+            if installed_files is None:
+                return None
+            files.update(installed_files)
+        for startup in site_packages.glob('*.pth'):
+            files.add(realpath(startup))
+            for raw_line in startup.read_text(encoding='utf-8-sig').splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                if startup.name == '_virtualenv.pth' and line == 'import _virtualenv':
+                    files.add(realpath(site_packages / '_virtualenv.py'))
+                elif realpath(site_packages / line) != site_packages:
+                    # An extra import root or executable .pth directive can
+                    # load code outside the installed distribution inventory.
+                    return None
+
+        def raise_walk_error(error: OSError) -> NoReturn:
+            raise error
+
+        home = settings.get('home', ())
+        if len(home) != 1 or not Path(home[0]).is_absolute():
+            return None
+        python_home = realpath(home[0])
+        base = python_home if os.name == 'nt' else python_home.parent
+        library_dirs = [base / name for name in ('lib', 'lib64') if (base / name).is_dir()]
+        runtime_roots = ([base / 'Lib'] if os.name == 'nt' else
+                         [directory / site_packages.parent.name for directory in library_dirs])
+        standard_libraries = [path for path in runtime_roots if (path / 'os.py').is_file()
+                              and (path / 'importlib' / '__init__.py').is_file()]
+        if len(standard_libraries) != 1:
+            return None
+        standard_library, = standard_libraries
+        if realpath(standard_library) != standard_library:
+            return None
+        base_files = set()
+        for directory, subdirectories, filenames in os.walk(standard_library, onerror=raise_walk_error):
+            require_scan_time()
+            root = Path(directory)
+            if root == standard_library:
+                # These import directories were excluded by pyvenv.cfg above.
+                subdirectories[:] = [name for name in subdirectories
+                                     if name not in ('site-packages', 'dist-packages')]
+            if any((root / name).is_symlink() for name in subdirectories):
+                return None
+            base_files.update(root / name for name in filenames)
+        for directory in (base, python_home, *library_dirs):
+            for pattern in ('libpython*', 'python*.dll', 'python*.zip', 'Python', '*-linux-gnu/libpython*'):
+                base_files.update(path for path in directory.glob(pattern) if path.is_file())
+        # These files are outside the reclaimable venv and retain their inode
+        # and change time through a managed rebuild.
+        base_revision = [(str(path), str(realpath(path)), self._tool_catalog_file_identity(path))
+                         for path in sorted(base_files) if path.is_file()]
+
+        # Python can execute unrecorded source, extensions, and bytecode.
+        # A Python console script also imports from its own directory.
+        python = _venv_python(venv)
+        bin_dir = _venv_bin_dir(venv)
+        import_roots = (site_packages,) if target.is_callable else (site_packages, bin_dir)
+        for import_root in import_roots:
+            if realpath(import_root) != import_root:
+                return None
+            for directory, subdirectories, filenames in os.walk(import_root, onerror=raise_walk_error):
+                require_scan_time()
+                root = Path(directory)
+                if any((root / name).is_symlink() for name in subdirectories):
+                    return None
+                for name in filenames:
+                    path = root / name
+                    if path.is_symlink():
+                        if root != bin_dir or not path.samefile(python):
+                            return None
+                    else:
+                        files.add(path)
+        if not all(path.is_relative_to(venv) and path.is_file() for path in files):
+            return None
+        # A timestamp-marked cache can become usable or unusable when a
+        # matching source's timestamp changes without any change to its bytes.
+        has_bytecode = any(path.suffix == '.pyc' for path in files)
+        contents = [(str(path.relative_to(venv)), digest(path),
+                     int(path.stat().st_mtime) if has_bytecode and path.suffix in SOURCE_SUFFIXES else None)
+                    for path in sorted(files)]
+        evidence = (target.raw, digest(executable), digest(python), interpreter_config,
+                    base_revision, sorted(installed_records), contents)
+        return hashlib.sha256(json.dumps(evidence).encode()).digest()
+
+    def _capture_tool_catalog_context(self, config_digest: bytes, environment_digest: bytes,
+                                      deadline: float) -> _ToolCatalogContext | None:
+        try:
+            executable = Path(self._service_command()[0])
+            if self._bin_path is None:
+                venv_path = self._venv_path
+                target = self._required_service_target()
+            else:
+                venv_path = _console_launcher_venv(executable)
+                name = executable.stem if os.name == 'nt' and executable.suffix.casefold() == '.exe' else executable.name
+                target = _IsolatedServiceTarget(name, console_executable=name)
+            if venv_path is None:
+                return None
+            if (self._bin_path is None and not target.is_callable
+                    and _console_launcher_venv(executable) != venv_path):
+                return None
+            venv = venv_path.stat()
+            venv_identity = venv.st_dev, venv.st_ino
+            service_revision = self._installed_service_revision(venv_path, target, executable, deadline)
+            if service_revision is None:
+                return None
+            executable_identity = self._tool_catalog_file_identity(executable)
+        except (OSError, ValueError, RecursionError):
+            return None
+        return _ToolCatalogContext(config_digest, environment_digest, venv_path,
+                                   self._bin_path, executable_identity, venv_identity,
+                                   service_revision, self._workspace_reclaim_generation)
+
+    async def _capture_tool_catalog_context_owned(self, config_digest: bytes,
+                                                  environment_digest: bytes) -> _ToolCatalogContext | None:
+        require_execution_work(self.agent)
+        if self._idle_timeout_seconds is None:
+            return None
+        timeout = _TOOL_CATALOG_SCAN_TIMEOUT
+        # This optional scan is read-only. A slow filesystem can keep a daemon
+        # worker busy without retaining the reload lock or blocking shutdown.
+        pending = _TOOL_CATALOG_SCAN_EXECUTOR.submit(
+            self._capture_tool_catalog_context, config_digest, environment_digest, time.monotonic() + timeout,
+        )
+        try:
+            context = await asyncio.wait_for(asyncio.wrap_future(pending), timeout=timeout)
+        except (TimeoutError, _AdvisoryExecutorSubmissionError):
+            context = None
+        require_execution_work(self.agent)
+        return context
+
     async def _supervise(self) -> None:
         terminal_unwind = False
         try:
             backoff = 1.0
+            consecutive_restart_failures = 0
             while not self._stopping:
                 await asyncio.sleep(backoff)
                 require_execution_work(self.agent)
@@ -15608,38 +16717,42 @@ class ProxyFeature(Feature):
                 # the client while this (now-stale) probe is in flight, we must not
                 # then "restart" the freshly launched client.
                 gen = self._reload_gen
-                try:
-                    client = self._client
-                    if client is None:
-                        raise RuntimeError(
-                            "isolated feature client is unavailable during health probe"
+                client = self._client
+                ack_only_restart = (
+                    client is not None
+                    and self._ack_only_restart_generation == self._child_generation
+                )
+                if not self._restart_inventory_pending and not ack_only_restart:
+                    try:
+                        if client is None:
+                            raise RuntimeError(
+                                "isolated feature client is unavailable during health probe"
+                            )
+                        health = await _await_owned_health_probe(
+                            client.health(),
+                            name=f"isolated-health-probe:{self.name}",
+                            on_started=self._own_health_probe_task,
+                            on_late_task=self._retain_terminal_health_probe_task,
                         )
-                    health = await _await_owned_health_probe(
-                        client.health(),
-                        name=f"isolated-health-probe:{self.name}",
-                        on_started=self._own_health_probe_task,
-                        on_late_task=self._retain_terminal_health_probe_task,
-                    )
-                    require_execution_work(self.agent)
-                    healthy = self._is_healthy_response(health)
-                    if healthy:
-                        backoff = 1.0
-                        continue
-                except asyncio.TimeoutError as error:
-                    if is_execution_control_error(error):
-                        raise
-                    logger.warning(
-                        "Isolated feature %s health probe exceeded %ss — treating as "
-                        "wedged and restarting",
-                        self.name,
-                        _HEALTH_PROBE_TIMEOUT,
-                    )
-                except Exception as error:  # noqa: BLE001 - facade details stay private
-                    if is_execution_control_error(error):
-                        raise
-                    logger.warning(
-                        "Isolated feature %s health check failed", self.name
-                    )
+                        require_execution_work(self.agent)
+                        if self._is_healthy_response(health):
+                            backoff = 1.0
+                            continue
+                    except asyncio.TimeoutError as error:
+                        if is_execution_control_error(error):
+                            raise
+                        logger.warning(
+                            "Isolated feature %s health probe exceeded %ss — treating as "
+                            "wedged and restarting",
+                            self.name,
+                            _HEALTH_PROBE_TIMEOUT,
+                        )
+                    except Exception as error:  # noqa: BLE001 - facade details stay private
+                        if is_execution_control_error(error):
+                            raise
+                        logger.warning(
+                            "Isolated feature %s health check failed", self.name
+                        )
 
                 if self._has_running_terminal_health_probe_task():
                     # A stale probe still owns the old facade.  Restarting or
@@ -15661,6 +16774,23 @@ class ProxyFeature(Feature):
                     if self._stopping or self._reloading or self._reload_gen != gen:
                         backoff = 1.0
                         continue
+                    if self._config_ingress_transition_lock.locked():
+                        lease = self._config_ingress_lease
+                        if (lease is None or not lease.active
+                                or lease.authorized_task is not None
+                                or lease.transition_started):
+                            # The drain or actual setter owns the child. Only
+                            # an unclaimed, already-drained lease can yield
+                            # to health recovery without crossing a write.
+                            backoff = 1.0
+                            continue
+                        # The endpoint is waiting for a conversation turn
+                        # that may itself be wedged in this child. Revoke its
+                        # lease and live-turn bypass before stopping the
+                        # child; the endpoint will refuse the stale update.
+                        lease.recovery_claimed = True
+                        lease.active = False
+                        self._config_ingress_live_turn_bypass_active = False
                     # Mark ownership before draining. A supervisor cancellation
                     # while an admitted tool is active must still run the final
                     # gate boundary below instead of leaving callers blocked.
@@ -15673,6 +16803,7 @@ class ProxyFeature(Feature):
                         # terminal before we wait for gate drain.  Normal
                         # reload/config transitions deliberately retain the
                         # drain-before-retire order above.
+                        self._restart_inventory_pending = True
                         await self._close_traffic_gate_admission()
                         client = self._client
                         if client is None:
@@ -15696,24 +16827,30 @@ class ProxyFeature(Feature):
                                 if not self._supervisor_owns_client_restart(client, gen):
                                     backoff = 1.0
                                     continue
-                                stop_completion = self._begin_terminal_stop_completion(
-                                    client
+                                already_stopped = any(
+                                    marker.client() is client and marker.completed
+                                    and marker.failure is None
+                                    for marker in self._terminal_stop_completed_client_markers
                                 )
-                                await _await_owned_facade_lifecycle_operation(
-                                    client.stop(),
-                                    name=f"isolated-supervisor-stop:{self.name}",
-                                    cleanup=True,
-                                    on_completed=lambda completion=stop_completion: self._mark_terminal_stop_completed(
-                                        completion
-                                    ),
-                                    on_timeout=lambda client=client, completion=stop_completion: self._fence_terminal_stop_completion_timeout(
-                                        client, completion
-                                    ),
-                                    on_late_task=lambda task, client=client: self._retain_terminal_lifecycle_task(
-                                        task, client
-                                    ),
-                                    on_admitted=lambda operation: setattr(stop_completion, "operation", operation),
-                                )
+                                if not already_stopped:
+                                    stop_completion = self._begin_terminal_stop_completion(
+                                        client
+                                    )
+                                    await _await_owned_facade_lifecycle_operation(
+                                        client.stop(),
+                                        name=f"isolated-supervisor-stop:{self.name}",
+                                        cleanup=True,
+                                        on_completed=lambda completion=stop_completion: self._mark_terminal_stop_completed(
+                                            completion
+                                        ),
+                                        on_timeout=lambda client=client, completion=stop_completion: self._fence_terminal_stop_completion_timeout(
+                                            client, completion
+                                        ),
+                                        on_late_task=lambda task, client=client: self._retain_terminal_lifecycle_task(
+                                            task, client
+                                        ),
+                                        on_admitted=lambda operation: setattr(stop_completion, "operation", operation),
+                                    )
                         except asyncio.CancelledError as stop_error:
                             self._retain_execution_control(stop_error)
                             # A real caller cancellation can arrive while a
@@ -15775,12 +16912,112 @@ class ProxyFeature(Feature):
                         # client which has since become terminal or stale.
                         if not self._supervisor_owns_client_restart(client, gen):
                             break
+                        # The stopped child's callbacks must lose their
+                        # generation before retirement can yield or run task
+                        # callbacks. Otherwise a late callback can replace
+                        # the cancelled task in the sole deferred ACK slot.
+                        self._child_generation += 1
+                        self._live_applied_ingress_config = None
+                        self._ack_only_restart_generation = None
+                        await self._retire_held_ingress_before_restart()
+                        inventory_pending = False
+                        startup_ingress = _StartupInboundIngress()
                         try:
-                            # A fresh start can spawn another subprocess before
-                            # it reports failure, so the prior exact-stop
-                            # completion may no longer prove terminal safety.
-                            self._forget_terminal_stop_completion(client)
+                            registrar = self._event_handler_registrar(client)
+                            replaces_on_registration = (
+                                registrar is not None
+                                and getattr(
+                                    getattr(registrar, "__func__", registrar),
+                                    "replaces_existing_handler", False,
+                                ) is True
+                            )
+                            replaces_handler = (
+                                registrar is not None
+                                and (
+                                    getattr(registrar, "__name__", None) == "set_event_handler"
+                                    or replaces_on_registration
+                                )
+                            )
+                            pre_start_subscription = (
+                                isinstance(client, SubprocessIsolatedFeatureClient)
+                                or replaces_on_registration
+                                or getattr(
+                                    client, "supports_pre_start_event_subscription", False,
+                                ) is True
+                            )
+                            if (not isinstance(client, SubprocessIsolatedFeatureClient)
+                                    and (not replaces_handler or not pre_start_subscription)):
+                                # Reuse requires both a replacing registrar
+                                # and permission to bind it before child start.
+                                # Reusing this facade would either lose new
+                                # events or retain every old generation's
+                                # callback, so give each child a fresh facade.
+                                self._unpublish_client(client)
+                                self._forget_terminal_stop_completion(client)
+                                started = asyncio.get_running_loop().time()
+                                while True:
+                                    try:
+                                        await self._connect_client(
+                                            self._host_config,
+                                            bounded_lifecycle=True,
+                                            preserve_registered_channel=True,
+                                        )
+                                        break
+                                    except (EOFError, OSError):
+                                        # The bounded startup retired the
+                                        # candidate before exposing this
+                                        # transport error. Retry with a new
+                                        # facade only when no exact child or
+                                        # lifecycle task remains unsettled.
+                                        if (self._client is not None
+                                                or self._terminal_retirement_clients
+                                                or self._terminal_cleanup_uncertain):
+                                            raise
+                                        consecutive_restart_failures += 1
+                                        if consecutive_restart_failures >= _SUPERVISOR_RESTART_FAILURE_LIMIT:
+                                            raise
+                                        backoff = min(backoff * 2, 30.0)
+                                        await asyncio.sleep(backoff)
+                                        self._assert_child_start_allowed()
+                                self._assert_child_start_allowed()
+                                require_execution_work(self.agent)
+                                self._capture_process_identity(self._client)
+                                self._last_cold_start_seconds = (
+                                    asyncio.get_running_loop().time() - started
+                                )
+                                self._health_restart_count += 1
+                                self._reload_gen += 1
+                                self._schedule_runtime_telemetry(force=True)
+                                backoff = 1.0
+                                consecutive_restart_failures = 0
+                                continue
+                            launch = self._client_catalog_environment
+                            revision = None
+                            if launch is not None and launch[0] is client:
+                                config_digest = self._tool_catalog_mapping_digest(self._host_config)
+                                environment_digest = launch[1]
+                                revision = await self._capture_tool_catalog_context_owned(
+                                    config_digest, environment_digest)
+                            if not self._supervisor_owns_client_restart(client, gen):
+                                break
                             started = asyncio.get_running_loop().time()
+                            self._restart_inventory_child_generation = self._child_generation
+                            self._restart_inventory_child_config = dict(self._host_config)
+                            # The SDK facade persists its handler onto the new
+                            # inner client before initialize. Custom facades
+                            # opt in to a pre-start subscription explicitly.
+                            sdk_facade = isinstance(client, SubprocessIsolatedFeatureClient)
+                            if pre_start_subscription:
+                                await self._register_event_handler(
+                                    client, sdk_restart=sdk_facade,
+                                    startup_ingress=startup_ingress,
+                                )
+                            if not self._supervisor_owns_client_restart(client, gen):
+                                break
+                            self._assert_child_start_allowed()
+                            # Only an attempted start invalidates proof of the
+                            # prior physical stop. Subscription can fail first.
+                            self._forget_terminal_stop_completion(client)
                             await _await_owned_facade_lifecycle_operation(
                                 client.start(),
                                 name=f"isolated-supervisor-start:{self.name}",
@@ -15791,6 +17028,31 @@ class ProxyFeature(Feature):
                                     task, client
                                 ),
                             )
+                            if not pre_start_subscription:
+                                await self._register_event_handler(
+                                    client, startup_ingress=startup_ingress,
+                                )
+                            inventory_pending = True
+                            advertised = await self._await_bounded_client_inventory(
+                                client,
+                                operation_name=f"isolated-supervisor-inventory:{self.name}",
+                            )
+                            tools = await self._read_client_tool_inventory(
+                                client, advertised=advertised,
+                            )
+                            if revision is not None:
+                                started_revision = await self._capture_tool_catalog_context_owned(
+                                    config_digest, environment_digest)
+                                if started_revision != revision:
+                                    revision = None
+                            self._assert_child_start_allowed()
+                            self._reuse_unchanged_catalog_tools(tools, revision)
+                            self._publish_refreshed_client_inventory(
+                                client, tools, revision, preserve_registered_channel=True)
+                            await self._replay_startup_ingress(
+                                startup_ingress, client, self._host_config,
+                            )
+                            inventory_pending = False
                             require_execution_work(self.agent)
                             self._capture_process_identity(client)
                             self._last_cold_start_seconds = (
@@ -15798,14 +17060,9 @@ class ProxyFeature(Feature):
                             )
                             self._health_restart_count += 1
                             self._reload_gen += 1
-                            # A fatal monitor failure clears its task reference
-                            # in ``finally``. Health recovery restarts this same
-                            # facade in place, so it must explicitly restore
-                            # retirement monitoring without waiting for a new
-                            # client publication.
-                            self._start_idle_monitor()
                             self._schedule_runtime_telemetry(force=True)
                             backoff = 1.0
+                            consecutive_restart_failures = 0
                         except _FacadeLifecycleOperationTimedOut:
                             # A timed-out start can have spawned a child before
                             # its facade stopped responding. It is terminally
@@ -15828,10 +17085,39 @@ class ProxyFeature(Feature):
                                 terminal_unwind = True
                                 self._latch_terminal_lifecycle()
                                 raise
+                            if self._client is not client:
+                                # Constructor-only replacement unpublished the
+                                # stopped facade. A failed new publication has
+                                # no safe child to reopen for traffic.
+                                terminal_unwind = True
+                                self._latch_terminal_lifecycle()
+                                break
                             logger.warning(
                                 "Isolated feature %s restart failed", self.name
                             )
+                            self._restart_inventory_child_generation = None
+                            self._restart_inventory_child_config = None
+                            consecutive_restart_failures += 1
+                            if consecutive_restart_failures >= _SUPERVISOR_RESTART_FAILURE_LIMIT:
+                                logger.error(
+                                    "Isolated feature %s stopped after %d failed restart attempts; "
+                                    "correct its config and reinitialize",
+                                    self.name, consecutive_restart_failures,
+                                )
+                                terminal_unwind = True
+                                self._latch_terminal_lifecycle()
+                                break
+                            if inventory_pending:
+                                if not isinstance(error, (OSError, EOFError)):
+                                    terminal_unwind = True
+                                    self._latch_terminal_lifecycle()
+                                    break
+                                # The next iteration stops and drains this exact
+                                # child. Other lifecycle paths cannot open
+                                # traffic while the inventory remains pending.
                             backoff = min(backoff * 2, 30.0)
+                        finally:
+                            startup_ingress.close()
                     except asyncio.CancelledError:
                         # This must happen before the gate finalizer.  Without
                         # it, a cancellation during close-admission/recovery
@@ -15924,7 +17210,17 @@ class ProxyFeature(Feature):
             return status.lower() in {"ready", "ok", "healthy", "running"}
         return False
 
-    async def _handle_event(self, event: Any, *, source_client: Any = None) -> None:
+    def _record_current_inbound_producer(
+        self, source_client: Any, source_generation: int,
+    ) -> None:
+        if source_client is self._client and source_generation == self._child_generation:
+            # Inbound sources must remain resident; record intent before any
+            # detached route can lose a retirement race.
+            self._observed_inbound_producer = True
+            self._record_runtime_activity()
+
+    async def _handle_event(self, event: Any, *, source_client: Any = None,
+                            source_generation: int | None = None) -> None:
         # SDK event callbacks are externally visible traffic too: an inbound
         # channel message can wake the agent and trigger effects.  Keep it on
         # the same gate as tools so a candidate hook cannot route an event
@@ -15938,7 +17234,14 @@ class ProxyFeature(Feature):
         # loss. Terminal drops remain silent
         # because an SDK callback has no caller to handle a deliberate shutdown
         # result.
+        # Constructor-supplied callbacks on custom facades have no physical
+        # child identity. A late event from the stopped child must not borrow
+        # the replacement generation while recovery owns the closed gate.
+        if source_generation is None and self._traffic_gate.closed:
+            return
         source_client = self._client if source_client is None else source_client
+        source_generation = (self._child_generation if source_generation is None
+                             else source_generation)
         # Channel ingress can run an unbounded cognition turn. The SDK invokes
         # this callback from its one serial notification reader, which is also
         # responsible for receiving private host-ingress RPC responses. Detach
@@ -15946,17 +17249,10 @@ class ProxyFeature(Feature):
         # that could reach cognition; otherwise cognition calling channels_send
         # can deadlock the reader against its own response stream.
         if self._is_inbound_event(event):
-            if source_client is self._client:
-                # Event names are part of Core's inbound contract even when a
-                # legacy producer omits capability metadata. Once observed,
-                # fail resident: this child has no out-of-process wake source.
-                self._observed_inbound_producer = True
-                # Record admission intent before the detached routing task can
-                # lose a retirement race. There is no await between this write
-                # and the retirement generation/deadline recheck, so a first
-                # inbound event cannot be made stale by closing the idle gate.
-                self._record_runtime_activity()
-            await self._schedule_event_ingress_routing(event, source_client)
+            self._record_current_inbound_producer(source_client, source_generation)
+            await self._schedule_event_ingress_routing(
+                event, source_client, source_generation,
+            )
             return
         try:
             async with self._traffic_gate.admit(wait_for_open=False):
@@ -15964,17 +17260,28 @@ class ProxyFeature(Feature):
                 # that exact identity *under admission*, before routing or ACK,
                 # so a retired child cannot deliver a late message after a
                 # replacement has been published.
-                if source_client is not self._client:
+                if (source_client is not self._client
+                        or source_generation != self._child_generation):
                     return
-                await self._handle_event_admitted(event)
+                if self._is_pairing_event(event):
+                    async with self._pairing_event_lock:
+                        await self._apply_pending_recovery_pairing_event()
+                        await self._handle_event_admitted(event)
+                else:
+                    await self._handle_event_admitted(event)
         except _TrafficGateClosedError:
             # A newly published replacement can begin polling while its parent
             # transition's gate is still closed. Its canonical acknowledged
             # event is already on the durable next config, unlike an old
             # quiesced child event. Hold exactly that one producer update until
             # the gate reopens; never acknowledge an old or unproven source.
-            if source_client is self._client:
-                self._defer_current_acknowledged_event(event, source_client)
+            if source_client is self._client and source_generation == self._child_generation:
+                self._defer_current_pairing_event(
+                    event, source_client, source_generation,
+                )
+                self._defer_current_acknowledged_event(
+                    event, source_client, source_generation,
+                )
             return
         except _TrafficGateTerminalError:
             return
@@ -15998,7 +17305,7 @@ class ProxyFeature(Feature):
         return _meta_get(payload, "data", payload) if kind == "feature/event" else payload
 
     async def _schedule_event_ingress_routing(
-        self, event: Any, source_client: Any
+        self, event: Any, source_client: Any, source_generation: int,
     ) -> None:
         """Route one inbound callback with its negotiated retention protocol.
 
@@ -16008,7 +17315,8 @@ class ProxyFeature(Feature):
         permanent loss; it must enter the bounded serial queue instead.
         """
 
-        if self._terminal_lifecycle_latched or source_client is not self._client:
+        if (self._terminal_lifecycle_latched or source_client is not self._client
+                or source_generation != self._child_generation):
             return
         # The SDK reader owns an untrusted JSON graph. Copy the complete
         # bounded envelope before returning so a child (or a test double) cannot
@@ -16022,30 +17330,24 @@ class ProxyFeature(Feature):
                 self.name,
             )
             return
-        data = self._inbound_event_data(detached_event)
-        _inbound, acknowledgement = self._split_inbound_event_acknowledgement(data)
-        retry = self._inbound_event_retry_completion(data)
+        acknowledgement, retry, malformed_telegram = self._inbound_completion_protocol(
+            detached_event
+        )
         # Telegram descriptors are an all-or-nothing, host-validated cursor
         # protocol.  A malformed pair must not silently fall through to the
         # legacy notification path (where it could bypass the paired
         # ACK/NACK/fencing checks).  Other channels retain their established
         # compatibility handling.
-        if (
-            self._authoritative_inbound_channel_type() == "telegram"
-            and type(data) is dict
-            and (
-                _EVENT_HOST_INGRESS_ACK_FIELD in data
-                or _EVENT_HOST_INGRESS_RETRY_FIELD in data
-            )
-            and (acknowledgement is None or retry is None)
-        ):
+        if malformed_telegram:
             logger.warning(
                 "Dropping malformed Telegram polling ingress from isolated feature %s",
                 self.name,
             )
             return
         if acknowledgement is None and retry is None:
-            await self._enqueue_non_cursor_inbound_event(detached_event, source_client)
+            await self._enqueue_non_cursor_inbound_event(
+                detached_event, source_client, source_generation,
+            )
             return
         if any(
             client is source_client and not task.done()
@@ -16110,7 +17412,8 @@ class ProxyFeature(Feature):
                                     "source ownership",
                                     self.name,
                                 )
-                        if source_client is not self._client:
+                        if (source_client is not self._client
+                                or source_generation != self._child_generation):
                             return
                         terminal_disposition = self._telegram_terminal_disposition(
                             data,
@@ -16132,19 +17435,24 @@ class ProxyFeature(Feature):
                             telegram_terminal_disposition=terminal_disposition,
                         )
                 except _TrafficGateClosedError:
-                    if source_client is self._client:
-                        self._defer_current_acknowledged_event(detached_event, source_client)
+                    if source_client is self._client and source_generation == self._child_generation:
+                        self._defer_current_acknowledged_event(
+                            detached_event, source_client, source_generation,
+                        )
                     return
                 except _TrafficGateTerminalError:
                     return
                 if self._inbound_admission_is_durable(admission):
                     if acknowledgement is not None:
                         self._schedule_event_ingress_acknowledgement(
-                            source_client, acknowledgement
+                            source_client, acknowledgement,
+                            source_generation=source_generation,
                         )
                         self._schedule_runtime_telemetry()
                 elif retry is not None:
-                    self._schedule_event_ingress_retry(source_client, retry)
+                    self._schedule_event_ingress_retry(
+                        source_client, retry, source_generation=source_generation,
+                    )
             except asyncio.CancelledError:
                 raise
             except BaseException as error:  # noqa: BLE001 - producer retains its cursor
@@ -16159,12 +17467,11 @@ class ProxyFeature(Feature):
                 # the update is retained correctly but its serial poll loop is
                 # stuck awaiting a completion Core will never send.
                 if retry is not None:
-                    self._schedule_event_ingress_retry(source_client, retry)
+                    self._schedule_event_ingress_retry(
+                        source_client, retry, source_generation=source_generation,
+                    )
 
-        tracker = getattr(self.agent, "_track_runtime_task", None)
-        if not callable(getattr(type(self.agent), "_track_runtime_task", None)):
-            tracker = asyncio.create_task
-        task = tracker(
+        task = self._track_resident_ingress_task(
             route(), name=f"isolated-event-ingress-route:{self.name}"
         )
         self._event_ingress_tasks.add(task)
@@ -16182,40 +17489,89 @@ class ProxyFeature(Feature):
         task.add_done_callback(consume_route)
 
     async def _enqueue_non_cursor_inbound_event(
-        self, detached_event: Any, source_client: Any
+        self, detached_event: Any, source_client: Any,
+        source_generation: int | None = None,
+        *, hold_for_recovery: bool = False,
+        selected_config: Mapping[str, Any] | None = None,
     ) -> None:
         """Queue a legacy inbound notification with bounded reader backpressure."""
 
+        if source_generation is None:
+            source_generation = self._child_generation
+        pending = self._pending_live_apply_ingress
+        pending_live_apply = (
+            selected_config is None and pending is not None
+            and pending.child_generation == source_generation
+        )
+        selected_for_recovery = (
+            selected_config is not None
+            or self._restart_inventory_child_generation == source_generation
+            or pending_live_apply
+        )
+        selected_launch = (
+            self._restart_inventory_child_generation == source_generation
+            and self._restart_inventory_child_config is not None
+        )
+        initial_sdk_startup = (
+            isinstance(source_client, SubprocessIsolatedFeatureClient)
+            and bool(self._initialization_attempts)
+        )
+        entered_recovery = self._restart_inventory_child_generation == source_generation
+        source_config = (
+            pending if pending_live_apply
+            else self._ingress_config_for_generation(source_generation, selected_config)
+        )
         while True:
+            wait_for_reopen = False
+            if (entered_recovery
+                    and self._restart_inventory_child_generation != source_generation):
+                hold_for_recovery = False
+            holding_recovery = (
+                hold_for_recovery or pending_live_apply
+                or self._restart_inventory_child_generation == source_generation
+            )
             if (
                 self._terminal_lifecycle_latched
-                or self._traffic_gate.closed
+                or (self._traffic_gate.closed and not holding_recovery)
                 or source_client is not self._client
+                or source_generation != self._child_generation
             ):
                 return
             async with self._non_cursor_event_ingress_lock:
+                if (source_client is not self._client
+                        or source_generation != self._child_generation):
+                    return
+                if (entered_recovery
+                        and self._restart_inventory_child_generation != source_generation):
+                    holding_recovery = False
                 queue_entry = next(
                     (
                         entry
                         for entry in self._non_cursor_event_ingress_queues
                         if entry.client is source_client
+                        and entry.generation == source_generation
                         and entry.accepting
                         and entry.worker is not None
                         and not entry.worker.done()
+                        and (not holding_recovery
+                             or (entry.recovery_ready is not None
+                                 and not entry.recovery_ready.is_set()))
                     ),
                     None,
                 )
                 if queue_entry is None:
                     queue_entry = _NonCursorIngressQueue(
                         client=source_client,
+                        generation=source_generation,
                         events=asyncio.Queue(
-                            maxsize=_MAX_PENDING_NON_CURSOR_INGRESS_EVENTS
+                            maxsize=(_MAX_STARTUP_INBOUND_EVENTS if
+                                     selected_config is not None or selected_launch
+                                     or pending_live_apply
+                                     else _MAX_PENDING_NON_CURSOR_INGRESS_EVENTS)
                         ),
+                        recovery_ready=asyncio.Event() if holding_recovery else None,
                     )
-                    tracker = getattr(self.agent, "_track_runtime_task", None)
-                    if not callable(getattr(type(self.agent), "_track_runtime_task", None)):
-                        tracker = asyncio.create_task
-                    task = tracker(
+                    task = self._track_resident_ingress_task(
                         self._route_non_cursor_inbound_events(queue_entry),
                         name=f"isolated-non-cursor-ingress-route:{self.name}",
                     )
@@ -16239,23 +17595,78 @@ class ProxyFeature(Feature):
 
                     task.add_done_callback(consume)
 
+                if (queue_entry.recovery_ready is not None
+                        and not queue_entry.recovery_ready.is_set()
+                        and self._restart_inventory_child_generation
+                            != queue_entry.generation
+                        and not self._traffic_gate.closed):
+                    # Enqueue may have waited on this lock while the gate
+                    # reopened. Give a queue published after that reopen the
+                    # same exact config token as queues already registered.
+                    queue_entry.recovery_config_token = self._host_config
+                    queue_entry.recovery_ready.set()
+
                 try:
-                    queue_entry.events.put_nowait(detached_event)
+                    # Retain the exact host config used when this notification
+                    # entered recovery. A later live apply can keep the same
+                    # child but must not reinterpret old ingress under new
+                    # permissions or routing.
+                    queue_entry.events.put_nowait((
+                        detached_event, source_config, selected_for_recovery,
+                    ))
                     return
                 except asyncio.QueueFull:
+                    if (queue_entry.recovery_ready is not None
+                            and not queue_entry.recovery_ready.is_set()):
+                        if not initial_sdk_startup:
+                            logger.warning(
+                                "Dropping isolated feature %s legacy ingress: "
+                                "recovery buffer full",
+                                self.name,
+                            )
+                            return
+                        # The SDK serially drains its own finite startup
+                        # buffer after registration. Wait for initial gate
+                        # publication, then backpressure that exact reader.
+                        wait_for_reopen = True
                     # A worker owns one current callback and this queue holds
                     # one later callback. Wait outside the lock so the worker
                     # can drain it; no third item allocates host memory.
                     pass
 
+            observers = [queue_entry.events.join, queue_entry.retired.wait]
+            if wait_for_reopen:
+                observers.append(queue_entry.recovery_ready.wait)
             await gather_owned(
-                (operation() for operation in
-                 (queue_entry.events.join, queue_entry.retired.wait)),
+                (operation() for operation in observers),
                 return_when=asyncio.FIRST_COMPLETED,
                 retain_originals=True,
                 isolate_control_originals=True,
                 name_prefix="isolated-non-cursor-ingress-observer",
             )
+            if (selected_for_recovery
+                    and self._queued_ingress_config_is_current(
+                        source_config, queue_entry, allow_equivalent=True,
+                    )):
+                # A source blocked behind the full startup queue can resume
+                # after its recovery gate has opened. Preserve that exact
+                # reopen proof when it enters a fresh, ordinary queue.
+                source_config = self._host_config
+                selected_for_recovery = False
+
+    def _queued_ingress_config_is_current(
+        self, source_config: Mapping[str, Any] | _PendingLiveApplyIngress,
+        queue_entry: _NonCursorIngressQueue, *, allow_equivalent: bool,
+    ) -> bool:
+        """Prove a queued event's config after its recovery gate opens."""
+
+        if source_config is self._host_config:
+            return True
+        if not allow_equivalent or queue_entry.recovery_config_token is not self._host_config:
+            return False
+        if isinstance(source_config, _PendingLiveApplyIngress):
+            return source_config.expected_generation == self._host_config_generation
+        return self._same_host_config(source_config, self._host_config)
 
     async def _route_non_cursor_inbound_events(
         self, queue_entry: _NonCursorIngressQueue
@@ -16263,7 +17674,7 @@ class ProxyFeature(Feature):
         """Deliver legacy notifications in source order across finite gate closes."""
 
         while True:
-            detached_event = await queue_entry.events.get()
+            detached_event, source_config, allow_equivalent_config = await queue_entry.events.get()
             retire_worker = False
             try:
                 inbound, acknowledgement = self._split_inbound_event_acknowledgement(
@@ -16287,11 +17698,23 @@ class ProxyFeature(Feature):
                     # is open.  Once a live transition closes it, however, this
                     # old-child event is stale and must not replay under the next
                     # configuration.
+                    if queue_entry.recovery_ready is not None:
+                        await queue_entry.recovery_ready.wait()
                     async with self._traffic_gate.admit(wait_for_open=False):
-                        if queue_entry.client is not self._client:
+                        if (queue_entry.client is not self._client
+                                or queue_entry.generation != self._child_generation):
                             retire_worker = True
-                        else:
+                        elif self._queued_ingress_config_is_current(
+                            source_config, queue_entry,
+                            allow_equivalent=allow_equivalent_config,
+                        ):
                             await self._route_inbound(inbound)
+                        else:
+                            logger.warning(
+                                "Dropping isolated feature %s legacy ingress with "
+                                "stale config provenance; source has no retry protocol",
+                                self.name,
+                            )
             except (_TrafficGateClosedError, _TrafficGateTerminalError):
                 retire_worker = True
             except asyncio.CancelledError:
@@ -16598,20 +18021,191 @@ class ProxyFeature(Feature):
     ) -> _HostIngressRequest | None:
         """Return a valid acknowledgement descriptor only for inbound events."""
 
-        kind = _meta_get(event, "type") or _meta_get(event, "event") or _meta_get(event, "kind")
-        payload = _meta_get(event, "payload", event)
-        if kind == "feature/event":
-            event_name = _meta_get(payload, "name") or _meta_get(payload, "event")
-            data = _meta_get(payload, "data", payload)
-        else:
-            event_name = kind
-            data = payload
-        if event_name not in {"channel.inbound", "inbound", "message.inbound"}:
+        if not self._is_inbound_event(event):
             return None
-        _, acknowledgement = self._split_inbound_event_acknowledgement(data)
+        acknowledgement, _, _ = self._inbound_completion_protocol(event)
         return acknowledgement
 
-    def _defer_current_acknowledged_event(self, event: Any, source_client: Any) -> None:
+    def _inbound_completion_protocol(
+        self, event: Any,
+    ) -> tuple[_HostIngressRequest | None, _HostIngressRequest | None, bool]:
+        """Classify the same validated completion protocol for live and startup ingress."""
+
+        data = self._inbound_event_data(event)
+        _, acknowledgement = self._split_inbound_event_acknowledgement(data)
+        retry = self._inbound_event_retry_completion(data)
+        malformed_telegram = (
+            self._authoritative_inbound_channel_type() == "telegram"
+            and type(data) is dict
+            and (
+                _EVENT_HOST_INGRESS_ACK_FIELD in data
+                or _EVENT_HOST_INGRESS_RETRY_FIELD in data
+            )
+            and (acknowledgement is None or retry is None)
+        )
+        return acknowledgement, retry, malformed_telegram
+
+    def _track_resident_ingress_task(
+        self, coroutine: Awaitable[None], *, name: str,
+    ) -> asyncio.Task[None]:
+        """Transfer detached ingress from a finite request to the resident owner."""
+
+        tracker = getattr(self.agent, "_track_runtime_task", None)
+        if not callable(getattr(type(self.agent), "_track_runtime_task", None)):
+            tracker = asyncio.create_task
+        return tracker(coroutine, name=name)
+
+    async def _retire_held_ingress_before_restart(self) -> None:
+        """Retire old gate waiters after drain, before starting another child."""
+
+        entries = tuple(self._non_cursor_event_ingress_queues)
+        workers = tuple(
+            entry.worker for entry in entries if entry.worker is not None
+        )
+        pending = (
+            *self._deferred_acknowledged_event_tasks,
+            *((self._deferred_pairing_event_task,)
+              if self._deferred_pairing_event_task is not None else ()),
+            *workers,
+        )
+        withdrawal = None
+        for task in pending:
+            task.cancel()
+        for task in pending:
+            outcome = await await_owned_task(task, withdrawal)
+            if withdrawal is None:
+                withdrawal = outcome.cancellation
+            self._retain_event_ingress_task_control(task)
+            self._deferred_acknowledged_event_tasks.discard(task)
+            self._event_ingress_tasks.discard(task)
+        self._pending_recovery_pairing_event = None
+        self._non_cursor_event_ingress_queues = [
+            entry for entry in self._non_cursor_event_ingress_queues
+            if all(entry is not retired for retired in entries)
+        ]
+        for entry in entries:
+            entry.accepting = False
+            entry.retired.set()
+        if withdrawal is not None:
+            raise withdrawal
+
+    @staticmethod
+    def _is_pairing_event(event: Any) -> bool:
+        kind = _meta_get(event, "type") or _meta_get(event, "event") or _meta_get(event, "kind")
+        payload = _meta_get(event, "payload", event)
+        event_name = (
+            _meta_get(payload, "name") or _meta_get(payload, "event")
+            if kind == "feature/event" else kind
+        )
+        return event_name in {
+            "channel.link_qr", "link_qr", "channel.qr",
+            "channel.link_cleared", "link_cleared",
+        }
+
+    async def _apply_pending_recovery_pairing_event(self) -> None:
+        """Drain the retained status before any newer admitted pairing event."""
+
+        while self._pending_recovery_pairing_event is not None:
+            event, client, generation, config_generation = self._pending_recovery_pairing_event
+            self._pending_recovery_pairing_event = None
+            if isinstance(config_generation, _PendingLiveApplyIngress):
+                config_generation = config_generation.expected_generation
+            if (client is self._client
+                    and generation == self._child_generation
+                    and config_generation == self._host_config_generation):
+                await self._handle_event_admitted(event)
+
+    def _defer_current_pairing_event(
+        self, event: Any, source_client: Any, source_generation: int,
+        *, selected_config: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Apply the latest replacement pairing state after inventory succeeds."""
+
+        if self._restart_inventory_child_generation != source_generation:
+            return
+        if not self._is_pairing_event(event):
+            return
+        try:
+            detached_event = _snapshot_host_ingress_payload(event)
+        except (ProtocolError, TypeError, ValueError):
+            logger.warning("Dropping malformed pairing update from isolated feature %s", self.name)
+            return
+        config_generation = self._selected_ingress_config_generation(
+            source_generation, selected_config,
+        )
+        self._pending_recovery_pairing_event = (
+            detached_event, source_client, source_generation, config_generation,
+        )
+        task = self._deferred_pairing_event_task
+        if task is not None and not task.done():
+            return
+
+        async def deliver_after_reopen() -> None:
+            try:
+                async with self._traffic_gate.admit():
+                    async with self._pairing_event_lock:
+                        await self._apply_pending_recovery_pairing_event()
+            except (_TrafficGateClosedError, _TrafficGateTerminalError):
+                return
+            except asyncio.CancelledError:
+                raise
+            except BaseException as error:  # noqa: BLE001 - detached event owner
+                if is_execution_control_error(error):
+                    raise
+                logger.warning("Deferred pairing update from isolated feature %s failed", self.name)
+
+        task = self._track_resident_ingress_task(
+            deliver_after_reopen(), name=f"isolated-deferred-pairing:{self.name}",
+        )
+        self._deferred_pairing_event_task = task
+
+        def consume(completed: asyncio.Task[None]) -> None:
+            self._retain_event_ingress_task_control(completed)
+            if self._deferred_pairing_event_task is completed:
+                self._deferred_pairing_event_task = None
+
+        task.add_done_callback(consume)
+
+    def _ingress_config_for_generation(
+        self, source_generation: int,
+        selected_config: Mapping[str, Any] | None,
+    ) -> Mapping[str, Any]:
+        """Select the config adopted by the exact child when it emitted."""
+        if selected_config is not None:
+            return selected_config
+        live_applied = self._live_applied_ingress_config
+        if live_applied is not None and live_applied[0] == source_generation:
+            return live_applied[1]
+        if self._restart_inventory_child_generation == source_generation:
+            launch_config = self._restart_inventory_child_config
+            if launch_config is not None:
+                return launch_config
+        return self._host_config
+
+    def _selected_ingress_config_generation(
+        self, source_generation: int,
+        selected_config: Mapping[str, Any] | None,
+    ) -> int | _PendingLiveApplyIngress:
+        """Pin a buffered callback to its selected config, including A → B → A."""
+
+        pending = self._pending_live_apply_ingress
+        if (selected_config is None and pending is not None
+                and pending.child_generation == source_generation):
+            # The service can emit after switching resources but before its
+            # APPLIED reply. Keep the event closed and resolve its generation
+            # only after the SDK hook outcome is known.
+            return pending
+        selected_config = self._ingress_config_for_generation(
+            source_generation, selected_config,
+        )
+        return self._host_config_generation + int(
+            not self._same_host_config(selected_config, self._host_config)
+        )
+
+    def _defer_current_acknowledged_event(
+        self, event: Any, source_client: Any, source_generation: int,
+        *, selected_config: Mapping[str, Any] | None = None,
+    ) -> None:
         """Hold one new-child polling event until a finite gate reopens."""
 
         kind = _meta_get(event, "type") or _meta_get(event, "event") or _meta_get(event, "kind")
@@ -16641,6 +18235,10 @@ class ProxyFeature(Feature):
             message=detached_message,
             acknowledgement=acknowledgement,
             source_client=source_client,
+            source_generation=source_generation,
+            config_generation=self._selected_ingress_config_generation(
+                source_generation, selected_config,
+            ),
             retry=retry,
             telegram_terminal_disposition=self._telegram_terminal_disposition(
                 payload,
@@ -16665,7 +18263,27 @@ class ProxyFeature(Feature):
                     # A second transition can replace this child before the
                     # first gate reopens. Its event must remain unacknowledged
                     # so the producer restarts from the same durable cursor.
-                    if deferred.source_client is not self._client:
+                    if (deferred.source_client is not self._client
+                            or deferred.source_generation != self._child_generation):
+                        return
+                    selected_generation = deferred.config_generation
+                    if isinstance(selected_generation, _PendingLiveApplyIngress):
+                        selected_generation = selected_generation.expected_generation
+                    if selected_generation != self._host_config_generation:
+                        # The same serial producer is still waiting for a
+                        # completion. Retry its cursor under the new config
+                        # without admitting the stale message or sending ACK.
+                        if deferred.retry is not None:
+                            self._schedule_event_ingress_retry(
+                                deferred.source_client, deferred.retry,
+                                source_generation=deferred.source_generation,
+                            )
+                        else:
+                            # The child has no NACK operation and may be
+                            # serially waiting for this ACK. Ask supervision
+                            # to replace this exact generation after traffic
+                            # admission exits, so its durable cursor replays.
+                            self._ack_only_restart_generation = deferred.source_generation
                         return
                     admission = await self._route_validated_inbound(
                         deferred.message,
@@ -16683,11 +18301,13 @@ class ProxyFeature(Feature):
                         self._schedule_event_ingress_acknowledgement(
                             deferred.source_client,
                             deferred.acknowledgement,
+                            source_generation=deferred.source_generation,
                         )
                         emit_telemetry = True
                     elif deferred.retry is not None:
                         self._schedule_event_ingress_retry(
-                            deferred.source_client, deferred.retry
+                            deferred.source_client, deferred.retry,
+                            source_generation=deferred.source_generation,
                         )
                 if emit_telemetry:
                     self._schedule_runtime_telemetry()
@@ -16708,10 +18328,11 @@ class ProxyFeature(Feature):
                 # callback for its normal retry instead.
                 if deferred.retry is not None:
                     self._schedule_event_ingress_retry(
-                        deferred.source_client, deferred.retry
+                        deferred.source_client, deferred.retry,
+                        source_generation=deferred.source_generation,
                     )
 
-        task = asyncio.create_task(
+        task = self._track_resident_ingress_task(
             deliver_after_reopen(),
             name=f"isolated-deferred-ingress:{self.name}",
         )
@@ -16727,22 +18348,28 @@ class ProxyFeature(Feature):
         self,
         source_client: Any,
         request: _HostIngressRequest,
+        *,
+        source_generation: int | None = None,
     ) -> None:
         """Acknowledge durably admitted ingress without blocking the SDK reader."""
 
         self._schedule_event_ingress_completion(
-            source_client, request, expected_state="acknowledged", kind="ack"
+            source_client, request, expected_state="acknowledged", kind="ack",
+            source_generation=source_generation,
         )
 
     def _schedule_event_ingress_retry(
         self,
         source_client: Any,
         request: _HostIngressRequest,
+        *,
+        source_generation: int | None = None,
     ) -> None:
         """Release a retryable provider callback without advancing its cursor."""
 
         self._schedule_event_ingress_completion(
-            source_client, request, expected_state="retrying", kind="retry"
+            source_client, request, expected_state="retrying", kind="retry",
+            source_generation=source_generation,
         )
 
     def _schedule_event_ingress_completion(
@@ -16752,6 +18379,7 @@ class ProxyFeature(Feature):
         *,
         expected_state: str,
         kind: str,
+        source_generation: int | None = None,
     ) -> None:
         """Complete a provider callback after detached routing has settled.
 
@@ -16766,7 +18394,10 @@ class ProxyFeature(Feature):
         lifecycle transition owns ordinary admission.
         """
 
-        if self._terminal_lifecycle_latched or source_client is not self._client:
+        if source_generation is None:
+            source_generation = self._child_generation
+        if (self._terminal_lifecycle_latched or source_client is not self._client
+                or source_generation != self._child_generation):
             return
         # Routing finishes before the provider RPC response comes back. A
         # cross-process child can therefore deliver callback two while callback
@@ -16835,7 +18466,8 @@ class ProxyFeature(Feature):
                         self.name,
                     )
             for attempt in range(_EVENT_INGRESS_ACK_ATTEMPTS):
-                if self._terminal_lifecycle_latched or source_client is not self._client:
+                if (self._terminal_lifecycle_latched or source_client is not self._client
+                        or source_generation != self._child_generation):
                     return
                 self._require_event_ingress_work()
                 settled, result = await self._await_event_ingress_ack_attempt(
@@ -16847,7 +18479,7 @@ class ProxyFeature(Feature):
                     # The exact RPC rejected cancellation or belongs to a
                     # stopped loop. It remains lifecycle-owned and the source
                     # is sealed rather than risking a second concurrent ACK.
-                    self._fence_event_ingress_ack_source(source_client)
+                    self._fence_event_ingress_ack_source(source_client, source_generation)
                     return
                 if attempt + 1 < _EVENT_INGRESS_ACK_ATTEMPTS:
                     await asyncio.sleep(_EVENT_INGRESS_ACK_BACKOFF * (attempt + 1))
@@ -16859,7 +18491,7 @@ class ProxyFeature(Feature):
             # Telegram's pending completion keeps its getUpdates offset
             # unchanged; retiring this exact source makes it redeliver on a
             # fresh process instead of silently losing the update.
-            self._fence_event_ingress_ack_source(source_client)
+            self._fence_event_ingress_ack_source(source_client, source_generation)
 
         async def scoped_complete() -> None:
             # Capture at publication, not each retry: replacing the agent's
@@ -16947,10 +18579,14 @@ class ProxyFeature(Feature):
                 raise
             return True, None
 
-    def _fence_event_ingress_ack_source(self, source_client: Any) -> None:
+    def _fence_event_ingress_ack_source(
+        self, source_client: Any, source_generation: int | None = None,
+    ) -> None:
         """Terminally remove an ACK source after bounded retries fail."""
 
-        if source_client is not self._client:
+        if (source_client is not self._client
+                or (source_generation is not None
+                    and source_generation != self._child_generation)):
             return
         self._latch_terminal_lifecycle()
         # Establish the shared terminal owner synchronously. It unpublishes and
@@ -17393,12 +19029,15 @@ class ProxyChannelAdapter(ChannelAdapter):
         send_tool: str,
         status_tool: Optional[str] = None,
         config: Any = None,
+        config_token: Any = None,
     ):
         super().__init__(config)
         self._proxy = proxy
         self._channel_type = channel_type
+        self._child_generation = proxy._child_generation
         self._send_tool = send_tool
         self._status_tool = status_tool
+        self._config_token = config_token
         # Registered only after the service reports ready; treat as connected
         # until told otherwise. The send receipt carries the real per-send truth.
         self._connected = True
@@ -17425,7 +19064,8 @@ class ProxyChannelAdapter(ChannelAdapter):
     async def send_message(self, to: str, content: str, **kwargs):
         try:
             result = await self._proxy.call_isolated_tool(
-                self._send_tool, {"to": to, "message": content}
+                self._send_tool, {"to": to, "message": content},
+                selected_adapter=self,
             )
             return _delivery_receipt_from_result(self._channel_type, result)
         finally:

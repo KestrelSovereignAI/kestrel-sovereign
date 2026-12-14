@@ -191,6 +191,8 @@ def _native_boot_task_manager_double(backend):
     manager = AsyncMock()
     manager.register_provider = MagicMock()
     manager.unregister_provider = MagicMock()
+    manager._prepare_provider_refresh = MagicMock(return_value=None)
+    manager._reserve_provider_refresh = MagicMock(return_value=None)
     manager.observability_store.backend = backend
     manager.observability_store.set_privacy_config_provider = MagicMock()
     manager.observability_store.purge_observability_since = AsyncMock(return_value={})

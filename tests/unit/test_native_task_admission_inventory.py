@@ -152,6 +152,19 @@ def test_nonstorage_physical_retirement_admits_inside_its_phase():
 def test_only_facade_stop_callers_select_cleanup_admission():
     package = Path(__file__).resolve().parents[2] / "kestrel_sovereign"
     tree = ast.parse((package / "features/isolated_runtime.py").read_text())
+    attach_handler = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "attach_handler"
+    )
+    assert any(
+        isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "registration"
+                for target in node.targets)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == "registrar"
+        for node in ast.walk(attach_handler)
+    ), "event subscription lost its registrar awaitable"
     seen = {}
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
@@ -159,8 +172,18 @@ def test_only_facade_stop_callers_select_cleanup_admission():
         if node.func.id != "_await_owned_facade_lifecycle_operation":
             continue
         operation = node.args[0]
-        assert isinstance(operation, ast.Call) and isinstance(operation.func, ast.Attribute)
-        method = operation.func.attr
+        if isinstance(operation, ast.Name):
+            # Event subscription creates the awaitable before passing it to
+            # the bounded lifecycle owner. It is still normal Work admission.
+            assert operation.id == "registration"
+            method = "registration"
+        else:
+            assert isinstance(operation, ast.Call)
+            if isinstance(operation.func, ast.Attribute):
+                method = operation.func.attr
+            else:
+                assert isinstance(operation.func, ast.Name)
+                method = operation.func.id
         cleanup = next((keyword.value for keyword in node.keywords if keyword.arg == "cleanup"), None)
         if method == "stop":
             assert isinstance(cleanup, ast.Constant) and cleanup.value is True, (
@@ -168,7 +191,22 @@ def test_only_facade_stop_callers_select_cleanup_admission():
         else:
             assert cleanup is None, f"facade {method} at {node.lineno} bypassed Work"
         seen[method] = seen.get(method, 0) + 1
-    assert seen == {"stop": 4, "_call_exact_external_ingress_lifecycle": 2, "start": 1}
+    assert seen == {
+        "stop": 4,
+        "_call_exact_external_ingress_lifecycle": 2,
+        "start": 2,
+        "list_tools": 2,
+        "registration": 1,
+    }
+    # One bounded inventory owner is shared by constructor-only replacement
+    # and the in-place supervisor restart.
+    shared_inventory_calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "_await_bounded_client_inventory"
+    ]
+    assert len(shared_inventory_calls) == 2
 
 
 def test_retirement_inventory_detects_removed_cleanup_admission_guards():

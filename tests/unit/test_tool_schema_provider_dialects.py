@@ -71,7 +71,7 @@ CASES = list(SCHEMA_CORPUS)
 
 
 class _Service:
-    async def call_isolated_tool(self, name, args):
+    async def call_isolated_tool(self, name, args, *, selected_tool=None):
         return {"success": True}
 
 
