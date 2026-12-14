@@ -2561,7 +2561,7 @@ class OrchestratorEngineMixin:
             execution / dispatch_meta: ``execute_named_tool``'s execution
                 facts, marked audited once the envelope's row is written.
         """
-        feature_name = type(feature).__name__
+        feature_name = feature.name
         dispatch_start = time.time()
         adapter = f"named:{source}:{feature_name}.execute_as_subagent"
         from kestrel_sovereign.agent.tool_allowlist import registry_generation
@@ -3419,7 +3419,7 @@ class OrchestratorEngineMixin:
         completion writes here, is written under it too (#3778).
         """
         tool_name = tool_call.name
-        hook_feature_name = type(feature).__name__
+        hook_feature_name = feature.name
         from kestrel_sovereign.agent.tool_allowlist import registry_generation
         from kestrel_sovereign.agent.tool_registry import _ToolExecution
 
@@ -3644,13 +3644,9 @@ class OrchestratorEngineMixin:
             if not isinstance(store, PermissionStore):
                 return set()
 
-            # Get the actual feature instance to enumerate its tools
-            feature = None
-            for f in self.features.values():
-                if type(f).__name__ == feature_name:
-                    feature = f
-                    break
-
+            # The registry and permission store share the feature name,
+            # including when multiple features have the ProxyFeature class.
+            feature = self.features.get(feature_name)
             if not feature or not callable(getattr(feature, "get_tools", None)):
                 return set()
 

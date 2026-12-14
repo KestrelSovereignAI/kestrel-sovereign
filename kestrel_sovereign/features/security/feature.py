@@ -588,6 +588,17 @@ class SecurityFeature(Feature):
         # not consume even a currently familiar value unless the *complete*
         # declaration and enforcement vocabularies still agree.
         assert_sdk_permission_level_parity()
+        from kestrel_sovereign.features.isolated_runtime import ProxyFeature
+
+        if isinstance(feature, ProxyFeature):
+            owners_by_tool: Dict[str, set[str]] = {}
+            for candidate in self.agent.features.values():
+                if not isinstance(candidate, ProxyFeature):
+                    continue
+                tool_names = (candidate.tool_name, *(tool.name for tool in candidate.get_tools()))
+                for name in tool_names:
+                    owners_by_tool.setdefault(name, set()).add(candidate.name)
+            await self.permission_store.reconcile_isolated_proxy_permissions(owners_by_tool)
         if is_demo_server is None:
             is_demo_server = os.environ.get(
                 "KESTREL_DEMO_SERVER", ""

@@ -78,6 +78,49 @@ async def test_get_permission_finds_pascalcase_when_queried_pascal(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_isolated_permission_reconciliation_moves_attributable_rows(tmp_path):
+    store = PermissionStore(str(tmp_path / "perms.db"))
+    await store.initialize()
+    await store.set_permission("ProxyFeature", "record", PermissionLevel.AUTO)
+    await store.set_permission("proxy_feature", "read", PermissionLevel.DENY)
+    await store.set_permission("ProbeFeature", "read", PermissionLevel.ALLOW)
+    await store.set_permission("ProxyFeature", "confirm", PermissionLevel.AUTO)
+    await store.set_permission("ProbeFeature", "confirm", PermissionLevel.ASK)
+    owners = {tool: {"ProbeFeature"} for tool in ("record", "read", "confirm")}
+    await store.reconcile_isolated_proxy_permissions(owners)
+
+    assert await store.get_permission("ProbeFeature", "record") is PermissionLevel.AUTO
+    assert await store.get_permission("ProbeFeature", "read") is PermissionLevel.DENY
+    assert await store.get_permission("ProbeFeature", "confirm") is PermissionLevel.ASK
+    assert await store.get_permission("ProxyFeature", "record") is PermissionLevel.ASK
+
+    # A new Console choice must not be overwritten by a replay of an old row.
+    await store.set_permission("ProbeFeature", "read", PermissionLevel.ASK)
+    await store.reconcile_isolated_proxy_permissions(owners)
+    assert await store.get_permission("ProbeFeature", "read") is PermissionLevel.ASK
+
+
+@pytest.mark.asyncio
+async def test_isolated_permission_reconciliation_refuses_ambiguous_grant(tmp_path):
+    store = PermissionStore(str(tmp_path / "perms.db"))
+    await store.initialize()
+    await store.set_permission("ProxyFeature", "record", PermissionLevel.AUTO)
+    # The former owner need not be loaded this boot.
+    await store.set_permission("EarlierFeature", "record", PermissionLevel.ASK)
+    await store.set_permission("ProxyFeature", "read", PermissionLevel.DENY)
+    await store.reconcile_isolated_proxy_permissions({
+        "record": {"ProbeFeature"},
+        "read": {"ProbeFeature", "OtherFeature"},
+    })
+
+    assert await store.get_permission("ProbeFeature", "record") is PermissionLevel.ASK
+    assert await store.get_permission("EarlierFeature", "record") is PermissionLevel.ASK
+    assert await store.get_permission("ProxyFeature", "record") is PermissionLevel.AUTO
+    assert await store.get_permission("ProbeFeature", "read") is PermissionLevel.DENY
+    assert await store.get_permission("OtherFeature", "read") is PermissionLevel.DENY
+
+
+@pytest.mark.asyncio
 async def test_get_permission_finds_pascalcase_when_queried_snake(tmp_path):
     """Legacy snake-cased callers reading a PascalCase row still get ALLOW.
 

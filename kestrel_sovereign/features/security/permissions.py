@@ -786,6 +786,96 @@ class PermissionStore:
             )
         return upserts
 
+    async def reconcile_isolated_proxy_permissions(
+        self, owners_by_tool: Dict[str, set[str]],
+    ) -> None:
+        """Move attributable permissions out of the retired shared proxy name.
+
+        The old rows identify a tool, with no record of its owning feature.
+        A permissive row can be moved only when the loaded tools and the
+        registered permission history agree on its owner. Hard restrictions
+        still apply to matching isolated owners when the old row is ambiguous.
+        Keep ambiguous rows for operator reconciliation.
+        """
+        if not owners_by_tool:
+            return
+
+        legacy_names = ("ProxyFeature", "proxy_feature")
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cursor = await db.execute(
+                "SELECT tool_name, level FROM security_permissions "
+                "WHERE feature_name IN (?, ?)",
+                legacy_names,
+            )
+            legacy_by_tool: Dict[str, List[PermissionLevel]] = {}
+            for tool, raw_level in await cursor.fetchall():
+                if tool in owners_by_tool:
+                    legacy_by_tool.setdefault(tool, []).append(PermissionLevel(raw_level))
+
+            for tool, legacy_levels in legacy_by_tool.items():
+                owners = owners_by_tool[tool]
+                cursor = await db.execute(
+                    "SELECT feature_name, level FROM security_permissions "
+                    "WHERE tool_name = ? AND feature_name NOT IN (?, ?)",
+                    (tool, *legacy_names),
+                )
+                registered = await cursor.fetchall()
+                variants = {
+                    owner: self.feature_name_variants(owner) for owner in owners
+                }
+                unambiguous = len(owners) == 1 and all(
+                    any(name in names for names in variants.values())
+                    for name, _ in registered
+                )
+                legacy_level = _most_permissive(legacy_levels)
+                if not unambiguous and legacy_level not in (
+                    PermissionLevel.DENY, PermissionLevel.ALWAYS_ASK,
+                ):
+                    logger.warning(
+                        "Legacy isolated permission for %s has no unique owner; "
+                        "operator reconciliation is required.",
+                        tool,
+                    )
+                    continue
+
+                for owner, names in variants.items():
+                    current = [
+                        PermissionLevel(level) for name, level in registered
+                        if name in names
+                    ]
+                    if current:
+                        # A Console row may be an explicit operator decision.
+                        # Preserve it unless the old row adds a hard restriction.
+                        canonical_level = _most_permissive(current)
+                        level = compose_restrictive_permission(
+                            canonical_level, legacy_level,
+                        )
+                        if level == canonical_level:
+                            continue
+                    else:
+                        level = legacy_level
+                    await db.execute(
+                        "INSERT INTO security_permissions "
+                        "(feature_name, tool_name, level, reason) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(feature_name, tool_name) DO UPDATE SET "
+                        "level = excluded.level, updated_at = CURRENT_TIMESTAMP",
+                        (owner, tool, level.value, "Migrated isolated tool permission"),
+                    )
+                if unambiguous:
+                    await db.execute(
+                        "DELETE FROM security_permissions "
+                        "WHERE feature_name IN (?, ?) AND tool_name = ?",
+                        (*legacy_names, tool),
+                    )
+                else:
+                    logger.warning(
+                        "Retaining legacy isolated restriction for %s until its "
+                        "owner is resolved.",
+                        tool,
+                    )
+            await db.commit()
+
     async def get_permission(
         self,
         feature_name: str,
