@@ -108,6 +108,12 @@ async def test_relaxing_a_legacy_alias_does_not_replay_other_alias_restrictions(
     await store.initialize()
     await store.register_tool("ProxyFeature", "read", PermissionLevel.DENY)
     await store.register_tool("proxy_feature", "read", PermissionLevel.ALWAYS_ASK)
+    async with aiosqlite.connect(store.db_path) as db:
+        await db.execute(
+            "UPDATE security_permissions SET updated_at = NULL WHERE feature_name = ? AND tool_name = ?",
+            ("proxy_feature", "read"),
+        )
+        await db.commit()
     await store.reconcile_isolated_proxy_permissions("ProbeFeature", {"read"})
     assert await store.get_permission("ProbeFeature", "read") is PermissionLevel.DENY
     await store.set_permission("ProbeFeature", "read", PermissionLevel.AUTO)

@@ -224,8 +224,12 @@ class RetiredPermissionGroupError(ValueError):
     """Raised when a write targets the retired shared proxy group."""
 
 
-def _require_editable_permission_group(feature_name: str) -> None:
-    if feature_name in _LEGACY_PROXY_PERMISSION_GROUPS:
+def _is_retired_permission_group(variants: set[str]) -> bool:
+    return not variants.isdisjoint(_LEGACY_PROXY_PERMISSION_GROUPS)
+
+
+def _require_editable_permission_group(variants: set[str]) -> None:
+    if _is_retired_permission_group(variants):
         raise RetiredPermissionGroupError(
             "Legacy proxy permissions are read-only. Edit the named feature's permission group."
         )
@@ -319,7 +323,7 @@ class FeaturePermissions:
 
     @property
     def read_only(self) -> bool:
-        return self.feature_name in _LEGACY_PROXY_PERMISSION_GROUPS
+        return _is_retired_permission_group(_name_variants(self.feature_name))
 
     @property
     def rollup_state(self) -> str:
@@ -625,7 +629,7 @@ class PermissionStore:
                     tool_name TEXT NOT NULL,
                     legacy_feature_name TEXT NOT NULL,
                     legacy_level TEXT NOT NULL,
-                    legacy_updated_at TEXT NOT NULL,
+                    legacy_updated_at TEXT,
                     PRIMARY KEY (feature_name, tool_name, legacy_feature_name)
                 )
             """)
@@ -835,7 +839,7 @@ class PermissionStore:
                 "ON applied.feature_name = ? AND applied.tool_name = legacy.tool_name "
                 "AND applied.legacy_feature_name = legacy.feature_name "
                 "AND applied.legacy_level = legacy.level "
-                "AND applied.legacy_updated_at = legacy.updated_at "
+                "AND applied.legacy_updated_at IS legacy.updated_at "
                 "WHERE applied.feature_name IS NULL "
                 "AND legacy.feature_name IN (?, ?) AND legacy.level IN (?, ?)",
                 (feature_name, *_LEGACY_PROXY_PERMISSION_GROUPS,
@@ -1029,7 +1033,8 @@ class PermissionStore:
             operator_edit: Replace the prior policy for all aliases and
                 supersede old shared proxy rules in the same transaction.
         """
-        _require_editable_permission_group(feature_name)
+        variants = self.feature_name_variants(feature_name)
+        _require_editable_permission_group(variants)
         key = f"{feature_name}.{tool_name}"
 
         if scope == "session":
@@ -1037,7 +1042,7 @@ class PermissionStore:
             logger.info(f"Set session permission: {key} = {level.value}")
 
         elif scope == "always":
-            variants = sorted(self.feature_name_variants(feature_name)) if operator_edit else []
+            aliases = sorted(variants) if operator_edit else []
             async with aiosqlite.connect(self.db_path) as db:
                 await db.execute("""
                     INSERT INTO security_permissions
@@ -1048,18 +1053,18 @@ class PermissionStore:
                                   reason = excluded.reason,
                                   updated_at = CURRENT_TIMESTAMP
                 """, (feature_name, tool_name, level.value, reason))
-                if variants:
-                    placeholders = ",".join("?" for _ in variants)
+                if aliases:
+                    placeholders = ",".join("?" for _ in aliases)
                     await db.execute(
                         f"UPDATE security_permissions SET level = ?, reason = ?, "
                         f"updated_at = CURRENT_TIMESTAMP WHERE feature_name IN ({placeholders}) "
                         "AND tool_name = ?",
-                        (level.value, reason, *variants, tool_name),
+                        (level.value, reason, *aliases, tool_name),
                     )
-                    await self._record_legacy_proxy_revisions(db, variants, tool_name)
+                    await self._record_legacy_proxy_revisions(db, aliases, tool_name)
                 await db.commit()
 
-            for name in variants:
+            for name in aliases:
                 self._session_overrides.pop(f"{name}.{tool_name}", None)
             logger.info(f"Set persistent permission: {key} = {level.value}")
 
@@ -1089,8 +1094,8 @@ class PermissionStore:
         # Resolve the target group with the SAME casing/alias resolution the
         # read path uses, so an alias spelling (``task_feature``) matches the
         # canonical tree group (``TaskFeature``) instead of finding nothing.
-        _require_editable_permission_group(feature_name)
         variants = self.feature_name_variants(feature_name)
+        _require_editable_permission_group(variants)
         tree = await self.get_permission_tree()
         feature = next((f for f in tree if f.feature_name in variants), None)
 

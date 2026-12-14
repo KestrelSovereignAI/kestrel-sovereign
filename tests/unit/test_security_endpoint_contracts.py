@@ -141,8 +141,10 @@ def test_retired_proxy_permissions_are_read_only_over_http(tmp_path):
                 assert groups["ProbeFeature"]["read_only"] is False
                 for path, target in (
                     ("/api/security/permissions", {"feature": "ProxyFeature", "tool": "record"}),
+                    ("/api/security/permissions", {"feature": "Proxy_Feature", "tool": "record"}),
+                    ("/api/security/permissions", {"feature": "proxyFeature", "tool": "record"}),
                     ("/api/security/permissions", {"feature": "proxy_feature"}),
-                    ("/api/security/permissions/feature", {"feature": "ProxyFeature"}),
+                    ("/api/security/permissions/feature", {"feature": "Proxy_Feature"}),
                 ):
                     refused = client.post(
                         path, headers=_api_headers(), json={**target, "level": "auto"},
