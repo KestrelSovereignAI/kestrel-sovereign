@@ -89,6 +89,7 @@ class AuthenticatedChannel(asyncio.Protocol):
         self._mailbox: bytes | None = None
         self._awaiting_credit = False
         self._paused = False
+        self._write_pressure_generation = 0
         self._sending = False
         self._receiving = False
         self._operating = False
@@ -142,10 +143,14 @@ class AuthenticatedChannel(asyncio.Protocol):
         return False
 
     def pause_writing(self) -> None:
-        self._paused = True
+        if not self._paused:
+            self._paused = True
+            self._write_pressure_generation += 1
 
     def resume_writing(self) -> None:
-        self._paused = False
+        if self._paused:
+            self._paused = False
+            self._write_pressure_generation += 1
         self._changed.set()
 
     def _retire(self, reason: str, *, abort: bool = True) -> None:
@@ -296,13 +301,20 @@ class AuthenticatedChannel(asyncio.Protocol):
                     await self._changed.wait()
                 self.require_live()
                 if before_write is not None:
+                    pressure = self._write_pressure_generation
                     try:
                         await before_write()
                     except BaseException:
                         self.withdraw()
                         raise
                     self.require_live()
-                    if self._paused or self._awaiting_credit:
+                    # Even a complete pause/resume pulse during that await
+                    # invalidates the earlier check, though currently writable.
+                    if (
+                        self._paused
+                        or self._awaiting_credit
+                        or self._write_pressure_generation != pressure
+                    ):
                         continue
                 # No scheduling boundary between the final check and
                 # synchronous handoff to the original TLS transport.
