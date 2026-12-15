@@ -5,10 +5,9 @@ python-dotenv).  Skipped in CI unless the key is present; useful
 locally to confirm the cache hints are actually landing and the server
 reports cache_read_input_tokens on turn 2.
 
-The test intentionally uses a system prompt large enough (~1200+
-tokens) to exceed Anthropic's 1024-token minimum cache size for Opus
-and Sonnet.  If the model under test is a Haiku variant, the cache
-won't kick in below 2048 tokens — use a different model for this test.
+The cache-hit tests use a long system prompt that exceeds the cache minimum
+for Sonnet 5.5 and Opus 4.8. If overriding the benchmark model, use one with
+a cache minimum below the prompt length.
 """
 
 from __future__ import annotations
@@ -18,7 +17,15 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
+import anthropic
 import pytest
+from kestrel_sdk.llm import RequestOptions
+
+from kestrel_sovereign.llm.anthropic_adapter import AnthropicAdapter
+from scripts.bench_prompt_cache_providers import (
+    anthropic_bench_options,
+    resolve_anthropic_bench_model,
+)
 
 # Auto-load .env so running this file directly picks up ANTHROPIC_API_KEY.
 try:
@@ -28,10 +35,6 @@ try:
         _load_dotenv(_env, override=False)
 except ImportError:
     pass
-
-import anthropic  # noqa: E402
-from kestrel_sovereign.llm.anthropic_adapter import AnthropicAdapter  # noqa: E402
-
 
 PADDING = "\n".join(
     f"- Reminder {i}: be helpful and consistent across turns."
@@ -46,16 +49,17 @@ LARGE_SYSTEM_PROMPT = (
 )
 
 
-def _api_key() -> str | None:
-    return os.environ.get("ANTHROPIC_API_KEY")
+def _require_api_key() -> str:
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if not key:
+        pytest.skip("ANTHROPIC_API_KEY not set — skipping real-network test")
+    return key
 
 
-def _default_model() -> str:
-    # Pin to Sonnet (1024-token floor) so the LARGE_SYSTEM_PROMPT exceeds
-    # the minimum.  Caller can override via env.
-    return os.environ.get(
-        "ANTHROPIC_BENCH_MODEL", "claude-sonnet-4-5-20250929"
-    )
+def _cache_bench_request() -> tuple[str, str, RequestOptions]:
+    key = _require_api_key()
+    model = resolve_anthropic_bench_model()
+    return key, model, RequestOptions(raw=anthropic_bench_options(model))
 
 
 def _inline_system_model() -> str:
@@ -92,13 +96,9 @@ async def test_anthropic_cache_read_on_turn_two_real_api():
     The invariant we care about is "the same prefix hits cache across
     turns", and that's covered by the T2 read assertion.
     """
-    key = _api_key()
-    if not key:
-        pytest.skip("ANTHROPIC_API_KEY not set — skipping real-network test")
-
+    key, model, options = _cache_bench_request()
     client = anthropic.AsyncAnthropic(api_key=key)
     adapter = AnthropicAdapter()
-    model = _default_model()
 
     # Turn 1: first message in the conversation.
     messages_t1 = [
@@ -110,6 +110,7 @@ async def test_anthropic_cache_read_on_turn_two_real_api():
         model=model,
         messages=messages_t1,
         max_tokens=16,
+        request_options=options,
     )
     raw_t1 = resp_t1.raw
     usage_t1 = getattr(raw_t1, "usage", None)
@@ -129,6 +130,7 @@ async def test_anthropic_cache_read_on_turn_two_real_api():
         model=model,
         messages=messages_t2,
         max_tokens=16,
+        request_options=options,
     )
     raw_t2 = resp_t2.raw
     usage_t2 = getattr(raw_t2, "usage", None)
@@ -199,13 +201,9 @@ async def test_anthropic_cache_compounds_across_three_turns_with_two_history_mar
     bytes at [-4] of T3 don't match [-2] of T2. Investigate prefix
     stability before adding more markers.
     """
-    key = _api_key()
-    if not key:
-        pytest.skip("ANTHROPIC_API_KEY not set — skipping real-network test")
-
+    key, model, options = _cache_bench_request()
     client = anthropic.AsyncAnthropic(api_key=key)
     adapter = AnthropicAdapter()
-    model = _default_model()
 
     base = [
         {"role": "system", "content": LARGE_SYSTEM_PROMPT},
@@ -213,6 +211,7 @@ async def test_anthropic_cache_compounds_across_three_turns_with_two_history_mar
     ]
     resp_t1 = await adapter.get_response(
         client=client, model=model, messages=base, max_tokens=16,
+        request_options=options,
     )
 
     messages_t2 = base + [
@@ -221,6 +220,7 @@ async def test_anthropic_cache_compounds_across_three_turns_with_two_history_mar
     ]
     resp_t2 = await adapter.get_response(
         client=client, model=model, messages=messages_t2, max_tokens=16,
+        request_options=options,
     )
     usage_t2 = getattr(resp_t2.raw, "usage", None)
     cache_read_t2 = getattr(usage_t2, "cache_read_input_tokens", 0) or 0
@@ -231,6 +231,7 @@ async def test_anthropic_cache_compounds_across_three_turns_with_two_history_mar
     ]
     resp_t3 = await adapter.get_response(
         client=client, model=model, messages=messages_t3, max_tokens=16,
+        request_options=options,
     )
     usage_t3 = getattr(resp_t3.raw, "usage", None)
     cache_read_t3 = getattr(usage_t3, "cache_read_input_tokens", 0) or 0
@@ -276,27 +277,24 @@ async def test_anthropic_cache_compounds_across_three_turns_with_two_history_mar
 
 @pytest.mark.asyncio
 async def test_anthropic_tiny_prompt_silent_no_op_under_threshold():
-    """A sub-threshold prompt (< 1024 tokens total) should still succeed —
+    """A prompt below the model's cache minimum should still succeed —
     Anthropic silently no-ops the cache_control markers rather than
     erroring.  The response reports zero cache_read and zero
     cache_creation.  Confirms the adapter doesn't break on short prompts.
     """
-    key = _api_key()
-    if not key:
-        pytest.skip("ANTHROPIC_API_KEY not set — skipping real-network test")
-
+    key, model, options = _cache_bench_request()
     client = anthropic.AsyncAnthropic(api_key=key)
     adapter = AnthropicAdapter()
-    model = _default_model()
 
-    # Intentionally tiny — well below 1024 tokens.
+    # Intentionally tiny so it stays below the model's cache minimum.
     messages = [
         {"role": "system", "content": "Be brief."},
         {"role": "user", "content": "Reply 'ok' only."},
     ]
 
     resp = await adapter.get_response(
-        client=client, model=model, messages=messages, max_tokens=8
+        client=client, model=model, messages=messages, max_tokens=8,
+        request_options=options,
     )
     try:
         close = getattr(client, "close", None)
@@ -336,11 +334,7 @@ async def test_anthropic_mid_conversation_system_message_real_api():
         system turn is not marked on turn 2, becomes part of a marked
         stable prefix on turn 3, then is read from cache on turn 4.
     """
-    key = _api_key()
-    if not key:
-        pytest.skip("ANTHROPIC_API_KEY not set — skipping real-network test")
-
-    client = anthropic.AsyncAnthropic(api_key=key)
+    client = anthropic.AsyncAnthropic(api_key=_require_api_key())
     adapter = AnthropicAdapter()
     model = _inline_system_model()
     if not adapter._model_supports_inline_system(model):

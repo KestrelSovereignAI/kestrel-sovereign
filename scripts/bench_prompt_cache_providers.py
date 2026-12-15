@@ -13,16 +13,16 @@ Providers probed:
     * llama.cpp         — local OpenAI-compatible, default :8001
     * ollama            — local OpenAI-compatible, default :11434/v1
     * openai            — cloud (needs OPENAI_API_KEY)
-    * anthropic         — cloud (needs ANTHROPIC_API_KEY)
+    * anthropic         — cloud (needs ANTHROPIC_API_KEY, with an optional
+                          ANTHROPIC_BENCH_MODEL override)
     * openrouter        — cloud (needs OPENROUTER_API_KEY)
 
 Cache signals surfaced (per provider, as they report):
     * llama.cpp   — no cache field in response; relies on TTFT drop
     * ollama      — prompt_eval_count drops on cache hits (if reported)
     * openai      — usage.prompt_tokens_details.cached_tokens
-    * anthropic   — usage.cache_read_input_tokens /
-                    cache_creation_input_tokens  (will be zero until #705
-                    adds cache_control markers)
+    * anthropic   — usage.cache_read_input_tokens / cache_creation_input_tokens
+                    (this probe omits cache markers to measure a baseline)
     * openrouter  — varies by underlying model
 
 Usage:
@@ -30,10 +30,9 @@ Usage:
     uv run python scripts/bench_prompt_cache_providers.py --only openai,anthropic
     uv run python scripts/bench_prompt_cache_providers.py --turns 5
 
-Exit code: non-zero if ANY probed provider shows no meaningful cache signal
-            on turns 2+ (treating "no TTFT reduction and no cache tokens"
-            as a failure).  Skipped providers (no key / unreachable) do
-            not count.
+Exit code: nonzero if any provider request fails or a probe that requires a
+            cache signal has neither a TTFT reduction nor cache tokens on
+            turns 2+. Skipped providers do not count.
 """
 
 from __future__ import annotations
@@ -46,20 +45,28 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 import httpx
 
-# Load API keys from a local .env (symlink or real file) in the repo root
-# so the bench can be run directly without exporting keys manually.  Silent
-# no-op if the file is absent — cloud providers then get marked "skipped".
-try:
-    from dotenv import load_dotenv as _load_dotenv
-    _env_path = Path(__file__).resolve().parent.parent / ".env"
-    if _env_path.exists():
-        _load_dotenv(_env_path, override=False)
-except ImportError:
-    pass
+_DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5-5"
+
+
+def resolve_anthropic_bench_model() -> str:
+    model = os.environ.get("ANTHROPIC_BENCH_MODEL", _DEFAULT_ANTHROPIC_MODEL).strip()
+    if not model:
+        raise ValueError("ANTHROPIC_BENCH_MODEL must be a non-empty Anthropic model ID")
+    return model
+
+
+def anthropic_bench_options(model: str) -> dict[str, Any]:
+    """Keep up-front thinking out of the default benchmark's short token budget."""
+    if model == _DEFAULT_ANTHROPIC_MODEL:
+        return {
+            "thinking": {"type": "between_tools"},
+            "output_config": {"effort": "low"},
+        }
+    return {}
 
 
 STABLE_SYSTEM = (
@@ -132,13 +139,16 @@ def _wrap(q: str) -> str:
 
 
 async def _probe_openai_compatible(
-    *, name: str, base_url: str, api_key: Optional[str], model: str, turns: int
+    *, name: str, base_url: str, model: str, turns: int, api_key_env: str | None = None
 ) -> ProviderResult:
     """Run the turn-sweep against any OpenAI-compatible endpoint and parse
     usage fields the OpenAI schema provides.
     """
     headers = {}
-    if api_key:
+    if api_key_env is not None:
+        api_key = os.environ.get(api_key_env)
+        if not api_key:
+            return ProviderResult(name=name, status="skipped", reason=f"no {api_key_env}")
         headers["Authorization"] = f"Bearer {api_key}"
 
     async with httpx.AsyncClient(headers=headers, timeout=300.0) as client:
@@ -213,19 +223,19 @@ async def _probe_openai_compatible(
         return ProviderResult(name=name, status="ok", turns=results)
 
 
-async def _probe_anthropic(
-    *, api_key: Optional[str], model: str, turns: int
-) -> ProviderResult:
+async def _probe_anthropic(*, api_key: Optional[str], turns: int) -> ProviderResult:
     if not api_key:
         return ProviderResult(
             name="anthropic", status="skipped", reason="no ANTHROPIC_API_KEY"
         )
+    model = resolve_anthropic_bench_model()
     headers = {
         "x-api-key": api_key,
         "anthropic-version": "2023-06-01",
         "content-type": "application/json",
     }
     base_url = "https://api.anthropic.com/v1"
+    options = anthropic_bench_options(model)
     async with httpx.AsyncClient(headers=headers, timeout=300.0) as client:
         history: list = []
         results: List[TurnResult] = []
@@ -246,7 +256,7 @@ async def _probe_anthropic(
                 "system": STABLE_SYSTEM,
                 "messages": messages,
                 "max_tokens": 32,
-                "temperature": 0.0,
+                **options,
             }
             start = time.perf_counter()
             try:
@@ -272,10 +282,7 @@ async def _probe_anthropic(
                     cache_creation_tokens=usage.get(
                         "cache_creation_input_tokens"
                     ),
-                    notes=(
-                        "no cache_control markers in request — expect zero "
-                        "cache_read until #705 lands"
-                    ),
+                    notes="uncached baseline without cache_control markers",
                 )
             )
 
@@ -303,7 +310,6 @@ async def _probe_all(turns: int, only: Optional[List[str]]) -> List[ProviderResu
             _probe_openai_compatible(
                 name="llama_cpp",
                 base_url="http://localhost:8001/v1",
-                api_key=None,
                 model="auto",
                 turns=turns,
             )
@@ -316,7 +322,6 @@ async def _probe_all(turns: int, only: Optional[List[str]]) -> List[ProviderResu
             _probe_openai_compatible(
                 name="ollama",
                 base_url="http://localhost:11434/v1",
-                api_key=None,
                 model=ollama_model,
                 turns=turns,
             )
@@ -326,7 +331,7 @@ async def _probe_all(turns: int, only: Optional[List[str]]) -> List[ProviderResu
             _probe_openai_compatible(
                 name="openai",
                 base_url="https://api.openai.com/v1",
-                api_key=os.environ.get("OPENAI_API_KEY"),
+                api_key_env="OPENAI_API_KEY",
                 model="gpt-4o-mini",
                 turns=turns,
             )
@@ -336,7 +341,7 @@ async def _probe_all(turns: int, only: Optional[List[str]]) -> List[ProviderResu
             _probe_openai_compatible(
                 name="openrouter",
                 base_url="https://openrouter.ai/api/v1",
-                api_key=os.environ.get("OPENROUTER_API_KEY"),
+                api_key_env="OPENROUTER_API_KEY",
                 model="openai/gpt-4o-mini",
                 turns=turns,
             )
@@ -345,7 +350,6 @@ async def _probe_all(turns: int, only: Optional[List[str]]) -> List[ProviderResu
         probes.append(
             _probe_anthropic(
                 api_key=os.environ.get("ANTHROPIC_API_KEY"),
-                model="claude-sonnet-4-5-20250929",
                 turns=turns,
             )
         )
@@ -362,6 +366,7 @@ def _print_report(results: List[ProviderResult]) -> int:
         if r.status != "ok":
             print(f"{r.name:<12}  {r.status:<10}  {'—':>7}  {'—':>9}  "
                   f"{'—':>6}  {'—':>11}  {r.reason}")
+            any_failure = any_failure or r.status == "error"
             continue
         if len(r.turns) < 2:
             print(f"{r.name:<12}  {r.status:<10}  {'—':>7}  {'—':>9}  "
@@ -379,7 +384,7 @@ def _print_report(results: List[ProviderResult]) -> int:
 
         # Per-provider cache-hit expectation:
         # - llama.cpp / ollama / openai: expect speedup OR cached > 0
-        # - anthropic (pre-#705): expect NO cache (any is a bug)
+        # - anthropic: uncached baseline
         # - openrouter: varies, be lenient
         if r.name == "anthropic":
             # Without cache_control markers, we expect zero reads. Zero
@@ -405,6 +410,15 @@ async def _main() -> int:
     )
     args = p.parse_args()
     only = args.only.split(",") if args.only else None
+
+    # Keep credential loading on the CLI path so other callers can import
+    # the benchmark model settings without loading local credentials.
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
+    except ImportError:
+        pass
 
     print(f"Running {args.turns}-turn sweep" + (f" (subset: {only})" if only else ""))
     results = await _probe_all(turns=args.turns, only=only)
