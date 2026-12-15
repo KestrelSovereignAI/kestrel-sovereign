@@ -1,16 +1,22 @@
 """A Sovereign recovery command ratifies the exact live doctrine bundle."""
 
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 import asyncio
+import errno
 import json
+import os
 from pathlib import Path
+import re
 import sqlite3
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
+from kestrel_sovereign.agent import doctrine_bundle
 from kestrel_sovereign.agent.doctrine_bundle import (
     DoctrineBundleError,
     DoctrineBundleDriftError,
@@ -226,17 +232,22 @@ async def test_reanchor_refuses_doctrine_that_cannot_enter_prompts(
             agent, project_root=root, bootstrap_files=OrderedDict(),
         )
         target = root / "AGENTS.md"
+        refused = set()
         if bad_input == "invalid-utf8":
             target.write_bytes(b"\xff\xfeA\x00")
         else:
-            original_open = Path.open
+            # The receipt reader opens with Path.open; ratification opens
+            # without blocking through os.open. Refuse the target to both.
+            def refusing(opener, original):
+                def refuse_target(path, *args, **kwargs):
+                    if path == target:
+                        refused.add(opener)
+                        raise PermissionError("access denied")
+                    return original(path, *args, **kwargs)
+                return refuse_target
 
-            def refuse_target(path, *args, **kwargs):
-                if path == target:
-                    raise PermissionError("access denied")
-                return original_open(path, *args, **kwargs)
-
-            monkeypatch.setattr(Path, "open", refuse_target)
+            monkeypatch.setattr(Path, "open", refusing("Path.open", Path.open))
+            monkeypatch.setattr(os, "open", refusing("os.open", os.open))
 
         permissive = compute_doctrine_bundle_hash(
             anchored_files=resolve_anchored_paths(project_root=root),
@@ -257,6 +268,7 @@ async def test_reanchor_refuses_doctrine_that_cannot_enter_prompts(
                 expected_hash=permissive.hash,
                 authorization="test",
             )
+        assert refused == ({"Path.open", "os.open"} if bad_input == "unreadable" else set())
         assert (await storage.get_node(DID)).properties["doctrine_bundle_hash"] == before.hash
 
 
@@ -3591,6 +3603,455 @@ async def test_reanchor_reports_newer_receipt_written_during_final_bootstrap_che
             assert "stored receipt or source paths changed" in result
             assert "Doctrine bundle re-anchored" not in result
             assert (await first.get_node(DID)).properties["doctrine_bundle_hash"] == newer_hash
+
+
+@contextmanager
+def _require_prompt_fifo_refusal(path):
+    """Release a regressed blocking FIFO read so the test can fail and clean up."""
+    finished = Event()
+    deadline_elapsed = Event()
+
+    def release_blocked_reader():
+        if finished.wait(5):
+            return
+        deadline_elapsed.set()
+        while not finished.is_set():
+            try:
+                writer = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ENXIO):
+                    raise
+            else:
+                os.close(writer)
+            finished.wait(0.05)
+
+    watchdog = Thread(target=release_blocked_reader)
+    watchdog.start()
+    try:
+        yield
+    finally:
+        finished.set()
+        watchdog.join()
+    assert not deadline_elapsed.is_set(), "Ratification waited for a writer to open a FIFO"
+
+
+_POSIX_FIFO = pytest.mark.skipif(
+    not hasattr(os, "mkfifo"), reason="named pipes are POSIX-only",
+)
+
+
+async def _ratify_while_write_lock_is_held(
+    storage, monkeypatch, agent_id, command, agent, change,
+):
+    """Run ``command`` while another writer holds the receipt-write lock.
+
+    Once ratification waits for that lock, ``change`` runs with an ExitStack
+    that stays open until ratification finishes, and the lock is released.
+    Returns the command result and the identity a second writer then reads
+    under the same lock, which also proves ratification released it.
+    """
+    waiting = asyncio.Event()
+    async with AsyncExitStack() as peers:
+        if storage.backend_type == "sqlite":
+            holder = await peers.enter_async_context(
+                AsyncStorage(storage.db_path, agent_id=agent_id)
+            )
+            transaction = storage.transaction
+
+            @asynccontextmanager
+            async def observe_writer_slot(*, immediate=False):
+                waiting.set()
+                async with transaction(immediate=immediate):
+                    yield
+
+            monkeypatch.setattr(storage, "transaction", observe_writer_slot)
+        else:
+            # PostgreSQL uses a separate transaction connection per task.
+            holder = storage
+            lock_nodes = storage.lock_nodes_for_update
+
+            async def observe_graph_lock(node_ids):
+                if asyncio.current_task() is ratification:
+                    waiting.set()
+                return await lock_nodes(node_ids)
+
+            monkeypatch.setattr(storage, "lock_nodes_for_update", observe_graph_lock)
+
+        ratification = None
+        with ExitStack() as watch:
+            async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+                async with holder.transaction(immediate=True):
+                    await holder.lock_nodes_for_update([agent_id])
+                    ratification = tasks.create_task(CommandHandler(agent).handle(
+                        command, caller=CallerContext.sovereign(),
+                    ))
+                    await waiting.wait()
+                    change(watch)
+
+        async with asyncio.timeout(5), holder.transaction(immediate=True):
+            assert await holder.lock_nodes_for_update([agent_id]) == [agent_id]
+            properties = (await holder.get_node(agent_id)).properties
+    return ratification.result(), properties
+
+
+@pytest.mark.asyncio
+@pytest.mark.dual_backend
+@pytest.mark.parametrize("change", [
+    "content", "target", "appeared",
+    pytest.param("fifo", marks=_POSIX_FIFO),
+    pytest.param("fifo-extra", marks=_POSIX_FIFO),
+])
+async def test_reanchor_refuses_checkout_change_while_waiting_for_write_lock(
+    tmp_path, monkeypatch, db_backend, change,
+):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    guidance = root / "AGENTS.md"
+    extra = root / "EXTRA.md"
+    later = root / "LATER.md"
+    first = root / "first.md"
+    second = root / "second.md"
+    first.write_text("Same guidance\n", encoding="utf-8")
+    second.write_bytes(first.read_bytes())
+    extra.symlink_to(first)
+    # LATER.md is a configured extra that is absent when it is selected.
+    extras = [extra.name, later.name]
+
+    agent_id = f"{DID}:{uuid4().hex}"
+    async with AsyncStorage(backend=db_backend, agent_id=agent_id) as storage:
+        await storage.add_node(GraphNode(
+            node_id=agent_id, node_type="agent", label="Anchored agent",
+            properties={"doctrine_anchored_paths": extras},
+        ))
+        bootstrap = OrderedDict()
+        agent = _agent(storage, root, bootstrap)
+        agent.agent_id = agent_id
+        await anchor_doctrine_bundle(agent, project_root=root, bootstrap_files=bootstrap)
+        before = (await storage.get_node(agent_id)).properties
+        guidance.write_text("Confirmed guidance\n", encoding="utf-8")
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root, extra_paths=extras),
+            bootstrap_files=bootstrap,
+        )
+        token = await _preview_token(agent)
+
+        def change_checkout(watch):
+            if change == "content":
+                guidance.write_text("Changed guidance\n", encoding="utf-8")
+            elif change == "target":
+                extra.unlink()
+                extra.symlink_to(second)
+            elif change == "appeared":
+                later.write_text("Doctrine that appeared during the wait\n", encoding="utf-8")
+            else:
+                replaced = guidance if change == "fifo" else extra
+                replaced.unlink()
+                os.mkfifo(replaced)
+                watch.enter_context(_require_prompt_fifo_refusal(replaced))
+
+        result, properties = await _ratify_while_write_lock_is_held(
+            storage, monkeypatch, agent_id,
+            f"!reanchor-doctrine {candidate.hash} {token}", agent, change_checkout,
+        )
+
+        assert result.startswith("🚨 Doctrine re-anchor refused:"), result
+        if change.startswith("fifo"):
+            replaced = guidance if change == "fifo" else extra
+            assert f"Doctrine file cannot be read: {replaced}" in result, result
+            assert "is not a regular file" in result, result
+        else:
+            assert "candidate hash or source paths changed before the receipt write" in result, result
+        assert properties == before
+
+
+@pytest.mark.asyncio
+@_POSIX_FIFO
+async def test_reanchor_refuses_fifo_extra_without_waiting_for_a_writer(tmp_path):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    extra = root / "EXTRA.md"
+    async with AsyncStorage(str(tmp_path / "agent.db"), agent_id=DID) as storage:
+        await storage.add_node(GraphNode(
+            node_id=DID, node_type="agent", label="Anchored agent",
+            properties={"doctrine_anchored_paths": [extra.name]},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=OrderedDict(),
+        )
+        properties = (await storage.get_node(DID)).properties
+        os.mkfifo(extra)
+
+        with _require_prompt_fifo_refusal(extra):
+            with pytest.raises(
+                DoctrineBundleError,
+                match=rf"^Doctrine file cannot be read: {re.escape(str(extra))}: .* is not a regular file$",
+            ):
+                await reanchor_doctrine_bundle(
+                    agent, project_root=root, bootstrap_files=OrderedDict(),
+                    expected_hash=before.hash, authorization="test",
+                )
+        assert (await storage.get_node(DID)).properties == properties
+
+
+@pytest.mark.asyncio
+@pytest.mark.dual_backend
+async def test_reanchor_refuses_source_replaced_during_locked_recheck(
+    tmp_path, monkeypatch, db_backend,
+):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    guidance = root / "AGENTS.md"
+    agent_id = f"{DID}:{uuid4().hex}"
+    async with AsyncStorage(backend=db_backend, agent_id=agent_id) as storage:
+        await storage.add_node(GraphNode(
+            node_id=agent_id, node_type="agent", label="Anchored agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.agent_id = agent_id
+        await anchor_doctrine_bundle(agent, project_root=root, bootstrap_files=OrderedDict())
+        before = (await storage.get_node(agent_id)).properties
+        guidance.write_text("Confirmed guidance\n", encoding="utf-8")
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root),
+            bootstrap_files=OrderedDict(),
+        )
+        token = await _preview_token(agent)
+        original_read = doctrine_bundle._read_ratifiable_identity
+        armed = False
+        replaced = []
+
+        def read_then_replace(path):
+            content = original_read(path)
+            if armed and path == guidance and not replaced:
+                # Same bytes in a new file: only the path check can tell.
+                fresh = root / "replacement.md"
+                fresh.write_bytes(content[0])
+                fresh.replace(guidance)
+                replaced.append(path)
+            return content
+
+        def arm(watch):
+            nonlocal armed
+            armed = True
+
+        monkeypatch.setattr(doctrine_bundle, "_read_ratifiable_identity", read_then_replace)
+        result, properties = await _ratify_while_write_lock_is_held(
+            storage, monkeypatch, agent_id,
+            f"!reanchor-doctrine {candidate.hash} {token}", agent, arm,
+        )
+
+        assert replaced == [guidance]
+        assert result == (
+            "🚨 Doctrine re-anchor refused: Doctrine source target could not "
+            f"be verified while reading: {guidance}"
+        ), result
+        assert properties == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.dual_backend
+@_POSIX_FIFO
+async def test_reanchor_refuses_soul_seed_fifo_while_waiting_for_write_lock(
+    tmp_path, monkeypatch, db_backend,
+):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data = tmp_path / "agent-data"
+    data.mkdir()
+    # No canonical SOUL resource, so the locked check inspects the disk seed.
+    canonical = SimpleNamespace(get_current_agent_resource=AsyncMock(return_value=None))
+    builder = ContextBuilder(storage=canonical, agent_data_path=str(data))
+
+    agent_id = f"{DID}:{uuid4().hex}"
+    async with AsyncStorage(backend=db_backend, agent_id=agent_id) as storage:
+        await storage.add_node(GraphNode(
+            node_id=agent_id, node_type="agent", label="Anchored agent", properties={},
+        ))
+        agent = _agent(storage, root, OrderedDict())
+        agent.agent_id = agent_id
+        agent.context_builder = builder
+        bootstrap = OrderedDict(builder._bootstrap_files)
+        await anchor_doctrine_bundle(agent, project_root=root, bootstrap_files=bootstrap)
+        before = (await storage.get_node(agent_id)).properties
+        (root / "AGENTS.md").write_text("Confirmed guidance\n", encoding="utf-8")
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root),
+            bootstrap_files=bootstrap,
+        )
+        token = await _preview_token(agent)
+        seed = data / "SOUL.md"
+
+        def replace_seed_with_fifo(watch):
+            os.mkfifo(seed)
+            watch.enter_context(_require_prompt_fifo_refusal(seed))
+
+        result, properties = await _ratify_while_write_lock_is_held(
+            storage, monkeypatch, agent_id,
+            f"!reanchor-doctrine {candidate.hash} {token}", agent, replace_seed_with_fifo,
+        )
+
+        assert result.startswith(
+            "🚨 Doctrine re-anchor refused: SOUL.md seed could not be read before promotion:"
+        ), result
+        assert "is not a regular file" in result, result
+        assert properties == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.dual_backend
+@pytest.mark.parametrize("change", [
+    "reload",
+    pytest.param("invalidated", marks=_POSIX_FIFO),
+])
+async def test_reanchor_refuses_live_bootstrap_change_while_waiting_for_write_lock(
+    tmp_path, monkeypatch, db_backend, change,
+):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data = tmp_path / "agent-data"
+    data.mkdir()
+    tools = data / "TOOLS.md"
+    tools.write_text("Confirmed tools\n", encoding="utf-8")
+    loader = BootstrapLoader(agent_data_path=str(data), file_order=[tools.name])
+
+    agent_id = f"{DID}:{uuid4().hex}"
+    async with AsyncStorage(backend=db_backend, agent_id=agent_id) as storage:
+        await storage.add_node(GraphNode(
+            node_id=agent_id, node_type="agent", label="Anchored agent", properties={},
+        ))
+        bootstrap = OrderedDict(loader.load())
+        agent = _agent(storage, root, bootstrap)
+        agent.agent_id = agent_id
+        agent.context_builder = _LoaderBuilder(loader)
+        await anchor_doctrine_bundle(agent, project_root=root, bootstrap_files=bootstrap)
+        before = (await storage.get_node(agent_id)).properties
+        (root / "AGENTS.md").write_text("Confirmed guidance\n", encoding="utf-8")
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root),
+            bootstrap_files=bootstrap,
+        )
+        token = await _preview_token(agent)
+
+        def change_bootstrap(watch):
+            if change == "reload":
+                tools.write_text("Reloaded tools\n", encoding="utf-8")
+                loader.reload()
+            else:
+                # An added file invalidates the cache. The locked check must
+                # refuse instead of reading sources, and this one would block.
+                notes = data / "NOTES.md"
+                os.mkfifo(notes)
+                watch.enter_context(_require_prompt_fifo_refusal(notes))
+                assert loader.add_file(notes.name)
+
+        result, properties = await _ratify_while_write_lock_is_held(
+            storage, monkeypatch, agent_id,
+            f"!reanchor-doctrine {candidate.hash} {token}", agent, change_bootstrap,
+        )
+
+        assert result == (
+            "🚨 Doctrine re-anchor refused: Live bootstrap inputs or source paths "
+            "changed after validation; request a fresh preview"
+        ), result
+        assert properties == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.dual_backend
+@pytest.mark.parametrize("outcome", ["committed", "no-op"])
+@pytest.mark.parametrize("change", ["content", "target"])
+async def test_reanchor_reports_bootstrap_reload_during_final_identity_read(
+    tmp_path, monkeypatch, db_backend, change, outcome,
+):
+    root = tmp_path / "checkout"
+    _checkout(root)
+    data = tmp_path / "agent-data"
+    data.mkdir()
+    first = tmp_path / "first.md"
+    second = tmp_path / "second.md"
+    first.write_text("Confirmed tools\n", encoding="utf-8")
+    second.write_bytes(first.read_bytes())
+    source = data / "TOOLS.md"
+    source.symlink_to(first)
+    loader = BootstrapLoader(agent_data_path=str(data), file_order=[source.name])
+
+    agent_id = f"{DID}:{uuid4().hex}"
+    async with AsyncStorage(backend=db_backend, agent_id=agent_id) as storage:
+        await storage.add_node(GraphNode(
+            node_id=agent_id, node_type="agent", label="Anchored agent", properties={},
+        ))
+        bootstrap = OrderedDict(loader.load())
+        agent = _agent(storage, root, bootstrap)
+        agent.agent_id = agent_id
+        agent.context_builder = _LoaderBuilder(loader)
+        before = await anchor_doctrine_bundle(
+            agent, project_root=root, bootstrap_files=bootstrap,
+        )
+        (root / "AGENTS.md").write_text("Updated guidance\n", encoding="utf-8")
+        candidate = compute_doctrine_bundle_hash(
+            anchored_files=resolve_anchored_paths(project_root=root),
+            bootstrap_files=bootstrap,
+        )
+        command = f"!reanchor-doctrine {candidate.hash} {await _preview_token(agent)}"
+        if outcome == "no-op":
+            ratified = await CommandHandler(agent).handle(
+                command, caller=CallerContext.sovereign(),
+            )
+            assert ratified == (
+                f"✅ Doctrine bundle re-anchored: {before.hash} → {candidate.hash}."
+            ), ratified
+            assert f"!reanchor-doctrine {candidate.hash} {await _preview_token(agent)}" == command
+        ratified_properties = (await storage.get_node(agent_id)).properties
+
+        # The command's last identity read follows its immediate verification.
+        original_verify = doctrine_bundle.verify_doctrine_bundle
+        original_get_node = storage.get_node
+        verified = False
+        reloaded = False
+
+        async def note_verification(*args, **kwargs):
+            nonlocal verified
+            snapshot = await original_verify(*args, **kwargs)
+            verified = True
+            return snapshot
+
+        async def reload_during_final_identity_read(node_id):
+            nonlocal reloaded
+            node = await original_get_node(node_id)
+            if verified and not reloaded:
+                reloaded = True
+                if change == "content":
+                    first.write_text("Reloaded tools\n", encoding="utf-8")
+                else:
+                    source.unlink()
+                    source.symlink_to(second)
+                loader.reload()
+            return node
+
+        monkeypatch.setattr(doctrine_bundle, "verify_doctrine_bundle", note_verification)
+        monkeypatch.setattr(storage, "get_node", reload_during_final_identity_read)
+        result = await CommandHandler(agent).handle(
+            command, caller=CallerContext.sovereign(),
+        )
+
+        assert reloaded
+        write_status = (
+            f"The anchor was updated from {before.hash} to {candidate.hash}"
+            if outcome == "committed" else "The anchor was unchanged"
+        )
+        assert result == (
+            f"⚠️ {write_status}, but source verification failed: Live bootstrap "
+            "inputs or source paths changed after validation; request a fresh preview"
+        ), result
+        properties = (await original_get_node(agent_id)).properties
+        assert properties["doctrine_bundle_hash"] == candidate.hash
+        assert properties["doctrine_bundle_reanchor"]["old_hash"] == before.hash
+        assert properties["doctrine_bundle_input_roles"]["bootstrap_sources"] == [
+            json.dumps([str(source), str(first)], separators=(",", ":")),
+        ]
+        if outcome == "no-op":
+            assert properties == ratified_properties
 
 
 @pytest.mark.asyncio

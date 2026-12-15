@@ -554,6 +554,7 @@ class CommandHandler:
             bootstrap_source_pairs_for_agent,
             bootstrap_source_display,
             require_canonical_soul_for_reanchor,
+            require_current_bootstrap_snapshot,
             ratifiable_bootstrap_snapshot,
         )
         from kestrel_sovereign.storage.db.interface import DatabaseError
@@ -720,13 +721,15 @@ class CommandHandler:
             )
         try:
             current_live = await ratifiable_bootstrap_snapshot(self.agent)
-            current_bootstrap = (
-                current_live.files if current_live is not None
-                else OrderedDict(builder._bootstrap_files)
-            )
             current_node = await self.agent.storage.get_node(self.agent.agent_id)
             if current_node is None:
                 raise DoctrineBundleError("Agent identity node disappeared")
+            if current_live is not None:
+                require_current_bootstrap_snapshot(self.agent, current_live)
+            current_bootstrap = (
+                current_live.files if current_live is not None
+                else OrderedDict(self.agent.context_builder._bootstrap_files)
+            )
             current_extras = current_node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
             current_snapshot = compute_ratifiable_doctrine_bundle(
                 project_root=project_root, extra_paths=current_extras,

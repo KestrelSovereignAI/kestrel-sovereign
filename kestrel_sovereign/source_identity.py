@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 from typing import Optional, Tuple
 
+from kestrel_sovereign._regular_file import read_measured_regular_file
+
 
 FileIdentity = Tuple[int, int]
 
@@ -21,6 +23,17 @@ def read_file_identity(path: Path) -> tuple[bytes, Optional[FileIdentity]]:
         device = getattr(info, "st_dev", None)
         inode = getattr(info, "st_ino", None)
         return content, (device, inode) if device and inode else None
+
+
+def read_regular_file_identity(path: Path) -> tuple[bytes, Optional[FileIdentity]]:
+    """Read a regular file without blocking, with its descriptor identity.
+
+    For checks that must refuse rather than wait or guess: a FIFO, device,
+    socket or directory, a descriptor whose metadata cannot be read, and a
+    file whose length changes while it is read all raise ``OSError``.
+    """
+    content, info = read_measured_regular_file(path)
+    return content, (info.st_dev, info.st_ino) if info.st_dev and info.st_ino else None
 
 
 def verified_source_target(
