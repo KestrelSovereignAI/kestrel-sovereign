@@ -28,6 +28,13 @@ from kestrel_sovereign.features import (
     get_disabled_features,
 )
 from kestrel_sovereign.features.security.approval_queue import classify_denial
+from kestrel_sovereign.features.security.args_summary import (
+    APPROVAL_PREVIEW_LIMIT,
+    PEER_PERMISSION_ACTION,
+)
+from kestrel_sovereign.features.security.feature import permission_tool_names
+from kestrel_sovereign.features.security.permissions import PermissionChangeRefused
+from kestrel_sovereign.hooks.decision_gate import ApprovalAuditEvidence
 from kestrel_sovereign.security.host_authority import (
     HostAuthorityError,
     require_sovereign_caller,
@@ -218,6 +225,31 @@ async def _load(target, name: str, current, actor: str) -> dict:
     return {"status": "pending_restart" if staged else "enabled"}
 
 
+def _permission_store(target, feature, feature_name, changes):
+    if (
+        feature is None
+        or not getattr(feature, "enabled", True)
+        or feature.name != feature_name
+    ):
+        raise PeerFeatureChangeRefused("Choose an enabled feature on the peer.")
+    if (
+        not isinstance(changes, dict)
+        or not changes
+        or not changes.keys() <= permission_tool_names(feature)
+    ):
+        raise PeerFeatureChangeRefused(
+            "Provide an explicit set of active tools on this feature."
+        )
+    security = target.features.get("SecurityFeature")
+    if (
+        security is None
+        or not getattr(security, "enabled", True)
+        or security.permission_store is None
+    ):
+        raise PeerFeatureChangeRefused("The target permission store is unavailable.")
+    return security.permission_store
+
+
 def inspect_peer_features(admin, agent_name: str, feature_name: str = "") -> ToolResult:
     try:
         _, routing_name, target = _resolve_peer(admin, agent_name)
@@ -236,13 +268,17 @@ def inspect_peer_features(admin, agent_name: str, feature_name: str = "") -> Too
                 for name, prop in schema.get("properties", {}).items()
                 if isinstance(prop, dict) and not _private_or_ambiguous(prop)
             }
+            tools = sorted(permission_tool_names(feature))
             return ToolResult.ok(
-                f"Found {feature_name} on {routing_name}.",
+                f"Found {feature_name} on {routing_name}. Tools include {', '.join(tools)}."
+                if tools
+                else f"Found {feature_name} on {routing_name} with no active tools.",
                 data={
                     "agent": routing_name,
                     "feature": feature_name,
                     "enabled": getattr(feature, "enabled", True),
                     "settings": fields,
+                    "tools": tools,
                 },
             )
         return ToolResult.ok(
@@ -265,9 +301,23 @@ async def request_peer_feature_change(
     agent_name: str,
     feature_name: str,
     patch: dict | None = None,
+    *,
+    permissions: dict[str, str] | None = None,
 ) -> ToolResult:
     """Hold no target locks during approval, then mutate the exact live generation."""
     operation = "configure" if patch is not None else "load"
+    permission_tool = "kestrel_admin_set_permissions"
+    if permissions is not None or tool_name == permission_tool:
+        if (
+            admin.name != "KestrelAdminFeature"
+            or tool_name != permission_tool
+            or patch is not None
+            or not isinstance(permissions, dict)
+        ):
+            return ToolResult.failed(
+                "Use the designated admin's permission tool with explicit levels."
+            )
+        operation = "permissions"
     try:
         actor, routing_name, target = _resolve_peer(admin, agent_name)
         _check_target_policy(target, feature_name)
@@ -288,35 +338,62 @@ async def request_peer_feature_change(
             _check_public_patch(current, patch)
 
         security = admin.agent.features.get("SecurityFeature")
-        if security is None or not getattr(security, "enabled", True):
+        if (
+            security is None
+            or not getattr(security, "enabled", True)
+            or security.approval_queue is None
+        ):
             raise PeerFeatureChangeRefused(
                 "This admin agent's approval queue is unavailable."
             )
+        queue = security.approval_queue
         details = {
             "operation": operation,
             "agent": routing_name,
             "agent_did": target_did,
             "feature": feature_name,
         }
+        plan = None
+        if permissions is not None:
+            # Never retain a mutable tool argument across the approval wait.
+            changes = dict(permissions)
+            store = _permission_store(target, current, feature_name, changes)
+            admin_did = admin.agent.did
+            plan = await store.preview_permission_changes(feature_name, changes)
+            details.update(
+                actor=actor,
+                admin_did=admin_did,
+                global_auto=plan.global_auto,
+                changes=plan.preview(),
+            )
         if patch is not None:
             details["settings"] = patch
-        if len(json.dumps(details, indent=2)) > 4000:
+        if len(json.dumps(details, indent=2)) > APPROVAL_PREVIEW_LIMIT:
             raise PeerFeatureChangeRefused(
-                "Split the settings into smaller changes so the full approval can be reviewed."
+                "Split the request into smaller changes so the full approval can be reviewed."
             )
-        approved, scope = await security.approval_queue.request_approval(
+        evidence = ApprovalAuditEvidence() if plan else None
+        approved, scope = await queue.request_approval(
             admin.name,
             tool_name,
             details,
             timeout=_APPROVAL_SECONDS,
             sovereign_once=True,
-            audit_action="peer_feature_change",
+            audit_action=PEER_PERMISSION_ACTION if plan else "peer_feature_change",
+            audit_evidence=evidence,
         )
         if not approved:
             decision = classify_denial(scope)
             return ToolResult.failed(
                 f"Feature change {'declined' if decision.is_user_denial else 'not approved'}: {decision.description}."
             )
+
+        if plan:
+            if scope != "once" or evidence.row_id is None:
+                raise PeerFeatureChangeRefused(
+                    "A recorded one-time approval is required."
+                )
+            details["approval_audit_id"] = evidence.row_id
 
         async with AsyncExitStack() as stack:
             async with asyncio.timeout(_ADMISSION_SECONDS):
@@ -329,10 +406,13 @@ async def request_peer_feature_change(
                     else None
                 )
 
-            async def apply():
-                current_actor, _, resolved = _resolve_peer(admin, routing_name)
+            def validate():
+                current_actor, resolved_name, resolved = _resolve_peer(
+                    admin, routing_name
+                )
                 if (
                     actor != current_actor
+                    or resolved_name != routing_name
                     or resolved is not target
                     or target.did != target_did
                     or target.features.get(feature_name) is not current
@@ -341,6 +421,30 @@ async def request_peer_feature_change(
                         "The agent or feature changed while approval was pending. Ask again."
                     )
                 _check_target_policy(target, feature_name)
+                if plan and (
+                    admin.agent.did != admin_did
+                    or admin.agent.features.get("SecurityFeature") is not security
+                    or security.approval_queue is not queue
+                    or not getattr(security, "enabled", True)
+                    or _permission_store(target, current, feature_name, changes)
+                    is not store
+                ):
+                    raise PeerFeatureChangeRefused(
+                        "The permission authority changed. Ask again."
+                    )
+
+            async def apply():
+                validate()
+                if plan:
+                    await store.apply_permission_changes(
+                        plan, details, validate=validate
+                    )
+                    return {
+                        "status": "applied",
+                        "changes": plan.preview(),
+                        "global_auto": plan.global_auto,
+                        "agent_did": target_did,
+                    }
                 if patch is None:
                     return await _load(target, feature_name, current, actor)
                 _check_public_patch(current, patch)
@@ -361,7 +465,11 @@ async def request_peer_feature_change(
                 operation=operation,
                 admission_timeout=_ADMISSION_SECONDS,
             )
-    except (HostAuthorityError, PeerFeatureChangeRefused) as error:
+    except (
+        HostAuthorityError,
+        PeerFeatureChangeRefused,
+        PermissionChangeRefused,
+    ) as error:
         return ToolResult.failed(str(error))
     except TimeoutError as error:
         if is_execution_control_error(error):
@@ -384,6 +492,15 @@ async def request_peer_feature_change(
         return ToolResult.failed(detail)
 
     result.update(agent=routing_name, feature=feature_name)
+    if result["status"] == "applied":
+        summary = ", ".join(
+            f"{edit.tool} → {edit.proposed.value}" for edit in plan.edits
+        )
+        return ToolResult.ok(
+            f"Applied {len(plan.edits)} tool permission changes for {feature_name} on {routing_name}. "
+            f"{summary}. Global Auto remains {plan.global_auto}.",
+            data=result,
+        )
     if result["status"] == "pending_restart":
         return ToolResult.ok(
             f"{feature_name} will load on {routing_name} at its next restart.",

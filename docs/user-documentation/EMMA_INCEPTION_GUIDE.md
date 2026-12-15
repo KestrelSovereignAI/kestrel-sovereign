@@ -29,6 +29,15 @@ In sovereign chat, ask Emma to load an installed feature or update its non-secre
 settings on another running local agent. The approval shows the exact target
 and change, and Emma applies it after you approve.
 
+To review a peer’s tool permissions, first list the feature’s tools in the
+admin chat. For example, run `!admin-peer-features Claw EmailFeature`. Ask
+Emma to propose the exact tools and levels you want. Compare the target name,
+DID, current levels and proposed levels before approving once. The approval
+applies only to that proposal. The selected levels persist across restarts.
+Global Auto and all unlisted tools keep their previous settings. If the target
+or policy changes during review, start a new proposal. Verify the saved
+levels in the peer’s Security panel and its audit log.
+
 ## Prerequisites
 
 Before creating Emma, ensure:

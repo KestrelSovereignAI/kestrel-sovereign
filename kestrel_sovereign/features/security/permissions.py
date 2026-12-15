@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -21,7 +22,10 @@ from typing import Any, Dict, List, Optional, Tuple
 from kestrel_sovereign.audit_time import utc_now_iso
 from kestrel_sovereign.security.access_log import private_capability_tool_name
 from kestrel_sovereign.features.security.args_summary import (
+    APPROVAL_PREVIEW_LIMIT,
+    PEER_PERMISSION_ACTION,
     _MAX_REPAIR_TRIM,
+    summarize_args,
     mask_sensitive,
     remask_summary,
     repair_unparseable_summary,
@@ -507,6 +511,39 @@ def _resolve_levels(levels: List["PermissionLevel"]) -> "PermissionLevel":
 # naturally for the non-DENY case. Use ``_resolve_levels`` for new callers
 # so the DENY-wins behavior is unambiguous from the name.
 _most_permissive = _resolve_levels
+
+
+class PermissionChangeRefused(ValueError):
+    """A named permission edit cannot be reviewed or no longer matches."""
+
+
+@dataclass(frozen=True)
+class PermissionEdit:
+    tool: str
+    rows: tuple[tuple[str, PermissionLevel], ...]
+    proposed: PermissionLevel
+    effective: PermissionLevel
+    effective_after: PermissionLevel
+
+
+@dataclass(frozen=True)
+class PermissionPlan:
+    feature: str
+    aliases: tuple[str, ...]
+    global_auto: str
+    edits: tuple[PermissionEdit, ...]
+
+    def preview(self) -> list[dict[str, str]]:
+        return [
+            {
+                "tool": edit.tool,
+                "current": dict(edit.rows)[self.feature].value,
+                "effective": edit.effective.value,
+                "proposed": edit.proposed.value,
+                "effective_after": edit.effective_after.value,
+            }
+            for edit in self.edits
+        ]
 
 
 class PermissionStore:
@@ -1044,24 +1081,7 @@ class PermissionStore:
         elif scope == "always":
             aliases = sorted(variants) if operator_edit else []
             async with aiosqlite.connect(self.db_path) as db:
-                await db.execute("""
-                    INSERT INTO security_permissions
-                    (feature_name, tool_name, level, reason, updated_at)
-                    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-                    ON CONFLICT(feature_name, tool_name)
-                    DO UPDATE SET level = excluded.level,
-                                  reason = excluded.reason,
-                                  updated_at = CURRENT_TIMESTAMP
-                """, (feature_name, tool_name, level.value, reason))
-                if aliases:
-                    placeholders = ",".join("?" for _ in aliases)
-                    await db.execute(
-                        f"UPDATE security_permissions SET level = ?, reason = ?, "
-                        f"updated_at = CURRENT_TIMESTAMP WHERE feature_name IN ({placeholders}) "
-                        "AND tool_name = ?",
-                        (level.value, reason, *aliases, tool_name),
-                    )
-                    await self._record_legacy_proxy_revisions(db, aliases, tool_name)
+                await self._write_permission(db, feature_name, tool_name, level, reason, aliases)
                 await db.commit()
 
             for name in aliases:
@@ -1069,6 +1089,124 @@ class PermissionStore:
             logger.info(f"Set persistent permission: {key} = {level.value}")
 
         # scope == "once" - no storage, just allow this execution
+
+    async def _write_permission(
+        self, db: aiosqlite.Connection, feature_name: str, tool_name: str,
+        level: PermissionLevel, reason: str | None, aliases: list[str],
+    ) -> None:
+        """Write one decision on the caller's transaction, including operator aliases."""
+        await db.execute("""
+            INSERT INTO security_permissions
+            (feature_name, tool_name, level, reason, updated_at)
+            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(feature_name, tool_name)
+            DO UPDATE SET level = excluded.level,
+                          reason = excluded.reason,
+                          updated_at = CURRENT_TIMESTAMP
+        """, (feature_name, tool_name, level.value, reason))
+        if aliases:
+            placeholders = ",".join("?" for _ in aliases)
+            await db.execute(
+                f"UPDATE security_permissions SET level = ?, reason = ?, "
+                f"updated_at = CURRENT_TIMESTAMP WHERE feature_name IN ({placeholders}) "
+                "AND tool_name = ?",
+                (level.value, reason, *aliases, tool_name),
+            )
+            await self._record_legacy_proxy_revisions(db, aliases, tool_name)
+
+    async def preview_permission_changes(
+        self, feature: str, changes: dict[str, str],
+    ) -> PermissionPlan:
+        """Freeze registered rows and effective levels without holding a lock over chat."""
+        if not isinstance(changes, dict) or not changes or len(changes) > 32:
+            raise PermissionChangeRefused("Supply 1 to 32 explicit tool permissions.")
+        proposed = {}
+        for name, level in changes.items():
+            if not isinstance(name, str) or not name or not isinstance(level, str):
+                raise PermissionChangeRefused("Use exact tool names and permission levels.")
+            try:
+                proposed[name] = PermissionLevel(level)
+            except ValueError:
+                raise PermissionChangeRefused("Unknown permission level.") from None
+            if proposed[name] is PermissionLevel.SESSION:
+                raise PermissionChangeRefused("Choose a persistent permission level.")
+        async with aiosqlite.connect(self.db_path) as db:
+            return await self._permission_plan(db, feature, proposed)
+
+    async def _permission_plan(
+        self, db: aiosqlite.Connection, feature: str, proposed: dict[str, PermissionLevel],
+    ) -> PermissionPlan:
+        variants = self.feature_name_variants(feature)
+        _require_editable_permission_group(variants)
+        aliases = tuple(sorted(variants))
+        groups = ",".join("?" for _ in aliases)
+        tools = ",".join("?" for _ in proposed)
+        cursor = await db.execute(
+            f"SELECT feature_name, tool_name, level FROM security_permissions "
+            f"WHERE feature_name IN ({groups}) AND tool_name IN ({tools}) ORDER BY feature_name",
+            (*aliases, *proposed),
+        )
+        rows = {name: {} for name in proposed}
+        for owner, name, level in await cursor.fetchall():
+            rows[name][owner] = PermissionLevel(level)
+        edits = []
+        for name, level in proposed.items():
+            levels = rows[name]
+            if feature not in levels:
+                raise PermissionChangeRefused("Choose registered tools on the named feature.")
+            edits.append(PermissionEdit(
+                name, tuple(levels.items()), level,
+                self._apply_global_auto_mode(_resolve_levels(list(levels.values()))),
+                self._apply_global_auto_mode(level),
+            ))
+        plan = PermissionPlan(feature, aliases, self.get_global_auto_mode_scope(), tuple(edits))
+        self._check_permission_context(plan)
+        return plan
+
+    def _check_permission_context(self, plan: PermissionPlan) -> None:
+        if self.get_global_auto_mode_scope() != plan.global_auto or (
+            tuple(sorted(self.feature_name_variants(plan.feature))) != plan.aliases
+        ):
+            raise PermissionChangeRefused("The permission policy changed. Ask again.")
+        if any(f"{owner}.{edit.tool}" in self._session_overrides
+               for owner in plan.aliases for edit in plan.edits):
+            raise PermissionChangeRefused(
+                "A temporary permission is active. Resolve the session override first."
+            )
+
+    async def apply_permission_changes(
+        self, plan: PermissionPlan, context: dict, *, validate: Callable[[], None],
+    ) -> None:
+        """Compare and commit a reviewed batch with its target audit in one transaction."""
+        proposed = {edit.tool: edit.proposed for edit in plan.edits}
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            observed = await self._permission_plan(db, plan.feature, proposed)
+            if observed != plan:
+                raise PermissionChangeRefused("Permissions changed during review. Ask again.")
+            validate()
+            for edit in plan.edits:
+                await self._write_permission(
+                    db, plan.feature, edit.tool, edit.proposed,
+                    "Sovereign-approved peer permission change", list(plan.aliases),
+                )
+            applied = await self._permission_plan(db, plan.feature, proposed)
+            for original, edit in zip(plan.edits, applied.edits, strict=True):
+                if (
+                    tuple(owner for owner, _ in original.rows) != tuple(owner for owner, _ in edit.rows)
+                    or any(level != edit.proposed for _, level in edit.rows)
+                    or edit.effective != original.effective_after
+                ):
+                    raise PermissionChangeRefused("The permission change could not be verified.")
+            await self._insert_decision(
+                db, plan.feature, "kestrel_admin_set_permissions", PEER_PERMISSION_ACTION,
+                "applied", "once",
+                summarize_args({**context, "changes": plan.preview()}, max_length=APPROVAL_PREVIEW_LIMIT),
+            )
+            # The host may replace a peer or change in-memory policy during SQLite I/O.
+            self._check_permission_context(plan)
+            validate()
+            await db.commit()
 
     async def set_feature_permission(
         self,
@@ -1335,21 +1473,31 @@ class PermissionStore:
             user_choice: User's choice if they were asked (once/session/always)
             args_summary: Summary of tool arguments (truncated for privacy)
         """
+        async with aiosqlite.connect(self.db_path) as db:
+            row_id = await self._insert_decision(
+                db, feature_name, tool_name, action, decision, user_choice, args_summary,
+            )
+            await db.commit()
+            return row_id
+
+    @staticmethod
+    async def _insert_decision(
+        db: aiosqlite.Connection, feature_name: str, tool_name: str, action: str,
+        decision: str, user_choice: str | None, args_summary: str | None,
+    ) -> int:
         if private_capability_tool_name(tool_name):
             args_summary = '{"_private_capability": true}'
-        async with aiosqlite.connect(self.db_path) as db:
-            # Write an explicit canonical UTC ISO-8601 stamp rather than relying
-            # on the column's CURRENT_TIMESTAMP default (which is space-separated,
-            # offset-less, and sorts incorrectly against the ISO timestamps other
-            # audit sources emit — F092).
-            cursor = await db.execute("""
-                INSERT INTO security_audit_log
-                (feature_name, tool_name, action, decision, user_choice, args_summary, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (feature_name, tool_name, action, decision, user_choice,
-                  args_summary, utc_now_iso()))
-            await db.commit()
-            return cursor.lastrowid
+        # Write an explicit canonical UTC ISO-8601 stamp rather than relying
+        # on the column's CURRENT_TIMESTAMP default (which is space-separated,
+        # offset-less, and sorts incorrectly against the ISO timestamps other
+        # audit sources emit — F092).
+        cursor = await db.execute("""
+            INSERT INTO security_audit_log
+            (feature_name, tool_name, action, decision, user_choice, args_summary, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (feature_name, tool_name, action, decision, user_choice,
+              args_summary, utc_now_iso()))
+        return cursor.lastrowid
 
     async def get_audit_log(self, limit: int = 50) -> List[Dict]:
         """

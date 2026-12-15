@@ -278,6 +278,18 @@ def _test_auto_approve_opt_in() -> bool:
     return False
 
 
+def permission_tool_names(
+    feature: Feature, tools: Optional[Sequence[AgentTool]] = None,
+) -> set[str]:
+    """Name the dispatcher and leaves in the live or incoming inventory."""
+    inventory = feature.get_tools() if tools is None else tools
+    names = {tool.name for tool in inventory}
+    dispatcher = getattr(feature, "tool_name", None)
+    if isinstance(dispatcher, str) and dispatcher:
+        names.add(dispatcher)
+    return names
+
+
 class SecurityFeature(Feature):
     """
     Security Agent for managing permissions and approval queue.
@@ -592,7 +604,7 @@ class SecurityFeature(Feature):
         inventory = feature.get_tools() if tools is None else tools
         if is_isolated_proxy_feature(feature):
             await self.permission_store.reconcile_isolated_proxy_permissions(
-                feature_name, {feature.tool_name, *(tool.name for tool in inventory)},
+                feature_name, permission_tool_names(feature, inventory),
             )
         if is_demo_server is None:
             is_demo_server = os.environ.get(
