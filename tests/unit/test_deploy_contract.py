@@ -9,6 +9,7 @@ exactly; a tag, ``latest`` or ``current`` is refused when the value is built.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import pickle
 from abc import abstractmethod
 from typing import Any
@@ -704,3 +705,84 @@ def test_a_tag_or_foreign_id_is_refused(factory, parent, kind, parent_kind, suff
 def test_an_invalid_parent_name_is_refused(parent):
     with pytest.raises(InexactIdentityError, match="is not a valid name"):
         RevisionId(parent, "kestrel-dev-00001-abc")
+
+
+# ---------------------------------------------------------------------------
+# X2: the boundary holds for every type
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: ImageDigestRef.parse(None),
+        lambda: ImageDigestRef("gcr.io/p/kestrel", None),
+        lambda: VersionedSecretRef(SecretStoreKind.SECRET_MANAGER, "key", 3),
+        lambda: RevisionId("kestrel-dev", None),
+        lambda: JobExecutionId(None, "migrate-abc12"),
+    ],
+    ids=["image-reference", "image-digest", "secret-version", "revision", "job"],
+)
+def test_a_non_string_identity_is_refused(build):
+    with pytest.raises(TypeError, match="must be a str, not"):
+        build()
+
+
+class _Disguised(str):
+    """A str whose own methods hide what it holds."""
+
+    def strip(self, *args: Any) -> str:
+        return "disguised"
+
+    def startswith(self, *args: Any) -> bool:
+        return True
+
+    def rsplit(self, *args: Any, **kwargs: Any) -> list[str]:
+        return ["kestrel"]
+
+    def split(self, *args: Any, **kwargs: Any) -> list[str]:
+        return ["gcr.io", "p", "kestrel"]
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: RevisionId("kestrel-dev", _Disguised("latest")),
+        lambda: JobExecutionId("migrate", _Disguised("current")),
+        lambda: ImageDigestRef(_Disguised("gcr.io/p/kestrel:latest"), DIGEST),
+        lambda: ImageDigestRef.parse(_Disguised(f"gcr.io/p/kestrel:latest@{DIGEST}")),
+        lambda: VersionedSecretRef(SecretStoreKind.SECRET_MANAGER, "key", _Disguised("latest")),
+    ],
+    ids=["revision", "job-execution", "image", "image-parse", "secret"],
+)
+def test_a_str_subclass_cannot_disguise_an_alias(build):
+    with pytest.raises(TypeError, match="must be a str, not _Disguised"):
+        build()
+
+
+@pytest.mark.parametrize("identity", [ImageDigestRef, VersionedSecretRef, RevisionId, JobExecutionId])
+def test_an_identity_type_cannot_be_subclassed(identity):
+    with pytest.raises(TypeError, match="a release identity type cannot be subclassed"):
+        type("Lenient", (identity,), {"__post_init__": lambda self: None})
+
+
+@pytest.mark.parametrize(
+    ("value", "field", "replacement"),
+    [
+        (ImageDigestRef("gcr.io/p/kestrel", DIGEST), "digest", "latest"),
+        (VersionedSecretRef(SecretStoreKind.SECRET_MANAGER, "key", "3"), "version", "latest"),
+        (RevisionId("kestrel-dev", "kestrel-dev-00001-abc"), "name", "current"),
+        (JobExecutionId("migrate", "migrate-abc12"), "name", "current"),
+    ],
+    ids=["image", "secret", "revision", "job-execution"],
+)
+def test_an_exact_identity_cannot_be_changed_into_an_alias(value, field, replacement):
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        setattr(value, field, replacement)
+    with pytest.raises(InexactIdentityError):
+        dataclasses.replace(value, **{field: replacement})
+
+
+def test_identity_refusals_are_deploy_errors_and_value_errors():
+    assert issubclass(InexactIdentityError, DeployManagerError)
+    assert issubclass(InexactIdentityError, ValueError)
