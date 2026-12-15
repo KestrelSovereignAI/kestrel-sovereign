@@ -375,7 +375,13 @@ def _remask_text(summary: str) -> str:
         return "(summary could not be re-masked; not shown)"
 
 
-def summarize_args(args: Optional[dict], max_length: int = 500, *, native_action=None) -> Optional[str]:
+PEER_PERMISSION_ACTION = "peer_permission_change"
+APPROVAL_PREVIEW_LIMIT = 4000
+
+
+def summarize_args(
+    args: Optional[dict], max_length: int = 500, *, native_action=None, audit_action: str | None = None,
+) -> Optional[str]:
     """Return a masked, truncated JSON summary of ``args`` for the audit log.
 
     Returns ``None`` for empty/falsey args. Sensitive values are masked
@@ -397,6 +403,10 @@ def summarize_args(args: Optional[dict], max_length: int = 500, *, native_action
         # limit raised through the hook, which failed closed — the call was
         # wrongly DENIED and no audit row was written (round 23 review).
         return "(args could not be summarized)"
+    # A peer approval is already bounded by the operator's preview. Keep
+    # every requested level reviewable even for a denial or timeout.
+    if audit_action == PEER_PERMISSION_ACTION:
+        max_length = APPROVAL_PREVIEW_LIMIT
     if len(summary) > max_length:
         return summary[: max_length - 3] + "..."
     return summary
