@@ -522,6 +522,7 @@ class PermissionEdit:
     tool: str
     rows: tuple[tuple[str, PermissionLevel], ...]
     proposed: PermissionLevel
+    enforced_default: PermissionLevel | None
     effective: PermissionLevel
     effective_after: PermissionLevel
 
@@ -580,6 +581,9 @@ class PermissionStore:
         """
         self.db_path = db_path
         self._session_overrides: Dict[str, PermissionLevel] = {}
+        # Registration already composes static and SDK defaults. Keep the
+        # result for this activation, including None for insert-only tools.
+        self._registered_defaults: dict[tuple[str, str], PermissionLevel | None] = {}
         # Tool names that are feature-as-subagent DISPATCH entries — see
         # :meth:`mark_dispatch_entry`. The in-memory set is the union of what
         # this boot's feature registration marked and the durable
@@ -1137,7 +1141,10 @@ class PermissionStore:
         self, db: aiosqlite.Connection, feature: str, proposed: dict[str, PermissionLevel],
     ) -> PermissionPlan:
         variants = self.feature_name_variants(feature)
-        _require_editable_permission_group(variants)
+        try:
+            _require_editable_permission_group(variants)
+        except RetiredPermissionGroupError as error:
+            raise PermissionChangeRefused(str(error)) from error
         aliases = tuple(sorted(variants))
         groups = ",".join("?" for _ in aliases)
         tools = ",".join("?" for _ in proposed)
@@ -1148,14 +1155,22 @@ class PermissionStore:
         )
         rows = {name: {} for name in proposed}
         for owner, name, level in await cursor.fetchall():
-            rows[name][owner] = PermissionLevel(level)
+            try:
+                rows[name][owner] = PermissionLevel(level)
+            except ValueError:
+                raise PermissionChangeRefused("A stored permission level is invalid.") from None
         edits = []
         for name, level in proposed.items():
             levels = rows[name]
-            if feature not in levels:
+            if feature not in levels or (feature, name) not in self._registered_defaults:
                 raise PermissionChangeRefused("Choose registered tools on the named feature.")
+            enforced = self._registered_defaults[feature, name]
+            if enforced is not None and level not in _HARDENED_PRESERVED_LEVELS[enforced]:
+                raise PermissionChangeRefused(
+                    f"{name} cannot persist that level under its {enforced.value} registration policy."
+                )
             edits.append(PermissionEdit(
-                name, tuple(levels.items()), level,
+                name, tuple(levels.items()), level, enforced,
                 self._apply_global_auto_mode(_resolve_levels(list(levels.values()))),
                 self._apply_global_auto_mode(level),
             ))
@@ -1166,6 +1181,9 @@ class PermissionStore:
     def _check_permission_context(self, plan: PermissionPlan) -> None:
         if self.get_global_auto_mode_scope() != plan.global_auto or (
             tuple(sorted(self.feature_name_variants(plan.feature))) != plan.aliases
+        ) or any(
+            self._registered_defaults.get((plan.feature, edit.tool)) != edit.enforced_default
+            for edit in plan.edits
         ):
             raise PermissionChangeRefused("The permission policy changed. Ask again.")
         if any(f"{owner}.{edit.tool}" in self._session_overrides
@@ -1452,6 +1470,7 @@ class PermissionStore:
                 VALUES (?, ?, ?)
             """, (feature_name, tool_name, default_level.value))
             await db.commit()
+            self._registered_defaults[feature_name, tool_name] = default_level if hardened else None
 
     async def log_decision(
         self,

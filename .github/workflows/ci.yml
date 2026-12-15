@@ -528,7 +528,7 @@ jobs:
       - name: Install Core and the admin feature
         run: |
           uv sync --python 3.14 --locked
-          uv pip install --no-deps 'kestrel-feature-kestrel-admin @ git+https://github.com/KestrelSovereignAI/kestrel-feature-kestrel-admin.git@ddd1c0aef49e895618e231eb3bf373f52d76fa63'
+          uv pip install --no-deps 'kestrel-feature-kestrel-admin @ git+https://github.com/KestrelSovereignAI/kestrel-feature-kestrel-admin.git@e78c7f265fae46202361c9dd2ad3f01fc8288ca2'
           uv run --no-sync python -c 'from kestrel_feature_kestrel_admin.feature import KestrelAdminFeature; assert callable(KestrelAdminFeature.kestrel_admin_set_permissions)'
       - name: Exercise chat approval and persistence on a two-agent host
         run: uv run --no-sync pytest -q tests/integration/test_peer_feature_administration.py tests/unit/test_peer_permission_batch.py tests/unit/test_sse_approval_events.py --timeout=120

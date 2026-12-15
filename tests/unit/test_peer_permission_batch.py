@@ -186,3 +186,58 @@ async def test_no_approver_no_edit_and_complete_audit(store):
     (entry,) = await store.get_audit_log()
     assert entry["decision"] == "no_approver"
     assert json.loads(entry["args_summary"]) == details
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "level"),
+    [
+        ("inference_lease_status", "ask"),
+        ("inference_lease_acquire", "auto"),
+    ],
+)
+async def test_static_registration_would_reverse_the_proposal(store, tool, level):
+    from kestrel_sovereign.features.security.feature import default_permission_for_tool
+
+    group = "InferenceLeaseFeature"
+    enforced = default_permission_for_tool(group, tool)
+    await store.register_tool(group, tool, enforced, hardened=True)
+    with pytest.raises(PermissionChangeRefused, match="registration"):
+        await store.preview_permission_changes(group, {tool: level})
+    plan = await store.preview_permission_changes(group, {tool: "deny"})
+    await store.apply_permission_changes(plan, CONTEXT, validate=lambda: None)
+    reopened = PermissionStore(store.db_path)
+    await reopened.initialize()
+    await reopened.register_tool(group, tool, enforced, hardened=True)
+    assert await reopened.get_permission(group, tool) == PermissionLevel.DENY
+
+
+@pytest.mark.asyncio
+async def test_new_hardening_while_pending_is_observable_even_if_row_stays_the_same(
+    store,
+):
+    await store.register_tool(
+        FEATURE, "email_send", PermissionLevel.ALWAYS_ASK, hardened=True
+    )
+    plan = await store.preview_permission_changes(FEATURE, {"email_send": "deny"})
+    await store.register_tool(FEATURE, "email_send", PermissionLevel.ASK)
+    with pytest.raises(PermissionChangeRefused, match="changed"):
+        await store.apply_permission_changes(plan, CONTEXT, validate=lambda: None)
+    assert (
+        await store.get_permission(FEATURE, "email_send") == PermissionLevel.ALWAYS_ASK
+    )
+    await store.preview_permission_changes(FEATURE, {"email_send": "auto"})
+
+
+@pytest.mark.asyncio
+async def test_bad_stored_level_or_retired_group_is_a_specific_refusal(store):
+    with pytest.raises(PermissionChangeRefused, match="read-only"):
+        await store.preview_permission_changes("ProxyFeature", PROPOSAL)
+    async with aiosqlite.connect(store.db_path) as db:
+        await db.execute(
+            "UPDATE security_permissions SET level='expired' WHERE tool_name='email_send'"
+        )
+        await db.commit()
+    with pytest.raises(PermissionChangeRefused, match="stored permission"):
+        await store.preview_permission_changes(FEATURE, PROPOSAL)
+    assert not await store.get_audit_log()

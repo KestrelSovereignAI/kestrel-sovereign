@@ -375,10 +375,15 @@ features = ["BootstrapFeature", "EmailFeature"]
             ]
             assert [r["decision"] for r in approvals] == [
                 "user_approved",
+                "not_applied",
                 "user_approved",
                 "user_denied",
             ]
             assert approvals[0]["id"] == approval_id
+            refusal = json.loads(approvals[1]["args_summary"])
+            assert refusal.pop("approval_audit_id") == approvals[2]["id"]
+            assert refusal.pop("reason") == "revalidation_failed"
+            assert refusal == args
             assert json.loads(approvals[-1]["args_summary"]) == args
 
             future = pool.submit(
@@ -398,6 +403,16 @@ features = ["BootstrapFeature", "EmailFeature"]
             decide(pending, True)
             withdrawn = future.result(timeout=10)
             assert "running local agent" in withdrawn, withdrawn
+            retired = [
+                r
+                for r in fetch(approval_path + "/audit")["logs"]
+                if r["action"] == "peer_permission_change"
+            ]
+            assert retired[0]["decision"] == "not_applied"
+            assert (
+                json.loads(retired[0]["args_summary"])["approval_audit_id"]
+                == retired[1]["id"]
+            )
 
     # The first disposable host has exited. Exercise an unavailable decision
     # audit on the next boot without modifying either running agent's files.

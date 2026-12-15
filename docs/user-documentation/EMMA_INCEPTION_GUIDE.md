@@ -33,9 +33,11 @@ To review a peer’s tool permissions, first list the feature’s tools in the
 admin chat. For example, run `!admin-peer-features Claw EmailFeature`. Ask
 Emma to propose the exact tools and levels you want. Compare the target name,
 DID, current levels and proposed levels before approving once. The approval
-applies only to that proposal. The selected levels persist across restarts.
+applies only to that proposal. The selected levels persist across restarts under the same registration
+policy. Core refuses levels that the feature would reset on startup.
 Global Auto and all unlisted tools keep their previous settings. If the target
-or policy changes during review, start a new proposal. Verify the saved
+or policy changes during review, start a new proposal. A declined or stale
+proposal leaves the target unchanged. Verify the saved
 levels in the peer’s Security panel and its audit log.
 
 ## Prerequisites

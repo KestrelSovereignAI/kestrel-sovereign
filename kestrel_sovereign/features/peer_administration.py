@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import sqlite3
 from contextlib import AsyncExitStack
 
 from fastapi import HTTPException
@@ -31,6 +32,7 @@ from kestrel_sovereign.features.security.approval_queue import classify_denial
 from kestrel_sovereign.features.security.args_summary import (
     APPROVAL_PREVIEW_LIMIT,
     PEER_PERMISSION_ACTION,
+    summarize_args,
 )
 from kestrel_sovereign.features.security.feature import permission_tool_names
 from kestrel_sovereign.features.security.permissions import PermissionChangeRefused
@@ -318,6 +320,32 @@ async def request_peer_feature_change(
                 "Use the designated admin's permission tool with explicit levels."
             )
         operation = "permissions"
+    approved_permissions = None
+
+    async def record_failure(decision: str, reason: str) -> None:
+        if approved_permissions is None:
+            return
+        # The target may have retired. Record the actual outcome alongside
+        # the original operator decision, without copying exception details.
+        try:
+            await security.permission_store.log_decision(
+                admin.name,
+                tool_name,
+                PEER_PERMISSION_ACTION,
+                decision,
+                "once",
+                summarize_args(
+                    {**approved_permissions, "reason": reason},
+                    audit_action=PEER_PERMISSION_ACTION,
+                ),
+            )
+        except sqlite3.Error:
+            logger.error(
+                "Unable to record peer permission outcome for approval %s",
+                approved_permissions["approval_audit_id"],
+                exc_info=True,
+            )
+
     try:
         actor, routing_name, target = _resolve_peer(admin, agent_name)
         _check_target_policy(target, feature_name)
@@ -393,7 +421,7 @@ async def request_peer_feature_change(
                 raise PeerFeatureChangeRefused(
                     "A recorded one-time approval is required."
                 )
-            details["approval_audit_id"] = evidence.row_id
+            approved_permissions = {**details, "approval_audit_id": evidence.row_id}
 
         async with AsyncExitStack() as stack:
             async with asyncio.timeout(_ADMISSION_SECONDS):
@@ -437,7 +465,7 @@ async def request_peer_feature_change(
                 validate()
                 if plan:
                     await store.apply_permission_changes(
-                        plan, details, validate=validate
+                        plan, approved_permissions, validate=validate
                     )
                     return {
                         "status": "applied",
@@ -470,10 +498,12 @@ async def request_peer_feature_change(
         PeerFeatureChangeRefused,
         PermissionChangeRefused,
     ) as error:
+        await record_failure("not_applied", "revalidation_failed")
         return ToolResult.failed(str(error))
     except TimeoutError as error:
         if is_execution_control_error(error):
             raise
+        await record_failure("not_applied", "admission_timeout")
         return ToolResult.failed(
             "The feature change timed out. Check its state before retrying."
         )
@@ -481,6 +511,7 @@ async def request_peer_feature_change(
         # Feature code and validation errors can quote stored configuration.
         if is_execution_control_error(error):
             raise
+        await record_failure("unconfirmed", "application_error")
         logger.warning(
             "Peer feature %s did not complete (%s)", operation, type(error).__name__
         )
