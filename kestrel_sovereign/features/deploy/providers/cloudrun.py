@@ -12,6 +12,7 @@ from dataclasses import replace
 from pathlib import PurePosixPath
 from typing import Any, Dict, List, Optional
 
+from ..contract import SERVICE_OPERATIONS
 from ..models import DeployManagerError, DeploymentProfile
 from ..persistence import validate_cloudrun_persistence
 from .base import DeployProvider
@@ -189,6 +190,10 @@ class CloudRunProvider(DeployProvider):
     3. Project-local credentials/kestrel-agent-admin.json
     4. Application Default Credentials (fallback)
     """
+
+    # Only the original service surface: no image push, secret refs, jobs or
+    # revision operations, so a strategy that needs any of them refuses by name.
+    contract_operations = SERVICE_OPERATIONS
 
     def __init__(self, project_id: Optional[str] = None):
         """

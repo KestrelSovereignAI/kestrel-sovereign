@@ -6,8 +6,9 @@ Defines the interface that all deployment providers must implement.
 
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, FrozenSet, List, Optional
 
+from ..contract import ContractOperation
 from ._health import probe_http_health
 
 if TYPE_CHECKING:
@@ -17,7 +18,15 @@ logger = logging.getLogger(__name__)
 
 
 class DeployProvider(ABC):
-    """Abstract provider that knows how to deploy agents to cloud platforms."""
+    """Abstract provider that knows how to deploy agents to cloud platforms.
+
+    Each backend declares the release-contract operations it implements in
+    ``contract_operations`` (#4412 X1). The base declares none, so a subclass
+    that does not declare is refused by every release strategy, whatever
+    methods it has. See :mod:`kestrel_sovereign.features.deploy.contract`.
+    """
+
+    contract_operations: ClassVar[FrozenSet[ContractOperation]] = frozenset()
 
     @abstractmethod
     async def deploy(

@@ -10,6 +10,7 @@ import logging
 import os
 from typing import Any, Dict, List, Optional
 
+from ..contract import SERVICE_OPERATIONS
 from ..models import DeployManagerError, DeploymentProfile
 from .base import DeployProvider
 
@@ -35,6 +36,10 @@ class AzureContainerProvider(DeployProvider):
     - AZURE_RESOURCE_GROUP: Resource group for container apps
     - AZURE_LOCATION: Azure region (e.g., eastus2) — used only for new environments
     """
+
+    # Only the original service surface: no image push, secret refs, jobs or
+    # revision operations, so a strategy that needs any of them refuses by name.
+    contract_operations = SERVICE_OPERATIONS
 
     def __init__(
         self,

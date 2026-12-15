@@ -1,0 +1,468 @@
+"""Release-contract identities and declared capabilities (#4412, rv-4412-1).
+
+Two rules of the provider-neutral release contract hold underneath every
+strategy and every backend, so they live here rather than in either:
+
+* **X1: capabilities are declared, never inferred.** Each backend class
+  declares the release-contract operations it implements in
+  ``contract_operations``. A strategy calls :func:`require_capabilities`
+  before it takes any lock or causes any side effect: the whole set it needs
+  is compared with that declaration, and anything missing is refused by name.
+  Having a method, an attribute or a matching structure is not a
+  declaration. The declaration is read from the class dictionaries along the
+  backend's MRO, never through attribute lookup, so a mock, a duck-typed
+  object, an instance attribute, a metaclass or ``__getattr__`` declares
+  nothing.
+
+* **X2: exact identities only.** An image is ``repository@sha256:<digest>``,
+  a secret is one pinned version, and a revision or a job execution is named
+  by its exact id. These value types refuse a tag, ``latest`` or ``current``
+  when they are constructed, so a provider call that takes them cannot be
+  handed one.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, FrozenSet, Iterable, Mapping, Optional, Tuple
+
+from .models import DeployManagerError
+
+#: The class attribute a backend declares its operations in.
+DECLARATION_ATTRIBUTE = "contract_operations"
+
+
+class ContractOperation(Enum):
+    """One release-contract operation a backend can declare.
+
+    The value is the name of the method a declaring backend implements the
+    operation with.
+    """
+
+    # The original DeployProvider surface.
+    DEPLOY = "deploy"
+    GET_STATUS = "get_status"
+    TEARDOWN = "teardown"
+    GET_LOGS = "get_logs"
+    LIST_DEPLOYMENTS = "list_deployments"
+    HEALTH_CHECK = "health_check"
+    # Image registry and secret store.
+    PUSH_IMAGE = "push_image"
+    SYNC_SECRETS = "sync_secrets"
+    RESOLVE_SECRET = "resolve_secret"
+    # One-shot jobs.
+    RUN_JOB = "run_job"
+    JOB_OUTCOME = "job_outcome"
+    # Revision operations.
+    CREATE_REVISION = "create_revision"
+    LIST_REVISIONS = "list_revisions"
+    REVISION_URL = "revision_url"
+    PROMOTE = "promote"
+    DEACTIVATE = "deactivate"
+    ROLLBACK = "rollback"
+    QUIESCE = "quiesce"
+
+
+#: The six operations of the original ``DeployProvider`` surface.
+SERVICE_OPERATIONS: FrozenSet[ContractOperation] = frozenset(
+    {
+        ContractOperation.DEPLOY,
+        ContractOperation.GET_STATUS,
+        ContractOperation.TEARDOWN,
+        ContractOperation.GET_LOGS,
+        ContractOperation.LIST_DEPLOYMENTS,
+        ContractOperation.HEALTH_CHECK,
+    }
+)
+
+
+class CapabilityDeclarationError(DeployManagerError):
+    """A backend's declaration is malformed, or claims a method it lacks."""
+
+
+class MissingCapabilityError(DeployManagerError):
+    """A strategy needs operations that a backend does not declare."""
+
+    def __init__(
+        self, backend: str, needed_by: str, missing: Tuple[ContractOperation, ...]
+    ) -> None:
+        self.backend = backend
+        self.needed_by = needed_by
+        self.missing = missing
+        names = ", ".join(operation.value for operation in missing)
+        super().__init__(f"{needed_by} refused: {backend} does not declare {names}")
+
+    def __reduce__(self) -> Tuple[Any, ...]:
+        return (type(self), (self.backend, self.needed_by, self.missing), self.__dict__)
+
+
+# The real MRO and namespace of a class, read through ``type``'s own slots.
+# A metaclass can shadow ``__mro__`` or ``__dict__`` with a descriptor of its
+# own, so neither ``cls.__mro__`` nor ``vars(cls)`` is trusted here.
+_TYPE_MRO = type.__dict__["__mro__"]
+_TYPE_NAMESPACE = type.__dict__["__dict__"]
+_TYPE_QUALNAME = type.__dict__["__qualname__"]
+_TYPE_BASES = type.__dict__["__bases__"]
+
+
+def _backend_class(backend: Any) -> type:
+    # ``isinstance(backend, type)`` would read ``backend.__class__``, which an
+    # instance (or a mock) can answer however it likes; ``type()`` cannot lie.
+    return backend if issubclass(type(backend), type) else type(backend)
+
+
+def _class_name(cls: type) -> str:
+    return _TYPE_QUALNAME.__get__(cls)
+
+
+def _class_lookup(cls: type, name: str) -> Tuple[bool, Any]:
+    """Find ``name`` in the class dictionaries along ``cls``'s real MRO.
+
+    Only the classes themselves are searched: never an instance, a metaclass
+    or ``__getattr__``.
+    """
+    for klass in _TYPE_MRO.__get__(cls):
+        namespace: Mapping[str, Any] = _TYPE_NAMESPACE.__get__(klass)
+        if name in namespace:
+            return True, namespace[name]
+    return False, None
+
+
+def _foreign_types(items: Iterable[Any]) -> list[str]:
+    """Name the types of ``items`` that are not exactly :class:`ContractOperation`."""
+    return sorted(
+        {_class_name(type(item)) for item in items if type(item) is not ContractOperation}
+    )
+
+
+def _implements(cls: type, method: str) -> bool:
+    found, attribute = _class_lookup(cls, method)
+    if not found:
+        return False
+    if isinstance(attribute, (staticmethod, classmethod)):
+        attribute = attribute.__func__
+    return callable(attribute) and not getattr(attribute, "__isabstractmethod__", False)
+
+
+def declared_capabilities(backend: Any) -> FrozenSet[ContractOperation]:
+    """Return the release-contract operations ``backend`` declares.
+
+    ``backend`` is a backend class or an instance of one. The declaration is
+    the nearest ``contract_operations`` entry in the class dictionaries of
+    its MRO; a class that has none declares nothing. Which methods the class
+    defines never adds to it.
+
+    Raises:
+        CapabilityDeclarationError: the declaration is not exactly a
+            ``frozenset`` of :class:`ContractOperation` members (a subclass or
+            a look-alike is refused), or names an operation whose method the
+            class does not implement concretely. An invalid declaration
+            refuses every requirement, not only the operations it misstates.
+    """
+    cls = _backend_class(backend)
+    found, declared = _class_lookup(cls, DECLARATION_ATTRIBUTE)
+    if not found:
+        return frozenset()
+    # Exact types, not isinstance: a frozenset subclass can override its
+    # iteration and a look-alike element can answer ``__class__`` and ``==``
+    # however it likes.
+    where = f"{_class_name(cls)}.{DECLARATION_ATTRIBUTE}"
+    if type(declared) is not frozenset:
+        raise CapabilityDeclarationError(
+            f"{where} must be a frozenset of ContractOperation, "
+            f"not a {_class_name(type(declared))}"
+        )
+    strays = _foreign_types(declared)
+    if strays:
+        raise CapabilityDeclarationError(
+            f"{where} must be a frozenset of ContractOperation, "
+            f"but holds {', '.join(strays)}"
+        )
+    unimplemented = sorted(
+        operation.value for operation in declared if not _implements(cls, operation.value)
+    )
+    if unimplemented:
+        raise CapabilityDeclarationError(
+            f"{_class_name(cls)} declares operations it does not implement: "
+            f"{', '.join(unimplemented)}"
+        )
+    return declared
+
+
+def require_capabilities(
+    backend: Any, required: Iterable[ContractOperation], *, needed_by: str
+) -> None:
+    """Refuse by name unless ``backend`` declares every operation in ``required``.
+
+    A strategy calls this with the whole set it needs before it takes any
+    lock or causes any side effect. ``needed_by`` names the strategy or
+    operation asking, and leads the refusal message.
+
+    Raises:
+        MissingCapabilityError: one or more operations are not declared; its
+            ``missing`` lists all of them, sorted by name.
+        CapabilityDeclarationError: the backend's declaration is invalid.
+        TypeError: ``required`` holds something other than a
+            :class:`ContractOperation`, or ``needed_by`` is empty.
+    """
+    if not isinstance(needed_by, str) or not needed_by.strip():
+        raise TypeError("needed_by must name the strategy that needs the operations")
+    needed = frozenset(required)
+    stray = _foreign_types(needed)
+    if stray:
+        raise TypeError(
+            f"required operations must be ContractOperation members, not {', '.join(stray)}"
+        )
+    missing = tuple(
+        sorted(needed - declared_capabilities(backend), key=lambda operation: operation.value)
+    )
+    if missing:
+        raise MissingCapabilityError(_class_name(_backend_class(backend)), needed_by, missing)
+
+
+# ---------------------------------------------------------------------------
+# Exact identities (X2)
+# ---------------------------------------------------------------------------
+
+
+_MOVING_ALIASES = frozenset({"latest", "current"})
+
+
+class InexactIdentityError(DeployManagerError, ValueError):
+    """A value that does not name exactly one object.
+
+    A tag, a moving alias such as ``latest`` or ``current``, or a malformed
+    id. Raised when an identity type is constructed, before it can reach a
+    provider.
+    """
+
+
+class _ExactIdentity:
+    """Base of the identity types below; their validation is final.
+
+    A subclass could override ``__post_init__`` (or any check it relies on)
+    and so hold a tag, which is why subclassing an identity type is refused.
+    This stops a lenient subclass written by mistake. Like the frozen
+    dataclass itself, it cannot stop code set on defeating it (a mixin whose
+    ``__init_subclass__`` skips ``super()``, or ``object.__setattr__``); a
+    consumer that must be certain checks ``type(value) is <IdentityType>``.
+    """
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if _TYPE_BASES.__get__(cls) != (_ExactIdentity,):
+            raise TypeError(f"{_class_name(cls)}: a release identity type cannot be subclassed")
+
+
+def _text(kind: str, value: object) -> str:
+    # Exactly ``str``: a subclass could override ``strip`` or ``startswith``
+    # and slip an alias past the checks below.
+    if type(value) is not str:
+        raise TypeError(f"{kind} must be a str, not {_class_name(type(value))}")
+    return value
+
+
+def _refuse_alias(kind: str, value: str) -> None:
+    if value.strip().lower() in _MOVING_ALIASES:
+        raise InexactIdentityError(
+            f"{kind} {value!r} is a moving alias; a release names one exact object"
+        )
+
+
+_SHA256_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+_REGISTRY_HOST = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*"
+    r"(?::[0-9]+)?"
+)
+_REPOSITORY_COMPONENT = re.compile(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*")
+_MAX_REPOSITORY_LENGTH = 255
+_DIGEST_FORM = "repository@sha256:<64 lowercase hex>"
+
+
+def _image_tag(repository: str) -> Optional[str]:
+    """Return the tag a repository string carries, if it carries one.
+
+    A tag follows the last ``:`` of the last path component; a ``:`` in an
+    earlier component is a registry port.
+    """
+    last = repository.rsplit("/", 1)[-1]
+    if ":" in last:
+        return last.split(":", 1)[1]
+    return None
+
+
+def _invalid_repository(repository: str) -> InexactIdentityError:
+    return InexactIdentityError(f"image repository {repository!r} is not a valid repository name")
+
+
+def _check_repository(repository: str) -> None:
+    if "@" in repository:
+        raise _invalid_repository(repository)
+    tag = _image_tag(repository)
+    if tag is not None:
+        raise InexactIdentityError(
+            f"image {repository!r} names the tag {tag!r}; a release image is "
+            f"named by digest alone, {_DIGEST_FORM}"
+        )
+    components = repository.split("/")
+    first = components[0]
+    if len(components) > 1 and ("." in first or ":" in first or first == "localhost"):
+        valid = _REGISTRY_HOST.fullmatch(first) is not None
+        components = components[1:]
+    else:
+        valid = True
+    if (
+        not valid
+        or not 0 < len(repository) <= _MAX_REPOSITORY_LENGTH
+        or not all(_REPOSITORY_COMPONENT.fullmatch(component) for component in components)
+    ):
+        raise _invalid_repository(repository)
+
+
+@dataclass(frozen=True)
+class ImageDigestRef(_ExactIdentity):
+    """An image named by its content digest: ``repository@sha256:<64 hex>``.
+
+    A tag is refused, ``latest`` and ``current`` included: a tag can be moved
+    to other content between a release and its rollback; a digest cannot.
+    """
+
+    repository: str
+    digest: str
+
+    def __post_init__(self) -> None:
+        _check_repository(_text("image repository", self.repository))
+        digest = _text("image digest", self.digest)
+        if _SHA256_DIGEST.fullmatch(digest) is None:
+            raise InexactIdentityError(
+                f"image digest {digest!r} is not sha256:<64 lowercase hex>; "
+                f"a release image is {_DIGEST_FORM}"
+            )
+
+    @classmethod
+    def parse(cls, reference: str) -> "ImageDigestRef":
+        """Build from ``repository@sha256:<digest>``, refusing any other form."""
+        repository, at, digest = _text("image reference", reference).partition("@")
+        if not at:
+            _check_repository(repository)
+            raise InexactIdentityError(
+                f"image {reference!r} names no digest; a release image is {_DIGEST_FORM}"
+            )
+        return cls(repository, digest)
+
+    def __str__(self) -> str:
+        return f"{self.repository}@{self.digest}"
+
+
+class SecretStoreKind(Enum):
+    """The secret store a reference belongs to; each pins versions its own way."""
+
+    #: Google Secret Manager: a version is a positive integer.
+    SECRET_MANAGER = "secret_manager"
+    #: Azure Key Vault: a version is a 32-character lowercase hex id.
+    KEY_VAULT = "key_vault"
+
+
+_SECRET_RULES: dict[SecretStoreKind, Tuple[re.Pattern[str], re.Pattern[str], str]] = {
+    SecretStoreKind.SECRET_MANAGER: (
+        re.compile(r"[A-Za-z0-9_-]{1,255}"),
+        re.compile(r"[1-9][0-9]*"),
+        "a positive integer without leading zeros",
+    ),
+    SecretStoreKind.KEY_VAULT: (
+        re.compile(r"[0-9A-Za-z-]{1,127}"),
+        re.compile(r"[0-9a-f]{32}"),
+        "32 lowercase hex characters",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class VersionedSecretRef(_ExactIdentity):
+    """One pinned version of one secret in one kind of store.
+
+    The version must be the store's exact version id. ``latest``, ``current``
+    and any other alias are refused: an alias can resolve to different values
+    for two instances of the same revision.
+    """
+
+    store: SecretStoreKind
+    name: str
+    version: str
+
+    def __post_init__(self) -> None:
+        if type(self.store) is not SecretStoreKind:
+            raise TypeError(
+                f"secret store must be a SecretStoreKind, not {_class_name(type(self.store))}"
+            )
+        name = _text("secret name", self.name)
+        version = _text("secret version", self.version)
+        name_rule, version_rule, version_form = _SECRET_RULES[self.store]
+        if name_rule.fullmatch(name) is None:
+            raise InexactIdentityError(
+                f"secret name {name!r} is not a valid {self.store.value} secret name"
+            )
+        _refuse_alias(f"secret {name!r} version", version)
+        if version_rule.fullmatch(version) is None:
+            raise InexactIdentityError(
+                f"secret {name!r} version {version!r} is not a pinned "
+                f"{self.store.value} version ({version_form})"
+            )
+
+
+_PARENT_NAME = re.compile(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_CHILD_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,251}[a-z0-9])?")
+
+
+def _check_child_id(kind: str, parent_kind: str, parent: object, name: object) -> None:
+    """Refuse a value that cannot be the exact id of a child of ``parent``.
+
+    Both declared backends name a revision under its service and a job
+    execution under its job (Cloud Run ``<service>-00001-abc`` and
+    ``<job>-abc12``; Container Apps ``<app>--suffix`` and ``<job>-suffix``),
+    so an id without that prefix is a tag or an alias, never an exact id.
+    The prefix is necessary, not sufficient: it does not prove which parent
+    a backend will resolve the id under.
+    """
+    parent = _text(f"{parent_kind} name", parent)
+    name = _text(f"{kind} id", name)
+    if _PARENT_NAME.fullmatch(parent) is None:
+        raise InexactIdentityError(f"{parent_kind} name {parent!r} is not a valid name")
+    _refuse_alias(kind, name)
+    prefix = f"{parent}-"
+    if not name.startswith(prefix) or _CHILD_NAME.fullmatch(name) is None:
+        raise InexactIdentityError(
+            f"{kind} {name!r} is not an exact {kind} id of {parent_kind} {parent!r}: "
+            f"an exact id starts with {prefix!r}; a tag or alias is refused"
+        )
+
+
+@dataclass(frozen=True)
+class RevisionId(_ExactIdentity):
+    """The exact id of one revision of one service."""
+
+    service: str
+    name: str
+
+    def __post_init__(self) -> None:
+        _check_child_id("revision", "service", self.service, self.name)
+
+    def __str__(self) -> str:
+        return self.name
+
+
+@dataclass(frozen=True)
+class JobExecutionId(_ExactIdentity):
+    """The exact id of one execution of one job."""
+
+    job: str
+    name: str
+
+    def __post_init__(self) -> None:
+        _check_child_id("job execution", "job", self.job, self.name)
+
+    def __str__(self) -> str:
+        return self.name
