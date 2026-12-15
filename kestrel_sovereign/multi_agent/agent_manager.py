@@ -122,6 +122,7 @@ from kestrel_sovereign.storage.retirement import (
 )
 
 from .agent_release import (
+    NOT_YET_RELEASED,
     RELEASE_DELEGATED_REFUND,
     RELEASE_QUARANTINE,
     RELEASE_REOPEN,
@@ -1043,6 +1044,28 @@ def _loaded_agent_did(agent: object) -> Optional[str]:
     return None
 
 
+_AGENT_SHUTDOWN_STARTED = "_agent_manager_shutdown_started"
+
+
+def _mark_agent_shutdown_started(agent: object) -> None:
+    """Record on ``agent`` that its shutdown has started (#4328).
+
+    An agent object's shutdown is never undone: a stopped agent is reloaded
+    as a new object. The mark is a plain attribute, so the manager keeps no
+    reference to the agent for it.
+    """
+    setattr(agent, _AGENT_SHUTDOWN_STARTED, True)
+
+
+def _agent_shutdown_started(agent: object) -> bool:
+    """Whether ``_mark_agent_shutdown_started`` marked ``agent``.
+
+    Read from the instance dictionary, so a dynamic test proxy cannot
+    fabricate the mark.
+    """
+    return getattr(agent, "__dict__", {}).get(_AGENT_SHUTDOWN_STARTED) is True
+
+
 def _loaded_agent_bound_dids(agent: object) -> frozenset[str]:
     """Return the stable DID and verified runtime-identity aliases.
 
@@ -1516,6 +1539,7 @@ class AgentManager:
         base_data_dir: Optional[Path] = None,
         *,
         startup_config_path: Optional[Path] = None,
+        startup_roster_source_path: Optional[Path] = None,
         startup_runtime_env: Optional[Mapping[str, str]] = None,
         startup_roster_enabled: bool = True,
         standalone_spawn_tree: bool = False,
@@ -1565,6 +1589,12 @@ class AgentManager:
             else self._base_data_dir / "multi_agent.toml"
         )
         configured_roster = Path(configured_roster).expanduser()
+        self._startup_active_roster_source_path = configured_roster.absolute()
+        source_roster = (
+            startup_roster_source_path
+            if startup_roster_source_path is not None else configured_roster
+        )
+        self._startup_roster_source_path = Path(source_roster).expanduser().absolute()
         self._startup_config_path = (
             configured_roster.resolve()
             if startup_roster_enabled and configured_roster.is_file()
@@ -1917,6 +1947,31 @@ class AgentManager:
             runtime_env=self._startup_runtime_env,
             runtime_base=self._base_data_dir,
         )
+
+    def _current_agent_feature_profile(
+        self, name: str, fallback_features: Optional[set[str]] = None,
+    ) -> Optional[set[str]]:
+        """Read the roster profile that the next hosted startup will use."""
+        path = self._startup_roster_source_path
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            if path == self._startup_active_roster_source_path:
+                if self._startup_config_path is None:
+                    return fallback_features
+                raise ValueError("Startup roster disappeared after this host began") from None
+            path = self._startup_active_roster_source_path
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                if self._startup_config_path is None:
+                    return fallback_features
+                raise ValueError("Startup roster disappeared after this host began") from None
+        roster = self._load_startup_config(path)
+        config = roster.agents.get(name)
+        if not isinstance(config, LocalAgentConfig):
+            raise ValueError(f"Agent {name!r} is not a local entry in the startup roster")
+        return set(config.features) if config.features is not None else None
 
     def _isolated_runtime_scope(self, agent_did: str) -> tuple[Path, str]:
         """Return this host's canonical mutable runtime scope for one agent.
@@ -3216,6 +3271,13 @@ class AgentManager:
                     semantic_maintenance_allow_prior_verified_snapshot=(
                         semantic_maintenance_allow_prior_verified_snapshot
                     ),
+                )
+
+            if self._startup_roster_enabled:
+                agent._restart_feature_profile_resolver = (
+                    lambda agent_name=name, fallback=allowed_features: (
+                        self._current_agent_feature_profile(agent_name, fallback)
+                    )
                 )
 
             # Ready hooks may invoke cognition during initialize(), while the
@@ -10266,6 +10328,7 @@ class AgentManager:
                         release_failure is not None
                         and budget_release.release_id
                         not in reported_budget_release_failures
+                        and not self._owed_to_an_operator_only(release_failure)
                     ):
                         record_budget_release_failure(
                             budget_release.release_id,
@@ -11439,7 +11502,9 @@ class AgentManager:
         live. Its obligations stay durable, into the next lifespan, and are
         reported as not yet released instead of refusing the stop; a refusal
         would fail the sweep and, with it, every later lifespan (rv-4328-18
-        B2).
+        B2). That holds for a store it cannot read too: stopping the creditor
+        writes nothing to the store, so the sweep stops it and reports what it
+        may be owed as not yet released.
         """
         store = self._delegated_obligations()
         try:
@@ -11450,6 +11515,14 @@ class AgentManager:
                     if record not in owed
                 ]
         except DelegatedObligationStoreError as error:
+            if terminal_fleet_shutdown:
+                logger.warning(
+                    "Stopping agent %r in the fleet shutdown although its "
+                    "delegated refund obligations cannot be read (%s): any it "
+                    "is owed are %s and stay in the store for the next lifespan",
+                    name, error, NOT_YET_RELEASED,
+                )
+                return
             raise ValueError(
                 f"Cannot remove '{name}': its delegated refund obligations "
                 f"cannot be read ({error})."
@@ -11500,20 +11573,35 @@ class AgentManager:
         (``_hold_owned_by_obligation``). Neither counts then; only a hold that
         is still live does. ``name``'s own refund then waits, as an
         obligation, for theirs (``awaiting_child_settlement``), so nothing is
-        stranded (#4328).
+        stranded (#4328). An unreadable store does not refuse the sweep
+        either: only the live in-memory holds count then (see
+        ``_hold_owned_by_obligation``), so a leaf is still stopped before its
+        parent.
         """
         try:
-            obligations = self._delegated_obligations().obligations()
+            obligations: Optional[list] = self._delegated_obligations().obligations()
         except DelegatedObligationStoreError:
-            logger.error(
-                "Delegated obligations cannot be read; %r is treated as having "
-                "budgeted descendants",
+            if not terminal_fleet_shutdown:
+                logger.error(
+                    "Delegated obligations cannot be read; %r is treated as having "
+                    "budgeted descendants",
+                    name,
+                    exc_info=True,
+                )
+                return True
+            logger.warning(
+                "Delegated obligations cannot be read; in the fleet shutdown "
+                "only live delegated holds keep %r live",
                 name,
                 exc_info=True,
             )
-            return True
+            obligations = None
         if terminal_fleet_shutdown:
-            recorded = {record.key for record in obligations}
+            recorded = (
+                None if obligations is None
+                else {record.key for record in obligations}
+            )
+            obligations = obligations or []
             holds = {
                 held_name for held_name in self._child_budgets
                 if not self._hold_owned_by_obligation(held_name, recorded)
@@ -11636,13 +11724,15 @@ class AgentManager:
             return True
         stopped_owing_dids: set[str] = set()
         if terminal_fleet_shutdown:
+            recorded: Optional[set[tuple[str, str]]]
             try:
                 recorded = {
                     record.key for record in self._delegated_obligations().obligations()
                 }
             except DelegatedObligationStoreError:
-                # Fail closed: no hold is owned by an obligation it cannot read.
-                recorded = set()
+                # Unreadable: the sweep stops a gate-held child's parent
+                # anyway (``_hold_owned_by_obligation``).
+                recorded = None
             stopped_owing_dids = {
                 mandate.child_did
                 for child_name, mandate in self._child_mandates.items()
@@ -11761,9 +11851,15 @@ class AgentManager:
     ) -> None:
         """Retain ``agent``'s storage handle as its shutdown starts.
 
-        Called before any release of the agent is attempted. Only the agent's
-        primary database and the shutdown future are kept, never the agent.
+        Called before any release of the agent is attempted, at every start
+        of an agent's shutdown. Only the agent's primary database and the
+        shutdown future are kept, never the agent. The agent is marked as
+        shutting down for good (``_agent_shutdown_started``): its handle is
+        dropped once its storage lets go, which can be before the agent is
+        unpublished, and a creditor whose wallet may be closing is never
+        paid (``_live_creditor``).
         """
+        _mark_agent_shutdown_started(agent)
         self._releases().retain(
             name, agent_storage_retirement_handle(agent, shutdown=shutdown),
         )
@@ -11862,8 +11958,12 @@ class AgentManager:
         again, and is paid only into its own live creditor's wallet. An
         obligation whose debtor still holds its budget, or whose storage has
         not let go, is skipped, never overtaken.
+
+        The creditor is found by its publication, not its public route: a
+        TTL expiry fences a creditor that is still live (``_live_creditor``
+        decides that), and its refunds must stay payable.
         """
-        creditor = self.get_agent(creditor_name)
+        _routing_name, creditor = self._published_agent_binding(creditor_name)
         creditor_did = _loaded_agent_did(creditor) if creditor is not None else None
         wallet = getattr(creditor, "wallet", None)
         if (
@@ -12159,13 +12259,18 @@ class AgentManager:
 
         A delegated refund is paid only into its original creditor's wallet
         while that creditor is live (rv-4328-3): never re-targeted, and never
-        into a wallet that is closing or closed. A creditor is shutting down
-        once its public route is fenced (``remove_agent`` fences it before
-        its shutdown starts). Every refund path asks this one predicate.
+        into a wallet that is closing or closed. A creditor's wallet closes
+        only once its shutdown has started, which ``_retain_agent_storage``
+        marks on the agent before it starts (``_agent_shutdown_started``);
+        that mark outlasts its storage letting go. A fenced route alone is
+        not a shutdown: a TTL expiry fences a creditor and its whole tree
+        (``fence_expired_spawn_routes``) before its children are removed and
+        refund into its still-open wallet. Every refund path asks this one
+        predicate.
         """
         name = self._agent_names.get(creditor_did)
         creditor = self._agents.get(name) if isinstance(name, str) else None
-        if creditor is None or self._agent_route_is_fenced(name, creditor):
+        if creditor is None or _agent_shutdown_started(creditor):
             return None
         return creditor
 
@@ -12486,7 +12591,10 @@ class AgentManager:
         if self._inflight_removal_budget_releases_by_child.get(record.child_name) is record:
             self._inflight_removal_budget_releases_by_child.pop(record.child_name, None)
         failure = owned_task_error(task)
-        if failure is not None:
+        if failure is not None and not self._owed_to_an_operator_only(failure):
+            # A refund an operator hold owns is not unsafe evidence: its
+            # committed obligation is, and a later drain must not report it
+            # as a failure (rv-4328-18 B2). Its own caller still sees it.
             self._record_unsafe_removal_budget_release_failure(record, failure)
 
     async def _await_child_budget_release_cancellation_safe(
@@ -14147,7 +14255,7 @@ class AgentManager:
             )
 
     def _child_stopped_owing_durably(
-        self, child_name: str, recorded: set[tuple[str, str]],
+        self, child_name: str, recorded: Optional[set[tuple[str, str]]],
     ) -> bool:
         """Whether ``child_name`` is stopped and owes only what stays durable.
 
@@ -14180,23 +14288,51 @@ class AgentManager:
             return True
 
     def _hold_owned_by_obligation(
-        self, child_name: str, recorded: set[tuple[str, str]],
+        self, child_name: str, recorded: Optional[set[tuple[str, str]]],
     ) -> bool:
         """Whether ``child_name``'s hold is stopped, gate-held and recorded.
 
-        ``recorded`` holds the keys of the durable obligations. The hold is
-        owned by its obligation when the child is stopped, its refund was
-        held by the release gate (``_stopped_with_held_refund``), and its
-        obligation pointer was committed: then the debt survives this process
-        without the in-memory hold (#4328).
+        For the non-destructive fleet sweep only. ``recorded`` holds the keys
+        of the durable obligations. The hold is owned by its obligation when
+        the child is stopped, its refund was held by the release gate
+        (``_stopped_with_held_refund``), and its obligation pointer was
+        committed: then the debt survives this process without the in-memory
+        hold (#4328).
+
+        ``recorded`` is None when the store cannot be read. A gate-held hold
+        counts as owned then: no settlement pass runs once the sweep has
+        started and stopping an agent writes nothing to the store, so keeping
+        its parent live would protect nothing and fail the sweep.
         """
         if not self._stopped_with_held_refund(child_name):
             return False
+        if recorded is None:
+            return True
         entry = self._child_budgets.get(child_name)
         allocation = getattr(entry[0], "allocation", None) if entry else None
         return allocation is not None and (
             allocation.allocation_id, allocation.parent_did
         ) in recorded
+
+    def _owed_to_an_operator_only(self, failure: BaseException) -> bool:
+        """Whether ``failure`` is only refunds an operator hold owns (#4328).
+
+        A refund in operator_conflict_hold raises :class:`DelegatedRefundHeld`
+        once its obligation is committed; that obligation owns it from then
+        on, so it carries into the next lifespan and must not keep one out
+        (rv-4328-18 B2). True only when every leaf of ``failure`` is such a
+        refund and the store, read now, holds its obligation as an operator
+        hold. Anything else, or an unreadable store, is a failure.
+        """
+        if isinstance(failure, BaseExceptionGroup):
+            return all(self._owed_to_an_operator_only(leaf) for leaf in failure.exceptions)
+        if not isinstance(failure, DelegatedRefundHeld):
+            return False
+        try:
+            recorded = self._delegated_obligations().get(*failure.obligation.key)
+        except DelegatedObligationStoreError:
+            return False
+        return recorded is not None and recorded.is_operator_hold
 
     def _stopped_with_held_refund(self, child_name: str) -> bool:
         """Whether ``child_name`` is stopped and its refund was held (#4328).
@@ -16329,11 +16465,29 @@ class AgentManager:
             failures.append(failure)
             logger.warning("Could not completely shut down agent %r: %s", name, failure)
 
+        def record_outcome(name: str, failure: Exception) -> None:
+            """A removal's raised outcome: a failure, unless a refund it owes.
+
+            A refund in operator_conflict_hold is owned by its committed
+            obligation, which carries into the next lifespan. The sweep stops
+            the agent and reports that refund not yet released; recording it
+            as a failure would keep every later lifespan out (rv-4328-18 B2).
+            A DELETE or terminate still raises it to its caller.
+            """
+            if not self._owed_to_an_operator_only(failure):
+                record_failure(name, failure)
+                return
+            logger.warning(
+                "Agent %r is stopped, but its delegated refund is %s: its "
+                "obligation is held for an operator: %s",
+                name, NOT_YET_RELEASED, failure,
+            )
+
         async def attempt_removal(name: str, *, unpublished_hold: bool = False) -> None:
             """Attempt one removal without allowing it to abort the fleet sweep."""
             nonlocal cancelled
             attempted_names.add(name)
-            failure_recorded = False
+            outcome_recorded = False
             admitted_budget_release: Optional[InflightRemovalBudgetRelease] = None
             release_ids_before_attempt = self._removal_budget_release_ids_for_child(
                 name
@@ -16381,13 +16535,13 @@ class AgentManager:
                 removed = fully_removed(name)
                 if is_execution_control_error(exc):
                     record_failure(name, exc)
-                    failure_recorded = True
+                    outcome_recorded = True
                 elif not removed:
                     record_failure(
                         name,
                         RuntimeError("removal was interrupted before completion"),
                     )
-                    failure_recorded = True
+                    outcome_recorded = True
             except BaseExceptionGroup as exc:
                 # A lifecycle owner can retain cancellation and an ordinary
                 # cleanup failure in one group.  As with admitted spawns,
@@ -16401,7 +16555,7 @@ class AgentManager:
                 assert expected is not None or is_execution_control_error(exc)
                 removed = fully_removed(name)
                 record_failure(name, exc if is_execution_control_error(exc) else expected)
-                failure_recorded = True
+                outcome_recorded = True
                 if admitted_budget_release is not None:
                     reported_budget_release_failures.add(
                         admitted_budget_release.release_id
@@ -16413,8 +16567,8 @@ class AgentManager:
                     )
             except Exception as exc:
                 removed = fully_removed(name)
-                record_failure(name, exc)
-                failure_recorded = True
+                record_outcome(name, exc)
+                outcome_recorded = True
                 if admitted_budget_release is not None:
                     # Keep its retained unsafe metadata for a later terminal
                     # drain, but this fleet shutdown already names the exact
@@ -16464,7 +16618,7 @@ class AgentManager:
                             withdrawals.extend(value for value in _explicit_control_chain(error)
                                                if isinstance(value, asyncio.CancelledError)
                                                and all(value is not prior for prior in withdrawals))
-            elif not failure_recorded and self._stopped_with_held_refund(name):
+            elif not outcome_recorded and self._stopped_with_held_refund(name):
                 # Stopped; its refund was held by the release gate while its
                 # storage had not let go, and its durable obligation owns it.
                 # Not a failure: the sweep reports it not yet released (#4328).
@@ -16472,7 +16626,7 @@ class AgentManager:
                     "Agent %r is stopped, but its delegated refund is held: its "
                     "storage has not let go", name,
                 )
-            elif not failure_recorded:
+            elif not outcome_recorded:
                 record_failure(
                     name,
                     RuntimeError("remove_agent returned False; agent remains published"),

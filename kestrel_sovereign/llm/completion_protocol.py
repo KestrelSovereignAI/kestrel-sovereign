@@ -28,7 +28,7 @@ def decode_tool_arguments(arguments: Any) -> dict[str, Any]:
 
 def response_usage_only(response: LLMResponse) -> LLMResponse:
     """Retain native counts and completion metadata without text or tool effects."""
-    return LLMResponse(
+    usage = LLMResponse(
         input_tokens=response.input_tokens,
         output_tokens=response.output_tokens,
         total_tokens=response.total_tokens,
@@ -36,6 +36,10 @@ def response_usage_only(response: LLMResponse) -> LLMResponse:
         cache_read_input_tokens=response.cache_read_input_tokens,
         stop_reason=response.stop_reason,
     )
+    model = getattr(response, "model", None)
+    if isinstance(model, str) and model:
+        usage.model = model
+    return usage
 
 
 class GenerationProtocolError(IncompleteGenerationError, LLMProtocolError):

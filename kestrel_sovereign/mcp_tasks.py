@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, replace
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 import hashlib
 import json
@@ -112,6 +112,7 @@ class MCPTaskHost:
         self._maintenance_lock = asyncio.Lock()
         self._maintenance_after: str | None = None
         self._maintenance_operations: set[str] = set()
+        self._maintenance_admissions: set[asyncio.Timeout] = set()
         self._accepting, self.retired = True, False
 
     def require_prepared(self):
@@ -346,8 +347,31 @@ class MCPTaskHost:
             # outside the inventory lease to preserve lock ordering.
             for handle, session_id in watches:
                 await register_wait_watch(self.agent, f'mcp:{handle}',
-                    origin_session_id=session_id, rearm=False)
+                    origin_session_id=session_id, rearm=False,
+                    admission=self.maintenance_admission, require_current=self.require_current)
         return due
+
+    @asynccontextmanager
+    async def maintenance_admission(self):
+        """Interrupt a pending maintenance admission or native read on withdrawal.
+
+        The caller must leave this scope before starting any durable write or
+        retiring the original transport.
+        """
+        self.require_current()
+        deadline = asyncio.timeout(None)
+        try:
+            async with deadline:
+                self._maintenance_admissions.add(deadline)
+                try:
+                    yield
+                finally:
+                    self._maintenance_admissions.remove(deadline)
+                self.require_current()
+        except TimeoutError as error:
+            if deadline.expired():
+                raise HostCapabilityAccessDenied('Original MCP Task maintenance was withdrawn') from error
+            raise
 
     async def _maintain(self, *, observe=False):
         self.require_current()
@@ -416,7 +440,11 @@ class MCPTaskHost:
         return tuple(due), tuple(watches)
 
     def withdraw(self):
+        if not self._accepting:
+            return
         self._accepting = False
+        for deadline in self._maintenance_admissions:
+            deadline.reschedule(asyncio.get_running_loop().time())
 
     async def close(self):
         self.withdraw()
@@ -686,7 +714,8 @@ class MCPTaskRound:
 
 
 class MCPTaskHostMixin:
-    # Public capability advertisement is a later acceptance-gated change.
+    supports_mcp_task_maintenance_admission = True
+
     def create_mcp_task_wait_provider(self, feature):
         from kestrel_sovereign.mcp_task_wait import MCPTaskWaitable
 

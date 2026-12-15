@@ -1311,9 +1311,9 @@ class _CodexAppServer:
         if method == "config/read":
             return {"config": {}, "origins": {}}
         if method == "model/list":
-            return {"data": [], "nextCursor": None}
+            return {"data": [{"model": "gpt-5.5", "displayName": "GPT-5.5", "hidden": False}], "nextCursor": None}
         if method == "thread/start":
-            return {"thread": {"id": "thr-1"}}
+            return {"thread": {"id": "thr-1"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False}}
         if method == "turn/start":
             return {"turn": {"id": "turn-1"}}
         raise AssertionError(f"unexpected request: {method}")
@@ -1347,8 +1347,6 @@ class _CodexAppServer:
 async def test_a_codex_turn_reports_its_status_as_the_stop_reason(
     streamed, status, accepted,
 ):
-    from unittest.mock import patch
-
     from kestrel_sovereign.llm.codex_adapter import CodexAdapter
 
     adapter = CodexAdapter()
@@ -1357,12 +1355,11 @@ async def test_a_codex_turn_reports_its_status_as_the_stop_reason(
         client=None, model="gpt-5.5",
         messages=[{"role": "user", "content": "hi"}], session_id=f"s-{streamed}",
     )
-    with patch.object(adapter, "_read_codex_models_cache", return_value=[]):
-        if streamed:
-            items = [i async for i in adapter.get_streaming_response_with_tools(**kwargs)]
-            response = items[-1]
-        else:
-            response = await adapter.get_response(**kwargs)
+    if streamed:
+        items = [i async for i in adapter.get_streaming_response_with_tools(**kwargs)]
+        response = items[-1]
+    else:
+        response = await adapter.get_response(**kwargs)
 
     assert isinstance(response, LLMResponse) and response.content == "ok"
     assert getattr(response, "stop_reason", None) == status

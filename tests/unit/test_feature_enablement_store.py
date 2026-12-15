@@ -4,6 +4,7 @@ startup reconcile-union (bootstrap config ∪ DB deltas)."""
 from __future__ import annotations
 
 import pytest
+from types import SimpleNamespace
 
 from kestrel_sovereign.a2a.stores.unified.feature_enablement_store import (
     FeatureEnablementStore,
@@ -68,13 +69,227 @@ class _UnionAgent:
     from kestrel_sovereign.kestrel_agent import KestrelAgent as _KA
     _effective_allowed_features = _KA._effective_allowed_features
     _disabled_feature_names = _KA._disabled_feature_names
+    _restart_feature_policy = _KA._restart_feature_policy
 
     def __init__(self, allowed, deltas):
         self._allowed_features = allowed
         self._deltas = deltas
+        self.did = None
+        self.storage = None
+        self._feature_enablement_store = SimpleNamespace()
 
     async def get_enablement_deltas(self, kind=None):
         return self._deltas
+
+
+@pytest.mark.asyncio
+async def test_restart_policy_applies_persisted_delta_and_mandate_ceiling():
+    agent = _UnionAgent(
+        {"StrategicMemoryFeature", "SaveFeature", "VoiceFeature"},
+        [{"name": "SaveFeature", "state": "disabled"}],
+    )
+    agent.did = "did:test:child"
+    agent.storage = SimpleNamespace()
+    agent._persisted_spawn_mandate = SimpleNamespace(
+        features_allowed=["StrategicMemoryFeature", "SaveFeature"],
+    )
+
+    allowed, disabled = await agent._restart_feature_policy()
+
+    assert allowed == {"StrategicMemoryFeature"}
+    assert disabled == {"SaveFeature"}
+
+
+@pytest.mark.asyncio
+async def test_strict_restart_policy_includes_host_feature_disables(tmp_path, monkeypatch):
+    from kestrel_sovereign import paths
+
+    (tmp_path / "kestrel.toml").write_text(
+        '[features]\ndisabled = ["SaveFeature"]\n',
+    )
+    monkeypatch.setattr(paths, "project_dir", lambda: tmp_path)
+    monkeypatch.setenv("KESTREL_DISABLED_FEATURES", "StrategicMemoryFeature")
+    agent = _UnionAgent(None, [])
+
+    allowed, disabled = await agent._restart_feature_policy(strict=True)
+
+    assert allowed is None
+    assert {"SaveFeature", "StrategicMemoryFeature"} <= disabled
+
+
+@pytest.mark.asyncio
+async def test_strict_restart_policy_refuses_failed_delta_read(monkeypatch):
+    agent = _UnionAgent(None, [])
+
+    async def unavailable(_kind):
+        raise OSError("enablement read temporarily unavailable")
+
+    monkeypatch.setattr(agent, "get_enablement_deltas", unavailable)
+
+    with pytest.raises(ValueError, match="Cannot read disabled feature deltas"):
+        await agent._restart_feature_policy(strict=True)
+
+
+@pytest.mark.asyncio
+async def test_strict_restart_policy_reads_current_profile():
+    agent = _UnionAgent({"SaveFeature", "StrategicMemoryFeature"}, [])
+    agent._restart_feature_profile_resolver = lambda: {"StrategicMemoryFeature"}
+
+    allowed, _disabled = await agent._restart_feature_policy(strict=True)
+
+    assert allowed == {"StrategicMemoryFeature"}
+    assert agent._allowed_features == {"SaveFeature", "StrategicMemoryFeature"}
+
+
+def test_current_agent_profile_reloads_roster(tmp_path):
+    from kestrel_sovereign.multi_agent.agent_manager import AgentManager
+    from kestrel_sovereign.multi_agent.config import MultiAgentConfig
+
+    roster_path = tmp_path / "multi_agent.toml"
+    roster_path.write_text(
+        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
+        'features = ["StrategicMemoryFeature", "SaveFeature"]\n',
+    )
+    manager = SimpleNamespace(
+        _startup_config_path=roster_path,
+        _startup_roster_source_path=roster_path,
+        _load_startup_config=lambda path: MultiAgentConfig.from_file(path),
+    )
+    assert AgentManager._current_agent_feature_profile(manager, "Emma") == {
+        "StrategicMemoryFeature", "SaveFeature",
+    }
+
+    roster_path.write_text(
+        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
+        'features = ["StrategicMemoryFeature"]\n',
+    )
+    assert AgentManager._current_agent_feature_profile(manager, "Emma") == {
+        "StrategicMemoryFeature",
+    }
+
+
+def test_current_agent_profile_follows_retargeted_roster_symlink(tmp_path):
+    from kestrel_sovereign.multi_agent.agent_manager import AgentManager
+    from kestrel_sovereign.multi_agent.config import MultiAgentConfig
+
+    first = tmp_path / "first.toml"
+    second = tmp_path / "second.toml"
+    first.write_text(
+        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
+        'features = ["StrategicMemoryFeature", "SaveFeature"]\n',
+    )
+    second.write_text(
+        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
+        'features = ["StrategicMemoryFeature"]\n',
+    )
+    source = tmp_path / "multi_agent.toml"
+    source.symlink_to(first)
+    manager = SimpleNamespace(
+        _startup_config_path=first,
+        _startup_roster_source_path=source,
+        _load_startup_config=lambda path: MultiAgentConfig.from_file(path),
+    )
+    assert AgentManager._current_agent_feature_profile(manager, "Emma") == {
+        "StrategicMemoryFeature", "SaveFeature",
+    }
+    source.unlink()
+    source.symlink_to(second)
+    assert AgentManager._current_agent_feature_profile(manager, "Emma") == {
+        "StrategicMemoryFeature",
+    }
+
+    second.write_text('[agents.Emma]\nurl = "https://example.test"\n')
+    with pytest.raises(ValueError, match="not a local entry"):
+        AgentManager._current_agent_feature_profile(manager, "Emma")
+
+
+def test_current_agent_profile_reads_roster_created_after_discovery(tmp_path):
+    from kestrel_sovereign.multi_agent.agent_manager import AgentManager
+    from kestrel_sovereign.multi_agent.config import MultiAgentConfig
+
+    roster_path = tmp_path / "multi_agent.toml"
+    manager = SimpleNamespace(
+        _startup_config_path=None,
+        _startup_active_roster_source_path=roster_path,
+        _startup_roster_source_path=roster_path,
+        _load_startup_config=lambda path: MultiAgentConfig.from_file(path),
+    )
+    discovered = {"StrategicMemoryFeature", "SaveFeature"}
+    assert AgentManager._current_agent_feature_profile(manager, "Emma", discovered) == discovered
+
+    roster_path.write_text(
+        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
+        'features = ["StrategicMemoryFeature"]\n',
+    )
+    assert AgentManager._current_agent_feature_profile(manager, "Emma", discovered) == {
+        "StrategicMemoryFeature",
+    }
+
+
+@pytest.mark.parametrize("active_at_startup", [False, True])
+def test_current_agent_profile_uses_loaded_fallback_until_override_appears(
+    tmp_path, active_at_startup,
+):
+    from kestrel_sovereign.multi_agent.agent_manager import AgentManager
+
+    active = tmp_path / "multi_agent.toml"
+    override = tmp_path / "alternate.toml"
+    if active_at_startup:
+        active.write_text(
+            '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
+            'features = ["StrategicMemoryFeature", "SaveFeature"]\n',
+        )
+    manager = AgentManager(
+        base_data_dir=tmp_path,
+        startup_config_path=active,
+        startup_roster_source_path=override,
+        startup_runtime_env={"KESTREL_MULTI_AGENT_CONFIG": str(override)},
+    )
+    original = {"StrategicMemoryFeature", "SaveFeature"}
+    assert manager._startup_config_path == (
+        active.resolve() if active_at_startup else None
+    )
+    assert manager._current_agent_feature_profile("Emma", original) == original
+
+    active.write_text(
+        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
+        'features = ["StrategicMemoryFeature"]\n',
+    )
+    assert manager._current_agent_feature_profile("Emma", original) == {
+        "StrategicMemoryFeature",
+    }
+
+    override.write_text(
+        '[agents.Emma]\ndata_dir = "agent_data/emma"\nport = 8801\n'
+        'features = ["SaveFeature"]\n',
+    )
+    assert manager._current_agent_feature_profile("Emma", original) == {
+        "SaveFeature",
+    }
+
+
+@pytest.mark.asyncio
+async def test_strict_restart_policy_refuses_missing_enablement_store():
+    agent = _UnionAgent(None, [])
+    agent._feature_enablement_store = None
+
+    with pytest.raises(ValueError, match="Feature enablement store is unavailable"):
+        await agent._restart_feature_policy(strict=True)
+
+
+@pytest.mark.asyncio
+async def test_strict_restart_policy_propagates_execution_authority_loss(monkeypatch):
+    from kestrel_sovereign.execution_custody import ExecutionAuthorityError
+
+    agent = _UnionAgent(None, [])
+
+    async def lost_authority(_kind):
+        raise ExecutionAuthorityError("execution authority lost")
+
+    monkeypatch.setattr(agent, "get_enablement_deltas", lost_authority)
+
+    with pytest.raises(ExecutionAuthorityError, match="execution authority lost"):
+        await agent._restart_feature_policy(strict=True)
 
 
 @pytest.mark.asyncio

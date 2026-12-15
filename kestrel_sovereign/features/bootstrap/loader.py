@@ -17,12 +17,16 @@ Features:
 """
 
 import logging
+from os.path import realpath
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
+from stat import S_ISLNK
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Sequence
 
+from kestrel_sovereign.bootstrap.soul_durability import SOUL_FILENAME
 from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.source_identity import read_file_identity, verified_source_target
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +34,7 @@ logger = logging.getLogger(__name__)
 # SOUL.md gets special treatment in the system prompt wrapper.
 DEFAULT_BOOTSTRAP_FILES = [
     "AGENTS.md",
-    "SOUL.md",
+    SOUL_FILENAME,
     "TOOLS.md",
     "IDENTITY.md",
     "USER.md",
@@ -73,6 +77,14 @@ class IndexOnlyFileError(ValueError):
         )
 
 
+@dataclass(frozen=True)
+class _SourceInspection:
+    """The selected path and the first unusable SOUL seed passed on the way."""
+
+    path: Optional[Path] = None
+    error: Optional[OSError] = None
+
+
 class RenderedSectionOverBudget(Exception):
     """A rendered section has something to show, but even its smallest whole
     form is longer than the room it was offered."""
@@ -90,17 +102,51 @@ class RenderedSection:
     section, so a renderer owns its own budget and says itself what it left
     out; and it reports a section the budget or a failed render left out as
     skipped, never as absent. ``source`` is the file it is rendered from,
-    reported as its path.
+    reported as its path. ``source_matches_loaded`` lets ratification confirm
+    a renderer's source is still the version held by the running feature.
+    ``ratification_ready`` rejects a configured renderer whose current
+    runtime state cannot establish the state a fresh process would render.
     """
 
     name: str
     source: str
     render: Callable[[int], Optional[str]]
+    is_failure: Optional[Callable[[str], bool]] = None
+    source_path: Optional[Callable[[], Optional[str]]] = None
+    source_target: Optional[Callable[[], Optional[str]]] = None
+    source_matches_loaded: Optional[Callable[[], bool]] = None
+    ratification_ready: Optional[Callable[[], Awaitable[bool]]] = None
 
 DEFAULT_MAX_BYTES_PER_FILE = 10_240      # 10 KB
 DEFAULT_MAX_TOTAL_BYTES = 51_200         # 50 KB
 DEFAULT_MAX_CHARS_PER_FILE = 20_000      # Backward compat with context_builder
 DEFAULT_MAX_TOTAL_CHARS = 150_000        # Backward compat with context_builder
+
+
+def configured_bootstrap_budgets(*, strict: bool = False) -> tuple[int, int]:
+    """Read the character limits that a new ContextBuilder will use."""
+    max_per_file = DEFAULT_MAX_CHARS_PER_FILE
+    max_total = DEFAULT_MAX_TOTAL_CHARS
+    from kestrel_sovereign.config import load_section
+
+    if strict:
+        config = load_section("bootstrap", strict=True)
+    else:
+        try:
+            config = load_section("bootstrap")
+        except (OSError, ValueError, TypeError):
+            config = {}  # Preserve ContextBuilder's boot-time default policy.
+        if not isinstance(config, dict):
+            config = {}  # A malformed section must not prevent startup.
+    if config:
+        max_per_file = config.get("max_chars_per_file", max_per_file)
+        max_total = config.get("max_total_chars", max_total)
+    if strict and (
+        type(max_per_file) is not int or max_per_file <= 0
+        or type(max_total) is not int or max_total <= 0
+    ):
+        raise ValueError("Bootstrap character limits must be positive integers")
+    return max_per_file, max_total
 
 # Minimum remaining budget to bother truncating into (otherwise skip the file)
 _MIN_USEFUL_CHARS = 100
@@ -177,6 +223,8 @@ class BootstrapLoader:
         agent_id: Optional[str] = None,
         audit_name_validator: Optional[Callable[[Iterable[str]], object]] = None,
         rendered_sections: Sequence[RenderedSection] = (),
+        budget_resolver: Optional[Callable[[], tuple[int, int]]] = None,
+        strict_source_lookup: bool = False,
     ):
         self._agent_data_path = Path(agent_data_path) if agent_data_path else None
         self._extra_paths: List[Path] = [
@@ -184,25 +232,32 @@ class BootstrapLoader:
         ]
         self._max_chars_per_file = max_chars_per_file
         self._max_total_chars = max_total_chars
+        self._budget_resolver = budget_resolver
+        self._strict_source_lookup = strict_source_lookup
         self._sections: Dict[str, RenderedSection] = {}
         for section in rendered_sections:
             if section.name in self._sections or section.name in INDEX_ONLY_FILES:
                 raise ValueError(f"rendered section name {section.name!r} is taken")
             self._sections[section.name] = section
+        self._rejected_names: set[str] = set()
         order = list(file_order or DEFAULT_BOOTSTRAP_FILES)
         order.extend(name for name in self._sections if name not in order)
+        self._initial_file_order = list(order)
+        self._declared_file_order = list(order)
         self._file_order: List[str] = [
             filename for filename in order
-            if self._admissible(filename, "the file order")
+            if self._admissible(filename, "the file order", existing=True)
         ]
         self._db = db
         self._agent_id = agent_id
+        self._db_config_loaded = not (db is not None and agent_id is not None)
         self._audit_name_validator = audit_name_validator
 
         # Cached content: filename -> content (ordered)
         self._cache: OrderedDict[str, str] = OrderedDict()
         # Track resolved paths for reporting
         self._resolved_paths: Dict[str, str] = {}
+        self._resolved_targets: Dict[str, str] = {}
         # Track files that were included in the prompt only partially.
         # Value is the number of source characters omitted after all
         # per-file and total-budget truncation has been applied.
@@ -211,19 +266,29 @@ class BootstrapLoader:
         # Rendered sections left out, by reason (the budget or a failed
         # render), which list_files reports as skipped, not as missing.
         self._sections_skipped: Dict[str, str] = {}
+        # A rendered section may intentionally return no content when its
+        # supplying feature is disabled. Keep that distinct from a failed
+        # render or an unreadable file for doctrine ratification.
+        self._intentional_omissions: set[str] = set()
+        self._render_failures: set[str] = set()
+        self._load_failures: set[str] = set()
         # Files left unread because they are an index-only file under
         # another name (a link made after the name was admitted).
         self._refused: set = set()
         self._loaded = False
 
-    def is_index_only(self, filename: str) -> bool:
+    def is_index_only(self, filename: str, *, require_access: bool = True) -> bool:
         """Whether ``filename`` names, or opens, a file of
         :data:`INDEX_ONLY_FILES`: by its name in any case, or as the same
         file under another name (a link) in the search paths."""
         if names_index_only_file(filename):
             return True
-        found = self._find_file(filename)
-        return found is not None and self._is_index_only_path(found)
+        # Registration needs an inspectable source even when there is no
+        # index-only file to compare against.
+        source = self._inspect_source(filename)
+        if require_access and source.error is not None:
+            raise source.error
+        return source.path is not None and self._is_index_only_path(source.path)
 
     def _is_index_only_path(self, path: Path) -> bool:
         """Whether ``path`` is the same file as a file of
@@ -235,7 +300,7 @@ class BootstrapLoader:
                     return True
         return False
 
-    def _admissible(self, filename: str, named_by: str) -> bool:
+    def _admissible(self, filename: str, named_by: str, *, existing: bool = False) -> bool:
         """Whether ``filename`` may enter the file order.
 
         The gate every way into the order passes: a file of
@@ -243,7 +308,18 @@ class BootstrapLoader:
         each file's identity again before reading it, for a link made after
         the name was admitted.
         """
-        if self.is_index_only(filename):
+        try:
+            index_only = self.is_index_only(filename, require_access=not existing)
+        except OSError as exc:
+            if filename != SOUL_FILENAME or not existing:
+                raise
+            # Seed lookup errors are carried by the inspection. An error here
+            # means the selected file's index-only identity could not be checked.
+            self._rejected_names.add(filename)
+            logger.warning("Bootstrap: cannot check %s for an index-only alias: %s", filename, exc)
+            return False
+        if index_only:
+            self._rejected_names.add(filename)
             logger.warning(
                 "Bootstrap: %s names %s, which is never loaded as its own "
                 "text; it reaches the prompt only as its index (#4418)",
@@ -276,9 +352,12 @@ class BootstrapLoader:
         self._loaded = False
         self._cache.clear()
         self._resolved_paths.clear()
+        self._resolved_targets.clear()
         self._truncated_chars.clear()
         self._source_chars.clear()
         self._sections_skipped.clear()
+        self._intentional_omissions.clear()
+        self._render_failures.clear()
         self._refused.clear()
         return self.load()
 
@@ -292,6 +371,22 @@ class BootstrapLoader:
     def get_file(self, filename: str) -> Optional[str]:
         """Get the content of a specific bootstrap file, or None."""
         return self.load().get(filename)
+
+    def set_effective_file(
+        self, filename: str, content: Optional[str], *, source: Optional[str] = None,
+    ) -> None:
+        """Replace a loaded value with an authoritative runtime resource."""
+        cache = self.load()
+        if content is None:
+            cache.pop(filename, None)
+            self._resolved_paths.pop(filename, None)
+            self._resolved_targets.pop(filename, None)
+        else:
+            cache[filename] = content
+            self._resolved_paths[filename] = source or f"in-memory:{filename}"
+            self._resolved_targets[filename] = source or f"in-memory:{filename}"
+            if source is not None and filename not in self._refused:
+                self._load_failures.discard(filename)
 
     def list_files(self) -> List[Dict[str, Any]]:
         """List all loaded bootstrap files with metadata.
@@ -328,7 +423,7 @@ class BootstrapLoader:
                 # Rendered, not read: nothing to show is "not found"; a
                 # section the budget or a failed render left out is
                 # "skipped (...)", which bootstrap_reload reports as dropped.
-                found_path = self._find_file(section.source)
+                found_path = self._inspect_source(section.source).path
                 skipped = self._sections_skipped.get(filename)
                 result.append({
                     "name": filename,
@@ -339,7 +434,7 @@ class BootstrapLoader:
                 })
             else:
                 # Try to find the file path even if not loaded
-                found_path = self._find_file(filename)
+                found_path = self._inspect_source(filename).path
                 if filename in self._refused:
                     status = "refused (index-only file)"
                 elif found_path:
@@ -374,10 +469,16 @@ class BootstrapLoader:
         if filename in self._file_order:
             return False
         if not self._admissible(filename, "add_file"):
+            if filename not in self._declared_file_order:
+                self._rejected_names.discard(filename)
             raise IndexOnlyFileError(filename)
         if self._audit_name_validator is not None:
             self._audit_name_validator((*self._file_order, filename))
         self._file_order.append(filename)
+        if filename in self._declared_file_order:
+            self._declared_file_order.remove(filename)
+        self._declared_file_order.append(filename)
+        self._rejected_names.discard(filename)
         # Force reload to pick up the new file
         self._loaded = False
         return True
@@ -392,10 +493,17 @@ class BootstrapLoader:
             True if the file was present and removed.
         """
         if filename not in self._file_order:
+            if filename in self._rejected_names:
+                self._rejected_names.remove(filename)
+                if filename in self._declared_file_order:
+                    self._declared_file_order.remove(filename)
+                return True
             return False
         self._file_order.remove(filename)
+        self._declared_file_order.remove(filename)
         self._cache.pop(filename, None)
         self._resolved_paths.pop(filename, None)
+        self._resolved_targets.pop(filename, None)
         self._truncated_chars.pop(filename, None)
         self._source_chars.pop(filename, None)
         self._sections_skipped.pop(filename, None)
@@ -417,6 +525,61 @@ class BootstrapLoader:
         """Current file loading order."""
         return list(self._file_order)
 
+    @property
+    def intentional_omissions(self) -> set[str]:
+        """Rendered sections that deliberately returned no content on load."""
+        self.load()
+        return set(self._intentional_omissions)
+
+    @property
+    def rejected_names(self) -> set[str]:
+        """Configured names refused before they could enter file_order."""
+        return set(self._rejected_names)
+
+    @property
+    def db_config_loaded(self) -> bool:
+        """Whether the configured bootstrap-file query completed successfully."""
+        return self._db_config_loaded
+
+    async def loaded_from_durable_config(self) -> Optional["BootstrapLoader"]:
+        """Rebuild and load the bootstrap context a new process would see."""
+        if self._budget_resolver is configured_bootstrap_budgets:
+            max_per_file, max_total = configured_bootstrap_budgets(strict=True)
+        elif self._budget_resolver is not None:
+            max_per_file, max_total = self._budget_resolver()
+        else:
+            max_per_file, max_total = self._max_chars_per_file, self._max_total_chars
+        restarted = BootstrapLoader(
+            agent_data_path=str(self._agent_data_path) if self._agent_data_path else None,
+            extra_paths=[str(path) for path in self._extra_paths],
+            max_chars_per_file=max_per_file,
+            max_total_chars=max_total,
+            file_order=self._initial_file_order,
+            db=self._db,
+            agent_id=self._agent_id,
+            audit_name_validator=self._audit_name_validator,
+            rendered_sections=tuple(self._sections.values()),
+            budget_resolver=self._budget_resolver,
+            strict_source_lookup=True,
+        )
+        await restarted.load_db_config()
+        if not restarted.db_config_loaded:
+            return None
+        restarted.load()
+        return restarted
+
+    @property
+    def render_failures(self) -> set[str]:
+        """Rendered sections whose diagnostic text reports a failed source."""
+        self.load()
+        return set(self._render_failures)
+
+    @property
+    def load_failures(self) -> set[str]:
+        """Configured files present but omitted after a load failure."""
+        self.load()
+        return set(self._load_failures)
+
     # ------------------------------------------------------------------
     # Database persistence (bootstrap_config table)
     # ------------------------------------------------------------------
@@ -430,6 +593,11 @@ class BootstrapLoader:
         if not self._db or not self._agent_id:
             return
 
+        from kestrel_sovereign.features.contribution_runtime import (
+            FeatureContributionRuntimeError,
+        )
+
+        self._db_config_loaded = False
         try:
             rows = await self._db.fetchall(
                 """
@@ -441,8 +609,12 @@ class BootstrapLoader:
                 (self._agent_id,),
             )
             if not rows:
+                self._db_config_loaded = True
                 return
 
+            original_order = list(self._file_order)
+            original_declared_order = list(self._declared_file_order)
+            original_rejected = set(self._rejected_names)
             for row in rows:
                 file_name = row[0]
                 enabled = row[2]
@@ -451,17 +623,37 @@ class BootstrapLoader:
                     # Disabled in DB -- remove from order if present
                     if file_name in self._file_order:
                         self._file_order.remove(file_name)
+                    if file_name in self._declared_file_order:
+                        self._declared_file_order.remove(file_name)
+                    self._rejected_names.discard(file_name)
                     continue
 
                 # Add to order if not already present
+                if file_name not in self._declared_file_order:
+                    self._declared_file_order.append(file_name)
                 if file_name not in self._file_order and self._admissible(
-                    file_name, f"a bootstrap_config row of {self._agent_id}"
+                    file_name, f"a bootstrap_config row of {self._agent_id}", existing=True,
                 ):
-                    self._file_order.append(file_name)
+                    self._insert_in_declared_order(file_name, validate_audit=False)
+
+            # Rows are ordered by priority, but a disabling row may follow an
+            # enabling row. Validate the resulting configuration once, after
+            # every row has had its effect.
+            if self._audit_name_validator is not None:
+                try:
+                    self._audit_name_validator(tuple(self._file_order))
+                except (FeatureContributionRuntimeError, ValueError):
+                    self._file_order = original_order
+                    self._declared_file_order = original_declared_order
+                    self._rejected_names = original_rejected
+                    raise
 
             # Invalidate cache so next load() picks up changes
             self._loaded = False
+            self._db_config_loaded = True
 
+        except (FeatureContributionRuntimeError, ValueError):
+            raise
         except Exception as e:
             if is_execution_control_error(e):
                 raise
@@ -516,13 +708,59 @@ class BootstrapLoader:
     # Internal
     # ------------------------------------------------------------------
 
+    def _insert_in_declared_order(self, filename: str, *, validate_audit: bool = True) -> bool:
+        """Admit a repaired/configured name without changing prompt order."""
+        from kestrel_sovereign.features.contribution_runtime import (
+            FeatureContributionRuntimeError,
+        )
+
+        positions = {
+            name: index for index, name in enumerate(self._declared_file_order)
+        }
+        position = positions.get(filename, len(positions))
+        insert_at = next(
+            (
+                index for index, existing in enumerate(self._file_order)
+                if positions.get(existing, len(positions)) > position
+            ),
+            len(self._file_order),
+        )
+        prospective = list(self._file_order)
+        prospective.insert(insert_at, filename)
+        if validate_audit and self._audit_name_validator is not None:
+            try:
+                self._audit_name_validator(tuple(prospective))
+            except (FeatureContributionRuntimeError, ValueError) as exc:
+                self._rejected_names.add(filename)
+                logger.warning(
+                    "Bootstrap: repaired file %s still conflicts with an audit name: %s",
+                    filename, exc,
+                )
+                return False
+        self._file_order = prospective
+        self._rejected_names.discard(filename)
+        return True
+
     def _do_load(self) -> None:
         """Scan directories and load bootstrap files into cache."""
+        declared_positions = {
+            name: index for index, name in enumerate(self._declared_file_order)
+        }
+        for filename in sorted(
+            self._rejected_names,
+            key=lambda name: declared_positions.get(name, len(declared_positions)),
+        ):
+            if self._admissible(filename, "reload", existing=True):
+                self._insert_in_declared_order(filename)
         self._cache.clear()
         self._resolved_paths.clear()
+        self._resolved_targets.clear()
         self._truncated_chars.clear()
         self._source_chars.clear()
         self._sections_skipped.clear()
+        self._intentional_omissions.clear()
+        self._render_failures.clear()
+        self._load_failures.clear()
         self._refused.clear()
 
         if not self._agent_data_path and not self._extra_paths:
@@ -531,6 +769,15 @@ class BootstrapLoader:
 
         total_chars = 0
         missing: List[str] = []
+
+        # A budget break before SOUL must not turn a failed inspection into
+        # an optional absence. Only a successful read or canonical SOUL can
+        # supersede the failed seed.
+        soul = _SourceInspection()
+        if SOUL_FILENAME in self._file_order and SOUL_FILENAME not in self._sections:
+            soul = self._inspect_source(SOUL_FILENAME)
+            if soul.error is not None:
+                self._load_failures.add(SOUL_FILENAME)
 
         for filename in self._file_order:
             section = self._sections.get(filename)
@@ -560,14 +807,18 @@ class BootstrapLoader:
                     if is_execution_control_error(e):
                         raise
                     self._sections_skipped[filename] = _SKIPPED_RENDER_FAILED
+                    self._load_failures.add(filename)
                     logger.error(
                         f"Failed to render bootstrap section {filename}: {e}",
                         exc_info=True,
                     )
                     continue
                 if content is None or not content.strip():
+                    self._intentional_omissions.add(filename)
                     missing.append(filename)
                     continue
+                if section.is_failure is not None and section.is_failure(content):
+                    self._render_failures.add(filename)
                 if len(content) > room:
                     # Never cut: a rendered section states its own omissions,
                     # and a cut would drop that statement or split an entry.
@@ -579,11 +830,21 @@ class BootstrapLoader:
                         "cutting it"
                     )
                     continue
-                source_path = self._find_file(section.source)
+                source_path = (
+                    section.source_path()
+                    if section.source_path is not None
+                    else self._inspect_source(section.source).path
+                )
                 self._cache[filename] = content
                 self._resolved_paths[filename] = (
                     str(source_path) if source_path else section.source
                 )
+                captured_target = (
+                    section.source_target()
+                    if section.source_target is not None
+                    else (realpath(source_path) if source_path else section.source)
+                )
+                self._resolved_targets[filename] = captured_target or f"unknown:{section.source}"
                 self._source_chars[filename] = len(content)
                 total_chars += len(content)
                 logger.info(
@@ -591,8 +852,12 @@ class BootstrapLoader:
                 )
                 continue
 
-            filepath = self._find_file(filename)
+            source = soul if filename == SOUL_FILENAME else self._inspect_source(filename)
+            filepath = source.path
             if filepath is None:
+                if source.error is not None:
+                    logger.warning("Failed to inspect bootstrap file %s: %s", filename, source.error)
+                    continue
                 # All entries in DEFAULT_BOOTSTRAP_FILES are explicitly
                 # optional (see the module docstring). A fresh agent has
                 # none of them, so logging a WARNING per missing file
@@ -613,6 +878,7 @@ class BootstrapLoader:
                 # that file (#4418).
                 if self._is_index_only_path(filepath):
                     self._refused.add(filename)
+                    self._load_failures.add(filename)
                     logger.warning(
                         "Bootstrap: %s is the same file as an index-only "
                         "file (%s); its own text is never loaded (#4418)",
@@ -620,7 +886,17 @@ class BootstrapLoader:
                         ", ".join(sorted(INDEX_ONLY_FILES)),
                     )
                     continue
-                raw_content = filepath.read_text(encoding="utf-8")
+                raw, opened_identity = read_file_identity(filepath)
+                source_target = verified_source_target(filepath, opened_identity)
+                if source_target is None:
+                    raise OSError(
+                        f"Bootstrap source changed while reading: {filepath}"
+                    )
+                # Path.read_text used universal newlines. Preserve those
+                # exact prompt bytes and budgets when moving to descriptor reads.
+                raw_content = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+                if source.error is not None:
+                    self._load_failures.discard(filename)
                 source_chars = len(raw_content)
                 content = raw_content
                 if not content.strip():
@@ -643,6 +919,7 @@ class BootstrapLoader:
 
                 self._cache[filename] = content
                 self._resolved_paths[filename] = str(filepath)
+                self._resolved_targets[filename] = source_target
                 self._source_chars[filename] = source_chars
                 truncated_chars = max(source_chars - len(content), 0)
                 if truncated_chars > 0:
@@ -652,6 +929,7 @@ class BootstrapLoader:
                     f"Loaded bootstrap file: {filename} ({len(content)} chars)"
                 )
             except Exception as e:
+                self._load_failures.add(filename)
                 logger.warning(f"Failed to load bootstrap file {filename}: {e}")
 
         # Single summary line so a fresh agent produces one INFO instead
@@ -671,18 +949,35 @@ class BootstrapLoader:
 
         self._loaded = True
 
-    def _find_file(self, filename: str) -> Optional[Path]:
-        """Find a file across search paths (agent-specific first).
-
-        Returns the first match, giving priority to the agent data path,
-        then extra paths in order.
-        """
+    def _inspect_source(self, filename: str) -> _SourceInspection:
+        """Select in search order, retaining errors separately from the path."""
+        first_error = None
         for directory in self._search_paths():
             candidate = directory / filename
-            if candidate.exists():
-                return candidate
+            if filename == SOUL_FILENAME:
+                try:
+                    try:
+                        entry = candidate.lstat()
+                    except (FileNotFoundError, NotADirectoryError):
+                        continue
+                    if S_ISLNK(entry.st_mode):
+                        candidate.stat()
+                except OSError as exc:
+                    if first_error is None:
+                        first_error = exc
+                    continue
+            elif self._strict_source_lookup:
+                try:
+                    candidate.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise ValueError(f"Cannot inspect bootstrap source {candidate}: {exc}") from exc
+            elif not candidate.exists():
+                continue
+            return _SourceInspection(candidate, first_error)
 
-        return None
+        return _SourceInspection(error=first_error)
 
     def _search_paths(self) -> List[Path]:
         """The directories searched, agent-specific first."""

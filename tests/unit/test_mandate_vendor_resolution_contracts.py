@@ -14,6 +14,7 @@ Regression for issue observed in host.log at
 2026-04-23T14:58+ (see epic #688).
 """
 
+import asyncio
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -69,6 +70,55 @@ class TestBareModelResolution:
         assert pref["vendor"] == "anthropic"
         assert pref["model"] == "claude-opus-4-7"
         assert pref["route"] is None
+
+    @pytest.mark.asyncio
+    async def test_bare_plan_model_uses_the_service_local_live_catalog(self):
+        from unittest.mock import AsyncMock
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
+        svc = _make_service()
+        adapter = CodexAdapter()
+        app = MagicMock(request=AsyncMock(return_value={"data": [{"model": "plan-only"}]}))
+        await adapter._refresh_codex_models(app)
+        plan = _route("openai:plan", "openai", "plan")
+        plan.update(adapter=adapter, model="auto")
+        svc.providers = [plan]
+        cache = _cached([_mk_model("api-only", "openai")])
+        with patch("kestrel_sovereign.llm.model_cache.get_shared_model_cache", return_value=cache), as_operator():
+            svc.set_model_preference("plan-only")
+            assert svc.get_model_preference() == {"vendor": "openai", "model": "plan-only", "route": None}
+            assert svc._model_available_for_route(plan, "plan-only")
+            assert svc._model_available_for_route(plan, "model-added-after-discovery")
+            assert svc._scoped_catalog_model_ids(plan) == {"plan-only"}
+            with pytest.raises(ValueError, match="catalog has no match"):
+                svc.set_model_preference("api-only")
+
+    def test_plan_auto_resolution_ignores_lookup_order_of_scoped_catalogs(self):
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
+        svc = _make_service()
+        svc._route_catalogs = {}
+        plan = _route("openai:plan", "openai", "plan", model="auto")
+        plan["adapter"] = CodexAdapter()
+        svc.providers = [plan]
+        with patch(
+            "kestrel_sovereign.llm.model_selection.resolve_provider_default",
+            side_effect=AssertionError("Codex auto is resolved by the app-server"),
+        ):
+            assert svc._resolve_concrete_model(None, plan) == "auto"
+
+    def test_bare_model_pin_honors_the_requested_route(self):
+        svc = _make_service()
+        svc.providers = [
+            _route("openai:plan", "openai", "plan"),
+            _route("openai:api", "openai", "api"),
+        ]
+        svc._route_catalogs = {"openai:plan": [_mk_model("plan-only", "openai")]}
+        with patch("kestrel_sovereign.llm.model_cache.get_shared_model_cache", return_value=_cached([])):
+            with pytest.raises(ValueError, match="catalog has no match"):
+                svc.set_model_preference("plan-only", route="api")
+            svc.set_model_preference("plan-only", route="plan")
+        assert svc.get_model_preference() == {"vendor": "openai", "model": "plan-only", "route": "plan"}
 
     def test_ambiguous_bare_model_refuses_with_vendor_list(self):
         """A model id served by >1 vendor (e.g. openrouter mirrors) must refuse."""
@@ -258,6 +308,18 @@ class TestExplicitMandateValidation:
             svc.set_model_preference("gpt-5-configured", vendor="openai", route="api")
         assert svc.get_model_preference()["model"] == "gpt-5-configured"
 
+    def test_cold_plan_catalog_refuses_even_its_configured_default(self):
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
+        svc = _make_service()
+        plan = _route("openai:plan", "openai", "plan", model="stale-plan")
+        plan["adapter"] = CodexAdapter()
+        svc.providers = [plan]
+        svc._route_catalogs = {"openai:plan": []}
+        with pytest.raises(ValueError, match="before its live Codex catalog is loaded"):
+            svc.set_model_preference("stale-plan", vendor="openai", route="plan")
+        assert svc.get_model_preference()["model"] is None
+
     def test_route_scoped_catalog_enforced(self):
         """A route with its OWN catalog (e.g. codex/openai:plan) must serve from it."""
         svc = _make_service()
@@ -277,15 +339,161 @@ class TestExplicitMandateValidation:
             with pytest.raises(ValueError):
                 svc.set_model_preference("gpt-5-pro", vendor="openai", route="plan")
 
-    def test_empty_route_catalog_permits_coldstart(self):
-        """An empty (unbuilt) route-scoped catalog is 'unknown' → permit."""
+    def test_empty_route_catalog_refuses_plan_pin_until_discovery(self):
+        """The plan route needs live evidence before persisting a model pin."""
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
         svc = _make_service()
-        svc.providers = [_route("openai:plan", "openai", "plan")]
+        plan = _route("openai:plan", "openai", "plan")
+        plan["adapter"] = CodexAdapter()
+        svc.providers = [plan]
         svc._route_catalogs = {"openai:plan": []}  # not yet built
         cache = _cached([_mk_model("gpt-5-codex", "openai")])
         with patch("kestrel_sovereign.llm.model_cache.get_shared_model_cache", return_value=cache):
-            svc.set_model_preference("gpt-5-anything", vendor="openai", route="plan")
-        assert svc.get_model_preference()["model"] == "gpt-5-anything"
+            with pytest.raises(ValueError, match="live Codex catalog"):
+                svc.set_model_preference("gpt-5-anything", vendor="openai", route="plan")
+        assert svc.get_model_preference()["model"] is None
+
+    @pytest.mark.asyncio
+    async def test_configured_non_codex_plan_adapter_does_not_require_codex_discovery(self):
+        from unittest.mock import AsyncMock
+        from kestrel_sovereign.llm.openai_adapter import OpenAIAdapter
+
+        svc = _make_service()
+        plan = _route("openai:plan", "openai", "plan", model="configured-model")
+        plan["adapter"] = OpenAIAdapter()
+        svc.providers = [plan]
+        svc.discover_models_for_route = AsyncMock()
+        await svc.prepare_plan_pin("configured-model", "openai", "plan")
+        svc.set_model_preference("configured-model", vendor="openai", route="plan")
+        assert svc.get_model_preference()["model"] == "configured-model"
+        svc.discover_models_for_route.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "vendor,route,api_serves_model",
+        [("openai", None, False), ("openai", None, True), (None, "plan", False)],
+    )
+    async def test_cold_plan_pin_refreshes_only_when_it_needs_plan(self, vendor, route, api_serves_model):
+        from unittest.mock import AsyncMock
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
+        svc = _make_service()
+        adapter = CodexAdapter()
+        adapter.list_models = AsyncMock(return_value=[_mk_model("gpt-6.2-sol", "openai")])
+        plan = _route("openai:plan", "openai", "plan", model="auto")
+        plan["adapter"] = adapter
+        svc.providers = [plan, _route("openai:api", "openai", "api", model="api-default")]
+        cache = _cached([_mk_model("gpt-6.2-sol" if api_serves_model else "api-default", "openai")])
+        with patch("kestrel_sovereign.llm.model_cache.get_shared_model_cache", return_value=cache):
+            await svc.prepare_plan_pin("gpt-6.2-sol", vendor, route)
+            svc.set_model_preference("gpt-6.2-sol", vendor=vendor, route=route)
+        assert svc.get_model_preference() == {"vendor": "openai", "route": route, "model": "gpt-6.2-sol"}
+        assert adapter.list_models.await_count == (0 if api_serves_model else 1)
+
+    @pytest.mark.asyncio
+    async def test_vendor_pin_with_a_cold_api_catalog_does_not_require_plan_sign_in(self):
+        from unittest.mock import AsyncMock
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+        from kestrel_sovereign.llm.codex_app_server import CodexChatGPTAccountRequired
+
+        svc = _make_service()
+        adapter = CodexAdapter()
+        adapter.list_models = AsyncMock(side_effect=CodexChatGPTAccountRequired("Plan signed out"))
+        plan = _route("openai:plan", "openai", "plan", model="auto")
+        plan["adapter"] = adapter
+        svc.providers = [plan, _route("openai:api", "openai", "api", model="auto")]
+        with patch("kestrel_sovereign.llm.model_cache.get_shared_model_cache", return_value=_cached([])):
+            await svc.prepare_plan_pin("api-model", "openai", None)
+            svc.set_model_preference("api-model", vendor="openai")
+        assert svc.get_model_preference() == {"vendor": "openai", "route": None, "model": "api-model"}
+        adapter.list_models.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_warm_vendor_cache_does_not_block_live_plan_selection(self):
+        from unittest.mock import AsyncMock
+
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+        from kestrel_sovereign.llm.model_cache import get_shared_model_cache
+
+        svc = _make_service()
+        adapter = CodexAdapter()
+        adapter.list_models = AsyncMock(return_value=[_mk_model("gpt-6.2-sol", "openai")])
+        plan = _route("openai:plan", "openai", "plan")
+        plan.update(adapter=adapter, model="auto")
+        svc.providers = [plan]
+        get_shared_model_cache().set([_mk_model("gpt-5-mini", "openai")])
+
+        models = await svc.discover_models_for_route("openai", "plan")
+        assert [model.id for model in models] == ["gpt-6.2-sol"]
+        adapter.list_models.assert_awaited_once()
+        svc.set_model_preference("gpt-6.2-sol", vendor="openai", route="plan")
+        assert svc.get_model_preference()["model"] == "gpt-6.2-sol"
+        with pytest.raises(ValueError, match="route's catalog"):
+            svc.set_model_preference("gpt-5-mini", vendor="openai", route="plan")
+
+    def test_cold_plan_catalog_does_not_block_a_vendor_wide_api_pin(self):
+        svc = _make_service()
+        svc.providers = [_route("openai:plan", "openai", "plan"), _route("openai:api", "openai", "api")]
+        svc._route_catalogs = {"openai:plan": []}
+        cache = _cached([_mk_model("gpt-5-mini", "openai")])
+        with patch("kestrel_sovereign.llm.model_cache.get_shared_model_cache", return_value=cache):
+            svc.set_model_preference("gpt-5-mini", vendor="openai")
+        assert svc.get_model_preference()["model"] == "gpt-5-mini"
+
+    @pytest.mark.asyncio
+    async def test_plan_pin_uses_adapter_snapshot_over_the_services_older_catalog(self):
+        from unittest.mock import AsyncMock
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
+        svc = _make_service()
+        adapter = CodexAdapter()
+        app = MagicMock(request=AsyncMock(return_value={"data": [{"model": "gpt-6.2-sol"}]}))
+        await adapter._refresh_codex_models(app)
+        plan = _route("openai:plan", "openai", "plan")
+        plan.update(adapter=adapter, model="auto")
+        svc.providers = [plan]
+        svc._route_catalogs = {"openai:plan": [_mk_model("old-plan", "openai")]}
+        svc.set_model_preference("gpt-6.2-sol", vendor="openai", route="plan")
+        assert svc.get_model_preference()["model"] == "gpt-6.2-sol"
+        with pytest.raises(ValueError, match="route's catalog"):
+            svc.set_model_preference("old-plan", vendor="openai", route="plan")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failed_step", ["startup", "config/read"])
+    async def test_failed_plan_catalog_refresh_refuses_new_pins(self, failed_step):
+        from unittest.mock import AsyncMock
+        from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+        from kestrel_sovereign.llm.codex_app_server import CodexChatGPTAccountRequired
+
+        svc = _make_service()
+        adapter = CodexAdapter()
+        app = MagicMock(
+            ensure_started=AsyncMock(),
+            request=AsyncMock(return_value={"data": [{"model": "gpt-6.2-sol"}]}),
+        )
+        adapter._client = app
+        plan = _route("openai:plan", "openai", "plan", model="auto")
+        plan["adapter"] = adapter
+        svc.providers = [plan]
+        svc._route_catalogs = {"openai:plan": await adapter.list_models()}
+        failure = CodexChatGPTAccountRequired("sign in")
+        if failed_step == "startup":
+            app.ensure_started.side_effect = failure
+        else:
+            catalog = app.request.return_value
+
+            async def request_with_failed_config(method, *_args, **_kwargs):
+                if method == "config/read":
+                    raise failure
+                return catalog
+
+            app.request.side_effect = request_with_failed_config
+        with pytest.raises(CodexChatGPTAccountRequired):
+            await adapter.list_models()
+        with pytest.raises(ValueError, match="before its live Codex catalog is loaded"):
+            svc.set_model_preference("gpt-6.2-sol", vendor="openai", route="plan")
+        assert svc.get_model_preference()["model"] is None
 
     def test_populated_route_catalog_rejects_even_when_vendor_cache_empty(self):
         """Regression (codex P2): a POPULATED route-scoped catalog that proves
@@ -308,13 +516,8 @@ class TestExplicitMandateValidation:
         """Regression: a route-scoped route must be recognized even when
         ``_route_catalogs`` is unset at validate time.
 
-        This instance may have been created before the shared vendor cache was
-        populated (by another instance), so ``_route_catalogs`` is still unset
-        while the vendor catalog is non-empty. The validator must build route
-        catalogs first (via ``_ensure_route_catalogs_sync``) so a route-scoped
-        route (codex/openai:plan) is held to its OWN catalog rather than
-        falling through to the broader vendor catalog and accepting an
-        api-only model. (codex finding on #1946.)
+        A cold synchronous caller must establish route scope without starting
+        the Codex process. Explicit pins wait for async live discovery.
         """
         from unittest.mock import AsyncMock
 
@@ -324,7 +527,7 @@ class TestExplicitMandateValidation:
         # _route_catalogs intentionally NOT set on the instance.
         assert not hasattr(svc, "_route_catalogs")
 
-        codex_adapter = CodexAdapter.__new__(CodexAdapter)
+        codex_adapter = CodexAdapter()
         # Route-scoped catalog serves only gpt-5-codex; the broader vendor
         # catalog (below) additionally has gpt-5-pro, which must be rejected.
         codex_adapter.list_models = AsyncMock(
@@ -339,7 +542,11 @@ class TestExplicitMandateValidation:
             _mk_model("gpt-5-pro", "openai"),
         ])
         with patch("kestrel_sovereign.llm.model_cache.get_shared_model_cache", return_value=cache):
-            # In the route-scoped catalog → accepted.
+            with pytest.raises(ValueError, match="live Codex catalog"):
+                svc.set_model_preference("gpt-5-codex", vendor="openai", route="plan")
+            codex_adapter.list_models.assert_not_awaited()
+            assert svc._route_catalogs == {"openai:plan": []}
+            asyncio.run(svc._build_route_catalogs())
             svc.set_model_preference("gpt-5-codex", vendor="openai", route="plan")
             assert svc.get_model_preference()["model"] == "gpt-5-codex"
             # Vendor-catalog-only (api-only) model → rejected on the plan route,
@@ -348,17 +555,7 @@ class TestExplicitMandateValidation:
                 svc.set_model_preference("gpt-5-pro", vendor="openai", route="plan")
 
     def test_route_catalogs_built_inside_running_loop(self):
-        """Regression (codex P1): validating inside a running event loop must
-        build the REAL route-scoped catalog, not an empty placeholder.
-
-        The ``set_model`` tool is async, so ``set_model_preference`` runs inside
-        a loop. ``_ensure_route_catalogs_sync`` previously registered an empty
-        placeholder there, and "empty route catalog → permit" let an api-only
-        model land on the plan route. The sync helper now drives the (loop-
-        independent) builder on a worker thread, so the plan route is held to
-        codex's actual serveable subset.
-        """
-        import asyncio
+        """The sync validator never blocks a running loop for live discovery."""
         from unittest.mock import AsyncMock
 
         from kestrel_sovereign.llm.codex_adapter import CodexAdapter
@@ -366,7 +563,7 @@ class TestExplicitMandateValidation:
         async def _run():
             svc = _make_service()
             assert not hasattr(svc, "_route_catalogs")
-            codex_adapter = CodexAdapter.__new__(CodexAdapter)
+            codex_adapter = CodexAdapter()
             codex_adapter.list_models = AsyncMock(
                 return_value=[_mk_model("gpt-5-codex", "openai")]
             )
@@ -379,6 +576,10 @@ class TestExplicitMandateValidation:
                 _mk_model("gpt-5-pro", "openai"),  # api-only, NOT in codex cache
             ])
             with patch("kestrel_sovereign.llm.model_cache.get_shared_model_cache", return_value=cache):
+                with pytest.raises(ValueError, match="live Codex catalog"):
+                    svc.set_model_preference("gpt-5-codex", vendor="openai", route="plan")
+                codex_adapter.list_models.assert_not_awaited()
+                await svc._build_route_catalogs()
                 svc.set_model_preference("gpt-5-codex", vendor="openai", route="plan")
                 assert svc.get_model_preference()["model"] == "gpt-5-codex"
                 with pytest.raises(ValueError):

@@ -119,10 +119,13 @@ class AgentResourceReleases:
 
         Called when the agent's shutdown starts, before anything of it is
         released. A second handle for the same name (the quarantine handoff
-        of the same shutdown) is asked as well.
+        of the same shutdown) is asked as well. Handles already let go are
+        dropped first, so the store holds only storage still letting go and
+        a long-lived fleet does not keep each removed agent's database.
         """
         if handle is None:
             return
+        self.retiring()
         key = self._key(name)
         retained = self._handles.get(key)
         if retained is None:

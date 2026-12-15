@@ -158,7 +158,7 @@ def safe_mode_cognition_block(agent, user_input: str) -> str | None:
             "🚨 SAFE MODE ACTIVE\n\n"
             f"The agent is operating in restricted mode due to {blocked_by}.\n"
             "Only diagnostic commands are available: !safe-mode, "
-            "!verify-constitution, !reanchor-constitution, !status, !help\n\n"
+            "!verify-constitution, !reanchor-constitution, !reanchor-doctrine, !status, !help\n\n"
             "Please contact your administrator to resolve it."
         )
 
@@ -298,78 +298,47 @@ class ConstitutionMixin:
             return None
 
         from kestrel_sovereign.agent.doctrine_bundle import (
-            PROP_BUNDLE_ANCHORED_AT,
-            PROP_BUNDLE_FILES,
+            DoctrineBundleAnchorConflict,
+            DoctrineBundleError,
             PROP_BUNDLE_HASH,
+            anchor_doctrine_bundle,
         )
 
         existing = agent_node.properties.get(PROP_BUNDLE_HASH)
         if existing:
             return existing
 
-        expected_properties = deepcopy(agent_node.properties)
+        initial_properties = deepcopy(agent_node.properties)
         live_hash = await self.compute_live_doctrine_bundle_hash()
         if not live_hash:
             return None
+        project_root = await self._resolve_project_root_for_doctrine()
+        if project_root is None:
+            return None
+        cb = getattr(self, "context_builder", None)
+        bootstrap = OrderedDict()
+        if cb is not None:
+            try:
+                bootstrap = OrderedDict(cb._bootstrap_files)
+            except Exception as control_error:
+                from kestrel_sovereign.execution_custody import is_execution_control_error
 
-        agent_node.properties[PROP_BUNDLE_HASH] = live_hash
-        agent_node.properties[PROP_BUNDLE_ANCHORED_AT] = datetime.now(
-            timezone.utc
-        ).isoformat()
-        # Recompute the contributing files list so an auditor knows
-        # which files went into the anchored hash. Codex round-22 P3:
-        # include operator-declared `doctrine_anchored_paths` so the
-        # file list matches the hash for that extensibility case.
-        try:
-            from kestrel_sovereign.agent.doctrine_bundle import (
-                PROP_BUNDLE_ANCHORED_PATHS,
-                compute_doctrine_bundle_hash,
-                resolve_anchored_paths,
-            )
-
-            project_root = await self._resolve_project_root_for_doctrine()
-            if project_root is not None:
-                extra_paths = (
-                    agent_node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
-                )
-                paths = resolve_anchored_paths(
-                    project_root=project_root, extra_paths=extra_paths
-                )
-                cb = getattr(self, "context_builder", None)
+                if is_execution_control_error(control_error):
+                    raise
                 bootstrap = OrderedDict()
-                if cb is not None:
-                    try:
-                        bootstrap = OrderedDict(cb._bootstrap_files)
-                    except Exception as control_error:
-                        from kestrel_sovereign.execution_custody import (
-                            is_execution_control_error,
-                        )
 
-                        if is_execution_control_error(control_error):
-                            raise
-                        bootstrap = OrderedDict()
-                snapshot = compute_doctrine_bundle_hash(
-                    anchored_files=paths, bootstrap_files=bootstrap
-                )
-                agent_node.properties[PROP_BUNDLE_FILES] = list(snapshot.files)
-        except Exception as control_error:
-            from kestrel_sovereign.execution_custody import is_execution_control_error
-
-            if is_execution_control_error(control_error):
-                raise
-            logging.exception(
-                "ensure_doctrine_bundle_anchored: file-list snapshot failed; "
-                "anchoring hash without file list"
-            )
-
+        # The common writer checks the live hash before the compare-and-swap,
+        # so a changed source cannot anchor bytes other than those just verified.
         try:
-            from kestrel_sovereign.storage.async_graph_store import NodeSwapResult
-            result = await self.storage.compare_and_swap_node(
-                self.agent_id, expected_properties, agent_node,
-                capability=acquire_control_plane_capability(),
+            await anchor_doctrine_bundle(
+                self, project_root=project_root, bootstrap_files=bootstrap,
+                expected_live_hash=live_hash,
+                expected_identity_properties=initial_properties,
             )
-            if result != NodeSwapResult.SWAPPED:
-                return None  # A newer receipt/metadata won; retry on a fresh snapshot.
+        except DoctrineBundleAnchorConflict:
+            return None  # A newer identity/receipt won; retry on a fresh snapshot.
+        except DoctrineBundleError:
+            raise
         except Exception as control_error:
             from kestrel_sovereign.execution_custody import is_execution_control_error
 
@@ -379,9 +348,7 @@ class ConstitutionMixin:
                 "ensure_doctrine_bundle_anchored: agent_node persist failed"
             )
             return None
-        logging.info(
-            f"Auto-anchored doctrine bundle: hash={live_hash[:16]}..."
-        )
+        logging.info("Auto-anchored doctrine bundle: hash=%s...", live_hash[:16])
         return live_hash
 
     async def get_anchored_doctrine_bundle_hash(self):
@@ -389,8 +356,9 @@ class ConstitutionMixin:
 
         Default implementation reads
         `agent_node.properties["doctrine_bundle_hash"]`. Returns None
-        when no bundle has been anchored — the dispatcher then records
-        the live hash without claiming drift.
+        when no bundle has been anchored. A failed identity read raises so the
+        dispatcher can distinguish an unavailable observation from a
+        confirmed missing anchor.
         """
         try:
             agent_node = await self.storage.get_node(self.agent_id)
@@ -402,7 +370,7 @@ class ConstitutionMixin:
             logging.exception(
                 "get_anchored_doctrine_bundle_hash: agent_node lookup failed"
             )
-            return None
+            raise
         if agent_node is None:
             return None
         return agent_node.properties.get("doctrine_bundle_hash")
@@ -458,7 +426,10 @@ class ConstitutionMixin:
         wiring, full injection would record the doctrine bundle hash
         for audit but the model would never see the doctrine content.
         """
-        from kestrel_sovereign.agent.doctrine_bundle import read_doctrine_bundle_for_receipt
+        from kestrel_sovereign.agent.doctrine_bundle import (
+            NON_INJECTED_ANCHORED_DOCTRINE_NAMES,
+            read_doctrine_bundle_for_receipt, validate_doctrine_injection_names,
+        )
 
         project_root = await self._resolve_project_root_for_doctrine()
         if project_root is None:
@@ -476,15 +447,9 @@ class ConstitutionMixin:
         # The bundle HASH still includes the constitution file (for
         # drift-detection completeness via `compute_doctrine_bundle_hash`);
         # only the prompt-injection set excludes it.
-        skip_names = {"KESTREL_CONSTITUTION.md"}
+        skip_names = NON_INJECTED_ANCHORED_DOCTRINE_NAMES
 
-        from kestrel_sovereign.agent.system_prompt_assembler import (
-            validate_anchored_doctrine_names,
-        )
-
-        validate_anchored_doctrine_names(
-            path.name for path in anchored_paths if path.name not in skip_names
-        )
+        validate_doctrine_injection_names(anchored_paths)
 
         # Codex round-23 P2: keys are basenames so the assembler's
         # section labels match. Operators who declare two anchored

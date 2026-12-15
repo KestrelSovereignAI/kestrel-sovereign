@@ -35,6 +35,7 @@ from kestrel_sdk.storage.database import TransactionError
 from kestrel_sdk.resources import ResourceOutcomeUnknown
 from kestrel_sdk.native_a2a.utils.source_ownership import SourceAcquisition, SourceWithdrawal, WakeableSource
 
+from kestrel_sovereign.tool_effect_errors import ToolInputSuspended
 from kestrel_sovereign.turn_scope import capture_turn_scope, turn_scoped
 
 if TYPE_CHECKING:
@@ -278,8 +279,7 @@ def is_host_control_error(error: BaseException | None) -> bool:
         return True
     if error is None:
         return False
-    from kestrel_sovereign.tools.effect_journal import _is_tool_input_control
-    return _is_tool_input_control(error)
+    return any(issubclass(type(node), ToolInputSuspended) for node in execution_evidence_carriers(error))
 
 
 def is_tool_execution_terminal_error(error: BaseException | None) -> bool:
@@ -770,12 +770,22 @@ class AdvisoryExecutionFence:
 
 @dataclass(eq=False)
 class ExecutionCustody:
-    """One admission shared by reference across all captured task contexts."""
+    """One original fence with shared, irreversible retirement state."""
 
     fence: ExecutionFence
     _denial: str | None = field(default=None, init=False)
     _uncertain_commit: str | None = field(default=None, init=False)
     _acknowledged_commits: tuple[AcknowledgedExecutionCommit, ...] = field(default=(), init=False)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "fence" and "fence" in vars(self):
+            raise ExecutionAuthorityError("original execution fence cannot be replaced")
+        object.__setattr__(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name == "fence":
+            raise ExecutionAuthorityError("original execution fence cannot be removed")
+        object.__delattr__(self, name)
 
     def preserve_commit_uncertainty(self, outcome: str) -> None:
         if outcome not in {"committed", "unknown"}:

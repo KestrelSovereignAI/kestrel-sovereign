@@ -1967,9 +1967,32 @@ async def notifications_sse(request: Request):
         # fires into an empty _event_listeners list and approval popups never
         # reach the browser. See #748.
         event_queue: asyncio.Queue = asyncio.Queue()
+        from kestrel_sovereign.auth import caller_context_scope
+        from kestrel_sovereign.endpoints.agent_helpers import get_caller
+        from kestrel_sovereign.security.host_authority import (
+            HostAuthorityError,
+            require_sovereign_caller,
+        )
 
-        async def _forward(event_type: str, data):
+        caller = get_caller(request)
+
+        def accepts(_event_type: str, data: dict) -> bool:
+            if data.get("sovereign_only") is not True:
+                return True
+            # A long-lived notification stream may outlive the key it used
+            # to connect. Recheck authority before admitting each approval.
+            try:
+                with caller_context_scope(caller):
+                    require_sovereign_caller("Receiving a sovereign approval")
+            except HostAuthorityError:
+                return False
+            return True
+
+        async def _forward(event_type: str, data) -> bool:
+            if not accepts(event_type, data):
+                return False
             await event_queue.put((event_type, data))
+            return True
 
         listener_registered = False
         if hasattr(agent, "add_event_listener"):
@@ -1987,7 +2010,7 @@ async def notifications_sse(request: Request):
             # listener above first means any event emitted from here on
             # goes to the queue instead, so nothing is dropped or doubled.
             if hasattr(agent, "get_pending_events"):
-                for ev_type, ev_data in agent.get_pending_events():
+                for ev_type, ev_data in agent.get_pending_events(accepts=accepts):
                     yield f"event: {ev_type}\ndata: {json.dumps(ev_data)}\n\n"
 
             # Replay sticky current-state aux events (e.g. a channel pairing QR,
@@ -1996,7 +2019,8 @@ async def notifications_sse(request: Request):
             # until cleared (e.g. on link success).
             if hasattr(agent, "get_sticky_events"):
                 for ev_type, ev_data in agent.get_sticky_events():
-                    yield f"event: {ev_type}\ndata: {json.dumps(ev_data)}\n\n"
+                    if accepts(ev_type, ev_data):
+                        yield f"event: {ev_type}\ndata: {json.dumps(ev_data)}\n\n"
 
             ping_interval = SSE_PING_INTERVAL_SECONDS
             # Wave 5C: revising events are time-sensitive — the chat
@@ -2024,14 +2048,16 @@ async def notifications_sse(request: Request):
                     event_type, data = await asyncio.wait_for(
                         event_queue.get(), timeout=0.1,
                     )
-                    yield f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+                    if accepts(event_type, data):
+                        yield f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
                     # Drain any other events queued behind the first.
                     while True:
                         try:
                             event_type, data = event_queue.get_nowait()
                         except asyncio.QueueEmpty:
                             break
-                        yield f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+                        if accepts(event_type, data):
+                            yield f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
                 except asyncio.TimeoutError:
                     pass
 

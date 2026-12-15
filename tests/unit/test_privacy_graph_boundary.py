@@ -1128,6 +1128,16 @@ async def test_agent_node_full_governance_vocabulary_admitted(tmp_path, mode):
         "emancipation_contract": {"kind": "none"},
         "constitution_reanchor": {"hash": VALID_HASH, "authorization": "sovereign"},
         "doctrine_bundle_reanchor": {"hash": VALID_HASH},
+        "doctrine_bundle_reanchor_history": [
+            {"receipt": {"hash": VALID_HASH}, "superseded_at": _now_iso()}
+        ],
+        "doctrine_bundle_input_roles": {
+            "anchored_files": ["AGENTS.md", "docs/TORTOISE_DOCTRINE.md"],
+            "bootstrap_names": [],
+            "checkout_root": ".",
+            "default_files": ["AGENTS.md", "docs/TORTOISE_DOCTRINE.md"],
+            "extra_files": [],
+        },
     }
     async with AsyncStorage(str(tmp_path / "kestrel.db"), agent_id=AGENT_ID) as raw:
         await raw.add_node(GraphNode(
@@ -1169,6 +1179,36 @@ async def test_agent_node_full_governance_vocabulary_admitted(tmp_path, mode):
         )
         await wrapper.add_node(node, capability=CAP)
         assert await raw.get_node(AGENT_ID) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("roles,files", [
+    ({"anchored_files": ["AGENTS.md"], "bootstrap_names": [], "note": "secret"}, ["AGENTS.md"]),
+    ({"anchored_files": ["AGENTS.md\nsecret"], "bootstrap_names": []}, ["AGENTS.md\nsecret"]),
+    ({"anchored_files": ["AGENTS.md"], "bootstrap_names": []}, ["OTHER.md"]),
+    ({"anchored_files": ["AGENTS.md"], "bootstrap_names": [], "checkout_root": ".",
+      "default_files": [], "extra_files": []}, ["AGENTS.md"]),
+])
+async def test_volatile_doctrine_input_roles_require_exact_path_partition(
+    tmp_path, roles, files,
+):
+    async with AsyncStorage(str(tmp_path / "kestrel.db"), agent_id=AGENT_ID) as raw:
+        await raw.add_node(GraphNode(
+            node_id=AGENT_ID, node_type="agent", label="Kestrel",
+            properties={"constitution_hash": VALID_HASH},
+        ))
+        wrapper = PrivacyEnforcingStorage(raw, PrivacyMode.EPHEMERAL)
+        node = GraphNode(
+            node_id=AGENT_ID, node_type="agent", label="Kestrel",
+            properties={
+                "constitution_hash": VALID_HASH,
+                "doctrine_bundle_hash": VALID_HASH2,
+                "doctrine_bundle_files": files,
+                "doctrine_bundle_input_roles": roles,
+            },
+        )
+        with pytest.raises(PrivacyViolationError):
+            await wrapper.add_node(node, capability=CAP)
 
 
 @pytest.mark.asyncio

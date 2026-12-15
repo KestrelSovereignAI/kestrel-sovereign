@@ -63,6 +63,21 @@ def _rank_cached_candidates(models: list[ModelInfo]) -> list[ModelInfo]:
     return sorted(models, key=sort_key)
 
 
+def _match_model_selection_hint(
+    models: list[ModelInfo], hints: list[str] | tuple[str, ...],
+) -> Optional[ModelInfo]:
+    """Find the best model for the first hint that matches a name or ID."""
+    for hint in hints:
+        needle = str(hint).lower()
+        matches = [
+            model for model in models
+            if needle in model.id.lower() or needle in (model.display_name or "").lower()
+        ]
+        if matches:
+            return _rank_cached_candidates(matches)[0]
+    return None
+
+
 def resolve_provider_default(
     provider_name: str,
     llm_config: Optional[Dict[str, Any]] = None,

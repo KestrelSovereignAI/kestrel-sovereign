@@ -25,6 +25,7 @@ from kestrel_sovereign.llm.codex_adapter import (
     _convert_tools_to_codex_dynamic_tools,
     _extract_instructions_and_input,
     _result_to_codex_response,
+    _unverified_feature_denials,
     _usage_from,
 )
 from kestrel_sovereign.llm.codex_app_server import (
@@ -34,6 +35,61 @@ from kestrel_sovereign.llm.codex_app_server import (
 )
 from kestrel_sovereign.llm.provider_registry import ProviderRegistry
 from kestrel_sdk.llm import ToolCallStarted
+
+
+class TestEffectiveFeatureDenials:
+    """Scalar feature flags and the structured 0.177.1 config/read shape."""
+
+    @pytest.mark.parametrize("value", [
+        False,
+        {"enabled": False, "shadow_enabled": False},
+    ])
+    def test_disabled_guardian(self, value):
+        features = {"guardianv3": value, "guardianv3.shadow_enabled": False}
+        assert _unverified_feature_denials(features, tuple(features)) == []
+
+    @pytest.mark.parametrize("value", [
+        {}, None, True, 0, "false",
+        {"enabled": False}, {"shadow_enabled": False},
+        {"enabled": True, "shadow_enabled": False},
+        {"enabled": False, "shadow_enabled": True},
+        {"enabled": 0, "shadow_enabled": False},
+        {"enabled": False, "shadow_enabled": 0},
+        {"enabled": False, "shadow_enabled": False, "future": False},
+    ])
+    def test_incomplete_or_ambiguous_guardian_is_rejected(self, value):
+        features = {"guardianv3": value, "guardianv3.shadow_enabled": False}
+        assert "guardianv3" in _unverified_feature_denials(features, tuple(features))
+
+    @pytest.mark.parametrize("override", [{}, {"guardianv3.shadow_enabled": True}])
+    def test_nested_proof_requires_the_independent_flat_denial(self, override):
+        features = {"guardianv3": {"enabled": False, "shadow_enabled": False}, **override}
+        assert _unverified_feature_denials(features, ("guardianv3",))
+
+    def test_unknown_feature_cannot_inherit_another_features_schema(self):
+        features = {
+            "future_tool": {"enabled": False, "shadow_enabled": False},
+            "future_tool.shadow_enabled": False,
+        }
+        assert _unverified_feature_denials(features, tuple(features)) == ["future_tool"]
+
+    @pytest.mark.parametrize("alias,value", [
+        ("connectors", True), ("guardianv3.enabled", True),
+        ("unknown_tool", 0), ("unknown_tool", {"enabled": False}),
+    ])
+    def test_effective_keys_outside_feature_inventory_must_also_be_disabled(self, alias, value):
+        features = {
+            "guardianv3": {"enabled": False, "shadow_enabled": False},
+            "guardianv3.shadow_enabled": False,
+            "apps": False,
+            alias: value,
+        }
+        required = ("apps", "guardianv3", "guardianv3.shadow_enabled")
+        assert _unverified_feature_denials(features, required) == [alias]
+
+    def test_disabled_alias_and_reviewed_inference_only_setting_are_allowed(self):
+        features = {"apps": False, "connectors": False, "enable_request_compression": True}
+        assert _unverified_feature_denials(features, ("apps",)) == []
 
 
 class TestOpenAIPlanAdapterClass:
@@ -69,37 +125,199 @@ _CODEX_MODELS_CACHE = {
 
 class TestOpenAIPlanListModels:
     @pytest.mark.asyncio
-    async def test_list_models_reads_codex_cache(self, tmp_path, monkeypatch):
-        codex_home = tmp_path / ".kestrel" / "codex-home"
-        codex_home.mkdir(parents=True)
-        (codex_home / "models_cache.json").write_text(
-            json.dumps(_CODEX_MODELS_CACHE), encoding="utf-8"
-        )
-        # Managed home resolves to ``Path.home()/.kestrel/codex-home``.
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-        monkeypatch.delenv("CODEX_HOME", raising=False)
+    @pytest.mark.parametrize("replaced", [False, True], ids=["exited", "replaced"])
+    async def test_model_picker_refuses_catalog_from_retired_process(self, monkeypatch, replaced):
+        from types import SimpleNamespace
 
-        models = await CodexAdapter().list_models()
+        from kestrel_sovereign.llm.codex_app_server import CodexAppServerClient, CodexAppServerRuntimeChanged
+
+        adapter = CodexAdapter()
+        app = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
+        adapter._client = app
+        app._runtime_home = SimpleNamespace(name="first", cleanup=lambda: None)
+        app._initialized = True
+        restart_on_config = False
+
+        async def rpc(method, _params, *, timeout):
+            if method == "config/read":
+                if restart_on_config:
+                    if replaced:
+                        app._runtime_home.name = "second"
+                    else:
+                        app._initialized = False
+                return {"config": {}}
+            model = f"model-{app.thread_runtime}"
+            return {"data": [{"model": model}], "nextCursor": None}
+
+        monkeypatch.setattr(app, "_request_unguarded", rpc)
+        try:
+            await adapter.list_models()
+            assert adapter.live_model_membership() == {"model-first"}
+            restart_on_config = True
+            with pytest.raises(CodexAppServerRuntimeChanged, match="before model catalog publication"):
+                await adapter.list_models()
+            assert adapter.live_model_membership() == set()
+            restart_on_config = False
+            app._runtime_home.name = "second"
+            app._initialized = True
+            assert [model.id for model in await adapter.list_models()] == ["model-second"]
+            app._runtime_home.name = "third"
+            assert adapter.live_model_membership() == set()
+        finally:
+            await adapter.aclose()
+
+    @pytest.mark.asyncio
+    async def test_list_models_reads_live_app_server_not_disk(self, tmp_path, monkeypatch):
+        class App:
+            async def ensure_started(self):
+                pass
+            async def request(self, method, params, *, timeout):
+                if method == "config/read":
+                    return {"config": {}}
+                assert method == "model/list"
+                return {"data": [
+                    {"model": "gpt-6.2-sol", "displayName": "GPT-6.2 Sol", "hidden": False},
+                    {"model": "internal", "displayName": "Internal", "hidden": True},
+                ], "nextCursor": None}
+        stale = tmp_path / "models_cache.json"
+        stale.write_text(json.dumps(_CODEX_MODELS_CACHE))
+        adapter = CodexAdapter()
+        monkeypatch.setattr(adapter, "_app_server", lambda: App())
+        models = await adapter.list_models()
         ids = [m.id for m in models]
-        # list-visible only; "hide" excluded.
-        assert ids == ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex-spark"]
-        assert "codex-auto-review" not in ids
-        # priority<=10 is featured.
-        by_id = {m.id: m for m in models}
-        assert by_id["gpt-5.5"].is_featured is True
-        assert by_id["gpt-5.4"].is_featured is False
-        assert by_id["gpt-5.5"].display_name == "GPT-5.5"
-        # slug used as display_name when none provided.
-        assert by_id["gpt-5.3-codex-spark"].display_name == "gpt-5.3-codex-spark"
+        assert ids == ["gpt-6.2-sol"]
+        assert models[0].display_name == "GPT-6.2 Sol"
+        assert adapter._codex_serveable_slugs() == {"gpt-6.2-sol", "internal"}
         assert all(m.provider == "openai" for m in models)
         assert all(m.supports_tools and m.supports_streaming for m in models)
 
     @pytest.mark.asyncio
-    async def test_list_models_missing_cache_returns_empty(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-        monkeypatch.delenv("CODEX_HOME", raising=False)
-        models = await CodexAdapter().list_models()
-        assert models == []
+    async def test_list_models_empty_live_catalog_fails(self, monkeypatch):
+        class App:
+            async def ensure_started(self):
+                pass
+            async def request(self, method, params, *, timeout):
+                return {"data": [], "nextCursor": None}
+        adapter = CodexAdapter()
+        monkeypatch.setattr(adapter, "_app_server", lambda: App())
+        with pytest.raises(CodexAppServerError, match="no models"):
+            await adapter.list_models()
+
+    @pytest.mark.asyncio
+    async def test_new_model_is_not_published_until_config_validation_finishes(self):
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+
+        adapter = CodexAdapter()
+        reached_config, complete_config = asyncio.Event(), asyncio.Event()
+
+        async def request(method, *_args, **_kwargs):
+            if method == "config/read":
+                reached_config.set()
+                await complete_config.wait()
+                raise CodexAppServerError("config validation failed")
+            return {"data": [{"model": "unverified-model"}]}
+
+        adapter._client = MagicMock(ensure_started=AsyncMock(), request=request)
+        listing = asyncio.create_task(adapter.list_models())
+        try:
+            await asyncio.wait_for(reached_config.wait(), 2)
+            assert "unverified-model" not in (adapter.live_model_membership() or ())
+        finally:
+            complete_config.set()
+            with pytest.raises(CodexAppServerError, match="config validation failed"):
+                await listing
+        assert adapter.live_model_membership() == set()
+
+    @pytest.mark.asyncio
+    async def test_turn_refreshes_catalog_before_model_selection(self):
+        adapter = _adapter_with(_TEXT_TURN)
+        await adapter.get_response(
+            client="x", model="gpt-5.5",
+            messages=[{"role": "user", "content": "hi"}], session_id="catalog-wiring",
+        )
+        methods = [method for method, _ in adapter._client.requests]
+        assert methods.index("model/list") < methods.index("config/read")
+
+    @pytest.mark.asyncio
+    async def test_concurrent_picker_cannot_replace_the_turn_catalog(self):
+        adapter = _adapter_with(_TEXT_TURN)
+        app = adapter._client
+        request = app.request
+        pick_new_model = False
+
+        async def competing_request(method, params=None, *, timeout=120):
+            nonlocal pick_new_model
+            if method == "config/read" and not pick_new_model:
+                pick_new_model = True
+                assert [m.id for m in await adapter.list_models()] == ["gpt-6.2-sol"]
+            if method == "model/list" and pick_new_model:
+                return {"data": [{"model": "gpt-6.2-sol"}], "nextCursor": None}
+            return await request(method, params, timeout=timeout)
+
+        app.request = competing_request
+        result = await adapter.get_response(
+            client=None, model="gpt-5.5",
+            messages=[{"role": "user", "content": "hi"}],
+        )
+        assert result.model == "gpt-5.5"
+
+    @pytest.mark.asyncio
+    async def test_stale_inherited_model_refuses_auto_before_thread_start(self):
+        adapter = _adapter_with(_TEXT_TURN)
+        app = adapter._client
+        request = app.request
+
+        async def with_stale_config(method, params=None, *, timeout=120):
+            if method == "config/read":
+                return {"config": {"model": "stale-model"}}
+            return await request(method, params, timeout=timeout)
+
+        app.request = with_stale_config
+        with pytest.raises(CodexAppServerError, match="Configured Codex model 'stale-model'"):
+            await adapter.get_response(
+                client=None, model="auto", messages=[{"role": "user", "content": "hi"}],
+            )
+        assert not any(method == "thread/start" for method, _ in app.requests)
+
+    @pytest.mark.asyncio
+    async def test_stop_during_model_list_prevents_thread_start(self):
+        import asyncio
+
+        adapter = _adapter_with(_TEXT_TURN)
+        app = adapter._client
+        request = app.request
+        catalog_reached = asyncio.Event()
+        catalog_retired = asyncio.Event()
+        cancelled = False
+
+        async def stalled_request(method, params=None, *, timeout=120):
+            if method == "model/list":
+                catalog_reached.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    catalog_retired.set()
+            return await request(method, params, timeout=timeout)
+
+        app.request = stalled_request
+        task = asyncio.create_task(adapter.get_response(
+            client=None, model="gpt-5.5",
+            messages=[{"role": "user", "content": "hi"}],
+            session_id="stop-during-catalog",
+            cancel_token=lambda: cancelled,
+        ))
+        try:
+            await asyncio.wait_for(catalog_reached.wait(), 2)
+            cancelled = True
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2)
+            assert catalog_retired.is_set()
+            assert not any(method in ("config/read", "thread/start") for method, _ in app.requests)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
 
 class TestEffectiveModelParam:
@@ -109,6 +327,7 @@ class TestEffectiveModelParam:
 
     def _adapter(self, serveable_slugs):
         a = CodexAdapter()
+        a._model_catalog_loaded = True
         rows = [{"slug": s} for s in serveable_slugs]
         return a, patch.object(CodexAdapter, "_read_codex_models_cache", return_value=rows)
 
@@ -124,11 +343,11 @@ class TestEffectiveModelParam:
         with p:
             assert a._effective_model_param("gpt-5.5") == "gpt-5.5"
 
-    def test_unserveable_model_dropped_to_codex_default(self):
-        # gpt-5.5-pro is absent from the account's serveable set → None.
+    def test_unserveable_model_fails_instead_of_switching_to_default(self):
         a, p = self._adapter(["gpt-5.5", "gpt-5.4"])
         with p:
-            assert a._effective_model_param("gpt-5.5-pro-2026-04-23") is None
+            with pytest.raises(CodexAppServerError, match="refusing a silent model change"):
+                a._effective_model_param("gpt-5.5-pro-2026-04-23")
 
     def test_hidden_internal_models_are_serveable(self):
         # serveability = membership in the cache (any visibility), e.g. an
@@ -137,12 +356,11 @@ class TestEffectiveModelParam:
         with p:
             assert a._effective_model_param("codex-auto-review") == "codex-auto-review"
 
-    def test_empty_cache_passes_through_for_loud_surfacing(self):
-        # Can't validate (cache unavailable) → pass through; an unserveable
-        # pick then 400s loudly rather than being silently swapped.
+    def test_empty_live_catalog_refuses_explicit_model(self):
         a, p = self._adapter([])
         with p:
-            assert a._effective_model_param("gpt-5.5-pro") == "gpt-5.5-pro"
+            with pytest.raises(CodexAppServerError, match="live openai:plan catalog"):
+                a._effective_model_param("gpt-5.5-pro")
 
 
 class TestMessageHelpers:
@@ -599,6 +817,17 @@ class _FakeAppServer:
         self.registered_history: list = []
         self.started = False
         self.dynamic_tools = None
+        self.protocol_refusals = []
+        self.reported_approval_policy = "never"
+        self.reported_sandbox = {"type": "readOnly", "networkAccess": False}
+        self._disabled_native_features = (
+            "shell_tool", "unified_exec", "computer_use", "browser_use",
+            "plugins", "hooks", "multi_agent", "brand_new_tool",
+        )
+        self._disabled_active_features = ()
+
+    async def _record_default_decline(self, method, params, *, reason="auto_default"):
+        self.protocol_refusals.append((method, reason))
 
     async def ensure_started(self):
         self.started = True
@@ -607,9 +836,11 @@ class _FakeAppServer:
         self.requests.append((method, params))
         if method == "thread/start":
             self.dynamic_tools = (params or {}).get("dynamicTools")
-            return {"thread": {"id": "thr-1"}}
+            return {"thread": {"id": "thr-1"}, "approvalPolicy": self.reported_approval_policy, "sandbox": self.reported_sandbox}
         if method == "turn/start":
             return {"turn": {"id": "turn-1"}}
+        if method == "model/list":
+            return {"data": [{"model": "gpt-5.5", "displayName": "GPT-5.5", "hidden": False}], "nextCursor": None}
         return {}
 
     def register_server_request_handler(self, method, handler, *, thread_id=None):
@@ -763,6 +994,105 @@ class TestTemporaryImageRetirement:
 
 
 class TestAdapterTextPath:
+    @pytest.mark.asyncio
+    async def test_retired_attempt_cannot_evict_replacement_thread(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from kestrel_sovereign.llm.codex_adapter import _CodexTurnSettings
+        from kestrel_sovereign.llm.codex_app_server import CodexAppServerClient, CodexAppServerRuntimeChanged
+
+        adapter = CodexAdapter()
+        app = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
+        adapter._client = app
+        app._runtime_home = SimpleNamespace(name="new-process", cleanup=lambda: None)
+        app._initialized = True
+        app.request = AsyncMock()
+        settings = _CodexTurnSettings("gpt-5.5", "gpt-5.5", None, None, "/workspace")
+        cached = ("new-thread", "fingerprint-for-new-process")
+        adapter._session_threads["session"] = cached
+        try:
+            with pytest.raises(CodexAppServerRuntimeChanged, match="before thread selection"):
+                await adapter._ensure_thread(
+                    app, "session", "gpt-5.5", None, None,
+                    resolved_settings=settings, runtime="retired-process",
+                )
+            assert adapter._session_threads["session"] == cached
+            app.request.assert_not_awaited()
+        finally:
+            await adapter.aclose()
+
+    @pytest.mark.asyncio
+    async def test_plan_tool_turn_rebuilds_when_process_restarts_during_admission(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        from kestrel_sovereign.llm.codex_app_server import CodexAppServerClient
+
+        adapter = CodexAdapter()
+        app = CodexAppServerClient(binary="test-codex", require_chatgpt_account=True)
+        adapter._client = app
+        app._runtime_home = SimpleNamespace(name="first", cleanup=lambda: None)
+        app._initialized = True
+        original_request = app.request
+        transport = _FakeAppServer(_TEXT_TURN)
+        restart_on_turn = False
+        restarting = False
+        sent = []
+
+        async def request(method, params=None, **kwargs):
+            nonlocal restarting
+            restarting = restart_on_turn and method == "turn/start"
+            return await original_request(method, params, **kwargs)
+
+        async def ensure_started():
+            nonlocal restart_on_turn, restarting
+            if restarting:
+                app._runtime_home.name = "second"
+                restart_on_turn = restarting = False
+
+        async def rpc(method, params, *, timeout):
+            sent.append((app.thread_runtime, method, params))
+            result = await transport.request(method, params, timeout=timeout)
+            if method == "thread/start":
+                if app.thread_runtime == "second":
+                    result["thread"]["id"] = "thr-2"
+                result["thread"]["environments"] = []
+                result.update(model="gpt-5.5", modelProvider="openai")
+            return result
+
+        monkeypatch.setattr(app, "request", request)
+        monkeypatch.setattr(app, "ensure_started", ensure_started)
+        monkeypatch.setattr(app, "_request_unguarded", rpc)
+        monkeypatch.setattr(app, "_direct_tool_catalog_file", lambda _model: tmp_path / "catalog.json")
+        monkeypatch.setattr(app, "iter_turn_events", transport.iter_turn_events)
+
+        async def execute(_name, _args):
+            pytest.fail("The test transport does not issue a tool call")
+
+        options = {
+            "client": None, "model": "gpt-5.5", "session_id": "restart-session", "tool_executor": execute,
+            "tools": [{"type": "function", "function": {
+                "name": "receipt", "description": "Read a receipt", "parameters": {"type": "object"},
+            }}],
+        }
+        try:
+            first = {"role": "user", "content": "Original context"}
+            await adapter.get_response(messages=[first], **options)
+            restart_on_turn = True
+            response = await adapter.get_response(messages=[
+                first, {"role": "assistant", "content": "Hello"}, {"role": "user", "content": "Continue"},
+            ], **options)
+        finally:
+            await adapter.aclose()
+
+        assert response.content == "Hello"
+        turns = [(runtime, params) for runtime, method, params in sent if method == "turn/start"]
+        assert [(runtime, params["threadId"]) for runtime, params in turns] == [
+            ("first", "thr-1"), ("second", "thr-2"),
+        ]
+        assert "Original context" in turns[-1][1]["input"][0]["text"]
+        assert turns[-1][1]["environments"] == []
+
     @pytest.mark.asyncio
     async def test_get_response_text_and_usage(self):
         a = _adapter_with(_TEXT_TURN)
@@ -948,25 +1278,34 @@ class TestAdapterTextPath:
 
     def test_model_gate_rejects_auto_accepts_concrete(self):
         a = CodexAdapter()
+        a._model_catalog_loaded = True
         # ``auto``/``default`` carry no nameable slug → decline inline.
         assert a._model_supports_inline_system("auto") is False
         assert a._model_supports_inline_system("default") is False
         assert a._model_supports_inline_system(None) is False
-        # A concrete model passes when the serveable cache can't refute it.
+        # A concrete model needs live catalog evidence.
         with patch.object(a, "_codex_serveable_slugs", return_value=set()):
-            assert a._model_supports_inline_system("gpt-5.5") is True
+            assert a._model_supports_inline_system("gpt-5.5") is False
         # A concrete-but-unserveable model is also declined (no valid slug).
         with patch.object(a, "_codex_serveable_slugs", return_value={"gpt-5.4"}):
             assert a._model_supports_inline_system("gpt-9.9") is False
             assert a._model_supports_inline_system("gpt-5.4") is True
 
     @pytest.mark.asyncio
-    async def test_auto_model_declines_inline_keeps_no_collaboration_mode(self):
-        # keep_trailing_system with an ``auto`` model: no nameable slug for
-        # settings.model, so collaborationMode is omitted rather than sent
-        # with a null model (which codex rejects).
+    async def test_auto_model_delivers_inline_with_live_default(self):
         a = _adapter_with(_TEXT_TURN)
-        await a.get_response(
+        request = a._client.request
+
+        async def request_with_default(method, params=None, *, timeout=120):
+            result = await request(method, params, timeout=timeout)
+            if method == "model/list":
+                result["data"][0]["isDefault"] = True
+            return result
+
+        a._client.request = request_with_default
+        await a._refresh_codex_models(a._client)
+        assert a._model_supports_inline_system("auto")
+        response = await a.get_response(
             client="ignored", model="auto",
             messages=[
                 {"role": "system", "content": "You are Kestrel."},
@@ -980,7 +1319,66 @@ class TestAdapterTextPath:
             params for method, params in a._client.requests
             if method == "turn/start"
         ][0]
-        assert "collaborationMode" not in turn_params
+        assert "model" not in turn_params
+        assert turn_params["collaborationMode"]["settings"]["model"] == "gpt-5.5"
+        assert turn_params["collaborationMode"]["settings"]["developer_instructions"] == (
+            "Operator context: changed."
+        )
+        assert response.model == "gpt-5.5"
+
+    @pytest.mark.asyncio
+    async def test_auto_turn_picks_fresh_hint_and_applies_selected_model_overlay(self):
+        app = _FakeAppServer(_TEXT_TURN)
+        original = app.request
+        available = ["gpt-5.4-mini", "gpt-5.6-sol"]
+
+        async def listing(method, params=None, *, timeout=120):
+            if method == "model/list":
+                return {"data": [
+                    {"model": model, "isDefault": model == "gpt-5.6-sol"}
+                    for model in available
+                ], "nextCursor": None}
+            return await original(method, params, timeout=timeout)
+
+        app.request = listing
+        adapter = CodexAdapter(selection_hints=("mini",))
+        adapter._client = app
+        kwargs = {
+            "client": None,
+            "model": "auto",
+            "messages": [{"role": "system", "content": "You are Kestrel."},
+                         {"role": "user", "content": "Hi"}],
+            "session_id": "auto-hint",
+        }
+        first = await adapter.get_response(**kwargs)
+        available.remove("gpt-5.4-mini")
+        second = await adapter.get_response(**kwargs)
+
+        starts = [params for method, params in app.requests if method == "thread/start"]
+        assert [response.model for response in (first, second)] == ["gpt-5.4-mini", "gpt-5.6-sol"]
+        assert [params.get("model") for params in starts] == ["gpt-5.4-mini", None]
+        assert all(params["developerInstructions"].startswith("<persona_latch>") for params in starts)
+
+    @pytest.mark.asyncio
+    async def test_auto_reports_the_model_acknowledged_by_a_reused_thread(self):
+        adapter = _adapter_with(_TEXT_TURN)
+        app = adapter._client
+        original = app.request
+
+        async def acknowledge(method, params=None, *, timeout=120):
+            reply = await original(method, params, timeout=timeout)
+            if method == "thread/start":
+                reply["model"] = "gpt-5.5"
+            return reply
+
+        app.request = acknowledge
+        for _ in range(2):
+            response = await adapter.get_response(
+                client=None, model="auto", session_id="acknowledged-default",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+            assert response.model == "gpt-5.5"
+        assert [method for method, _ in app.requests].count("thread/start") == 1
 
     @pytest.mark.asyncio
     async def test_no_collaboration_mode_on_ordinary_turn(self):
@@ -1126,9 +1524,11 @@ class TestAdapterTextPath:
 
             async def request(self, method, params=None, *, timeout=120):
                 self.requests.append((method, params))
+                if method == "model/list":
+                    return {"data": [{"model": "gpt-5.5"}], "nextCursor": None}
                 if method == "thread/start":
                     self._next_thread += 1
-                    return {"thread": {"id": f"thr-{self._next_thread}"}}
+                    return {"thread": {"id": f"thr-{self._next_thread}"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False}}
                 if method == "turn/start":
                     thread_id = params["threadId"]
                     assert thread_id not in self.active_threads, (
@@ -1136,7 +1536,7 @@ class TestAdapterTextPath:
                         "abandoned turn"
                     )
                     return {"turn": {"id": f"turn-{thread_id}"}}
-                return {}
+                return await super().request(method, params, timeout=timeout)
 
             async def iter_turn_events(
                 self, sink, *, idle_timeout=120, thread_id=None,
@@ -1226,11 +1626,22 @@ class TestThreadStartParams:
             messages=[{"role": "user", "content": "hi"}], session_id="s",
         )
         ts = [p for m, p in a._client.requests if m == "thread/start"][0]
-        assert ts.get("approval_policy") == "never", (
-            f"thread/start must set approval_policy=never (got "
-            f"{ts.get('approval_policy')!r}); accepting a native "
+        assert ts.get("approvalPolicy") == "never", (
+            f"thread/start must set approvalPolicy=never (got "
+            f"{ts.get('approvalPolicy')!r}); accepting a native "
             f"elevation bypasses Kestrel's dispatcher."
         )
+
+    @pytest.mark.asyncio
+    async def test_thread_start_rejects_ignored_approval_policy(self):
+        a = _adapter_with(_TEXT_TURN)
+        a._client.reported_approval_policy = "on-request"
+        with pytest.raises(CodexAppServerError, match="did not apply approvalPolicy=never"):
+            await a.get_response(
+                client="x", model="auto",
+                messages=[{"role": "user", "content": "hi"}], session_id="s",
+            )
+        assert not any(method == "turn/start" for method, _ in a._client.requests)
 
     @pytest.mark.asyncio
     async def test_thread_start_uses_read_only_sandbox(self):
@@ -1245,6 +1656,31 @@ class TestThreadStartParams:
             f"thread/start must set sandbox=read-only (got "
             f"{ts.get('sandbox')!r}); native fileChange must fail closed."
         )
+
+    @pytest.mark.asyncio
+    async def test_thread_start_rejects_ignored_read_only_sandbox(self):
+        a = _adapter_with(_TEXT_TURN)
+        a._client.reported_sandbox = {"type": "dangerFullAccess"}
+        with pytest.raises(CodexAppServerError, match="did not apply the read-only sandbox"):
+            await a.get_response(
+                client="x", model="auto",
+                messages=[{"role": "user", "content": "hi"}], session_id="s",
+            )
+        assert not any(method == "turn/start" for method, _ in a._client.requests)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("network_settings", [
+        {}, {"networkAccess": None}, {"networkAccess": 0}, {"networkAccess": True},
+    ])
+    async def test_thread_start_requires_explicit_native_network_denial(self, network_settings):
+        a = _adapter_with(_TEXT_TURN)
+        a._client.reported_sandbox = {"type": "readOnly", **network_settings}
+        with pytest.raises(CodexAppServerError, match="did not apply the read-only sandbox"):
+            await a.get_response(
+                client="x", model="auto",
+                messages=[{"role": "user", "content": "hi"}], session_id="s",
+            )
+        assert not any(method == "turn/start" for method, _ in a._client.requests)
 
     @pytest.mark.asyncio
     async def test_thread_start_redundantly_disables_native_surfaces(self):
@@ -1263,10 +1699,21 @@ class TestThreadStartParams:
             "features.plugins",
             "features.hooks",
             "features.multi_agent",
+            "features.brand_new_tool",
         ):
             assert config[key] is False
         assert config["web_search"] == "disabled"
-        assert config["tools_view_image"] is False
+        assert config["agents.enabled"] is False
+
+    @pytest.mark.asyncio
+    async def test_missing_effective_feature_denial_refuses_turn(self):
+        adapter = _adapter_with(_TEXT_TURN)
+        adapter._client._disabled_active_features = ("brand_new_tool",)
+        with pytest.raises(CodexAppServerError, match="brand_new_tool"):
+            await adapter.get_response(
+                client="x", model="auto",
+                messages=[{"role": "user", "content": "hi"}], session_id="feature-guard",
+            )
 
     @pytest.mark.asyncio
     async def test_thread_start_cwd_defaults_to_agent_workspace(self, tmp_path):
@@ -1475,6 +1922,11 @@ class TestThreadStartParams:
         assert base != diff_cwd
         assert base != diff_sandbox
         assert base != diff_policy
+        assert base != CodexAdapter._thread_fingerprint(
+            "gpt-5.5", "be helpful", [],
+            cwd="/agents/emma/workspace", sandbox="workspace-write",
+            approval_policy="on-request", runtime="replacement-server",
+        )
         # And: same inputs → same fingerprint (deterministic).
         again = CodexAdapter._thread_fingerprint(
             "gpt-5.5", "be helpful", [],
@@ -1487,8 +1939,29 @@ class TestThreadStartParams:
 
 class TestCodexNativeToolBoundary:
     @pytest.mark.asyncio
+    async def test_unreviewed_initial_snapshot_is_audited_and_original_turn_interrupted(self, monkeypatch):
+        adapter = _adapter_with(_TEXT_TURN)
+        app = adapter._client
+        original_request = app.request
+
+        async def request(method, params=None, *, timeout=120):
+            result = await original_request(method, params, timeout=timeout)
+            if method == "turn/start":
+                result["turn"]["items"] = [{"type": "futureExecutor"}]
+            return result
+
+        monkeypatch.setattr(app, "request", request)
+        with pytest.raises(CodexAppServerError, match="unreviewed provider-native item"):
+            await adapter.get_response(
+                client="x", model="auto", messages=[{"role": "user", "content": "hi"}], session_id="s",
+            )
+        assert app.protocol_refusals == [("codex/unreviewedItem", "unknown_native_item")]
+        assert ("turn/interrupt", {"threadId": "thr-1", "turnId": "turn-1"}) in app.requests
+        assert "s" not in adapter._session_threads
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "item_type", ["commandExecution", "fileChange", "webSearch"],
+        "item_type", ["commandExecution", "fileChange", "webSearch", "mcpToolCall", "futureExecutor"],
     )
     async def test_native_tool_event_fails_turn(self, item_type):
         events = [{
@@ -1497,13 +1970,21 @@ class TestCodexNativeToolBoundary:
         }]
         a = _adapter_with(events)
         with pytest.raises(
-            CodexAppServerError, match="forbidden provider-native tool",
+            CodexAppServerError, match="unreviewed provider-native item",
         ):
             await a.get_response(
                 client="x", model="auto",
                 messages=[{"role": "user", "content": "go"}],
                 session_id="s",
             )
+        assert a._client.protocol_refusals == [("codex/unreviewedItem", "unknown_native_item")]
+        assert "s" not in a._session_threads
+        assert any(
+            method == "turn/interrupt" and params == {
+                "threadId": "thr-1", "turnId": "turn-1",
+            }
+            for method, params in a._client.requests
+        )
 
 
 class TestToolActivityMarkers:
@@ -1518,11 +1999,9 @@ class TestToolActivityMarkers:
 
         Live turns reject these native types in TestCodexNativeToolBoundary.
         """
-        monkeypatch.setattr(
-            "kestrel_sovereign.llm.codex_adapter."
-            "_FORBIDDEN_CODEX_NATIVE_TOOL_ITEM_TYPES",
-            frozenset(),
-        )
+        async def allow_archived_item(app, item):
+            return None
+        monkeypatch.setattr(CodexAdapter, "_validate_codex_item_type", staticmethod(allow_archived_item))
 
     @pytest.mark.asyncio
     async def test_native_shell_emits_start_and_complete_markers(self):
@@ -2085,9 +2564,11 @@ class TestToolExecutorBridge:
 
             async def request(self, method, params=None, *, timeout=120):
                 self.requests.append((method, params))
+                if method == "model/list":
+                    return {"data": [{"model": "gpt-5.5"}], "nextCursor": None}
                 if method == "thread/start":
                     self.dynamic_tools = (params or {}).get("dynamicTools")
-                    return {"thread": {"id": "thr-x"}}
+                    return {"thread": {"id": "thr-x"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False}}
                 if method == "turn/start":
                     # Simulate the app-server issuing item/tool/call
                     # mid-turn — the handler stamps the executed_log.
@@ -2176,8 +2657,10 @@ class TestToolExecutorBridge:
                 pass
 
             async def request(self, method, params=None, *, timeout=120):
+                if method == "model/list":
+                    return {"data": [{"model": "gpt-5.5"}], "nextCursor": None}
                 if method == "thread/start":
-                    return {"thread": {"id": "thr-stop-boundary"}}
+                    return {"thread": {"id": "thr-stop-boundary"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False}}
                 if method == "turn/start":
                     handler = self.registered[
                         ("item/tool/call", "thr-stop-boundary")
@@ -2281,8 +2764,10 @@ class TestToolExecutorBridge:
                 pass
 
             async def request(self, method, params=None, *, timeout=120):
+                if method == "model/list":
+                    return {"data": [{"model": "gpt-5.5"}], "nextCursor": None}
                 if method == "thread/start":
-                    return {"thread": {"id": "thr-checkpoint-failure"}}
+                    return {"thread": {"id": "thr-checkpoint-failure"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False}}
                 if method == "turn/start":
                     handler = self.registered[
                         ("item/tool/call", "thr-checkpoint-failure")
@@ -2416,7 +2901,7 @@ class TestToolExecutorBridge:
         events_with_tool = [
             {"method": "item/agentMessage/delta", "params": {"delta": "ok"}},
             {"method": "item/completed", "params": {"item": {
-                "type": "functionCall", "id": "c1",
+                "type": "dynamicToolCall", "id": "c1",
                 "name": "get_weather", "arguments": '{"city": "SF"}'}}},
             {"method": "item/completed",
              "params": {"item": {"type": "agentMessage", "text": "It's sunny."}}},

@@ -275,12 +275,17 @@ demonstrate is worth less than an honest boundary.
 
 ### 4. Merge when the gates are met
 
-Squash-merge your own PR when **all** of these hold:
+Merge your own PR when **all** of these hold:
 
 - CI green (every required check, not just unit tests)
 - a full-diff review against `main` (codex or claude — see above) came back
   with **a printed verdict** and no unaddressed P1
 - every finding you fixed has a test that fails without the fix
+
+Choose the merge method based on the commits. Squash exploratory commits that
+form one change. To preserve meaningful, tested commits, use GitHub's default
+merge commit; `scripts/docs_verify.py audit --activity` reads its PR number.
+Rebase merge needs verifier support first. The review and CI gates still apply.
 
 If a gate is not met, say which one and what you need. Do not sit silently on a
 finished branch: record a blocker AND say so out loud in your turn output,

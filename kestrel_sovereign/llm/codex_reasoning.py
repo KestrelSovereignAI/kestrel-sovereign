@@ -26,6 +26,10 @@ from .codex_app_server import CodexAppServerError
 
 logger = logging.getLogger(__name__)
 
+
+class CodexModelCatalogError(CodexAppServerError):
+    """The live app-server replied, but its model catalog is malformed."""
+
 # Ordered compatibility vocabulary. The top levels are model-dependent:
 # current GPT-5.6 catalogs advertise ``max``/``ultra`` while GPT-5.5 tops out
 # at ``xhigh``. Directly advertised future values pass through even before this
@@ -228,58 +232,56 @@ async def _app_server_reasoning_capability(
     model: str | None,
 ) -> CodexReasoningCapability:
     """Read authoritative effort evidence from paginated ``model/list``."""
-    cursor: str | None = None
-    seen_cursors: set[str] = set()
-    for _ in range(_MODEL_LIST_MAX_PAGES):
-        params: dict[str, Any] = {
-            "includeHidden": True,
-            "limit": _MODEL_LIST_PAGE_SIZE,
-        }
-        if cursor is not None:
-            params["cursor"] = cursor
-        response = await app.request("model/list", params, timeout=30)
-        if not isinstance(response, dict) or not isinstance(response.get("data"), list):
-            return _unknown(
-                "live model/list",
-                "the app-server returned a malformed catalog",
-            )
+    try:
+        entries = await read_codex_model_list(app)
+    except CodexModelCatalogError as exc:
+        return _unknown("live model/list", str(exc))
+    return reasoning_capability_from_models(entries, model)
 
-        for entry in response["data"]:
-            if not isinstance(entry, dict):
-                continue
-            is_selected = entry.get("model") == model or entry.get("id") == model
-            if model is None:
-                is_selected = entry.get("isDefault") is True
-            if not is_selected:
-                continue
+
+def reasoning_capability_from_models(
+    entries: list[dict[str, Any]], model: str | None,
+) -> CodexReasoningCapability:
+    """Resolve effort from the same live snapshot used to select the model."""
+    for entry in entries:
+        is_selected = entry.get("model") == model or entry.get("id") == model
+        if model is None:
+            is_selected = entry.get("isDefault") is True
+        if is_selected:
             return _parse_efforts(
                 entry.get("supportedReasoningEfforts"),
                 value_key="reasoningEffort",
                 source="live model/list selected-model entry",
             )
-
-        next_cursor = response.get("nextCursor")
-        if next_cursor is None:
-            return _unknown(
-                "live model/list",
-                f"no metadata entry matched model {model or 'the app-server default'!r}",
-            )
-        if (
-            not isinstance(next_cursor, str)
-            or not next_cursor
-            or next_cursor in seen_cursors
-        ):
-            return _unknown(
-                "live model/list",
-                "the app-server returned an invalid pagination cursor",
-            )
-        seen_cursors.add(next_cursor)
-        cursor = next_cursor
-
     return _unknown(
         "live model/list",
-        f"catalog exceeded {_MODEL_LIST_MAX_PAGES} pages",
+        f"no metadata entry matched model {model or 'the app-server default'!r}",
     )
+
+
+async def read_codex_model_list(app: AppServerRequester) -> list[dict[str, Any]]:
+    """Read the complete current app-server catalog with bounded pagination."""
+    rows: list[dict[str, Any]] = []
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    for _ in range(_MODEL_LIST_MAX_PAGES):
+        params: dict[str, Any] = {"includeHidden": True, "limit": _MODEL_LIST_PAGE_SIZE}
+        if cursor is not None:
+            params["cursor"] = cursor
+        response = await app.request("model/list", params, timeout=30)
+        if not isinstance(response, dict) or not isinstance(response.get("data"), list):
+            raise CodexModelCatalogError("model/list returned a malformed catalog")
+        if any(not isinstance(entry, dict) for entry in response["data"]):
+            raise CodexModelCatalogError("model/list returned a malformed model entry")
+        rows.extend(response["data"])
+        next_cursor = response.get("nextCursor")
+        if next_cursor is None:
+            return rows
+        if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+            raise CodexModelCatalogError("model/list returned an invalid pagination cursor")
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    raise CodexModelCatalogError(f"model/list exceeded {_MODEL_LIST_MAX_PAGES} pages")
 
 
 def _cached_reasoning_capability(

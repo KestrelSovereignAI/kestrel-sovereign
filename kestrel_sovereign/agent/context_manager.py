@@ -14,6 +14,7 @@ replacing scattered context retrieval throughout the codebase.
 Refactored to serve as an orchestration layer that delegates to specialized managers.
 """
 
+import inspect
 import logging
 import os
 from copy import deepcopy
@@ -210,6 +211,13 @@ class ContextResult:
     # persistence uses it to make later fact erasure retract only artifacts
     # that actually depended on the assertion.
     semantic_recall_dependencies: Tuple[Tuple[str, str], ...] = ()
+    budget_model: Optional[str] = None
+    budgeted_plan_model: Optional[str] = None
+
+
+_MODEL_FOR_BUDGET: ContextVar[Optional[str]] = ContextVar(
+    "kestrel_model_for_budget", default=None,
+)
 
 
 class ContextManager:
@@ -384,6 +392,9 @@ class ContextManager:
         id, so callers that registered context limits under the bare
         model id continue to work.
         """
+        budget_model = _MODEL_FOR_BUDGET.get()
+        if budget_model:
+            return budget_model
         if self._llm_service:
             if hasattr(self._llm_service, "get_active_model_selection"):
                 try:
@@ -436,27 +447,42 @@ class ContextManager:
         anchored_doctrine: Optional["OrderedDict[str, str]"] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         session_id: Optional[str] = None,
+        prepare_turn_model: bool = False,
+        model_override: Optional[str] = None,
     ) -> ContextResult:
         """Plan, commit, and render the production context for one turn."""
 
-        plan = await self.build_context_plan(
-            query=query,
-            constitution=constitution,
-            include_briefing=include_briefing,
-            include_memories=include_memories,
-            include_rag=include_rag,
-            privacy_mode=privacy_mode,
-            emotional_context=emotional_context,
-            conversation_history=conversation_history,
-            reflection_guidance=reflection_guidance,
-            system_prompt_addendum=system_prompt_addendum,
-            system_prompt_budget_bytes=system_prompt_budget_bytes,
-            anchored_doctrine=anchored_doctrine,
-            tools=tools,
-            mode=ContextBuildMode.LIVE,
-            session_id=session_id,
-        )
-        return await self._commit_and_render_plan(plan)
+        budget_model = budgeted_plan_model = None
+        if prepare_turn_model:
+            prepare = getattr(self._llm_service, "prepare_turn_context_model", None)
+            if inspect.iscoroutinefunction(prepare):
+                budget_model, budgeted_plan_model = await prepare(model_override)
+
+        token = _MODEL_FOR_BUDGET.set(budget_model)
+        try:
+            plan = await self.build_context_plan(
+                query=query,
+                constitution=constitution,
+                include_briefing=include_briefing,
+                include_memories=include_memories,
+                include_rag=include_rag,
+                privacy_mode=privacy_mode,
+                emotional_context=emotional_context,
+                conversation_history=conversation_history,
+                reflection_guidance=reflection_guidance,
+                system_prompt_addendum=system_prompt_addendum,
+                system_prompt_budget_bytes=system_prompt_budget_bytes,
+                anchored_doctrine=anchored_doctrine,
+                tools=tools,
+                mode=ContextBuildMode.LIVE,
+                session_id=session_id,
+            )
+            result = await self._commit_and_render_plan(plan)
+            result.budget_model = budget_model
+            result.budgeted_plan_model = budgeted_plan_model
+            return result
+        finally:
+            _MODEL_FOR_BUDGET.reset(token)
 
     async def build_context_plan(
         self,

@@ -452,6 +452,36 @@ class TestReconciliation:
         assert [n.label for n in graph.nodes.values()] == ["keep me"]
 
     @pytest.mark.asyncio
+    async def test_failed_orphan_listing_is_reported(self):
+        graph = _FakeGraph()
+        await project_decisions(graph, AGENT, [_entry("old")])
+
+        async def cannot_list(_node_type):
+            raise OSError("graph listing unavailable")
+
+        graph.get_nodes_by_type = cannot_list
+        report = await project_decisions(graph, AGENT, [])
+
+        assert report["failed"] == 1
+        assert report["removed"] == 0
+        assert [node.label for node in graph.nodes.values()] == ["old"]
+
+    @pytest.mark.asyncio
+    async def test_failed_orphan_delete_is_reported(self):
+        graph = _FakeGraph()
+        await project_decisions(graph, AGENT, [_entry("old")])
+
+        async def cannot_delete(_node_id):
+            raise OSError("graph deletion unavailable")
+
+        graph.delete_node = cannot_delete
+        report = await project_decisions(graph, AGENT, [])
+
+        assert report["failed"] == 1
+        assert report["removed"] == 0
+        assert [node.label for node in graph.nodes.values()] == ["old"]
+
+    @pytest.mark.asyncio
     async def test_reconcile_leaves_other_agents_and_foreign_nodes_alone(self):
         from kestrel_sovereign.storage.async_graph_store import GraphNode
 
@@ -922,7 +952,7 @@ class TestSupersessionThroughTheGraphPath:
             # The digest check runs before the replace: the file is still the
             # one this feature read.
             atomic_writes.append((path, file_digest(path.read_bytes())))
-            replace(path, content)
+            return replace(path, content)
 
         monkeypatch.setattr(strategic_module, "_replace_atomically", spy)
         caplog.set_level("WARNING")

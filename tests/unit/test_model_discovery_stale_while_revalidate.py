@@ -1,6 +1,7 @@
 """Latency contract for stale-while-revalidate model catalog reads."""
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -51,6 +52,29 @@ async def test_stale_catalog_returns_without_awaiting_provider_refresh(monkeypat
         assert owner is not None and not owner.done()
     finally:
         if owner is not None:
+            owner.cancel()
+            await await_owned_task(owner)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("category", [None, ModelCategory.EMBEDDING])
+async def test_stale_shared_catalog_does_not_wait_for_a_cold_plan_catalog(monkeypatch, category):
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+
+    cache = SharedModelCache()
+    row = ModelInfo(
+        id="local-embedding", provider="ollama", display_name="Embeddings", category=ModelCategory.EMBEDDING,
+    )
+    cache.set_stale([row])
+    monkeypatch.setattr("kestrel_sovereign.llm.model_discovery.get_shared_model_cache", lambda: cache)
+    discovery = _Discovery()
+    adapter = CodexAdapter()
+    adapter.list_models = AsyncMock(side_effect=AssertionError("the stale response waited for Plan"))
+    discovery.providers = [{"name": "openai:plan", "vendor": "openai", "adapter": adapter}]
+    try:
+        assert await discovery.discover_all_models(stale_while_revalidate=True, category=category) == [row]
+        adapter.list_models.assert_not_awaited()
+    finally:
+        if (owner := cache._refresh_task) is not None:
             owner.cancel()
             await await_owned_task(owner)
 

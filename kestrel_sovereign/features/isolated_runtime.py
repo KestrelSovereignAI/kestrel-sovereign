@@ -10589,6 +10589,7 @@ class ProxyFeature(Feature):
         config: Dict,
         *,
         _preserve_secret_fields: set[str] | None = None,
+        _merge_existing: bool = False,
         _validate_effective_config: Callable[[Dict[str, Any]], None] | None = None,
         _expected_commit: _ConfigCommitReceipt | None = None,
     ) -> _ConfigCommitReceipt:
@@ -10606,6 +10607,7 @@ class ProxyFeature(Feature):
                     return await self._set_config_under_ingress_boundary(
                         config,
                         _preserve_secret_fields=_preserve_secret_fields,
+                        _merge_existing=_merge_existing,
                         _validate_effective_config=_validate_effective_config,
                         _expected_commit=_expected_commit,
                         _ingress_fenced=True,
@@ -10629,6 +10631,7 @@ class ProxyFeature(Feature):
             return await self._set_config_under_ingress_boundary(
                 config,
                 _preserve_secret_fields=_preserve_secret_fields,
+                _merge_existing=_merge_existing,
                 _validate_effective_config=_validate_effective_config,
                 _expected_commit=_expected_commit,
             )
@@ -10638,6 +10641,7 @@ class ProxyFeature(Feature):
         config: Dict,
         *,
         _preserve_secret_fields: set[str] | None = None,
+        _merge_existing: bool = False,
         _validate_effective_config: Callable[[Dict[str, Any]], None] | None = None,
         _expected_commit: _ConfigCommitReceipt | None = None,
         _ingress_fenced: bool = False,
@@ -10710,6 +10714,7 @@ class ProxyFeature(Feature):
                 return await self._persist_terminal_config(
                     cfg,
                     preserve_secret_fields=_preserve_secret_fields,
+                    merge_existing=_merge_existing,
                     validate_effective_config=_validate_effective_config,
                     expected_commit=_expected_commit,
                 )
@@ -10750,6 +10755,7 @@ class ProxyFeature(Feature):
                 transition = await self._stage_pending_config(
                     cfg,
                     preserve_secret_fields=_preserve_secret_fields,
+                    merge_existing=_merge_existing,
                     validate_effective_config=_validate_effective_config,
                     expected_commit=_expected_commit,
                 )
@@ -11038,6 +11044,7 @@ class ProxyFeature(Feature):
         config: Dict[str, Any],
         *,
         preserve_secret_fields: set[str] | None,
+        merge_existing: bool,
         validate_effective_config: Callable[[Dict[str, Any]], None] | None,
         expected_commit: _ConfigCommitReceipt | None,
     ) -> _ConfigCommitReceipt:
@@ -11062,6 +11069,7 @@ class ProxyFeature(Feature):
             transition = await self._stage_pending_config(
                 config,
                 preserve_secret_fields=preserve_secret_fields,
+                merge_existing=merge_existing,
                 validate_effective_config=validate_effective_config,
                 expected_commit=expected_commit,
             )
@@ -11111,6 +11119,8 @@ class ProxyFeature(Feature):
         incoming: Dict[str, Any],
         secret_fields: set[str],
         validate: Callable[[Dict[str, Any]], None],
+        *,
+        merge_existing: bool = False,
     ) -> _ConfigCommitReceipt:
         """Atomically preserve omitted write-only fields for the generic API.
 
@@ -11124,6 +11134,7 @@ class ProxyFeature(Feature):
         return await self.set_config(
             incoming,
             _preserve_secret_fields=set(secret_fields),
+            _merge_existing=merge_existing,
             _validate_effective_config=validate,
         )
 
@@ -11508,6 +11519,7 @@ class ProxyFeature(Feature):
         pending_config: Dict[str, Any],
         *,
         preserve_secret_fields: set[str] | None = None,
+        merge_existing: bool = False,
         validate_effective_config: Callable[[Dict[str, Any]], None] | None = None,
         expected_commit: _ConfigCommitReceipt | None = None,
     ) -> _ConfigTransition:
@@ -11531,7 +11543,7 @@ class ProxyFeature(Feature):
             # Privacy modes intentionally have no durable state to contend
             # over. Keeping the transition in-memory is valid only because the
             # policy forbids a durable config node in the first place.
-            effective_pending_config = dict(pending_config)
+            effective_pending_config = {**(self._host_config if merge_existing else {}), **pending_config}
             for key in preserve_secret_fields or set():
                 if key not in effective_pending_config and key in self._host_config:
                     effective_pending_config[key] = self._host_config[key]
@@ -11625,7 +11637,7 @@ class ProxyFeature(Feature):
                 # stage CAS from *this* snapshot.  A concurrent credential
                 # rotation can only make our predicate fail; the next loop
                 # observes its winner and preserves that value instead.
-                effective_pending_config = dict(pending_config)
+                effective_pending_config = {**(state.config if merge_existing else {}), **pending_config}
                 for key in preserve_secret_fields or set():
                     if key not in effective_pending_config and key in state.config:
                         effective_pending_config[key] = state.config[key]
@@ -11701,7 +11713,7 @@ class ProxyFeature(Feature):
                     write.error is None
                     and write.outcome == "predicate_failed"
                     and observed.properties != transition.expected_properties
-                    and preserve_secret_fields
+                    and (preserve_secret_fields or merge_existing)
                 ):
                     # An atomic PATCH preservation attempt deliberately retries
                     # only after a newer same-tenant durable winner.  Each

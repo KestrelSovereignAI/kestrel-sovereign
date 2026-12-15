@@ -299,6 +299,17 @@ class TestLoadPolicyFromToml:
         policy = load_policy_from_toml()
         assert policy == PayerPolicy.host_env_default()
 
+    def test_malformed_payments_section_does_not_select_host_credentials(
+        self, monkeypatch, tmp_path,
+    ) -> None:
+        from kestrel_sovereign import config
+
+        monkeypatch.delenv("KESTREL_DB_PATH", raising=False)
+        monkeypatch.setattr(config, "_project_root_for_config", lambda: tmp_path)
+        (tmp_path / "kestrel.toml").write_text("payments = 'host_env'\n")
+        with pytest.raises((AttributeError, TypeError, ValueError)):
+            load_policy_from_toml()
+
 
 # How an agent's stored key becomes unreadable, and what its lookup raises:
 # a ciphertext that does not decrypt (a damaged row or another

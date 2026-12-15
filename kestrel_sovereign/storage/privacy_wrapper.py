@@ -1737,6 +1737,55 @@ def _is_path_list_or_none(value: Any) -> bool:
     )
 
 
+def is_valid_doctrine_input_roles(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    legacy_keys = {"anchored_files", "bootstrap_names"}
+    complete_keys = legacy_keys | {"checkout_root", "default_files", "extra_files"}
+    sourced_keys = complete_keys | {"bootstrap_sources"}
+    targeted_keys = sourced_keys | {"source_targets"}
+    if set(value) not in (legacy_keys, complete_keys, sourced_keys, targeted_keys):
+        return False
+    if not all(
+            isinstance(value[key], list)
+            and _is_path_list_or_none(value[key])
+            and all("\r" not in item for item in value[key])
+            for key in ("anchored_files", "bootstrap_names")
+    ):
+        return False
+    if set(value) == legacy_keys:
+        return True
+    root = value["checkout_root"]
+    return (
+        isinstance(root, str)
+        and 0 < len(root) <= _MAX_PATH
+        and "\n" not in root and "\r" not in root
+        and all(
+            isinstance(value[key], list)
+            and _is_path_list_or_none(value[key])
+            and all("\r" not in item for item in value[key])
+            for key in ("default_files", "extra_files")
+        )
+        and value["default_files"] + value["extra_files"] == value["anchored_files"]
+        and (set(value) != sourced_keys or (
+            isinstance(value["bootstrap_sources"], list)
+            and _is_path_list_or_none(value["bootstrap_sources"])
+            and all("\r" not in item for item in value["bootstrap_sources"])
+            and len(value["bootstrap_sources"]) == len(value["bootstrap_names"])
+        ))
+        and (set(value) != targeted_keys or (
+            isinstance(value["source_targets"], list)
+            and _is_path_list_or_none(value["source_targets"])
+            and all("\r" not in item for item in value["source_targets"])
+            and len(value["source_targets"]) == len(value["anchored_files"])
+            and isinstance(value["bootstrap_sources"], list)
+            and _is_path_list_or_none(value["bootstrap_sources"])
+            and all("\r" not in item for item in value["bootstrap_sources"])
+            and len(value["bootstrap_sources"]) == len(value["bootstrap_names"])
+        ))
+    )
+
+
 def _is_governance_receipt(value: Any, _depth: int = 0) -> bool:
     """A bounded, shallow governance-receipt container (or scalar / None).
 
@@ -1874,8 +1923,10 @@ _STRUCTURAL_NODE_SHAPES: Dict[str, _StructuralNodeShape] = {
             "constitution_reanchor_history": _is_governance_receipt,
             "doctrine_bundle_hash": _is_hex_hash_or_none,
             "doctrine_bundle_files": _is_path_list_or_none,
+            "doctrine_bundle_input_roles": is_valid_doctrine_input_roles,
             "doctrine_bundle_anchored_at": _is_iso_timestamp_or_none,
             "doctrine_bundle_reanchor": _is_governance_receipt,
+            "doctrine_bundle_reanchor_history": _is_governance_receipt,
             "doctrine_anchored_paths": _is_path_list_or_none,
             "graduated_at": _is_iso_timestamp_or_none,
             # ``openrouter_key_hash`` is the provider-issued hash of the agent's
@@ -1917,6 +1968,8 @@ _STRUCTURAL_NODE_SHAPES: Dict[str, _StructuralNodeShape] = {
             "constitution_reanchor",
             "constitution_reanchor_history",
             "doctrine_bundle_reanchor",
+            "doctrine_bundle_reanchor_history",
+            "doctrine_bundle_input_roles",
         }),
         # label = the agent's own name, or ``f"Agent {did}"`` — identity.
     ),
@@ -4002,6 +4055,16 @@ class PrivacyEnforcingStorage:
                     f"otherwise-shaped value could carry user content and is "
                     f"default-denied in the current privacy config "
                     f"(storage={self._privacy_config.storage}) (#2672)."
+                )
+        if node_type == "agent" and "doctrine_bundle_input_roles" in properties:
+            roles = properties["doctrine_bundle_input_roles"]
+            files = properties.get("doctrine_bundle_files")
+            if not isinstance(files, list) or (
+                roles["anchored_files"] + roles["bootstrap_names"] != files
+            ):
+                raise PrivacyViolationError(
+                    f"Graph write '{operation}' blocked: doctrine input roles "
+                    "do not partition doctrine_bundle_files."
                 )
         if shape.hash_equals_node_id is not None:
             # The hash field must equal the node's own content-hash id, so a

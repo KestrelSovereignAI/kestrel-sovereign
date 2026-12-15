@@ -71,6 +71,9 @@ async def test_spawn_passes_large_streamreader_limit(monkeypatch, tmp_path):
     c._pending = {}
     c._turn_sinks = {}
     c._stderr_tail = []
+    async def fake_features():
+        return {"shell_tool": "stable"}
+    monkeypatch.setattr(c, "_read_codex_features", fake_features)
 
     captured = {}
 

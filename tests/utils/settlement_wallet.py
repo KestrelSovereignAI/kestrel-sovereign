@@ -51,7 +51,10 @@ class FakeCurrency(Enum):
 
     kestrel-feature-wallet keys its balances by ``Currency``, a plain
     ``Enum``; a wallet built with ``initial_currency=FakeCurrency.FIL`` keys
-    them the same way, and its release indexes them with the key it is given.
+    them the same way. Like that wallet's release (main 3b86ebc,
+    ``_debit_intent_currency``), the fake's release normalizes the currency
+    it is given to its own key type, so the value ``"FIL"`` and the key
+    ``FakeCurrency.FIL`` credit the same balance.
     """
 
     FIL = "FIL"
@@ -237,6 +240,16 @@ class SettlementWallet(PlainWallet):
     def _has_child(self, allocation_id: str) -> bool:
         return self.durable_child
 
+    def _own_currency_key(self, currency: Any) -> Any:
+        """``currency`` as this wallet's own balance key.
+
+        kestrel-feature-wallet main (3b86ebc) normalizes a delegated release's
+        currency with ``Currency(getattr(currency, "value", currency))``
+        before it indexes its balances; this is the same normalization onto
+        the key type this wallet was built with.
+        """
+        return type(self._currency)(_currency_value(currency))
+
     async def reserve_delegated_allocation(
         self, *, allocation_id, child_did, amount, memo, currency
     ):
@@ -277,10 +290,10 @@ class SettlementWallet(PlainWallet):
             raise ValueError("delegated allocation release exceeds held amount")
         else:
             # One transaction: credit and mark released, keyed by allocation.
-            # The balance is indexed with the key the call was given, as a
-            # wallet keyed by its own currency type does.
+            # The balance key is the given currency normalized to this
+            # wallet's own key type, as the real release normalizes it.
             credited = Decimal(amount) if self.credit_amount is None else self.credit_amount
-            self._balances[currency]["main"] += credited
+            self._balances[self._own_currency_key(currency)]["main"] += credited
             self.credits.append(credited)
             record["released"] = True
             record["released_amount"] = credited

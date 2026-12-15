@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import tomllib
 
@@ -97,3 +98,22 @@ def test_build_checks_out_the_same_release_ref_that_is_verified() -> None:
     )
 
     assert checkout["with"]["ref"] == "${{ inputs.ref || github.ref }}"
+
+
+def test_publish_requires_the_installed_wheel_release_check() -> None:
+    jobs = yaml.safe_load(PUBLISH_WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+    build, check, publish = (jobs[job] for job in ("build", "mcp-release-acceptance", "publish"))
+    assert check["needs"] == "build" and publish["needs"] == "mcp-release-acceptance"
+    assert all("if" not in job and "continue-on-error" not in job for job in (check, publish))
+    checkout, download, gate = check["steps"]
+    assert checkout["with"]["repository"] == "KestrelSovereignAI/kestrel-feature-mcp"
+    assert re.fullmatch(r"[a-f0-9]{40}", checkout["with"]["ref"])
+    assert checkout["with"]["persist-credentials"] is False
+    support = checkout["with"]["path"]
+    assert gate["uses"] == f"./{support}/.github/actions/release-mcp-check"
+    artifact = next(step["with"]["name"] for step in build["steps"] if step.get("uses", "").startswith("actions/upload-artifact@"))
+    assert download["with"]["name"] == artifact
+    assert gate["with"] == {"candidate": "core", "artifacts": download["with"]["path"]}
+    assert "if" not in gate and "continue-on-error" not in gate
+    assert next(step["with"]["name"] for step in publish["steps"]
+                if step.get("uses", "").startswith("actions/download-artifact@")) == artifact

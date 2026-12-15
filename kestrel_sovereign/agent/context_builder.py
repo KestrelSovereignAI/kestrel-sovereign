@@ -109,10 +109,11 @@ from kestrel_sovereign.features.bootstrap.loader import (
     DEFAULT_BOOTSTRAP_FILES as BOOTSTRAP_FILE_ORDER,  # noqa: F401
 )
 from kestrel_sovereign.features.bootstrap.loader import (
-    DEFAULT_MAX_CHARS_PER_FILE,
-    DEFAULT_MAX_TOTAL_CHARS,
+    DEFAULT_MAX_CHARS_PER_FILE,  # noqa: F401 - compatibility re-export
+    DEFAULT_MAX_TOTAL_CHARS,  # noqa: F401 - compatibility re-export
     BootstrapLoader,
     RenderedSection,
+    configured_bootstrap_budgets,
 )
 from kestrel_sovereign.features.bootstrap.loader import (
     truncate_content as truncate_bootstrap_content,  # noqa: F401
@@ -184,21 +185,7 @@ class ContextBuilder:
         # snapshot during a turn never invokes a feature getter or renderer.
         self._context_clause_registry = context_clause_registry
 
-        # Load bootstrap config from kestrel.toml
-        max_chars_per_file = DEFAULT_MAX_CHARS_PER_FILE
-        max_total_chars = DEFAULT_MAX_TOTAL_CHARS
-        try:
-            from kestrel_sovereign.config import load_section
-            bootstrap_cfg = load_section("bootstrap")
-            if bootstrap_cfg:
-                max_chars_per_file = bootstrap_cfg.get(
-                    "max_chars_per_file", DEFAULT_MAX_CHARS_PER_FILE
-                )
-                max_total_chars = bootstrap_cfg.get(
-                    "max_total_chars", DEFAULT_MAX_TOTAL_CHARS
-                )
-        except Exception:
-            pass  # Use defaults
+        max_chars_per_file, max_total_chars = configured_bootstrap_budgets()
 
         # Create the BootstrapLoader -- single source of truth for file loading.
         # When a db handle + agent_id are supplied the loader can persist and
@@ -214,7 +201,9 @@ class ContextBuilder:
             agent_id=agent_id,
             audit_name_validator=self._validate_bootstrap_audit_names,
             rendered_sections=rendered_bootstrap_sections,
+            budget_resolver=configured_bootstrap_budgets,
         )
+        self._canonical_soul_read_failed = False
 
         bind_reserved_names = getattr(
             self._context_clause_registry,
@@ -331,11 +320,7 @@ class ContextBuilder:
     @_soul_content.setter
     def _soul_content(self, value: Optional[str]) -> None:
         """Backward-compatible setter for SOUL.md content."""
-        cache = self._bootstrap_loader.load()
-        if value is None:
-            cache.pop("SOUL.md", None)
-        else:
-            cache["SOUL.md"] = value
+        self._bootstrap_loader.set_effective_file("SOUL.md", value)
 
     def _load_bootstrap_files(self) -> None:
         """Load all recognized bootstrap files from the agent data directory.
@@ -368,11 +353,16 @@ class ContextBuilder:
         except Exception as e:
             if is_execution_control_error(e):
                 raise
+            self._canonical_soul_read_failed = True
             logger.warning("Failed to load canonical SOUL resource: %s", e)
             return False
+        self._canonical_soul_read_failed = False
         if resource is None or not getattr(resource, "content", None):
             return False
-        self._soul_content = resource.content
+        self._bootstrap_loader.set_effective_file(
+            "SOUL.md", resource.content,
+            source=f"agent-resource:{resource.resource_id}:v{resource.version}",
+        )
         return True
 
     async def retrieve_context(

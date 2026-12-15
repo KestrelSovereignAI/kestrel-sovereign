@@ -158,7 +158,7 @@ from kestrel_sovereign.logging_config import (
     session_id_var,
     setup_logging,
 )
-from kestrel_sovereign.multi_agent.config import resolve_multi_agent_path
+from kestrel_sovereign.multi_agent.config import host_registry_path, resolve_multi_agent_path
 from kestrel_sovereign.paths import (
     AGENT_DB_PATH_ENV,
     runtime_path_env,
@@ -3161,15 +3161,7 @@ async def _shutdown_server_agents(
                 arm_remote_work_deadline(remote_work_deadline)
             await owned_manager.shutdown_all()
             _report_not_yet_released(owned_manager)
-            if _retain_releasing_agent_manager(app, owned_manager):
-                continue
-            if getattr(app.state, "agent_manager", None) is owned_manager:
-                app.state.agent_manager = None
-            if (
-                getattr(app.state, "startup_cleanup_agent_manager", None)
-                is owned_manager
-            ):
-                app.state.startup_cleanup_agent_manager = None
+            _retain_releasing_agent_manager(app, owned_manager)
         except BaseException as error:
             failures.append(error)
     if managers and not failures:
@@ -3209,26 +3201,38 @@ def _report_not_yet_released(*owners) -> None:
 
 
 def _retain_releasing_agent_manager(app: FastAPI, manager) -> bool:
-    """Keep ``manager`` while a live fact says its agents' storage is in use.
+    """The one door through which the server keeps or lets go of a manager.
 
-    Only live facts count (rv-4328-18 B2): a stopped agent's storage that has
-    not let go, or a release the gate admitted that is still in flight. A
-    kept manager refuses every new lifespan (``_require_retired_server_resources``)
-    until ``_release_agent_storage_owners`` finds neither. Held releases and
-    failures never keep it. Returns whether it was kept.
+    Every path that would drop an agent manager whose agents have stopped
+    asks here: the teardown's agents phase (``_shutdown_server_agents``), a
+    failed fleet startup's rollback (``_lifespan_startup``), a standalone
+    root's spawn manager (``_retain_standalone_spawn_manager``) and the next
+    lifespan's start (``_release_agent_storage_owners``). The answer keys
+    only on live facts (rv-4328-18 B2): a stopped agent's storage that has
+    not let go, or a release the gate admitted that is still in flight.
+    While either holds, the manager is kept in ``agent_managers_releasing``
+    and every new lifespan is refused (``_require_retired_server_resources``).
+    Otherwise it is let go: dropped from that list and from each server
+    owner field that holds it. How a path ended (a held release, a failure)
+    never decides it. Returns whether it was kept.
     """
     releases_pending = getattr(manager, "agent_releases_pending", None)
-    if not (callable(releases_pending) and releases_pending() is True):
-        return False
-    retained = list(getattr(app.state, "agent_managers_releasing", None) or ())
-    if all(manager is not known for known in retained):
+    kept = callable(releases_pending) and releases_pending() is True
+    known = list(getattr(app.state, "agent_managers_releasing", None) or ())
+    retained = [other for other in known if other is not manager]
+    if kept:
+        if len(retained) == len(known):
+            logger.warning(
+                "Agent shutdown completed, but a stopped agent's storage has "
+                "not let go; a new lifespan is refused until it has."
+            )
         retained.append(manager)
+    else:
+        for attribute in ("agent_manager", "startup_cleanup_agent_manager"):
+            if getattr(app.state, attribute, None) is manager:
+                setattr(app.state, attribute, None)
     app.state.agent_managers_releasing = retained
-    logger.warning(
-        "Agent shutdown completed, but a stopped agent's storage has not let "
-        "go; a new lifespan is refused until it has."
-    )
-    return True
+    return kept
 
 
 def _retain_standalone_spawn_manager(app: FastAPI, agent) -> None:
@@ -3272,16 +3276,8 @@ def _release_agent_storage_owners(app: FastAPI) -> None:
     storage that has not let go and no release in flight. Nothing recorded
     held or failed keeps them (rv-4328-18 B2).
     """
-    kept = []
     for manager in list(getattr(app.state, "agent_managers_releasing", None) or ()):
-        if manager.agent_releases_pending():
-            kept.append(manager)
-            continue
-        for attribute in ("agent_manager", "startup_cleanup_agent_manager"):
-            if getattr(app.state, attribute, None) is manager:
-                setattr(app.state, attribute, None)
-    if hasattr(app.state, "agent_managers_releasing"):
-        app.state.agent_managers_releasing = kept
+        _retain_releasing_agent_manager(app, manager)
     releases = getattr(app.state, "agent_resource_releases", None)
     if releases is not None and not releases.pending:
         app.state.agent_resource_releases = None
@@ -3804,8 +3800,12 @@ async def _lifespan_startup(app: FastAPI):
 
             multi_agent_runtime_base = Path.cwd()
             multi_agent_runtime_env = os.environ
+            active_roster_path = host_registry_path(
+                multi_agent_runtime_env, multi_agent_runtime_base,
+                selected_path=multi_agent_path,
+            )
             config = MultiAgentConfig.load(
-                str(multi_agent_path) if multi_agent_path.exists() else None,
+                active_roster_path,
                 auto_discover_fallback=True,
                 runtime_env=multi_agent_runtime_env,
                 runtime_base=multi_agent_runtime_base,
@@ -3814,9 +3814,8 @@ async def _lifespan_startup(app: FastAPI):
             manager = AgentManager(
                 base_data_dir=multi_agent_runtime_base,
                 execution_custody_factory=_standalone_runtime_execution_custody,
-                startup_config_path=(
-                    multi_agent_path if multi_agent_path.exists() else None
-                ),
+                startup_config_path=active_roster_path,
+                startup_roster_source_path=multi_agent_path,
                 startup_runtime_env=multi_agent_runtime_env,
                 mcp_oauth_host_policy=getattr(app.state, "mcp_oauth_policy", None),
             )
@@ -3847,7 +3846,7 @@ async def _lifespan_startup(app: FastAPI):
             # write — their agents re-discover from agent_data/ on boot.
             app.state.multi_agent_config = config
             app.state.multi_agent_config_path = (
-                multi_agent_path if multi_agent_path.exists() else None
+                active_roster_path if active_roster_path.exists() else None
             )
             # Endpoint roster reloads must validate against the same live
             # environment and project base as startup. Reconstructing the
@@ -4215,7 +4214,13 @@ async def _lifespan_startup(app: FastAPI):
                     rollback_cancelled = await _rollback_startup_agent_manager(manager, original_failure=e)
                 except BaseException as error:
                     rollback_failure = error
-                rollback_complete = not manager.list_agents()
+                # A rollback whose agents all stopped is still incomplete
+                # while a stopped agent's storage has not let go: the manager
+                # is kept for teardown, which refuses a new lifespan until it
+                # has (#4328).
+                rollback_complete = not manager.list_agents() and not (
+                    _retain_releasing_agent_manager(app, manager)
+                )
             terminal = execution_finite_error(
                 e, rollback_failure, retain_originals=True,
                 isolate_control_originals=True,

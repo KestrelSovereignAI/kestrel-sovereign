@@ -7,6 +7,9 @@ making the agent class cleaner and commands easier to test.
 
 import inspect
 import logging
+import re
+import sqlite3
+from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Dict, Optional
@@ -51,6 +54,13 @@ BUILTIN_COMMAND_SPECS = [
         "handler": "_cmd_reanchor_constitution",
         "description": "Re-anchor to current constitution after legitimate update",
         "args": "<signed_artifact.json> [expected_hash]",
+        "category": "Constitution",
+    },
+    {
+        "cmd": "!reanchor-doctrine",
+        "handler": "_cmd_reanchor_doctrine",
+        "description": "Inspect or ratify the currently loaded doctrine bundle",
+        "args": "[exact_candidate_hash source_token]",
         "category": "Constitution",
     },
     {"cmd": "!safe-mode", "handler": "_cmd_safe_mode", "description": "Check or exit safe mode", "args": "[exit]", "category": "Constitution"},
@@ -396,6 +406,9 @@ class CommandHandler:
             "Constitution:",
             "  !verify-constitution      - Verify constitution integrity",
             "  !reanchor-constitution    - Re-anchor after legitimate update [sovereign]",
+            "  !reanchor-doctrine        - Preview doctrine candidate [sovereign]",
+            "  !reanchor-doctrine <exact_candidate_hash> <source_token>",
+            "                          - Ratify the previewed doctrine [sovereign]",
             "  !safe-mode [exit]         - Check or exit safe mode [sovereign for exit]",
             "",
             "Privacy:",
@@ -523,6 +536,234 @@ class CommandHandler:
         if result.startswith("Error:"):
             return f"🚨 {result}"
         return f"✅ {result}"
+
+    async def _cmd_reanchor_doctrine(self, user_input: str) -> str:
+        """Inspect, then ratify, the live bundle the dispatcher will read.
+
+        The command policy admits only a Sovereign caller. Reusing this
+        agent's loaded bootstrap cache is essential: rebuilding it offline
+        would omit rendered sections such as the strategic decision index.
+        """
+        from kestrel_sovereign.agent.doctrine_bundle import (
+            DoctrineBundleError, PROP_BUNDLE_ANCHORED_PATHS,
+            PROP_BUNDLE_FILES, PROP_BUNDLE_HASH, PROP_BUNDLE_INPUT_ROLES, compute_doctrine_bundle_for_receipt,
+            compute_ratifiable_doctrine_bundle,
+            ratification_loader_kwargs, reanchor_doctrine_bundle,
+            verify_doctrine_bundle, doctrine_input_roles,
+            doctrine_candidate_source_token, bootstrap_sources_for_agent,
+            bootstrap_source_pairs_for_agent,
+            bootstrap_source_display,
+            require_canonical_soul_for_reanchor,
+            ratifiable_bootstrap_snapshot,
+        )
+        from kestrel_sovereign.storage.db.interface import DatabaseError
+
+        parts = user_input.split()
+        if len(parts) > 3:
+            return "Usage: !reanchor-doctrine [exact_candidate_hash source_token]"
+        project_root = await self.agent._resolve_project_root_for_doctrine()
+        if project_root is None:
+            return "🚨 Doctrine re-anchor refused: the runtime has no project root."
+        builder = getattr(self.agent, "context_builder", None)
+        if builder is None:
+            return "🚨 Doctrine re-anchor refused: bootstrap context is unavailable."
+        bootstrap_files = OrderedDict(builder._bootstrap_files)
+        try:
+            node = await self.agent.storage.get_node(self.agent.agent_id)
+        except (sqlite3.Error, DatabaseError) as exc:
+            if is_execution_control_error(exc):
+                raise
+            return f"🚨 Doctrine re-anchor refused: agent identity could not be read: {exc}"
+        if node is None:
+            return "🚨 Doctrine re-anchor refused: agent identity node is missing."
+        anchored_hash = node.properties.get(PROP_BUNDLE_HASH)
+        if not anchored_hash:
+            return "🚨 Doctrine re-anchor refused: this agent has no existing doctrine anchor."
+        extra_paths = node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
+        try:
+            receipt_snapshot = compute_doctrine_bundle_for_receipt(
+                project_root=project_root, extra_paths=extra_paths,
+                bootstrap_files=bootstrap_files, anchored_hash=anchored_hash,
+            )
+            receipt_status = (
+                "verified" if receipt_snapshot.hash == anchored_hash else "drifted"
+            )
+        except (OSError, ValueError, DoctrineBundleError) as exc:
+            receipt_status = f"unavailable ({exc})"
+            if len(parts) != 1:
+                return f"🚨 Doctrine re-anchor refused: current receipt could not be read: {exc}"
+        try:
+            live_bootstrap = await ratifiable_bootstrap_snapshot(self.agent)
+            if live_bootstrap is not None:
+                bootstrap_files = live_bootstrap.files
+            else:
+                await require_canonical_soul_for_reanchor(self.agent, bootstrap_files)
+            if not isinstance(node.properties.get(PROP_BUNDLE_FILES), list):
+                raise DoctrineBundleError(
+                    "Existing doctrine anchor has no contributing file list; "
+                    "recover that receipt evidence before ratification"
+                )
+            candidate = compute_ratifiable_doctrine_bundle(
+                project_root=project_root, extra_paths=extra_paths,
+                bootstrap_files=bootstrap_files,
+                previously_anchored_files=node.properties.get(PROP_BUNDLE_FILES),
+                previous_input_roles=node.properties.get(PROP_BUNDLE_INPUT_ROLES),
+                **ratification_loader_kwargs(self.agent, live_bootstrap),
+            )
+            effective_sources = (
+                live_bootstrap.sources if live_bootstrap
+                else bootstrap_sources_for_agent(self.agent, bootstrap_files)
+            )
+            candidate_roles = doctrine_input_roles(
+                candidate, bootstrap_files, project_root=project_root,
+                extra_paths=extra_paths, bootstrap_sources=effective_sources,
+            )
+            source_token = doctrine_candidate_source_token(
+                candidate, bootstrap_files, project_root=project_root,
+                extra_paths=extra_paths, bootstrap_sources=effective_sources,
+                bootstrap_source_pairs=(
+                    live_bootstrap.source_pairs if live_bootstrap
+                    else bootstrap_source_pairs_for_agent(self.agent, bootstrap_files)
+                ),
+            )
+        except (OSError, ValueError, DoctrineBundleError) as exc:
+            if len(parts) == 1:
+                return (
+                    f"Doctrine bundle anchored: {anchored_hash}\n"
+                    f"Current receipt: {receipt_status}\n"
+                    f"Literal candidate: unavailable ({exc}). Nothing was written."
+                )
+            return f"🚨 Doctrine candidate could not be read: {exc}"
+
+        if len(parts) == 1:
+            return (
+                f"Doctrine bundle anchored: {anchored_hash}\n"
+                f"Current receipt: {receipt_status}\n"
+                f"Literal candidate from this agent's loaded inputs: {candidate.hash}\n"
+                f"Files: {', '.join(candidate.files) or '(none)'}\n"
+                f"Source targets: {', '.join(candidate_roles['source_targets']) or '(none)'}\n"
+                "Bootstrap sources: "
+                + (", ".join(f"{name}={bootstrap_source_display(path)}" for name, path in zip(
+                    candidate_roles["bootstrap_names"],
+                    candidate_roles["bootstrap_sources"],
+                )) or "(none)") + "\n"
+                f"Source confirmation token: {source_token}\n"
+                "To ratify, send !reanchor-doctrine followed by the exact "
+                "64-character candidate hash and source confirmation token."
+            )
+
+        expected_hash = parts[1]
+        if re.fullmatch(r"[0-9a-f]{64}", expected_hash) is None:
+            return "🚨 Doctrine re-anchor refused: provide the exact 64-character lowercase candidate hash."
+        if expected_hash != candidate.hash:
+            return (
+                f"🚨 Doctrine re-anchor refused: candidate is {candidate.hash}, "
+                "not the supplied hash. Nothing was written."
+            )
+        if len(parts) != 3:
+            return (
+                "🚨 Doctrine re-anchor refused: provide the source confirmation "
+                "token from a fresh preview. Nothing was written."
+            )
+        if (
+            re.fullmatch(r"[0-9a-f]{64}", parts[2]) is None
+            or parts[2] != source_token
+        ):
+            return (
+                "🚨 Doctrine source confirmation token does not match the current "
+                "candidate. Request a fresh preview; nothing was written."
+            )
+        try:
+            old_hash, new_hash, wrote_receipt = await reanchor_doctrine_bundle(
+                self.agent,
+                project_root=project_root,
+                bootstrap_files=bootstrap_files,
+                expected_hash=expected_hash,
+                expected_source_token=source_token,
+                authorization="sovereign_api_key (!reanchor-doctrine)",
+            )
+        except (sqlite3.Error, DatabaseError) as exc:
+            if is_execution_control_error(exc):
+                raise
+            return (
+                "⚠️ Doctrine re-anchor database write failed; the write outcome "
+                f"is unknown ({exc}). Inspect the current anchor before retrying."
+            )
+        except (OSError, ValueError, DoctrineBundleError, PrivacyViolationError) as exc:
+            return f"🚨 Doctrine re-anchor refused: {exc}"
+        write_status = (
+            "The anchor was unchanged" if not wrote_receipt
+            else (
+                f"The anchor was updated from {old_hash} to {new_hash}"
+                if old_hash != new_hash
+                else f"The doctrine source receipt was updated at {new_hash}"
+            )
+        )
+        try:
+            verified = await verify_doctrine_bundle(
+                self.agent,
+                project_root=project_root,
+                bootstrap_files=bootstrap_files,
+            )
+        except (OSError, ValueError, DoctrineBundleError, sqlite3.Error, DatabaseError) as exc:
+            if is_execution_control_error(exc):
+                raise
+            return (
+                f"⚠️ {write_status}, but immediate "
+                f"verification failed: {exc}"
+            )
+        if verified.hash != new_hash:
+            return (
+                f"⚠️ {write_status}, but a newer doctrine receipt {verified.hash} "
+                "was verified before this command completed. Inspect the current "
+                "anchor and candidate again."
+            )
+        try:
+            current_live = await ratifiable_bootstrap_snapshot(self.agent)
+            current_bootstrap = (
+                current_live.files if current_live is not None
+                else OrderedDict(builder._bootstrap_files)
+            )
+            current_node = await self.agent.storage.get_node(self.agent.agent_id)
+            if current_node is None:
+                raise DoctrineBundleError("Agent identity node disappeared")
+            current_extras = current_node.properties.get(PROP_BUNDLE_ANCHORED_PATHS) or []
+            current_snapshot = compute_ratifiable_doctrine_bundle(
+                project_root=project_root, extra_paths=current_extras,
+                bootstrap_files=current_bootstrap,
+                previously_anchored_files=current_node.properties.get(PROP_BUNDLE_FILES),
+                previous_input_roles=current_node.properties.get(PROP_BUNDLE_INPUT_ROLES),
+                **ratification_loader_kwargs(self.agent, current_live),
+            )
+            current_token = doctrine_candidate_source_token(
+                current_snapshot, current_bootstrap, project_root=project_root,
+                extra_paths=current_extras,
+                bootstrap_sources=(current_live.sources if current_live else bootstrap_sources_for_agent(self.agent, current_bootstrap)),
+                bootstrap_source_pairs=(
+                    current_live.source_pairs if current_live
+                    else bootstrap_source_pairs_for_agent(self.agent, current_bootstrap)
+                ),
+            )
+        except (OSError, ValueError, DoctrineBundleError, sqlite3.Error, DatabaseError) as exc:
+            if is_execution_control_error(exc):
+                raise
+            return f"⚠️ {write_status}, but source verification failed: {exc}"
+        if (
+            current_node.properties.get(PROP_BUNDLE_HASH) != new_hash
+            or current_node.properties.get(PROP_BUNDLE_FILES) != current_snapshot.files
+            or current_token != source_token
+            or current_node.properties.get(PROP_BUNDLE_INPUT_ROLES) != candidate_roles
+        ):
+            return (
+                f"⚠️ {write_status}, but the stored receipt or source paths "
+                "changed before verification. "
+                "Inspect the current anchor and candidate again."
+            )
+        if not wrote_receipt:
+            return f"✅ Doctrine bundle already anchored at {new_hash}; no write needed."
+        if old_hash == new_hash:
+            return f"✅ Doctrine source receipt re-anchored at {new_hash}."
+        return f"✅ Doctrine bundle re-anchored: {old_hash} → {new_hash}."
 
     async def _cmd_safe_mode(self, user_input: str) -> str:
         """Handle !safe-mode command."""

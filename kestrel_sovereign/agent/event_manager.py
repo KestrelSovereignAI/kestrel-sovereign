@@ -10,7 +10,7 @@ import json
 import logging
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Callable
 
 from kestrel_sdk.native_a2a.types import TaskState
 from google.protobuf.json_format import MessageToDict
@@ -64,7 +64,7 @@ class EventDeliveryReceipt:
         rejected: Listeners whose callback raised (the failure is logged and
             swallowed, so this counter is the only way a caller learns of it).
         buffered: True when no listener was connected and the event was
-            buffered for replay to the next one (see ``get_pending_events``).
+            buffered for replay to the next eligible one (see ``get_pending_events``).
     """
 
     listeners: int
@@ -179,7 +179,7 @@ class EventManagerMixin:
         listeners = list(self._event_listeners)
         for listener in listeners:
             try:
-                await listener(event_type, data)
+                delivered = await listener(event_type, data)
             except (TypeError, AttributeError, ConnectionError) as e:
                 rejected += 1
                 logging.warning(f"Failed to emit event to listener: {e}")
@@ -187,9 +187,14 @@ class EventManagerMixin:
                 rejected += 1
                 logging.warning(f"Failed to emit event to listener: {e}", exc_info=True)
             else:
-                accepted += 1
+                # A forwarder can decline an event outside its caller's
+                # audience. That is neither delivery nor a broken listener.
+                accepted += delivered is not False
+        if not (accepted or rejected):
+            self._buffer_pending_event(event_type, data)
+            return EventDeliveryReceipt(listeners=0, accepted=0, rejected=0, buffered=True)
         return EventDeliveryReceipt(
-            listeners=len(listeners),
+            listeners=accepted + rejected,
             accepted=accepted,
             rejected=rejected,
             buffered=False,
@@ -1016,7 +1021,9 @@ class EventManagerMixin:
         self._pending_task_notifications.clear()
         return notifications
 
-    def get_pending_events(self) -> list[tuple[str, dict[str, Any]]]:
+    def get_pending_events(
+        self, *, accepts: Callable[[str, dict[str, Any]], bool] | None = None
+    ) -> list[tuple[str, dict[str, Any]]]:
         """Drain events buffered while no SSE listener was connected.
 
         Structured counterpart to ``get_pending_notifications`` for the
@@ -1024,14 +1031,19 @@ class EventManagerMixin:
         right after registering its listener so a client reconnecting
         after a host restart still receives events emitted during startup
         — notably the restart ``completed`` status (#1551). Drain-once
-        semantics, same as task notifications: the first reconnecting
-        client consumes the buffer.
+        semantics, same as task notifications: the first eligible
+        reconnecting client consumes an event.
         """
         buf = getattr(self, "_pending_events", None)
         if not buf:
             return []
-        drained = list(buf)
-        buf.clear()
+        drained = []
+        retained = []
+        for event_type, data in buf:
+            (drained if accepts is None or accepts(event_type, data) else retained).append(
+                (event_type, data)
+            )
+        buf[:] = retained
         return drained
 
     # ------------------------------------------------------------------

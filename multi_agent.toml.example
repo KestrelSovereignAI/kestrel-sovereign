@@ -48,7 +48,7 @@ autostart = true
 # Lists which feature classes this agent should load.
 # Mandatory features (IdentityFeature, SecurityFeature, PeersFeature,
 # ConstitutionFeature) are always loaded regardless of this list.
-# If omitted, ALL discovered features are loaded (sovereign/full agent).
+# If omitted, discovered features that do not require explicit selection load.
 # features = ["BootstrapFeature", "MemoryFeature", "GitHubFeature"]
 
 # Optional: exact semantic materialization profile. This is configured per

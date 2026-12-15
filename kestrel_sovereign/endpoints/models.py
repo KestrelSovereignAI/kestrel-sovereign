@@ -17,6 +17,7 @@ import logging
 from kestrel_sovereign.kestrel_config.defaults import get_ipfs_api_url
 from kestrel_sovereign.api_errors import rate_limited_until
 from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.llm.codex_app_server import CodexChatGPTAccountRequired
 from kestrel_sovereign.llm.retry import advised_wait_exceeding_budget
 from kestrel_sovereign.llm.model_metadata import ModelCategory
 from kestrel_sovereign.llm.provider_policy import (
@@ -2131,10 +2132,7 @@ async def list_agent_models(
                     from kestrel_sovereign.llm.model_cache import get_shared_model_cache
 
                     shared_catalog = get_shared_model_cache()
-                    served_stale_catalog = (
-                        shared_catalog.get() is None
-                        and shared_catalog.get_any() is not None
-                    )
+                    served_stale_catalog = agent.llm_service.model_catalog_is_stale(shared_catalog) is True
                     if served_stale_catalog:
                         # Keep discovery-only embedding routes truthful without
                         # putting provider I/O back on the latency-sensitive
@@ -2258,6 +2256,8 @@ async def list_agent_models(
         }
     except HTTPException:
         raise
+    except CodexChatGPTAccountRequired as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as e:
         logger.error(f"Error listing models: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Error listing models.")
@@ -2334,12 +2334,16 @@ async def set_current_model(request: Request):
             # waits for this selection to be persisted (#3554).
             async with agent.llm_service.mandate_change():
                 with override_writer(provenance):
+                    if vendor in (None, "openai") and route in (None, "plan"):
+                        await agent.llm_service.prepare_plan_pin(model_name, vendor, route)
                     agent.llm_service.set_model_preference(model_name, vendor, route)
                 # Re-read the selection so the response reflects any vendor
                 # auto-resolution that happened inside set_model_preference.
                 pref = agent.llm_service.get_model_preference()
         except ProviderPolicyRefusal as refusal:
             raise HTTPException(status_code=403, detail=str(refusal))
+        except CodexChatGPTAccountRequired as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as ve:
             # set_model_preference raises ValueError for bare models that
             # can't be auto-resolved (unknown or ambiguous). Surface the

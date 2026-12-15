@@ -67,6 +67,28 @@ async def test_bootstrap_reanchor_command_reaches_sovereign_command_handler(*, n
 
 
 @pytest.mark.asyncio
+async def test_bootstrap_doctrine_reanchor_reaches_sovereign_command_handler(*, native_tool_effect_agent):
+    agent = await _bootstrap_agent(native_tool_effect_agent=native_tool_effect_agent)
+    agent._safe_mode = True
+    caller = CallerContext.sovereign()
+    real_handle = agent.command_handler.handle
+    agent.command_handler.handle = AsyncMock(wraps=real_handle)
+
+    unauthorized = await agent.process_input("!reanchor-doctrine")
+    result = await agent.process_input("!reanchor-doctrine", caller=caller)
+
+    assert unauthorized.startswith(
+        "🚨 Unauthorized: !reanchor-doctrine requires sovereign authority"
+    )
+    assert "Doctrine re-anchor refused" in result
+    assert agent.command_handler.handle.await_args_list == [
+        call("!reanchor-doctrine", caller=None),
+        call("!reanchor-doctrine", caller=caller),
+    ]
+    agent._handle_bootstrap.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_bootstrap_safe_mode_command_reaches_sovereign_command_handler(*, native_tool_effect_agent):
     agent = (await _bootstrap_agent(native_tool_effect_agent=native_tool_effect_agent))
     caller = CallerContext.sovereign()
@@ -194,6 +216,7 @@ def test_recovery_policy_is_complete_immutable_and_authority_derived():
             "!help",
             "!safe-mode",
             "!reanchor-constitution",
+            "!reanchor-doctrine",
             "!get-privacy-mode",
             "!privacy-status",
             "!bootstrap-status",
@@ -206,12 +229,14 @@ def test_recovery_policy_is_complete_immutable_and_authority_derived():
             "!help",
             "!safe-mode",
             "!reanchor-constitution",
+            "!reanchor-doctrine",
         }
     )
     assert SOVEREIGN_COMMANDS == frozenset(
         {
             "!safe-mode",
             "!reanchor-constitution",
+            "!reanchor-doctrine",
             "!create-agent",
             # #3234: the external features package's management commands are
             # per-agent runtime mutations (and an interpreter install) typed

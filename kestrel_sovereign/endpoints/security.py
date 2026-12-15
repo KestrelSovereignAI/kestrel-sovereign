@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 
 from kestrel_sovereign.rate_limit import limiter
-from kestrel_sovereign.endpoints.agent_helpers import get_agent
+from kestrel_sovereign.endpoints.agent_helpers import caller_is_sovereign, get_agent, get_caller
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +85,7 @@ class PendingApprovalResponse(BaseModel):
     action_summary: str = ""
     command_preview: str = ""
     native_action: Optional[Dict[str, Any]] = None
+    once_only: bool = False
 
 
 class PendingListResponse(BaseModel):
@@ -320,7 +321,10 @@ async def get_pending_approvals(request: Request):
     Returns list of requests waiting for user decision.
     """
     security = get_security_feature(request)
-    pending = security.approval_queue.pending_requests
+    pending = [
+        entry for entry in security.approval_queue.pending_requests
+        if not entry.sovereign_once or caller_is_sovereign(request)
+    ]
     agent_name = _resolve_agent_name(security)
 
     return PendingListResponse(
@@ -339,6 +343,7 @@ async def get_pending_approvals(request: Request):
                     r.feature_name, r.tool_name, r.tool_args
                 ),
                 native_action=r.native_action.to_dict() if r.native_action is not None else None,
+                once_only=r.once_only,
             )
             for r in pending
         ],
@@ -456,10 +461,18 @@ async def submit_approval(request: Request, data: ApprovalDecisionRequest):
         raise HTTPException(status_code=400, detail='Native actions accept only once approvals')
     if data.approved and pending_req is not None and pending_req.once_only and (
             data.scope != "once" or data.remember):
-        raise HTTPException(status_code=400, detail="Kite prepared offers accept only once approvals")
+        message = (
+            "This request accepts only once approvals"
+            if pending_req.sovereign_once else "Kite prepared offers accept only once approvals"
+        )
+        raise HTTPException(status_code=400, detail=message)
 
+    operator = (
+        {"operator_caller": get_caller(request)}
+        if pending_req is not None and pending_req.sovereign_once else {}
+    )
     decision = await security.approval_queue.submit_decision(
-        data.approval_id, data.approved, data.scope
+        data.approval_id, data.approved, data.scope, **operator,
     )
 
     if not decision.in_memory:

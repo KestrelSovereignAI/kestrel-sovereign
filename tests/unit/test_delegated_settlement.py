@@ -363,10 +363,10 @@ async def test_the_real_refund_commits_the_pointer_first_and_settles_once(tmp_pa
 async def test_each_settlement_call_is_given_the_wallets_own_currency_key(tmp_path, call):
     """The allocation is reserved under the creditor wallet's own balance key,
     here an ``Enum`` that is not a ``str``; the obligation records only its
-    value (``"FIL"``). The real refund gives the release, and the
-    spent-allocation close, that same key, so a wallet that indexes its
-    balances with it is credited instead of refusing a string it has no
-    balance under."""
+    value (``"FIL"``). The real refund names the currency to the release, and
+    to the spent-allocation close, by the key the reserve used. (Like
+    kestrel-feature-wallet, the fake also accepts the value, so this pins
+    which key is sent, not a refusal.)"""
     wallet = ZeroCloseSettlementWallet(
         agent_id=_CREDITOR, initial_balance=100, initial_currency=FakeCurrency.FIL,
     )
@@ -384,6 +384,25 @@ async def test_each_settlement_call_is_given_the_wallets_own_currency_key(tmp_pa
     else:
         assert wallet.close_spent_calls == [delegated.allocation.allocation_id]
         assert wallet.get_balance(FakeCurrency.FIL) == Decimal("70")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("given", ["FIL", FakeCurrency.FIL], ids=["value", "key"])
+async def test_the_fake_release_normalizes_the_currency_as_the_feature_wallet_does(given):
+    """kestrel-feature-wallet main (3b86ebc) normalizes a release's currency
+    through ``Currency(getattr(currency, "value", currency))``; the fake does
+    the same onto its own key type, so a value and the key credit alike."""
+    wallet = SettlementWallet(
+        agent_id=_CREDITOR, initial_balance=100, initial_currency=FakeCurrency.FIL,
+    )
+    await wallet.reserve_delegated_allocation(
+        allocation_id="a1", child_did="did:test:debtor", amount=Decimal("30"),
+        memo="hold", currency=FakeCurrency.FIL,
+    )
+    await wallet.release_delegated_allocation(
+        allocation_id="a1", amount=Decimal("20"), currency=given,
+    )
+    assert wallet.get_balance(FakeCurrency.FIL) == Decimal("90")
 
 
 @pytest.mark.asyncio
@@ -567,18 +586,27 @@ async def test_cancellation_propagates_and_leaves_the_pointer_open(tmp_path, whe
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("creditor", ["unpublished", "being-removed"])
+@pytest.mark.parametrize("creditor", ["unpublished", "shutting-down", "storage-let-go"])
 async def test_a_refund_is_never_paid_into_a_creditor_that_is_not_live(tmp_path, creditor):
     """No live creditor, no pass: the obligation stays ``open`` with its
     amount (``creditor_unavailable`` is not a reason in ct-4328-3's closed
     set), for a later pass once its creditor is live again. A creditor whose
-    route is fenced is being removed (``remove_agent`` fences it before it
-    stops it): its wallet is closing, so it is not live either."""
+    shutdown has started is not live either: ``remove_agent`` retains its
+    storage handle as that shutdown starts (``_retain_agent_storage``), and
+    its wallet is closing. That still holds once its storage has let go and
+    before it is unpublished, when the gate no longer reserves its name."""
     manager, wallet, _delegated = await _held(tmp_path)
     if creditor == "unpublished":
         manager._agents.pop("Creditor")
     else:
-        manager._fence_agent_route("Creditor", manager._agents["Creditor"])
+        stopping = asyncio.get_running_loop().create_future()
+        manager._retain_agent_storage(
+            "Creditor", manager._agents["Creditor"], shutdown=stopping,
+        )
+        if creditor == "storage-let-go":
+            stopping.set_result(None)
+            assert not manager._releases().reserves("Creditor")
+        assert "Creditor" in manager._agents
         with pytest.raises(ValueError, match="not live"):
             await manager.settle_open_delegated_obligations("Creditor")
     await manager._release_child_budget("Debtor")
@@ -587,6 +615,33 @@ async def test_a_refund_is_never_paid_into_a_creditor_that_is_not_live(tmp_path,
     assert (record.state, record.reason, record.amount) == (STATE_OPEN, None, "20")
     assert record.last_pass_at is None
     assert "Debtor" not in manager._child_budgets
+
+
+@pytest.mark.asyncio
+async def test_a_ttl_fenced_creditor_is_paid_its_childs_refund_and_can_be_removed(tmp_path):
+    """A TTL expiry fences the expiring agent and its whole tree
+    (``fence_expired_spawn_routes``) before ``terminate_child`` removes them
+    leaf-first. A fenced route is not a shutdown: the mid-tree creditor is
+    still published with its wallet open when its budgeted child refunds, so
+    the refund is paid into that wallet, as on main, and the creditor's own
+    removal that follows is not refused (C2). The operator's pass still
+    reaches it too."""
+    manager, wallet, delegated = await _held(tmp_path)
+    creditor = manager._agents["Creditor"]
+    manager.fence_expired_spawn_routes(
+        (("Creditor", _CREDITOR), ("Debtor", delegated.allocation.child_did)),
+    )
+    assert manager._agent_route_is_fenced("Creditor", creditor)
+
+    await manager._release_child_budget("Debtor")
+
+    assert wallet.credits == [Decimal("20")]
+    assert manager._delegated_obligations().obligations() == []
+    assert "Debtor" not in manager._child_budgets
+    manager._refuse_creditor_with_open_obligations("Creditor", _CREDITOR)
+    assert not manager._has_budgeted_descendants("Creditor")
+    settled = await manager.settle_open_delegated_obligations("Creditor")
+    assert settled is not None
 
 
 # ---------------------------------------------------------------------------

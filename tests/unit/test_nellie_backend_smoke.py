@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from kestrel_sovereign.llm.error_handling import LLMProviderUnavailableError
+from kestrel_sovereign.llm.model_metadata import ModelInfo
 from kestrel_sovereign.llm.service import LLMService
 
 
@@ -69,6 +70,11 @@ def _build_service(provider_names_and_models: dict) -> LLMService:
         )
         mock_reg_cls.return_value = mock_registry
         svc = LLMService()
+        plan_model = provider_names_and_models.get("openai:plan")
+        if plan_model is not None:
+            svc._route_catalogs = {"openai:plan": [
+                ModelInfo(id=plan_model, provider="openai", display_name=plan_model),
+            ]}
         svc._usage_db = None
         svc._db_initialized = False
         svc._usage_database_url = None

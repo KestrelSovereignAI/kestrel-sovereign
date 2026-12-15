@@ -292,7 +292,11 @@ async def test_unvalidated_remote_client_is_never_used_for_image_turn(monkeypatc
     monkeypatch.setattr(svc, "_ensure_models_discovered", AsyncMock())
     monkeypatch.setattr(svc, "_record_streamed_usage", AsyncMock())
     monkeypatch.setattr(svc, "_check_model_tool_support", lambda providers, tools, mo: tools)
-    monkeypatch.setattr(svc, "_resolve_concrete_model", lambda tm, p: "gpt-4o")
+    def resolve_model(target_model, provider, *, budgeted_plan_model=None):
+        assert budgeted_plan_model is None
+        return "gpt-4o"
+
+    monkeypatch.setattr(svc, "_resolve_concrete_model", resolve_model)
     monkeypatch.setattr("kestrel_sovereign.llm.streaming.provider_cache_body", lambda p: None)
 
     remote_called = {"n": 0}

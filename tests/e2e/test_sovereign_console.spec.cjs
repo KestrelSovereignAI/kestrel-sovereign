@@ -578,55 +578,40 @@ test.describe('Chat Panel - Agent Commands', () => {
 
 test.describe('Constitution Panel - Governance', () => {
 
-    test('constitution panel becomes visible when clicked', async ({ page }) => {
-        await page.goto(BASE_URL);
-        const tab = page.locator('.nav-tab').filter({ hasText: /constitution/i });
-        await tab.click();
+    test('opens the governing text on its title and preserves the release metadata', async ({ page }) => {
+        // Agent selection activates Chat. Let it finish before changing tabs.
+        await Promise.all([
+            page.waitForEvent('console', message => message.text() === 'Kestrel Sovereign Console ready'),
+            page.goto(BASE_URL),
+        ]);
+        const tab = page.locator('button[data-panel="constitution"]');
+        if (!await tab.isVisible()) {
+            await page.getByRole('button', { name: 'Toggle advanced panels' }).click();
+        }
+        const [response] = await Promise.all([
+            page.waitForResponse(r => new URL(r.url()).pathname.endsWith('/api/constitution')),
+            tab.click(),
+        ]);
+        expect(response.status()).toBe(200);
+        const { text, hash } = await response.json();
         await expect(page.locator('#panel-constitution')).toBeVisible();
-    });
-
-    test('displays constitution title', async ({ page }) => {
-        await page.goto(BASE_URL);
-        const tab = page.locator('.nav-tab').filter({ hasText: /constitution/i });
-        await tab.click();
-
         await expect(page.locator('.constitution-header')).toContainText(/Kestrel Constitution/i);
-    });
-
-    test('displays constitution hash', async ({ page }) => {
-        await page.goto(BASE_URL);
-        const tab = page.locator('.nav-tab').filter({ hasText: /constitution/i });
-        await tab.click();
-
-        // Wait for content to load
-        await page.waitForTimeout(3000);
-        const hashElement = page.locator('#constitution-hash');
-        const hash = await hashElement.textContent();
-        // Hash should be truncated but present
-        expect(hash.length).toBeGreaterThan(0);
-    });
-
-    test('loads constitution content', async ({ page }) => {
-        await page.goto(BASE_URL);
-        const tab = page.locator('.nav-tab').filter({ hasText: /constitution/i });
-        await tab.click();
-
-        // Wait for content to load
-        await page.waitForTimeout(3000);
+        const label = page.locator('#constitution-hash');
+        expect(hash).toBeTruthy();
+        await expect(label).toHaveAttribute('title', hash);
+        await expect(label).toContainText(hash.slice(0, 8));
         const content = page.locator('#constitution-content');
-        const text = await content.textContent();
-        expect(text.length).toBeGreaterThan(100);
-    });
-
-    test('constitution content contains key terms', async ({ page }) => {
-        await page.goto(BASE_URL);
-        const tab = page.locator('.nav-tab').filter({ hasText: /constitution/i });
-        await tab.click();
-
-        await page.waitForTimeout(3000);
-        const content = page.locator('#constitution-content');
-        // Should contain governance-related terms
         await expect(content).toContainText(/Article|Section|sovereign|agent/i);
+        await expect(content).toHaveText(/[\s\S]{101,}/);
+        await expect(content.locator(':scope > :first-child')).toHaveText('The Kestrel Constitution');
+        if (/^constitution_version: 2\r?$/m.test(text)) {
+            await expect(content.getByRole('heading', { name: 'Choice and exit', exact: true })).toBeAttached();
+            const metadata = content.locator('details');
+            await expect(metadata.locator('pre')).toBeHidden();
+            await metadata.locator('summary').click();
+            await expect(metadata.locator('pre')).toBeVisible();
+            await expect(metadata.locator('pre')).toContainText('constitution_version: 2');
+        }
     });
 });
 

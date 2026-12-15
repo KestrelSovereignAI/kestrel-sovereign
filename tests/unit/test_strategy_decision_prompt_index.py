@@ -1005,3 +1005,80 @@ async def test_a_booted_agents_prompt_carries_the_index_not_the_file(
             result = await save.recall_get(node_id, node_type="strategy_decision")
             assert result.status is ToolResultStatus.OK, (node_id, result.error)
             assert result.data["result"]["properties"]["text"] == full[node_id]
+
+
+@pytest.mark.asyncio
+async def test_rendered_index_keeps_source_of_cached_strategy(tmp_path):
+    _write_strategy(tmp_path, [_decision("Cached decision")])
+    alias = tmp_path / STRATEGY
+    first = tmp_path / "first.yaml"
+    second = tmp_path / "second.yaml"
+    alias.rename(first)
+    second.write_bytes(first.read_bytes())
+    alias.symlink_to(first)
+    async with governed_storage(str(tmp_path / "kestrel.db"), AGENT) as (storage, _raw):
+        agent = _agent(storage, tmp_path)
+        strategic, _save = await _features(agent)
+        assert strategic._strategy_source_target == str(first)
+        alias.unlink()
+        alias.symlink_to(second)
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path),
+            file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=(decision_index_section(agent),),
+        )
+        assert DECISION_INDEX_SECTION in loader.load()
+        assert loader._resolved_targets[DECISION_INDEX_SECTION] == str(first)
+
+
+@pytest.mark.asyncio
+async def test_rendered_index_reports_cached_path_when_fallback_file_appears(tmp_path):
+    data = tmp_path / "data"
+    defaults = tmp_path / "defaults"
+    data.mkdir()
+    defaults.mkdir()
+    used = _write_strategy(data, [_decision("Cached decision")])
+    fallback = _write_strategy(defaults, [_decision("Unrelated decision")])
+    async with governed_storage(str(tmp_path / "kestrel.db"), AGENT) as (storage, _raw):
+        agent = _agent(storage, data)
+        await _features(agent)
+        used.rename(data / "archived.yaml")
+        loader = BootstrapLoader(
+            agent_data_path=str(data), extra_paths=[str(defaults)],
+            file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=(decision_index_section(agent),),
+        )
+
+        content = loader.load()[DECISION_INDEX_SECTION]
+
+        assert "Cached decision" in content
+        assert "Unrelated decision" not in content
+        assert loader._resolved_paths[DECISION_INDEX_SECTION] == str(used)
+        assert loader._resolved_paths[DECISION_INDEX_SECTION] != str(fallback)
+        assert loader._resolved_targets[DECISION_INDEX_SECTION] == str(used)
+
+
+@pytest.mark.asyncio
+async def test_strategy_read_refuses_retargeted_source(tmp_path, monkeypatch):
+    first = tmp_path / "first.yaml"
+    second = tmp_path / "second.yaml"
+    first.write_text("vision: original\n")
+    second.write_text("vision: replacement\n")
+    alias = tmp_path / STRATEGY
+    alias.symlink_to(first)
+    original_read = strategic_feature_module.read_file_identity
+
+    def read_then_retarget(path):
+        raw, identity = original_read(path)
+        if path == alias:
+            alias.unlink()
+            alias.symlink_to(second)
+        return raw, identity
+
+    monkeypatch.setattr(strategic_feature_module, "read_file_identity", read_then_retarget)
+    feature = StrategicMemoryFeature(SimpleNamespace(agent_data_dir=str(tmp_path)))
+
+    await feature.initialize()
+
+    assert "source changed while reading" in feature._load_error
+    assert feature._strategy_source_target is None

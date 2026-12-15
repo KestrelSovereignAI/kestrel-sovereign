@@ -10,7 +10,8 @@ import pytest
 
 from kestrel_sovereign.agent.constitution import ConstitutionMixin
 from kestrel_sovereign.agent.doctrine_bundle import (
-    DoctrineBundleError, anchor_doctrine_bundle, reanchor_doctrine_bundle,
+    DoctrineBundleError, anchor_doctrine_bundle,
+    compute_ratifiable_doctrine_bundle, reanchor_doctrine_bundle,
 )
 from kestrel_sovereign.constitution.genesis_audit import (
     GenesisAuditRejectedError, pending_genesis_audit,
@@ -162,10 +163,24 @@ async def test_doctrine_snapshot_cannot_erase_actual_completed_genesis(db_backen
     reached, release = asyncio.Event(), asyncio.Event()
     try:
         agent = await _seed(storage)
-        if writer == "reanchor":
-            node = await storage.get_node(storage.agent_id)
-            node.properties["doctrine_bundle_hash"] = "a" * 64
-            await storage.add_node(node)
+        reanchor_hash = None
+        if writer in ("dispatcher", "reanchor"):
+            for path, text in (
+                ("doctrine/constitutions/v1/KESTREL_CONSTITUTION.md", "First edition\n"),
+                ("docs/TORTOISE_DOCTRINE.md", "Slow is smooth.\n"),
+                ("AGENTS.md", "Agent guidance\n"),
+            ):
+                target = tmp_path / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+            reanchor_hash = compute_ratifiable_doctrine_bundle(
+                project_root=tmp_path, extra_paths=[], bootstrap_files=OrderedDict(),
+            ).hash
+            if writer == "reanchor":
+                node = await storage.get_node(storage.agent_id)
+                node.properties["doctrine_bundle_hash"] = "a" * 64
+                node.properties["doctrine_bundle_files"] = []
+                await storage.add_node(node)
         # Explicit ratification introduces a free-text receipt and remains
         # default-denied in volatile mode; do not weaken that privacy rule.
         agent.storage = PrivacyEnforcingStorage(storage, mode)
@@ -182,7 +197,7 @@ async def test_doctrine_snapshot_cannot_erase_actual_completed_genesis(db_backen
             with pytest.raises(PrivacyViolationError):
                 await reanchor_doctrine_bundle(
                     agent, project_root=tmp_path, bootstrap_files=OrderedDict(),
-                    expected_hash=hashlib.sha256(b"").hexdigest(),
+                    expected_hash=reanchor_hash,
                     authorization="explicit local owner",
                 )
             assert (await storage.get_node(storage.agent_id)).properties == before
@@ -197,8 +212,15 @@ async def test_doctrine_snapshot_cannot_erase_actual_completed_genesis(db_backen
             return node
 
         monkeypatch.setattr(agent.storage, "get_node", read_before_concurrent_completion)
-        agent.compute_live_doctrine_bundle_hash = AsyncMock(return_value=hashlib.sha256(b"").hexdigest())
-        agent._resolve_project_root_for_doctrine = AsyncMock(return_value=None)
+        agent.compute_live_doctrine_bundle_hash = AsyncMock(return_value=(
+            reanchor_hash if writer == "dispatcher" else hashlib.sha256(b"").hexdigest()
+        ))
+        agent._resolve_project_root_for_doctrine = AsyncMock(
+            return_value=tmp_path if writer == "dispatcher" else None
+        )
+        compare_and_swap = AsyncMock(wraps=agent.storage.compare_and_swap_node)
+        if writer == "dispatcher":
+            monkeypatch.setattr(agent.storage, "compare_and_swap_node", compare_and_swap)
 
         async def write():
             if writer == "dispatcher":
@@ -207,7 +229,7 @@ async def test_doctrine_snapshot_cannot_erase_actual_completed_genesis(db_backen
                 return await anchor_doctrine_bundle(agent, project_root=tmp_path, bootstrap_files=OrderedDict())
             return await reanchor_doctrine_bundle(
                 agent, project_root=tmp_path, bootstrap_files=OrderedDict(),
-                expected_hash=hashlib.sha256(b"").hexdigest(), authorization="explicit local owner",
+                expected_hash=reanchor_hash, authorization="explicit local owner",
             )
 
         task = asyncio.create_task(write())
@@ -225,7 +247,9 @@ async def test_doctrine_snapshot_cannot_erase_actual_completed_genesis(db_backen
             result = None
         assert (await storage.get_node(storage.agent_id)).properties["genesis_audit"] == completed
         assert result is None
-        if writer != "dispatcher":
+        if writer == "dispatcher":
+            assert compare_and_swap.await_count == 1
+        else:
             assert refusal is not None and "snapshot changed" in str(refusal)
         peer.get_audit_response.reset_mock()
         with pytest.raises(GenesisAuditRejectedError):

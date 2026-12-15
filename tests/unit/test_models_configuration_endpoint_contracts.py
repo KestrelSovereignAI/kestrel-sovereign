@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 
@@ -401,26 +402,28 @@ def test_models_endpoint_groups_results_and_rejects_invalid_category():
         _restore_app(app, original)
 
 
-def test_stale_models_endpoint_preserves_cached_discovery_only_embedding_route():
+@pytest.mark.parametrize("partial_publication", [False, True])
+def test_stale_models_endpoint_preserves_cached_discovery_only_embedding_route(partial_publication):
     """A stale fast response must not temporarily hide a discovered route."""
     from kestrel_sovereign.llm.model_cache import get_shared_model_cache
+    from kestrel_sovereign.llm.model_metadata import ModelInfo
+    from tests.utils.process_local_llm_service import process_local_service
 
     chat_model = MagicMock()
     chat_model.provider = "openrouter"
     chat_model.is_featured = True
     chat_model.to_dict.return_value = {"id": "chat-model", "provider": "openrouter"}
 
-    llm_service = MagicMock()
-    llm_service.discover_all_models = AsyncMock(return_value=[chat_model])
-    llm_service.discover_embedding_models = AsyncMock(return_value=[])
-    llm_service.get_active_model_id = MagicMock(return_value="openrouter/chat-model")
-    llm_service.providers = [{
+    llm_service = process_local_service([{
         "name": "openrouter:api",
         "vendor": "openrouter",
         "route": "api",
         "model": "chat-model",
         "capabilities": {"supports_embeddings": False},
-    }]
+    }])
+    llm_service.discover_all_models = AsyncMock(return_value=[chat_model])
+    llm_service.discover_embedding_models = AsyncMock(return_value=[])
+    llm_service.get_active_model_id = MagicMock(return_value="openrouter/chat-model")
     llm_service._embedding_discovery_cache = [
         SimpleNamespace(route="openrouter:api")
     ]
@@ -429,6 +432,9 @@ def test_stale_models_endpoint_preserves_cached_discovery_only_embedding_route()
     cache = get_shared_model_cache()
     cache.clear()
     cache.set_stale([chat_model])
+    if partial_publication:
+        cache.set([ModelInfo(id="fresh-google", provider="google", display_name="Fresh Google")],
+                  covered_vendors=frozenset({"google"}))
     app, original = _prepare_app(agent)
     try:
         with patch.dict("os.environ", {"KESTREL_API_KEY": "test-key"}):
@@ -484,6 +490,27 @@ def test_models_endpoint_scopes_list_to_vendor_route():
         llm_service.discover_all_models.assert_not_awaited()
         # route without vendor is a 400.
         assert bad.status_code == 400
+    finally:
+        _restore_app(app, original)
+
+
+def test_plan_models_endpoint_reports_chatgpt_sign_in_required():
+    from kestrel_sovereign.llm.codex_app_server import CodexChatGPTAccountRequired
+
+    detail = "openai:plan requires a signed-in ChatGPT account."
+    service = MagicMock()
+    service.discover_models_for_route = AsyncMock(
+        side_effect=CodexChatGPTAccountRequired(detail),
+    )
+    app, original = _prepare_app(MagicMock(llm_service=service))
+    try:
+        with patch.dict("os.environ", {"KESTREL_API_KEY": "test-key"}):
+            with TestClient(app) as client:
+                response = client.get(
+                    "/api/models?vendor=openai&route=plan", headers=_api_headers(),
+                )
+        assert response.status_code == 409
+        assert response.json()["detail"] == detail
     finally:
         _restore_app(app, original)
 
@@ -545,6 +572,123 @@ def test_current_and_set_model_endpoints_share_runtime_preference_contract():
         llm_service.set_model_preference.assert_any_call("claude-opus", "anthropic", "plan")
         assert missing_response.status_code == 400
         assert missing_response.json()["detail"] == "'model' field is required."
+    finally:
+        _restore_app(app, original)
+
+
+@pytest.mark.parametrize("route", ["plan", None])
+def test_set_model_endpoint_refreshes_an_explicit_plan_pin_before_saving(route):
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from kestrel_sovereign.llm.service import LLMService
+
+    service = MagicMock()
+    service.providers = [{"name": "openai:plan", "vendor": "openai", "adapter": CodexAdapter()}]
+    service._filter_providers_by_selector = LLMService._filter_providers_by_selector
+    service.prepare_plan_pin = LLMService.prepare_plan_pin.__get__(service)
+    service.discover_models_for_route = AsyncMock()
+    service.get_model_preference.return_value = {
+        "vendor": "openai", "model": "gpt-6.2-sol", "route": route,
+    }
+
+    def save(*args):
+        service.discover_models_for_route.assert_awaited_once_with("openai", "plan")
+
+    service.set_model_preference.side_effect = save
+    app, original = _prepare_app(MagicMock(llm_service=service))
+    try:
+        with patch.dict("os.environ", {"KESTREL_API_KEY": "test-key"}):
+            with TestClient(app) as client:
+                response = client.post(
+                    "/api/model/set", json={"model": "gpt-6.2-sol", "vendor": "openai", "route": route},
+                    headers=_api_headers(),
+                )
+        assert response.status_code == 200
+        selector = "openai:plan" if route else "openai"
+        assert response.json()["full_model"] == f"{selector}/gpt-6.2-sol"
+        service.set_model_preference.assert_called_once_with("gpt-6.2-sol", "openai", route)
+    finally:
+        _restore_app(app, original)
+
+
+def test_set_model_endpoint_rechecks_a_bare_plan_model_before_persisting():
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from kestrel_sovereign.llm.model_metadata import ModelInfo
+    from tests.utils.process_local_llm_service import process_local_service
+
+    adapter = CodexAdapter()
+    service = process_local_service([{
+        "name": "openai:plan", "vendor": "openai", "route": "plan", "model": "auto", "adapter": adapter,
+    }])
+    service._route_catalogs = {"openai:plan": [
+        ModelInfo(id="retired-model", provider="openai", display_name="Retired Model"),
+    ]}
+
+    async def refresh(vendor, route):
+        assert (vendor, route) == ("openai", "plan")
+        adapter.invalidate_model_catalog()
+        return []
+
+    service.discover_models_for_route = AsyncMock(side_effect=refresh)
+    app, original = _prepare_app(MagicMock(llm_service=service))
+    try:
+        with patch.dict("os.environ", {"KESTREL_API_KEY": "test-key"}):
+            with TestClient(app) as client:
+                response = client.post("/api/model/set", json={"model": "retired-model"}, headers=_api_headers())
+        assert response.status_code == 400
+        assert "discovery catalog has no match" in response.json()["detail"]
+        assert not service.get_model_preference()
+        service.discover_models_for_route.assert_awaited_once_with("openai", "plan")
+    finally:
+        _restore_app(app, original)
+
+
+def test_set_model_endpoint_rechecks_a_vendor_wide_pin_known_only_to_plan():
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from kestrel_sovereign.llm.model_metadata import ModelInfo
+    from tests.utils.process_local_llm_service import process_local_service
+
+    adapter = CodexAdapter()
+    service = process_local_service([
+        {"name": "openai:plan", "vendor": "openai", "route": "plan", "model": "auto", "adapter": adapter},
+        {"name": "openai:api", "vendor": "openai", "route": "api", "model": "api-model", "adapter": MagicMock()},
+    ])
+    service._route_catalogs = {"openai:plan": [
+        ModelInfo(id="retired-model", provider="openai", display_name="Retired Model"),
+    ]}
+
+    async def refresh(_vendor, _route):
+        adapter.invalidate_model_catalog()
+        return []
+
+    service.discover_models_for_route = AsyncMock(side_effect=refresh)
+    app, original = _prepare_app(MagicMock(llm_service=service))
+    try:
+        with patch.dict("os.environ", {"KESTREL_API_KEY": "test-key"}):
+            with TestClient(app) as client:
+                response = client.post("/api/model/set", json={"vendor": "openai", "model": "retired-model"}, headers=_api_headers())
+        assert response.status_code == 400
+        assert "live openai:plan catalog" in response.json()["detail"]
+        assert not service.get_model_preference()
+        service.discover_models_for_route.assert_awaited_once_with("openai", "plan")
+    finally:
+        _restore_app(app, original)
+
+
+def test_auto_plan_pin_needs_no_live_account_for_a_no_op():
+    from kestrel_sovereign.llm.codex_app_server import CodexChatGPTAccountRequired
+    from tests.utils.process_local_llm_service import process_local_service
+
+    service = process_local_service([{"name": "openai:plan", "vendor": "openai", "route": "plan", "model": "auto"}])
+    service.discover_models_for_route = AsyncMock(side_effect=CodexChatGPTAccountRequired("signed out"))
+    service._mandate_preference = {"model": "previous-pin", "vendor": "openai", "route": "plan"}
+    app, original = _prepare_app(MagicMock(llm_service=service))
+    try:
+        with patch.dict("os.environ", {"KESTREL_API_KEY": "test-key"}):
+            with TestClient(app) as client:
+                response = client.post("/api/model/set", json={"model": "openai:plan/auto"}, headers=_api_headers())
+        assert response.status_code == 200
+        assert response.json()["full_model"] == "openai:plan/previous-pin"
+        service.discover_models_for_route.assert_not_awaited()
     finally:
         _restore_app(app, original)
 

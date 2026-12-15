@@ -13,6 +13,7 @@ Found by the Windows journey harness and reproduced on macOS.
 from __future__ import annotations
 
 import hashlib
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -20,6 +21,8 @@ from kestrel_sovereign.constitution.genesis_audit import (
     GENESIS_AUDIT_PASSED,
     evaluate_genesis_constitution,
 )
+from kestrel_sovereign.llm.adapter import LLMResponse
+from kestrel_sovereign.llm.codex_adapter import CodexAdapter
 from tests.unit.test_audit_route_rejection import (
     AUDITED_TEXT,
     CONSTITUTION,
@@ -38,7 +41,7 @@ def _fresh_install_service(route: _StubRoute, *, is_local: bool = True):
     svc = _service([provider])
     discovery_calls: list[str] = []
 
-    async def discover_all_models(use_cache: bool = True):
+    async def discover_all_models(use_cache: bool = True, *, include_scoped_routes: bool = True):
         # What discovery does to the live provider list: resolve "auto".
         discovery_calls.append("all")
         provider["model"] = DISCOVERED_MODEL
@@ -100,3 +103,21 @@ async def test_a_concrete_model_needs_no_discovery():
     verdict = await svc.get_audit_response(AUDITED_TEXT)
     assert verdict["risk_level"] == 1
     assert ran == []
+
+
+@pytest.mark.asyncio
+async def test_audit_refuses_plan_as_the_only_auditor_without_structured_output():
+    adapter = CodexAdapter()
+    app = MagicMock(request=AsyncMock(return_value={"data": [{"model": "gpt-6.2-sol"}]}))
+    await adapter._refresh_codex_models(app)
+    adapter.get_response = AsyncMock(return_value=LLMResponse(
+        content='{"risk_level": 1, "reasoning": "ok"}',
+    ))
+    svc = _service([_route("openai:plan", adapter, model="auto")])
+    del svc._model_available_for_route
+    svc.mandate_config = {"defaults": {"preferred": "openai:plan"}}
+
+    verdict = await svc.get_audit_response(AUDITED_TEXT)
+    assert verdict["risk_level"] == 3
+    assert "does not support structured output" in verdict["reasoning"]
+    adapter.get_response.assert_not_awaited()

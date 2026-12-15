@@ -5,7 +5,7 @@ import inspect
 import logging
 import subprocess
 import sys
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
@@ -1337,6 +1337,8 @@ async def _update_feature_config_generation(
     name: str,
     body: ConfigUpdateRequest,
     ingress_lease: object,
+    *,
+    merge_nonsecret: bool = False,
 ) -> Dict[str, Any]:
     """Mutate only the feature generation whose ingress was fenced."""
 
@@ -1363,7 +1365,9 @@ async def _update_feature_config_generation(
                 ),
             )
     try:
-        return await _update_feature_config_locked(agent, current, name, body)
+        return await _update_feature_config_locked(
+            agent, current, name, body, merge_nonsecret=merge_nonsecret,
+        )
     except IsolatedRuntimeConfigGenerationChanged:
         # A reload/recovery owner can move the isolated client after the
         # endpoint's initial lease claim but before the setter acquires the
@@ -1402,6 +1406,7 @@ async def _settle_feature_transition(
     *,
     feature_name: str,
     operation: str,
+    admission_timeout: float | None = None,
 ):
     """Finish one feature-state mutation before propagating cancellation.
 
@@ -1417,7 +1422,9 @@ async def _settle_feature_transition(
     admitted: asyncio.Future[bool] = loop.create_future()
 
     async def own_transition():
-        async with _agent_feature_config_transition(agent):
+        async with AsyncExitStack() as stack:
+            async with asyncio.timeout(admission_timeout):
+                await stack.enter_async_context(_agent_feature_config_transition(agent))
             # No suspension occurs between acquiring the boundary and this
             # handoff, so the parent cannot misclassify an acquired child as a
             # cancellable waiter.
@@ -1481,6 +1488,8 @@ async def _update_feature_config_locked(
     feature: object,
     name: str,
     body: ConfigUpdateRequest,
+    *,
+    merge_nonsecret: bool = False,
 ) -> Dict[str, Any]:
     """Commit one config + rendered-context transition, or restore it.
 
@@ -1497,6 +1506,8 @@ async def _update_feature_config_locked(
     previous = dict(previous) if isinstance(previous, dict) else {}
 
     secret_fields = _secret_field_names(schema)
+    if merge_nonsecret and secret_fields.intersection(incoming):
+        raise HTTPException(status_code=422, detail="Write-only fields must use credential setup")
     atomic_secret_update = getattr(feature, "set_config_with_secret_preservation", None)
     has_atomic_secret_update = inspect.iscoroutinefunction(atomic_secret_update)
     commit_receipt = None
@@ -1504,7 +1515,10 @@ async def _update_feature_config_locked(
     should_refresh = bool(getattr(feature, "enabled", True)) and callable(
         refresh_context
     )
-    if not (secret_fields and has_atomic_secret_update):
+    atomic_update = (secret_fields or merge_nonsecret) and has_atomic_secret_update
+    if not atomic_update:
+        if merge_nonsecret:
+            incoming = {**previous, **incoming}
         if secret_fields:
             current = await feature.get_config()
             if isinstance(current, dict):
@@ -1516,7 +1530,7 @@ async def _update_feature_config_locked(
             _validate_config(incoming, schema)
 
     try:
-        if secret_fields and has_atomic_secret_update:
+        if atomic_update:
             # Isolated hosted features preserve omitted write-only fields from the
             # same durable snapshot used by their transition CAS.  Reading here and
             # reinjecting later would let a stale replica overwrite a concurrent
@@ -1527,6 +1541,7 @@ async def _update_feature_config_locked(
                 lambda effective: _validate_config(effective, schema)
                 if schema is not None
                 else None,
+                **({"merge_existing": True} if merge_nonsecret else {}),
             )
         else:
             commit_receipt = await feature.set_config(incoming)
@@ -1586,6 +1601,9 @@ async def _update_feature_config_locked(
                 ) from None
             raise
 
+    if merge_nonsecret:
+        # Chat needs a receipt, not a copy of the target agent's configuration.
+        return {"name": name, "message": "Configuration updated"}
     updated = await feature.get_config()
 
     # Never echo secret values back to the client.

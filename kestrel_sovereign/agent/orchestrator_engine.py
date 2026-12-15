@@ -80,6 +80,7 @@ from kestrel_sovereign.llm.call_progress import (
     call_progress_listener,
 )
 from kestrel_sovereign.llm.generation_gate import failure_summary, judge_generation
+from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
 from kestrel_sovereign.llm.output_ceiling import IncompleteGenerationError
 from kestrel_sovereign.turn_completion import (
     confirm_unfinished,
@@ -1111,7 +1112,8 @@ async def _run_tool_execution(host, operation, *, execution, dispatch_meta,
 
 
 async def _execute_feature_subagent(host, feature, dispatch, arguments, *,
-        selected_generation, execution, dispatch_meta, audit_args, session_id,
+        selected_generation, validate_feature_registration, execution,
+        dispatch_meta, audit_args, session_id,
         adapter, dispatch_start, dispatch_id):
     """Journal a custom dispatcher as one opaque effect.
 
@@ -1130,17 +1132,12 @@ async def _execute_feature_subagent(host, feature, dispatch, arguments, *,
     _record_tool_arguments(dispatch_meta, audit_args, execution)
 
     def validate():
-        from kestrel_sovereign.agent.tool_allowlist import registry_generation
-        if registry_generation(host) != selected_generation:
-            raise ResourceConflict("Original feature dispatcher registry changed")
         current = feature.execute_as_subagent
         same_dispatch = (current is dispatch or (
             type(current) is MethodType and type(dispatch) is MethodType
             and current.__self__ is dispatch.__self__
             and current.__func__ is dispatch.__func__))
-        from kestrel_sovereign.agent.tool_registry import _require_original_feature_registration
-
-        _require_original_feature_registration(host, feature, registered=True)
+        validate_feature_registration()
         if not same_dispatch:
             raise ResourceConflict("Original feature dispatcher registration changed")
 
@@ -2325,7 +2322,7 @@ class OrchestratorEngineMixin:
 
         registration_validator = _capture_tool_feature_registration(self, found_tool,
             found_feature if found_feature is not None else self._feature_for_tool_owner(
-                self._tool_to_feature.get(tool_name)))
+                self._tool_to_feature.get(tool_name)), tool_name=tool_name)
 
         # --- PRE_TOOL_USE hook ---
         # The real HookManager threads input through the hook chain,
@@ -2571,6 +2568,9 @@ class OrchestratorEngineMixin:
 
         selected_generation = registry_generation(self)
         feature_dispatch = feature.execute_as_subagent
+        from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
+        validate_feature_registration = _capture_tool_feature_registration(
+            self, None, feature, require_registered=True)
 
         async def _recorded(row_args, result, *, status=None, error_class=None,
                             error_message=None):
@@ -2762,7 +2762,9 @@ class OrchestratorEngineMixin:
                 result = await _execute_feature_subagent(
                     self, feature, feature_dispatch,
                     dict(task=task, context=context, denied_tools=denied_tools),
-                    selected_generation=selected_generation, execution=execution,
+                    selected_generation=selected_generation,
+                    validate_feature_registration=validate_feature_registration,
+                    execution=execution,
                     dispatch_meta=dispatch_meta, audit_args=effective_args,
                     session_id=session_id, adapter=adapter,
                     dispatch_start=dispatch_start, dispatch_id=call_context.ledger_id)
@@ -3423,6 +3425,9 @@ class OrchestratorEngineMixin:
 
         selected_generation = registry_generation(self)
         feature_dispatch = feature.execute_as_subagent
+        from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
+        validate_feature_registration = _capture_tool_feature_registration(
+            self, None, feature, require_registered=True)
         execution = _ToolExecution()
         if dispatch_meta is None:
             dispatch_meta = {}
@@ -3509,7 +3514,9 @@ class OrchestratorEngineMixin:
                     r = await _execute_feature_subagent(
                         self, f, feature_dispatch,
                         dict(task=task, context=context, denied_tools=dt, model_override=em),
-                        selected_generation=selected_generation, execution=execution,
+                        selected_generation=selected_generation,
+                        validate_feature_registration=validate_feature_registration,
+                        execution=execution,
                         dispatch_meta=dispatch_meta, audit_args=effective_args,
                         session_id=session_id,
                         adapter=f"{type(f).__name__}.execute_as_subagent",
@@ -3755,7 +3762,7 @@ class OrchestratorEngineMixin:
 
         registration_validator = _capture_tool_feature_registration(self, tool,
             feature if feature is not None else self._feature_for_tool_owner(
-                self._tool_to_feature.get(tool_name)))
+                self._tool_to_feature.get(tool_name)), tool_name=tool_name)
 
         async def _failed(error_message, *, error_class, status="error"):
             if dispatch_meta is not None:
@@ -4424,7 +4431,7 @@ class OrchestratorEngineMixin:
                 messages = OrchestratorEngineMixin._prune_repair_messages(
                     self, messages, feature_tools, history_ids,
                     bool(continuation_user_content or user_message),
-                    effective_model,
+                    effective_model, invocation_context=invocation_context,
                 )
                 response = await self._repair_premature_turn_yield(
                     response=response,
@@ -4434,6 +4441,7 @@ class OrchestratorEngineMixin:
                     force_local_only=force_local_only,
                     effective_model=effective_model,
                     session_id=session_id,
+                    invocation_context=invocation_context,
                 )
                 if isinstance(response, ToolInputSuspensionResponse):
                     await self._append_executed_tool_breadcrumbs([], response.executed_tool_calls,
@@ -4538,6 +4546,7 @@ class OrchestratorEngineMixin:
                         force_local_only=force_local_only,
                         effective_model=effective_model,
                         session_id=session_id,
+                        invocation_context=invocation_context,
                     )
                     if isinstance(response, ToolInputSuspensionResponse):
                         await self._append_executed_tool_breadcrumbs([], response.executed_tool_calls,
@@ -4580,6 +4589,7 @@ class OrchestratorEngineMixin:
     def _prune_repair_messages(
         self, messages: list, tools: list, history_ids: frozenset,
         has_user_message: bool, model: Optional[str],
+        *, invocation_context: Optional[LLMInvocationContext] = None,
     ) -> list:
         """Model-aware prune for a repair turn's message array (#2841).
 
@@ -4589,6 +4599,11 @@ class OrchestratorEngineMixin:
         once history is replayed, a turn that fit the first call can overflow
         on the repair call.
         """
+        plan_model = getattr(invocation_context, "budgeted_plan_model", None)
+        if plan_model and model in (
+            None, "auto", "openai", "openai/auto", "openai:plan", "openai:plan/auto", plan_model,
+        ):
+            model = f"openai:plan/{plan_model}"
         protected_prefix, history_len = OrchestratorEngineMixin._prefix_bounds(
             messages, history_ids, has_user_message
         )
@@ -4915,7 +4930,7 @@ class OrchestratorEngineMixin:
                 messages = OrchestratorEngineMixin._prune_repair_messages(
                     self, messages, feature_tools, history_ids,
                     bool(continuation_user_content or user_message),
-                    effective_model,
+                    effective_model, invocation_context=invocation_context,
                 )
                 response = await self._repair_premature_turn_yield(
                     response=response,

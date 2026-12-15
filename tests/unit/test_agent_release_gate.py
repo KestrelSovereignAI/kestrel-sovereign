@@ -213,6 +213,25 @@ def test_condition_7_a_manager_with_a_release_in_flight_refuses_a_new_lifespan(t
     server._require_retired_server_resources(app)
 
 
+def test_retaining_a_handle_drops_the_handles_that_have_let_go():
+    """A handle is pruned when the next one is retained, not only when read:
+    a long-running fleet that removes many agents keeps no database of an
+    agent whose storage has let go."""
+    import gc
+    import weakref
+
+    releases = AgentResourceReleases()
+    database = _Database(False)
+    let_go = weakref.ref(database)
+    releases.retain("First", StorageRetirementHandle(database))
+    del database
+    retiring = _Database(True)
+    releases.retain("Second", StorageRetirementHandle(retiring))
+    gc.collect()
+    assert let_go() is None, "the store kept a database that had let go"
+    assert releases.retiring() == {"Second": HOLD_STORAGE_RETIRING}
+
+
 def test_no_irreversible_release_skips_the_gate():
     """Every refund and runtime removal in the manager is reached only
     through the gate: the one refund body and the one removal body each ask
@@ -401,6 +420,268 @@ async def test_a_fleet_shutdown_stops_the_creditor_of_a_held_refund_and_admits_t
 
 
 @pytest.mark.asyncio
+async def test_a_fleet_shutdown_with_an_operator_held_refund_leaves_no_teardown_error(
+    tmp_path, monkeypatch, caplog,
+):
+    """B2 for a refund held for an operator: the child's storage has let go,
+    so its refund runs, and its settlement ends in operator_conflict_hold
+    (the status read raises the wallet's ledger-inconsistency error). Its
+    committed obligation owns it, so the sweep stops the child and its
+    parent, reports the refund not yet released, and records no failure: the
+    teardown leaves no ``_lifespan_teardown_error`` and the next lifespan is
+    admitted. A direct DELETE of such a child still raises it."""
+    from kestrel_sovereign.spawn.delegated_obligations import (
+        DEFER_OPERATOR_CONFLICT_HOLD,
+        SOURCE_STATUS_READ_ERROR,
+    )
+
+    async def noop(_app, **_finite_collectors):
+        return None
+
+    monkeypatch.setattr(server, "_shutdown_host_scheduler", noop)
+    monkeypatch.setattr(server, "_shutdown_host_features", noop)
+    monkeypatch.setattr(server, "_shutdown_phoenix", noop)
+    caplog.set_level(logging.WARNING)
+    manager, parent, database = await _spawned_budgeted_child(tmp_path)
+    database.connection_retirement_pending = False
+    parent.wallet.ledger_inconsistent = True
+    app = FastAPI()
+    app.state.agent_manager = manager
+    app.state.startup_cleanup_agent_manager = None
+    app.state.agent = None
+
+    cancelled, failure = await server._shutdown_server_resources(app)
+
+    assert (cancelled, failure) == (False, None)
+    assert app.state._lifespan_teardown_error is None
+    assert "Kid" not in manager._agents and "Kid" not in manager._child_budgets
+    parent.shutdown.assert_awaited()
+    assert parent.wallet.credits == []
+    [pointer] = manager._delegated_obligations().obligations()
+    assert (pointer.reason, pointer.source) == (
+        DEFER_OPERATOR_CONFLICT_HOLD, SOURCE_STATUS_READ_ERROR,
+    )
+    assert any(
+        f"delegated refund is {NOT_YET_RELEASED}" in record.getMessage()
+        and "'Kid'" in record.getMessage()
+        for record in caplog.records
+    ), "the sweep reports the operator-held refund as not yet released"
+    server._require_retired_server_resources(app)
+    assert app.state.agent_manager is None
+    assert manager._delegated_obligations().obligations() == [pointer]
+
+
+def test_only_a_refund_the_store_holds_for_an_operator_is_owed_not_failed(tmp_path):
+    """The sweep's exemption reads the store now: a held refund whose
+    obligation is not recorded as an operator hold, one mixed with any other
+    failure, or one the store cannot be read for, is a failure."""
+    from dataclasses import replace
+
+    from kestrel_sovereign.spawn.delegated_obligations import (
+        DEFER_OPERATOR_CONFLICT_HOLD,
+        SOURCE_STATUS_READ_ERROR,
+        STATE_DEFERRED,
+        DelegatedObligationStoreError,
+        DelegatedRefundHeld,
+    )
+
+    manager = AgentManager(base_data_dir=tmp_path)
+    wallet = SettlementWallet(agent_id=_CREDITOR, initial_balance=Decimal("0"))
+    delegated = DelegatedWallet(
+        SettlementWallet(agent_id="did:test:debtor", initial_balance=Decimal("0")),
+        BudgetAllocation(child_did="did:test:debtor", parent_did=_CREDITOR, amount=Decimal("4")),
+    )
+    hold = replace(
+        manager._delegated_obligation_pointer("Debtor", delegated, wallet, amount=Decimal("4")),
+        state=STATE_DEFERRED, reason=DEFER_OPERATOR_CONFLICT_HOLD,
+        source=SOURCE_STATUS_READ_ERROR, first_deferred_at="2026-12-01T00:00:00+00:00",
+    )
+    held = DelegatedRefundHeld(hold)
+    assert not manager._owed_to_an_operator_only(held), "not recorded"
+    manager._delegated_obligations().record(hold)
+    assert manager._owed_to_an_operator_only(held)
+    assert manager._owed_to_an_operator_only(ExceptionGroup("owed", [held, held]))
+    assert not manager._owed_to_an_operator_only(
+        ExceptionGroup("mixed", [held, RuntimeError("the removal failed")])
+    )
+
+    class _Unreadable:
+        def get(self, *_key):
+            raise DelegatedObligationStoreError("unreadable")
+
+    manager._delegated_obligation_store = _Unreadable()
+    assert not manager._owed_to_an_operator_only(held)
+
+
+@pytest.mark.asyncio
+async def test_the_terminal_drain_does_not_fail_on_a_refund_an_operator_hold_owns(tmp_path):
+    """A refund still in flight when the fleet's terminal drain joins it, and
+    that ends in operator_conflict_hold, is owned by its obligation: the
+    drain reports no failure for it and keeps no unsafe evidence."""
+    from dataclasses import replace
+
+    from kestrel_sovereign.spawn.delegated_obligations import (
+        DEFER_OPERATOR_CONFLICT_HOLD,
+        SOURCE_RELEASE_REJECTED,
+        STATE_DEFERRED,
+        DelegatedRefundHeld,
+    )
+
+    manager = AgentManager(base_data_dir=tmp_path)
+    delegated = DelegatedWallet(
+        SettlementWallet(agent_id="did:test:debtor", initial_balance=Decimal("0")),
+        BudgetAllocation(child_did="did:test:debtor", parent_did=_CREDITOR, amount=Decimal("4")),
+    )
+    hold = replace(
+        manager._delegated_obligation_pointer(
+            "Debtor", delegated,
+            SettlementWallet(agent_id=_CREDITOR, initial_balance=Decimal("0")),
+            amount=Decimal("4"),
+        ),
+        state=STATE_DEFERRED, reason=DEFER_OPERATOR_CONFLICT_HOLD,
+        source=SOURCE_RELEASE_REJECTED, first_deferred_at="2026-12-01T00:00:00+00:00",
+    )
+    manager._delegated_obligations().record(hold)
+
+    async def refund_ending_in_an_operator_hold():
+        await asyncio.sleep(0.01)
+        raise DelegatedRefundHeld(hold)
+
+    async with manager._lock:
+        record = manager._start_child_budget_release(
+            "Debtor", release_operation=refund_ending_in_an_operator_hold,
+        )
+    await manager.shutdown_all()
+
+    assert record.task.done()
+    assert manager.unsafe_removal_budget_release_failures() == {}
+
+
+@pytest.mark.asyncio
+async def test_a_direct_delete_still_raises_an_operator_held_refund(tmp_path, monkeypatch):
+    """Only the fleet sweep treats an operator-held refund as owed: a DELETE
+    of the child raises it to its caller, as before. It leaves no unsafe
+    release evidence behind (its obligation is the evidence), so the fleet
+    teardown that follows records no failure and the next lifespan starts."""
+    from kestrel_sovereign.spawn.delegated_obligations import DelegatedRefundHeld
+
+    async def noop(_app, **_finite_collectors):
+        return None
+
+    monkeypatch.setattr(server, "_shutdown_host_scheduler", noop)
+    monkeypatch.setattr(server, "_shutdown_host_features", noop)
+    monkeypatch.setattr(server, "_shutdown_phoenix", noop)
+    manager, parent, database = await _spawned_budgeted_child(tmp_path)
+    database.connection_retirement_pending = False
+    parent.wallet.ledger_inconsistent = True
+    with pytest.raises(DelegatedRefundHeld):
+        await manager.remove_agent("Kid")
+    assert manager.unsafe_removal_budget_release_failures() == {}
+
+    app = FastAPI()
+    app.state.agent_manager = manager
+    app.state.startup_cleanup_agent_manager = None
+    app.state.agent = None
+    assert await server._shutdown_server_resources(app) == (False, None)
+    assert app.state._lifespan_teardown_error is None
+    server._require_retired_server_resources(app)
+
+
+def _corrupt_obligation_store(manager: AgentManager) -> None:
+    """Make ``manager``'s delegated obligation file unreadable."""
+    store = manager._delegated_obligations()
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    store.path.write_text("{not json", encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_a_fleet_shutdown_with_an_unreadable_obligation_store_still_stops_every_agent(
+    tmp_path, monkeypatch, caplog,
+):
+    """An obligation store the fleet sweep cannot read does not refuse a
+    stop: stopping an agent writes nothing to the store and no settlement
+    pass runs once the sweep has started. A plain agent is stopped, the
+    teardown leaves no ``_lifespan_teardown_error``, what it may be owed is
+    reported not yet released, and the next lifespan is admitted. A direct
+    DELETE still fails closed on the same store."""
+    from unittest.mock import AsyncMock
+
+    async def noop(_app, **_finite_collectors):
+        return None
+
+    monkeypatch.setattr(server, "_shutdown_host_scheduler", noop)
+    monkeypatch.setattr(server, "_shutdown_host_features", noop)
+    monkeypatch.setattr(server, "_shutdown_phoenix", noop)
+    caplog.set_level(logging.WARNING)
+    manager = AgentManager(base_data_dir=tmp_path)
+    leaf = SimpleNamespace(
+        agent_id="did:test:plain-leaf", features={}, wallet=None,
+        _raw_storage=SimpleNamespace(backend_type="sqlite"), shutdown=AsyncMock(),
+    )
+    manager._agents["Leaf"] = leaf
+    manager._agent_names[leaf.agent_id] = "Leaf"
+    _corrupt_obligation_store(manager)
+
+    with pytest.raises(ValueError, match="obligations cannot be read"):
+        await manager.remove_agent("Leaf")
+    leaf.shutdown.assert_not_awaited()
+
+    app = FastAPI()
+    app.state.agent_manager = manager
+    app.state.startup_cleanup_agent_manager = None
+    app.state.agent = None
+    cancelled, failure = await server._shutdown_server_resources(app)
+
+    assert (cancelled, failure) == (False, None)
+    assert app.state._lifespan_teardown_error is None
+    leaf.shutdown.assert_awaited()
+    assert "Leaf" not in manager._agents
+    assert any(
+        "'Leaf'" in record.getMessage()
+        and "cannot be read" in record.getMessage()
+        and NOT_YET_RELEASED in record.getMessage()
+        for record in caplog.records
+    ), "the sweep reports what the stopped agent may be owed as not yet released"
+    server._require_retired_server_resources(app)
+    assert app.state.agent_manager is None
+
+
+@pytest.mark.asyncio
+async def test_in_the_fleet_sweep_an_unreadable_store_leaves_only_live_holds_keeping_a_parent(
+    tmp_path,
+):
+    """With an unreadable store the sweep's checks keep only what is still
+    live: a stopped child whose refund the gate held no longer keeps its
+    parent live, as a budgeted descendant (C4), an owed creditor (C2) or a
+    signed descendant; a child still holding its budget does, so leaf-first
+    order is kept. Outside the sweep every check still fails closed."""
+    manager, parent, _database = await _spawned_budgeted_child(tmp_path / "stopped")
+    assert await manager.remove_agent("Kid") is True
+    assert manager._stopped_with_held_refund("Kid")
+    _corrupt_obligation_store(manager)
+
+    assert manager._has_budgeted_descendants("Parent") is True
+    with pytest.raises(ValueError, match="obligations cannot be read"):
+        manager._refuse_creditor_with_open_obligations("Parent", parent.agent_id)
+    assert manager._has_budgeted_descendants(
+        "Parent", terminal_fleet_shutdown=True,
+    ) is False
+    manager._refuse_creditor_with_open_obligations(
+        "Parent", parent.agent_id, terminal_fleet_shutdown=True,
+    )
+    async with manager._a2a_lifecycle_lock:
+        assert await manager._has_authoritative_descendants_under_lease(
+            "Parent", terminal_fleet_shutdown=True,
+        ) is False
+
+    live, _live_parent, _live_database = await _spawned_budgeted_child(tmp_path / "live")
+    _corrupt_obligation_store(live)
+    assert live._has_budgeted_descendants(
+        "Parent", terminal_fleet_shutdown=True,
+    ) is True
+
+
+@pytest.mark.asyncio
 async def test_the_standalone_teardown_keeps_the_roots_storage_and_spawn_tree_until_both_let_go(
     tmp_path, monkeypatch, caplog,
 ):
@@ -454,6 +735,103 @@ async def test_the_standalone_teardown_keeps_the_roots_storage_and_spawn_tree_un
     assert app.state.agent_resource_releases is None
     descendant_db.connection_retirement_pending = False
     server._require_retired_server_resources(app)
+    assert app.state.agent_managers_releasing == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_fleet_startup_keeps_its_manager_while_a_stopped_agents_storage_retires(
+    monkeypatch, tmp_path,
+):
+    """The startup rollback is one more door that drops a manager. A host
+    whose scheduler fails to start rolls its loaded agents back; their
+    storage has not let go yet, so the rollback is incomplete: the manager
+    is kept off public routing for teardown, and the next lifespan is
+    refused until that storage lets go, never on how the rollback ended."""
+    from unittest.mock import AsyncMock
+
+    from kestrel_sovereign import host_features as hf
+    from kestrel_sovereign.a2a import did_registry
+    from kestrel_sovereign.multi_agent import config as ma_config
+
+    config_path = tmp_path / "multi_agent.toml"
+    config_path.write_text("[host]\nport = 8888\n")
+    fake_config = SimpleNamespace(
+        host=SimpleNamespace(bind="127.0.0.1", port=8888), agents={},
+    )
+    stopped_storage = _Database(True)
+
+    class _Manager:
+        init_failures = []
+
+        def __init__(self) -> None:
+            self._agents = {"loaded": SimpleNamespace()}
+            self.releases = AgentResourceReleases()
+
+        def reconcile_spawn_authority_restart_roster(self, config):
+            return config
+
+        def set_created_agent_persistence_hook(self, _hook) -> None:
+            return None
+
+        def set_created_agent_registration_removal_hook(self, _hook) -> None:
+            return None
+
+        def bind_hold_store(self, _store) -> None:
+            return None
+
+        def set_agent_registration_hook(self, _hook) -> None:
+            return None
+
+        async def load_from_config(self, config, *, restart_roster_reconciled, before_initialize):
+            before_initialize(tuple(config.agents))
+            return 1
+
+        def list_agents(self):
+            return dict(self._agents)
+
+        async def shutdown_all(self) -> None:
+            for name in list(self._agents):
+                self.releases.retain(name, StorageRetirementHandle(stopped_storage))
+            self._agents.clear()
+
+        def agent_releases_pending(self) -> bool:
+            return self.releases.pending
+
+        def agent_release_report(self):
+            return self.releases.report()
+
+    manager = _Manager()
+    monkeypatch.setenv("KESTREL_MULTI_AGENT", "1")
+    monkeypatch.setenv("KESTREL_API_KEY", "release-gate-test-key")
+    monkeypatch.setenv("KESTREL_PHOENIX_ENABLED", "0")
+    monkeypatch.setattr(server, "resolve_multi_agent_path", lambda _env: config_path)
+    monkeypatch.setattr(ma_config.MultiAgentConfig, "load", lambda *_a, **_k: fake_config)
+    monkeypatch.setattr(agent_manager_module, "AgentManager", lambda **_k: manager)
+    monkeypatch.setattr(did_registry, "install_a2a_did_resolver", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        server, "_start_host_scheduler",
+        AsyncMock(side_effect=RuntimeError("scheduler boot failed")),
+    )
+    monkeypatch.setattr(server, "_mount_feature_ui_assets", lambda _app: None)
+    monkeypatch.setattr(server, "_mount_feature_routers", lambda _app: None)
+    monkeypatch.setattr(server, "setup_tracing", lambda: None)
+    monkeypatch.setattr(hf, "instantiate_host_features", lambda **_k: [])
+
+    app = FastAPI()
+    async with server.lifespan(app):
+        assert "scheduler boot failed" in app.state.startup_error
+        assert manager.list_agents() == {}
+        assert app.state.agent_manager is None, "never the public routing manager"
+        assert app.state.startup_cleanup_agent_manager is manager
+        assert app.state.agent_managers_releasing == [manager]
+
+    assert app.state._lifespan_teardown_error is None
+    assert app.state.agent_managers_releasing == [manager]
+    with pytest.raises(RuntimeError, match="must retire before restart"):
+        server._require_retired_server_resources(app)
+    stopped_storage.connection_retirement_pending = False
+    server._require_retired_server_resources(app)
+    assert app.state.startup_cleanup_agent_manager is None
     assert app.state.agent_managers_releasing == []
 
 
@@ -649,6 +1027,8 @@ async def _retiring_agent(tmp_path, monkeypatch, name: str):
             async with _first_teardown_leaving_a_held_storage_close_retained(
                 agent, monkeypatch
             ) as held:
+                # The first caller's own deadline ended its shutdown.
+                assert isinstance(held.first.exception(), TimeoutError)
                 held.step_may_finish.set()
                 await await_within_hang_guard(
                     asyncio.wait({held.retained}),

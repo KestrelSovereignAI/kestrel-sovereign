@@ -198,7 +198,8 @@ class _RecordingHost(StreamingMixin):
         )
         return RoutingResolution(chosen[0], chosen[1], meta)
 
-    def _resolve_concrete_model(self, target_model, provider):
+    def _resolve_concrete_model(self, target_model, provider, *, budgeted_plan_model=None):
+        assert budgeted_plan_model is None
         return provider.get("model", "test-model")
 
     def _maybe_disable_route(self, provider, exc):

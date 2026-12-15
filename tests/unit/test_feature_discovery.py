@@ -540,6 +540,42 @@ class TestMandatoryFeatureReadiness:
         assert "api-key" in str(error.__cause__)
 
 
+class ProfileSelectedFeature(_SDKFeature):
+    requires_explicit_agent_profile = True
+    tool_description = "Selected feature"
+
+    async def initialize(self):
+        return None
+
+
+@pytest.mark.parametrize(
+    ("profile", "effective", "should_load"),
+    [
+        (None, None, False),
+        (None, {"ProfileSelectedFeature"}, False),
+        (set(), {"ProfileSelectedFeature"}, False),
+        ({"ProfileSelectedFeature"}, set(), False),
+        ({"ProfileSelectedFeature"}, {"ProfileSelectedFeature"}, True),
+    ],
+)
+def test_explicit_selection_requires_configured_profile(
+    tmp_path, monkeypatch, profile, effective, should_load
+):
+    distribution = tmp_path / "profile_fixture-1.0.dist-info"
+    distribution.mkdir()
+    (distribution / "METADATA").write_text("Name: profile-fixture\nVersion: 1.0\n")
+    (distribution / "entry_points.txt").write_text(
+        f"[{FEATURE_ENTRY_POINT_GROUP}]\n"
+        f"ProfileSelectedFeature = {__name__}:ProfileSelectedFeature\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    agent = SimpleNamespace(_allowed_features=profile)
+    names = {feature.name for feature in discover_features(agent, effective)}
+
+    assert ("ProfileSelectedFeature" in names) is should_load
+
+
 class TestEntryPointDiscovery:
     """Tests for entry_point-based feature discovery from installed packages."""
 

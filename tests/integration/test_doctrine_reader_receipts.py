@@ -24,6 +24,7 @@ from kestrel_sovereign.storage.async_graph_store import GraphNode
 
 
 ROOT = Path(__file__).resolve().parents[2]
+LEGACY_INPUTS = ROOT / "tests/fixtures/archival/doctrine_reader_legacy"
 OLD = "docs/principles/KESTREL_CONSTITUTION.md"
 ARCHIVE = "doctrine/constitutions/v1/KESTREL_CONSTITUTION.md"
 DID = "did:test:doctrine-reader-receipt"
@@ -39,7 +40,8 @@ def _legacy_checkout(root, selection):
     # Reconstruct the LF inputs for the published receipt test vectors.
     _write(root, OLD, (ROOT / ARCHIVE).read_bytes().replace(b"\r\n", b"\n"))
     for path in ("AGENTS.md", "docs/TORTOISE_DOCTRINE.md"):
-        _write(root, path, (ROOT / path).read_bytes().replace(b"\r\n", b"\n"))
+        snapshot = LEGACY_INPUTS / f"{Path(path).name}.snapshot"
+        _write(root, path, snapshot.read_bytes().replace(b"\r\n", b"\n"))
     if selection == "relative":
         return [OLD]
     if selection == "absolute":

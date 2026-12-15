@@ -7,6 +7,7 @@ hooks are called in priority order with proper timeout handling.
 
 import asyncio
 import logging
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, fields, replace
 from typing import Any, Dict, List, Optional
@@ -158,6 +159,27 @@ def _deny_for_failed_hook(hook, reason, accumulated_warnings, max_warning_severi
         out.warning_message = " | ".join(accumulated_warnings)
         out.warning_severity = max_warning_severity
     return out
+
+
+async def _execute_hook(event: HookEvent, hook: Hook, hook_input: HookInput) -> HookOutput:
+    """Run one subscriber on its original task, preserving any native denial."""
+    scope = nullcontext()
+    if event is HookEvent.STOP:
+        from kestrel_sovereign.agent.invocation import current_invocation_id, invocation_scope
+
+        # The answer has already been saved. A subscriber's tools must neither
+        # re-arm its cancelled-batch marker nor acknowledge an outstanding one.
+        # Retain identity and provenance, with a fresh checkpoint per subscriber.
+        invocation_id = current_invocation_id()
+        if invocation_id is not None:
+            scope = invocation_scope(invocation_id)
+    with scope:
+        # Human approvals own their lifetime. asyncio.timeout keeps every
+        # other hook on this task, including its original cancellation receipt.
+        if getattr(hook, "awaits_user_input", False):
+            return await hook.execute(hook_input)
+        async with asyncio.timeout(hook.timeout):
+            return await hook.execute(hook_input)
 
 
 class HooksManager:
@@ -491,20 +513,7 @@ class HooksManager:
             hook_input = native_identity.prepare(input)
             native_identity.pin(hook_input)
             try:
-                # Hooks that block on human input (approvals, prompts)
-                # are not bounded by the manager's watchdog — bounding a
-                # person's response time with a synthetic timeout was
-                # the actual cause of the "approval modal disappears
-                # after 5 seconds" bug. The hook owns its own lifecycle.
-                if getattr(hook, "awaits_user_input", False):
-                    output = await hook.execute(hook_input)
-                else:
-                    # Keep the hook on its original owned task. On Python
-                    # 3.11 wait_for creates a hidden child and can replace a
-                    # cancellation-resistant child's stronger native receipt
-                    # with the wrapper's ordinary cancellation.
-                    async with asyncio.timeout(hook.timeout):
-                        output = await hook.execute(hook_input)
+                output = await _execute_hook(event, hook, hook_input)
 
                 native_identity.accept_parameters(input, hook_input)
                 if native_identity.changed(hook_input):
@@ -670,11 +679,7 @@ class HooksManager:
             hook_input = native_identity.prepare(input, share_response=True)
             native_identity.pin(hook_input)
             try:
-                if getattr(hook, "awaits_user_input", False):
-                    output = await hook.execute(hook_input)
-                else:
-                    async with asyncio.timeout(hook.timeout):
-                        output = await hook.execute(hook_input)
+                output = await _execute_hook(event, hook, hook_input)
                 if native_identity.changed(hook_input):
                     return native_identity.deny(hook_input, hook)
                 if require_complete and not isinstance(output, HookOutput):

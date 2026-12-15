@@ -120,6 +120,7 @@ async def _start_host(monkeypatch, tmp_path, caplog, *, active):
     monkeypatch.setenv("KESTREL_API_KEY", "cohost-startup-test-key")
     monkeypatch.setenv("KESTREL_DB_BACKEND", "sqlite")
     monkeypatch.setenv("KESTREL_PHOENIX_ENABLED", "0")
+    monkeypatch.chdir(tmp_path)
     for name in ("PORT", "KESTREL_SERVER_HOST", "KESTREL_DATABASE_URL"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(

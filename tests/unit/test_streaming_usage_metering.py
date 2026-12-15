@@ -233,7 +233,8 @@ class _RoutingService(StreamingMixin):
     def _check_model_tool_support(self, providers, tools, model_override):
         return tools
 
-    def _resolve_concrete_model(self, target_model, provider):
+    def _resolve_concrete_model(self, target_model, provider, *, budgeted_plan_model=None):
+        assert budgeted_plan_model is None
         return target_model
 
     def _stamp_response_identity(self, response, *, model, provider):

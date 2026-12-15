@@ -346,6 +346,51 @@ class TestBootstrapLoaderPaths:
         result = loader.load()
         assert result["AGENTS.md"] == "Project agents"
 
+    @pytest.mark.parametrize("target", ["SOUL.md", "missing"])
+    async def test_soul_search_past_unusable_link(self, tmp_agent_dir, extra_dir, target):
+        (tmp_agent_dir / "SOUL.md").symlink_to(target)
+        secondary = extra_dir / "SOUL.md"
+        secondary.write_text("Project soul", encoding="utf-8")
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_agent_dir),
+            extra_paths=[str(extra_dir)],
+        )
+
+        for candidate in (loader, await loader.loaded_from_durable_config()):
+            assert candidate.get_file("SOUL.md") == "Project soul"
+            assert candidate._resolved_paths["SOUL.md"] == str(secondary)
+            assert candidate._resolved_targets["SOUL.md"] == str(secondary.resolve())
+            assert not candidate.load_failures
+
+        assert loader.remove_file("SOUL.md")
+        with pytest.raises(OSError):
+            loader.add_file("SOUL.md")
+        assert "SOUL.md" not in loader.file_order
+
+    async def test_unread_secondary_soul_keeps_primary_failure(self, tmp_agent_dir, extra_dir):
+        (tmp_agent_dir / "SOUL.md").symlink_to("missing")
+        (tmp_agent_dir / "AGENTS.md").write_text("A" * 200)
+        (extra_dir / "SOUL.md").write_text("Project soul")
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_agent_dir), extra_paths=[str(extra_dir)], max_total_chars=50,
+        )
+
+        for candidate in (loader, await loader.loaded_from_durable_config()):
+            assert not candidate.load()
+            assert candidate.load_failures == {"SOUL.md"}
+            candidate.set_effective_file("SOUL.md", "Session-only identity")
+            assert candidate.load_failures == {"SOUL.md"}
+
+    async def test_other_durable_sources_still_track_first_entry(self, tmp_agent_dir, extra_dir):
+        (tmp_agent_dir / "TOOLS.md").symlink_to("missing")
+        (extra_dir / "TOOLS.md").write_text("Project tools")
+        loader = BootstrapLoader(agent_data_path=str(tmp_agent_dir), extra_paths=[str(extra_dir)])
+
+        assert loader.get_file("TOOLS.md") == "Project tools"
+        durable = await loader.loaded_from_durable_config()
+        assert durable.get_file("TOOLS.md") is None
+        assert durable.load_failures == {"TOOLS.md"}
+
     def test_multiple_extra_paths_order(self, tmp_path):
         """First extra path shadows second."""
         dir1 = tmp_path / "dir1"
@@ -448,6 +493,38 @@ class TestBootstrapLoaderDB:
         )
         await loader.load_db_config()
         assert "SOUL.md" not in loader.file_order
+
+    @pytest.mark.asyncio
+    async def test_repaired_db_file_keeps_priority_and_can_be_removed(self, tmp_agent_dir, mock_db):
+        strategy = tmp_agent_dir / "STRATEGY.yaml"
+        strategy.write_text("index only\n")
+        first = tmp_agent_dir / "FIRST.md"
+        first.symlink_to(strategy)
+        (tmp_agent_dir / "SECOND.md").write_text("Second guidance\n")
+        mock_db.fetchall = AsyncMock(return_value=[
+            ("FIRST.md", "", 1, 10),
+            ("SECOND.md", "", 1, 20),
+        ])
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_agent_dir), file_order=["IDENTITY.md"],
+            db=mock_db, agent_id="did:test:123",
+        )
+        await loader.load_db_config()
+        assert loader.file_order == ["IDENTITY.md", "SECOND.md"]
+        assert "FIRST.md" in loader.rejected_names
+        first.unlink()
+        first.write_text("First guidance\n")
+        await loader.load_db_config()
+        assert list(loader.reload()) == ["FIRST.md", "SECOND.md"]
+        assert loader.file_order == ["IDENTITY.md", "FIRST.md", "SECOND.md"]
+        clean_restart = BootstrapLoader(
+            agent_data_path=str(tmp_agent_dir), file_order=["IDENTITY.md"],
+            db=mock_db, agent_id="did:test:123",
+        )
+        await clean_restart.load_db_config()
+        assert list(loader.load().items()) == list(clean_restart.load().items())
+        assert loader.remove_file("SECOND.md") is True
+        assert loader.file_order == ["IDENTITY.md", "FIRST.md"]
 
     @pytest.mark.asyncio
     async def test_save_db_entry(self, tmp_agent_dir, mock_db):

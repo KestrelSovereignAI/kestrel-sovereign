@@ -16,6 +16,9 @@ from kestrel_sovereign.agent.context_builder import (
     DEFAULT_MAX_TOTAL_CHARS,
     truncate_bootstrap_content,
 )
+from kestrel_sovereign.features.bootstrap.loader import BootstrapLoader, IndexOnlyFileError
+from kestrel_sovereign.features.bootstrap import loader as bootstrap_loader
+from kestrel_sovereign.features.contribution_runtime import FeatureContributionRuntimeError
 
 
 @pytest.fixture
@@ -65,6 +68,38 @@ class TestBootstrapFileLoading:
         builder = ContextBuilder(mock_storage, agent_data_path=str(tmp_agent_dir))
         assert builder._soul_content == "I am a test agent."
         assert "SOUL.md" in builder._bootstrap_files
+
+    def test_retargeted_bootstrap_source_fails_load(self, tmp_agent_dir, monkeypatch):
+        first = tmp_agent_dir / "first.md"
+        second = tmp_agent_dir / "second.md"
+        first.write_text("Original tools")
+        second.write_text("Other tools")
+        alias = tmp_agent_dir / "TOOLS.md"
+        alias.symlink_to(first)
+        original_read = bootstrap_loader.read_file_identity
+
+        def read_then_retarget(path):
+            content, identity = original_read(path)
+            if path == alias:
+                alias.unlink()
+                alias.symlink_to(second)
+            return content, identity
+
+        monkeypatch.setattr(bootstrap_loader, "read_file_identity", read_then_retarget)
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_agent_dir), file_order=["TOOLS.md"],
+        )
+
+        assert "TOOLS.md" not in loader.load()
+        assert loader.load_failures == {"TOOLS.md"}
+
+    def test_descriptor_read_keeps_universal_newlines(self, tmp_agent_dir):
+        (tmp_agent_dir / "TOOLS.md").write_bytes(b"one\r\ntwo\rthree\n")
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_agent_dir), file_order=["TOOLS.md"],
+        )
+
+        assert loader.load()["TOOLS.md"] == "one\ntwo\nthree\n"
 
     def test_loads_multiple_files(self, mock_storage, tmp_agent_dir):
         """Multiple bootstrap files loaded in defined order."""
@@ -144,6 +179,45 @@ class TestBootstrapFileLoading:
         builder = ContextBuilder(mock_storage, agent_data_path=str(tmp_agent_dir))
         loaded_names = list(builder._bootstrap_files.keys())
         assert loaded_names == BOOTSTRAP_FILE_ORDER
+
+
+def test_repaired_bootstrap_stays_rejected_when_audit_name_is_claimed(tmp_path):
+    tools = tmp_path / "TOOLS.md"
+    strategy = tmp_path / "STRATEGY.yaml"
+    strategy.write_text("index only\n")
+    tools.symlink_to(strategy)
+
+    def validate(names):
+        if "TOOLS.md" in names:
+            raise FeatureContributionRuntimeError("feature already claims TOOLS.md")
+
+    loader = BootstrapLoader(
+        agent_data_path=str(tmp_path),
+        file_order=["TOOLS.md", "IDENTITY.md"],
+        audit_name_validator=validate,
+    )
+    assert loader.file_order == ["IDENTITY.md"]
+    assert loader.rejected_names == {"TOOLS.md"}
+    tools.unlink()
+    tools.write_text("repaired guidance\n")
+    assert "TOOLS.md" not in loader.reload()
+    assert loader.file_order == ["IDENTITY.md"]
+    assert loader.rejected_names == {"TOOLS.md"}
+
+
+def test_rejected_add_does_not_admit_file_after_symlink_repair(tmp_path):
+    strategy = tmp_path / "STRATEGY.yaml"
+    strategy.write_text("index only\n")
+    alias = tmp_path / "ALIAS.md"
+    alias.symlink_to(strategy)
+    loader = BootstrapLoader(agent_data_path=str(tmp_path), file_order=["AGENTS.md"])
+    with pytest.raises(IndexOnlyFileError):
+        loader.add_file("ALIAS.md")
+    assert loader.rejected_names == set()
+    assert loader.remove_file("ALIAS.md") is False
+    alias.unlink()
+    alias.write_text("Unconfigured guidance\n")
+    assert "ALIAS.md" not in loader.reload()
 
 
 class TestBuildSystemPromptWithBootstrap:

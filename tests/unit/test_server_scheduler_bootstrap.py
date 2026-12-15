@@ -314,9 +314,11 @@ async def test_protocol_preflight_cancellation_closes_its_temporary_storage(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("roster_absent_at_startup", [False, True])
 async def test_lifespan_preflights_before_parallel_agent_initialization(
     monkeypatch,
     tmp_path,
+    roster_absent_at_startup,
 ) -> None:
     """Hold state exists before preflight, agent load, and the host runner."""
     from kestrel_sovereign import host_features as hf
@@ -330,6 +332,10 @@ async def test_lifespan_preflights_before_parallel_agent_initialization(
     config_dir = tmp_path / "external-config"
     config_dir.mkdir()
     config_path = config_dir / "multi_agent.toml"
+    active_path = (
+        runtime_base / "multi_agent.toml"
+        if roster_absent_at_startup else config_path
+    )
     root_config = ma_config.LocalAgentConfig(
         data_dir=tmp_path / "root",
         port=8898,
@@ -343,7 +349,7 @@ async def test_lifespan_preflights_before_parallel_agent_initialization(
         agents={"Root": root_config, "ColdRoot": cold_root_config},
     )
     fake_config.host.port = 8888
-    fake_config.save(config_path)
+    fake_config.save(active_path)
     effective_config = fake_config.model_copy(deep=True)
     effective_config.agents["RecoveredChild"] = ma_config.LocalAgentConfig(
         data_dir=tmp_path / "recovered-child",
@@ -466,6 +472,8 @@ async def test_lifespan_preflights_before_parallel_agent_initialization(
     def _manager_factory(**kwargs):
         assert "shared_postgres_backend" not in kwargs
         assert kwargs["base_data_dir"] == runtime_base
+        assert kwargs["startup_config_path"] == active_path
+        assert kwargs["startup_roster_source_path"] == config_path
         factory = kwargs["execution_custody_factory"]
         from kestrel_sovereign.execution_custody import ExecutionCustody, ProcessRuntimeExecutionFence
         original = factory("ColdRoot", "did:test:cold-root", cold_root_config)
@@ -507,6 +515,7 @@ async def test_lifespan_preflights_before_parallel_agent_initialization(
 
     app = FastAPI()
     async with server._lifespan_startup(app):
+        assert app.state.multi_agent_config_path == active_path
         child_config = ma_config.LocalAgentConfig(
             data_dir=tmp_path / "persistent-child",
             port=8899,
@@ -518,7 +527,7 @@ async def test_lifespan_preflights_before_parallel_agent_initialization(
                 (("MissingParent", "did:test:missing-parent"),),
             )
         assert "Orphan" not in ma_config.MultiAgentConfig.from_file(
-            config_path
+            active_path
         ).agents
         with pytest.raises(RuntimeError, match="autostart"):
             await manager.created_agent_persistence_hook(
@@ -527,7 +536,7 @@ async def test_lifespan_preflights_before_parallel_agent_initialization(
                 (("ColdRoot", "did:test:cold-root"),),
             )
         assert "ColdOrphan" not in ma_config.MultiAgentConfig.from_file(
-            config_path
+            active_path
         ).agents
         await manager.created_agent_persistence_hook(
             "PersistentChild",
@@ -554,9 +563,9 @@ async def test_lifespan_preflights_before_parallel_agent_initialization(
             data_dir=tmp_path / "external-child",
             port=8901,
         )
-        externally_edited = ma_config.MultiAgentConfig.from_file(config_path)
+        externally_edited = ma_config.MultiAgentConfig.from_file(active_path)
         externally_edited.agents["ExternalChild"] = external_config
-        externally_edited.save(config_path)
+        externally_edited.save(active_path)
         concurrent_config = ma_config.LocalAgentConfig(
             data_dir=tmp_path / "concurrent-child",
             port=8900,
@@ -574,16 +583,16 @@ async def test_lifespan_preflights_before_parallel_agent_initialization(
         rollback = await removal_task
         await concurrent_persist
         assert "PersistentChild" not in ma_config.MultiAgentConfig.from_file(
-            config_path
+            active_path
         ).agents
-        assert ma_config.MultiAgentConfig.from_file(config_path).agents[
+        assert ma_config.MultiAgentConfig.from_file(active_path).agents[
             "ConcurrentChild"
         ] == concurrent_config
-        assert ma_config.MultiAgentConfig.from_file(config_path).agents[
+        assert ma_config.MultiAgentConfig.from_file(active_path).agents[
             "ExternalChild"
         ] == external_config
         await rollback()
-        restored = ma_config.MultiAgentConfig.from_file(config_path).agents
+        restored = ma_config.MultiAgentConfig.from_file(active_path).agents
         assert restored["PersistentChild"] == child_config
         assert restored["ConcurrentChild"] == concurrent_config
         assert restored["ExternalChild"] == external_config

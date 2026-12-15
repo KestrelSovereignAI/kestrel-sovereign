@@ -1,5 +1,6 @@
 """The published wait provider reads only the original Task's local custody."""
 
+import asyncio
 from uuid import uuid4
 
 import pytest
@@ -8,6 +9,7 @@ from kestrel_sdk.tools import Outcome
 
 from kestrel_sovereign.auth import caller_context_scope
 from kestrel_sovereign.mcp_task_submission import MCPTaskDelivery, MCPTaskServiceOrigin, MCPTaskSubmission
+from kestrel_sovereign.security.capability_authority import HostCapabilityAccessDenied
 from kestrel_sovereign.waits.engine import TERMINAL_EVENT_FINAL_KEY, TERMINAL_EVENT_KEY
 from kestrel_sovereign.waits.reconciler import _get_reconciler
 from tests.integration.test_mcp_apps_host import apps_boundary as apps_boundary
@@ -48,6 +50,144 @@ async def test_maintenance_registers_only_original_chat_delivery(task_boundary):
     assert (watched.kind, watched.handle) == ('mcp', chat.record.handle)
     assert watched.watch_origin_session_id == original.delivery.session_id
     assert await store.get('mcp', view.record.handle) is None
+
+
+@pytest.mark.parametrize('apps_boundary', [{'operator_input': 'form'}], indirect=True)
+async def test_withdrawal_retires_waiting_watch_admission(task_boundary):
+    b, host = task_boundary
+    chat = await host.store.reserve(binding(agent_did=b.agent.did), submission())
+    await attach(host.store, chat.issuance)
+    reconciler = _get_reconciler(b.agent)
+    lock = reconciler._reconcile_lock
+    async with lock:
+        maintenance = asyncio.create_task(host.maintain(observe=True))
+        try:
+            async with asyncio.timeout(5):
+                while not lock._waiters:
+                    await asyncio.sleep(0)
+            host.withdraw()
+            with pytest.raises(HostCapabilityAccessDenied, match='maintenance was withdrawn'):
+                await asyncio.wait_for(asyncio.shield(maintenance), 3)
+            assert lock.locked() and reconciler._terminal_control is None
+            assert await reconciler._store.get('mcp', chat.record.handle) is None
+        finally:
+            if not maintenance.done():
+                maintenance.cancel()
+            await asyncio.gather(maintenance, return_exceptions=True)
+
+
+@pytest.mark.parametrize('apps_boundary', [{'operator_input': 'form'}], indirect=True)
+async def test_withdrawal_during_wait_provider_read_remains_an_authority_refusal(task_boundary, monkeypatch):
+    b, host = task_boundary
+    chat = await host.store.reserve(binding(agent_did=b.agent.did), submission())
+    await attach(host.store, chat.issuance)
+    provider = b.agent.wait_registry.get('mcp')
+    original_owns = provider.owns_handle
+
+    async def withdraw_during_ownership_read(handle):
+        host.withdraw()
+        return await original_owns(handle)
+
+    monkeypatch.setattr(provider, 'owns_handle', withdraw_during_ownership_read)
+    with pytest.raises(HostCapabilityAccessDenied):
+        await host.maintain(observe=True)
+    assert await _get_reconciler(b.agent)._store.get('mcp', chat.record.handle) is None
+
+
+@pytest.mark.parametrize('apps_boundary', [{'operator_input': 'form'}], indirect=True)
+async def test_withdrawal_preserves_an_admitted_watch_write(task_boundary, monkeypatch):
+    b, host = task_boundary
+    chat = await host.store.reserve(binding(agent_did=b.agent.did), submission())
+    await attach(host.store, chat.issuance)
+    reconciler = _get_reconciler(b.agent)
+    started, release = asyncio.Event(), asyncio.Event()
+    original_start = reconciler._store.start_watch
+
+    async def held_start(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return await original_start(*args, **kwargs)
+
+    monkeypatch.setattr(reconciler._store, 'start_watch', held_start)
+    maintenance = asyncio.create_task(host.maintain(observe=True))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        host.withdraw()
+        assert reconciler._reconcile_lock.locked()
+    finally:
+        release.set()
+    assert await asyncio.wait_for(maintenance, 5) == (chat.record.handle,)
+    assert (await reconciler._store.get('mcp', chat.record.handle)).watching
+
+
+@pytest.mark.parametrize('apps_boundary', [{'operator_input': 'form'}], indirect=True)
+@pytest.mark.parametrize('external', [False, True], ids=['swallowed', 'external'])
+async def test_maintenance_admission_distinguishes_withdrawal_from_external_cancellation(task_boundary, external):
+    _, host = task_boundary
+    entered = asyncio.Event()
+
+    async def pending_read():
+        async with host.maintenance_admission():
+            entered.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                if external:
+                    raise
+
+    pending = asyncio.create_task(pending_read())
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        host.withdraw()
+        if external:
+            pending.cancel()
+        expected = asyncio.CancelledError if external else HostCapabilityAccessDenied
+        with pytest.raises(expected):
+            await asyncio.wait_for(asyncio.shield(pending), 3)
+    finally:
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+@pytest.mark.parametrize('apps_boundary', [{'operator_input': 'form'}], indirect=True)
+async def test_maintenance_admission_preserves_an_inner_timeout(task_boundary):
+    _, host = task_boundary
+    with pytest.raises(TimeoutError):
+        async with host.maintenance_admission():
+            async with asyncio.timeout(0):
+                await asyncio.Future()
+    host.require_current()
+
+
+@pytest.mark.parametrize('apps_boundary', [{'operator_input': 'form'}], indirect=True)
+async def test_repeated_withdrawal_does_not_reschedule_an_unwinding_admission(task_boundary):
+    _, host = task_boundary
+    entered, unwinding, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def pending_read():
+        async with host.maintenance_admission():
+            entered.set()
+            try:
+                await asyncio.Future()
+            finally:
+                unwinding.set()
+                await release.wait()
+
+    pending = asyncio.create_task(pending_read())
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        host.withdraw()
+        await asyncio.wait_for(unwinding.wait(), 3)
+        host.withdraw()
+        release.set()
+        with pytest.raises(HostCapabilityAccessDenied, match='maintenance was withdrawn'):
+            await asyncio.wait_for(asyncio.shield(pending), 3)
+    finally:
+        release.set()
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
 
 
 @pytest.mark.parametrize('apps_boundary', [{'operator_input': 'form'}], indirect=True)

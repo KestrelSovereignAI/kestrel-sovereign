@@ -162,6 +162,29 @@ class TestPersistenceRoundTrip:
         ):
             await builder.load_bootstrap_db_config()
 
+    @pytest.mark.asyncio
+    async def test_disabled_later_row_resolves_earlier_audit_name_collision(
+        self, real_db, agent_dir
+    ):
+        """Startup validates the final persisted set, independent of row order."""
+        (agent_dir / "tools.md").write_text("Replacement tools guidance.")
+        seed = _make_builder(real_db, agent_dir)
+        await seed._bootstrap_loader.save_db_entry(
+            file_name="tools.md", enabled=True, priority=10,
+        )
+        await seed._bootstrap_loader.save_db_entry(
+            file_name="TOOLS.md", enabled=False, priority=20,
+        )
+
+        builder = _make_builder(real_db, agent_dir)
+        await builder.load_bootstrap_db_config()
+
+        assert "tools.md" in builder._bootstrap_loader.file_order
+        assert "TOOLS.md" not in builder._bootstrap_loader.file_order
+        assert "Replacement tools guidance." in builder.build_system_prompt(
+            constitution="CONSTITUTION"
+        )
+
 
 class TestFirstPromptOrdering:
     @pytest.mark.asyncio

@@ -1,6 +1,13 @@
+from collections import OrderedDict
+
 import pytest
 
 from kestrel_sovereign.agent.context_builder import ContextBuilder
+from kestrel_sovereign.agent.doctrine_bundle import (
+    bootstrap_sources_for_agent,
+    compute_doctrine_bundle_hash,
+    doctrine_candidate_source_token,
+)
 from kestrel_sovereign.storage import AsyncStorage, SOUL_MARKDOWN_RESOURCE_TYPE
 
 
@@ -145,5 +152,39 @@ async def test_context_builder_loads_canonical_soul_over_seed(tmp_path):
         loaded = await builder.load_canonical_soul_resource()
         assert loaded is True
         assert builder._soul_content == "canonical soul"
+        resource = await storage.get_current_agent_resource()
+        assert builder._bootstrap_loader._resolved_paths["SOUL.md"] == (
+            f"agent-resource:{resource.resource_id}:v{resource.version}"
+        )
+    finally:
+        await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_canonical_soul_changes_source_token_with_identical_bytes(tmp_path):
+    seed = tmp_path / "SOUL.md"
+    seed.write_text("same soul", encoding="utf-8")
+    storage = await _storage(tmp_path)
+    try:
+        await storage.promote_soul_seed(
+            "same soul", created_by=TEST_AGENT_ID, source=str(seed),
+        )
+        builder = ContextBuilder(storage, agent_data_path=str(tmp_path))
+        agent = type("Agent", (), {"context_builder": builder})()
+
+        def source_token():
+            bootstrap = OrderedDict(builder._bootstrap_files)
+            snapshot = compute_doctrine_bundle_hash(
+                anchored_files=[], bootstrap_files=bootstrap,
+            )
+            return doctrine_candidate_source_token(
+                snapshot, bootstrap, project_root=tmp_path, extra_paths=[],
+                bootstrap_sources=bootstrap_sources_for_agent(agent, bootstrap),
+            )
+
+        disk_token = source_token()
+        assert await builder.load_canonical_soul_resource() is True
+        assert builder._soul_content == "same soul"
+        assert source_token() != disk_token
     finally:
         await storage.close()

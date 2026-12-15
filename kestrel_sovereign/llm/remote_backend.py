@@ -362,6 +362,14 @@ class RemoteBackendMixin:
 
         logger.info("Deactivated private inference lease %s", lease_id)
 
+    def _selected_remote_lease(
+        self, *, force_local_only: bool, model_override: str | None,
+    ) -> InferenceLease | None:
+        lease = getattr(self, "_remote_lease", None)
+        if lease is not None and not force_local_only and self._remote_first_allowed(model_override):
+            return lease
+        return None
+
     @asynccontextmanager
     async def _remote_route_attempt(
         self,
@@ -388,14 +396,11 @@ class RemoteBackendMixin:
         selected_route_epoch: int | None = None
         captured = current_execution_custody(self)
         async with self._remote_route_condition:
-            lease = self._remote_lease
-            client = self._remote_client
-            route_selected = (
-                lease is not None
-                and not force_local_only
-                and self._remote_first_allowed(model_override)
+            lease = self._selected_remote_lease(
+                force_local_only=force_local_only, model_override=model_override,
             )
-            if route_selected:
+            client = self._remote_client
+            if lease is not None:
                 if (
                     self._backend is not BackendType.REMOTE_GPU
                     or not self._remote_accepting

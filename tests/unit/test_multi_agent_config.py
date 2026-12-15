@@ -441,6 +441,18 @@ class TestMultiAgentConfigLoading:
             MultiAgentConfig.from_file(config_path)
         assert "Invalid TOML" in str(exc_info.value)
 
+    @pytest.mark.parametrize("contents, expected", [
+        ("agents = []", "Invalid agents table"),
+        ("[agents]\nEmma = []", "Invalid agent 'Emma'"),
+        ("host = []", "Invalid host table"),
+    ])
+    def test_load_wrong_shaped_roster_tables(self, tmp_path, contents, expected):
+        config_path = tmp_path / "malformed-roster.toml"
+        config_path.write_text(contents)
+
+        with pytest.raises(ValueError, match=expected):
+            MultiAgentConfig.from_file(config_path)
+
     def test_load_remote_agent(self, temp_multi_agent_config):
         """Test loading config with remote agents."""
         config_data = {

@@ -113,7 +113,7 @@ class _ConfigAwareAppServer:
             return {"data": list(self.models), "nextCursor": None}
         if method == "thread/start":
             self.thread_starts += 1
-            return {"thread": {"id": f"thr-{self.thread_starts}"}}
+            return {"thread": {"id": f"thr-{self.thread_starts}"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False}}
         if method == "turn/start":
             return {"turn": {"id": "turn-1"}}
         raise AssertionError(f"unexpected request: {method}")
@@ -594,6 +594,7 @@ class TestFullTurnSettingsFreeze:
             )
 
         assert response.content == "ok"
+        assert [method for method, _ in app.requests].count("model/list") == 1
         thread_params = _request_params(app, "thread/start")[0]
         turn_params = _request_params(app, "turn/start")[0]
         assert thread_params["model"] == turn_params["model"] == "gpt-5.5"
@@ -647,21 +648,18 @@ class TestFullTurnSettingsFreeze:
 
         from kestrel_sovereign.llm import codex_adapter as codex_adapter_module
 
-        real_await_or_cancelled = codex_adapter_module.await_or_cancelled
+        real_acquire_thread_turn_lock = codex_adapter_module._acquire_thread_turn_lock
         lock_acquires = 0
 
-        async def acquire_then_invalidate(awaitable, cancel_token, *, abandoned_result_cleanup=None):
+        async def acquire_then_invalidate(lock, cancel_token):
             nonlocal lock_acquires
-            result = await real_await_or_cancelled(
-                awaitable, cancel_token, abandoned_result_cleanup=abandoned_result_cleanup,
-            )
+            await real_acquire_thread_turn_lock(lock, cancel_token)
             lock_acquires += 1
             if lock_acquires == 1:
                 # Force the same-session poisoned-thread re-resolution path
                 # after the first lock is acquired and after model/list has
                 # refreshed the disk cache.
                 adapter._session_threads.pop("stale-cache-refresh", None)
-            return result
 
         with (
             patch.object(
@@ -671,7 +669,7 @@ class TestFullTurnSettingsFreeze:
             ),
             patch.object(
                 codex_adapter_module,
-                "await_or_cancelled",
+                "_acquire_thread_turn_lock",
                 side_effect=acquire_then_invalidate,
             ),
         ):
@@ -686,11 +684,11 @@ class TestFullTurnSettingsFreeze:
         thread_starts = _request_params(app, "thread/start")
         assert len(thread_starts) == 2
         turn_params = _request_params(app, "turn/start")[0]
-        assert all("model" not in params for params in thread_starts)
-        assert "model" not in turn_params
+        assert all(params["model"] == "gpt-5.5" for params in thread_starts)
+        assert turn_params["model"] == "gpt-5.5"
         assert all(
-            params["config"]["model_reasoning_effort"] == "ultra"
+            params["config"]["model_reasoning_effort"] == "xhigh"
             for params in thread_starts
         )
-        assert turn_params["effort"] == "ultra"
-        assert cache_reads == [("gpt-5.6-sol",)]
+        assert turn_params["effort"] == "xhigh"
+        assert cache_reads == []

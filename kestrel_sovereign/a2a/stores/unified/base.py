@@ -10,14 +10,11 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.native_store_errors import NativeStoreConflict as NativeStoreConflict
 from kestrel_sovereign.storage.db.interface import DatabaseBackend, TransactionError
 from kestrel_sovereign.storage.db.timestamp import TimestamptzParameter
 
 logger = logging.getLogger(__name__)
-
-
-class NativeStoreConflict(ValueError):
-    """A native domain refusal, distinct from a failed database operation."""
 
 
 class UnifiedStoreBase:

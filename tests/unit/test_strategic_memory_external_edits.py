@@ -15,10 +15,12 @@ write cannot leave a truncated STRATEGY.yaml.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -27,10 +29,20 @@ from kestrel_sdk.tools.result import ToolResultStatus
 
 from kestrel_sovereign.features.strategic_memory import StrategicMemoryFeature
 from kestrel_sovereign.features.strategic_memory import feature as feature_module
+from kestrel_sovereign.features.bootstrap.loader import BootstrapLoader
+from kestrel_sovereign.features.strategic_memory.prompt_index import (
+    DECISION_INDEX_SECTION,
+    decision_index_section,
+)
+from kestrel_sovereign.agent.doctrine_bundle import (
+    DoctrineBundleError,
+    ratifiable_bootstrap_snapshot,
+)
 from kestrel_sovereign.features.strategic_memory.ledger import (
     BLOCKERS_KEY,
     LEDGER_FILENAME,
 )
+from tests.unit.test_decision_index import _FakeGraph
 
 FEATURE_LOGGER = "kestrel_sovereign.features.strategic_memory.feature"
 
@@ -66,6 +78,30 @@ async def _feature(tmp_path: Path, brief=None) -> StrategicMemoryFeature:
 
 def _strategy(tmp_path: Path) -> Path:
     return tmp_path / "STRATEGY.yaml"
+
+
+@pytest.mark.asyncio
+async def test_atomic_write_reports_target_even_if_alias_moves(tmp_path):
+    first = tmp_path / "first.yaml"
+    second = tmp_path / "second.yaml"
+    first.write_text(yaml.dump(_BRIEF))
+    second.write_text(yaml.dump(_BRIEF))
+    alias = _strategy(tmp_path)
+    alias.symlink_to(first)
+    feature = await _feature(tmp_path)
+    original_write = feature_module._replace_atomically
+
+    def write_then_retarget(path, content):
+        written_target = original_write(path, content)
+        alias.unlink()
+        alias.symlink_to(second)
+        return written_target
+
+    with patch.object(feature_module, "_replace_atomically", write_then_retarget):
+        result = await feature.strategy_add_decision(decision="new", rationale="test")
+
+    assert result.status is ToolResultStatus.OK
+    assert feature._strategy_source_target == str(first)
 
 
 def _edit_on_disk(tmp_path: Path, edit) -> None:
@@ -448,21 +484,21 @@ class TestRefusedWritesLeaveTheFileUntouched:
         """
         feature = await _feature(tmp_path, _BRIEF)
         _edit_on_disk(tmp_path, lambda d: d.update({"first": "edit"}))
-        real_read = feature_module._read_strategy_bytes
+        real_read = feature_module._read_strategy_source
         reads = []
 
         def read_with_a_racing_edit(path):
+            result = real_read(path)
             reads.append(path)
-            if len(reads) == 3:  # the write's own check, after the re-read
-                _edit_on_disk(tmp_path, lambda d: d.update({"second": "edit"}))
-            return real_read(path)
+            # The second edit lands after the descriptor-based re-read, before
+            # the write checks that digest against the file now on disk.
+            _edit_on_disk(tmp_path, lambda d: d.update({"second": "edit"}))
+            return result
 
-        with patch.object(
-            feature_module, "_read_strategy_bytes", read_with_a_racing_edit
-        ):
+        with patch.object(feature_module, "_read_strategy_source", read_with_a_racing_edit):
             result = await feature.strategy_add_decision(decision="d", rationale="r")
 
-        assert len(reads) == 3
+        assert len(reads) == 1
         assert result.status is ToolResultStatus.ERROR
         assert result.data["conflict"] is True
         assert "in-memory copy" not in result.error
@@ -493,6 +529,259 @@ class TestRefusedWritesLeaveTheFileUntouched:
 
 
 class TestFailedWritesLeaveTheOriginalIntact:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("disabled", ["StrategicMemoryFeature", "SaveFeature"])
+    async def test_runtime_disabled_index_cannot_be_ratified_as_restart_state(
+        self, tmp_path, disabled,
+    ):
+        feature = await _feature(tmp_path, _BRIEF)
+        save = SimpleNamespace(enabled=True)
+        provider = SimpleNamespace(get_feature=lambda name: (
+            feature if name == "StrategicMemoryFeature" else save
+        ))
+        (feature if disabled == "StrategicMemoryFeature" else save).enabled = False
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+        assert DECISION_INDEX_SECTION not in loader.load()
+        agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
+
+        with pytest.raises(DoctrineBundleError, match="cannot be verified for restart"):
+            await ratifiable_bootstrap_snapshot(agent)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("excluded", ["StrategicMemoryFeature", "SaveFeature"])
+    async def test_persisted_feature_exclusion_allows_omitted_index_ratification(
+        self, tmp_path, excluded,
+    ):
+        feature = await _feature(tmp_path, _BRIEF)
+        save = SimpleNamespace(enabled=True)
+
+        async def restart_policy(*, strict=False):
+            assert strict is True
+            return {"StrategicMemoryFeature", "SaveFeature"} - {excluded}, set()
+
+        provider = SimpleNamespace(
+            get_feature=lambda name: (
+                feature if name == "StrategicMemoryFeature" else save
+            ),
+            _restart_feature_policy=restart_policy,
+        )
+        (feature if excluded == "StrategicMemoryFeature" else save).enabled = False
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+        assert DECISION_INDEX_SECTION not in loader.load()
+        agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
+
+        assert await ratifiable_bootstrap_snapshot(agent) is not None
+
+    @pytest.mark.asyncio
+    async def test_unreadable_restart_feature_policy_refuses_ratification(self, tmp_path):
+        feature = await _feature(tmp_path, _BRIEF)
+
+        async def unreadable_policy(*, strict=False):
+            assert strict is True
+            raise ValueError("enablement read temporarily unavailable")
+
+        provider = SimpleNamespace(
+            get_feature=lambda name: (
+                feature if name == "StrategicMemoryFeature"
+                else SimpleNamespace(enabled=True)
+            ),
+            _restart_feature_policy=unreadable_policy,
+        )
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+        assert DECISION_INDEX_SECTION in loader.load()
+        agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
+
+        with pytest.raises(DoctrineBundleError, match="restart policy cannot be read"):
+            await ratifiable_bootstrap_snapshot(agent)
+
+    @pytest.mark.asyncio
+    async def test_strategy_edit_during_final_durable_reload_refuses_ratification(
+        self, tmp_path, monkeypatch,
+    ):
+        feature = await _feature(tmp_path, _BRIEF)
+        provider = SimpleNamespace(get_feature=lambda name: (
+            feature if name == "StrategicMemoryFeature"
+            else SimpleNamespace(enabled=True)
+        ))
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+        assert DECISION_INDEX_SECTION in loader.load()
+        original_reload = loader.loaded_from_durable_config
+        calls = 0
+
+        async def edit_during_second_reload():
+            nonlocal calls
+            restarted = await original_reload()
+            calls += 1
+            if calls == 2:
+                _edit_on_disk(tmp_path, lambda data: data["decisions"].append({
+                    "date": "2026-07-02", "session": "2",
+                    "decision": "new external decision", "rationale": "manual edit",
+                    "impact": "",
+                }))
+            return restarted
+
+        monkeypatch.setattr(loader, "loaded_from_durable_config", edit_during_second_reload)
+        agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
+
+        with pytest.raises(DoctrineBundleError, match="Rendered bootstrap source or projection is not current"):
+            await ratifiable_bootstrap_snapshot(agent)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("had_decisions_at_boot", [False, True])
+    async def test_external_strategy_edit_refuses_cached_decision_index_ratification(
+        self, tmp_path, had_decisions_at_boot,
+    ):
+        brief = _BRIEF if had_decisions_at_boot else dict(_BRIEF, decisions=[])
+        feature = await _feature(tmp_path, brief)
+        feature._decision_projection = {"failed": 0}
+        provider = SimpleNamespace(get_feature=lambda name: (
+            feature if name == "StrategicMemoryFeature"
+            else SimpleNamespace(enabled=True)
+        ))
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+        assert (DECISION_INDEX_SECTION in loader.load()) is had_decisions_at_boot
+        assert feature.decision_index_source_matches_loaded() is True
+        _edit_on_disk(tmp_path, lambda data: data["decisions"].append({
+            "date": "2026-07-02", "session": "2", "decision": "new external decision",
+            "rationale": "manual edit", "impact": "",
+        }))
+        assert feature.decision_index_source_matches_loaded() is False
+        agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
+
+        with pytest.raises(DoctrineBundleError, match="Rendered bootstrap source or projection is not current"):
+            await ratifiable_bootstrap_snapshot(agent)
+
+    @pytest.mark.asyncio
+    async def test_incomplete_decision_projection_refuses_ratification(self, tmp_path):
+        feature = await _feature(tmp_path, _BRIEF)
+        feature._decision_projection = {"failed": 1}
+        provider = SimpleNamespace(get_feature=lambda name: (
+            feature if name == "StrategicMemoryFeature"
+            else SimpleNamespace(enabled=True)
+        ))
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+        assert "Caveat:" in loader.load()[DECISION_INDEX_SECTION]
+        agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
+
+        with pytest.raises(DoctrineBundleError, match="Rendered bootstrap source or projection is not current"):
+            await ratifiable_bootstrap_snapshot(agent)
+
+    @pytest.mark.asyncio
+    async def test_cancelled_projection_cannot_certify_new_strategy_version(self, tmp_path):
+        feature = await _feature(tmp_path, _BRIEF)
+        feature.agent.storage = SimpleNamespace(graph=_FakeGraph())
+        await feature._reindex_decisions()
+        previous_digest = feature._decision_projection_digest
+        with patch.object(
+            feature_module, "project_decisions", side_effect=asyncio.CancelledError()
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await feature.strategy_add_decision("new decision", "test")
+        assert feature._disk_digest != previous_digest
+        assert feature._decision_projection_digest == previous_digest
+        provider = SimpleNamespace(get_feature=lambda name: (
+            feature if name == "StrategicMemoryFeature"
+            else SimpleNamespace(enabled=True)
+        ))
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+        assert "source version not projected" in loader.load()[DECISION_INDEX_SECTION]
+        agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
+
+        with pytest.raises(DoctrineBundleError, match="Rendered bootstrap source or projection is not current"):
+            await ratifiable_bootstrap_snapshot(agent)
+
+    @pytest.mark.asyncio
+    async def test_empty_decision_list_with_failed_cleanup_refuses_ratification(self, tmp_path):
+        feature = await _feature(tmp_path, dict(_BRIEF, decisions=[]))
+        graph = _FakeGraph()
+
+        async def cannot_list(_node_type):
+            raise OSError("graph listing unavailable")
+
+        graph.get_nodes_by_type = cannot_list
+        feature.agent.storage = SimpleNamespace(graph=graph)
+        report = await feature._reindex_decisions()
+        assert report["failed"] == 1
+        assert feature._decision_projection_digest == feature._disk_digest
+        provider = SimpleNamespace(get_feature=lambda name: (
+            feature if name == "StrategicMemoryFeature"
+            else SimpleNamespace(enabled=True)
+        ))
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+        assert DECISION_INDEX_SECTION not in loader.load()
+        agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
+
+        with pytest.raises(DoctrineBundleError, match="Rendered bootstrap source or projection is not current"):
+            await ratifiable_bootstrap_snapshot(agent)
+
+    @pytest.mark.asyncio
+    async def test_aborted_empty_decision_projection_refuses_ratification(self, tmp_path):
+        feature = await _feature(tmp_path, dict(_BRIEF, decisions=[]))
+        with patch.object(feature_module, "project_decisions", side_effect=ValueError("bad graph node")):
+            report = await feature._reindex_decisions()
+        assert report["failed"] == 1
+        provider = SimpleNamespace(get_feature=lambda name: (
+            feature if name == "StrategicMemoryFeature"
+            else SimpleNamespace(enabled=True)
+        ))
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+        agent = SimpleNamespace(context_builder=SimpleNamespace(_bootstrap_loader=loader))
+        with pytest.raises(DoctrineBundleError, match="Rendered bootstrap source or projection is not current"):
+            await ratifiable_bootstrap_snapshot(agent)
+
+    @pytest.mark.asyncio
+    async def test_unsaved_decision_index_is_ineligible_for_ratification(self, tmp_path):
+        feature = await _feature(tmp_path, _BRIEF)
+        with patch.object(os, "replace", side_effect=OSError("device busy")):
+            result = await feature.strategy_add_decision(
+                decision="unsaved", rationale="test",
+            )
+        assert result.status is ToolResultStatus.PARTIAL
+        assert feature._strategy_unsaved_changes is True
+        provider = SimpleNamespace(get_feature=lambda name: (
+            feature if name == "StrategicMemoryFeature"
+            else SimpleNamespace(enabled=True)
+        ))
+        loader = BootstrapLoader(
+            agent_data_path=str(tmp_path), file_order=[DECISION_INDEX_SECTION],
+            rendered_sections=[decision_index_section(provider)],
+        )
+
+        assert "unsaved" in loader.load()[DECISION_INDEX_SECTION]
+        assert loader.render_failures == {DECISION_INDEX_SECTION}
+
+        feature._reread_strategy()
+        assert feature._strategy_unsaved_changes is False
+        assert "unsaved" not in loader.reload()[DECISION_INDEX_SECTION]
+        assert loader.render_failures == set()
+
     @pytest.mark.asyncio
     async def test_a_write_that_fails_part_way_leaves_the_original(self, tmp_path):
         feature = await _feature(tmp_path, _BRIEF)

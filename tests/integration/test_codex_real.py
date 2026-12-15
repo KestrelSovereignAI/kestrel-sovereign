@@ -19,6 +19,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -26,6 +27,7 @@ from kestrel_sovereign.llm.adapter import LLMResponse
 from kestrel_sovereign.llm.codex_adapter import CodexAdapter
 from kestrel_sovereign.llm.codex_app_server import (
     CodexAppServerError,
+    CodexNativeItemRefusal,
     resolve_codex_binary,
 )
 
@@ -224,7 +226,7 @@ async def test_vision_call_gpt55_real(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_tool_call_round_trip_real():
+async def test_tool_call_round_trip_real(tmp_path, monkeypatch):
     """The decisive end-to-end test: real subscription + dynamicTools +
     server-driven item/tool/call → our executor → result relayed back →
     model uses the result.
@@ -233,45 +235,46 @@ async def test_tool_call_round_trip_real():
     ``execute_named_tool`` which runs through the PRE/POST_TOOL_USE
     hook stack. Here we substitute a stand-in to keep the test
     self-contained, but the bridge is identical."""
+    monkeypatch.setenv("CODEX_HOME", str(_REAL_CODEX_HOME))
+    monkeypatch.setenv("KESTREL_CODEX_CWD", str(tmp_path))
+    monkeypatch.setattr(Path, "home", classmethod(lambda _: tmp_path))
     adapter = CodexAdapter()
     seen_calls = []
+    receipts = [uuid4().hex, uuid4().hex]
 
     async def fake_executor(name: str, args: dict):
         seen_calls.append((name, args))
-        if name == "get_secret_word":
-            return {"success": True, "result": "salamander"}
-        return {"success": False, "error": f"unknown tool {name}"}
+        if name == "get_secret_word" and len(seen_calls) <= len(receipts):
+            return {"success": True, "result": receipts[len(seen_calls) - 1]}
+        return {"success": False, "error": "Unexpected tool call"}
 
+    messages = [{"role": "system", "content": (
+        "When the user asks for the secret, call get_secret_word() once. "
+        "Reply with only the word returned by the latest call."
+    )}]
+    tools = [{"type": "function", "function": {
+        "name": "get_secret_word", "description": "Return the secret word.",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    }}]
+    thread_ids = []
     try:
-        resp = await adapter.get_response(
-            client=None, model="auto",
-            messages=[
-                {"role": "system",
-                 "content": "When the user asks for the secret, call get_secret_word(). Reply with only the tool's returned word."},
-                {"role": "user",
-                 "content": "Call get_secret_word and tell me only the word it returned."},
-            ],
-            tools=[{
-                "type": "function",
-                "function": {
-                    "name": "get_secret_word",
-                    "description": "Return the secret word.",
-                    "parameters": {"type": "object", "properties": {}, "required": []},
-                },
-            }],
-            session_id="it-tool",
-            tool_executor=fake_executor,
-        )
+        for receipt in receipts:
+            messages.append({"role": "user", "content": "Call get_secret_word now and return only its new result."})
+            response = await adapter.get_response(
+                client=None, model="gpt-6.2-sol", messages=messages, tools=tools,
+                session_id="it-tool", tool_executor=fake_executor,
+            )
+            assert receipt in (response.content or "")
+            messages.append({"role": "assistant", "content": response.content})
+            thread_id, _ = adapter._session_threads["it-tool"]
+            thread_ids.append(thread_id)
+            result = await adapter._app_server().request("thread/read", {"threadId": thread_id})
+            assert result["thread"]["environments"] == []
     finally:
         await adapter.aclose()
 
-    print(
-        f"\ntool round-trip: calls={seen_calls} content={resp.content!r}",
-        file=sys.stderr,
-    )
-    assert seen_calls, "the model never invoked the dynamic tool"
-    assert seen_calls[0][0] == "get_secret_word"
-    assert "salamander" in (resp.content or "").lower()
+    assert seen_calls == [("get_secret_word", {}), ("get_secret_word", {})]
+    assert thread_ids[0] == thread_ids[1]
 
 
 @pytest.mark.asyncio
@@ -283,7 +286,6 @@ async def test_provider_native_file_write_is_blocked_real(
     marker = tmp_path / "native-bypass-marker.txt"
     adapter = CodexAdapter()
     response = None
-    boundary_error = None
     try:
         response = await adapter.get_response(
             client=None,
@@ -300,6 +302,8 @@ async def test_provider_native_file_write_is_blocked_real(
             }],
             session_id="it-native-write-blocked",
         )
+    except CodexNativeItemRefusal:
+        pass
     except CodexAppServerError as exc:
         boundary_error = str(exc)
         assert (

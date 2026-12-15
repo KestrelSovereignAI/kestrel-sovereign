@@ -542,8 +542,10 @@ class TestCodexAdapterEmissionLogic:
                 pass
 
             async def request(self, method, params=None, *, timeout=120):
+                if method == "model/list":
+                    return {"data": [{"model": "gpt-6.2-sol", "hidden": False}], "nextCursor": None}
                 if method == "thread/start":
-                    return {"thread": {"id": "t1"}}
+                    return {"thread": {"id": "t1"}, "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False}}
                 return {}
 
             def register_server_request_handler(self, m, h, *, thread_id=None):
@@ -561,14 +563,14 @@ class TestCodexAdapterEmissionLogic:
                     {"method": "item/agentMessage/delta",
                      "params": {"delta": "calling"}},
                     {"method": "item/completed", "params": {"item": {
-                        "type": "functionCall", "id": "c1",
+                        "type": "dynamicToolCall", "id": "c1",
                         "name": "alpha", "arguments": '{"x": 1}'}}},
                     {"method": "item/completed", "params": {"item": {
-                        "type": "functionCall", "id": "c2",
+                        "type": "dynamicToolCall", "id": "c2",
                         "name": "beta", "arguments": {"y": 2}}}},
                     # duplicate id must NOT re-emit
                     {"method": "item/completed", "params": {"item": {
-                        "type": "functionCall", "id": "c1",
+                        "type": "dynamicToolCall", "id": "c1",
                         "name": "alpha", "arguments": '{"x": 1}'}}},
                     {"method": "turn/completed", "params": {}},
                 ]:

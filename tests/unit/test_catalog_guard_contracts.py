@@ -13,12 +13,12 @@ a silent skip (no HTTP call made) rather than an error.
 """
 
 from unittest.mock import patch
-from types import SimpleNamespace
 
 import pytest
 
 from kestrel_sovereign.llm.model_cache import SharedModelCache
 from kestrel_sovereign.llm.model_metadata import ModelInfo, ModelCategory
+from tests.utils.process_local_llm_service import process_local_service
 
 
 def _model(id_: str, vendor: str) -> ModelInfo:
@@ -31,29 +31,9 @@ def _model(id_: str, vendor: str) -> ModelInfo:
     )
 
 
-def _guard_subject(LLMService):
-    """Build the guard's subject with every attribute it actually reads.
-
-    There were two places constructing this double, and only one was updated
-    when the guard's dependencies changed — so the fixture tests passed while
-    the inline one raised AttributeError. One builder, so the next dependency
-    cannot be added to only half of them.
-    """
-    svc = SimpleNamespace()
-    svc._model_available_for_route = (
-        LLMService._model_available_for_route.__get__(svc)
-    )
-    return svc
-
-
 @pytest.fixture
 def svc_with_catalog():
-    """Build a minimal service-like object with the guard helper wired up."""
-    from kestrel_sovereign.llm.service import LLMService
-
-    # Populate the shared cache with a controlled catalog so the guard has
-    # something to validate against. We don't need a full LLMService — the
-    # helper only reads `provider.vendor`, `provider.model`, and the cache.
+    """Build a process-local service with a controlled vendor catalog."""
     cache_contents = [
         _model("gpt-5", "openai"),
         _model("gpt-5-mini", "openai"),
@@ -68,7 +48,7 @@ def svc_with_catalog():
         "kestrel_sovereign.llm.model_cache.get_shared_model_cache",
         return_value=fake_cache,
     ):
-        yield _guard_subject(LLMService)
+        yield process_local_service([])
 
 
 def test_guard_accepts_model_in_vendor_catalog(svc_with_catalog):
@@ -117,14 +97,12 @@ def test_guard_accepts_routes_own_configured_model(svc_with_catalog):
 def test_guard_permits_when_cache_empty():
     """Cold-start: if discovery hasn't populated the cache yet, permit the
     call. The guard only blocks *known* mismatches, not unknown state."""
-    from kestrel_sovereign.llm.service import LLMService
-
     empty_cache = SharedModelCache()
     with patch(
         "kestrel_sovereign.llm.model_cache.get_shared_model_cache",
         return_value=empty_cache,
     ):
-        svc = _guard_subject(LLMService)
+        svc = process_local_service([])
         route = {"vendor": "openai", "route": "api", "model": "auto"}
         assert svc._model_available_for_route(route, "gpt-5-mini") is True
 

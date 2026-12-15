@@ -31,8 +31,9 @@ from kestrel_sovereign.signals.sources.a2a_task_submitted import (
 )
 from kestrel_sovereign.tool_effect_store import ToolEffectReadmissionRefused
 from kestrel_sovereign.tools.effect_journal import (
-    current_tool_effect_turn, execute_tool_effect, logical_operation_key,
+    current_tool_effect_turn, logical_operation_key,
 )
+from tests.unit.test_tool_effect_execution import execute_tool_effect
 from tests.unit.test_a2a_native_task_manager import request
 from tests.unit.test_durable_signal_delivery import _channel_signal
 from tests.unit.test_tool_effect_invocation import governed

@@ -95,6 +95,7 @@ class ApprovalRequest:
     native_action: NativeActionContext | None = None
     invocation_id: str | None = None
     once_only: bool = False
+    sovereign_once: bool = False
     decision_deadline: float | None = None
     audit_evidence: ApprovalAuditEvidence | None = field(default=None, repr=False)
 
@@ -159,6 +160,7 @@ class DenialClassification:
 # returned with approved=False) is treated as a genuine user denial.
 _NON_USER_DENIAL_SCOPES: Dict[str, tuple] = {
     "denied": ("policy_denied", "blocked by an operator/auto policy"),
+    "policy_unavailable": ("policy_unavailable", "the permission policy could not be checked"),
     "no_approver": (
         "no_approver",
         "no interactive approver is available (headless/test instance)",
@@ -293,6 +295,7 @@ class ApprovalQueue:
         audit_action: str = "tool_execution",
         native_action: NativeActionContext | None = None,
         audit_evidence: ApprovalAuditEvidence | None = None,
+        sovereign_once: bool = False,
     ) -> tuple[bool, str]:
         """
         Queue a request and wait for user decision.
@@ -336,6 +339,9 @@ class ApprovalQueue:
         """
         if native_action is not None:
             native_action = snapshot_action_context(native_action)
+        if sovereign_once and timeout is None:
+            raise ValueError("Sovereign approval requires a bounded decision window")
+        if native_action is not None or sovereign_once:
             tool_args = deepcopy(tool_args)
         always_ask = False
         if self._permission_store is not None:
@@ -364,7 +370,7 @@ class ApprovalQueue:
                 # Global auto mode resolves ASK/SESSION to AUTO but leaves an
                 # explicit ALLOW as ALLOW (#3503); both skip the human here,
                 # and the audit row says which grant allowed the call.
-                if self._permission_store.get_global_auto_mode() and level in (
+                if not sovereign_once and self._permission_store.get_global_auto_mode() and level in (
                     PermissionLevel.AUTO,
                     PermissionLevel.ALLOW,
                 ):
@@ -406,13 +412,15 @@ class ApprovalQueue:
                     f"{feature_name}.{tool_name}: {e}",
                     exc_info=True,
                 )
+                if sovereign_once:
+                    return (False, "policy_unavailable")
 
         # Scoped auto-approve allowlist. Runs AFTER the explicit DENY/AUTO
         # fast-path (so an operator DENY still hard-stops) and BEFORE a
         # human is queued. A match means the Sovereign pre-authorised this
         # exact pattern for this agent+repo; we write the full audit row
         # *before* returning so the invocation can never run silently.
-        if native_action is None and self._auto_approve_policy is not None and not always_ask:
+        if not sovereign_once and native_action is None and self._auto_approve_policy is not None and not always_ask:
             try:
                 from .permissions import PermissionLevel
 
@@ -554,7 +562,11 @@ class ApprovalQueue:
 
         from kestrel_sovereign.agent.invocation import current_invocation_id
 
-        deadline = asyncio.get_running_loop().time() + timeout if kite_prepared else None
+        once_only = kite_prepared or sovereign_once
+        deadline = (
+            asyncio.get_running_loop().time() + timeout
+            if once_only and timeout is not None else None
+        )
         request = ApprovalRequest(
             id=str(uuid4()),
             feature_name=feature_name,
@@ -566,7 +578,8 @@ class ApprovalQueue:
             native_action=native_action,
             invocation_id=current_invocation_id(),
             audit_evidence=audit_evidence,
-            once_only=kite_prepared,
+            once_only=once_only,
+            sovereign_once=sovereign_once,
             decision_deadline=deadline,
         )
 
@@ -824,6 +837,8 @@ class ApprovalQueue:
         request_id: str,
         approved: bool,
         scope: str = "once",
+        *,
+        operator_caller=None,
     ) -> DecisionResult:
         """
         Submit a user's decision for a pending request.
@@ -852,14 +867,28 @@ class ApprovalQueue:
         if request.native_action is not None and approved and scope != 'once':
             return DecisionResult(in_memory=False, persisted=False,
                                   error='Native actions accept only once approvals')
+        if request.sovereign_once:
+            from kestrel_sovereign.auth import caller_context_scope
+            from kestrel_sovereign.security.host_authority import HostAuthorityError, require_sovereign_caller
+
+            # Only the interactive approval endpoint supplies its own caller.
+            # Inheriting the chat caller would let the agent approve itself.
+            try:
+                with caller_context_scope(operator_caller):
+                    require_sovereign_caller("This approval")
+            except HostAuthorityError as error:
+                return DecisionResult(in_memory=False, persisted=False, error=str(error))
         if request.once_only and approved and scope != "once":
             return DecisionResult(in_memory=False, persisted=False,
-                                  error="Kite prepared offers accept only once approvals")
+                                  error=("This request accepts only once approvals"
+                                         if request.sovereign_once
+                                         else "Kite prepared offers accept only once approvals"))
         if request.once_only and (
             request.status is not ApprovalStatus.PENDING or request.decision_deadline is None
             or asyncio.get_running_loop().time() >= request.decision_deadline
         ):
-            return DecisionResult(in_memory=False, persisted=False, error="Kite approval expired")
+            return DecisionResult(in_memory=False, persisted=False,
+                                  error="Approval expired" if request.sovereign_once else "Kite approval expired")
 
         # Idempotency / CAS: a request that already has a decision must
         # not accept another one. Without this guard, callers that race

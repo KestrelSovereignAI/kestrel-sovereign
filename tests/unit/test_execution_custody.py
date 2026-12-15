@@ -28,6 +28,31 @@ class Authority:
         raise AssertionError("the pure context tests must not issue database work")
 
 
+async def test_a_live_original_fence_cannot_be_replaced_across_an_await():
+    original, replacement = Authority(), Authority()
+    posted, proceed = asyncio.Event(), asyncio.Event()
+
+    async def recheck():
+        posted.set()
+        await proceed.wait()
+        with pytest.raises(ExecutionAuthorityError, match="lost original fence"):
+            require_execution_work()
+
+    with bind_execution_custody(original) as custody:
+        async with asyncio.TaskGroup() as group:
+            group.create_task(recheck())
+            await posted.wait()
+            try:
+                with pytest.raises(ExecutionAuthorityError, match="cannot be replaced"):
+                    custody.fence = replacement
+                with pytest.raises(ExecutionAuthorityError, match="cannot be removed"):
+                    del custody.fence
+                assert custody.fence is original
+                custody.revoke("lost original fence")
+            finally:
+                proceed.set()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retirement", ["normal", "revoke"])
 async def test_copied_child_cannot_regain_authority_after_scope_ends(retirement):
@@ -899,6 +924,7 @@ async def test_codex_transport_reader_does_not_inherit_first_occurrence(monkeypa
             require_execution_work()
     client._read_loop = reader
     client._drain_stderr = AsyncMock()
+    client._read_codex_features = AsyncMock(return_value={"shell_tool": "stable"})
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=MagicMock()))
     with bind_execution_custody(Authority()):
         await client._spawn()

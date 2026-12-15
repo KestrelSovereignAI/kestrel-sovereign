@@ -74,7 +74,7 @@ async def test_generate_with_messages_lazy_resolves_auto_models():
     }
     svc.providers = [seed_provider]
 
-    async def _fake_discover(use_cache: bool = True):
+    async def _fake_discover(use_cache: bool = True, *, include_scoped_routes: bool = True):
         seed_provider["model"] = "llama3.2:3b"
         return []
 
@@ -119,7 +119,7 @@ async def test_streaming_path_lazy_resolves_auto_models():
     }
     svc.providers = [seed_provider]
 
-    async def _fake_discover(use_cache: bool = True):
+    async def _fake_discover(use_cache: bool = True, *, include_scoped_routes: bool = True):
         seed_provider["model"] = "llama3.2:3b"
         return []
 
@@ -145,6 +145,23 @@ async def test_streaming_path_lazy_resolves_auto_models():
         "route walk sees a concrete model, not 'auto'"
     )
     assert isinstance(resolution, RoutingResolution)
+
+
+@pytest.mark.asyncio
+async def test_plan_auto_does_not_warm_discovery_before_a_healthy_api_turn():
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from kestrel_sovereign.llm.service import LLMService
+
+    svc = LLMService.__new__(LLMService)
+    svc._disabled_routes = {}
+    svc.providers = [
+        {"name": "openai:plan", "model": "auto", "adapter": CodexAdapter()},
+        {"name": "openai:api", "model": "gpt-5-mini"},
+    ]
+    svc.discover_all_models = AsyncMock()
+
+    await svc._ensure_models_discovered()
+    svc.discover_all_models.assert_not_awaited()
 
 
 @pytest.mark.asyncio
