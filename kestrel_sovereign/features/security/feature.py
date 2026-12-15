@@ -9,9 +9,9 @@ import asyncio
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
-from kestrel_sovereign.features.base import Feature, tool
+from kestrel_sovereign.features.base import Feature, is_isolated_proxy_feature, tool
 from kestrel_sovereign.features.enum_coerce import normalize_choice as _normalize_choice
 from kestrel_sovereign.features.security.permissions import (
     SEARCH_TOOL_NAME,
@@ -245,7 +245,7 @@ def default_permission_for_tool(
     """
     return _DEFAULT_PERMISSION_BY_TOOL.get(feature_name, {}).get(tool_name)
 from kestrel_sdk.hooks.base import Hook
-from kestrel_sdk.tools.base import ToolCategory
+from kestrel_sdk.tools.base import AgentTool, ToolCategory
 from kestrel_sdk.tools.result import ToolResult
 
 from kestrel_sovereign.execution_custody import is_execution_control_error
@@ -575,6 +575,7 @@ class SecurityFeature(Feature):
         feature: Feature,
         *,
         is_demo_server: Optional[bool] = None,
+        tools: Optional[Sequence[AgentTool]] = None,
     ) -> None:
         """Register one feature's tool and dispatch permission rows.
 
@@ -588,6 +589,11 @@ class SecurityFeature(Feature):
         # not consume even a currently familiar value unless the *complete*
         # declaration and enforcement vocabularies still agree.
         assert_sdk_permission_level_parity()
+        inventory = feature.get_tools() if tools is None else tools
+        if is_isolated_proxy_feature(feature):
+            await self.permission_store.reconcile_isolated_proxy_permissions(
+                feature_name, {feature.tool_name, *(tool.name for tool in inventory)},
+            )
         if is_demo_server is None:
             is_demo_server = os.environ.get(
                 "KESTREL_DEMO_SERVER", ""
@@ -631,7 +637,7 @@ class SecurityFeature(Feature):
         # rather than replace, Sovereign's static rails. The static map
         # includes destructive approval floors and established ALLOW
         # migrations needed by unattended reconciliation.
-        for tool_obj in feature.get_tools():
+        for tool_obj in inventory:
             static_override = default_permission_for_tool(
                 feature_name, tool_obj.name
             )
@@ -822,7 +828,8 @@ class SecurityFeature(Feature):
         tools_count = 0
         for feature in tree:
             icon = state_icon.get(feature.rollup_state, "?")
-            lines.append(f"  {icon} {feature.feature_name} [{feature.rollup_state}]")
+            read_only = " (legacy, read-only)" if feature.read_only else ""
+            lines.append(f"  {icon} {feature.feature_name} [{feature.rollup_state}]{read_only}")
             tools_struct = []
             for tool_obj in feature.tools:
                 tool_icon = level_icon.get(tool_obj.level.value, "?")
@@ -835,6 +842,7 @@ class SecurityFeature(Feature):
             features_data.append({
                 "feature_name": feature.feature_name,
                 "rollup_state": feature.rollup_state,
+                "read_only": feature.read_only,
                 "tools": tools_struct,
             })
 
@@ -903,7 +911,7 @@ class SecurityFeature(Feature):
         try:
             if tool_name:
                 await self.permission_store.set_permission(
-                    feature_name, tool_name, perm_level
+                    feature_name, tool_name, perm_level, operator_edit=True,
                 )
                 return ToolResult.ok(
                     confirmation=self._format_permission_confirmation(

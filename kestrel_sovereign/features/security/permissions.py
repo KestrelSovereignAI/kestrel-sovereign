@@ -217,6 +217,22 @@ def _decode_unicode_escapes(text):
 
 
 logger = logging.getLogger(__name__)
+_LEGACY_PROXY_PERMISSION_GROUPS = ("ProxyFeature", "proxy_feature")
+
+
+class RetiredPermissionGroupError(ValueError):
+    """Raised when a write targets the retired shared proxy group."""
+
+
+def _is_retired_permission_group(variants: set[str]) -> bool:
+    return not variants.isdisjoint(_LEGACY_PROXY_PERMISSION_GROUPS)
+
+
+def _require_editable_permission_group(variants: set[str]) -> None:
+    if _is_retired_permission_group(variants):
+        raise RetiredPermissionGroupError(
+            "Legacy proxy permissions are read-only. Edit the named feature's permission group."
+        )
 
 
 class UnknownFeatureError(ValueError):
@@ -304,6 +320,10 @@ class FeaturePermissions:
     """
     feature_name: str
     tools: List[ToolPermission]
+
+    @property
+    def read_only(self) -> bool:
+        return _is_retired_permission_group(_name_variants(self.feature_name))
 
     @property
     def rollup_state(self) -> str:
@@ -604,6 +624,17 @@ class PermissionStore:
             """)
 
             await db.execute("""
+                CREATE TABLE IF NOT EXISTS security_proxy_permission_reconciliations (
+                    feature_name TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    legacy_feature_name TEXT NOT NULL,
+                    legacy_level TEXT NOT NULL,
+                    legacy_updated_at TEXT,
+                    PRIMARY KEY (feature_name, tool_name, legacy_feature_name)
+                )
+            """)
+
+            await db.execute("""
                 CREATE TABLE IF NOT EXISTS security_audit_log (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     feature_name TEXT,
@@ -786,6 +817,75 @@ class PermissionStore:
             )
         return upserts
 
+    async def reconcile_isolated_proxy_permissions(
+        self, feature_name: str, tool_names: set[str],
+    ) -> None:
+        """Reconcile restrictions previously stored under the shared proxy name.
+
+        The old rows identify a tool, with no record of its owning feature.
+        Retain them for rollback and operator review. An isolated feature's
+        existing permission may reflect an explicit Console decision, so a
+        legacy grant never raises that level. A hard restriction is applied
+        once per observed revision to each matching owner.
+        """
+        variants = sorted(self.feature_name_variants(feature_name))
+        placeholders = ",".join("?" for _ in variants)
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cursor = await db.execute(
+                "SELECT legacy.tool_name, legacy.level "
+                "FROM security_permissions AS legacy "
+                "LEFT JOIN security_proxy_permission_reconciliations AS applied "
+                "ON applied.feature_name = ? AND applied.tool_name = legacy.tool_name "
+                "AND applied.legacy_feature_name = legacy.feature_name "
+                "AND applied.legacy_level = legacy.level "
+                "AND applied.legacy_updated_at IS legacy.updated_at "
+                "WHERE applied.feature_name IS NULL "
+                "AND legacy.feature_name IN (?, ?) AND legacy.level IN (?, ?)",
+                (feature_name, *_LEGACY_PROXY_PERMISSION_GROUPS,
+                 PermissionLevel.DENY.value, PermissionLevel.ALWAYS_ASK.value),
+            )
+            restrictions: Dict[str, List[PermissionLevel]] = {}
+            for tool, level in await cursor.fetchall():
+                if tool in tool_names:
+                    restrictions.setdefault(tool, []).append(PermissionLevel(level))
+
+            for tool, levels in restrictions.items():
+                legacy_level = _resolve_levels(levels)
+                cursor = await db.execute(
+                    f"SELECT 1 FROM security_permissions WHERE feature_name IN ({placeholders}) "
+                    "AND tool_name = ? AND level = ?",
+                    (*variants, tool, PermissionLevel.DENY.value),
+                )
+                if await cursor.fetchone() is None:
+                    await db.execute(
+                        "INSERT INTO security_permissions "
+                        "(feature_name, tool_name, level, reason) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(feature_name, tool_name) DO UPDATE SET "
+                        "level = excluded.level, reason = excluded.reason, "
+                        "updated_at = CURRENT_TIMESTAMP "
+                        "WHERE security_permissions.level != excluded.level",
+                        (feature_name, tool, legacy_level.value, "Migrated isolated tool permission"),
+                    )
+                await self._record_legacy_proxy_revisions(db, [feature_name], tool)
+            await db.commit()
+
+    async def _record_legacy_proxy_revisions(
+        self, db: aiosqlite.Connection, feature_names: list[str], tool_name: str,
+    ) -> None:
+        """Record the old decisions applied or superseded in this transaction."""
+        await db.executemany(
+            "INSERT INTO security_proxy_permission_reconciliations "
+            "(feature_name, tool_name, legacy_feature_name, legacy_level, legacy_updated_at) "
+            "SELECT ?, tool_name, feature_name, level, updated_at FROM security_permissions "
+            "WHERE tool_name = ? AND feature_name IN (?, ?) AND level IN (?, ?) "
+            "ON CONFLICT(feature_name, tool_name, legacy_feature_name) DO UPDATE SET "
+            "legacy_level = excluded.legacy_level, legacy_updated_at = excluded.legacy_updated_at",
+            [(name, tool_name, *_LEGACY_PROXY_PERMISSION_GROUPS,
+              PermissionLevel.DENY.value, PermissionLevel.ALWAYS_ASK.value)
+             for name in feature_names],
+        )
+
     async def get_permission(
         self,
         feature_name: str,
@@ -918,6 +1018,8 @@ class PermissionStore:
         level: PermissionLevel,
         scope: str = "always",
         reason: Optional[str] = None,
+        *,
+        operator_edit: bool = False,
     ) -> None:
         """
         Set permission for a tool.
@@ -928,7 +1030,11 @@ class PermissionStore:
             level: Permission level to set
             scope: "always" (persistent), "session" (in-memory only), "once" (no storage)
             reason: Optional reason for the permission change
+            operator_edit: Replace the prior policy for all aliases and
+                supersede old shared proxy rules in the same transaction.
         """
+        variants = self.feature_name_variants(feature_name)
+        _require_editable_permission_group(variants)
         key = f"{feature_name}.{tool_name}"
 
         if scope == "session":
@@ -936,6 +1042,7 @@ class PermissionStore:
             logger.info(f"Set session permission: {key} = {level.value}")
 
         elif scope == "always":
+            aliases = sorted(variants) if operator_edit else []
             async with aiosqlite.connect(self.db_path) as db:
                 await db.execute("""
                     INSERT INTO security_permissions
@@ -946,8 +1053,19 @@ class PermissionStore:
                                   reason = excluded.reason,
                                   updated_at = CURRENT_TIMESTAMP
                 """, (feature_name, tool_name, level.value, reason))
+                if aliases:
+                    placeholders = ",".join("?" for _ in aliases)
+                    await db.execute(
+                        f"UPDATE security_permissions SET level = ?, reason = ?, "
+                        f"updated_at = CURRENT_TIMESTAMP WHERE feature_name IN ({placeholders}) "
+                        "AND tool_name = ?",
+                        (level.value, reason, *aliases, tool_name),
+                    )
+                    await self._record_legacy_proxy_revisions(db, aliases, tool_name)
                 await db.commit()
 
+            for name in aliases:
+                self._session_overrides.pop(f"{name}.{tool_name}", None)
             logger.info(f"Set persistent permission: {key} = {level.value}")
 
         # scope == "once" - no storage, just allow this execution
@@ -977,6 +1095,7 @@ class PermissionStore:
         # read path uses, so an alias spelling (``task_feature``) matches the
         # canonical tree group (``TaskFeature``) instead of finding nothing.
         variants = self.feature_name_variants(feature_name)
+        _require_editable_permission_group(variants)
         tree = await self.get_permission_tree()
         feature = next((f for f in tree if f.feature_name in variants), None)
 
@@ -998,7 +1117,8 @@ class PermissionStore:
                 tool.tool_name,
                 level,
                 scope="always",
-                reason=reason
+                reason=reason,
+                operator_edit=True,
             )
 
         logger.info(f"Set feature permission: {canonical_name} = {level.value}")

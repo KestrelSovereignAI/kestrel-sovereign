@@ -547,6 +547,7 @@ export const Security = {
                                 ${this._escapeHtml(tool.name)}
                             </span>
                             <select class="permission-select"
+                                    ${feature.read_only ? 'disabled' : ''}
                                     onchange="Security.setToolPermission('${this._escapeHtml(feature.name)}', '${this._escapeHtml(tool.name)}', this.value)"
                                     style="
                                         padding: 0.25rem 0.5rem;
@@ -562,6 +563,7 @@ export const Security = {
                                 <option value="always_ask" ${tool.level === 'always_ask' ? 'selected' : ''}>${kicon('question')} Always Ask</option>
                                 <option value="ask" ${tool.level === 'ask' ? 'selected' : ''}>${kicon('empty-box')} Ask</option>
                                 <option value="deny" ${tool.level === 'deny' ? 'selected' : ''}>${kicon('x-box')} Deny</option>
+                                ${tool.level === 'session' ? '<option value="session" selected>Session</option>' : ''}
                             </select>
                         </div>
                     `).join('')}
@@ -571,6 +573,9 @@ export const Security = {
     },
 
     renderRollupControl(feature) {
+        if (feature.read_only) {
+            return '<span title="Edit the permission under the named feature">Legacy record · Read only</span>';
+        }
         const state = feature.rollup_state;
         const icons = {
             'allow_all': kicon('check-box'),

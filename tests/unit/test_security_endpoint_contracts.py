@@ -1,5 +1,6 @@
 """Focused contract tests for security endpoints."""
 
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi.testclient import TestClient
 
 from kestrel_sovereign.features.security.approval_queue import ApprovalRequest, DecisionResult
+from kestrel_sovereign.features.security.permissions import PermissionLevel, PermissionStore
 
 
 def _prepare_app(agent):
@@ -45,6 +47,7 @@ def _make_security_feature():
             SimpleNamespace(
                 feature_name="files",
                 rollup_state="mixed",
+                read_only=False,
                 tools=[
                     SimpleNamespace(tool_name="read", level=SimpleNamespace(value="allow")),
                     SimpleNamespace(tool_name="write", level=SimpleNamespace(value="ask")),
@@ -111,6 +114,52 @@ def test_security_tree_pending_and_audit_endpoints_serialize_expected_shapes():
         assert audit_response.json()["logs"][0]["id"] == 27
         assert audit_response.json()["logs"][0]["decision"] == "approved"
         security_feature.permission_store.get_audit_log.assert_awaited_once_with(25)
+    finally:
+        _restore_app(app, original)
+
+
+def test_retired_proxy_permissions_are_read_only_over_http(tmp_path):
+    store = PermissionStore(str(tmp_path / "permissions.db"))
+
+    async def seed_permissions():
+        await store.initialize()
+        await store.register_tool("ProxyFeature", "record", PermissionLevel.DENY)
+        await store.register_tool("ProbeFeature", "record", PermissionLevel.ASK)
+        await store.register_tool("probe_feature", "record", PermissionLevel.ALLOW)
+
+    asyncio.run(seed_permissions())
+    security = SimpleNamespace(permission_store=store)
+    agent = SimpleNamespace(features={"SecurityFeature": security})
+    app, original = _prepare_app(agent)
+    try:
+        with patch.dict("os.environ", {"KESTREL_API_KEY": "test-key"}):
+            with TestClient(app) as client:
+                tree = client.get("/api/security/permissions/tree", headers=_api_headers())
+                assert tree.status_code == 200
+                groups = {row["name"]: row for row in tree.json()["tree"]}
+                assert groups["ProxyFeature"]["read_only"] is True
+                assert groups["ProbeFeature"]["read_only"] is False
+                for path, target in (
+                    ("/api/security/permissions", {"feature": "ProxyFeature", "tool": "record"}),
+                    ("/api/security/permissions", {"feature": "Proxy_Feature", "tool": "record"}),
+                    ("/api/security/permissions", {"feature": "proxyFeature", "tool": "record"}),
+                    ("/api/security/permissions", {"feature": "proxy_feature"}),
+                    ("/api/security/permissions/feature", {"feature": "Proxy_Feature"}),
+                ):
+                    refused = client.post(
+                        path, headers=_api_headers(), json={**target, "level": "auto"},
+                    )
+                    assert refused.status_code == 409
+                    assert "named feature" in refused.json()["detail"]
+                applied = client.post(
+                    "/api/security/permissions", headers=_api_headers(),
+                    json={"feature": "ProbeFeature", "tool": "record", "level": "ask"},
+                )
+                assert applied.status_code == 200
+        assert asyncio.run(store.get_permission("ProxyFeature", "record")) is PermissionLevel.DENY
+        assert asyncio.run(store.get_permission("ProbeFeature", "record")) is PermissionLevel.ASK
+        asyncio.run(store.reconcile_isolated_proxy_permissions("ProbeFeature", {"record"}))
+        assert asyncio.run(store.get_permission("probe_feature", "record")) is PermissionLevel.ASK
     finally:
         _restore_app(app, original)
 

@@ -11,6 +11,7 @@ before #1427 normalized it). Honor whichever the operator actually granted.
 from __future__ import annotations
 
 import pytest
+import aiosqlite
 
 from kestrel_sovereign.features.security.permissions import (
     PermissionLevel,
@@ -75,6 +76,98 @@ async def test_get_permission_finds_pascalcase_when_queried_pascal(tmp_path):
         await store.get_permission("TaskFeature", "respond_to_a2a_task")
         == PermissionLevel.ALLOW
     )
+
+
+@pytest.mark.asyncio
+async def test_isolated_permission_reconciliation_preserves_restrictions_and_source(tmp_path):
+    store = PermissionStore(str(tmp_path / "perms.db"))
+    await store.initialize()
+    await store.register_tool("ProxyFeature", "record", PermissionLevel.AUTO)
+    await store.register_tool("proxy_feature", "read", PermissionLevel.DENY)
+    await store.set_permission("ProbeFeature", "read", PermissionLevel.ALLOW)
+    await store.register_tool("ProxyFeature", "confirm", PermissionLevel.AUTO)
+    await store.set_permission("ProbeFeature", "confirm", PermissionLevel.ASK)
+    tools = {"record", "read", "confirm"}
+    await store.reconcile_isolated_proxy_permissions("ProbeFeature", tools)
+
+    assert await store.get_permission("ProbeFeature", "record") is PermissionLevel.ASK
+    assert await store.get_permission("ProbeFeature", "read") is PermissionLevel.DENY
+    assert await store.get_permission("ProbeFeature", "confirm") is PermissionLevel.ASK
+    assert await store.get_permission("ProxyFeature", "record") is PermissionLevel.AUTO
+    assert await store.get_permission("ProxyFeature", "read") is PermissionLevel.DENY
+
+    # A new Console choice must not be overwritten by a replay of an old row.
+    await store.set_permission("ProbeFeature", "read", PermissionLevel.ASK)
+    await store.reconcile_isolated_proxy_permissions("ProbeFeature", tools)
+    assert await store.get_permission("ProbeFeature", "read") is PermissionLevel.ASK
+
+
+@pytest.mark.asyncio
+async def test_relaxing_a_legacy_alias_does_not_replay_other_alias_restrictions(tmp_path):
+    store = PermissionStore(str(tmp_path / "perms.db"))
+    await store.initialize()
+    await store.register_tool("ProxyFeature", "read", PermissionLevel.DENY)
+    await store.register_tool("proxy_feature", "read", PermissionLevel.ALWAYS_ASK)
+    async with aiosqlite.connect(store.db_path) as db:
+        await db.execute(
+            "UPDATE security_permissions SET updated_at = NULL WHERE feature_name = ? AND tool_name = ?",
+            ("proxy_feature", "read"),
+        )
+        await db.commit()
+    await store.reconcile_isolated_proxy_permissions("ProbeFeature", {"read"})
+    assert await store.get_permission("ProbeFeature", "read") is PermissionLevel.DENY
+    await store.set_permission("ProbeFeature", "read", PermissionLevel.AUTO)
+
+    # Simulate an older executable relaxing just one alias during a rollback.
+    async with aiosqlite.connect(store.db_path) as db:
+        await db.execute(
+            "UPDATE security_permissions SET level = ? WHERE feature_name = ? AND tool_name = ?",
+            (PermissionLevel.ASK.value, "ProxyFeature", "read"),
+        )
+        await db.commit()
+    await store.reconcile_isolated_proxy_permissions("ProbeFeature", {"read"})
+    assert await store.get_permission("ProbeFeature", "read") is PermissionLevel.AUTO
+
+    async with aiosqlite.connect(store.db_path) as db:
+        await db.execute(
+            "UPDATE security_permissions SET level = ? WHERE feature_name = ? AND tool_name = ?",
+            (PermissionLevel.DENY.value, "proxy_feature", "read"),
+        )
+        await db.commit()
+    await store.reconcile_isolated_proxy_permissions("ProbeFeature", {"read"})
+    assert await store.get_permission("ProbeFeature", "read") is PermissionLevel.DENY
+
+
+@pytest.mark.asyncio
+async def test_isolated_permission_reconciliation_refuses_ambiguous_grant(tmp_path):
+    store = PermissionStore(str(tmp_path / "perms.db"))
+    await store.initialize()
+    await store.register_tool("ProxyFeature", "record", PermissionLevel.AUTO)
+    # The former owner need not be loaded this boot.
+    await store.set_permission("EarlierFeature", "record", PermissionLevel.ASK)
+    await store.register_tool("ProxyFeature", "read", PermissionLevel.DENY)
+    await store.reconcile_isolated_proxy_permissions("ProbeFeature", {"record", "read"})
+    await store.reconcile_isolated_proxy_permissions("OtherFeature", {"read"})
+
+    assert await store.get_permission("ProbeFeature", "record") is PermissionLevel.ASK
+    assert await store.get_permission("EarlierFeature", "record") is PermissionLevel.ASK
+    assert await store.get_permission("ProxyFeature", "record") is PermissionLevel.AUTO
+    assert await store.get_permission("ProbeFeature", "read") is PermissionLevel.DENY
+    assert await store.get_permission("OtherFeature", "read") is PermissionLevel.DENY
+
+
+@pytest.mark.asyncio
+async def test_explicit_bulk_permission_clears_stale_session_and_alias_grants(tmp_path):
+    store = PermissionStore(str(tmp_path / "perms.db"))
+    await store.initialize()
+    await store.set_permission("ProbeFeature", "read", PermissionLevel.AUTO)
+    await store.set_permission("probe_feature", "read", PermissionLevel.ALLOW)
+    await store.set_permission("ProbeFeature", "read", PermissionLevel.ALLOW, scope="session")
+
+    await store.set_feature_permission("ProbeFeature", PermissionLevel.ASK)
+
+    assert await store.get_permission("ProbeFeature", "read") is PermissionLevel.ASK
+    assert await store.get_permission("probe_feature", "read") is PermissionLevel.ASK
 
 
 @pytest.mark.asyncio

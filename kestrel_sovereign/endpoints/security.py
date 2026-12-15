@@ -12,6 +12,7 @@ from typing import Optional, List, Dict, Any
 
 from kestrel_sovereign.rate_limit import limiter
 from kestrel_sovereign.endpoints.agent_helpers import caller_is_sovereign, get_agent, get_caller
+from kestrel_sovereign.features.security.permissions import RetiredPermissionGroupError, UnknownFeatureError
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +66,7 @@ class FeaturePermissionResponse(BaseModel):
     name: str
     rollup_state: str
     tools: List[ToolPermissionResponse]
+    read_only: bool = False
 
 
 class PermissionTreeResponse(BaseModel):
@@ -210,6 +212,7 @@ async def get_permission_tree(request: Request):
             FeaturePermissionResponse(
                 name=f.feature_name,
                 rollup_state=f.rollup_state,
+                read_only=f.read_only,
                 tools=[
                     ToolPermissionResponse(
                         name=t.tool_name,
@@ -251,20 +254,21 @@ async def set_tool_permission(request: Request, data: SetPermissionRequest):
         from kestrel_sovereign.security.demo_isolation import enforce_destructive_op
         await enforce_destructive_op(request)
 
-    if data.tool:
-        await security.permission_store.set_permission(
-            data.feature, data.tool, level
-        )
-        response = {"success": True, "message": f"Set {data.feature}.{data.tool} to {data.level}"}
-    else:
-        from kestrel_sovereign.features.security.permissions import UnknownFeatureError
-        try:
+    try:
+        if data.tool:
+            await security.permission_store.set_permission(
+                data.feature, data.tool, level, operator_edit=True,
+            )
+            response = {"success": True, "message": f"Set {data.feature}.{data.tool} to {data.level}"}
+        else:
             await security.permission_store.set_feature_permission(
                 data.feature, level
             )
-        except UnknownFeatureError as exc:
-            raise HTTPException(status_code=404, detail=str(exc))
-        response = {"success": True, "message": f"Set all tools in {data.feature} to {data.level}"}
+            response = {"success": True, "message": f"Set all tools in {data.feature} to {data.level}"}
+    except UnknownFeatureError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RetiredPermissionGroupError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if level == PermissionLevel.AUTO:
         response["warning"] = (
             "Auto mode skips human approval when earlier constitutional, honesty, "
@@ -298,11 +302,12 @@ async def set_feature_permission(request: Request, data: SetFeaturePermissionReq
         from kestrel_sovereign.security.demo_isolation import enforce_destructive_op
         await enforce_destructive_op(request)
 
-    from kestrel_sovereign.features.security.permissions import UnknownFeatureError
     try:
         await security.permission_store.set_feature_permission(data.feature, level)
     except UnknownFeatureError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RetiredPermissionGroupError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     response = {"success": True, "message": f"Set all tools in {data.feature} to {data.level}"}
     if level == PermissionLevel.AUTO:
         response["warning"] = (

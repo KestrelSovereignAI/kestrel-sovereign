@@ -49,7 +49,7 @@ from kestrel_sovereign.features import (
     discover_features,
     verify_mandatory_feature_set,
 )
-from kestrel_sovereign.features.base import Feature
+from kestrel_sovereign.features.base import Feature, is_isolated_proxy_feature
 from kestrel_sovereign.features.config_validation import validate_feature_config
 from kestrel_sovereign.features.privacy import PrivacyAgent
 from kestrel_sovereign.kestrel_config.constants import SHUTDOWN_TIMEOUT
@@ -7266,7 +7266,6 @@ class KestrelAgent(
             isolated_runtime = sys.modules.get(
                 "kestrel_sovereign.features.isolated_runtime"
             )
-            proxy_type = getattr(isolated_runtime, "ProxyFeature", None)
             configuration_error = getattr(
                 isolated_runtime,
                 "IsolatedRuntimeConfigurationError",
@@ -7277,10 +7276,7 @@ class KestrelAgent(
                 "IsolatedRuntimePreparationError",
                 None,
             )
-            is_isolated_feature = isinstance(proxy_type, type) and isinstance(
-                feature, proxy_type
-            )
-            if not is_isolated_feature:
+            if not is_isolated_proxy_feature(feature):
                 raise
             if isinstance(configuration_error, type) and isinstance(
                 exc, configuration_error
@@ -7491,7 +7487,9 @@ class KestrelAgent(
                 f"'{feature.name}'"
             )
 
-    async def _register_runtime_feature_permissions(self, feature: "Feature") -> None:
+    async def _register_runtime_feature_permissions(
+        self, feature: "Feature", *, tools: Optional[List[Any]] = None,
+    ) -> None:
         """Apply one runtime-enabled feature's permissions before exposure.
 
         Boot uses ``SecurityFeature.post_all_features_loaded`` once discovery
@@ -7510,7 +7508,10 @@ class KestrelAgent(
             or not bool(getattr(security, "enabled", True))
         ):
             return
-        await security.register_feature_tools(feature.name, feature)
+        if tools is None:
+            await security.register_feature_tools(feature.name, feature)
+        else:
+            await security.register_feature_tools(feature.name, feature, tools=tools)
 
     def _wire_feature_a2a(self, feature: "Feature") -> None:
         """Register a feature's native skills with the host task manager.

@@ -1274,6 +1274,7 @@ class SchedulerFeature(Feature):
         """Admit the original scheduled intent before hooks or tool effects."""
         from kestrel_sdk.resources import ResourceConflict
         from kestrel_sovereign.agent.tool_allowlist import registry_generation
+        from kestrel_sovereign.features.base import feature_hook_name
         from kestrel_sovereign.tools.effect_invocation import run_scheduled_tool_operation
 
         from kestrel_sovereign.agent.tool_registry import _capture_tool_feature_registration
@@ -1295,16 +1296,20 @@ class SchedulerFeature(Feature):
                 raise ResourceConflict('Scheduled tool registration changed before execution')
 
         validate_registration()
+        # Keep the original journal owner for previously admitted occurrences.
+        # The policy identity is the feature the operator sees in the Console.
+        permission_owner = feature_hook_name(feature)
         return await run_scheduled_tool_operation(host,
             feature_name=feature_name, tool_name=agent_tool.name, arguments=args,
             operation=lambda owned: self._run_tool_hook_gated_body(feature_name, agent_tool, owned,
-                host=host, selected_generation=selected_generation,
+                permission_owner=permission_owner, host=host, selected_generation=selected_generation,
                 validate_registration=validate_registration, complete=complete))
 
     @host_approval_scope()
     async def _run_tool_hook_gated_body(
         self, feature_name: str, agent_tool: Any, args: dict, *,
-        host: Any, selected_generation: int, validate_registration: Callable[[], None],
+        permission_owner: str, host: Any, selected_generation: int,
+        validate_registration: Callable[[], None],
         complete: Callable[[Any], Any] | None,
     ) -> Any:
         """Run a feature tool on a scheduler tick through the SAME
@@ -1353,7 +1358,7 @@ class SchedulerFeature(Feature):
                         hook_event_name=HookEvent.POST_TOOL_USE.value,
                         tool_name=agent_tool.name,
                         tool_input=approved,
-                        feature_name=feature_name,
+                        feature_name=permission_owner,
                         tool_response=(
                             result if isinstance(result, dict) else {"result": str(result)}
                         ),
@@ -1398,7 +1403,7 @@ class SchedulerFeature(Feature):
                 hook_event_name=HookEvent.PRE_TOOL_USE.value,
                 tool_name=agent_tool.name,
                 tool_input=args,
-                feature_name=feature_name,
+                feature_name=permission_owner,
             )
             pre_output = await hooks_manager.execute_hooks(
                 HookEvent.PRE_TOOL_USE, pre_input,

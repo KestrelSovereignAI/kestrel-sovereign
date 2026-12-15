@@ -9067,6 +9067,8 @@ class ProxyFeature(Feature):
         # the terminal lifecycle boundary to the caller.
         try:
             self._assert_child_start_allowed()
+            await self._register_replacement_permissions(tools)
+            self._assert_child_start_allowed()
         except BaseException as error:
             try:
                 await self._retire_detached_client(client)
@@ -9140,11 +9142,21 @@ class ProxyFeature(Feature):
             raise RuntimeError("isolated feature client is unavailable after live config apply")
         advertised_tools = await _maybe_await(client.list_tools())
         refreshed_tools = [IsolatedFeatureTool(self, meta) for meta in advertised_tools]
+        await self._register_replacement_permissions(refreshed_tools)
         if self._client is not client:
             raise RuntimeError("isolated feature client changed during inventory refresh")
         self._unregister_channel_bridge()
         self._tools = refreshed_tools
         self._register_channel_bridge()
+
+    async def _register_replacement_permissions(self, tools: List[AgentTool]) -> None:
+        """Prepare policies for a new inventory before it becomes callable."""
+        agent = self.agent
+        if (
+            getattr(agent, "_post_all_features_loaded_complete", False) is True
+            and agent.features.get(self.name) is self
+        ):
+            await agent._register_runtime_feature_permissions(self, tools=tools)
 
     async def _start_detached_client(
         self, config: Optional[Dict[str, Any]] = None
