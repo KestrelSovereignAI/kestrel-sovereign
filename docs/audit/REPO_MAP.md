@@ -18,8 +18,8 @@ generated: true
 Auto-generated file-tree + per-file purpose index. Always-loaded context for the kestrel-agent
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
-**Generated:** 2026-12-14
-**Scope:** 4042 tracked files (3097 `.py`, 414 `.md`, 531 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Generated:** 2026-12-15
+**Scope:** 4047 tracked files (3102 `.py`, 414 `.md`, 531 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -170,7 +170,7 @@ Repo entry points and standard project files.
   - `class SQLiteSessionService`
 - **kestrel_sovereign/a2a/stores/unified/__init__.py** — Unified A2A Stores - Backend-Agnostic Implementations
 - **kestrel_sovereign/a2a/stores/unified/base.py** — Base class for unified stores.
-  - `class NativeStoreConflict`; `class UnifiedStoreBase`
+  - `class UnifiedStoreBase`
 - **kestrel_sovereign/a2a/stores/unified/context_store.py** — Durable ownership of native A2A contexts, separate from chat projections.
   - `class ContextOwnershipError`; `class ContextPersistenceError`; `class ContextOwnership`; `class ContextStore`
 - **kestrel_sovereign/a2a/stores/unified/feature_enablement_store.py** — Per-agent feature / MCP-server **enablement** deltas, persisted in the DB.
@@ -1310,6 +1310,8 @@ Repo entry points and standard project files.
   - `class NativeHTTPBinding`; `class NativeHTTPRegistry`
 - **kestrel_sovereign/native_retirement.py** — Passive observation of original native resource/epilogue lifetimes.
   - `class NativeExecutionObserver`; `def bind_native_execution_observer(observer)`
+- **kestrel_sovereign/native_store_errors.py** — Content-free native storage errors; importing them opens no store.
+  - `class NativeStoreConflict`
 - **kestrel_sovereign/offline_migrations.py** — Refuse a deploy onto a release that needs an offline migration not yet done (#3832).
   - `class OfflineMigrationError`; `class OfflineMigration`; `class MigrationFinding`; `class OfflineMigrationCheck`; `def parse_manifest(content)`; `def packaged_manifest()`; `def manifest_at(repo_path, revision)`; `def judge(project_dir, migrations)`; `…`
 - **kestrel_sovereign/operator/__init__.py** — Generic runtime support for SDK operator contracts.
@@ -1759,6 +1761,8 @@ Repo entry points and standard project files.
   - `class EdgeOrderObject`; `def edge_order_backfill_marker()`; `def edge_order_mechanism(backend_type)`; `def edge_order_derived_sql(backend_type, document)`; `def edge_order_terms(backend_type)`; `def edge_order_by_sql(backend_type)`; `def edge_order_index_columns(backend_type)`
 - **kestrel_sovereign/storage/identity_metadata.py** — Field-only identity updates under native graph custody.
   - `async def merge_identity_metadata_in_database(db, agent_id, updates)`; `async def merge_identity_metadata(storage, agent_id, updates)`
+- **kestrel_sovereign/storage/immutable_objects.py** — Create-only storage of already protected bytes, with exact version readback.
+  - `class ImmutableObjectIntegrityError`; `class ImmutableObjectCommitUncertainError`; `class ImmutableObjectVersion`; `class ImmutableObjectReceipt`; `class ImmutableObjectStore`; `class LocalImmutableObjectStore`
 - **kestrel_sovereign/storage/initialization_errors.py** — One error boundary for durable encrypted repository initialization.
   - `def repository_initialization_errors()`
 - **kestrel_sovereign/storage/ledger_row_attestations.py** — Which sessions host code attested each strategy-ledger row's content in (#3990).
@@ -1913,15 +1917,17 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/themes/falconry/en.toml** — (configuration)
 - **kestrel_sovereign/themes/legacy/en.toml** — (configuration)
 - **kestrel_sovereign/themes/plain/en.toml** — (configuration)
+- **kestrel_sovereign/tool_effect_errors.py** — Canonical tool-effect error identities without durable-store imports.
+  - `class ToolEffectOperationConflict`; `class ToolEffectAttemptSuperseded`; `class ToolEffectAttemptClosed`; `class ToolEffectReconciliationRequired`; `class ToolEffectJournalUnavailable`; `class ToolEffectPrivacyRefused`; `class ToolEffectOutcomeUnconfirmed`; `class ToolEffectInputRequired`; `…`
 - **kestrel_sovereign/tool_effect_store.py** — Content-free, durable admission records for governed tool effects.
-  - `class ToolEffectIntegrityError`; `class ToolEffectOperationConflict`; `class ToolEffectAttemptSuperseded`; `class ToolEffectAttemptClosed`; `class ToolEffectClaimConflict`; `class ToolEffectReconciliationRequired`; `class ToolEffectReadmissionRefused`; `def readmittable_cognition_consumers()`; `…`
+  - `class ToolEffectIntegrityError`; `class ToolEffectClaimConflict`; `class ToolEffectReadmissionRefused`; `def readmittable_cognition_consumers()`; `class ClaimFreeReadmission`; `def claim_free_readmission(delivery)`; `class ToolEffectAttempt`; `class ToolEffectClaim`; `…`
 - **kestrel_sovereign/tools/__init__.py** — Framework-side tool helpers (the package surface lives in ``kestrel_sdk.tools``).
 - **kestrel_sovereign/tools/effect_failures.py** — One content-free failure classification for every tool-effect transport.
   - `class ToolEffectFailure`; `def tool_effect_failure(error)`
 - **kestrel_sovereign/tools/effect_invocation.py** — Durable operation admission inside the canonical live invocation boundary.
   - `def current_service_operation_attribution()`; `class ToolEffectOperation`; `async def journal_tool_operation(owner, operation)`; `async def run_scheduled_tool_operation(owner)`; `def journal_async_invocation(function)`; `def journal_async_generator_invocation(function)`
 - **kestrel_sovereign/tools/effect_journal.py** — Revocable turn ownership and one acknowledged boundary for tool effects.
-  - `class ToolEffectJournalUnavailable`; `class ToolEffectPrivacyRefused`; `class ToolEffectOutcomeUnconfirmed`; `class ToolEffectInputRequired`; `class ToolInputSuspended`; `def tool_input_suspension(error)`; `def requires_tool_effect_reconciliation(error)`; `def is_known_tool_conflict(error)`; `…`
+  - `def tool_input_suspension(error)`; `def requires_tool_effect_reconciliation(error)`; `def is_known_tool_conflict(error)`; `def record_tool_effect_completion_failure(owner, error)`; `def capture_tool_effect_completion_failure()`; `def logical_operation_key(value)`; `def require_persistent_tool_effects(owner)`; `class ToolEffectTurn`; `…`
 - **kestrel_sovereign/tools/execution_outcome.py** — Private host-generated failures, distinct from an audit receipt.
 - **kestrel_sovereign/tools/invocation_outcome.py** — One tool invocation's outcome, as a closed set of immutable variants (#3977).
   - `class Success`; `class ControlDeny`; `class Cancelled`; `class Deferred`; `class Error`; `def classify_tool_invocation()`; `def project_public(outcome)`
@@ -4404,7 +4410,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_auth_oauth.py** — Unit tests for Google OAuth authentication endpoints and middleware.
   - `def oauth_env()`; `def app(oauth_env)`; `def client(app)`; `class TestOAuthEndpoints`; `class TestEmailAllowlist`; `class TestOAuthDisabled`; `class TestJwtAlgorithmConfusion`
 - **tests/unit/test_authenticated_channel.py** — Real mutually authenticated loopback sockets, no deployed credentials.
-  - `async def test_one_pinned_connection_moves_bounded_bidirectional_frames(tmp_path)`; `async def test_transport_never_admits_wrong_peer_protocol_or_original_commitment(tmp_path, mismatch)`; `async def test_receive_does_not_emit_credit_while_original_output_is_paused(tmp_path)`; `async def test_disconnect_withdraws_input_and_does_not_return_before_original_local_cleanup(tmp_path)`; `async def test_original_operation_refusal_retires_channel_without_another_attempt(tmp_path)`; `async def test_authenticated_peer_does_not_grant_local_native_work(tmp_path, phase)`; `async def test_caller_cancellation_withdraws_and_repeated_cancel_cannot_skip_join(tmp_path)`; `async def test_absolute_deadline_retires_both_ways_and_fresh_connection_is_distinct(tmp_path)`
+  - `async def test_one_pinned_connection_moves_bounded_bidirectional_frames(tmp_path)`; `async def test_transport_never_admits_wrong_peer_protocol_or_original_commitment(tmp_path, mismatch)`; `async def test_receive_does_not_emit_credit_while_original_output_is_paused(tmp_path)`; `async def test_original_egress_refuses_revocation_while_write_is_waiting(tmp_path, pressure)`; `async def test_original_egress_checks_again_after_pressure_inside_guard(tmp_path)`; `async def test_original_egress_rechecks_after_pause_and_resume_during_guard(tmp_path)`; `async def test_disconnect_withdraws_input_and_does_not_return_before_original_local_cleanup(tmp_path)`; `def test_original_disconnect_does_not_load_the_agent_tool_or_storage_stack(tmp_path)`; `…`
 - **tests/unit/test_auto_model_selection_contracts.py** — Contracts for auto model selection from config, cache, and discovery.
   - `def test_auto_resolution_uses_selection_hints_over_discovery_order()`; `def test_auto_resolution_prefers_featured_when_no_selection_hints_exist()`; `def test_auto_resolution_avoids_preview_models_when_choosing_fallback()`; `def test_auto_resolution_for_subscription_route_shares_vendor_catalog()`; `def test_openai_plan_auto_stays_native_default_not_openai_api()`; `def test_openai_plan_empty_codex_cache_stays_auto_never_inherits_api_catalog()`; `async def test_openai_plan_inside_running_loop_never_inherits_api_catalog()`; `def test_shipped_llm_config_uses_auto_models_for_primary_routes()`
 - **tests/unit/test_avatar_storage.py** — Unit tests for avatar storage in AsyncFileStore
@@ -5050,7 +5056,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_execution_control_classification.py** — Direct-node classification shares the existing explicit-graph control contract.
   - `def test_same_original_node_and_graph_classification(kind, mode)`; `async def test_direct_acknowledged_commit_retains_exact_original_receipt(group)`; `async def test_direct_native_retirement_keeps_actual_response_and_failed_close_owner()`; `def test_recursive_option_remains_keyword_only()`
 - **tests/unit/test_execution_custody.py** — Irrevocable native authority across copied contexts (#3569).
-  - `class Authority`; `async def test_copied_child_cannot_regain_authority_after_scope_ends(retirement)`; `def test_nested_ancestor_revocation_is_not_masked_by_live_child()`; `async def test_foreign_turn_executor_rebinds_same_mutable_authority()`; `def test_repeated_revoke_never_changes_original_reason_or_revives()`; `async def test_native_dispatch_rechecks_after_awaited_permission_hook(boundary, native_tool_effect_agent)`; `async def test_native_dispatch_rechecks_after_final_post_hook()`; `async def test_sqlite_connect_refuses_before_creating_path(tmp_path)`; `…`
+  - `class Authority`; `async def test_a_live_original_fence_cannot_be_replaced_across_an_await()`; `async def test_copied_child_cannot_regain_authority_after_scope_ends(retirement)`; `def test_nested_ancestor_revocation_is_not_masked_by_live_child()`; `async def test_foreign_turn_executor_rebinds_same_mutable_authority()`; `def test_repeated_revoke_never_changes_original_reason_or_revives()`; `async def test_native_dispatch_rechecks_after_awaited_permission_hook(boundary, native_tool_effect_agent)`; `async def test_native_dispatch_rechecks_after_final_post_hook()`; `…`
 - **tests/unit/test_execution_custody_a2a_merge_native.py** — Original effect receipts survive native question recovery and service shutdown.
   - `async def test_actual_a2a_consumer_preserves_original_native_receipt(questions, monkeypatch, kind, wrapped, …)`; `async def test_original_a2a_child_physically_joins_after_service_cancellation(questions, monkeypatch, kind, interrupt)`
 - **tests/unit/test_execution_custody_outer_boundaries.py** — Round7: real outer consumers must preserve inner custody evidence.
@@ -5539,6 +5545,8 @@ Repo entry points and standard project files.
   - `async def test_cold_did_lookup_missing_database_never_creates_identity_artifacts(tmp_path)`; `async def test_cold_did_lookup_invalid_existing_database_never_writes_sidecars(tmp_path)`; `async def test_cold_did_lookup_refuses_uncheckpointed_wal_without_mutation(tmp_path)`; `async def test_initialization_did_lookup_recovers_existing_sqlite_wal(tmp_path)`; `async def test_cold_did_lookup_stays_local_sqlite_with_postgres_environment(monkeypatch, tmp_path)`
 - **tests/unit/test_local_docker_discovery.py** — Local endpoint discovery never turns a remote Docker context into a test.
   - `def daemon_path()`; `def test_explicit_test_socket_wins_without_reading_operator_context(monkeypatch, daemon_path)`; `def test_discovers_only_local_context_metadata_with_sanitized_environment(monkeypatch, daemon_path)`; `def test_remote_endpoint_is_refused_without_connecting(monkeypatch, endpoint)`; `def test_missing_or_non_socket_target_is_not_an_implicit_fallback(monkeypatch, tmp_path)`
+- **tests/unit/test_local_immutable_objects.py** — —
+  - `def root(tmp_path)`; `def test_create_only_and_independent_read_after_reopen(root)`; `def test_same_key_concurrent_creators_cannot_replace_one_another(root)`; `def test_readback_requires_independent_exact_receipt(root, change)`; `def test_no_readback_fallback_to_recreated_key_with_the_same_bytes(root)`; `def test_readback_rejects_unowned_or_changed_bytes(root, change)`; `def test_same_bytes_cannot_move_an_object_to_another_key_or_root(root)`; `def test_store_does_not_follow_a_replaced_root(root)`; `…`
 - **tests/unit/test_local_model_trust_boundary.py** — Local embedding models stay outside the Kestrel process (#3718).
   - `def tripwire(monkeypatch)`; `def test_core_has_no_in_process_sentence_transformers_loader()`; `def test_the_reference_scan_sees_imports_and_module_name_strings(tmp_path)`; `async def test_provider_route_sends_a_local_model_directory_to_ollama_as_a_name(tmp_path, tripwire)`; `async def test_legacy_ollama_service_sends_a_local_model_directory_as_a_name(tmp_path, tripwire)`; `def test_tripwire_records_and_refuses_an_import(tripwire)`; `def test_installed_sentence_transformers_refuses_local_custom_code(tmp_path)`
 - **tests/unit/test_local_mps_adapter_async_contracts.py** — Contracts for Local MPS training adapter async offload boundaries.
@@ -6555,6 +6563,8 @@ Repo entry points and standard project files.
   - `async def test_tool_dispatch_schema_uses_database_dialect_helpers()`; `async def test_tool_dispatch_write_path_redacts_and_queries(tmp_path)`; `async def test_llm_call_observability_records_and_filters_agent_did(tmp_path)`; `async def test_broken_direct_tool_dispatch_writes_failure_row(native_tool_effect_agent)`; `def test_redact_args_json_caps_large_payloads()`
 - **tests/unit/test_tool_effect_bound_operation.py** — Actual bound-tool dispatch, native lifecycle, SQL claims and file effects.
   - `async def bound_operation(owner, tmp_path, request)`; `async def test_parallel_batch_retains_original_privacy_ownership_for_its_native_leaves(bound_operation)`; `async def test_nested_foreign_parallel_batch_retains_its_original_privacy_frame(bound_operation)`; `async def test_external_async_a2a_worker_retains_original_privacy_ownership(bound_operation)`; `async def test_nested_external_operation_retains_its_original_privacy_frame(bound_operation, lane)`; `async def test_nested_foreign_operation_retains_its_original_privacy_frame(bound_operation, lane)`; `async def test_bound_operation_fences_retry_before_another_native_effect(bound_operation)`; `async def test_invalid_operation_id_cannot_reach_native_admission(bound_operation, operation_id)`; `…`
+- **tests/unit/test_tool_effect_errors.py** — Lightweight classification keeps original store and journal error identities.
+  - `def test_existing_store_and_journal_exports_preserve_exact_error_types()`; `def test_original_terminal_and_suspension_evidence_are_not_flattened_to_cancellation()`
 - **tests/unit/test_tool_effect_execution.py** — Native SQL/file effects and real Agent carrier ownership, without READY boot.
   - `async def execute_tool_effect(owner)`; `async def owner(native_tool_effect_agent)`; `async def admit(owner, key)`; `async def test_component_effect_without_selected_registration_validator_is_refused(owner, tmp_path)`; `async def test_journal_initialization_cannot_replace_an_unavailable_original(owner, tmp_path, unavailable)`; `async def test_claim_is_acknowledged_before_file_effect_and_replay_is_fenced(owner, tmp_path)`; `async def test_failed_unknown_settlement_still_fences_new_effects_in_the_live_turn(owner, tmp_path)`; `async def test_known_resource_precondition_is_returned_error_but_still_fences_replay(owner)`; `…`
 - **tests/unit/test_tool_effect_failures.py** — Every transport shares typed, content-free effect failure semantics.
@@ -6566,7 +6576,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_tool_effect_relation.py** — Closed PostgreSQL catalog grammar; native behavior is covered by backend tests.
   - `def catalog()`; `def test_exact_canonical_checks_and_four_builtin_fk_triggers_are_admitted()`; `def test_any_foreign_program_or_constraint_pair_is_refused(collection, index, key, value)`; `def test_missing_or_duplicated_catalog_members_are_refused(collection)`; `def test_check_normalization_keeps_foreign_program_names()`; `def test_literal_spelling_is_part_of_the_closed_enum_program()`
 - **tests/unit/test_tool_effect_scheduled_workflow.py** — Native scheduler occurrence, workflow task, SQL journal and file effects.
-  - `async def scheduled_case(owner, tmp_path)`; `async def seed_occurrence(case, runner, task_name, arguments)`; `async def test_native_scheduled_workflow_admits_its_original_effect_before_dispatch(scheduled_case, lane)`; `async def test_scheduled_redelivery_retains_its_identity_across_transport_principals(scheduled_case)`; `async def test_scheduled_tool_without_an_occurrence_cannot_open_a_journal(scheduled_case)`; `async def test_scheduled_completion_failure_fences_the_original_live_turn(scheduled_case, completion, route, journal)`; `async def test_foreign_scheduled_occurrence_cannot_open_this_agents_journal(scheduled_case)`; `async def test_scheduled_tool_withdrawn_during_original_admission_cannot_execute(scheduled_case, monkeypatch, withdrawal)`; `…`
+  - `async def scheduled_case(owner, tmp_path)`; `async def seed_occurrence(case, runner, task_name, arguments)`; `async def test_native_scheduled_workflow_admits_its_original_effect_before_dispatch(scheduled_case, lane)`; `async def test_unrelated_turn_tool_does_not_revoke_scheduled_effect(scheduled_case, monkeypatch)`; `async def test_executing_scheduled_tool_changed_after_claim_is_refused(scheduled_case, monkeypatch)`; `async def test_scheduled_tool_cannot_cross_its_feature_reactivation(scheduled_case, monkeypatch)`; `async def test_scheduled_tool_cannot_run_during_partial_reactivation(scheduled_case, monkeypatch)`; `async def test_failed_activation_commit_revokes_partial_tool_selection(scheduled_case, monkeypatch)`; `…`
 - **tests/unit/test_tool_effect_signal_provenance.py** — Real dispatcher attempts retain native SQL operation identity.
   - `async def dispatcher_for(owner)`; `async def test_fresh_dispatch_attempt_cannot_replay_original_source_effect(owner, tmp_path)`; `async def test_a2a_working_wake_reuses_input_but_continuation_is_a_new_operation(owner)`; `async def test_lost_effect_result_terminalizes_without_claiming_cursor_ack(owner, tmp_path)`; `async def test_signal_retry_namespace_is_independent_of_an_enclosing_http_caller(owner)`
 - **tests/unit/test_tool_effect_terminal.py** — Fixed native journal close cannot confer ordinary work or close a successor.
