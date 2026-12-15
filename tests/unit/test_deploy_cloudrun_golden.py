@@ -19,16 +19,17 @@ Cloud Run, and credential discovery is pointed at an empty temp path.
 
 from __future__ import annotations
 
+import importlib.abc
 import sys
 from dataclasses import replace
 from datetime import datetime, timezone
 from unittest.mock import create_autospec, patch
 
+import httpx
 import pytest
 
 pytest.importorskip("google.cloud.run_v2", reason="google-cloud-run not installed (cloud extras)")
 
-import google.cloud
 from google.api_core.exceptions import (
     FailedPrecondition,
     InvalidArgument,
@@ -137,17 +138,49 @@ def cloud_logging(logging_client_class):
     return logging_client_class.return_value
 
 
+class _NotInstalled(importlib.abc.MetaPathFinder):
+    """Finds nothing for a distribution's packages, as when it is not installed.
+
+    The import system raises exactly this when no finder has a spec, so
+    ``import pkg``, ``from pkg import X`` and ``from parent import pkg`` fail
+    with the same error and message an uninstalled package produces.
+    """
+
+    def __init__(self, packages: tuple[str, ...]) -> None:
+        self._packages = packages
+
+    def find_spec(self, fullname, path=None, target=None):
+        if any(fullname == p or fullname.startswith(f"{p}.") for p in self._packages):
+            raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+        return None
+
+
+def _uninstall(monkeypatch, *packages: str) -> None:
+    """Make the provider see ``packages`` as not installed, for one test.
+
+    ``sys.modules`` and the parent package still hold what this module
+    imported, and either would satisfy an import a missing package cannot.
+    Both are removed, and the finder refuses every fresh import; monkeypatch
+    puts the original module objects back, so nothing is re-imported.
+    """
+    for package in packages:
+        for name in [n for n in sys.modules if n == package or n.startswith(f"{package}.")]:
+            monkeypatch.delitem(sys.modules, name)
+        parent, _, child = package.rpartition(".")
+        monkeypatch.delattr(sys.modules[parent], child, raising=False)
+    monkeypatch.setattr(sys, "meta_path", [_NotInstalled(packages), *sys.meta_path])
+
+
 @pytest.fixture
 def run_sdk_not_importable(monkeypatch, services_client_class):
-    """``google.cloud.run_v2`` fails to import, as when the cloud extra is absent."""
-    monkeypatch.setitem(sys.modules, "google.cloud.run_v2", None)
+    """google-cloud-run is not installed, as when the cloud extra is absent."""
+    _uninstall(monkeypatch, "google.cloud.run", "google.cloud.run_v2")
 
 
 @pytest.fixture
 def logging_sdk_not_importable(monkeypatch, logging_client_class):
-    """``from google.cloud import logging`` fails to import."""
-    monkeypatch.setitem(sys.modules, "google.cloud.logging", None)
-    monkeypatch.delattr(google.cloud, "logging")
+    """google-cloud-logging is not installed."""
+    _uninstall(monkeypatch, "google.cloud.logging", "google.cloud.logging_v2")
 
 
 @pytest.fixture
@@ -599,9 +632,7 @@ class TestDeploy:
             await provider.deploy(image=IMAGE, service_name=SERVICE, profile=_profile())
 
         assert type(raised.value) is DeployManagerError
-        assert str(raised.value) == (
-            "Missing dependency: import of google.cloud.run_v2 halted; None in sys.modules"
-        )
+        assert str(raised.value) == "Missing dependency: No module named 'google.cloud.run_v2'"
         services_client_class.assert_not_called()
 
     async def test_client_construction_failure(self, provider, services_client_class):
@@ -1142,3 +1173,140 @@ class TestListDeployments:
         services_client_class.side_effect = DefaultCredentialsError(NO_CREDENTIALS)
 
         assert await provider.list_deployments() == []
+
+
+# ---------------------------------------------------------------------------
+# health_check
+# ---------------------------------------------------------------------------
+
+
+class _HealthEndpoint:
+    """A real ``httpx.AsyncClient`` whose transport answers in-process."""
+
+    def __init__(self, respond):
+        self.respond = respond
+        self.client_kwargs: list[dict] = []
+        self.requests: list[httpx.Request] = []
+        self.responses: list[httpx.Response] = []
+
+    def client(self, real_client_class):
+        def build(*args, **kwargs):
+            self.client_kwargs.append(dict(kwargs))
+            return real_client_class(
+                *args,
+                transport=httpx.MockTransport(self._handle),
+                trust_env=False,
+                **kwargs,
+            )
+
+        return build
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        response = self.respond(request)
+        self.responses.append(response)
+        return response
+
+
+@pytest.fixture
+def health_endpoint(monkeypatch):
+    def serve(respond) -> _HealthEndpoint:
+        endpoint = _HealthEndpoint(respond)
+        monkeypatch.setattr(httpx, "AsyncClient", endpoint.client(httpx.AsyncClient))
+        return endpoint
+
+    return serve
+
+
+def _timed(result: dict) -> float:
+    """The probe's measured elapsed time; the only field a test cannot fix."""
+    elapsed = result["response_time"]
+    assert type(elapsed) is float and elapsed >= 0
+    return elapsed
+
+
+class TestHealthCheck:
+    async def test_initialized_agent_on_a_known_revision(self, provider, health_endpoint):
+        endpoint = health_endpoint(
+            lambda request: httpx.Response(
+                200,
+                json={"status": "ok", "agent_initialized": True},
+                headers={"X-Kestrel-Revision": "kestrel-dev-00002-xyz"},
+            )
+        )
+
+        result = await provider.health_check(f"{SERVICE_URL}/")
+
+        assert result == {
+            "healthy": True,
+            "status_code": 200,
+            "response_time": _timed(result),
+            "agent_initialized": True,
+            "serving_revision": "kestrel-dev-00002-xyz",
+        }
+        assert type(result) is dict
+        assert endpoint.client_kwargs == [{"timeout": 10.0}]
+        assert [(r.method, str(r.url)) for r in endpoint.requests] == [
+            ("GET", f"{SERVICE_URL}/health")
+        ]
+
+    @pytest.mark.parametrize(
+        ("response", "healthy"),
+        [
+            pytest.param(lambda: httpx.Response(200, text="ok"), True, id="200-plain-text"),
+            pytest.param(
+                lambda: httpx.Response(302, headers={"Location": "/login"}),
+                True,
+                id="302-not-followed",
+            ),
+            pytest.param(lambda: httpx.Response(404, text="missing"), False, id="404"),
+            pytest.param(
+                lambda: httpx.Response(503, json={"status": "starting"}), False, id="503-json"
+            ),
+        ],
+    )
+    async def test_status_code_decides_without_an_agent_flag(
+        self, provider, health_endpoint, response, healthy
+    ):
+        endpoint = health_endpoint(lambda request: response())
+
+        result = await provider.health_check(SERVICE_URL)
+
+        assert result == {
+            "healthy": healthy,
+            "status_code": endpoint.responses[0].status_code,
+            "response_time": _timed(result),
+        }
+
+    async def test_uninitialized_agent_is_unhealthy_despite_200(self, provider, health_endpoint):
+        health_endpoint(lambda request: httpx.Response(200, json={"agent_initialized": False}))
+
+        result = await provider.health_check(SERVICE_URL)
+
+        assert result == {
+            "healthy": False,
+            "status_code": 200,
+            "response_time": _timed(result),
+            "agent_initialized": False,
+        }
+
+    @pytest.mark.parametrize(
+        ("error", "error_type"),
+        [
+            pytest.param(httpx.ConnectError, "ConnectError", id="connect"),
+            pytest.param(httpx.ReadTimeout, "ReadTimeout", id="read-timeout"),
+        ],
+    )
+    async def test_transport_failure(self, provider, health_endpoint, error, error_type):
+        def fail(request):
+            raise error("connection refused", request=request)
+
+        health_endpoint(fail)
+
+        assert await provider.health_check(SERVICE_URL) == {
+            "healthy": False,
+            "status_code": None,
+            "response_time": None,
+            "error": "connection refused",
+            "error_type": error_type,
+        }
