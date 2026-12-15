@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
     from kestrel_sovereign.host_features.storage import HostDatabaseLaunchContext
@@ -278,12 +278,22 @@ async def close_bound_host_context(context: Any) -> None:
 
 async def complete_bound_agent_shutdown(
     agent: Any, context: Any, *, prior_errors=(), withdrawals=None,
-) -> None:
+) -> Optional[str]:
     """Retire both standalone owners before reporting their finite outcome.
 
     A settled Agent failure is not ownership of its caller's Hold context.
     A genuinely pending original Agent Task, however, still depends on it.
     Neither case authorizes a replacement Agent or native closer.
+
+    Returns None when nothing is left unreleased. While the agent's storage
+    has not let go (a worker an overrunning close left running is still in
+    its native close), or its spawn tree (``standalone_spawn_manager_of``)
+    holds a release or a stopped descendant's storage that has not let go,
+    returns the "not yet released" line, by reason, for the caller to report
+    before it exits cleanly (#4328 case 5). While the agent's own storage has
+    not let go, a close overrun that is only that report is not raised: the
+    agent has stopped, and ending the process is its release. Any other
+    outcome is raised as before.
     """
     from kestrel_sovereign.execution_custody import execution_finite_error, is_execution_control_error
     from kestrel_sovereign.kestrel_agent import (
@@ -321,8 +331,32 @@ async def complete_bound_agent_shutdown(
         originals = [*(error for error in prior if not isinstance(error, Exception)), *errors, *observed]
     terminal = execution_finite_error(*originals, retain_originals=True,
                                        prefer_cancellation=True, isolate_control_originals=True)
-    if terminal is not None:
+    from kestrel_sovereign.multi_agent.agent_release import (
+        AgentResourceReleases,
+        not_yet_released_summary,
+        release_reports,
+        standalone_spawn_manager_of,
+    )
+    from kestrel_sovereign.storage.db.sqlite import is_close_overrun_report
+    from kestrel_sovereign.storage.retirement import agent_storage_retirement_handle
+
+    # Ending the process releases the agent's storage: the release gate says
+    # whether it has let go, read live. The root's spawn tree reports its own
+    # stopped descendants' storage and held releases, as the server's
+    # standalone teardown does.
+    releases = AgentResourceReleases()
+    releases.retain("standalone", agent_storage_retirement_handle(agent))
+    root_storage_retiring = releases.pending
+    not_yet_released = not_yet_released_summary(
+        release_reports(releases, standalone_spawn_manager_of(agent)),
+    )
+    if not_yet_released is not None:
+        logger.warning(not_yet_released)
+    if terminal is not None and not (
+        root_storage_retiring and is_close_overrun_report(terminal)
+    ):
         raise terminal
+    return not_yet_released
 
 
 async def _close_context_after_startup_failure(

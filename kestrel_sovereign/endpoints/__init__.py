@@ -20,6 +20,7 @@ from .ui import router as ui_router
 from .github import router as github_router
 from .hold import router as hold_router
 from .host_stop import router as host_stop_router
+from .host_releases import router as host_releases_router
 from .mcp_oauth import router as mcp_oauth_public_router
 from .mcp_server import router as mcp_server_consent_router
 
@@ -46,6 +47,7 @@ __all__ = [
     "github_router",
     "hold_router",
     "host_stop_router",
+    "host_releases_router",
     "mcp_oauth_public_router",
     "mcp_server_consent_router",
 ]

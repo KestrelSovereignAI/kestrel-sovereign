@@ -71,6 +71,12 @@ from kestrel_sovereign.llm.lifecycle import (
 )
 from kestrel_sovereign.llm.service import LLMService
 from kestrel_sovereign.main import get_agent_did_async
+from kestrel_sovereign.multi_agent.agent_release import (
+    AgentResourceReleases,
+    not_yet_released_summary,
+    release_reports,
+    standalone_spawn_manager_of,
+)
 from kestrel_sovereign.paths import SKIP_DOTENV_ENV
 from kestrel_sovereign.rate_limit import limiter
 from kestrel_sovereign.router_inclusion import atomic_router_inclusion
@@ -3154,13 +3160,8 @@ async def _shutdown_server_agents(
             if callable(arm_remote_work_deadline):
                 arm_remote_work_deadline(remote_work_deadline)
             await owned_manager.shutdown_all()
-            if getattr(app.state, "agent_manager", None) is owned_manager:
-                app.state.agent_manager = None
-            if (
-                getattr(app.state, "startup_cleanup_agent_manager", None)
-                is owned_manager
-            ):
-                app.state.startup_cleanup_agent_manager = None
+            _report_not_yet_released(owned_manager)
+            _retain_releasing_agent_manager(app, owned_manager)
         except BaseException as error:
             failures.append(error)
     if managers and not failures:
@@ -3179,10 +3180,107 @@ async def _shutdown_server_agents(
                 failures.append(error)
             else:
                 if completed and getattr(app.state, attribute, None) is agent:
+                    _retain_standalone_agent_storage(app, attribute, agent)
+                    _retain_standalone_spawn_manager(app, agent)
                     setattr(app.state, attribute, None)
     terminal = execution_observation_error(*failures)
     if terminal is not None:
         raise terminal
+
+
+def _report_not_yet_released(*owners) -> None:
+    """Log, by reason, what a stopping process has not released (#4328).
+
+    ``owners`` are agent managers or release gates. A held release or a
+    stopped agent's storage that has not let go is reported, never raised:
+    the process still exits cleanly.
+    """
+    summary = not_yet_released_summary(release_reports(*owners))
+    if summary is not None:
+        logger.warning(summary)
+
+
+def _retain_releasing_agent_manager(app: FastAPI, manager) -> bool:
+    """The one door through which the server keeps or lets go of a manager.
+
+    Every path that would drop an agent manager whose agents have stopped
+    asks here: the teardown's agents phase (``_shutdown_server_agents``), a
+    failed fleet startup's rollback (``_lifespan_startup``), a standalone
+    root's spawn manager (``_retain_standalone_spawn_manager``) and the next
+    lifespan's start (``_release_agent_storage_owners``). The answer keys
+    only on live facts (rv-4328-18 B2): a stopped agent's storage that has
+    not let go, or a release the gate admitted that is still in flight.
+    While either holds, the manager is kept in ``agent_managers_releasing``
+    and every new lifespan is refused (``_require_retired_server_resources``).
+    Otherwise it is let go: dropped from that list and from each server
+    owner field that holds it. How a path ended (a held release, a failure)
+    never decides it. Returns whether it was kept.
+    """
+    releases_pending = getattr(manager, "agent_releases_pending", None)
+    kept = callable(releases_pending) and releases_pending() is True
+    known = list(getattr(app.state, "agent_managers_releasing", None) or ())
+    retained = [other for other in known if other is not manager]
+    if kept:
+        if len(retained) == len(known):
+            logger.warning(
+                "Agent shutdown completed, but a stopped agent's storage has "
+                "not let go; a new lifespan is refused until it has."
+            )
+        retained.append(manager)
+    else:
+        for attribute in ("agent_manager", "startup_cleanup_agent_manager"):
+            if getattr(app.state, attribute, None) is manager:
+                setattr(app.state, attribute, None)
+    app.state.agent_managers_releasing = retained
+    return kept
+
+
+def _retain_standalone_spawn_manager(app: FastAPI, agent) -> None:
+    """Keep a stopped standalone root's own spawn manager, as a fleet's is kept.
+
+    A standalone root's descendants live in a manager its Spawn feature owns,
+    not on ``app.state``. A new lifespan would restore those descendants and
+    reopen their databases, so the manager is kept
+    (``_retain_releasing_agent_manager``) while a stopped descendant's storage
+    has not let go (#4328).
+    """
+    manager = standalone_spawn_manager_of(agent)
+    if manager is not None:
+        _report_not_yet_released(manager)
+        _retain_releasing_agent_manager(app, manager)
+
+
+def _retain_standalone_agent_storage(app: FastAPI, attribute: str, agent) -> None:
+    """Keep a stopped standalone agent's storage handle, never the agent.
+
+    The standalone root's only release is a new lifespan, which reopens its
+    databases. Its handle is kept in a release gate of the server's own while
+    its storage has not let go, and that is reported as not yet released
+    (#4328 case 5).
+    """
+    from kestrel_sovereign.storage.retirement import agent_storage_retirement_handle
+
+    releases = getattr(app.state, "agent_resource_releases", None)
+    if releases is None:
+        releases = AgentResourceReleases()
+    releases.retain(attribute, agent_storage_retirement_handle(agent))
+    _report_not_yet_released(releases)
+    app.state.agent_resource_releases = releases if releases.pending else None
+
+
+def _release_agent_storage_owners(app: FastAPI) -> None:
+    """Let go of owners kept only while a stopped agent's storage was in use.
+
+    A kept manager (a fleet's, or a standalone root's spawn manager) and the
+    standalone root's handles are let go once no live fact holds them: no
+    storage that has not let go and no release in flight. Nothing recorded
+    held or failed keeps them (rv-4328-18 B2).
+    """
+    for manager in list(getattr(app.state, "agent_managers_releasing", None) or ()):
+        _retain_releasing_agent_manager(app, manager)
+    releases = getattr(app.state, "agent_resource_releases", None)
+    if releases is not None and not releases.pending:
+        app.state.agent_resource_releases = None
 
 
 def _split_lifecycle_cancellation(
@@ -3326,7 +3424,8 @@ def _lifespan_shutdown_phase_resources(app: FastAPI, name: str | None = None) ->
         "host-scheduler": ("host_scheduler_runner", "host_scheduler_storage"),
         "stop-cleanup": ("stop_cleanup_registry",),
         "unpublished-providers": (),
-        "agents": ("agent_manager", "startup_cleanup_agent_manager", "agent", "startup_cleanup_agent"),
+        "agents": ("agent_manager", "startup_cleanup_agent_manager", "agent", "startup_cleanup_agent",
+                   "agent_resource_releases"),
         "host-features": (),
         "distributed-stop-invocations": ("distributed_invocation_registry",),
         "stop-receipts": ("distributed_invocation_registry", "stop_receipt_db"),
@@ -3340,6 +3439,11 @@ def _lifespan_shutdown_phase_resources(app: FastAPI, name: str | None = None) ->
         resources.extend(getattr(app.state, attribute, None) for attribute in attributes[phase])
         if phase == "unpublished-providers":
             resources.extend(owner.provider for owner in (getattr(app.state, "unpublished_llm_owners", {}) or {}).values())
+        elif phase == "agents":
+            # A manager kept while a stopped agent's storage has not let go: a
+            # fleet's stays ``agent_manager`` too, a standalone root's spawn
+            # manager is only here (#4328).
+            resources.extend(getattr(app.state, "agent_managers_releasing", None) or ())
         elif phase == "host-features":
             resources.extend(getattr(app.state, "host_features", ()) or ())
             context = getattr(app.state, "host_context", None)
@@ -3355,7 +3459,14 @@ def _lifespan_shutdown_phase_resources(app: FastAPI, name: str | None = None) ->
 
 
 def _require_retired_server_resources(app: FastAPI) -> None:
-    """Reject a new lifespan BEFORE any old ownership field can be reset."""
+    """Reject a new lifespan BEFORE any old ownership field can be reset.
+
+    A previous lifespan's agent manager, or standalone storage handle, kept
+    because a stopped agent's storage had not let go (or a release was still
+    in flight) is let go here once neither holds; until then the new
+    lifespan is refused (#4328).
+    """
+    _release_agent_storage_owners(app)
     previous = execution_finite_error(
         getattr(app.state, "_lifespan_teardown_error", None),
         getattr(app.state, "phoenix_proxy_close_error", None), retain_originals=True,
@@ -4103,7 +4214,13 @@ async def _lifespan_startup(app: FastAPI):
                     rollback_cancelled = await _rollback_startup_agent_manager(manager, original_failure=e)
                 except BaseException as error:
                     rollback_failure = error
-                rollback_complete = not manager.list_agents()
+                # A rollback whose agents all stopped is still incomplete
+                # while a stopped agent's storage has not let go: the manager
+                # is kept for teardown, which refuses a new lifespan until it
+                # has (#4328).
+                rollback_complete = not manager.list_agents() and not (
+                    _retain_releasing_agent_manager(app, manager)
+                )
             terminal = execution_finite_error(
                 e, rollback_failure, retain_originals=True,
                 isolate_control_originals=True,
@@ -4733,6 +4850,7 @@ from kestrel_sovereign.endpoints import (
     files_router,
     github_router,
     hold_router,
+    host_releases_router,
     host_stop_router,
     mcp_oauth_public_router,
     mcp_server_consent_router,
@@ -4774,6 +4892,7 @@ app.include_router(ui_router)
 app.include_router(rasa_shim_router)
 app.include_router(github_router)
 app.include_router(host_stop_router)
+app.include_router(host_releases_router)
 app.include_router(mcp_oauth_public_router)
 app.include_router(mcp_server_consent_router)
 app.include_router(hold_router)
@@ -5624,6 +5743,48 @@ def _contribution_rejection_records(agent, manager) -> list[dict]:
     return records
 
 
+def _agent_release_health_check(manager) -> dict | None:
+    """What a fleet has not yet released, as one health check (#4328, C3).
+
+    Warns while a release is held because a stopped agent's storage had not
+    let go, while such storage is still retiring, and while any delegated
+    refund obligation is unsettled; the obligations are the store's one
+    programmatic read (every deferral reason with its count and oldest age,
+    every operator_conflict_hold source tag, the (f) occurrences per pass).
+    Fails while the obligation store cannot be read, or while a refund a
+    restart stranded before its amount was fixed waits for an operator.
+    """
+    report = getattr(manager, "agent_release_health", None)
+    if not callable(report):
+        return None
+    details = report()
+    if not isinstance(details, dict):
+        # Only a manager that reports its releases contributes the check.
+        return None
+    obligations = details.get("delegated_refund_obligations") or {}
+    open_count = (
+        obligations.get("open_obligations", 0) if isinstance(obligations, dict) else 0
+    )
+    releases = details.get("releases") or {}
+    held = releases.get("held_releases") or [] if isinstance(releases, dict) else []
+    retiring = releases.get("retiring_agents") or {} if isinstance(releases, dict) else {}
+    stranded = details.get("stranded_deferred_obligations") or []
+    unreadable = isinstance(obligations, dict) and "error" in obligations
+    if unreadable or stranded:
+        status, message = "fail", "Resources held for an operator"
+    elif open_count or held or retiring:
+        status, message = "warn", "Resources not yet released"
+    else:
+        status, message = "pass", "Every stopped agent's resources are released"
+    return {
+        "name": "agent_resource_releases",
+        "status": status,
+        "message": message,
+        "duration_ms": 0.0,
+        "details": details,
+    }
+
+
 async def _agent_detailed_health(agent) -> dict:
     """Detailed health for one agent, including any refused contributions."""
     result = _with_contribution_rejections(
@@ -5909,10 +6070,13 @@ async def health_detailed(request: Request):
         overall = _roll_up_fleet_status(
             [entry["status"] for entry in breakdown.values()]
         )
+        release_check = _agent_release_health_check(manager)
+        if release_check is not None and release_check["status"] != "pass":
+            overall = _roll_up_fleet_status([overall, "degraded"])
         content = {
             "status": overall,
             "agents": breakdown,
-            "checks": [],
+            "checks": [release_check] if release_check is not None else [],
             "tracing": tracing,
             "scheduler_cold_agent_failures": getattr(
                 request.app.state, "scheduler_cold_agent_failures", []
