@@ -49,6 +49,7 @@ WORK | features/isolated_runtime.py | ProxyFeature._schedule_runtime_telemetry |
 WORK | features/isolated_runtime.py | ProxyFeature._prepare_config_transition_with_lease | create_owned_task
 WORK | features/isolated_runtime.py | ProxyFeature._prepare_config_transition_with_lease | create_owned_task
 WORK | features/isolated_runtime.py | ProxyFeature.call_host_ingress | create_owned_task
+WORK | features/peer_administration.py | request_peer_feature_change | await_owned_operation
 WORK | features/scheduler/runner.py | SchedulerRunner._settled_dispatch_admission | create_owned_task
 WORK | features/scheduler/runner.py | SchedulerRunner._run_dispatch_while_lease_live | create_owned_task
 WORK | features/scheduler/runner.py | SchedulerRunner._run_dispatch_while_lease_live | create_owned_task

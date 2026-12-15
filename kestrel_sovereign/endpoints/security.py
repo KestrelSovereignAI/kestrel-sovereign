@@ -170,11 +170,12 @@ def _command_preview(
     if diff:
         return str(diff)
     import json as _json
+    from kestrel_sovereign.features.security.args_summary import APPROVAL_PREVIEW_LIMIT
 
     try:
-        return _json.dumps(tool_args or {}, indent=2, default=str)[:4000]
+        return _json.dumps(tool_args or {}, indent=2, default=str)[:APPROVAL_PREVIEW_LIMIT]
     except Exception:  # noqa: BLE001
-        return repr(tool_args)[:4000]
+        return repr(tool_args)[:APPROVAL_PREVIEW_LIMIT]
 
 
 def _summarize_action(

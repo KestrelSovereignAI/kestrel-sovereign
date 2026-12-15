@@ -359,7 +359,7 @@ class ApprovalQueue:
                         tool_name=tool_name,
                         action=audit_action,
                         decision="auto_denied",
-                        args_summary=summarize_args(tool_args, native_action=native_action),
+                        args_summary=summarize_args(tool_args, native_action=native_action, audit_action=audit_action),
                     )
                     logger.info(
                         "ApprovalQueue denied %s.%s from explicit policy",
@@ -380,7 +380,7 @@ class ApprovalQueue:
                             tool_name=tool_name,
                             action=audit_action,
                             decision="auto_allowed",
-                            args_summary=summarize_args(tool_args, native_action=native_action),
+                            args_summary=summarize_args(tool_args, native_action=native_action, audit_action=audit_action),
                         )
                     else:
                         row_id = await self._permission_store.log_decision(
@@ -389,7 +389,7 @@ class ApprovalQueue:
                             action=audit_action,
                             decision="auto_mode_allowed",
                             user_choice="constitutional_honesty_unflagged",
-                            args_summary=summarize_args(tool_args, native_action=native_action),
+                            args_summary=summarize_args(tool_args, native_action=native_action, audit_action=audit_action),
                         )
                     if audit_evidence is not None:
                         audit_evidence.row_id = row_id
@@ -807,7 +807,7 @@ class ApprovalQueue:
             else:
                 decision = "user_denied"
 
-            args_summary = summarize_args(tool_args, native_action=native_action)
+            args_summary = summarize_args(tool_args, native_action=native_action, audit_action=audit_action)
             row_id = await self._permission_store.log_decision(
                 feature_name=feature_name,
                 tool_name=tool_name,
