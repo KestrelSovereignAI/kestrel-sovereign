@@ -450,8 +450,11 @@ features = ["BootstrapFeature", "EmailFeature"]
 
 
 @pytest.mark.asyncio
-async def test_approved_change_cancelled_before_admission(tmp_path, monkeypatch):
-    """Stopping an admin turn must leave an outcome linked to its approval."""
+@pytest.mark.parametrize(
+    "case", ["stop", "stale", "busy", "unreadable", "write_failed"]
+)
+async def test_peer_permission_outcome_at_admission(tmp_path, monkeypatch, case):
+    """Show an accurate result and retain the audit even if Stop races a refusal."""
     from types import SimpleNamespace
 
     admin_module = pytest.importorskip(
@@ -471,6 +474,13 @@ async def test_approved_change_cancelled_before_admission(tmp_path, monkeypatch)
     from kestrel_sovereign.multi_agent.agent_manager import AgentManager
 
     waiting = asyncio.Event()
+    writing = asyncio.Event()
+
+    class ObservedStore(PermissionStore):
+        async def log_decision(self, *args, **kwargs):
+            if waiting.is_set():
+                writing.set()
+            return await super().log_decision(*args, **kwargs)
 
     class AdmissionLock(asyncio.Lock):
         async def acquire(self):
@@ -490,7 +500,7 @@ async def test_approved_change_cancelled_before_admission(tmp_path, monkeypatch)
         manager._agent_names[agent.did] = name
         security = SecurityFeature(agent)
         agent.features[security.name] = security
-        security.permission_store = PermissionStore(str(tmp_path / f"{name}.db"))
+        security.permission_store = ObservedStore(str(tmp_path / f"{name}.db"))
         await security.permission_store.initialize()
 
     source, target = manager.get_agent("emma"), manager.get_agent("nellie")
@@ -520,33 +530,72 @@ async def test_approved_change_cancelled_before_admission(tmp_path, monkeypatch)
                 permissions={feature.tool_name: "auto"},
             )
 
-    target._feature_config_update_lock = AdmissionLock()
-    async with (
-        asyncio.timeout(5),
-        target._feature_config_update_lock,
-        asyncio.TaskGroup() as tasks,
-    ):
-        change = tasks.create_task(propose())
-        queued = tasks.create_task(pending.get())
-        await asyncio.wait((queued, change), return_when=asyncio.FIRST_COMPLETED)
-        assert not change.done(), change.result()
-        request = await queued
-        decision = await security.approval_queue.submit_decision(
-            request.id, True, "once", operator_caller=operator
+    if case == "unreadable":
+        with closing(sqlite3.connect(store.db_path)) as db:
+            db.execute("ALTER TABLE security_permissions RENAME TO offline")
+            try:
+                result = await asyncio.wait_for(propose(), timeout=5)
+                assert (
+                    "could not read" in result.error.lower()
+                    and "no approval" in result.error.lower()
+                )
+                assert (
+                    pending.empty()
+                    and not await security.permission_store.get_audit_log()
+                )
+            finally:
+                db.execute("ALTER TABLE offline RENAME TO security_permissions")
+        assert (
+            await store.get_permission(feature.name, feature.tool_name)
+            == PermissionLevel.ASK
         )
-        assert decision.persisted
-        await waiting.wait()
-        # Hold the admin audit writer across a second Stop. The original
-        # caller must still own the outcome write through completion.
-        with closing(sqlite3.connect(security.permission_store.db_path)) as blocker:
-            blocker.execute("BEGIN IMMEDIATE")
-            change.cancel()
-            await asyncio.sleep(0)
-            change.cancel()
-            await asyncio.sleep(0)
-            assert not change.done()
-        with pytest.raises(asyncio.CancelledError):
-            await change
+        return
+
+    target._feature_config_update_lock = AdmissionLock()
+    async with asyncio.timeout(15), asyncio.TaskGroup() as tasks:
+        async with target._feature_config_update_lock:
+            change = tasks.create_task(propose())
+            queued = tasks.create_task(pending.get())
+            await asyncio.wait((queued, change), return_when=asyncio.FIRST_COMPLETED)
+            assert not change.done(), change.result()
+            request = await queued
+            decision = await security.approval_queue.submit_decision(
+                request.id, True, "once", operator_caller=operator
+            )
+            assert decision.persisted
+            await waiting.wait()
+            if case == "busy":
+                result = await change
+                assert (
+                    "busy" in result.error.lower()
+                    and "no permissions changed" in result.error.lower()
+                )
+                reason = "admission_timeout"
+            elif case == "stale":
+                del target.features[feature.name]
+                reason = "revalidation_failed"
+            elif case == "write_failed":
+                with closing(sqlite3.connect(store.db_path)) as db:
+                    db.execute(
+                        "CREATE TRIGGER fail_write BEFORE UPDATE ON security_permissions "
+                        "BEGIN SELECT RAISE(ABORT, 'write refused'); END"
+                    )
+                reason = "application_error"
+            else:
+                change.cancel()
+                reason = "interrupted"
+
+        if case != "busy":
+            # The first Stop or failed application starts the outcome write.
+            # Interrupt it while its real database is held by a second writer.
+            with closing(sqlite3.connect(security.permission_store.db_path)) as blocker:
+                blocker.execute("BEGIN IMMEDIATE")
+                await writing.wait()
+                change.cancel()
+                await asyncio.sleep(0)
+                assert not change.done()
+            with pytest.raises(asyncio.CancelledError):
+                await change
 
     assert (
         await store.get_permission(feature.name, feature.tool_name)
@@ -555,9 +604,11 @@ async def test_approved_change_cancelled_before_admission(tmp_path, monkeypatch)
     assert not await store.get_audit_log()
     outcome, approval = await security.permission_store.get_audit_log()
     assert approval["decision"] == "user_approved"
-    assert outcome["decision"] == "unconfirmed"
+    assert outcome["decision"] == (
+        "unconfirmed" if case in {"stop", "write_failed"} else "not_applied"
+    )
     assert json.loads(outcome["args_summary"]) == {
         **request.tool_args,
         "approval_audit_id": approval["id"],
-        "reason": "interrupted",
+        "reason": reason,
     }

@@ -325,10 +325,9 @@ async def request_peer_feature_change(
             )
         operation = "permissions"
     approved_permissions = None
+    applying_permissions = False
 
     async def record_failure(decision: str, reason: str) -> None:
-        if approved_permissions is None:
-            return
         # The target may have retired. Record the actual outcome alongside
         # the original operator decision, without copying exception details.
         try:
@@ -390,7 +389,14 @@ async def request_peer_feature_change(
             changes = dict(permissions)
             store = _permission_store(target, current, feature_name, changes)
             admin_did = admin.agent.did
-            plan = await store.preview_permission_changes(feature_name, changes)
+            try:
+                plan = await store.preview_permission_changes(feature_name, changes)
+            except sqlite3.Error as error:
+                if is_execution_control_error(error):
+                    raise
+                return ToolResult.failed(
+                    "Kestrel could not read the peer's permissions. No approval was requested."
+                )
             details.update(
                 actor=actor,
                 admin_did=admin_did,
@@ -465,8 +471,10 @@ async def request_peer_feature_change(
                     )
 
             async def apply():
+                nonlocal applying_permissions
                 validate()
                 if plan:
+                    applying_permissions = True
                     await store.apply_permission_changes(
                         plan, approved_permissions, validate=validate
                     )
@@ -497,36 +505,54 @@ async def request_peer_feature_change(
                 admission_timeout=_ADMISSION_SECONDS,
             )
     except (asyncio.CancelledError, Exception) as error:
-        if isinstance(error, asyncio.CancelledError) or is_execution_control_error(
-            error
-        ):
-            # A withdrawal can race an already-admitted commit. Join the
-            # audit write even on another Stop and preserve the original signal.
-            if approved_permissions is not None:
-                outcome = await await_owned_operation(
-                    record_failure("unconfirmed", "interrupted"), retain_originals=True
-                )
-                if outcome.error is not None or outcome.cancellation is not None:
-                    raise execution_observation_error(
-                        error,
-                        outcome.error,
-                        outcome.cancellation,
-                        prefer_cancellation=True,
-                    )
-            raise
-        if isinstance(
+        interrupted = isinstance(
+            error, asyncio.CancelledError
+        ) or is_execution_control_error(error)
+        refused = isinstance(
             error,
             (HostAuthorityError, PeerFeatureChangeRefused, PermissionChangeRefused),
-        ):
-            await record_failure("not_applied", "revalidation_failed")
+        )
+        timed_out = isinstance(error, TimeoutError)
+        busy_peer = (
+            timed_out and approved_permissions is not None and not applying_permissions
+        )
+        if approved_permissions is not None:
+            # Admission timeout precedes any write. A withdrawal or failure
+            # during application can race an already-admitted commit.
+            if interrupted:
+                status, reason = "unconfirmed", "interrupted"
+            elif refused:
+                status, reason = "not_applied", "revalidation_failed"
+            elif busy_peer:
+                status, reason = "not_applied", "admission_timeout"
+            else:
+                status, reason = "unconfirmed", "application_error"
+
+            # A Stop can arrive even while recording an ordinary refusal.
+            # Keep ownership of every outcome write through completion.
+            outcome = await await_owned_operation(
+                record_failure(status, reason), retain_originals=True
+            )
+            if outcome.error is not None or outcome.cancellation is not None:
+                raise execution_observation_error(
+                    error if interrupted else None,
+                    outcome.error,
+                    outcome.cancellation,
+                    prefer_cancellation=True,
+                )
+        if interrupted:
+            raise
+        if refused:
             return ToolResult.failed(str(error))
-        if isinstance(error, TimeoutError):
-            await record_failure("not_applied", "admission_timeout")
+        if timed_out:
+            if busy_peer:
+                return ToolResult.failed(
+                    "The peer was busy. No permissions changed. Ask again when it is idle."
+                )
             return ToolResult.failed(
                 "The feature change timed out. Check its state before retrying."
             )
         # Feature code and validation errors can quote stored configuration.
-        await record_failure("unconfirmed", "application_error")
         logger.warning(
             "Peer feature %s did not complete (%s)", operation, type(error).__name__
         )
