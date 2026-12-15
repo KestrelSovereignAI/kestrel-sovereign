@@ -133,6 +133,106 @@ async def test_receive_does_not_emit_credit_while_original_output_is_paused(tmp_
         assert await listener.receive() == b"requires new credit"
 
 
+@pytest.mark.parametrize("pressure", ["pause", "credit"])
+async def test_original_egress_refuses_revocation_while_write_is_waiting(tmp_path, pressure):
+    async with _original_peers(tmp_path) as (listener, connector):
+        await listener.wait_ready()
+        await connector.wait_ready()
+        if pressure == "credit":
+            await listener.send(b"preceding allowed frame")
+        else:
+            listener.pause_writing()
+        entered = asyncio.Event()
+        revoked = asyncio.Event()
+        checks = []
+
+        async def require_original_work():
+            checks.append(revoked.is_set())
+            if revoked.is_set():
+                raise ExecutionAuthorityError("original egress was revoked")
+
+        async def send_protected():
+            entered.set()
+            with pytest.raises(ExecutionAuthorityError, match="original egress was revoked"):
+                await listener.send(b"protected fixture", before_write=require_original_work)
+
+        async with asyncio.TaskGroup() as group:
+            sending = group.create_task(send_protected())
+            await entered.wait()
+            assert not sending.done()
+            assert checks == []
+            revoked.set()
+            if pressure == "credit":
+                assert await connector.receive() == b"preceding allowed frame"
+            else:
+                listener.resume_writing()
+        assert checks == [True]
+        assert not listener._awaiting_credit
+        with pytest.raises(AuthenticatedChannelError):
+            await connector.receive()
+        with pytest.raises(AuthenticatedChannelError):
+            await listener.send(b"replacement", before_write=require_original_work)
+
+
+async def test_original_egress_checks_again_after_pressure_inside_guard(tmp_path):
+    async with _original_peers(tmp_path) as (listener, connector):
+        await listener.wait_ready()
+        await connector.wait_ready()
+        checked = asyncio.Event()
+        continue_check = asyncio.Event()
+        calls = []
+
+        async def require_original_work():
+            calls.append(True)
+            if len(calls) == 1:
+                checked.set()
+                await continue_check.wait()
+
+        async with asyncio.TaskGroup() as group:
+            sending = group.create_task(
+                listener.send(b"protected once", before_write=require_original_work)
+            )
+            await checked.wait()
+            listener.pause_writing()
+            continue_check.set()
+            await asyncio.sleep(0)
+            assert not sending.done()
+            listener.resume_writing()
+        assert calls == [True, True]
+        assert await connector.receive() == b"protected once"
+
+
+async def test_original_egress_rechecks_after_pause_and_resume_during_guard(tmp_path):
+    async with _original_peers(tmp_path) as (listener, connector):
+        await listener.wait_ready()
+        await connector.wait_ready()
+        observed, proceed = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def require_original_work():
+            calls.append(True)
+            if len(calls) == 1:
+                observed.set()
+                await proceed.wait()
+            else:
+                raise ExecutionAuthorityError("earlier output check was withdrawn")
+
+        async def send_protected():
+            with pytest.raises(ExecutionAuthorityError, match="output check was withdrawn"):
+                await listener.send(b"protected fixture", before_write=require_original_work)
+
+        async with asyncio.TaskGroup() as group:
+            group.create_task(send_protected())
+            await observed.wait()
+            listener.pause_writing()
+            listener.resume_writing()
+            proceed.set()
+        assert calls == [True, True]
+        assert not listener._awaiting_credit
+        with pytest.raises(AuthenticatedChannelError):
+            await connector.receive()
+
+
 async def test_disconnect_withdraws_input_and_does_not_return_before_original_local_cleanup(tmp_path):
     async with _original_peers(tmp_path) as (listener, connector):
         await listener.wait_ready()
