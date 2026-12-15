@@ -20,12 +20,20 @@ import pytest
 from kestrel_sovereign.inception_service import generate_secp256k1_keypair
 from kestrel_sovereign.multi_agent.config import LocalAgentConfig
 from kestrel_sovereign.spawn.delegated_wallet import (
+    REFUSAL_CAPABILITY_NOT_DECLARED,
+    REFUSAL_DURABLE_CHILD_PROVISIONING,
+    REFUSAL_NESTED_DELEGATED_WALLET,
     BudgetAllocation,
     BudgetExceededError,
+    DelegatedSettlementRefused,
     DelegatedWallet,
     create_delegated_wallet,
     release_delegated_wallet,
 )
+from tests.utils.settlement_wallet import SettlementWallet
+
+#: The parent agent's storage, which a declaring wallet settles on (#4328).
+_SQLITE = SimpleNamespace(backend_type="sqlite")
 
 
 class FakeWallet:
@@ -374,7 +382,7 @@ async def test_shutdown_all_releases_outstanding_holds(tmp_path):
 
     parent = SimpleNamespace(
         _private_key=generate_secp256k1_keypair()[0], identity=None, agent_id="did:p", features={},
-        wallet=FakeWallet(initial_balance=Decimal("100")),
+        wallet=SettlementWallet(agent_id="did:p", initial_balance=Decimal("100")), _raw_storage=_SQLITE,
         shutdown=AsyncMock(),
     )
     child = SimpleNamespace(agent_id="did:c", wallet=None, wallet_agent=None)
@@ -494,7 +502,7 @@ async def test_spawn_holds_budget_and_terminate_releases(tmp_path):
 
     parent = SimpleNamespace(
         _private_key=generate_secp256k1_keypair()[0], identity=None, agent_id="did:p", features={},
-        wallet=FakeWallet(initial_balance=Decimal("100")),
+        wallet=SettlementWallet(agent_id="did:p", initial_balance=Decimal("100")), _raw_storage=_SQLITE,
     )
     child = SimpleNamespace(agent_id="did:c", wallet=None, wallet_agent=None)
     mgr = _mgr_with_mock_child(child, base_data_dir=tmp_path)
@@ -528,21 +536,20 @@ async def test_spawn_cancellation_after_provider_allocation_refunds_tracked_hold
     manager = AgentManager(base_data_dir=tmp_path)
     provider_returned_with_lifecycle_lock = asyncio.Event()
 
-    class LockHoldingProvisioner(DurableProvisioningWallet):
-        async def reserve_and_provision_delegated_child_wallet(self, **kwargs):
-            child_wallet = await super().reserve_and_provision_delegated_child_wallet(
-                **kwargs
-            )
+    class LockHoldingProvisioner(SettlementWallet):
+        async def reserve_delegated_allocation(self, **kwargs):
+            reserved = await super().reserve_delegated_allocation(**kwargs)
             await manager._a2a_lifecycle_lock.acquire()
             provider_returned_with_lifecycle_lock.set()
-            return child_wallet
+            return reserved
 
     parent = SimpleNamespace(
         _private_key=generate_secp256k1_keypair()[0],
         identity=None,
         agent_id="did:test:provider-parent",
         features={},
-        wallet=LockHoldingProvisioner(initial_balance=Decimal("100")),
+        wallet=LockHoldingProvisioner(agent_id="did:test:provider-parent", initial_balance=Decimal("100")),
+        _raw_storage=_SQLITE,
     )
     child = SimpleNamespace(
         agent_id="did:test:provider-child", wallet=None, wallet_agent=None,
@@ -612,25 +619,24 @@ async def test_spawn_cancellation_after_provider_allocation_refunds_tracked_hold
 
 
 @pytest.mark.asyncio
-async def test_shutdown_releases_nested_budgets_leaf_first():
-    """Graceful shutdown releases a budgeted grandchild before its budgeted
-    parent, so ALL unspent funds flow back to the root (not stranded in an
-    already-released parent wallet)."""
+async def test_a_nested_budgeted_spawn_is_refused_until_leaf_first_settlement():
+    """A budgeted child's own delegated wallet cannot yet settle a budgeted
+    grandchild's refund (#4328 PR-B): that spawn is refused by name, before
+    any allocation, so no nested hold exists to strand."""
     from kestrel_sovereign.multi_agent.agent_manager import AgentManager
+    from kestrel_sovereign.spawn.mandate import SpawnMandate
 
-    root = FakeWallet(initial_balance=Decimal("100"))
+    root = SettlementWallet(agent_id="did:root", initial_balance=Decimal("100"))
     child_dw = await create_delegated_wallet(root, "did:root", "did:child", Decimal("30"))
-    gc_dw = await create_delegated_wallet(child_dw, "did:child", "did:gc", Decimal("20"))
-    assert root.get_balance() == Decimal("70")   # 30 held from root
-    assert child_dw.spent == Decimal("20")        # 20 held for grandchild
-
-    mgr = AgentManager()
-    # Insertion order = spawn order (ancestor before descendant).
-    mgr._child_budgets = {"child": (child_dw, root), "gc": (gc_dw, child_dw)}
-    await mgr.shutdown_all()
-
-    # gc released first (refunds child) → child released → full 30 back to root.
-    assert root.get_balance() == Decimal("100")
+    parent = SimpleNamespace(agent_id="did:child", wallet=child_dw, _raw_storage=_SQLITE)
+    mandate = SpawnMandate(
+        parent_did="did:child", purpose="x", budget_allocation=Decimal("20"),
+        ttl_seconds=60,
+    )
+    with pytest.raises(DelegatedSettlementRefused) as refused:
+        AgentManager()._validate_budget_precondition(parent, mandate)
+    assert refused.value.reason == REFUSAL_NESTED_DELEGATED_WALLET
+    assert child_dw.spent == Decimal("0")
 
 
 @pytest.mark.asyncio
@@ -642,7 +648,7 @@ async def test_direct_remove_agent_releases_budget(tmp_path):
 
     parent = SimpleNamespace(
         _private_key=generate_secp256k1_keypair()[0], identity=None, agent_id="did:p", features={},
-        wallet=FakeWallet(initial_balance=Decimal("100")),
+        wallet=SettlementWallet(agent_id="did:p", initial_balance=Decimal("100")), _raw_storage=_SQLITE,
     )
     child = SimpleNamespace(
         agent_id="did:c", wallet=None, wallet_agent=None, shutdown=AsyncMock()
@@ -685,13 +691,13 @@ async def test_direct_remove_agent_releases_budget(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_budget_allocation_helper_leaves_child_cleanup_to_spawn_owner():
+async def test_budget_allocation_helper_leaves_child_cleanup_to_spawn_owner(tmp_path):
     """Allocation failure alone must not bypass receipt-first spawn rollback."""
 
     from kestrel_sovereign.multi_agent.agent_manager import AgentManager
     from kestrel_sovereign.spawn.mandate import SpawnMandate
 
-    manager = AgentManager()
+    manager = AgentManager(base_data_dir=tmp_path)
     parent = SimpleNamespace(
         agent_id="did:test:budget-parent",
         wallet=FakeWallet(initial_balance=Decimal("100")),
@@ -751,7 +757,7 @@ async def test_budget_allocation_failure_revokes_receipt_before_child_shutdown(
         identity=None,
         agent_id="did:test:budget-parent-non-hosted",
         features={},
-        wallet=FakeWallet(initial_balance=Decimal("100")),
+        wallet=SettlementWallet(agent_id="did:test:budget-parent-non-hosted", initial_balance=Decimal("100")), _raw_storage=_SQLITE,
     )
 
     async def close_child() -> None:
@@ -837,16 +843,19 @@ async def test_casefolded_delegated_hold_blocks_new_child_admission() -> None:
 
 
 @pytest.mark.asyncio
-async def test_terminate_child_keeps_retry_tracking_after_refund_failure() -> None:
+async def test_terminate_child_keeps_retry_tracking_after_refund_failure(tmp_path) -> None:
     """A failed stop-then-refund retains the parent edge and mandate for retry."""
 
     from kestrel_sovereign.multi_agent.agent_manager import AgentManager
     from kestrel_sovereign.spawn.mandate import SpawnMandate
 
-    manager = AgentManager()
+    manager = AgentManager(base_data_dir=tmp_path)
     child = SimpleNamespace(agent_id="did:test:retry-child", shutdown=AsyncMock())
     entry = (object(), object())
-    mandate = SpawnMandate(parent_did="did:test:retry-parent", purpose="retry")
+    mandate = SpawnMandate(
+        parent_did="did:test:retry-parent", child_did="did:test:retry-child",
+        purpose="retry",
+    )
     manager._agents["retry-child"] = child
     manager._agent_names[child.agent_id] = "retry-child"
     manager._child_budgets["retry-child"] = entry
@@ -881,13 +890,13 @@ async def test_terminate_child_keeps_retry_tracking_after_refund_failure() -> No
 
 
 @pytest.mark.asyncio
-async def test_terminate_child_prunes_tracking_after_completed_removal_cancellation() -> None:
+async def test_terminate_child_prunes_tracking_after_completed_removal_cancellation(tmp_path) -> None:
     """A terminal DELETE cancellation must not consume a spawn-cap slot forever."""
 
     from kestrel_sovereign.multi_agent.agent_manager import AgentManager
     from kestrel_sovereign.spawn.mandate import SpawnMandate
 
-    manager = AgentManager()
+    manager = AgentManager(base_data_dir=tmp_path)
     child = SimpleNamespace(
         agent_id="did:test:cancelled-child", shutdown=AsyncMock()
     )
@@ -920,52 +929,54 @@ async def test_terminate_child_prunes_tracking_after_completed_removal_cancellat
 
 
 @pytest.mark.asyncio
-async def test_terminate_child_cascade_releases_nested_to_root():
-    """terminate_child (the path budgeted children are torn down through) stops
-    and releases a budgeted grandchild before its parent, so all held funds flow
-    back to the root."""
+async def test_the_always_credit_fake_declares_nothing_and_is_refused():
+    """``DurableHoldOnlyWallet`` credits on every release call: methods are not
+    the exactly-once guarantee. It declares no settlement capability, so a
+    budgeted spawn on it is refused by name before any allocation (#4328)."""
     from kestrel_sovereign.multi_agent.agent_manager import AgentManager
+    from kestrel_sovereign.spawn.mandate import SpawnMandate
 
-    root = FakeWallet(initial_balance=Decimal("100"))
-    child_dw = await create_delegated_wallet(root, "did:root", "did:child", Decimal("30"))
-    gc_dw = await create_delegated_wallet(child_dw, "did:child", "did:gc", Decimal("20"))
-    assert root.get_balance() == Decimal("70")
-
-    mgr = AgentManager()
-    mgr._agents = {
-        "child": SimpleNamespace(agent_id="did:child", shutdown=AsyncMock()),
-        "gc": SimpleNamespace(agent_id="did:gc", shutdown=AsyncMock()),
-    }
-    # root spawned child; child spawned gc.
-    mgr._parent_children = {"did:root": ["child"], "did:child": ["gc"]}
-    mgr._child_budgets = {"child": (child_dw, root), "gc": (gc_dw, child_dw)}
-    _use_runtime_projection_as_authority_test_double(mgr)
-
-    await mgr.terminate_child("did:root", "child")
-    assert root.get_balance() == Decimal("100")   # gc released into child, then child to root
+    wallet = DurableHoldOnlyWallet(initial_balance=Decimal("100"))
+    parent = SimpleNamespace(agent_id="did:p", wallet=wallet, _raw_storage=_SQLITE)
+    mandate = SpawnMandate(
+        parent_did="did:p", purpose="x", budget_allocation=Decimal("30"),
+        ttl_seconds=60,
+    )
+    with pytest.raises(DelegatedSettlementRefused) as refused:
+        AgentManager()._validate_budget_precondition(parent, mandate)
+    assert refused.value.reason == REFUSAL_CAPABILITY_NOT_DECLARED
+    assert wallet.reserve_calls == []
+    assert wallet.get_balance() == Decimal("100")
 
 
 @pytest.mark.asyncio
-async def test_remove_agent_is_single_agent_release():
+async def test_remove_agent_is_single_agent_release(tmp_path):
     """remove_agent is a leaf primitive: it releases only the NAMED agent's hold
     and does not cascade (nested teardown is terminate_child's job). A childless
     budgeted agent's hold returns to its parent."""
     from kestrel_sovereign.multi_agent.agent_manager import AgentManager
 
-    parent = FakeWallet(initial_balance=Decimal("100"))
+    parent = SettlementWallet(agent_id="did:p", initial_balance=Decimal("100"))
     dw = await create_delegated_wallet(parent, "did:p", "did:c", Decimal("30"))
     assert parent.get_balance() == Decimal("70")
 
-    mgr = AgentManager()
-    mgr._agents = {"c": SimpleNamespace(agent_id="did:c", shutdown=AsyncMock())}
+    mgr = AgentManager(base_data_dir=tmp_path)
+    mgr._agents = {
+        "c": SimpleNamespace(agent_id="did:c", shutdown=AsyncMock()),
+        # The live creditor, holding the very wallet that reserved the hold.
+        "p": SimpleNamespace(agent_id="did:p", wallet=parent, shutdown=AsyncMock()),
+    }
+    mgr._agent_names = {"did:c": "c", "did:p": "p"}
     mgr._child_budgets = {"c": (dw, parent)}
 
     await mgr.remove_agent("c")
     assert parent.get_balance() == Decimal("100")   # own hold released
+    assert parent.credits == [Decimal("30")]           # once
+    assert mgr._delegated_obligations().obligations() == []
 
 
 @pytest.mark.asyncio
-async def test_remove_agent_refuses_budgeted_parent():
+async def test_remove_agent_refuses_budgeted_parent(tmp_path):
     """remove_agent (single-agent primitive) refuses to delete an agent that has
     budgeted descendants — that would strand their holds; use terminate_child."""
     from kestrel_sovereign.multi_agent.agent_manager import AgentManager
@@ -974,7 +985,7 @@ async def test_remove_agent_refuses_budgeted_parent():
     child_dw = await create_delegated_wallet(root, "did:root", "did:child", Decimal("30"))
     gc_dw = await create_delegated_wallet(child_dw, "did:child", "did:gc", Decimal("20"))
 
-    mgr = AgentManager()
+    mgr = AgentManager(base_data_dir=tmp_path)
     mgr._agents = {
         "child": SimpleNamespace(agent_id="did:child", shutdown=AsyncMock()),
         "gc": SimpleNamespace(agent_id="did:gc", shutdown=AsyncMock()),
@@ -1024,44 +1035,52 @@ async def test_budget_refused_without_funded_parent_wallet():
 
 
 @pytest.mark.asyncio
-async def test_budget_refused_when_parent_cannot_afford():
+async def test_budget_refused_when_parent_cannot_afford(tmp_path):
     from kestrel_sovereign.spawn.mandate import SpawnMandate
 
     parent = SimpleNamespace(
         _private_key=generate_secp256k1_keypair()[0], identity=None, agent_id="did:p", features={},
-        wallet=FakeWallet(initial_balance=Decimal("3")),
+        wallet=SettlementWallet(agent_id="did:p", initial_balance=Decimal("3")), _raw_storage=_SQLITE,
     )
     child = SimpleNamespace(agent_id="did:c", wallet=None, wallet_agent=None)
-    mgr = _mgr_with_mock_child(child)
+    mgr = _mgr_with_mock_child(child, base_data_dir=tmp_path)
     _register_spawn_parent(mgr, parent)
 
     mandate = SpawnMandate(parent_did="did:p", purpose="x", budget_allocation=Decimal("50"))
-    with pytest.raises(ValueError, match="cannot afford"):
+    # The declaring wallet's durable reserve is the affordability authority.
+    with pytest.raises(ValueError, match="Failed to debit parent wallet"):
         await mgr.spawn_agent("Kid", parent, mandate)
+    assert parent.wallet.get_balance() == Decimal("3")
+    assert parent.wallet.allocations == {}
 
 
 @pytest.mark.asyncio
-async def test_agent_manager_bypasses_stale_preflight_for_durable_provisioner():
-    """Only the provider's atomic reserve may decide a durable spawn budget."""
+async def test_a_spawn_that_would_provision_a_durable_child_is_refused_by_name():
+    """Until #4328 PR-B settles the child-fencing release, a wallet that would
+    provision through ``reserve_and_provision_delegated_child_wallet`` is
+    refused by name, even when it declares the settlement capability."""
 
     from kestrel_sovereign.multi_agent.agent_manager import AgentManager
     from kestrel_sovereign.spawn.mandate import SpawnMandate
 
-    # ``DurableProvisioningWallet.can_afford`` deliberately raises: it models
-    # a cross-process stale snapshot, while its reserve/provision seam is the
-    # authoritative transaction exercised by the wallet package regression.
-    parent = SimpleNamespace(
-        agent_id="did:p",
-        wallet=DurableProvisioningWallet(initial_balance=Decimal("30")),
-    )
+    class DeclaringProvisioner(DurableProvisioningWallet):
+        kestrel_delegated_settlement_capability = (
+            SettlementWallet.kestrel_delegated_settlement_capability
+        )
+        delegated_allocation_status = SettlementWallet.delegated_allocation_status
+
+    wallet = DeclaringProvisioner(initial_balance=Decimal("30"))
+    parent = SimpleNamespace(agent_id="did:p", wallet=wallet, _raw_storage=_SQLITE)
     mandate = SpawnMandate(
         parent_did="did:p",
         purpose="x",
         budget_allocation=Decimal("30"),
         ttl_seconds=60,
     )
-
-    AgentManager()._validate_budget_precondition(parent, mandate)
+    with pytest.raises(DelegatedSettlementRefused) as refused:
+        AgentManager()._validate_budget_precondition(parent, mandate)
+    assert refused.value.reason == REFUSAL_DURABLE_CHILD_PROVISIONING
+    assert wallet.provision_calls == [] and wallet.reserve_calls == []
 
 
 @pytest.mark.asyncio

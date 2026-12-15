@@ -53,6 +53,8 @@ Tests that deliberately exercise path resolution opt out with
 
 from __future__ import annotations
 
+import os
+
 import pytest
 import pytest_asyncio
 
@@ -133,6 +135,31 @@ def _isolate_unit_host_runtime_paths(_isolate_host_runtime_paths, monkeypatch):
     )
 
     yield root
+
+
+@pytest.fixture(autouse=True)
+def _no_delegated_obligations_in_the_checkout():
+    """No unit test writes delegated refund obligations into the cwd (#4328).
+
+    ``AgentManager()`` without ``base_data_dir`` uses the working directory,
+    and its obligation store is durable host state: a file left there would
+    leak one test's unsettled refunds into every later test's removal
+    checks. A test that refunds passes ``base_data_dir=tmp_path``.
+    """
+    from kestrel_sovereign.spawn.delegated_obligations import (
+        DELEGATED_OBLIGATIONS_FILENAME,
+    )
+
+    # ``os.path``, not ``Path.exists``: a test may patch ``Path`` class-wide.
+    stray = os.path.join(os.getcwd(), "agent_data", DELEGATED_OBLIGATIONS_FILENAME)
+    existed = os.path.lexists(stray)
+    yield
+    if not existed and os.path.lexists(stray):
+        os.remove(stray)
+        pytest.fail(
+            f"the test wrote delegated obligations into {stray}; pass "
+            "base_data_dir=tmp_path to its AgentManager"
+        )
 
 
 @pytest.fixture(autouse=True)

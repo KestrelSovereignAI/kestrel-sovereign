@@ -856,6 +856,10 @@ Runtime security policy can still deny a discovered tool at call time; static ge
   - `POST /api/host/hold`
   - `GET /api/host/hold/receipts`
   - `POST /api/host/hold/release`
+- [`kestrel_sovereign/endpoints/host_releases.py`](kestrel_sovereign/endpoints/host_releases.py)
+  - `POST /api/host/delegated-obligations/resolve`
+  - `POST /api/host/delegated-obligations/settle`
+  - `POST /api/host/releases/failed-storage/{name}`
 - [`kestrel_sovereign/endpoints/host_stop.py`](kestrel_sovereign/endpoints/host_stop.py)
   - `POST /api/host/stop`
   - `GET /api/host/stop/circuit`

@@ -12,14 +12,30 @@ Hold/Release Lifecycle:
 """
 
 import asyncio
+import enum
 import hashlib
 import inspect
 import logging
+import sqlite3
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from typing import Any, Protocol
+from typing import Any, Optional, Protocol
+
+from kestrel_sovereign.spawn.delegated_obligations import (
+    DEFER_OPERATOR_CONFLICT_HOLD,
+    DEFER_READ_UNAVAILABLE_RETRYING,
+    DEFER_REQUIRES_CHILD_FENCING_RELEASE,
+    DEFER_REQUIRES_WALLET_ZERO_CLOSE,
+    READ_UNAVAILABLE_AFTER_CALL,
+    READ_UNAVAILABLE_AT_STATUS,
+    SOURCE_ALLOCATION_NOT_FOUND,
+    SOURCE_AMOUNT_MISMATCH,
+    SOURCE_CALL_RETURNED_STILL_HELD,
+    SOURCE_RELEASE_REJECTED,
+    SOURCE_STATUS_READ_ERROR,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -169,6 +185,645 @@ def has_durable_delegated_child_wallet_provisioning_contract(wallet: object) -> 
     return _has_direct_callable_contract(
         wallet, "reserve_and_provision_delegated_child_wallet"
     )
+
+
+# ----------------------------------------------------------------------
+# Declared delegated settlement (#4328: rv-4328-4..-6, ct-4328-3 Part C,
+# rv-4328-17).
+#
+# Exactly-once settlement of a delegated refund is the creditor wallet's own
+# guarantee: it credits and marks the allocation ``released`` in one
+# transaction keyed by the allocation. Core never infers that guarantee from
+# method names. A wallet states it by declaring a
+# :class:`DelegatedSettlementCapability` under
+# ``DELEGATED_SETTLEMENT_CAPABILITY_ATTRIBUTE`` on the wallet object itself
+# (a proxy such as ``DelegatedWallet`` cannot lend an ancestor's), naming the
+# exact status shape its read returns and the class its read raises for an
+# allocation it does not have. Core settles only on that read.
+# ----------------------------------------------------------------------
+
+#: The attribute a wallet declares its settlement capability under.
+DELEGATED_SETTLEMENT_CAPABILITY_ATTRIBUTE = "kestrel_delegated_settlement_capability"
+#: The key and fields of the status read, exactly, in this order.
+DELEGATED_ALLOCATION_STATUS_KEY: tuple[str, ...] = ("allocation_id", "agent_id")
+DELEGATED_ALLOCATION_STATUS_FIELDS: tuple[str, ...] = (
+    "released", "amount", "currency", "durable_child",
+)
+#: The wallet method that reads one allocation's status.
+DELEGATED_ALLOCATION_STATUS_METHOD = "delegated_allocation_status"
+#: The wallet method that closes a fully spent allocation with no durable
+#: child wallet (kestrel-feature-wallet#16 item 3). Core calls it only when
+#: the capability declares ``close_spent_allocation``.
+CLOSE_SPENT_DELEGATED_ALLOCATION_METHOD = "close_spent_delegated_allocation"
+#: Declared NotFound classes that would match too much (rv-4328-17 (b)).
+_TOO_BROAD_NOT_FOUND: tuple[type, ...] = (ValueError, Exception, BaseException)
+
+
+@dataclass(frozen=True)
+class DelegatedAllocationStatus:
+    """One delegated allocation as the creditor wallet records it.
+
+    Keyed ``(allocation_id, agent_id)``, where ``agent_id`` is the creditor's
+    DID. ``released`` is True once the wallet has credited the allocation back
+    in the same transaction that marked it released; ``amount`` and
+    ``currency`` are what that release credited. ``durable_child`` is True when
+    the allocation provisioned a durable child wallet, whose release must also
+    fence the child (``release_and_fence_delegated_child_wallet``).
+    """
+
+    allocation_id: str
+    agent_id: str
+    released: bool
+    amount: Decimal
+    currency: str
+    durable_child: bool
+
+
+@dataclass(frozen=True)
+class DelegatedSettlementCapability:
+    """What a wallet explicitly declares about delegated settlement.
+
+    ``status_key`` and ``status_fields`` must name
+    ``DELEGATED_ALLOCATION_STATUS_KEY`` and ``DELEGATED_ALLOCATION_STATUS_FIELDS``
+    exactly: a declaration naming another shape is refused by name.
+
+    ``status_not_found_error`` is the class, as a class object, the status
+    read raises for an allocation the wallet does not have (rv-4328-17).
+    Core classifies a status-read error with ``isinstance`` against it,
+    first, and never by name or message. It must be a subclass of
+    ``Exception`` other than ``ValueError``, ``Exception`` or
+    ``BaseException`` themselves.
+
+    ``child_fencing_release`` declares that the wallet's
+    ``release_and_fence_delegated_child_wallet`` settles a durable child.
+    ``close_spent_allocation`` declares that its
+    ``close_spent_delegated_allocation`` closes a fully spent allocation:
+    without it, core never closes one (it defers ``requires_wallet_zero_close``).
+    """
+
+    status_key: tuple[str, ...]
+    status_fields: tuple[str, ...]
+    status_method: str = DELEGATED_ALLOCATION_STATUS_METHOD
+    status_not_found_error: Optional[type] = None
+    child_fencing_release: bool = False
+    close_spent_allocation: bool = False
+
+
+#: Why a wallet cannot back a budgeted spawn. Every refusal names one.
+REFUSAL_NO_WALLET = "no_wallet"
+REFUSAL_PLAIN_DEPOSIT_WALLET = "plain_deposit_wallet"
+REFUSAL_POSTGRESQL_WALLET = "postgresql_wallet_unsupported"
+REFUSAL_WALLET_STORAGE_UNKNOWN = "wallet_storage_unknown"
+REFUSAL_CAPABILITY_NOT_DECLARED = "settlement_capability_not_declared"
+REFUSAL_CAPABILITY_MALFORMED = "settlement_capability_malformed"
+REFUSAL_STATUS_SHAPE_MISMATCH = "settlement_status_shape_mismatch"
+REFUSAL_NOT_FOUND_CLASS_MISSING = "settlement_not_found_class_missing"
+REFUSAL_NOT_FOUND_CLASS_INVALID = "settlement_not_found_class_invalid"
+REFUSAL_NOT_FOUND_CLASS_TOO_BROAD = "settlement_not_found_class_too_broad"
+REFUSAL_CLOSE_SPENT_CONTRACT_MISSING = "settlement_close_spent_contract_missing"
+REFUSAL_RELEASE_CONTRACT_MISSING = "settlement_release_contract_missing"
+REFUSAL_DURABLE_CHILD_PROVISIONING = "durable_child_provisioning_not_yet_settled"
+REFUSAL_CHILD_SPAWN_RIGHTS = "child_spawn_rights_require_child_fencing_release"
+REFUSAL_NESTED_DELEGATED_WALLET = "nested_delegated_budget_not_yet_settled"
+
+
+class DelegatedSettlementRefused(ValueError):
+    """A budgeted spawn refused before any allocation, with a named reason."""
+
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(f"Spawn refused ({reason}): {detail}")
+        self.reason = reason
+
+
+def _durable_allocation_methods(wallet: object) -> bool:
+    return any(
+        _has_direct_callable_contract(wallet, name)
+        for name in (
+            "reserve_delegated_allocation",
+            "release_delegated_allocation",
+            DELEGATED_ALLOCATION_STATUS_METHOD,
+        )
+    )
+
+
+def _validate_declared_capability(
+    wallet: object, declared: object,
+) -> DelegatedSettlementCapability:
+    """Return ``declared`` if it is a complete capability for ``wallet``.
+
+    Refused by name: not a ``DelegatedSettlementCapability``; another status
+    shape, or a status read the wallet does not have; a NotFound class that
+    is missing, not an ``Exception`` class, or too broad (rv-4328-17 (b)); a
+    declared spent-allocation close the wallet does not have; and a wallet
+    without the durable release it settles through. Nothing here has a side
+    effect. A spawn also needs the durable reserve
+    (``require_delegated_settlement_capability``); settlement does not.
+    """
+    if not isinstance(declared, DelegatedSettlementCapability):
+        raise DelegatedSettlementRefused(
+            REFUSAL_CAPABILITY_MALFORMED,
+            "the parent wallet's declared settlement capability is not a "
+            "DelegatedSettlementCapability.",
+        )
+    # Compared as declared, never converted: ``tuple(None)`` would raise a
+    # ``TypeError`` instead of this named refusal.
+    if (
+        type(declared.status_key) is not tuple
+        or type(declared.status_fields) is not tuple
+        or declared.status_key != DELEGATED_ALLOCATION_STATUS_KEY
+        or declared.status_fields != DELEGATED_ALLOCATION_STATUS_FIELDS
+        or declared.status_method != DELEGATED_ALLOCATION_STATUS_METHOD
+        or not _has_direct_callable_contract(wallet, declared.status_method)
+    ):
+        raise DelegatedSettlementRefused(
+            REFUSAL_STATUS_SHAPE_MISMATCH,
+            "the parent wallet's declared status read must be "
+            f"{DELEGATED_ALLOCATION_STATUS_METHOD} keyed "
+            f"{DELEGATED_ALLOCATION_STATUS_KEY} returning "
+            f"{DELEGATED_ALLOCATION_STATUS_FIELDS}.",
+        )
+    not_found = declared.status_not_found_error
+    if not_found is None:
+        raise DelegatedSettlementRefused(
+            REFUSAL_NOT_FOUND_CLASS_MISSING,
+            "the parent wallet's declared status read does not name the class "
+            "it raises for an allocation it does not have "
+            "(status_not_found_error; KestrelSovereignAI/kestrel-feature-wallet#16).",
+        )
+    if any(not_found is broad for broad in _TOO_BROAD_NOT_FOUND):
+        raise DelegatedSettlementRefused(
+            REFUSAL_NOT_FOUND_CLASS_TOO_BROAD,
+            f"the parent wallet's declared NotFound class {not_found!r} would "
+            "classify every status-read error as a missing allocation.",
+        )
+    if not (isinstance(not_found, type) and issubclass(not_found, Exception)):
+        raise DelegatedSettlementRefused(
+            REFUSAL_NOT_FOUND_CLASS_INVALID,
+            f"the parent wallet's declared NotFound class {not_found!r} is not "
+            "a subclass of Exception.",
+        )
+    if type(declared.close_spent_allocation) is not bool or type(
+        declared.child_fencing_release
+    ) is not bool:
+        raise DelegatedSettlementRefused(
+            REFUSAL_CAPABILITY_MALFORMED,
+            "the parent wallet's declared release flags must be booleans.",
+        )
+    if declared.close_spent_allocation and not _has_direct_callable_contract(
+        wallet, CLOSE_SPENT_DELEGATED_ALLOCATION_METHOD
+    ):
+        raise DelegatedSettlementRefused(
+            REFUSAL_CLOSE_SPENT_CONTRACT_MISSING,
+            "the parent wallet declares close_spent_allocation but has no "
+            f"{CLOSE_SPENT_DELEGATED_ALLOCATION_METHOD}.",
+        )
+    if not _has_direct_callable_contract(wallet, "release_delegated_allocation"):
+        raise DelegatedSettlementRefused(
+            REFUSAL_RELEASE_CONTRACT_MISSING,
+            "the parent wallet declares settlement but lacks the durable "
+            "release_delegated_allocation it settles through.",
+        )
+    return declared
+
+
+def require_delegated_settlement_capability(
+    wallet: object, *, storage_backend: Optional[str],
+) -> DelegatedSettlementCapability:
+    """Return ``wallet``'s declared settlement capability, or refuse by name.
+
+    Refused: no wallet; a wallet on PostgreSQL, or on storage it cannot
+    name; a plain-deposit wallet; a wallet whose durable allocation methods
+    are present but that declares no capability (a structural match is not a
+    declaration); and every incomplete declaration
+    (``_validate_declared_capability``).
+    """
+    if wallet is None:
+        raise DelegatedSettlementRefused(
+            REFUSAL_NO_WALLET,
+            "a per-child budget requires the parent to have a funded wallet "
+            "(enable the wallet feature). Spawn without a budget or fund the "
+            "parent's wallet.",
+        )
+    if isinstance(wallet, DelegatedWallet):
+        raise DelegatedSettlementRefused(
+            REFUSAL_NESTED_DELEGATED_WALLET,
+            "a budgeted parent's own delegated wallet cannot yet settle a "
+            "grandchild's refund (#4328 PR-B).",
+        )
+    if storage_backend == "postgres":
+        raise DelegatedSettlementRefused(
+            REFUSAL_POSTGRESQL_WALLET,
+            "delegated budgets are not yet settled on a PostgreSQL wallet "
+            "(KestrelSovereignAI/kestrel-feature-wallet#17).",
+        )
+    if storage_backend != "sqlite":
+        raise DelegatedSettlementRefused(
+            REFUSAL_WALLET_STORAGE_UNKNOWN,
+            f"the parent wallet's storage ({storage_backend!r}) cannot be "
+            "confirmed to settle a delegated refund exactly once.",
+        )
+    try:
+        declared = inspect.getattr_static(
+            wallet, DELEGATED_SETTLEMENT_CAPABILITY_ATTRIBUTE
+        )
+    except AttributeError:
+        if _durable_allocation_methods(wallet):
+            raise DelegatedSettlementRefused(
+                REFUSAL_CAPABILITY_NOT_DECLARED,
+                "the parent wallet has delegated allocation methods but does "
+                "not declare the delegated settlement capability; methods "
+                "alone are not a guarantee "
+                "(KestrelSovereignAI/kestrel-feature-wallet#16).",
+            ) from None
+        raise DelegatedSettlementRefused(
+            REFUSAL_PLAIN_DEPOSIT_WALLET,
+            "the parent wallet only takes plain deposits, which cannot settle "
+            "a delegated refund exactly once.",
+        ) from None
+    capability = _validate_declared_capability(wallet, declared)
+    if not _has_direct_callable_contract(wallet, "reserve_delegated_allocation"):
+        raise DelegatedSettlementRefused(
+            REFUSAL_RELEASE_CONTRACT_MISSING,
+            "the parent wallet declares settlement but lacks the durable "
+            "reserve_delegated_allocation that takes the hold.",
+        )
+    return capability
+
+
+def refuse_unsettled_delegated_spawn(
+    wallet: object,
+    capability: DelegatedSettlementCapability,
+    *, child_spawn_rights: bool,
+) -> None:
+    """Refuse, by name, a budgeted spawn PR-A of #4328 cannot settle.
+
+    A wallet that would provision a durable child through
+    ``reserve_and_provision_delegated_child_wallet`` settles only through the
+    child-fencing release, which is not yet settled as an obligation. A child
+    that would hold spawn rights needs the declared capability to cover that
+    child-fencing release too (rv-4328-5 (3)).
+    """
+    if has_durable_delegated_child_wallet_provisioning_contract(wallet):
+        raise DelegatedSettlementRefused(
+            REFUSAL_DURABLE_CHILD_PROVISIONING,
+            "the parent wallet would provision a durable child through "
+            "reserve_and_provision_delegated_child_wallet, whose settlement "
+            "is not yet supported (#4328 PR-B).",
+        )
+    if child_spawn_rights and not (
+        capability.child_fencing_release
+        and _has_direct_callable_contract(
+            wallet, "release_and_fence_delegated_child_wallet"
+        )
+    ):
+        raise DelegatedSettlementRefused(
+            REFUSAL_CHILD_SPAWN_RIGHTS,
+            "a budgeted child with spawn rights (max_child_depth > 0) "
+            "requires the parent wallet's declared settlement capability to "
+            "cover release_and_fence_delegated_child_wallet.",
+        )
+
+
+# ----------------------------------------------------------------------
+# The core ordering rule (ct-4328-3 Part C (1)-(5)) for one obligation in
+# one settlement pass.
+# ----------------------------------------------------------------------
+
+
+class DelegatedSettlementOutcome(enum.Enum):
+    """How one obligation ended one settlement pass."""
+
+    #: The wallet's status confirms the release: the obligation is settled.
+    SETTLED = "settled"
+    #: Not settled; ``reason`` is one of ``DEFERRAL_REASONS``.
+    DEFERRED = "deferred"
+
+
+@dataclass(frozen=True)
+class DelegatedSettlement:
+    """One obligation's route through one settlement pass.
+
+    ``reason`` and ``source`` are from the closed sets in
+    ``delegated_obligations``. ``read_made`` says whether a status read
+    returned or raised; ``read_unavailable_at`` names where an (f) failure
+    happened (at (1), or at (5)'s fresh read).
+    """
+
+    outcome: DelegatedSettlementOutcome
+    reason: Optional[str] = None
+    source: Optional[str] = None
+    status: Optional[DelegatedAllocationStatus] = None
+    detail: str = ""
+    read_made: bool = False
+    read_unavailable_at: Optional[str] = None
+
+
+def is_read_unavailable_error(error: BaseException) -> bool:
+    """(5)(f): a status read that could not be made, but may be made later.
+
+    ``sqlite3.OperationalError`` whose base code (``sqlite_errorcode & 0xFF``)
+    is ``SQLITE_BUSY`` or ``SQLITE_LOCKED``; ``OSError``; or a timeout
+    acquiring the wallet's balance lock, which is a ``TimeoutError`` and so an
+    ``OSError``. A runtime whose error carries no ``sqlite_errorcode`` is not
+    (f): it fails closed, never by reading the message text.
+    """
+    if isinstance(error, sqlite3.OperationalError):
+        code = getattr(error, "sqlite_errorcode", None)
+        return type(code) is int and (code & 0xFF) in (
+            sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+        )
+    return isinstance(error, OSError)
+
+
+def classify_status_read_error(
+    error: Exception, not_found: type,
+) -> tuple[str, Optional[str]]:
+    """Route a status-read error to ``(reason, source)`` (ct-4328-3 (1), (5)(e)/(f)).
+
+    The wallet's declared NotFound class is tested first, by ``isinstance``
+    (rv-4328-17). Then (f) defers ``read_unavailable_retrying``. Anything
+    else, a named wallet error or not, is operator_conflict_hold
+    (``status_read_error``).
+    """
+
+    if isinstance(error, not_found):
+        return DEFER_OPERATOR_CONFLICT_HOLD, SOURCE_ALLOCATION_NOT_FOUND
+    if is_read_unavailable_error(error):
+        return DEFER_READ_UNAVAILABLE_RETRYING, None
+    return DEFER_OPERATOR_CONFLICT_HOLD, SOURCE_STATUS_READ_ERROR
+
+
+def _sqlite_error_code(error: BaseException) -> Optional[int]:
+    code = getattr(error, "sqlite_errorcode", None)
+    return code if type(code) is int else None
+
+
+def _status_amount(status: DelegatedAllocationStatus) -> Optional[Decimal]:
+    try:
+        amount = Decimal(status.amount)
+    except (TypeError, ValueError, InvalidOperation):
+        return None
+    return amount if amount.is_finite() else None
+
+
+@dataclass(frozen=True)
+class _StatusRead:
+    status: Optional[DelegatedAllocationStatus]
+    reason: Optional[str] = None
+    source: Optional[str] = None
+    unavailable: bool = False
+    detail: str = ""
+
+
+async def _read_status(
+    wallet: object, capability: DelegatedSettlementCapability, *,
+    allocation_id: str, agent_id: str,
+) -> _StatusRead:
+    """One item-2 status read, made outside any release call.
+
+    Returns the status, or the route its failure takes. A record that is not
+    a ``DelegatedAllocationStatus`` for this key, with boolean flags and a
+    finite amount, is a ``status_read_error``. Cancellation, other
+    ``BaseException``s and execution-control errors propagate.
+    """
+    from kestrel_sovereign.execution_custody import is_execution_control_error
+
+    read = getattr(wallet, capability.status_method)
+    try:
+        status = await read(allocation_id=allocation_id, agent_id=agent_id)
+    except Exception as error:  # noqa: BLE001 - classified by declared type below
+        if is_execution_control_error(error):
+            raise
+        reason, source = classify_status_read_error(
+            error, capability.status_not_found_error,
+        )
+        # Logged for diagnosis (C-1); the declared type routed it, never the text.
+        logger.warning(
+            "Delegated allocation %s status read for creditor %s raised %s "
+            "(sqlite_errorcode=%s): routed %s%s",
+            allocation_id, agent_id, type(error).__qualname__,
+            _sqlite_error_code(error), reason, f" ({source})" if source else "",
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        return _StatusRead(
+            None, reason, source, unavailable=source is None,
+            detail=f"the status read raised {type(error).__name__}: {error}",
+        )
+    if (
+        not isinstance(status, DelegatedAllocationStatus)
+        or status.allocation_id != allocation_id
+        or status.agent_id != agent_id
+        or type(status.released) is not bool
+        or type(status.durable_child) is not bool
+        or _status_amount(status) is None
+    ):
+        return _StatusRead(
+            None, DEFER_OPERATOR_CONFLICT_HOLD, SOURCE_STATUS_READ_ERROR,
+            detail=f"the status read returned a malformed record: {status!r}",
+        )
+    return _StatusRead(status)
+
+
+def _route_released(
+    status: DelegatedAllocationStatus, *, remaining: Decimal,
+    held_amount: Decimal, currency: Any, when: str,
+) -> DelegatedSettlement:
+    """(2): a released allocation; no release method is called.
+
+    (2a) ``durable_child``: settled on the recorded amount, the child's
+    unspent balance at fence time, with no comparison to ``remaining``; a
+    conflict only if it exceeds the held amount or the currency differs.
+    (2b) otherwise: the recorded amount and currency must equal the
+    obligation's. Either mismatch is operator_conflict_hold
+    (``amount_mismatch``).
+    """
+
+    released = _status_amount(status)
+    same_currency = _currency_value(status.currency) == _currency_value(currency)
+    if status.durable_child:
+        matches = same_currency and Decimal(0) <= released <= held_amount
+        expected = f"at most {held_amount} {_currency_value(currency)}"
+    else:
+        matches = same_currency and released == remaining
+        expected = f"{remaining} {_currency_value(currency)}"
+    if matches:
+        return DelegatedSettlement(
+            DelegatedSettlementOutcome.SETTLED, status=status, read_made=True,
+        )
+    return DelegatedSettlement(
+        DelegatedSettlementOutcome.DEFERRED, DEFER_OPERATOR_CONFLICT_HOLD,
+        SOURCE_AMOUNT_MISMATCH, status,
+        detail=(
+            f"{when}: the wallet released {status.amount} {status.currency}, "
+            f"expected {expected}"
+        ),
+        read_made=True,
+    )
+
+
+def settlement_capability_of(wallet: object) -> DelegatedSettlementCapability:
+    """``wallet``'s complete declared capability, or ``DelegatedSettlementRefused``."""
+    try:
+        declared = inspect.getattr_static(
+            wallet, DELEGATED_SETTLEMENT_CAPABILITY_ATTRIBUTE
+        )
+    except AttributeError:
+        raise DelegatedSettlementRefused(
+            REFUSAL_CAPABILITY_NOT_DECLARED,
+            "the creditor wallet no longer declares the settlement capability.",
+        ) from None
+    return _validate_declared_capability(wallet, declared)
+
+
+async def settle_delegated_allocation(
+    wallet: object,
+    *,
+    allocation_id: str,
+    agent_id: str,
+    remaining: Decimal,
+    held_amount: Decimal,
+    currency: Any,
+) -> DelegatedSettlement:
+    """Route one obligation through one settlement pass (ct-4328-3 Part C).
+
+    ``remaining`` is the refund the obligation records; ``held_amount`` the
+    allocation's held amount. In this order:
+
+    (1) the wallet's status read, outside any release call. Its error goes
+        to the declared NotFound class first (``allocation_not_found``),
+        then (f) (``read_unavailable_retrying``), else ``status_read_error``;
+        no release call follows a status-read error.
+    (2) released: no release method is called; settled or ``amount_mismatch``.
+    (3) held with ``durable_child``: deferred ``requires_child_fencing_release``.
+    (4) held otherwise: nothing remaining calls
+        ``close_spent_delegated_allocation`` only when its capability is
+        declared, else defers ``requires_wallet_zero_close`` (never a zero
+        plain release); something remaining calls
+        ``release_delegated_allocation(amount=remaining)``.
+    (5) at most that one mutating call. Then exactly one fresh status read,
+        routed on that read and whether the call raised, never on its return
+        value, exception type or message: released goes through (2);
+        raised with a durable child, ``requires_child_fencing_release``;
+        raised otherwise, ``release_rejected``; returned and still held,
+        ``call_returned_still_held``; a read error as in (1).
+
+    The (f) bound is applied by the caller, which holds the obligation's
+    durable streak (``delegated_obligations.deferred_after_pass``).
+    Cancellation propagates, and so does an execution-control error (an
+    uncertain native commit): the pass is then not complete, and the
+    obligation stays as it was for a later pass that reads status first.
+    """
+    from kestrel_sovereign.execution_custody import is_execution_control_error
+
+    remaining = Decimal(remaining)
+    held_amount = Decimal(held_amount)
+    if not remaining.is_finite() or remaining < 0:
+        raise ValueError(f"a delegated refund of {remaining} cannot be settled")
+    try:
+        capability = settlement_capability_of(wallet)
+    except DelegatedSettlementRefused as refused:
+        # Without a complete declaration there is no status read to make.
+        return DelegatedSettlement(
+            DelegatedSettlementOutcome.DEFERRED, DEFER_OPERATOR_CONFLICT_HOLD,
+            SOURCE_STATUS_READ_ERROR,
+            detail=f"the creditor wallet's status read cannot be made ({refused.reason})",
+        )
+    key = {"allocation_id": allocation_id, "agent_id": agent_id}
+
+    # (1) The status read.
+    first = await _read_status(wallet, capability, **key)
+    if first.status is None:
+        return DelegatedSettlement(
+            DelegatedSettlementOutcome.DEFERRED, first.reason, first.source,
+            detail=first.detail, read_made=True,
+            read_unavailable_at=READ_UNAVAILABLE_AT_STATUS if first.unavailable else None,
+        )
+    status = first.status
+    # (2) Released: no release method is called.
+    if status.released:
+        return _route_released(
+            status, remaining=remaining, held_amount=held_amount,
+            currency=currency, when="already released",
+        )
+    # (3) Held with a durable child: only the fencing release settles it.
+    if status.durable_child:
+        return DelegatedSettlement(
+            DelegatedSettlementOutcome.DEFERRED, DEFER_REQUIRES_CHILD_FENCING_RELEASE,
+            status=status, read_made=True,
+            detail="the allocation provisioned a durable child; only its fencing release settles it",
+        )
+    # (4) Held, no durable child: the one mutating call of this pass.
+    if remaining == 0:
+        if not capability.close_spent_allocation:
+            return DelegatedSettlement(
+                DelegatedSettlementOutcome.DEFERRED, DEFER_REQUIRES_WALLET_ZERO_CLOSE,
+                status=status, read_made=True,
+                detail=(
+                    "nothing remains and the creditor wallet declares no "
+                    f"{CLOSE_SPENT_DELEGATED_ALLOCATION_METHOD}"
+                ),
+            )
+        call = CLOSE_SPENT_DELEGATED_ALLOCATION_METHOD
+        arguments = {"allocation_id": allocation_id, "currency": currency}
+    else:
+        call = "release_delegated_allocation"
+        arguments = {
+            "allocation_id": allocation_id, "amount": remaining, "currency": currency,
+        }
+    raised: Optional[Exception] = None
+    try:
+        await getattr(wallet, call)(**arguments)
+    except Exception as error:  # noqa: BLE001 - only whether it raised routes
+        if is_execution_control_error(error):
+            raise
+        raised = error
+    # (5) Exactly one fresh status read; route on it and on ``raised`` alone.
+    after = await _read_status(wallet, capability, **key)
+    if after.status is None:
+        settlement = DelegatedSettlement(
+            DelegatedSettlementOutcome.DEFERRED, after.reason, after.source,
+            detail=after.detail, read_made=True,
+            read_unavailable_at=READ_UNAVAILABLE_AFTER_CALL if after.unavailable else None,
+        )
+    elif after.status.released:
+        settlement = _route_released(
+            after.status, remaining=remaining, held_amount=held_amount,
+            currency=currency, when=f"after {call}",
+        )
+    elif raised is not None and after.status.durable_child:
+        # (5)(b): PR-A's call was a plain release or close, the wrong path.
+        settlement = DelegatedSettlement(
+            DelegatedSettlementOutcome.DEFERRED, DEFER_REQUIRES_CHILD_FENCING_RELEASE,
+            status=after.status, read_made=True,
+            detail=f"{call} raised and the allocation has a durable child",
+        )
+    elif raised is not None:
+        settlement = DelegatedSettlement(
+            DelegatedSettlementOutcome.DEFERRED, DEFER_OPERATOR_CONFLICT_HOLD,
+            SOURCE_RELEASE_REJECTED, after.status, read_made=True,
+            detail=f"{call} raised and the allocation is still held",
+        )
+    else:
+        settlement = DelegatedSettlement(
+            DelegatedSettlementOutcome.DEFERRED, DEFER_OPERATOR_CONFLICT_HOLD,
+            SOURCE_CALL_RETURNED_STILL_HELD, after.status, read_made=True,
+            detail=f"{call} returned and the allocation is still held",
+        )
+    if raised is not None:
+        # Logged and recorded for diagnosis (C-1, N6c); never routed on.
+        logger.warning(
+            "Delegated allocation %s owed to %s: %s raised %s "
+            "(sqlite_errorcode=%s); the fresh status read routed it %s%s",
+            allocation_id, agent_id, call, type(raised).__qualname__,
+            _sqlite_error_code(raised), settlement.reason or settlement.outcome.value,
+            f" ({settlement.source})" if settlement.source else "",
+            exc_info=(type(raised), raised, raised.__traceback__),
+        )
+        settlement = replace(
+            settlement,
+            detail=f"{settlement.detail}; the wallet said {type(raised).__name__}: {raised}",
+        )
+    return settlement
 
 
 class BudgetExceededError(Exception):
@@ -352,6 +1007,20 @@ class DelegatedWallet:
         """
         self.fence_spending()
         async with self._spend_lock:
+            return self.allocation.remaining
+
+    async def prepare_settlement(self) -> Decimal:
+        """Fence spending and return the final refundable amount (#4328).
+
+        Under the spend lock any pending provider debit is reconciled first,
+        so the amount cannot move afterwards: a spend either completed before
+        it or observes the fence. The settlement itself is the creditor
+        wallet's (``settle_delegated_allocation``); this wrapper never credits.
+        """
+        self.fence_spending()
+        async with self._spend_lock:
+            await self._reconcile_pending_spend()
+            self._refund_attempted = True
             return self.allocation.remaining
 
     async def refund_to_parent(

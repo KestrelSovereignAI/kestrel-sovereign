@@ -5038,6 +5038,68 @@ class AsyncDatabase:
         )
         return backend_pending is True or factory_pending
 
+    def _retiring_connection_owners(self) -> list[Any]:
+        """The backend and SQLAlchemy factories still reporting a retirement."""
+        owners: list[Any] = []
+        if getattr(self._backend, "connection_retirement_pending", False) is True:
+            owners.append(self._backend)
+        for factory in (
+            getattr(self, "_sovereign_sqla_factory", None),
+            getattr(self, "_sovereign_sqla_retirement_owner", None),
+        ):
+            if (
+                getattr(factory, "retirement_pending", False) is True
+                and all(factory is not known for known in owners)
+            ):
+                owners.append(factory)
+        return owners
+
+    @staticmethod
+    def _connection_owner_failed(owner: Any) -> bool:
+        failed = getattr(owner, "connection_retirement_failed", None)
+        if failed is None:
+            failed = getattr(owner, "retirement_failed", None)
+        # An owner that cannot say its retirement can still complete is never
+        # waited on forever: it reads as failed (fail closed, #4328).
+        return failed is not False
+
+    @property
+    def connection_retirement_failed(self) -> bool:
+        """Whether a retirement is pending that nothing left can complete (#4328).
+
+        True when every owner still reporting a retiring connection (the
+        backend, the cached SQLAlchemy engine) reports that its retirement
+        failed: a close whose native retirement was never confirmed, with no
+        worker or task left that could confirm it. It never reads retired.
+        """
+        owners = self._retiring_connection_owners()
+        return bool(owners) and all(
+            self._connection_owner_failed(owner) for owner in owners
+        )
+
+    async def wait_for_connection_retirement(self) -> None:
+        """Return once ``connection_retirement_pending`` reads False, or once
+        ``connection_retirement_failed`` reads True (#4328).
+
+        It waits on whichever owner still reports a retiring connection: the
+        backend's closes (a worker still in its native close, or a close
+        still running after its worker exited) and the cached SQLAlchemy
+        engine, including when the engine is the only thing retiring. It
+        never raises a close's outcome; those stay with their own owners.
+        """
+        while True:
+            owners = [
+                owner for owner in self._retiring_connection_owners()
+                if not self._connection_owner_failed(owner)
+            ]
+            if not owners:
+                return
+            owner = owners[0]
+            if owner is self._backend:
+                await owner.wait_for_connection_retirement()
+            else:
+                await owner.wait_for_retirement()
+
     @property
     def cancellation_cleanup_pending(self) -> bool:
         """Whether work a cancelled caller abandoned may still be running.

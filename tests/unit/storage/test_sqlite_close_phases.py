@@ -107,6 +107,26 @@ def test_the_primary_journal_connection_records_its_close():
     assert started is not None and returned is not None
 
 
+def test_retire_wait_and_not_queued_are_documented_as_reported():
+    """#4323 item 2: ``retire_wait`` counts only the wait for a cancelled
+    write's drain, never a join of an earlier close of the same connection,
+    and ``queued_wait=not-queued`` (a close that joined a close task started
+    elsewhere) is documented with the other values."""
+    from pathlib import Path
+
+    phases = " ".join(_SQLiteClosePhases.__doc__.split())
+    retire_wait = phases.split("``retire_wait``", 1)[1].split("* ``", 1)[0]
+    assert "Nothing else adds to it" in retire_wait
+    assert "earlier close" not in retire_wait
+    assert "``not-queued``" in phases
+    architecture = (
+        Path(__file__).resolve().parents[3]
+        / "docs" / "architecture" / "storage" / "STORAGE_ARCHITECTURE.md"
+    ).read_text()
+    assert "`queued_wait=not-queued` means this close did not start" in architecture
+    assert "nothing else is counted there" in architecture
+
+
 def test_a_connection_another_opener_created_reports_unknown_phases():
     native = sqlite3.connect(":memory:")
     try:

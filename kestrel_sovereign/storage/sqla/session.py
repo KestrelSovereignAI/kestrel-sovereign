@@ -50,6 +50,8 @@ from kestrel_sovereign.storage.db.interface import ConnectionError
 from kestrel_sovereign.storage.db.sqlite import (
     SQLiteBackend,
     _aiosqlite_worker_is_alive,
+    _await_retained_close_progress,
+    _retained_closes_failed,
     _capture_close_diagnostics,
     _close_aiosqlite_connection,
     _minimum_close_timeout_s,
@@ -208,6 +210,46 @@ class SovereignSqlaSessionFactory:
             or any(not task.done() for task in self._driver_close_tasks)
             or self.sqlite_connection_retirement_pending
         )
+
+    def _retirement_tasks(self) -> set[asyncio.Future]:
+        return {
+            task
+            for task in (
+                self._engine_dispose_task,
+                *self._session_close_tasks,
+                *self._driver_close_tasks,
+            )
+            if task is not None and not task.done()
+        }
+
+    @property
+    def retirement_failed(self) -> bool:
+        """Whether a retirement is pending that nothing left can complete (#4328).
+
+        No engine disposal, session close or driver close task is still
+        running, and every driver connection still retiring has a close that
+        failed (see ``SQLiteBackend.connection_retirement_failed``).
+        """
+        if self._retirement_tasks():
+            return False
+        _prune_retained_aiosqlite_closes(self._retired_sqlite_closes)
+        return _retained_closes_failed(self._retired_sqlite_closes)
+
+    async def wait_for_retirement(self) -> None:
+        """Return once ``retirement_pending`` reads False, or once
+        ``retirement_failed`` reads True (#4328).
+
+        It waits on the engine disposal, session close and driver close
+        tasks, then on the retirement of every driver connection still
+        retiring. It never raises their outcomes: ``finalize_retirement``
+        reports those.
+        """
+        while self.retirement_pending and not self.retirement_failed:
+            tasks = self._retirement_tasks()
+            if tasks:
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            else:
+                await _await_retained_close_progress(self._retired_sqlite_closes)
 
     def _capture_driver_close_result(self, task: asyncio.Task[None]) -> None:
         """Retain native receipts independently of a worker's liveness record."""

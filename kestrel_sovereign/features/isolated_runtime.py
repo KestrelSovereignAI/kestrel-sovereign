@@ -6167,6 +6167,20 @@ def remove_runtime_namespace(
 def remove_agent_runtime_namespace(agent: Any) -> RuntimeNamespaceCleanupOutcome:
     """Remove current and released hosted state, or report storage custody."""
 
+    return remove_runtime_namespace(*agent_runtime_namespace_removal(agent))
+
+
+def agent_runtime_namespace_removal(
+    agent: Any,
+) -> tuple[Optional[IsolatedRuntimeNamespace], Optional[str], Optional[Path]]:
+    """What ``remove_runtime_namespace`` removes for ``agent``, checked now.
+
+    Returns its ``(scope, owner, released_legacy_root)``, read from the agent
+    and its features, so a removal can run later without keeping the agent
+    (#4328). Raises, as the removal itself would, when the agent's runtime
+    holds an unproven or host-selected immutable launch artifact.
+    """
+
     runtime_scope = _agent_runtime_scope(agent)
     owner = _agent_runtime_owner(agent) if runtime_scope is not None else None
     legacy_root = (
@@ -6195,7 +6209,7 @@ def remove_agent_runtime_namespace(agent: Any) -> RuntimeNamespaceCleanupOutcome
             )
             if any(path == root or root in path.parents for root in roots for path in paths):
                 raise IsolatedRuntimePreparationError("Agent runtime cleanup would remove an immutable host launch artifact.")
-    return remove_runtime_namespace(runtime_scope, owner, legacy_root)
+    return runtime_scope, owner, legacy_root
 
 
 def _venv_bin_dir(venv_path: Path) -> Path:

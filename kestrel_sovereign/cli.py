@@ -637,6 +637,7 @@ async def _run_shell(
         constitution_source_descriptor_path=constitution_source_descriptor,
     )
     from kestrel_sovereign.hold import (
+        STORAGE_NOT_YET_RELEASED,
         complete_bound_agent_shutdown,
         initialize_with_bound_hold_context,
     )
@@ -733,7 +734,10 @@ async def _run_shell(
             failures.append(reporting_failure)
             raise
         finally:
-            await complete_bound_agent_shutdown(agent, hold_context, prior_errors=failures)
+            if not await complete_bound_agent_shutdown(
+                agent, hold_context, prior_errors=failures,
+            ):
+                print(STORAGE_NOT_YET_RELEASED)
 
     return 0
 
