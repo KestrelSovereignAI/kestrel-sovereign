@@ -125,10 +125,14 @@ Like Unix permissions — a child cannot have more privileges than its parent:
 Uses a hold/release pattern, not a transfer:
 
 1. Parent spawns child with `budget=10.0`
-2. Parent's wallet is debited by 10.0 (hold)
+2. Parent's wallet holds 10.0 as an allocation
 3. Child gets a `DelegatedWallet` with a ceiling of 10.0
 4. Every child transaction checks: `spent + cost <= ceiling`
-5. On termination: unspent remainder is credited back to parent
+5. On termination, the unspent remainder is **owed** back to the parent (the creditor) and settled exactly once by the creditor wallet
+
+**A budgeted spawn is refused unless the parent's wallet declares the delegated settlement capability** (`kestrel_delegated_settlement_capability`, see `spawn/delegated_wallet.py`). Each refusal is a `DelegatedSettlementRefused` that names its reason: for example, no wallet, a plain-deposit or PostgreSQL wallet, a missing or malformed capability, or a standalone (non-fleet) spawn tree. Core ships no wallet that declares it, so in a stock install every budgeted spawn is refused.
+
+**A refund can be held, not just paid.** Before the in-memory hold is dropped, the host commits a durable pointer to the debt (`spawn/delegated_obligations.py`). The refund is paid only after the release gate admits the child's release (`multi_agent/agent_release.py`), and only once the child's storage has let go. Until then the obligation stays `open` and is visible in health. An `open` record with no amount whose hold did not survive a restart is reported as `stranded`, for an operator. A refund whose settlement cannot proceed is `deferred`, with one reason from a closed set. `operator_conflict_hold` is terminal until an operator acts through the fleet-only `resolve`/`settle` routes in `endpoints/host_releases.py`. Settlement passes run leaf-first, on a trigger, and at most once per obligation per minimum interval.
 
 ### Lifecycle
 
@@ -142,7 +146,7 @@ Uses a hold/release pattern, not a transfer:
 
 - Default: `1` (child can spawn workers, workers cannot spawn further)
 - Each level decrements: child's `max_child_depth = parent.max_child_depth - 1`
-- Budget cascades: child allocates from its own ceiling
+- Budgets do not cascade yet: a child holding a delegated budget cannot give its own children a budget (`nested_delegated_budget_not_yet_settled`)
 - Constraints accumulate: each level can only add restrictions
 
 ### Permission Integration

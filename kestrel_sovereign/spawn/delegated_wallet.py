@@ -8,7 +8,8 @@ Hold/Release Lifecycle:
 1. Parent spawns child with budget=N
 2. Parent wallet debited by N (hold)
 3. Child's DelegatedWallet ceiling set to N
-4. On termination: unspent = N - spent credited back to parent
+4. On termination: unspent = N - spent is owed back to the parent and settled
+   exactly once by the creditor wallet (pointer in ``delegated_obligations``)
 """
 
 import asyncio
