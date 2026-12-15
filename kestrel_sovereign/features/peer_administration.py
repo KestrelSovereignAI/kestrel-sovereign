@@ -9,6 +9,7 @@ from contextlib import AsyncExitStack
 from fastapi import HTTPException
 from kestrel_sdk.tools.result import ToolResult
 
+from kestrel_sovereign._async_ownership import await_owned_operation
 from kestrel_sovereign.agent.turn_lifecycle import current_turn_is_signal_driven
 from kestrel_sovereign.endpoints.features import (
     ConfigUpdateRequest,
@@ -17,7 +18,10 @@ from kestrel_sovereign.endpoints.features import (
     _settle_feature_transition,
     _update_feature_config_generation,
 )
-from kestrel_sovereign.execution_custody import is_execution_control_error
+from kestrel_sovereign.execution_custody import (
+    execution_observation_error,
+    is_execution_control_error,
+)
 from kestrel_sovereign.feature_registry import (
     feature_disable_refusal,
     get_installed_feature_runtime,
@@ -340,10 +344,9 @@ async def request_peer_feature_change(
                 ),
             )
         except sqlite3.Error:
-            logger.error(
+            logger.exception(
                 "Unable to record peer permission outcome for approval %s",
                 approved_permissions["approval_audit_id"],
-                exc_info=True,
             )
 
     try:
@@ -493,24 +496,36 @@ async def request_peer_feature_change(
                 operation=operation,
                 admission_timeout=_ADMISSION_SECONDS,
             )
-    except (
-        HostAuthorityError,
-        PeerFeatureChangeRefused,
-        PermissionChangeRefused,
-    ) as error:
-        await record_failure("not_applied", "revalidation_failed")
-        return ToolResult.failed(str(error))
-    except TimeoutError as error:
-        if is_execution_control_error(error):
+    except (asyncio.CancelledError, Exception) as error:
+        if isinstance(error, asyncio.CancelledError) or is_execution_control_error(
+            error
+        ):
+            # A withdrawal can race an already-admitted commit. Join the
+            # audit write even on another Stop and preserve the original signal.
+            if approved_permissions is not None:
+                outcome = await await_owned_operation(
+                    record_failure("unconfirmed", "interrupted"), retain_originals=True
+                )
+                if outcome.error is not None or outcome.cancellation is not None:
+                    raise execution_observation_error(
+                        error,
+                        outcome.error,
+                        outcome.cancellation,
+                        prefer_cancellation=True,
+                    )
             raise
-        await record_failure("not_applied", "admission_timeout")
-        return ToolResult.failed(
-            "The feature change timed out. Check its state before retrying."
-        )
-    except Exception as error:
+        if isinstance(
+            error,
+            (HostAuthorityError, PeerFeatureChangeRefused, PermissionChangeRefused),
+        ):
+            await record_failure("not_applied", "revalidation_failed")
+            return ToolResult.failed(str(error))
+        if isinstance(error, TimeoutError):
+            await record_failure("not_applied", "admission_timeout")
+            return ToolResult.failed(
+                "The feature change timed out. Check its state before retrying."
+            )
         # Feature code and validation errors can quote stored configuration.
-        if is_execution_control_error(error):
-            raise
         await record_failure("unconfirmed", "application_error")
         logger.warning(
             "Peer feature %s did not complete (%s)", operation, type(error).__name__

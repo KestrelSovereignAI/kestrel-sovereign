@@ -447,3 +447,117 @@ features = ["BootstrapFeature", "EmailFeature"]
             assert decide(pending, True)["persisted"] is False
             assert "recorded one-time approval" in future.result(timeout=10)
             assert _levels(fetch, "nellie") == persisted
+
+
+@pytest.mark.asyncio
+async def test_approved_change_cancelled_before_admission(tmp_path, monkeypatch):
+    """Stopping an admin turn must leave an outcome linked to its approval."""
+    from types import SimpleNamespace
+
+    admin_module = pytest.importorskip(
+        "kestrel_feature_kestrel_admin.feature", exc_type=ImportError
+    )
+    from kestrel_sovereign.auth import CallerContext, caller_context_scope
+    from kestrel_sovereign.features.model.feature import ModelAgent
+    from kestrel_sovereign.features.peer_administration import (
+        request_peer_feature_change,
+    )
+    from kestrel_sovereign.features.security.approval_queue import ApprovalQueue
+    from kestrel_sovereign.features.security.feature import SecurityFeature
+    from kestrel_sovereign.features.security.permissions import (
+        PermissionLevel,
+        PermissionStore,
+    )
+    from kestrel_sovereign.multi_agent.agent_manager import AgentManager
+
+    waiting = asyncio.Event()
+
+    class AdmissionLock(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                waiting.set()
+            return await super().acquire()
+
+    manager = AgentManager(base_data_dir=tmp_path, startup_runtime_env={})
+    for name in ("emma", "nellie"):
+        agent = SimpleNamespace(
+            did=f"did:test:{name}",
+            _agent_manager=manager,
+            _persisted_spawn_mandate=None,
+            features={},
+        )
+        manager._agents[name] = agent
+        manager._agent_names[agent.did] = name
+        security = SecurityFeature(agent)
+        agent.features[security.name] = security
+        security.permission_store = PermissionStore(str(tmp_path / f"{name}.db"))
+        await security.permission_store.initialize()
+
+    source, target = manager.get_agent("emma"), manager.get_agent("nellie")
+    source._allowed_features = {"KestrelAdminFeature"}
+    admin = admin_module.KestrelAdminFeature(source)
+    source.features[admin.name] = admin
+    feature = ModelAgent(target)
+    target.features[feature.name] = feature
+    store = target.features["SecurityFeature"].permission_store
+    await store.register_tool(feature.name, feature.tool_name, PermissionLevel.ASK)
+    key = secrets.token_urlsafe(32)
+    monkeypatch.setenv("KESTREL_API_KEY", key)
+    operator = CallerContext.sovereign(credential=key)
+    security = source.features["SecurityFeature"]
+    pending = asyncio.Queue()
+    security.approval_queue = ApprovalQueue(
+        permission_store=security.permission_store, on_request_added=pending.put
+    )
+
+    async def propose():
+        with caller_context_scope(operator):
+            return await request_peer_feature_change(
+                admin,
+                "kestrel_admin_set_permissions",
+                "nellie",
+                feature.name,
+                permissions={feature.tool_name: "auto"},
+            )
+
+    target._feature_config_update_lock = AdmissionLock()
+    async with (
+        asyncio.timeout(5),
+        target._feature_config_update_lock,
+        asyncio.TaskGroup() as tasks,
+    ):
+        change = tasks.create_task(propose())
+        queued = tasks.create_task(pending.get())
+        await asyncio.wait((queued, change), return_when=asyncio.FIRST_COMPLETED)
+        assert not change.done(), change.result()
+        request = await queued
+        decision = await security.approval_queue.submit_decision(
+            request.id, True, "once", operator_caller=operator
+        )
+        assert decision.persisted
+        await waiting.wait()
+        # Hold the admin audit writer across a second Stop. The original
+        # caller must still own the outcome write through completion.
+        with closing(sqlite3.connect(security.permission_store.db_path)) as blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            change.cancel()
+            await asyncio.sleep(0)
+            change.cancel()
+            await asyncio.sleep(0)
+            assert not change.done()
+        with pytest.raises(asyncio.CancelledError):
+            await change
+
+    assert (
+        await store.get_permission(feature.name, feature.tool_name)
+        == PermissionLevel.ASK
+    )
+    assert not await store.get_audit_log()
+    outcome, approval = await security.permission_store.get_audit_log()
+    assert approval["decision"] == "user_approved"
+    assert outcome["decision"] == "unconfirmed"
+    assert json.loads(outcome["args_summary"]) == {
+        **request.tool_args,
+        "approval_audit_id": approval["id"],
+        "reason": "interrupted",
+    }
