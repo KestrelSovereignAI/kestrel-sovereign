@@ -273,3 +273,45 @@ async def test_sponsor_pause_and_expiry_cannot_resume_a_channel_action(channel):
 
         with queue.channel_approvals(notify):
             assert await queue.request_approval("TaskFeature", "list_my_tasks", {}) == (False, "cancelled")
+
+
+async def test_paid_work_refuses_nested_transactions_and_oversized_replies(channel):
+    box = channel()
+    assert await submit(box, b"a", "one")
+    async with box.next() as work:
+        async with work.conn.transaction():
+            with pytest.raises(TurnRefused, match="transaction"):
+                await work.claim(Expense.MODEL)
+        await work.claim(Expense.MODEL)
+        with pytest.raises(TurnRefused):
+            await work.generated("z" * 16385)
+        await work.discard()
+        assert (await box.budget.snapshot(work.conn)).held == 100
+
+
+async def test_no_delivery_claim_after_definitive_connection_failure(channel):
+    box = channel()
+    assert await submit(box, b"d", "one", media=True)
+    async with box.next() as work:
+        await work.claim(Expense.DELIVERY)
+        await work.unsent()
+        await work.discard()
+        view = await box.budget.snapshot(work.conn)
+        assert view.held == 0 and view.committed == 5
+
+
+async def test_receipts_cannot_jump_between_accounts(channel):
+    box = channel()
+    other = channel()
+    other.account = "another-channel"
+    assert await submit(box, b"r", "one", media=True)
+    async with box.next() as work:
+        async with work.conn.transaction():
+            assert not await other.delivered(work.conn, b"shared")
+        await work.claim(Expense.DELIVERY)
+        await work.accepted(b"shared")
+        assert work.state == "accepted"
+        assert (await box.budget.snapshot(work.conn)).held == 20
+        async with work.conn.transaction():
+            assert not await other.delivered(work.conn, b"shared")
+            assert await box.delivered(work.conn, b"shared")

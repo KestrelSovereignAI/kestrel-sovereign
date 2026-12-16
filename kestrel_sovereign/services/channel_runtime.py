@@ -11,8 +11,6 @@ from kestrel_sdk.spending import Expense
 
 from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
 from kestrel_sovereign.signals import (
-    OrderedLockManager,
-    SignalDispatcher,
     SourceRegistry,
 )
 from kestrel_sovereign.signals.sources.channels import (
@@ -34,21 +32,40 @@ class _PrivateInvocation:
         self.did = agent.did
         self.answer = None
 
-    def _track_background_task(self, coro, *, name, admission=None):
-        return self.agent._track_background_task(coro, name=name, admission=admission)
-
-    async def process_input(self, prompt: str, *, session_id: str):
+    async def process_input(
+        self,
+        prompt: str,
+        *,
+        session_id: str,
+        invocation_id=None,
+        invocation_provenance=None,
+        pre_turn_guard=None,
+        system_prompt_addendum=None,
+        system_prompt_budget_bytes=None,
+        anchored_doctrine=None,
+    ):
         route = self.work.turn.route
         if session_id != str(route.conversation_id) or self.agent.did != route.did:
             raise TurnRefused("Conversation authority changed")
         invocation = LLMInvocationContext(
             session_id=session_id, companion_id=route.companion, user_id=route.owner, redact_content=True
         )
+        from kestrel_sovereign.hold import require_turn_start_allowed
+
+        await require_turn_start_allowed(self.agent)
         await self.work.claim(Expense.MODEL)
         # A verified owner message is an interactive turn, not a background wake.
         # Do not return prose to the signal log or replace the agent's provider.
         self.answer = await self.agent.process_input(
-            prompt, session_id=session_id, invocation_context=invocation
+            self.work.turn.event.text,
+            session_id=session_id,
+            invocation_context=invocation,
+            invocation_id=invocation_id,
+            invocation_provenance=invocation_provenance,
+            pre_turn_guard=pre_turn_guard,
+            system_prompt_addendum=system_prompt_addendum,
+            system_prompt_budget_bytes=system_prompt_budget_bytes,
+            anchored_doctrine=anchored_doctrine,
         )
 
 
@@ -75,16 +92,16 @@ async def generate_private_reply(work: ChannelWork, agent: "KestrelAgent", *, ch
             log_redaction=replace(source.log_redaction, summarize=lambda _: "private direct message"),
         )
     )
-    dispatcher = SignalDispatcher(
-        agent=invocation, registry=registry, lock_manager=OrderedLockManager(), store=agent.signal_log_store
-    )
+    dispatcher = agent.dispatcher.scoped_cognition(registry, invocation.process_input)
     signal = build_signal_for_channel_message(
         ChannelMessage(
             channel_type=channel,
             direction=MessageDirection.INBOUND,
             sender="participant",
             recipient="companion",
-            content=event.text,
+            # Never copy a private message into the durable signal ledger. The
+            # encrypted inbox already owns the input until native chat accepts it.
+            content="private direct message",
         ),
         target_agent=agent.did,
         session_id=str(work.turn.route.conversation_id),

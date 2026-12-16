@@ -411,3 +411,63 @@ async def test_cancel_request_still_unblocks_live_pending():
     approved, scope = await task
     assert approved is False
     assert scope == "cancelled"
+
+
+async def test_private_channel_scope_crosses_reader_task_and_withdraws_ui():
+    from contextvars import Context
+
+    from kestrel_sovereign.turn_scope import capture_turn_scope
+
+    retired = []
+
+    async def withdraw(request, reason):
+        retired.append((request.id, reason))
+
+    queue = ApprovalQueue(on_request_withdrawn=withdraw)
+
+    async def notify(request):
+        assert not await queue.submit_decision(request.id, True, "always")
+        assert await queue.submit_channel_decision(request, True)
+
+    async def execute(snapshot):
+        with snapshot.bind():
+            return await queue.request_approval("TaskFeature", "list_my_tasks", {}, timeout=0.5)
+
+    with queue.channel_approvals(notify):
+        snapshot = capture_turn_scope(SimpleNamespace())
+        outcome = await asyncio.create_task(execute(snapshot), context=Context())
+        assert outcome == (True, "once")
+    assert len(retired) == 1 and retired[0][1] == "resolved"
+    assert await execute(snapshot) == (False, "timeout")
+
+
+async def test_app_decision_cannot_be_overwritten_by_expired_channel_listener(tmp_path):
+    import sqlite3
+
+    from kestrel_sovereign.features.security.permissions import PermissionStore
+    from kestrel_sovereign.services.channel_approval import ApprovalPolicy, approval_listener
+
+    path = str(tmp_path / "permissions.db")
+    store = PermissionStore(path)
+    await store.initialize()
+    added = asyncio.get_running_loop().create_future()
+
+    async def published(req):
+        added.set_result(req)
+
+    queue = ApprovalQueue(permission_store=store, on_request_added=published)
+    policy = ApprovalPolicy(lambda _: None, "Once", "Deny", timedelta(seconds=0.15), 0.05)
+
+    async def run():
+        with queue.channel_approvals(approval_listener(queue, None, None, policy)):
+            return await queue.request_approval("TaskFeature", "list_my_tasks", {}, timeout=3)
+
+    waiter = asyncio.create_task(run())
+    request = await asyncio.wait_for(added, 2)
+    with sqlite3.connect(path) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        decision = asyncio.create_task(queue.submit_decision(request.id, True, "once"))
+        await asyncio.sleep(0.27)
+        assert not decision.done()
+    assert (await decision).persisted
+    assert await waiter == (True, "once")

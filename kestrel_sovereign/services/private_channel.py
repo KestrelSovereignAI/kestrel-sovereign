@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -16,7 +18,7 @@ from kestrel_sdk.channels.webhook import (
     UnsupportedMedia,
 )
 from kestrel_sdk.spending import CostCeiling, Expense, SpendingWindow
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
 from .sponsor_budget import SponsorBudget
 
@@ -222,7 +224,14 @@ class PrivateInbox:
                     await conn.execute("SELECT pg_advisory_unlock(hashtextextended($1,0))", session)
             yield None
 
+    def receipt_scope(self, receipt: bytes) -> bytes:
+        if not receipt:
+            raise TurnRefused("Empty receipt")
+        prefix = json.dumps([self.budget.campaign, self.account]).encode()
+        return hashlib.sha256(prefix + receipt).digest()
+
     async def delivered(self, conn, receipt: bytes) -> bool:
+        receipt = self.receipt_scope(receipt)
         # Serialize with acceptance even when Meta's status beats the HTTP response.
         await self.budget.lock(conn)
         if await conn.fetchval(
@@ -243,9 +252,11 @@ class PrivateInbox:
         if confirmed:
             await conn.execute(
                 """
-                UPDATE kestrel_private_inbox SET state='delivered',receipt=NULL WHERE receipt=$1 AND state='accepted'
+                UPDATE kestrel_private_inbox SET state='delivered',receipt=NULL WHERE receipt=$1 AND state='accepted' AND campaign=$2 AND account=$3
             """,
                 receipt,
+                self.budget.campaign,
+                self.account,
             )
             await conn.execute("DELETE FROM kestrel_private_evidence WHERE receipt=$1", receipt)
         return confirmed
@@ -255,6 +266,23 @@ class ChannelWork:
     def __init__(self, inbox: PrivateInbox, conn, row):
         self.inbox, self.conn, self.operation = inbox, conn, row["operation"]
         self.turn, self.state = inbox._open(row), row["state"]
+
+    def require_dispatch_boundary(self):
+        if self.conn.is_in_transaction():
+            raise TurnRefused("A paid claim requires its own committed transaction")
+
+    async def unsent(self):
+        """Only a definitive pre-send failure can release a dispatched claim."""
+        async with self.conn.transaction():
+            await self.inbox.budget.reconcile(self.conn, self.operation, Expense.DELIVERY, 0)
+            await self.conn.execute(
+                """
+                 UPDATE kestrel_private_inbox SET state='discarded',session=NULL,sealed=NULL
+                  WHERE operation=$1 AND state='sending'
+            """,
+                self.operation,
+            )
+        self.state = "discarded"
 
     async def discard(self):
         async with self.conn.transaction():
@@ -270,6 +298,7 @@ class ChannelWork:
 
     async def claim(self, item: Expense):
         """Commit before the external effect, after the host has prepared all other inputs."""
+        self.require_dispatch_boundary()
         turn, box, conn = self.turn, self.inbox, self.conn
         if item not in (Expense.MODEL, Expense.DELIVERY):
             raise TurnRefused("Not a dispatchable expense")
@@ -316,6 +345,10 @@ class ChannelWork:
     async def generated(self, text: str):
         if not text.strip() or self.state != "generating":
             raise TurnRefused("No generated response")
+        try:
+            PrivateReply(account=self.inbox.account, incoming=self.turn.event, text=text)
+        except ValidationError:
+            raise TurnRefused("Reply exceeds the channel contract") from None
         turn = self.turn.model_copy(update={"reply": text})
         async with self.conn.transaction():
             await self.inbox.budget.reconcile(self.conn, self.operation, Expense.MODEL, turn.quote.model)
@@ -337,10 +370,14 @@ class ChannelWork:
             text = self.turn.reply
         else:
             raise TurnRefused("No reply ready")
-        return PrivateReply(account=self.inbox.account, incoming=self.turn.event, text=text)
+        try:
+            return PrivateReply(account=self.inbox.account, incoming=self.turn.event, text=text)
+        except ValidationError:
+            raise TurnRefused("Invalid stored reply") from None
 
     async def accepted(self, receipt: bytes):
         """Keep only the receipt digest. The agent owns the sole conversation transcript."""
+        receipt = self.inbox.receipt_scope(receipt)
         if self.state != "sending":
             raise TurnRefused("No pending send")
         async with self.conn.transaction():

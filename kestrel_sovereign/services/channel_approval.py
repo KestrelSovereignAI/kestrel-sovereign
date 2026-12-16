@@ -38,6 +38,7 @@ def _digest(value: str) -> bytes:
 
 async def record_selection(box: PrivateInbox, conn, event: IncomingSelection, receipt: bytes) -> bool:
     """The verified callback may record a tap, never grant a permission directly."""
+    receipt = box.receipt_scope(receipt)
     route = await box.resolve(conn, event)
     if route is None:
         return False
@@ -97,6 +98,7 @@ class ApprovalPrompt:
 
     async def claim(self, item: Expense):
         box, conn, turn = self.work.inbox, self.work.conn, self.work.turn
+        self.work.require_dispatch_boundary()
         quote = CostCeiling(0, box.quote.delivery, box.quote.overhead)
         binding = turn.route.session.bytes
         async with conn.transaction():
@@ -119,7 +121,12 @@ class ApprovalPrompt:
             if quote.overhead:
                 await box.budget.reconcile(conn, self.operation, Expense.OVERHEAD, quote.overhead)
 
+    async def unsent(self):
+        async with self.work.conn.transaction():
+            await self.work.inbox.budget.reconcile(self.work.conn, self.operation, Expense.DELIVERY, 0)
+
     async def accepted(self, receipt: bytes):
+        receipt = self.work.inbox.receipt_scope(receipt)
         box, conn, turn = self.work.inbox, self.work.conn, self.work.turn
         async with conn.transaction():
             await box.budget.record_pending(conn, self.operation, Expense.DELIVERY, receipt)
@@ -201,7 +208,8 @@ def approval_listener(queue: ApprovalQueue, work: ChannelWork, sender, policy: A
                     await sender.send(prompt)
                     await prompt.wait(queue)
         except (TimeoutError, TurnRefused, WebhookOutcomeUnknown, WebhookRequestError, ConnectionError):
-            if not request.resume_event.is_set():
+            if request.status is ApprovalStatus.PENDING and request.decision_operation is None:
+                request.channel_retirement = "cancelled"
                 queue.cancel_request(request.id)
         finally:
             if prompt is not None:

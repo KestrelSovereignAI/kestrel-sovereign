@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Awaitable, Callable, Dict, List, Optional
 from uuid import uuid4
 from copy import deepcopy
 from kestrel_sdk.tools import NativeActionContext
+from kestrel_sovereign.turn_scope import turn_scoped
 from kestrel_sovereign.hooks.decision_gate import ApprovalAuditEvidence
 from kestrel_sovereign.tools.native_action import snapshot_action_context
 
@@ -99,6 +100,7 @@ class ApprovalRequest:
     once_only: bool = False
     sovereign_once: bool = False
     decision_deadline: float | None = None
+    channel_retirement: str | None = None
     audit_evidence: ApprovalAuditEvidence | None = field(default=None, repr=False)
 
     def to_dict(self) -> Dict:
@@ -258,7 +260,6 @@ class ApprovalQueue:
                              callers don't have to remember to do it (#785).
                              When None, persistence is treated as unnecessary.
         """
-        self._channel_listener = ContextVar("channel_approval_listener", default=None)
         self._pending: Dict[str, ApprovalRequest] = {}
         self._resolved: Dict[str, ApprovalRequest] = {}
         self._on_request_added = on_request_added
@@ -277,6 +278,17 @@ class ApprovalQueue:
         """Get all pending requests."""
         return list(self._pending.values())
 
+    _channel_listener = ContextVar("channel_approval_listener", default=None)
+
+    @classmethod
+    @contextmanager
+    def bind_channel(cls, value):
+        token = cls._channel_listener.set(value)
+        try:
+            yield
+        finally:
+            cls._channel_listener.reset(token)
+
     @contextmanager
     def channel_approvals(self, listener: OnRequestAddedCallback):
         """Only this queue and invocation may forward a live prompt to a private channel."""
@@ -286,18 +298,17 @@ class ApprovalQueue:
             if live and request.status is ApprovalStatus.PENDING:
                 await listener(request)
 
-        token = self._channel_listener.set(notify)
-        try:
-            yield
-        finally:
-            live = False
-            self._channel_listener.reset(token)
+        with self.bind_channel((self, notify)):
+            try:
+                yield
+            finally:
+                live = False
 
     async def _notify_request_added(self, request: ApprovalRequest) -> None:
         await self._notify_ui(request)
         listener = self._channel_listener.get()
-        if listener is not None:
-            await listener(request)
+        if listener is not None and listener[0] is self:
+            await listener[1](request)
 
     async def _notify_ui(self, request: ApprovalRequest) -> None:
         if self._on_request_added is None:
@@ -720,9 +731,14 @@ class ApprovalQueue:
                 else:
                     popped = None
                 # Successful user-submit closes its own modal.
-                if popped is not None and (timed_out or withdrawn) and self._on_request_withdrawn:
+                # A successful channel decision already removed the queue entry.
+                retired = request if request.channel_retirement else popped
+                if (retired is not None and (timed_out or withdrawn or request.channel_retirement)
+                        and self._on_request_withdrawn):
                     try:
-                        await self._on_request_withdrawn(popped, "timeout" if timed_out else "cancelled")
+                        await self._on_request_withdrawn(
+                            retired, request.channel_retirement or ("timeout" if timed_out else "cancelled")
+                        )
                     except (ConnectionError, TimeoutError) as e:
                         if is_execution_control_error(e):
                             raise
@@ -861,6 +877,7 @@ class ApprovalQueue:
         """Resolve one live, ordinary tool request. Never grant a session rule or operator approval."""
         if (
             self._channel_listener.get() is None
+            or self._channel_listener.get()[0] is not self
             or self._pending.get(request.id) is not request
             or request.status is not ApprovalStatus.PENDING
             or request.native_action is not None
@@ -868,11 +885,11 @@ class ApprovalQueue:
             or request.audit_action != "tool_execution"
         ):
             return DecisionResult(in_memory=False, persisted=False, error="Invalid channel request")
-        token = self._channel_listener.set(None)
-        try:
-            return await self.submit_decision(request.id, approved, "once" if approved else "user_denied")
-        finally:
-            self._channel_listener.reset(token)
+        with self.bind_channel(None):
+            result = await self.submit_decision(request.id, approved, "once" if approved else "user_denied")
+            if result.in_memory:
+                request.channel_retirement = "resolved"
+            return result
 
     async def submit_decision(
         self,
@@ -1169,3 +1186,10 @@ class ApprovalQueue:
 
     def __repr__(self) -> str:
         return f"ApprovalQueue(pending={self.pending_count})"
+
+turn_scoped(
+    "private_channel_approvals",
+    variables=(ApprovalQueue._channel_listener,),
+    capture=lambda _agent: ApprovalQueue._channel_listener.get(),
+    bind=ApprovalQueue.bind_channel,
+)

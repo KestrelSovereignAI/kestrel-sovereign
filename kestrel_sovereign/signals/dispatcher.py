@@ -832,6 +832,7 @@ class SignalDispatcher:
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
         self._agent = agent
+        self._scoped_input = None
         self._registry = registry
         self._locks = lock_manager
         self._store = store
@@ -1256,6 +1257,20 @@ class SignalDispatcher:
             require_execution_work(backend)
             raise ExecutionAuthorityError(
                 'Original signal dispatch refuses an enclosing transaction; commit before dispatch/enqueue')
+
+    def scoped_cognition(self, registry: SourceRegistry, process_input: Callable) -> "SignalDispatcher":
+        """Use a per-call handler with the original agent's privacy, Hold, locks and quotas."""
+        scoped = SignalDispatcher(
+            agent=self._agent, registry=registry, lock_manager=self._locks,
+            store=self._store, clock=self._clock, ttl=self._ttl,
+        )
+        scoped._rate = self._rate
+        scoped._scoped_input = process_input
+        return scoped
+
+    @property
+    def _cognition_input(self):
+        return self._scoped_input if self._scoped_input is not None else self._agent.process_input
 
     async def dispatch_signal(
         self,
@@ -7498,7 +7513,7 @@ class SignalDispatcher:
         # `kestrel_sovereign/signals/pre_turn_guard.py`.
         pre_turn_guard = getattr(registration, "pre_turn_guard", None)
         if pre_turn_guard is not None and not _agent_declares_kwarg(
-            self._agent.process_input, "pre_turn_guard"
+            self._cognition_input, "pre_turn_guard"
         ):
             return self._fail(
                 signal,
@@ -7889,10 +7904,10 @@ class SignalDispatcher:
         # Inspect the signature once up-front so we know whether the
         # kwargs are accepted; if not, log and skip silently.
         accepts_addendum = _agent_accepts_kwarg(
-            self._agent.process_input, "system_prompt_addendum"
+            self._cognition_input, "system_prompt_addendum"
         )
         accepts_budget = _agent_accepts_kwarg(
-            self._agent.process_input, "system_prompt_budget_bytes"
+            self._cognition_input, "system_prompt_budget_bytes"
         )
         # Codex round-19 P2 + round-20 P2: refuse pre-execution when
         # the canary directive can't reach the model. CRITICAL: this
@@ -7978,7 +7993,7 @@ class SignalDispatcher:
 
             budget = registration.system_prompt_budget_bytes
             accepts_anchored = _agent_accepts_kwarg(
-                self._agent.process_input, "anchored_doctrine"
+                self._cognition_input, "anchored_doctrine"
             )
             # Resolve anchored doctrine for full-injection sources so the
             # agent's system-prompt assembler can deliver doctrine content
@@ -8023,9 +8038,9 @@ class SignalDispatcher:
             # holds a second registration for this same generation until its
             # selected delivery is settled, so cooperative Stop cannot publish a
             # receipt in the process-input/terminal-NACK crash window.
-            if _agent_accepts_kwarg(self._agent.process_input, "invocation_id"):
+            if _agent_accepts_kwarg(self._cognition_input, "invocation_id"):
                 process_input_kwargs["invocation_id"] = signal.id
-            if _agent_accepts_kwarg(self._agent.process_input, 'invocation_provenance'):
+            if _agent_accepts_kwarg(self._cognition_input, 'invocation_provenance'):
                 from kestrel_sovereign.signals.effect_provenance import signal_effect_provenance
 
                 process_input_kwargs['invocation_provenance'] = (
@@ -8061,7 +8076,7 @@ class SignalDispatcher:
             # still the signal's: nobody is watching a minted session, so the wake
             # stays INTERNAL. Guarded by signature inspection like the other
             # optional kwargs.
-            if _agent_accepts_kwarg(self._agent.process_input, "session_id"):
+            if _agent_accepts_kwarg(self._cognition_input, "session_id"):
                 process_input_kwargs["session_id"] = (
                     signal.session_id or new_session_id()
                 )
@@ -8070,7 +8085,7 @@ class SignalDispatcher:
             # internal COGNITION prompt to an "Autonomous wake" chip on reload
             # instead of surfacing the raw instruction template as a user message.
             # Guarded by signature inspection like the other optional kwargs.
-            if _agent_accepts_kwarg(self._agent.process_input, "signal_wake"):
+            if _agent_accepts_kwarg(self._cognition_input, "signal_wake"):
                 process_input_kwargs["signal_wake"] = {
                     "source": signal.source,
                     "mode": signal.mode.value,
@@ -8081,7 +8096,7 @@ class SignalDispatcher:
             # row here: by this wake's own stamp, never "the newest reply in the
             # session", which in an autonomous chain can be another wake's.
             wake_reply: Optional[WakeReplyReceipt] = None
-            if _agent_accepts_kwarg(self._agent.process_input, "wake_reply"):
+            if _agent_accepts_kwarg(self._cognition_input, "wake_reply"):
                 wake_reply = WakeReplyReceipt(signal_id=signal.id)
                 process_input_kwargs["wake_reply"] = wake_reply
 
@@ -8093,13 +8108,13 @@ class SignalDispatcher:
                     if process_input_kwargs:
                         result, execution_withdrawal, injection_tracking = (
                             await await_monitored_execution(
-                                self._agent.process_input(prompt, **process_input_kwargs)
+                                self._cognition_input(prompt, **process_input_kwargs)
                             )
                         )
                     else:
                         result, execution_withdrawal, injection_tracking = (
                             await await_monitored_execution(
-                                self._agent.process_input(prompt)
+                                self._cognition_input(prompt)
                             )
                         )
                 except PreTurnRefusal as refusal:

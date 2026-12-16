@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import math
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from time import monotonic
@@ -36,7 +37,11 @@ class ChannelSender:
         token: SecretStr,
         receipt_key: Callable[[str], bytes],
         media_notice: str,
+        rpc_timeout: float = 10,
     ):
+        if not math.isfinite(rpc_timeout) or rpc_timeout <= 0:
+            raise ValueError("Positive finite RPC timeout required")
+        self.rpc_timeout = rpc_timeout
         if not worker.client or not all(
             worker.client.supports_host_ingress_name(name) for name in (CHANNEL_PREPARE, CHANNEL_ACCEPTED)
         ):
@@ -44,18 +49,20 @@ class ChannelSender:
         self.worker, self.url, self.token = worker, url, token
         self.receipt_key, self.media_notice = receipt_key, media_notice
 
+    async def _rpc(self, name, payload):
+        async with asyncio.timeout(self.rpc_timeout):
+            return await self.worker.call_host_ingress(name, payload)
+
     async def prepare(self, work: ChannelWork | ApprovalPrompt) -> dict:
         reply = work.reply(self.media_notice)
-        body = await self.worker.call_host_ingress(CHANNEL_PREPARE, reply.model_dump(mode="json"))
+        body = await self._rpc(CHANNEL_PREPARE, reply.model_dump(mode="json"))
         if not isinstance(body, dict) or not body:
             raise TurnRefused("Feature rejected reply")
         return body
 
     async def record(self, work: ChannelWork | ApprovalPrompt, response: dict):
         try:
-            accepted = AcceptedReply.model_validate(
-                await self.worker.call_host_ingress(CHANNEL_ACCEPTED, response)
-            )
+            accepted = AcceptedReply.model_validate(await self._rpc(CHANNEL_ACCEPTED, response))
         except ValidationError:
             raise WebhookOutcomeUnknown("No private provider receipt") from None
         await work.accepted(self.receipt_key(accepted.message_id))
@@ -63,13 +70,25 @@ class ChannelSender:
     async def send(self, work: ChannelWork | ApprovalPrompt):
         payload = await self.prepare(work)
         receipts = []
-        status = await post_webhook_json(
-            self.url,
-            payload,
-            bearer_token=self.token.get_secret_value(),
-            before_dispatch=lambda: work.claim(Expense.DELIVERY),
-            on_accept=receipts.append,
-        )
+        claimed = False
+
+        async def grant():
+            nonlocal claimed
+            await work.claim(Expense.DELIVERY)
+            claimed = True
+
+        try:
+            status = await post_webhook_json(
+                self.url,
+                payload,
+                bearer_token=self.token.get_secret_value(),
+                before_dispatch=grant,
+                on_accept=receipts.append,
+            )
+        except WebhookRequestError:
+            if claimed:
+                await work.unsent()
+            raise
         if not 200 <= status < 300 or len(receipts) != 1:
             raise WebhookOutcomeUnknown("Private send not confirmed")
         await self.record(work, receipts[0])
