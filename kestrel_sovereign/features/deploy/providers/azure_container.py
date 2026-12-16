@@ -10,9 +10,16 @@ import logging
 import os
 from typing import Any, Dict, List, Optional
 
-from ..contract import SERVICE_OPERATIONS
+from ..contract import SERVICE_OPERATIONS, ContractOperation
 from ..models import DeployManagerError, DeploymentProfile
 from .base import DeployProvider
+from .policy import (
+    failed_listing,
+    failed_log_fetch,
+    missing_sdk,
+    offline_status,
+    operation_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,9 +77,7 @@ class AzureContainerProvider(DeployProvider):
 
                 self._credential = DefaultAzureCredential()
             except ImportError as e:
-                raise DeployManagerError(
-                    "azure-identity not installed. Run: pip install azure-identity"
-                ) from e
+                raise missing_sdk("azure-identity") from e
         return self._credential
 
     def _get_client(self):
@@ -86,10 +91,7 @@ class AzureContainerProvider(DeployProvider):
                     subscription_id=self.subscription_id,
                 )
             except ImportError as e:
-                raise DeployManagerError(
-                    "azure-mgmt-appcontainers not installed. "
-                    "Run: pip install azure-mgmt-appcontainers"
-                ) from e
+                raise missing_sdk("azure-mgmt-appcontainers") from e
         return self._client
 
     def _get_or_create_environment(self, region: str) -> str:
@@ -249,11 +251,8 @@ class AzureContainerProvider(DeployProvider):
                 "status": "active",
             }
 
-        except ImportError as e:
-            raise DeployManagerError(f"Missing dependency: {e}") from e
         except Exception as e:
-            logger.error(f"Deployment failed: {e}", exc_info=True)
-            raise DeployManagerError(f"Deployment failed: {e}") from e
+            raise operation_error(ContractOperation.DEPLOY, e, logger) from e
 
     async def get_status(self, service_name: str) -> Dict[str, Any]:
         """Get Azure Container App status."""
@@ -292,18 +291,12 @@ class AzureContainerProvider(DeployProvider):
             }
 
         except ImportError as e:
-            raise DeployManagerError(f"Missing dependency: {e}") from e
+            raise operation_error(ContractOperation.GET_STATUS, e, logger) from e
         except Exception as e:
             # App not found
             if "ResourceNotFound" in str(type(e).__name__) or "not found" in str(e).lower():
-                return {
-                    "status": "offline",
-                    "service_url": None,
-                    "revision": None,
-                    "health": "unknown",
-                }
-            logger.error(f"Failed to get status: {e}", exc_info=True)
-            raise DeployManagerError(f"Failed to get status: {e}") from e
+                return offline_status()
+            raise operation_error(ContractOperation.GET_STATUS, e, logger) from e
 
     async def teardown(self, service_name: str) -> Dict[str, Any]:
         """Delete an Azure Container App."""
@@ -340,11 +333,8 @@ class AzureContainerProvider(DeployProvider):
                 "message": f"Container App {service_name} deleted successfully",
             }
 
-        except ImportError as e:
-            raise DeployManagerError(f"Missing dependency: {e}") from e
         except Exception as e:
-            logger.error(f"Teardown failed: {e}", exc_info=True)
-            raise DeployManagerError(f"Teardown failed: {e}") from e
+            raise operation_error(ContractOperation.TEARDOWN, e, logger) from e
 
     async def get_logs(self, service_name: str, lines: int = 100) -> str:
         """Get recent logs from Azure Container App via system logs.
@@ -397,14 +387,8 @@ class AzureContainerProvider(DeployProvider):
                 f"For detailed logs, configure Azure Monitor Log Analytics workspace."
             )
 
-        except ImportError as e:
-            raise DeployManagerError(
-                "azure-mgmt-appcontainers not installed. "
-                "Run: pip install azure-mgmt-appcontainers"
-            ) from e
         except Exception as e:
-            logger.error(f"Failed to get logs: {e}", exc_info=True)
-            return f"Error fetching logs: {e}"
+            return failed_log_fetch(e, logger, sdk="azure-mgmt-appcontainers")
 
     async def list_deployments(self) -> List[Dict[str, Any]]:
         """List all Kestrel Container App deployments in the resource group."""
@@ -449,8 +433,5 @@ class AzureContainerProvider(DeployProvider):
 
             return deployments
 
-        except ImportError as e:
-            raise DeployManagerError(f"Missing dependency: {e}") from e
         except Exception as e:
-            logger.error(f"Failed to list deployments: {e}", exc_info=True)
-            return []
+            return failed_listing(ContractOperation.LIST_DEPLOYMENTS, e, logger)
