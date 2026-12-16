@@ -17,6 +17,72 @@ privacy: public
 
 # Hosted isolated runtime lifecycle
 
+## Signed callbacks for a shared account
+
+Mount `kestrel_sovereign.security.signed_channel.isolated_channel_router` on
+the embedding host for providers with a WebSub challenge and HMAC-SHA256
+JSON deliveries. The host supplies the route, expected account, independent
+challenge and signing credentials, and an asynchronous admission handler.
+Keep request bodies and query strings out of access logs. The worker starts
+with an empty inherited environment and only its explicit account config.
+It must advertise the SDK's `channel-webhook-v1` and expose no tools.
+
+Core authenticates bounded, original bytes, validates the worker's response
+and checks the account again. An empty event list requires no action.
+Rejecting a batch in the worker yields HTTP 400. The host must durably
+commit any admitted work before returning, including replay protection.
+Delivery evidence never authorizes a chat turn. Resolve consent, tenant,
+generation and reply destination from trusted host state.
+
+### Private, sponsored conversations
+
+Kestrel and embedding apps use the same `services.private_channel.PrivateInbox`.
+Install it alongside the ledger. The host supplies an account, an independent
+AES-256 key, the sponsor window, a complete cost ceiling, a history limit and
+an async resolver. Resolve to an immutable `PrivateRoute` from authenticated
+state. Each new binding needs a fresh session UUID. The resolver must reject
+withdrawal, stale generation, expired windows and peer mismatches.
+
+1. In the admission transaction call `observe` with an account-scoped keyed
+   message digest. Only process the first occurrence. A denied event retains
+   just a replay marker. Call `enqueue` in that transaction for authorized work.
+2. Pass a lifespan to `isolated_channel_router(on_ready=...)` to own
+   `services.channel_delivery.serve_private_channel`. Supply a `ChannelSender`
+   and an execution context that fences the owner through generation and send.
+   The host controls credentials, recipient authority, media notice and receipt
+   digest. A worker connection serializes work per session across replicas.
+3. Pass the owner's live Kestrel agent to `services.channel_runtime.generate_private_reply`.
+   Its untrusted channel signal calls the agent's ordinary interactive
+   `process_input` with the authorized `conversation_id`, owner and companion.
+   The route session identifies the private binding independently of that
+   conversation. Keep provider selection, tools, permission checks and the
+   only transcript on the agent. The host must validate sponsorship before
+   invoking it and account for the full cost of permitted tools.
+4. Save a generated reply before claiming delivery. Settle an accepted
+   response only on matching signed evidence via `delivered`. Provider acceptance
+   clears the encrypted payload and retains only reconciliation data. Do not retry
+   interrupted model or delivery claims. Clear a binding with `forget` and
+   erase its sealed content on cascading host deletion. The next poll returns
+   unused reserves. Unknown effects keep their holds.
+
+### Sponsor-only paid effects
+
+`kestrel_sovereign.services.sponsor_budget.SponsorBudget` runs in the host's
+PostgreSQL transactions. Use one shared database, schema and stable campaign
+key. Provision the tables once with `install` and bind the SDK
+`SpendingWindow` using `activate`. The window includes fixed exposure and
+cannot be changed on restart. Store opaque operation, binding and receipt keys.
+
+Reserve all upper bounds before work. In a fresh transaction validate the
+route and claim one component at its current upper bound. Commit the grant
+before the external action. A false result, failed commit or uncertain claim
+must never dispatch. Record provider acceptance with `record_pending`.
+Use `reconcile` with confirmed costs or a proven zero charge. Use
+`confirm_delivery` only when policy commits the full delivery ceiling.
+Uncertain outcomes keep their holds. `cancel_binding` and `pause` release
+only unclaimed expenses. Neither the ledger nor a callback chooses a payer
+or authorizes a participant debit.
+
 ## Hosted Telegram dispatch authority
 
 `HostedTelegramRouteAttestation` suppresses standalone polling after Core's
@@ -538,3 +604,17 @@ authenticated finite provenance can distinguish those observations from genuine
 source cancellation or a genuine source group. The original carrier stays
 unchanged; later phase success or failure cannot erase its finite observations,
 and shared manager history remains source-only.
+
+### Private channel approvals and reconciliation
+
+A host can scope an ApprovalQueue listener to the channel invocation. It must
+supply an exact description for each supported action. Operator decisions,
+native actions and unknown tools stay with the authenticated owner UI. A
+button tap has to match the bound session, original receipt and an opaque
+single-use choice before expiry. The waiting worker rechecks the binding,
+action and campaign before asking the native queue to decide once. A button
+does not grant a session or permanent rule. Its prompt reserves a separate
+delivery under the same campaign. The host can reconcile a cumulative
+statement with SponsorBudget.audit_statement inside a transaction. Commit
+the pause on mismatch. A missing or unexpected line fails reconciliation.
+An audit never frees money reserved for an uncertain outcome.

@@ -187,6 +187,66 @@ audience-specific derivative:
   - [`kestrel_sovereign/features/memory/`](kestrel_sovereign/features/memory)
   - [`kestrel_sovereign/features/memory_agency/`](kestrel_sovereign/features/memory_agency)
 
+## Named outbound webhooks
+
+Enable `WebhookFeature` for the agent and install the paired SDK containing
+`kestrel_sdk.webhooks`. In the host's environment, set `KESTREL_OUTBOUND_WEBHOOKS`
+to a JSON object keyed by agent DID. Each destination name points to the
+environment variable holding its HTTPS URL. Use secret-manager injection for
+the URL and restart the host when a binding changes.
+Use a host with trusted subprocesses or hosted feature isolation. Standalone
+feature subprocesses can inherit the host environment.
+
+```json
+{
+  "did:web:agent.example": {
+    "ops-alerts": {"url_env": "OPS_ALERT_WORKFLOW_URL"}
+  }
+}
+```
+
+Configured agents expose `webhooks_destinations` and `webhooks_send`.
+The feature's normal tool permissions apply. The tools take a destination name
+and a JSON object, with URL and credential lookup owned by the host. A `2xx`
+receipt means the remote endpoint accepted the HTTP request. Check the provider's
+run history and destination before retrying a send with an uncertain outcome.
+
+For a Teams Workflows webhook, set the URL variable to the existing Workflow
+trigger URL. A trigger configured for **Anyone** uses the signed URL by itself.
+For a tenant-authenticated trigger, set `bearer_token_env` on the same destination
+to a variable containing a valid Entra access token for the Workflow and its
+configured caller. Token renewal is the responsibility of the operator's
+credential provisioning. The host reads the token at feature initialization, so
+restart with a fresh token before it expires. Use the Adaptive Card payload
+expected by the Workflow.
+[Microsoft Teams Workflows webhook documentation](https://support.microsoft.com/en-gb/workflows/send-messages-in-teams-using-incoming-webhooks)
+
+### Connect a Teams channel
+
+If the channel has no Workflow, open **Workflows** in Teams and find
+**Send webhook alerts to a channel**. Choose the template with the
+authentication your organization requires. Select the team and channel,
+save the Workflow and copy the webhook URL from its details into the
+host's secret manager. An existing compatible Workflow works too.
+
+Use a Workflow with the **When a Teams webhook request is received** trigger
+and an action that posts the incoming Adaptive Card to the intended channel.
+Verify the action's target with the Workflow owner. Put its current signed
+trigger URL in `OPS_ALERT_WORKFLOW_URL`, outside chat and source control.
+Run `!webhooks destinations` as the configured agent. If `ops-alerts` is
+listed, the following command requests one real post through the normal
+tool approval path.
+
+```text
+!webhooks send ops-alerts '{"type":"message","attachments":[{"contentType":"application/vnd.microsoft.card.adaptive","contentUrl":null,"content":{"type":"AdaptiveCard","version":"1.2","body":[{"type":"TextBlock","text":"Kestrel webhook delivery test","wrap":true}]}}]}'
+```
+
+Check the Workflow run history and the card in the channel before reporting
+delivery. A 202 alone confirms receipt by the trigger. If the channel is
+empty, check the posting action, connection and owner before sending again.
+This uses the same JSON tool as other destinations. Reading Teams messages
+or discovering channels requires a separate authenticated API.
+
 <!-- BEGIN AUTO-GENERATED FEATURE INVENTORY -->
 
 ## Feature Module Inventory
@@ -748,10 +808,12 @@ Runtime security policy can still deny a discovered tool at call time; static ge
 
 | Tool | Command | Category | Params | Token cost | State |
 |---|---|---|---|---:|---|
+| `webhooks_destinations` | `!webhooks destinations` | `communication` |  | 23 | `enabled` |
 | `webhooks_history` | `!webhooks history` | `system` | `limit` | 56 | `enabled` |
 | `webhooks_list` | `!webhooks list` | `system` |  | 19 | `enabled` |
 | `webhooks_register` | `!webhooks register` | `system` | `name`, `auth_type`, `event_type`, `auth_config_json`, `rate_limit`, `allow_unauthenticated` | 359 | `enabled` |
 | `webhooks_remove` | `!webhooks remove` | `system` | `name` | 44 | `enabled` |
+| `webhooks_send` | `!webhooks send` | `communication` | `destination`, `payload` | 94 | `enabled` |
 
 ### `wellness` (WellnessFeature)
 
@@ -1190,10 +1252,12 @@ Runtime security policy can still deny a discovered tool at call time; static ge
 | `!wait` | `wait` | `[target] [duration_seconds] [timeout_seconds] [poll_interval_seconds] [reason] [mode]` | The ONE generic wait — works across EVERY feature. There is no per-feature wait tool; whatever async work a loaded feature exposes, you wait on it here with `target="<kind>:<handle>"`.<br>Known handle kinds (each contributed by a feature; more may be registered by whatever features are loaded):<br>• `task:<task_id>` — a LOCAL Kestrel background task (this agent's own store)<br>• `a2a:<task_id>` — an OUTBOUND A2A TASK you sent a peer via send_a2a_task (route it here, NOT `task:` — a `task:` on an outbound A2A id is a provider mismatch and is rejected at registration). A2A QUESTIONS are NOT watched here: send_a2a_question already wakes you via its own `a2a.question_answered` signal, so an `a2a:<question-id>` watch is rejected to avoid waking you twice for one answer.<br>• `ci:<owner/repo#N>` — a GitHub PR's merge/CI-check state<br>• `lora_train:<...>`, `tx:<...>`, `workflow:<run_id>` and others when those features are present.<br>A kind being LISTED here is documentation, not a guarantee it is AVAILABLE: a provider is only reachable when its feature is loaded. If you pass an unknown/unavailable kind, the error lists the kinds currently registered. A registered kind's signal-mode watch is durable and RE-ARMS across restart; availability (is the provider loaded?) and re-arming (does a live watch resume?) are separate — a documented kind whose feature is not loaded neither registers nor re-arms.<br><br>Three ways to call it:<br>• `target="<kind>:<handle>"` (default `mode="block"`) — hold the turn, polling until that thing reaches a terminal state or the timeout expires; returns the terminal outcome (or a still-pending result on timeout).<br>• `target="<kind>:<handle>", mode="signal"` — register a watch and return IMMEDIATELY; the wait reconciler wakes you with a `wait.complete` cognition signal once it finishes. Use this for long/unattended waits so you don't hold a turn.<br>• `duration_seconds=N` (no target) — a plain bounded pause, the native alternative to shelling out to `sleep` between polls in an autonomous loop. |
 | `!wait-status` | `wait` | `[limit]` | List completion wakes that have NOT reached you. Two kinds:<br>• locked — the wake for a finished job/task/watch failed delivery too many times and was locked as `max_attempts_exceeded`; it will never be re-sent, so this is the only place you will learn that the work ended;<br>• deferred — the wake is parked until the model provider's advised rate-limit reset and will be re-sent then.<br>Check this at the start of a turn when you are waiting on async work (e.g. a Talon job) that should have finished by now. |
 | `!web-search` | `web_search` | `<query> [max_results]` | Search the web for information. max_results is typically 1-10 (default 5). A 'disabled' error means no search provider is configured — set a provider API key (e.g. TAVILY_API_KEY). |
+| `!webhooks destinations` | `webhooks` |  | List the configured outbound webhook destination names |
 | `!webhooks history` | `webhooks` | `[limit]` | Show recent webhook receive log for security audit |
 | `!webhooks list` | `webhooks` |  | List all registered webhook endpoints |
 | `!webhooks register` | `webhooks` | `<name> [auth_type] [event_type] [auth_config_json] [rate_limit] [allow_unauthenticated]` | Register a new webhook endpoint with authentication |
 | `!webhooks remove` | `webhooks` | `<name>` | Remove a registered webhook endpoint |
+| `!webhooks send` | `webhooks` | `<destination> <payload>` | Send a JSON object to a configured outbound webhook destination. HTTP acceptance does not confirm delivery. |
 | `!wellness` | `wellness` |  | Check agent operational wellness across 5 dimensions |
 | `!wellness-history` | `wellness` | `[limit]` | View wellness trends over time |
 

@@ -7,6 +7,8 @@ the agent to stack requests while waiting for user decisions.
 
 import asyncio
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -256,6 +258,7 @@ class ApprovalQueue:
                              callers don't have to remember to do it (#785).
                              When None, persistence is treated as unnecessary.
         """
+        self._channel_listener = ContextVar("channel_approval_listener", default=None)
         self._pending: Dict[str, ApprovalRequest] = {}
         self._resolved: Dict[str, ApprovalRequest] = {}
         self._on_request_added = on_request_added
@@ -274,7 +277,29 @@ class ApprovalQueue:
         """Get all pending requests."""
         return list(self._pending.values())
 
+    @contextmanager
+    def channel_approvals(self, listener: OnRequestAddedCallback):
+        """Only this queue and invocation may forward a live prompt to a private channel."""
+        live = True
+
+        async def notify(request):
+            if live and request.status is ApprovalStatus.PENDING:
+                await listener(request)
+
+        token = self._channel_listener.set(notify)
+        try:
+            yield
+        finally:
+            live = False
+            self._channel_listener.reset(token)
+
     async def _notify_request_added(self, request: ApprovalRequest) -> None:
+        await self._notify_ui(request)
+        listener = self._channel_listener.get()
+        if listener is not None:
+            await listener(request)
+
+    async def _notify_ui(self, request: ApprovalRequest) -> None:
         if self._on_request_added is None:
             return
         try:
@@ -832,6 +857,23 @@ class ApprovalQueue:
             return str(e)
         return None
 
+    async def submit_channel_decision(self, request: ApprovalRequest, approved: bool) -> DecisionResult:
+        """Resolve one live, ordinary tool request. Never grant a session rule or operator approval."""
+        if (
+            self._channel_listener.get() is None
+            or self._pending.get(request.id) is not request
+            or request.status is not ApprovalStatus.PENDING
+            or request.native_action is not None
+            or request.sovereign_once or request.once_only
+            or request.audit_action != "tool_execution"
+        ):
+            return DecisionResult(in_memory=False, persisted=False, error="Invalid channel request")
+        token = self._channel_listener.set(None)
+        try:
+            return await self.submit_decision(request.id, approved, "once" if approved else "user_denied")
+        finally:
+            self._channel_listener.reset(token)
+
     async def submit_decision(
         self,
         request_id: str,
@@ -855,6 +897,9 @@ class ApprovalQueue:
             accepted the decision, and ``persisted=True`` only when the
             scope/audit persistence path completed or was unnecessary.
         """
+        if self._channel_listener.get() is not None:
+            # A chat command or model tool cannot approve itself or another turn.
+            return DecisionResult(in_memory=False, persisted=False, error="Owner decision required")
         request = self._pending.get(request_id)
         if not request:
             logger.warning(f"Decision submitted for unknown request: {request_id}")

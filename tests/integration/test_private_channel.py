@@ -1,0 +1,275 @@
+import os
+from uuid import uuid4
+
+import pytest
+from kestrel_sdk.channels.webhook import IncomingText, UnsupportedMedia
+from kestrel_sdk.spending import CostCeiling, Expense
+
+from kestrel_sovereign.services.private_channel import (
+    PrivateInbox,
+    PrivateRoute,
+    TurnRefused,
+)
+from tests.integration import test_sponsor_budget
+
+ledger = test_sponsor_budget.ledger
+native_pg = test_sponsor_budget.native_pg
+
+pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
+
+
+@pytest.fixture
+async def channel(ledger):
+    pool, budget, window = ledger
+    async with pool.acquire() as conn, conn.transaction():
+        await PrivateInbox.install(conn)
+        await conn.execute("CREATE TABLE bindings (peer TEXT PRIMARY KEY, session UUID, generation INT)")
+        for peer in ("one", "two"):
+            await conn.execute("INSERT INTO bindings VALUES ($1,$2,1)", peer, uuid4())
+
+    async def resolve(conn, event):
+        row = await conn.fetchrow("SELECT * FROM bindings WHERE peer=$1 FOR SHARE", event.peer)
+        if row:
+            return PrivateRoute(
+                owner=event.peer,
+                companion=event.peer,
+                did="did:test:" + event.peer,
+                session=row["session"],
+                conversation_id=row["session"],
+                generation=row["generation"],
+                expires_at=window.ends_at,
+            )
+
+    key = os.urandom(32)
+
+    def restart():
+        return PrivateInbox(
+            pool=pool,
+            account="channel",
+            key=key,
+            resolve=resolve,
+            quote=CostCeiling(100, 20, 5),
+            window=window,
+            budget=budget,
+        )
+
+    return restart
+
+
+async def submit(box, key, peer, media=False):
+    operation = key * 32
+    event = {"message_id": key.hex(), "peer": peer, "timestamp": 1}
+    msg = UnsupportedMedia(**event) if media else IncomingText(**event, text="private-" + peer)
+    async with box.pool.acquire() as conn, conn.transaction():
+        if not await box.observe(conn, operation):
+            return False
+        return await box.enqueue(conn, operation, msg)
+
+
+async def test_replay_restart_and_late_receipt_do_not_duplicate_agent_history(channel):
+    box = channel()
+    assert not await submit(box, b"x", "missing")
+    assert not await submit(box, b"x", "one")
+    assert await submit(box, b"a", "one")
+    assert not await submit(channel(), b"a", "one")
+    assert b"private-one" not in await box.pool.fetchval(
+        "SELECT sealed FROM kestrel_private_inbox WHERE session IS NOT NULL"
+    )
+    async with box.next() as work:
+        async with channel().next() as blocked:
+            assert blocked is None
+        route = work.turn.route
+        await work.claim(Expense.MODEL)
+        await work.generated("resposta")
+    cold = channel()
+    async with cold.next() as saved:
+        assert saved.reply("notice").incoming.peer == "one"
+        assert saved.reply("notice").text == "resposta"
+        with pytest.raises(TurnRefused):
+            await saved.claim(Expense.MODEL)
+        await saved.claim(Expense.DELIVERY)
+        await saved.accepted(b"receipt")
+        assert await saved.conn.fetchval(
+            "SELECT sealed IS NULL FROM kestrel_private_inbox WHERE operation=$1", saved.operation
+        )
+        async with saved.conn.transaction():
+            assert await cold.delivered(saved.conn, b"receipt")
+            assert not await cold.delivered(saved.conn, b"receipt")
+        assert await saved.conn.fetchval(
+            "SELECT receipt IS NULL FROM kestrel_private_inbox WHERE operation=$1", saved.operation
+        )
+    assert await submit(cold, b"b", "two")
+    async with cold.next() as work:
+        assert work.turn.route.conversation_id != route.conversation_id
+        async with work.conn.transaction():
+            await cold.forget(work.conn, route.session)
+        assert work.turn.route.owner == "two"
+        await work.conn.execute("UPDATE bindings SET generation=generation+1")
+        with pytest.raises(TurnRefused):
+            await work.claim(Expense.MODEL)
+        await work.discard()
+        state = await cold.budget.snapshot(work.conn)
+        assert state.committed == 125 and not state.held
+
+
+async def test_media_early_receipt_and_ambiguous_claim(channel):
+    box = channel()
+    assert await submit(box, b"a", "one", media=True)
+    async with box.next() as work:
+        assert work.reply("texto").text == "texto"
+        with pytest.raises(TurnRefused):
+            await work.claim(Expense.MODEL)
+        await work.claim(Expense.DELIVERY)
+        async with work.conn.transaction():
+            assert not await box.delivered(work.conn, b"early")
+        await work.accepted(b"early")
+        assert (await box.budget.snapshot(work.conn)).committed == 25
+    assert await submit(box, b"b", "one")
+    async with box.next() as work:
+        await work.claim(Expense.MODEL)
+        await work.generated("oi")
+        await work.claim(Expense.DELIVERY)
+    async with channel().next() as interrupted:
+        with pytest.raises(TurnRefused):
+            await interrupted.claim(Expense.DELIVERY)
+        await interrupted.discard()
+        assert (await box.budget.snapshot(interrupted.conn)).held == 20
+    async with box.next() as work:
+        assert work is None
+
+
+async def test_discard_releases_only_unclaimed_after_offline_deletion(channel):
+    box = channel()
+    assert await submit(box, b"a", "one")
+    assert await submit(box, b"b", "two")
+    await box.pool.execute(
+        "UPDATE kestrel_private_inbox SET state='discarded',session=NULL,sealed=NULL WHERE operation=$1",
+        b"a" * 32,
+    )
+    async with box.next() as work:
+        assert work.turn.route.owner == "two"
+        assert (await box.budget.snapshot(work.conn)).held == 125
+        await work.claim(Expense.MODEL)
+        await work.generated("Oi")
+        async with work.conn.transaction():
+            await box.budget.pause(work.conn)
+        with pytest.raises(TurnRefused):
+            await work.claim(Expense.DELIVERY)
+        await work.discard()
+        view = await box.budget.snapshot(work.conn)
+        assert view.committed == 105 and view.held == 0 and view.paused
+
+
+async def test_rollback_and_erasure_after_acceptance(channel):
+    box = channel()
+    with pytest.raises(TurnRefused):
+        async with box.pool.acquire() as conn, conn.transaction():
+            assert await box.observe(conn, b"a" * 32)
+            raise TurnRefused("aborted before ack")
+    for key in (b"a", b"b", b"c"):
+        assert await submit(box, key, "one")
+        async with box.next() as work:
+            await work.claim(Expense.MODEL)
+            await work.generated(key.hex())
+            await work.claim(Expense.DELIVERY)
+            await work.accepted(key)
+            async with work.conn.transaction():
+                assert await box.delivered(work.conn, key)
+    assert not await box.pool.fetchval("SELECT COUNT(*) FROM kestrel_private_inbox WHERE sealed IS NOT NULL")
+    assert not await submit(box, b"a", "one")
+
+
+@pytest.mark.parametrize("approve", [True, False])
+async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channel, approve):
+    import time
+    from datetime import timedelta
+
+    from kestrel_sdk.channels.webhook import IncomingSelection
+
+    from kestrel_sovereign.features.security.approval_queue import ApprovalQueue
+    from kestrel_sovereign.services.channel_approval import (
+        ApprovalPolicy,
+        ApprovalPrompt,
+        record_selection,
+    )
+
+    box = channel()
+    queue = ApprovalQueue()
+    policy = ApprovalPolicy(lambda req: req.tool_name, "Once", "Deny", timedelta(seconds=30), 0.05)
+    assert await submit(box, b"a", "one")
+    async with box.next() as work:
+        await work.claim(Expense.MODEL)
+
+        async def notify(request):
+            assert not await queue.submit_decision(request.id, True, "always")
+            prompt = ApprovalPrompt(work, policy, request, request.tool_name)
+            reply = prompt.reply("")
+            await prompt.claim(Expense.DELIVERY)
+            with pytest.raises(TurnRefused):
+                await prompt.claim(Expense.DELIVERY)
+            await prompt.accepted(b"receipt")
+            assert await work.conn.fetchval("SELECT count(*) FROM kestrel_private_choices") == 1
+            assert (await box.budget.snapshot(work.conn)).remaining == box.window.limit_micros - 150
+
+            async def select(peer, receipt, index):
+                event = IncomingSelection(
+                    message_id=uuid4().hex,
+                    peer=peer,
+                    timestamp=int(time.time()),
+                    in_reply_to="original",
+                    choice_id=reply.buttons[index].choice_id,
+                )
+                replica = channel()
+                async with replica.pool.acquire() as conn, conn.transaction():
+                    return await record_selection(replica, conn, event, receipt)
+
+            assert not await select("two", b"receipt", 0)
+            assert not await select("one", b"wrong", 0)
+            assert await select("one", b"receipt", 0 if approve else 1)
+            assert not await select("one", b"receipt", 1 if approve else 0)
+            await prompt.wait(queue)
+            assert not await select("one", b"receipt", 0)
+            async with work.conn.transaction():
+                assert await box.delivered(work.conn, b"receipt")
+                assert not await box.delivered(work.conn, b"receipt")
+            assert (await box.budget.snapshot(work.conn)).committed == 30
+
+        with queue.channel_approvals(notify):
+            result = await queue.request_approval("TaskFeature", "list_my_tasks", {}, timeout=5)
+        assert result == (approve, "once" if approve else "user_denied")
+        assert not queue.pending_requests
+
+
+async def test_sponsor_pause_and_expiry_cannot_resume_a_channel_action(channel):
+    from datetime import timedelta
+
+    from kestrel_sovereign.features.security.approval_queue import ApprovalQueue
+    from kestrel_sovereign.services.channel_approval import (
+        ApprovalPolicy,
+        ApprovalPrompt,
+    )
+
+    box = channel()
+    queue = ApprovalQueue()
+    policy = ApprovalPolicy(lambda req: req.tool_name, "Once", "Deny", timedelta(seconds=10), 0.01)
+    assert await submit(box, b"a", "one")
+    async with box.next() as work:
+        await work.claim(Expense.MODEL)
+
+        async def notify(request):
+            prompt = ApprovalPrompt(work, policy, request, request.tool_name)
+            await prompt.claim(Expense.DELIVERY)
+            await prompt.accepted(b"expired")
+            await work.conn.execute(
+                "UPDATE kestrel_private_choices SET approved=TRUE, expires_at=clock_timestamp()"
+            )
+            with pytest.raises(TurnRefused, match="expired"):
+                await prompt.wait(queue)
+            async with work.conn.transaction():
+                await box.budget.pause(work.conn)
+            with pytest.raises(TurnRefused, match="Inactive sponsor"):
+                await prompt.wait(queue)
+            queue.cancel_request(request.id)
+
+        with queue.channel_approvals(notify):
+            assert await queue.request_approval("TaskFeature", "list_my_tasks", {}) == (False, "cancelled")

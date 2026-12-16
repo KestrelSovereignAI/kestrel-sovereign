@@ -6,35 +6,14 @@ All comparison operations use timing-safe algorithms to prevent
 side-channel attacks.
 """
 
-import hashlib
 import hmac
 import ipaddress
 import logging
-from abc import ABC, abstractmethod
-from typing import Any, Dict
+from typing import Any
+
+from kestrel_sovereign.security.webhook_auth import HMACSignatureAuth, WebhookAuth
 
 logger = logging.getLogger(__name__)
-
-
-class WebhookAuth(ABC):
-    """Base class for webhook authentication strategies."""
-
-    @abstractmethod
-    def validate(
-        self,
-        *,
-        headers: Dict[str, str],
-        body: bytes,
-        source_ip: str,
-    ) -> bool:
-        """Return True if the request is authenticated.
-
-        Args:
-            headers: HTTP request headers (lower-cased keys).
-            body: Raw request body bytes.
-            source_ip: Client IP address string.
-        """
-        ...
 
 
 class NoAuth(WebhookAuth):
@@ -46,7 +25,7 @@ class NoAuth(WebhookAuth):
     def validate(
         self,
         *,
-        headers: Dict[str, str],
+        headers: dict[str, str],
         body: bytes,
         source_ip: str,
     ) -> bool:
@@ -60,7 +39,7 @@ class BearerTokenAuth(WebhookAuth):
         {"token": "<shared-secret>"}
     """
 
-    def __init__(self, auth_config: Dict[str, Any]):
+    def __init__(self, auth_config: dict[str, Any]):
         self.expected_token: str = auth_config.get("token", "")
         if not self.expected_token:
             raise ValueError("BearerTokenAuth requires a non-empty 'token' in auth_config")
@@ -68,7 +47,7 @@ class BearerTokenAuth(WebhookAuth):
     def validate(
         self,
         *,
-        headers: Dict[str, str],
+        headers: dict[str, str],
         body: bytes,
         source_ip: str,
     ) -> bool:
@@ -81,55 +60,6 @@ class BearerTokenAuth(WebhookAuth):
         return hmac.compare_digest(provided_token, self.expected_token)
 
 
-class HMACSignatureAuth(WebhookAuth):
-    """Validate an HMAC-SHA256 signature of the request body.
-
-    This is the pattern used by GitHub, Stripe, and many other webhook
-    providers. The sender computes ``HMAC-SHA256(secret, body)`` and
-    sends the hex digest in a configurable header.
-
-    Expected auth_config:
-        {
-            "secret": "<shared-hmac-secret>",
-            "header": "X-Hub-Signature-256"   # optional, defaults to X-Hub-Signature-256
-            "prefix": "sha256="               # optional, defaults to "sha256="
-        }
-    """
-
-    def __init__(self, auth_config: Dict[str, Any]):
-        self.secret: str = auth_config.get("secret", "")
-        if not self.secret:
-            raise ValueError("HMACSignatureAuth requires a non-empty 'secret' in auth_config")
-        self.header_name: str = auth_config.get("header", "x-hub-signature-256").lower()
-        self.prefix: str = auth_config.get("prefix", "sha256=")
-
-    def validate(
-        self,
-        *,
-        headers: Dict[str, str],
-        body: bytes,
-        source_ip: str,
-    ) -> bool:
-        signature_header = headers.get(self.header_name, "")
-        if not signature_header:
-            logger.debug("HMACSignatureAuth: missing signature header '%s'", self.header_name)
-            return False
-
-        # Strip the prefix (e.g. "sha256=")
-        if self.prefix and signature_header.startswith(self.prefix):
-            provided_hex = signature_header[len(self.prefix) :]
-        else:
-            provided_hex = signature_header
-
-        expected_hex = hmac.new(
-            self.secret.encode("utf-8"),
-            body,
-            hashlib.sha256,
-        ).hexdigest()
-
-        return hmac.compare_digest(provided_hex, expected_hex)
-
-
 class IPAllowlistAuth(WebhookAuth):
     """Validate that the source IP is in a configured allowlist.
 
@@ -139,7 +69,7 @@ class IPAllowlistAuth(WebhookAuth):
         {"allowed_ips": ["192.168.1.0/24", "10.0.0.5"]}
     """
 
-    def __init__(self, auth_config: Dict[str, Any]):
+    def __init__(self, auth_config: dict[str, Any]):
         raw_ips = auth_config.get("allowed_ips", [])
         if not raw_ips:
             raise ValueError("IPAllowlistAuth requires a non-empty 'allowed_ips' list")
@@ -157,7 +87,7 @@ class IPAllowlistAuth(WebhookAuth):
     def validate(
         self,
         *,
-        headers: Dict[str, str],
+        headers: dict[str, str],
         body: bytes,
         source_ip: str,
     ) -> bool:
@@ -175,7 +105,7 @@ class IPAllowlistAuth(WebhookAuth):
         return False
 
 
-def create_auth_handler(auth_type_value: str, auth_config: Dict[str, Any]) -> WebhookAuth:
+def create_auth_handler(auth_type_value: str, auth_config: dict[str, Any]) -> WebhookAuth:
     """Factory function to create the correct auth handler from stored config.
 
     Args:

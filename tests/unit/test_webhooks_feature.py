@@ -17,8 +17,13 @@ Tests:
 
 import hashlib
 import hmac as hmac_mod
+import json
+from pathlib import Path
+
+import httpx
 import pytest
 import pytest_asyncio
+from fastapi import FastAPI, Request, Response
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from kestrel_sovereign.features.webhooks.models import (
@@ -35,6 +40,8 @@ from kestrel_sovereign.features.webhooks.auth import (
 )
 from kestrel_sovereign.features.webhooks.receiver import WebhookReceiver
 from kestrel_sovereign.features.webhooks.feature import WebhookFeature
+from kestrel_sovereign.execution_custody import ExecutionAuthorityError
+from kestrel_sovereign.tool_effect_errors import ToolEffectOutcomeUnconfirmed
 
 
 # ============================================================================
@@ -1052,6 +1059,125 @@ class TestWebhookToolDiscovery:
         assert "!webhooks history" in prefixes
         assert "!webhooks register" in prefixes
         assert "!webhooks remove" in prefixes
+
+
+class TestOutboundWebhookTool:
+    @pytest_asyncio.fixture
+    async def outbound_feature(self, monkeypatch):
+        agent = _make_agent()
+        monkeypatch.setenv("KESTREL_OUTBOUND_WEBHOOKS", json.dumps({
+            agent.did: {"ops-alerts": {"url_env": "OPS_WEBHOOK_URL"}},
+        }))
+        monkeypatch.setenv("OPS_WEBHOOK_URL", "https://8.8.8.8/hook?sig=private-signature")
+        feature = WebhookFeature(agent)
+        await feature.initialize()
+        return feature
+
+    @pytest.mark.asyncio
+    async def test_invalid_outbound_configuration_keeps_the_inbound_receiver(self, monkeypatch, caplog):
+        agent = _make_agent()
+        monkeypatch.setenv("KESTREL_OUTBOUND_WEBHOOKS", json.dumps({
+            agent.did: {"ops-alerts": {"url": "https://example.com/?sig=private-signature"}},
+        }))
+        feature = WebhookFeature(agent)
+        await feature.initialize()
+        names = {tool.name for tool in feature.get_tools()}
+        assert "webhooks_register" in names
+        assert "webhooks_send" not in names
+        assert feature.get_router() is not None
+        assert "Outbound webhooks disabled" in caplog.text
+        assert "private-signature" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_registered_tools_post_a_teams_adaptive_card_without_disclosing_destination(
+        self, outbound_feature, monkeypatch,
+    ):
+        endpoint = FastAPI()
+        requests = []
+
+        @endpoint.post("/hook")
+        async def receive(request: Request):
+            requests.append((request.method, request.query_params["sig"], await request.json()))
+            return Response(content="private-server-response", status_code=202)
+
+        monkeypatch.setattr(
+            "kestrel_sdk.webhooks.pinned_httpx_async_transport", lambda _: httpx.ASGITransport(app=endpoint),
+        )
+        tools = {tool.name: tool for tool in outbound_feature.get_tools()}
+        assert tools["webhooks_send"].schema.command_prefix == "!webhooks send"
+        assert {param.name: param.type for param in tools["webhooks_send"].schema.parameters} == {
+            "destination": "string", "payload": "object",
+        }
+        destinations = await tools["webhooks_destinations"].execute()
+        assert destinations["data"] == {"destinations": ["ops-alerts"]}
+        guide = (Path(__file__).parents[2] / "KESTREL_FEATURES.md").read_text(encoding="utf-8")
+        command, = (line for line in guide.splitlines() if line.startswith("!webhooks send ops-alerts "))
+        arguments = tools["webhooks_send"].parse_command_args(command)
+        sent = await tools["webhooks_send"].execute(**arguments)
+        (method, signature, message), = requests
+        assert (method, signature, message["type"]) == ("POST", "private-signature", "message")
+        attachment, = message["attachments"]
+        assert attachment["contentType"] == "application/vnd.microsoft.card.adaptive"
+        assert attachment["contentUrl"] is None
+        assert attachment["content"]["type"] == "AdaptiveCard"
+        assert attachment["content"]["body"][0]["text"] == "Kestrel webhook delivery test"
+        assert sent["data"] == {"destination": "ops-alerts", "http_status": 202}
+        assert "Downstream delivery is unverified" in sent["confirmation"]
+        assert "private-" not in repr(sent)
+
+    @pytest.mark.asyncio
+    async def test_unknown_names_reject_urls_in_tool_arguments(self, outbound_feature, monkeypatch):
+        def forbidden(_):
+            pytest.fail("Unregistered names must not get as far as the HTTP transport")
+
+        monkeypatch.setattr("kestrel_sdk.webhooks.pinned_httpx_async_transport", forbidden)
+        result = await outbound_feature.webhooks_send("https://unexpected.example/?sig=credential", {})
+        assert result.status == "error"
+        assert "credential" not in str(result)
+
+    @pytest.mark.asyncio
+    async def test_feature_checks_the_current_agent_before_dispatch(self, outbound_feature, monkeypatch):
+        async def forbidden(_request):
+            pytest.fail("The webhook must not be dispatched after authority is revoked")
+
+        def revoked(agent):
+            assert agent is outbound_feature.agent
+            raise ExecutionAuthorityError("stopped")
+
+        monkeypatch.setattr("kestrel_sdk.webhooks.pinned_httpx_async_transport", lambda _: httpx.MockTransport(forbidden))
+        monkeypatch.setattr("kestrel_sovereign.features.webhooks.feature.require_execution_work", revoked)
+        with pytest.raises(ExecutionAuthorityError, match="stopped"):
+            await outbound_feature.webhooks_send("ops-alerts", {})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [401, 403, 404, 429])
+    async def test_definite_http_rejections_are_returned_without_a_retry(self, outbound_feature, monkeypatch, status):
+        calls = []
+
+        async def respond(request):
+            calls.append(request)
+            return httpx.Response(status)
+
+        monkeypatch.setattr("kestrel_sdk.webhooks.pinned_httpx_async_transport", lambda _: httpx.MockTransport(respond))
+        result = await outbound_feature.webhooks_send("ops-alerts", {})
+        assert result.status == "error"
+        assert result.data["http_status"] == status
+        assert len(calls) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [303, 307, 408, 500, 502])
+    async def test_uncertain_outcomes_reach_the_tool_effect_boundary(self, outbound_feature, monkeypatch, status):
+        calls = []
+
+        async def respond(request):
+            calls.append(request)
+            return httpx.Response(status)
+
+        monkeypatch.setattr("kestrel_sdk.webhooks.pinned_httpx_async_transport", lambda _: httpx.MockTransport(respond))
+        tool = next(tool for tool in outbound_feature.get_tools() if tool.name == "webhooks_send")
+        with pytest.raises(ToolEffectOutcomeUnconfirmed, match=f"HTTP {status}"):
+            await tool.execute(destination="ops-alerts", payload={})
+        assert len(calls) == 1
 
 
 # ============================================================================
