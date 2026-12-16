@@ -1,7 +1,6 @@
 """Dispatch a verified private message to the owner's existing Kestrel runtime."""
 
 from dataclasses import replace
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from kestrel_sdk.channels import ChannelMessage, MessageDirection
@@ -10,9 +9,7 @@ from kestrel_sdk.signals import Status
 from kestrel_sdk.spending import Expense
 
 from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
-from kestrel_sovereign.signals import (
-    SourceRegistry,
-)
+from kestrel_sovereign.signals import SourceRegistry
 from kestrel_sovereign.signals.sources.channels import (
     build_channel_message_registration,
     build_signal_for_channel_message,
@@ -85,10 +82,6 @@ async def generate_private_reply(work: ChannelWork, agent: "KestrelAgent", *, ch
     registry.register(
         replace(
             source,
-            prompt_template=Path(__file__).resolve().parents[1]
-            / "prompts"
-            / "signals"
-            / "private_channel_message.md",
             log_redaction=replace(source.log_redaction, summarize=lambda _: "private direct message"),
         )
     )
