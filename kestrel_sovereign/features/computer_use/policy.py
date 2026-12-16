@@ -32,7 +32,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Iterable
 
-from .path_safety import PathSafetyError, match_allow_list, resolve_realpath
+from .path_safety import match_allow_list
 
 
 logger = logging.getLogger(__name__)
@@ -440,6 +440,29 @@ def _probe(candidate: Path) -> tuple[bool, str | None]:
     return True, None
 
 
+def _resolve_argv_token(token: str, cwd: str | os.PathLike | None) -> Path:
+    """The realpath an argv token names, ``..`` segments included (#4478).
+
+    Steps 2 to 4 of :func:`path_safety.resolve_realpath`, and nothing else:
+    expand ``~``, join a relative token to ``cwd`` (the process cwd when
+    unset), then walk it with ``os.path.realpath``. Step 1 is left out. Its
+    refusal of ``..`` guards a path the agent names to a tool; applied to an
+    argument, it skipped the token unchecked, so ``cat ../../.aws/credentials``
+    never reached the deny-list. A NUL byte, its other refusal, is the
+    caller's to skip before calling this, because ``os.path.realpath``
+    raises ``ValueError`` on one.
+
+    ``os.path.realpath`` resolves a symlink before the ``..`` that follows
+    it, so ``link/../x`` names ``x`` beside the link's target, the file the
+    binary opens. Collapsing ``..`` lexically (``os.path.normpath``) would
+    name ``x`` beside the link instead.
+    """
+    candidate = Path(token).expanduser()
+    if not candidate.is_absolute():
+        candidate = (Path(cwd) if cwd is not None else Path.cwd()) / candidate
+    return Path(os.path.realpath(candidate))
+
+
 def evaluate_argv_paths(
     argv: list[str] | str,
     path_policy: PathPolicy,
@@ -457,9 +480,10 @@ def evaluate_argv_paths(
     native-command bridge.
 
     Every non-flag argument token (``argv[1:]``, skipping ``-``/``--``
-    flags) is resolved to its realpath (``~`` expanded; relatives joined
-    to ``cwd`` — process cwd when unset) and evaluated with read
-    semantics:
+    flags) is resolved to its realpath by :func:`_resolve_argv_token`
+    (``~`` expanded; relatives joined to ``cwd`` — process cwd when unset;
+    each symlink resolved before a ``..`` segment that follows it) and
+    evaluated with read semantics:
 
     - a ``deny`` hit → ``DENY``, returned immediately (deny-wins; honored
       even for a not-yet-existing path since deny patterns match by
@@ -475,9 +499,10 @@ def evaluate_argv_paths(
       a file (see :func:`_cannot_name_a_file` for when that is provable).
 
     Tokenizing, resolving and probing never raise (#4104): an exception
-    here left the ``shell`` gate before its audit row. Tokens that can't be
-    resolved (traversal/NUL) are skipped; a token that fails to resolve for
-    any other reason (``~user`` naming no user) gives ``REQUIRE_APPROVAL``,
+    here left the ``shell`` gate before its audit row. A token with a NUL
+    byte is skipped, since it cannot name a file. A token with a ``..``
+    segment is resolved and evaluated like any other token (#4478); a token
+    that fails to resolve (``~user`` naming no user) gives ``REQUIRE_APPROVAL``,
     and a string ``shlex`` cannot tokenize gives ``DENY``, since none of
     its arguments can be vetted. An error from the deny check itself is not
     caught: a call whose deny check did not run must be refused (the
@@ -493,10 +518,10 @@ def evaluate_argv_paths(
     for token in tokens[1:]:
         if not token or token.startswith("-"):
             continue
-        try:
-            candidate = resolve_realpath(token, base=cwd)
-        except PathSafetyError:
+        if "\x00" in token:
             continue
+        try:
+            candidate = _resolve_argv_token(token, cwd)
         except Exception as exc:  # noqa: BLE001 - an unresolvable token is not ALLOW
             aggregate = ArgvPathResult(
                 Decision.REQUIRE_APPROVAL, f"unresolvable:{type(exc).__name__}", token

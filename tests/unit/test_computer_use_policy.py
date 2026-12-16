@@ -1120,3 +1120,168 @@ def test_a_command_shlex_cannot_tokenize_is_denied(tmp_path: Path):
 
     assert result.decision is Decision.DENY
     assert result.rule == "unparseable_argv:No closing quotation"
+
+
+# --- #4478: an argv token with a ``..`` segment is resolved, not skipped ------
+
+from kestrel_sovereign.features.computer_use.path_safety import (  # noqa: E402
+    resolve_realpath,
+)
+from kestrel_sovereign.features.computer_use.policy import (  # noqa: E402
+    _resolve_argv_token,
+)
+
+
+def _real(path: Path) -> str:
+    return os.path.realpath(path)
+
+
+@pytest.mark.parametrize("shape", ["relative", "absolute", "home"])
+def test_a_dotdot_token_into_a_deny_listed_path_is_denied(
+    tmp_path: Path, monkeypatch, shape: str
+):
+    """C5: a ``..`` token is checked against ``deny_paths``, not skipped."""
+    policy, elsewhere = _roots(tmp_path)
+    (tmp_path / "secret").mkdir()
+    (tmp_path / "secret" / "creds").write_text("keys")
+    (tmp_path / "home").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    token, cwd = {
+        "relative": ("../secret/creds", elsewhere),
+        "absolute": (f"{elsewhere}/../secret/creds", None),
+        "home": ("~/../secret/creds", None),
+    }[shape]
+
+    result = evaluate_argv_paths(["cat", token], policy, cwd=cwd)
+
+    assert result == ArgvPathResult(
+        Decision.DENY,
+        f"deny:{tmp_path / 'secret'}",
+        _real(tmp_path / "secret" / "creds"),
+    )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks")
+def test_a_dotdot_after_a_symlink_names_the_file_beside_its_target(tmp_path: Path):
+    """D2: ``link/../x`` is ``x`` beside the link's target, as the binary opens
+    it. Collapsed lexically it would be ``x`` beside the link, which is not
+    deny-listed here."""
+    work = tmp_path / "work"
+    work.mkdir()
+    (tmp_path / "vault" / "inner").mkdir(parents=True)
+    (tmp_path / "vault" / "creds").write_text("keys")
+    (work / "link").symlink_to(tmp_path / "vault" / "inner")
+    policy = PathPolicy(allow=[], deny=[str(tmp_path / "vault" / "creds")])
+    token = "link/../creds"
+    lexical = Path(os.path.normpath(work / token))
+    assert lexical == work / "creds"
+    assert policy.evaluate(lexical, write=False).decision is not Decision.DENY
+
+    result = evaluate_argv_paths(["cat", token], policy, cwd=work)
+
+    assert result == ArgvPathResult(
+        Decision.DENY,
+        f"deny:{tmp_path / 'vault' / 'creds'}",
+        _real(tmp_path / "vault" / "creds"),
+    )
+
+
+def test_a_dotdot_token_to_an_existing_unlisted_path_requires_approval(
+    tmp_path: Path,
+):
+    """C5: past the deny check, a ``..`` token is an ordinary token."""
+    policy, elsewhere = _roots(tmp_path)
+    (tmp_path / "outside.txt").write_text("data")
+
+    result = evaluate_argv_paths(["cat", "../outside.txt"], policy, cwd=elsewhere)
+
+    assert result == ArgvPathResult(
+        Decision.REQUIRE_APPROVAL, "no_match", _real(tmp_path / "outside.txt")
+    )
+
+
+@pytest.mark.parametrize(
+    "tokens",
+    [
+        ["../proj/ok.txt"],
+        ["../nothing-here.txt"],
+        ["../proj/ok.txt", "../nothing-here.txt"],
+    ],
+)
+def test_a_dotdot_by_itself_adds_no_prompt(tmp_path: Path, tokens: list[str]):
+    """D4: ``..`` resolving to an allow-listed file, or to an unlisted path
+    that does not exist, leaves the aggregate at ``ALLOW``."""
+    policy, elsewhere = _roots(tmp_path)
+    (tmp_path / "proj" / "ok.txt").write_text("hello")
+
+    result = evaluate_argv_paths(["cat", *tokens], policy, cwd=elsewhere)
+
+    assert result == ArgvPathResult(Decision.ALLOW, "no_path_args")
+
+
+@pytest.mark.parametrize("token", ["notes\x00.txt", "../secret\x00/creds"])
+def test_a_nul_token_is_skipped(tmp_path: Path, token: str):
+    """D3: a NUL token cannot name a file, so it is skipped, not read as
+    ``unresolvable`` (``os.path.realpath`` raises ``ValueError`` on it)."""
+    policy, elsewhere = _roots(tmp_path)
+    with pytest.raises(ValueError):
+        os.path.realpath(elsewhere / token)
+
+    result = evaluate_argv_paths(["cat", token], policy, cwd=elsewhere)
+
+    assert result == ArgvPathResult(Decision.ALLOW, "no_path_args")
+
+
+@pytest.mark.parametrize("denied_first", [True, False])
+def test_a_nul_token_does_not_hide_a_denied_one(tmp_path: Path, denied_first: bool):
+    """D3: skipping a NUL token leaves the tokens around it checked."""
+    policy, elsewhere = _roots(tmp_path)
+    (tmp_path / "secret").mkdir()
+    nul, denied = "notes\x00.txt", "../secret/creds"
+    tokens = [denied, nul] if denied_first else [nul, denied]
+
+    result = evaluate_argv_paths(["cat", *tokens], policy, cwd=elsewhere)
+
+    assert result == ArgvPathResult(
+        Decision.DENY,
+        f"deny:{tmp_path / 'secret'}",
+        _real(tmp_path / "secret" / "creds"),
+    )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks")
+@pytest.mark.parametrize(
+    "case",
+    [
+        "absolute",
+        "relative_with_cwd",
+        "relative_process_cwd",
+        "home",
+        "missing_leaf",
+        "symlink",
+    ],
+)
+def test_the_argv_resolver_agrees_with_resolve_realpath(
+    tmp_path: Path, monkeypatch, case: str
+):
+    """Parity: for a token without ``..`` the argv resolver and
+    ``resolve_realpath`` name the same file, so dropping step 1 changed
+    nothing else."""
+    (tmp_path / "proj").mkdir()
+    (tmp_path / "proj" / "ok.txt").write_text("hello")
+    (tmp_path / "home" / "notes").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "proj")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    token, cwd = {
+        "absolute": (str(tmp_path / "proj" / "ok.txt"), None),
+        "relative_with_cwd": ("proj/ok.txt", tmp_path),
+        "relative_process_cwd": ("proj/ok.txt", None),
+        "home": ("~/notes", tmp_path),
+        "missing_leaf": ("proj/not-yet.txt", tmp_path),
+        "symlink": ("link/ok.txt", str(tmp_path)),
+    }[case]
+
+    resolved = _resolve_argv_token(token, cwd)
+
+    assert resolved == resolve_realpath(token, base=cwd)
+    assert resolved.is_absolute()
