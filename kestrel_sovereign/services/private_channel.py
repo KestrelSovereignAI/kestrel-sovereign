@@ -93,6 +93,7 @@ class PrivateInbox:
                        'sending','accepted','delivered','unknown')),
                 CHECK ((session IS NULL) = (sealed IS NULL))
             );
+            ALTER TABLE kestrel_private_inbox ADD COLUMN IF NOT EXISTS retry_at TIMESTAMPTZ;
             CREATE INDEX IF NOT EXISTS kestrel_private_session
                 ON kestrel_private_inbox(campaign,account,session,sequence);
             CREATE TABLE IF NOT EXISTS kestrel_private_choices (
@@ -211,10 +212,11 @@ class PrivateInbox:
             rows = await conn.fetch(
                 """
                 SELECT session,operation FROM (
-                SELECT DISTINCT ON (session) session,operation,sequence
+                SELECT DISTINCT ON (session) session,operation,sequence,retry_at
                 FROM kestrel_private_inbox WHERE campaign=$1 AND account=$2
                     AND state IN ('queued','generating','ready','sending')
-                ORDER BY session,sequence) AS heads ORDER BY sequence
+                ORDER BY session,sequence) AS heads
+                WHERE retry_at IS NULL OR retry_at<=clock_timestamp() ORDER BY sequence
             """,
                 self.budget.campaign,
                 self.account,
@@ -228,6 +230,7 @@ class PrivateInbox:
                         """
                         SELECT * FROM kestrel_private_inbox WHERE operation=$1
                         AND state IN ('queued','generating','ready','sending') AND session=$2
+                        AND (retry_at IS NULL OR retry_at<=clock_timestamp())
                     """,
                         candidate["operation"],
                         candidate["session"],
@@ -298,6 +301,18 @@ class ChannelWork:
                 self.operation,
             )
         self.state = "discarded"
+
+    async def defer_preparation(self, delay: float) -> bool:
+        """Back off only a saved reply with no delivery claim, never past its authority."""
+        return bool(await self.conn.fetchval(
+            """
+            UPDATE kestrel_private_inbox SET retry_at=LEAST($2, clock_timestamp()+$3::interval)
+            WHERE operation=$1 AND state='ready' AND clock_timestamp()<$2 RETURNING TRUE
+            """,
+            self.operation,
+            min(self.turn.route.expires_at, self.inbox.window.ends_at),
+            timedelta(seconds=delay),
+        ))
 
     async def discard(self):
         async with self.conn.transaction():

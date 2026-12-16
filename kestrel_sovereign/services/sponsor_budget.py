@@ -331,15 +331,16 @@ class SponsorBudget:
             else:
                 committed += settled
             if row["claimed_at"] is not None:
-                covered[(row["operation"], Expense(row["component"]))] = (
-                    row["ceiling"] if settled is None else settled
-                )
+                covered[(row["operation"], Expense(row["component"]))] = (settled, row["ceiling"])
         verified = (
             held == view.held
             and committed == view.committed
             and fixed_micros <= view.window.fixed_hold_micros
             and covered.keys() == charges.keys()
-            and all(amount <= covered[key] for key, amount in charges.items())
+            and all(
+                charges[key] <= ceiling if actual is None else charges[key] == actual
+                for key, (actual, ceiling) in covered.items()
+            )
         )
         if not verified:
             await self.pause(conn)

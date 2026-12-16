@@ -16,6 +16,7 @@ from ..features.security.approval_queue import (
     ApprovalQueue,
     ApprovalRequest,
     ApprovalStatus,
+    ChannelListener,
 )
 from .private_channel import ChannelWork, PrivateInbox, TurnRefused
 
@@ -43,6 +44,9 @@ async def record_selection(box: PrivateInbox, conn, event: IncomingSelection, re
     route = await box.resolve(conn, event)
     if route is None:
         return False
+    # A callback may settle receipts in this same transaction. Match the
+    # prompt worker's route -> campaign -> choice acquisition order.
+    await box.budget.lock(conn)
     return bool(
         await conn.fetchval(
             """
@@ -189,7 +193,7 @@ def approval_listener(
     """Share the native UI's waiter. A stale, withdrawn or interrupted offer cannot resume it."""
     serial = asyncio.Lock()
 
-    async def notify(request: ApprovalRequest):
+    async def notify(request: ApprovalRequest, notify_ui):
         eligible = (
             not request.once_only and not request.sovereign_once and request.native_action is None
             and request.audit_action == "tool_execution"
@@ -198,12 +202,16 @@ def approval_listener(
         # Preserve a finite native deadline for an app-only request. An
         # otherwise unbounded waiter must not stall the entire channel.
         if not description and request.timeout_seconds is not None:
+            await notify_ui(request)
             return
         try:
             seconds = policy.lifetime.total_seconds()
             if request.timeout_seconds is not None:
                 seconds = min(seconds, request.timeout_seconds)
             async with asyncio.timeout(seconds):
+                await notify_ui(request)
+                if request.status is not ApprovalStatus.PENDING:
+                    return
                 if not description:
                     await request.resume_event.wait()
                     return
@@ -222,4 +230,4 @@ def approval_listener(
                 request.channel_retirement = "cancelled"
                 queue.cancel_request(request.id)
 
-    return notify
+    return ChannelListener(notify)

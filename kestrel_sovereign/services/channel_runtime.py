@@ -19,6 +19,15 @@ if TYPE_CHECKING:
     from kestrel_sovereign.kestrel_agent import KestrelAgent
 
 
+def _private_turn_inputs(event: IncomingText, prompt: str, addendum: str | None) -> tuple[str, str]:
+    """Keep the original user text in history, including literal command prefixes.
+
+    Only the registered template rendered from our host-created, redacted envelope
+    belongs in the turn directive. Never interpolate a participant's text into it.
+    """
+    return event.text, "\n\n".join(part for part in (addendum, prompt) if part)
+
+
 class _PrivateInvocation:
     """Adapt a channel signal to interactive chat. The agent owns all cognition and memory."""
 
@@ -52,15 +61,16 @@ class _PrivateInvocation:
         await self.work.claim(Expense.MODEL)
         # A verified owner message is an interactive turn, not a background wake.
         # Do not return prose to the signal log or replace the agent's provider.
+        text, directive = _private_turn_inputs(self.work.turn.event, prompt, system_prompt_addendum)
         with self.approvals:
             self.answer = await self.agent.process_input(
-                self.work.turn.event.text,
+                text,
                 session_id=session_id,
                 invocation_context=invocation,
                 invocation_id=invocation_id,
                 invocation_provenance=invocation_provenance,
                 pre_turn_guard=pre_turn_guard,
-                system_prompt_addendum=system_prompt_addendum,
+                system_prompt_addendum=directive,
                 system_prompt_budget_bytes=system_prompt_budget_bytes,
                 anchored_doctrine=anchored_doctrine,
             )

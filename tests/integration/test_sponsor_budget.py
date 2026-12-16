@@ -151,7 +151,8 @@ async def test_fixed_exposure_and_withdrawal_protect_claimed_work(ledger):
         assert (await budget.snapshot(conn)).remaining == 99_999_990
 
 
-async def test_ten_people_fixed_hold_concurrent_statements_and_nonrenewal(ledger):
+@pytest.mark.parametrize("underreport", [True, False])
+async def test_ten_people_fixed_hold_concurrent_statements_and_nonrenewal(ledger, underreport):
     pool, _, window = ledger
     # A 30-day window across two calendar months. The fixed amount is a test fixture.
     budget = SponsorBudget("ten-people")
@@ -192,7 +193,14 @@ async def test_ten_people_fixed_hold_concurrent_statements_and_nonrenewal(ledger
         assert await budget.audit_statement(conn, fixed_micros=20_000_000, charges=charges)
         with pytest.raises(BudgetConflict):
             await budget.activate(conn, replace(window, ends_at=window.ends_at + timedelta(days=1)))
-        charges[next(iter(charges))] += 1
+        unknown = next(iter(first))
+        charges[unknown] -= 1
+        assert await budget.audit_statement(conn, fixed_micros=20_000_000, charges=charges)
+        if underreport:
+            settled = next(key for key in charges if key not in first and key[1] == Expense.MODEL)
+            charges[settled] -= 1
+        else:
+            charges[unknown] += 2
         assert not await budget.audit_statement(conn, fixed_micros=20_000_000, charges=charges)
     async with pool.acquire() as conn, conn.transaction():
         after = await SponsorBudget(budget.campaign).snapshot(conn)

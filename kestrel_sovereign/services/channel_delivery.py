@@ -115,9 +115,16 @@ async def dispatch_next(inbox: PrivateInbox, sender: ChannelSender, execution) -
             WebhookOutcomeUnknown,
             TimeoutError,
             ConnectionError,
-        ):
-            outcome = "unknown" if work.state in ("generating", "sending") else "discarded"
-            await work.discard()
+        ) as error:
+            if (
+                work.state == "ready"
+                and isinstance(error, (ProtocolError, TimeoutError, ConnectionError))
+                and await work.defer_preparation(sender.rpc_timeout)
+            ):
+                outcome = "deferred"
+            else:
+                outcome = "unknown" if work.state in ("generating", "sending") else "discarded"
+                await work.discard()
         logging.getLogger(__name__).info(
             "Private channel turn outcome=%s duration_ms=%d", outcome, round((monotonic() - started) * 1000)
         )

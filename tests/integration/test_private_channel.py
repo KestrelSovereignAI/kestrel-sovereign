@@ -224,7 +224,12 @@ async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channe
                 )
                 replica = channel()
                 async with replica.pool.acquire() as conn, conn.transaction():
-                    return await record_selection(replica, conn, event, receipt)
+                    selected = await record_selection(replica, conn, event, receipt)
+                    assert await conn.fetchval(
+                        "SELECT EXISTS(SELECT FROM pg_locks WHERE pid=pg_backend_pid() "
+                        "AND relation='kestrel_sponsor_budgets'::regclass AND mode='RowShareLock')"
+                    )
+                    return selected
 
             if early:
                 assert not await select("two", early, 0)
@@ -389,3 +394,68 @@ async def test_unmatched_evidence_expires_without_releasing_uncertain_spend(chan
         await box._reap(work.conn)
         assert not await work.conn.fetchval("SELECT COUNT(*) FROM kestrel_private_evidence")
         assert (await box.budget.snapshot(work.conn)).held == 20
+
+
+async def test_formation_timeout_preserves_reply_and_fifo_across_restart(channel):
+    import asyncio
+    from contextlib import nullcontext
+
+    from kestrel_sdk.channels.webhook import CHANNEL_ACCEPTED, CHANNEL_PREPARE
+    from kestrel_sdk.isolated_feature import (
+        IsolatedFeatureClient, IsolatedFeatureService, SubprocessIsolatedFeatureClient,
+    )
+    from pydantic import SecretStr
+
+    from kestrel_sovereign.services.channel_delivery import ChannelSender, dispatch_next
+    from tests.integration.test_isolated_feature_config_transition import _QueueReader, _QueueWriter
+
+    box = channel()
+    assert await submit(box, b"a", "one")
+    assert await submit(box, b"b", "one")
+    assert await submit(box, b"c", "two")
+    async with box.next() as work:
+        await work.claim(Expense.MODEL)
+        await work.generated("resposta")
+        before = await box.budget.snapshot(work.conn)
+
+    service = IsolatedFeatureService(name="channel", version="1")
+    blocked = asyncio.Event()
+
+    async def wait_for_release(payload):
+        await blocked.wait()
+        return payload
+
+    for name in (CHANNEL_PREPARE, CHANNEL_ACCEPTED):
+        service.register_host_ingress(name, wait_for_release)
+    host, remote = _QueueReader(), _QueueReader()
+    server = asyncio.create_task(service.serve(remote, _QueueWriter(host)))
+    client = IsolatedFeatureClient(host, _QueueWriter(remote))
+    try:
+        await client.initialize(config={})
+        sender = ChannelSender(
+            SubprocessIsolatedFeatureClient(command=(), client=client), url="https://example.invalid",
+            token=SecretStr("unused"), receipt_key=str.encode, media_notice="", rpc_timeout=0.5,
+        )
+        assert await dispatch_next(box, sender, nullcontext)
+        replica = channel()
+        async with replica.next() as other:
+            assert other.turn.event.peer == "two"
+            assert await box.budget.snapshot(other.conn) == before
+            assert await other.conn.fetchval(
+                "UPDATE kestrel_private_inbox SET retry_at=clock_timestamp() "
+                "WHERE state='ready' AND retry_at IS NOT NULL RETURNING TRUE"
+            )
+        async with replica.next() as saved:
+            assert saved.state == "ready" and saved.reply("").text == "resposta"
+            await saved.claim(Expense.DELIVERY)
+        assert await dispatch_next(replica, sender, nullcontext)
+        async with replica.next() as following:
+            assert following.operation == b"b" * 32
+            assert await following.conn.fetchval(
+                "SELECT state FROM kestrel_private_inbox WHERE operation=$1", b"a" * 32
+            ) == "unknown"
+    finally:
+        blocked.set()
+        await client.shutdown()
+        await client.close()
+        await server

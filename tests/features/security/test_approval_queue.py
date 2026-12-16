@@ -597,3 +597,17 @@ async def test_private_dispatch_obeys_shutdown_and_allows_only_its_own_ask(tmp_p
         release.set()
         await dispatcher.shutdown_durable_delivery()
         await backend.close()
+
+
+async def test_stalled_ui_consumes_private_channel_deadline():
+    from kestrel_sovereign.services.channel_approval import ApprovalPolicy, approval_listener
+
+    async def stalled(request):
+        await request.resume_event.wait()
+
+    queue = ApprovalQueue(on_request_added=stalled)
+    policy = ApprovalPolicy(lambda _: None, "Once", "Deny", timedelta(seconds=0.1), 0.01)
+    with queue.channel_approvals(approval_listener(queue, None, None, policy)):
+        async with asyncio.timeout(1):
+            assert await queue.request_approval("FilesFeature", "write", {}) == (False, "cancelled")
+    assert not queue.pending_requests

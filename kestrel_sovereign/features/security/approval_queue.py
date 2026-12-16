@@ -208,6 +208,13 @@ OnRequestAddedCallback = Callable[[ApprovalRequest], Awaitable[None]]
 OnRequestWithdrawnCallback = Callable[[ApprovalRequest, str], Awaitable[None]]
 
 
+@dataclass(frozen=True)
+class ChannelListener:
+    """A bounded offer owns notification of both the app and the private channel."""
+
+    notify: Callable[[ApprovalRequest, OnRequestAddedCallback], Awaitable[None]]
+
+
 class ApprovalQueue:
     """
     Queue-based approval system for tool calls.
@@ -290,7 +297,7 @@ class ApprovalQueue:
             cls._channel_listener.reset(token)
 
     @contextmanager
-    def channel_approvals(self, listener: OnRequestAddedCallback):
+    def channel_approvals(self, listener: OnRequestAddedCallback | ChannelListener):
         """Only this queue and invocation may forward a live prompt to a private channel."""
         from kestrel_sovereign.signals.context import get_current_signal
 
@@ -313,19 +320,29 @@ class ApprovalQueue:
         return None
 
     @classmethod
-    def has_interactive_channel(cls, queue, session_id: str) -> bool:
+    def interactive_channel_session(cls, queue=None) -> str | None:
         """A nested signal or a copied, retired turn cannot borrow the owner's waiter."""
         from kestrel_sovereign.signals.context import get_current_signal
         from kestrel_sovereign.signals.sources.channels import SOURCE_NAME
 
         signal = get_current_signal()
         binding = cls._channel_listener.get()
-        return bool(
-            binding and binding[0] is queue and binding[2]() and session_id
-            and signal is not None and signal.source == SOURCE_NAME and signal.session_id == session_id
-        )
+        if (
+            binding and (queue is None or binding[0] is queue) and binding[2]()
+            and signal is not None and signal.source == SOURCE_NAME
+        ):
+            return signal.session_id
+        return None
+
+    @classmethod
+    def has_interactive_channel(cls, queue, session_id: str) -> bool:
+        return bool(queue is not None and session_id and cls.interactive_channel_session(queue) == session_id)
 
     async def _notify_request_added(self, request: ApprovalRequest) -> None:
+        listener = self._live_channel()
+        if isinstance(listener, ChannelListener):
+            await listener.notify(request, self._notify_ui)
+            return
         await self._notify_ui(request)
         listener = self._live_channel()
         if listener is not None and request.status is ApprovalStatus.PENDING:
@@ -622,7 +639,7 @@ class ApprovalQueue:
         once_only = kite_prepared or sovereign_once
         deadline = (
             asyncio.get_running_loop().time() + timeout
-            if once_only and timeout is not None else None
+            if timeout is not None and (once_only or self._live_channel() is not None) else None
         )
         request = ApprovalRequest(
             id=str(uuid4()),
