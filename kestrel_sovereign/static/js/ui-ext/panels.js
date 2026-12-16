@@ -494,6 +494,11 @@ export function _reset() {
 //   - `onReveal`   host callback fired on every state application (incl. initial).
 //   - `storageKey` localStorage key persisting the revealed state across reloads
 //                  (default on for both callers). `false`/`null` disables it.
+//   - `revealed`   the state this reveal starts in, overriding the persisted one
+//                  (a host restoring its pre-`destroy()` state). Applied by the
+//                  FIRST application, so a revealed remount never passes through
+//                  a collapse; it stands in for the persisted preference until the
+//                  state is changed explicitly.
 //
 // Every state application also emits `panels:reveal` `{ revealed, scopeEl }` on
 // the ui-ext bus BEFORE the scope classes change, so a module whose controls the
@@ -517,6 +522,7 @@ export function _reset() {
  * @param {HTMLElement} [opts.scopeEl]          element carrying `panels-revealed` / `panels-collapsed` (default navEl)
  * @param {(revealed: boolean) => void} [opts.onReveal]    host callback
  * @param {string|false|null} [opts.storageKey] localStorage persistence key (default off unless provided)
+ * @param {boolean} [opts.revealed]             starting state, overriding the persisted one
  * @returns {{revealed: boolean, setRevealed(next?: boolean): boolean, toggleReveal(next?: boolean): boolean, syncToggle(): void, destroy(): void} | null}
  */
 export function initReveal(opts = {}) {
@@ -530,6 +536,7 @@ export function initReveal(opts = {}) {
         scopeEl = null,
         onReveal = null,
         storageKey = null,
+        revealed = null,
     } = opts;
     if (!navEl) return null;
 
@@ -556,6 +563,17 @@ export function initReveal(opts = {}) {
         storeSet(_key, val ? '1' : '0');
     }
 
+    // The requested starting state (`revealed`) outranks the persisted one
+    // until an explicit state change supersedes it. Restoring through the first
+    // application matters (#4481): a remount that starts collapsed and is then
+    // toggled open announces a collapse over rows its `destroy()` had just
+    // shown, and voice releases an armed mic on a collapse that hides its mixer.
+    let _requested = typeof revealed === 'boolean' ? revealed : null;
+
+    function _preferred() {
+        return _requested !== null ? _requested : _readPersisted();
+    }
+
     function _applyRevealState() {
         // Announced before anything below hides, so a subscriber acts while the
         // controls this collapse hides are still visible (#4481).
@@ -580,7 +598,10 @@ export function initReveal(opts = {}) {
     function _setRevealed(next, { persist = true } = {}) {
         _revealed = !!next;
         _applyRevealState();
-        if (persist) _writePersisted(_revealed);
+        if (persist) {
+            _requested = null;
+            _writePersisted(_revealed);
+        }
         // With the strip hidden the user can't see or change the active tab, so
         // collapsing returns the visible body to the leading (Chat) tab.
         if (!_revealed) {
@@ -624,11 +645,11 @@ export function initReveal(opts = {}) {
         // reload) should honor "operator lives in Advanced".
         if (!multi && _revealed) _setRevealed(false, { persist: false });
         // ...and the inverse (codex P3 on #2231): when tabs ARRIVE — a second
-        // tab registers after boot, or regated tabs return — a persisted
-        // "revealed" preference must be reapplied, not just the toggle shown.
-        // Without this, an operator whose advanced tabs load late (feature
-        // manifests) boots collapsed forever despite the stored preference.
-        if (multi && !_revealed && _readPersisted() === true) {
+        // tab registers after boot, or regated tabs return — a persisted (or
+        // requested) "revealed" preference must be reapplied, not just the
+        // toggle shown. Without this, an operator whose advanced tabs load late
+        // (feature manifests) boots collapsed forever despite the preference.
+        if (multi && !_revealed && _preferred() === true) {
             _setRevealed(true, { persist: false });
         }
     }
@@ -640,11 +661,11 @@ export function initReveal(opts = {}) {
     _navObserver = new MutationObserver(_syncToggle);
     _navObserver.observe(navEl, { childList: true });
 
-    // Restore the persisted revealed state, but only when there is something to
-    // reveal (the toggle is present + visible). Otherwise apply the collapsed
-    // state (which also fires the initial onReveal / scope-class application).
-    const persisted = _readPersisted();
-    if (persisted === true && _toggleEl && _toggleEl.style.display !== 'none') {
+    // Restore the requested or persisted revealed state, but only when there is
+    // something to reveal (the toggle is present + visible). Otherwise apply the
+    // collapsed state (which also fires the initial onReveal / scope-class
+    // application).
+    if (_preferred() === true && _toggleEl && _toggleEl.style.display !== 'none') {
         _setRevealed(true, { persist: false });
     } else {
         _applyRevealState();

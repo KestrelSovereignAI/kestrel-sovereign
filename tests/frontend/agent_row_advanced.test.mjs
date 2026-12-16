@@ -389,8 +389,8 @@ test('revealed: switching away keeps the armed mic, whose arm button stays visib
 });
 
 // `inConsole` mounts the embed into the document already booted (the console's)
-// instead of a fresh blank one.
-async function bootEmbed(store, agentNames, { inConsole = false } = {}) {
+// instead of a fresh blank one. `reveal` adds to the embed's reveal config.
+async function bootEmbed(store, agentNames, { inConsole = false, reveal = {} } = {}) {
     if (!inConsole) installDom(styledDom('<!doctype html><html><body></body></html>'), store);
 
     // The embed puts its agent list inside the reveal scope it hands mountPanels.
@@ -399,16 +399,18 @@ async function bootEmbed(store, agentNames, { inConsole = false } = {}) {
     const listHost = document.createElement('div');
     shell.append(panelsHost, listHost);
     document.body.appendChild(shell);
-    const panels = await mountPanels(panelsHost, {
+    // What a host does on agent switch: mount (or remount) the panels only.
+    const mount = (extra = {}) => mountPanels(panelsHost, {
         api: { hasCapability: () => true },
         loadFeatures: false,
         wireRuntime: false,
         hostTabs: [{ panelId: 'chat', label: 'Chat', element: document.createElement('div') }],
-        reveal: { scopeEl: shell, storageKey: 'embed:advanced' },
+        reveal: { scopeEl: shell, storageKey: 'embed:advanced', ...reveal, ...extra },
     });
+    const panels = await mount();
     const list = mountAgentList(listHost, { api: listApi, adapter: adapter(agentNames), hold: false });
     await settle();
-    return { panels, list, listHost };
+    return { panels, list, listHost, mount };
 }
 
 test('an embed follows its own mountPanels reveal state, not the console\'s', async () => {
@@ -480,4 +482,44 @@ test('an embed collapse leaves alone a mic armed to an agent whose arm stays vis
     embed.panels.destroy();
     embed.list.destroy();
     boot.list.destroy();
+});
+
+test('a revealed embed remounted in its captured state keeps the armed mic live (storageKey:false)', async () => {
+    const store = makeStore(PIPELINE('Delta'));
+    const embed = await bootEmbed(store, ['Delta'], { reveal: { storageKey: false } });
+    const arm = () => embed.listHost.querySelector('.agent-voice-arm');
+    const mixerHidden = () => hiddenInRow(embed.listHost.querySelector('.agent-voice-controls'));
+
+    embed.panels.toggleReveal(true);
+    assert.equal(mixerHidden(), false, 'revealed: Delta\'s mixer is visible');
+    const voice = await startFromChatMic('Delta');
+    assert.equal(armed('Delta'), true, 'the chat mic armed Delta');
+
+    // The documented agent-switch restore: capture, destroy, remount in the
+    // captured state. Nothing persists it (storageKey:false), so only
+    // `reveal.revealed` carries it across.
+    const wasRevealed = embed.panels.revealed;
+    const applied = [];
+    const unsubscribe = bus.on('panels:reveal', ({ revealed }) => applied.push(revealed));
+    embed.panels.destroy();
+    embed.panels = await embed.mount({ revealed: wasRevealed });
+    unsubscribe();
+    await settle();
+
+    assert.equal(armed('Delta'), true, 'the remount left Delta armed');
+    assert.equal(voice.captureStopped(), false, 'and its session capturing');
+    assert.notEqual(voice.chatMic.dataset.state, 'idle', 'the chat mic still shows it live');
+    voice.frame();
+    assert.equal(voice.socket.sent.length, 1, 'a mic frame still reaches Delta');
+    assert.deepEqual([...new Set(applied)], [true], 'the remount never announced a collapse');
+    assert.equal(embed.panels.revealed, true, 'the reveal state survived the remount');
+    assert.equal(mixerHidden(), false, 'Delta\'s mixer is still visible');
+    assert.equal(arm().getAttribute('aria-pressed'), 'true', 'and reads armed');
+    assert.equal(store.getItem('embed:advanced'), null, 'nothing was persisted');
+
+    voice.chatMic.click();
+    await settle();
+    assert.ok(voice.captureStopped(), 'session retired its microphone');
+    embed.panels.destroy();
+    embed.list.destroy();
 });
