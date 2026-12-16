@@ -7,6 +7,7 @@ the agent to stack requests while waiting for user decisions.
 
 import asyncio
 import logging
+import math
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -212,7 +213,13 @@ OnRequestWithdrawnCallback = Callable[[ApprovalRequest, str], Awaitable[None]]
 class ChannelListener:
     """A bounded offer owns notification of both the app and the private channel."""
 
-    notify: Callable[[ApprovalRequest, OnRequestAddedCallback], Awaitable[None]]
+    notify: OnRequestAddedCallback
+    lifetime_seconds: float
+    offers: Callable[[ApprovalRequest], bool] | None = None
+
+    def __post_init__(self):
+        if not math.isfinite(self.lifetime_seconds) or self.lifetime_seconds <= 0:
+            raise ValueError("Require a finite positive channel lifetime")
 
 
 class ApprovalQueue:
@@ -297,10 +304,12 @@ class ApprovalQueue:
             cls._channel_listener.reset(token)
 
     @contextmanager
-    def channel_approvals(self, listener: OnRequestAddedCallback | ChannelListener):
+    def channel_approvals(self, listener: ChannelListener):
         """Only this queue and invocation may forward a live prompt to a private channel."""
         from kestrel_sovereign.signals.context import get_current_signal
 
+        if not isinstance(listener, ChannelListener):
+            raise TypeError("A bounded ChannelListener is required")
         live = True
         origin = get_current_signal()
 
@@ -339,14 +348,10 @@ class ApprovalQueue:
         return bool(queue is not None and session_id and cls.interactive_channel_session(queue) == session_id)
 
     async def _notify_request_added(self, request: ApprovalRequest) -> None:
-        listener = self._live_channel()
-        if isinstance(listener, ChannelListener):
-            await listener.notify(request, self._notify_ui)
-            return
         await self._notify_ui(request)
         listener = self._live_channel()
         if listener is not None and request.status is ApprovalStatus.PENDING:
-            await listener(request)
+            await listener.notify(request)
 
     async def _notify_ui(self, request: ApprovalRequest) -> None:
         if self._on_request_added is None:
@@ -637,10 +642,7 @@ class ApprovalQueue:
         from kestrel_sovereign.agent.invocation import current_invocation_id
 
         once_only = kite_prepared or sovereign_once
-        deadline = (
-            asyncio.get_running_loop().time() + timeout
-            if timeout is not None and (once_only or self._live_channel() is not None) else None
-        )
+        channel = self._live_channel()
         request = ApprovalRequest(
             id=str(uuid4()),
             feature_name=feature_name,
@@ -654,8 +656,20 @@ class ApprovalQueue:
             audit_evidence=audit_evidence,
             once_only=once_only,
             sovereign_once=sovereign_once,
-            decision_deadline=deadline,
         )
+        # A channel must never reserve the interactive turn indefinitely. Keep
+        # an existing finite native deadline for actions restricted to the UI.
+        if channel is not None:
+            if timeout is None or not math.isfinite(timeout):
+                timeout = channel.lifetime_seconds
+            elif channel.offers is None or channel.offers(request):
+                timeout = min(timeout, channel.lifetime_seconds)
+            request.timeout_seconds = timeout
+        deadline = (
+            asyncio.get_running_loop().time() + timeout
+            if timeout is not None and (once_only or channel is not None) else None
+        )
+        request.decision_deadline = deadline
 
         self._pending[request.id] = request
         logger.info(
@@ -774,9 +788,11 @@ class ApprovalQueue:
                 if (retired is not None and (timed_out or withdrawn or request.channel_retirement)
                         and self._on_request_withdrawn):
                     try:
-                        await self._on_request_withdrawn(
-                            retired, request.channel_retirement or ("timeout" if timed_out else "cancelled")
-                        )
+                        # Dismissal is a separate UI notification after the decision.
+                        async with asyncio.timeout(channel.lifetime_seconds if channel else None):
+                            await self._on_request_withdrawn(
+                                retired, request.channel_retirement or ("timeout" if timed_out else "cancelled")
+                            )
                     except (ConnectionError, TimeoutError) as e:
                         if is_execution_control_error(e):
                             raise

@@ -3,6 +3,7 @@
 from uuid import uuid4
 
 import pytest
+from kestrel_sovereign.features.security.approval_queue import ChannelListener
 from kestrel_sdk.channels import ChannelMessage, MessageDirection
 from kestrel_sdk.channels.webhook import IncomingText
 from kestrel_sdk.signals import Status
@@ -52,13 +53,15 @@ async def test_ask_command_keeps_private_conversation(native_feature_case, tmp_p
         text, directive = _private_turn_inputs(event, prompt, "existing policy")
         assert text == event.text and text not in directive
         assert directive.startswith("existing policy") and "[CHANNEL_MESSAGE]" in directive
-        with queue.channel_approvals(notify):
+        with queue.channel_approvals(ChannelListener(notify, 5)):
             assert queue.has_interactive_channel(queue, session_id)
             await drive_native(agent, lambda: manager.execute_command(text))
+            return "private answer"
 
     try:
         result = await dispatcher.dispatch_private_message(signal, execute)
         assert result.status == Status.OK
+        assert result.artifact is None
         assert asked == ["webhooks_list"]
     finally:
         await dispatcher.shutdown_durable_delivery()

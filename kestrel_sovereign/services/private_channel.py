@@ -96,6 +96,9 @@ class PrivateInbox:
             ALTER TABLE kestrel_private_inbox ADD COLUMN IF NOT EXISTS retry_at TIMESTAMPTZ;
             CREATE INDEX IF NOT EXISTS kestrel_private_session
                 ON kestrel_private_inbox(campaign,account,session,sequence);
+            CREATE INDEX IF NOT EXISTS kestrel_private_pending
+                ON kestrel_private_inbox(campaign,account,session,sequence)
+                WHERE state IN ('queued','generating','ready','sending');
             CREATE TABLE IF NOT EXISTS kestrel_private_choices (
                 operation BYTEA PRIMARY KEY, campaign TEXT NOT NULL, account TEXT NOT NULL,
                 session UUID NOT NULL, receipt BYTEA UNIQUE, permit BYTEA NOT NULL,
@@ -204,24 +207,38 @@ class PrivateInbox:
                 for row in rows:
                     await self.budget.cancel_operation(conn, row["operation"])
 
+    async def _session_heads(self, conn):
+        """Bound each fetch without skipping a busy owner's first turn."""
+        page_size = self.pool.get_max_size()
+        after = 0
+        while True:
+            rows = await conn.fetch(
+                """
+                SELECT session,operation,sequence FROM (
+                SELECT DISTINCT ON (session) session,operation,sequence,retry_at
+                FROM kestrel_private_inbox WHERE campaign=$1 AND account=$2
+                    AND state IN ('queued','generating','ready','sending')
+                ORDER BY session,sequence) AS heads
+                WHERE sequence>$3 AND (retry_at IS NULL OR retry_at<=clock_timestamp())
+                ORDER BY sequence LIMIT $4
+            """,
+                self.budget.campaign,
+                self.account,
+                after,
+                page_size,
+            )
+            for row in rows:
+                yield row
+            if len(rows) < page_size:
+                return
+            after = rows[-1]["sequence"]
+
     @asynccontextmanager
     async def next(self):
         """One worker per session. Connection reset releases the lock even on cancellation."""
         async with self.pool.acquire() as conn:
             await self._reap(conn)
-            rows = await conn.fetch(
-                """
-                SELECT session,operation FROM (
-                SELECT DISTINCT ON (session) session,operation,sequence,retry_at
-                FROM kestrel_private_inbox WHERE campaign=$1 AND account=$2
-                    AND state IN ('queued','generating','ready','sending')
-                ORDER BY session,sequence) AS heads
-                WHERE retry_at IS NULL OR retry_at<=clock_timestamp() ORDER BY sequence
-            """,
-                self.budget.campaign,
-                self.account,
-            )
-            for candidate in rows:
+            async for candidate in self._session_heads(conn):
                 session = str(candidate["session"])
                 if not await conn.fetchval("SELECT pg_try_advisory_lock(hashtextextended($1,0))", session):
                     continue

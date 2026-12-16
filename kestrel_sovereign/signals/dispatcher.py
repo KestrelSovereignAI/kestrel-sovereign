@@ -8219,7 +8219,8 @@ class SignalDispatcher:
                 start,
                 registration,
                 audit=audit,
-                cognition_result=result,
+                # Private prose is available to echo verification above only.
+                cognition_result=None if private_input is not None else result,
                 turn_id=(
                     cognition_turn_ids[0]
                     if len(cognition_turn_ids) == 1

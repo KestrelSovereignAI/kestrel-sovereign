@@ -74,6 +74,7 @@ class _PrivateInvocation:
                 system_prompt_budget_bytes=system_prompt_budget_bytes,
                 anchored_doctrine=anchored_doctrine,
             )
+        return self.answer
 
 
 async def generate_private_reply(

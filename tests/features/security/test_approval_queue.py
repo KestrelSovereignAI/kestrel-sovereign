@@ -18,6 +18,7 @@ from kestrel_sovereign.features.security.approval_queue import (
     ApprovalQueue,
     ApprovalRequest,
     ApprovalStatus,
+    ChannelListener,
 )
 
 
@@ -433,7 +434,7 @@ async def test_private_channel_scope_crosses_reader_task_and_withdraws_ui():
         with snapshot.bind():
             return await queue.request_approval("TaskFeature", "list_my_tasks", {}, timeout=0.5)
 
-    with queue.channel_approvals(notify):
+    with queue.channel_approvals(ChannelListener(notify, 5)):
         snapshot = capture_turn_scope(SimpleNamespace())
         outcome = await asyncio.create_task(execute(snapshot), context=Context())
         assert outcome == (True, "once")
@@ -501,7 +502,7 @@ async def test_ui_only_request_without_owner_deadline_cannot_block_private_worke
     policy = ApprovalPolicy(lambda _: None, "Once", "Deny", timedelta(seconds=0.1), 0.01)
     with queue.channel_approvals(approval_listener(queue, None, None, policy)):
         async with asyncio.timeout(1):
-            assert await queue.request_approval("FilesFeature", "write", {}) == (False, "cancelled")
+            assert await queue.request_approval("FilesFeature", "write", {}) == (False, "timeout")
     assert not queue.pending_count
 
 
@@ -564,7 +565,7 @@ async def test_private_dispatch_obeys_shutdown_and_allows_only_its_own_ask(tmp_p
 
     async def execute(prompt, *, session_id, **kwargs):
         assert current_turn_is_signal_driven()
-        with queue.channel_approvals(notify):
+        with queue.channel_approvals(ChannelListener(notify, 5)):
             await ask("wrong-thread")
             with bind_current_signal(incoming()):
                 await ask(session_id)
@@ -609,5 +610,53 @@ async def test_stalled_ui_consumes_private_channel_deadline():
     policy = ApprovalPolicy(lambda _: None, "Once", "Deny", timedelta(seconds=0.1), 0.01)
     with queue.channel_approvals(approval_listener(queue, None, None, policy)):
         async with asyncio.timeout(1):
-            assert await queue.request_approval("FilesFeature", "write", {}) == (False, "cancelled")
+            assert await queue.request_approval("FilesFeature", "write", {}) == (False, "timeout")
     assert not queue.pending_requests
+
+
+def test_private_callback_requires_a_finite_lifetime():
+    queue = ApprovalQueue()
+
+    async def publish(request):
+        await request.resume_event.wait()
+
+    with pytest.raises(TypeError, match="ChannelListener"):
+        with queue.channel_approvals(publish):
+            pytest.fail("Unbounded approval channel admitted")
+
+
+async def test_stalled_withdrawal_cannot_extend_private_turn():
+    from kestrel_sovereign.services.channel_approval import ApprovalPolicy, approval_listener
+
+    entered = asyncio.Event()
+
+    async def withdraw(request, reason):
+        entered.set()
+        await asyncio.Event().wait()
+
+    queue = ApprovalQueue(on_request_withdrawn=withdraw)
+    policy = ApprovalPolicy(lambda _: None, "Once", "Deny", timedelta(seconds=0.08), 0.01)
+    with queue.channel_approvals(approval_listener(queue, None, None, policy)):
+        async with asyncio.timeout(1):
+            approved, _ = await queue.request_approval("FilesFeature", "write", {})
+            assert not approved
+    assert entered.is_set() and not queue.pending_requests
+
+
+@pytest.mark.parametrize("lifetime", [-1, 0, float("nan"), float("inf")])
+def test_private_listener_rejects_invalid_lifetime(lifetime):
+    with pytest.raises(ValueError):
+        ChannelListener(asyncio.sleep, lifetime)
+
+
+async def test_returning_channel_listener_cannot_leave_unbounded_waiter():
+    published = asyncio.Event()
+
+    async def announce(request):
+        published.set()
+
+    queue = ApprovalQueue()
+    with queue.channel_approvals(ChannelListener(announce, 0.08)):
+        async with asyncio.timeout(1):
+            assert await queue.request_approval("TaskFeature", "list_my_tasks", {}) == (False, "timeout")
+    assert published.is_set() and not queue.pending_requests

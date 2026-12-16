@@ -153,3 +153,50 @@ async def test_rejected_ignored_and_wrong_account_batches_never_commit(endpoint,
     result = await client.post("/events", content=body, headers=signed(body))
     assert result.status_code == status
     assert len(received) == 1 and not committed
+
+
+@pytest.mark.asyncio
+async def test_revalidate_normalizer_on_first_callback_after_child_exit():
+    import sys
+    from contextlib import asynccontextmanager
+
+    from kestrel_sovereign.security.signed_channel import isolated_channel_router
+
+    service = """
+import asyncio
+from kestrel_sdk.channels.webhook import CHANNEL_WEBHOOK
+from kestrel_sdk.isolated_feature import IsolatedFeatureService
+
+service = IsolatedFeatureService(name="channel", version="1")
+
+async def events(payload):
+    return payload
+
+service.register_host_ingress(CHANNEL_WEBHOOK, events)
+asyncio.run(service.run_stdio())
+"""
+    workers = []
+
+    @asynccontextmanager
+    async def ready(worker):
+        workers.append(worker)
+        yield
+
+    async def admit(batch):
+        pytest.fail("Empty callbacks have no work")
+
+    app = FastAPI()
+    app.include_router(isolated_channel_router(
+        "/msg", command=[sys.executable, "-I", "-c", service], config={}, account="test",
+        verify_token="token", signing_secret="key", admit=admit, on_ready=ready,
+    ))
+    body = b'{"account":"test","events":[]}'
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test.local"
+    ) as client:
+        assert (await client.post("/msg", content=body, headers=signed(body))).status_code == 200
+        original = workers[0].process
+        original.terminate()
+        await asyncio.wait_for(original.wait(), 5)
+        assert (await client.post("/msg", content=body, headers=signed(body))).status_code == 200
+        assert workers[0].process is not original

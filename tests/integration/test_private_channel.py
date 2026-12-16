@@ -2,6 +2,7 @@ import os
 from uuid import uuid4
 
 import pytest
+from kestrel_sovereign.features.security.approval_queue import ChannelListener
 from kestrel_sdk.channels.webhook import IncomingText, UnsupportedMedia
 from kestrel_sdk.spending import CostCeiling, Expense
 
@@ -248,7 +249,7 @@ async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channe
                 assert not await box.delivered(work.conn, b"receipt")
             assert (await box.budget.snapshot(work.conn)).committed == 30
 
-        with queue.channel_approvals(notify):
+        with queue.channel_approvals(ChannelListener(notify, 5)):
             result = await queue.request_approval("TaskFeature", "list_my_tasks", {}, timeout=5)
         assert result == (approve, "once" if approve else "user_denied")
         assert not queue.pending_requests
@@ -285,7 +286,7 @@ async def test_sponsor_pause_and_expiry_cannot_resume_a_channel_action(channel):
                 await prompt.wait(queue)
             queue.cancel_request(request.id)
 
-        with queue.channel_approvals(notify):
+        with queue.channel_approvals(ChannelListener(notify, 5)):
             assert await queue.request_approval("TaskFeature", "list_my_tasks", {}) == (False, "cancelled")
 
 
@@ -396,7 +397,8 @@ async def test_unmatched_evidence_expires_without_releasing_uncertain_spend(chan
         assert (await box.budget.snapshot(work.conn)).held == 20
 
 
-async def test_formation_timeout_preserves_reply_and_fifo_across_restart(channel):
+@pytest.mark.parametrize("failure", ["worker_timeout", "transport_preflight"])
+async def test_preparation_failure_preserves_reply_and_fifo_across_restart(channel, failure):
     import asyncio
     from contextlib import nullcontext
 
@@ -422,7 +424,8 @@ async def test_formation_timeout_preserves_reply_and_fifo_across_restart(channel
     blocked = asyncio.Event()
 
     async def wait_for_release(payload):
-        await blocked.wait()
+        if failure == "worker_timeout":
+            await blocked.wait()
         return payload
 
     for name in (CHANNEL_PREPARE, CHANNEL_ACCEPTED):
@@ -433,7 +436,7 @@ async def test_formation_timeout_preserves_reply_and_fifo_across_restart(channel
     try:
         await client.initialize(config={})
         sender = ChannelSender(
-            SubprocessIsolatedFeatureClient(command=(), client=client), url="https://example.invalid",
+            SubprocessIsolatedFeatureClient(command=(), client=client), url="https://invalid.invalid",
             token=SecretStr("unused"), receipt_key=str.encode, media_notice="", rpc_timeout=0.5,
         )
         assert await dispatch_next(box, sender, nullcontext)
@@ -459,3 +462,20 @@ async def test_formation_timeout_preserves_reply_and_fifo_across_restart(channel
         await client.shutdown()
         await client.close()
         await server
+
+
+async def test_locked_session_page_cannot_starve_another_owner(channel):
+    box = channel()
+    async with box.pool.acquire() as conn:
+        assert await conn.fetchval("SELECT to_regclass('kestrel_private_pending') IS NOT NULL")
+        await conn.execute("INSERT INTO bindings VALUES ('three',$1,1)", uuid4())
+        for key, peer in enumerate(("one", "two", "three")):
+            assert await submit(box, bytes([key]), peer)
+        await conn.execute(
+            "SELECT pg_advisory_lock(hashtextextended(session::text,0)) FROM bindings WHERE peer!='three'"
+        )
+        try:
+            async with channel().next() as work:
+                assert work.turn.event.peer == "three"
+        finally:
+            await conn.execute("SELECT pg_advisory_unlock_all()")

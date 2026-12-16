@@ -7,11 +7,13 @@ import logging
 import math
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
+from dataclasses import dataclass, field
 
 from fastapi import APIRouter, FastAPI, Request, Response
 from kestrel_sdk.channels.webhook import CHANNEL_WEBHOOK, ChannelCallback
 from kestrel_sdk.isolated_feature import (
     MAX_HOST_INGRESS_PAYLOAD_BYTES,
+    IsolatedFeatureClient,
     ProtocolError,
     SubprocessIsolatedFeatureClient,
 )
@@ -117,6 +119,38 @@ def signed_channel_router(
     return router
 
 
+@dataclass
+class _ChannelWorker(SubprocessIsolatedFeatureClient):
+    """Use SDK generation recovery for both inbound normalization and outbound formatting."""
+
+    _ready_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    _validated: IsolatedFeatureClient | None = field(default=None, init=False, repr=False)
+
+    async def ready(self) -> IsolatedFeatureClient:
+        async with self._ready_lock:
+            # SDK start is idempotent and retires a child whose stream ended.
+            await self.start()
+            client = self.client
+            if client is None or not client.supports_host_ingress_name(CHANNEL_WEBHOOK):
+                raise ProtocolError("Isolated service lacks the channel webhook capability")
+            if client is not self._validated:
+                if self._validated and client.host_ingress_capabilities != self._validated.host_ingress_capabilities:
+                    raise ProtocolError("Channel capabilities changed during recovery")
+                if await self.list_tools():
+                    raise ProtocolError("A channel webhook normalizer cannot expose tools")
+                self._validated = client
+            return client
+
+    async def call_host_ingress(self, name: str, payload=None):
+        try:
+            client = await self.ready()
+        except (OSError, RuntimeError) as exc:
+            raise ConnectionError("Channel worker unavailable") from exc
+        return await client.call_host_ingress(name, payload)
+
+    invoke_host_ingress = call_host_ingress
+
+
 def isolated_channel_router(
     path: str,
     *,
@@ -129,16 +163,12 @@ def isolated_channel_router(
     on_ready: Callable[[SubprocessIsolatedFeatureClient], AbstractAsyncContextManager] | None = None,
 ) -> APIRouter:
     """Own one private, tool-free normalizer per worker, without inheriting host credentials."""
-    worker = SubprocessIsolatedFeatureClient(command, env={}, config=config)
+    worker = _ChannelWorker(command, env={}, config=config)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         try:
-            await worker.start()
-            if not worker.client or not worker.client.supports_host_ingress_name(CHANNEL_WEBHOOK):
-                raise RuntimeError("Isolated service lacks the channel webhook capability")
-            if await worker.list_tools():
-                raise RuntimeError("A channel webhook normalizer cannot expose tools")
+            await worker.ready()
             async with on_ready(worker) if on_ready else nullcontext():
                 yield
         finally:

@@ -118,7 +118,9 @@ async def dispatch_next(inbox: PrivateInbox, sender: ChannelSender, execution) -
         ) as error:
             if (
                 work.state == "ready"
-                and isinstance(error, (ProtocolError, TimeoutError, ConnectionError))
+                # The SDK also reports transient DNS failures as request
+                # errors. Only retry while there has been no delivery claim.
+                and isinstance(error, (ProtocolError, TimeoutError, ConnectionError, WebhookRequestError))
                 and await work.defer_preparation(sender.rpc_timeout)
             ):
                 outcome = "deferred"

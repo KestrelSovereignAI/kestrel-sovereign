@@ -193,41 +193,32 @@ def approval_listener(
     """Share the native UI's waiter. A stale, withdrawn or interrupted offer cannot resume it."""
     serial = asyncio.Lock()
 
-    async def notify(request: ApprovalRequest, notify_ui):
-        eligible = (
-            not request.once_only and not request.sovereign_once and request.native_action is None
-            and request.audit_action == "tool_execution"
-        )
-        description = policy.describe(request) if eligible else None
-        # Preserve a finite native deadline for an app-only request. An
-        # otherwise unbounded waiter must not stall the entire channel.
-        if not description and request.timeout_seconds is not None:
-            await notify_ui(request)
+    def describe(request: ApprovalRequest) -> str | None:
+        if (
+            request.once_only or request.sovereign_once or request.native_action is not None
+            or request.audit_action != "tool_execution"
+        ):
+            return None
+        return policy.describe(request)
+
+    async def notify(request: ApprovalRequest):
+        description = describe(request)
+        if not description:
             return
         try:
-            seconds = policy.lifetime.total_seconds()
-            if request.timeout_seconds is not None:
-                seconds = min(seconds, request.timeout_seconds)
-            async with asyncio.timeout(seconds):
-                await notify_ui(request)
-                if request.status is not ApprovalStatus.PENDING:
+            async with serial:
+                if request.resume_event.is_set():
                     return
-                if not description:
-                    await request.resume_event.wait()
-                    return
-                async with serial:
-                    if request.resume_event.is_set():
-                        return
-                    prompt = ApprovalPrompt(work, policy, request, description)
-                    try:
-                        await send(prompt)
-                        await prompt.wait(queue)
-                    finally:
-                        # All pending prompts for a turn share one connection.
-                        await prompt.remove()
+                prompt = ApprovalPrompt(work, policy, request, description)
+                try:
+                    await send(prompt)
+                    await prompt.wait(queue)
+                finally:
+                    # All pending prompts for a turn share one connection.
+                    await prompt.remove()
         except (TimeoutError, TurnRefused, ProtocolError, WebhookOutcomeUnknown, WebhookRequestError, ConnectionError):
             if request.status is ApprovalStatus.PENDING and request.decision_operation is None:
                 request.channel_retirement = "cancelled"
                 queue.cancel_request(request.id)
 
-    return ChannelListener(notify)
+    return ChannelListener(notify, policy.lifetime.total_seconds(), lambda request: bool(describe(request)))
