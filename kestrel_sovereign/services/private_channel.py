@@ -7,6 +7,7 @@ import json
 import os
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from uuid import UUID
 
 import asyncpg
@@ -22,6 +23,7 @@ from kestrel_sdk.isolated_feature.protocol import ProtocolError, validate_host_i
 from kestrel_sdk.spending import CostCeiling, Expense, SpendingWindow
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
+from ..signals.sources.channels import build_channel_message_registration
 from .sponsor_budget import SponsorBudget
 
 
@@ -77,6 +79,7 @@ class PrivateInbox:
             raise ValueError("Require an account, independent 256-bit key, and both costs")
         self.pool, self.account, self.cipher = pool, account, AESGCM(key)
         self.budget, self.window, self.resolve = budget, window, resolve
+        self.evidence_retention = timedelta(days=build_channel_message_registration().retention_days)
         self.quote = quote
 
     @staticmethod
@@ -104,6 +107,7 @@ class PrivateInbox:
             CREATE TABLE IF NOT EXISTS kestrel_private_evidence (
                 receipt BYTEA PRIMARY KEY, observed_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
             );
+            CREATE INDEX IF NOT EXISTS kestrel_private_evidence_age ON kestrel_private_evidence(observed_at);
         """)
 
     def _seal(self, operation: bytes, turn: PrivateTurn) -> bytes:
@@ -178,6 +182,12 @@ class PrivateInbox:
     async def _reap(self, conn):
         """Return unused reserves after an offline, cascading host deletion."""
         await conn.execute("DELETE FROM kestrel_private_choices WHERE expires_at<=clock_timestamp()")
+        # Only transient receipt hashes expire. The sponsor ledger retains
+        # every unresolved claim until separately verified settlement.
+        await conn.execute(
+            "DELETE FROM kestrel_private_evidence WHERE observed_at <= clock_timestamp() - $1::interval",
+            self.evidence_retention,
+        )
         rows = await conn.fetch(
             """
             SELECT DISTINCT i.operation FROM kestrel_private_inbox i
@@ -365,7 +375,8 @@ class ChannelWork:
         self.prepare_reply(text)
         turn = self.turn.model_copy(update={"reply": text})
         async with self.conn.transaction():
-            await self.inbox.budget.reconcile(self.conn, self.operation, Expense.MODEL, turn.quote.model)
+            # A command or a local refusal can produce text without a model
+            # call. Keep the ceiling held until actual usage is reconciled.
             if not await self.conn.fetchval(
                 """
                 UPDATE kestrel_private_inbox SET state='ready',sealed=$2

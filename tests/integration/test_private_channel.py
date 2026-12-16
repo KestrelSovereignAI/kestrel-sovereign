@@ -109,7 +109,11 @@ async def test_replay_restart_and_late_receipt_do_not_duplicate_agent_history(ch
             await work.claim(Expense.MODEL)
         await work.discard()
         state = await cold.budget.snapshot(work.conn)
-        assert state.committed == 125 and not state.held
+        assert state.committed == 25 and state.held == 100
+        async with work.conn.transaction():
+            assert await cold.budget.reconcile(work.conn, b"a" * 32, Expense.MODEL, 0)
+        state = await cold.budget.snapshot(work.conn)
+        assert state.committed == 25 and not state.held
 
 
 async def test_media_early_receipt_and_ambiguous_claim(channel):
@@ -133,7 +137,7 @@ async def test_media_early_receipt_and_ambiguous_claim(channel):
         with pytest.raises(TurnRefused):
             await interrupted.claim(Expense.DELIVERY)
         await interrupted.discard()
-        assert (await box.budget.snapshot(interrupted.conn)).held == 20
+        assert (await box.budget.snapshot(interrupted.conn)).held == 120
     async with box.next() as work:
         assert work is None
 
@@ -157,7 +161,7 @@ async def test_discard_releases_only_unclaimed_after_offline_deletion(channel):
             await work.claim(Expense.DELIVERY)
         await work.discard()
         view = await box.budget.snapshot(work.conn)
-        assert view.committed == 105 and view.held == 0 and view.paused
+        assert view.committed == 5 and view.held == 100 and view.paused
 
 
 async def test_rollback_and_erasure_after_acceptance(channel):
@@ -325,6 +329,7 @@ async def test_no_delivery_claim_after_definitive_connection_failure(channel):
 
 
 async def test_worker_without_reply_ingress_retires_pending_prompt(channel):
+    import asyncio
     from datetime import timedelta
 
     from kestrel_sdk.channels.webhook import CHANNEL_PREPARE
@@ -345,7 +350,11 @@ async def test_worker_without_reply_ingress_retires_pending_prompt(channel):
         queue = ApprovalQueue()
         policy = ApprovalPolicy(lambda req: req.tool_name, "Once", "Deny", timedelta(seconds=2), 0.1)
         with queue.channel_approvals(approval_listener(queue, work, prepare, policy)):
-            assert await queue.request_approval("TaskFeature", "list_my_tasks", {}) == (False, "cancelled")
+            decisions = await asyncio.gather(
+                queue.request_approval("TaskFeature", "list_my_tasks", {}),
+                queue.request_approval("MemoryFeature", "recall_recent", {}),
+            )
+            assert decisions == [(False, "cancelled"), (False, "cancelled")]
         assert not queue.pending_requests
         assert await work.conn.fetchval("SELECT count(*) FROM kestrel_private_choices") == 0
 
@@ -365,3 +374,18 @@ async def test_receipts_cannot_jump_between_accounts(channel):
         async with work.conn.transaction():
             assert not await other.delivered(work.conn, b"shared")
             assert await box.delivered(work.conn, b"shared")
+
+
+async def test_unmatched_evidence_expires_without_releasing_uncertain_spend(channel):
+    box = channel()
+    assert await submit(box, b"x", "one", media=True)
+    async with box.next() as work:
+        await work.claim(Expense.DELIVERY)
+        async with work.conn.transaction():
+            assert not await box.delivered(work.conn, b"unknown")
+            await work.conn.execute(
+                "UPDATE kestrel_private_evidence SET observed_at=clock_timestamp()-interval '31 days'"
+            )
+        await box._reap(work.conn)
+        assert not await work.conn.fetchval("SELECT COUNT(*) FROM kestrel_private_evidence")
+        assert (await box.budget.snapshot(work.conn)).held == 20

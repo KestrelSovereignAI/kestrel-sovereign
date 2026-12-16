@@ -614,7 +614,15 @@ button tap has to match the bound session, original receipt and an opaque
 single-use choice before expiry. The waiting worker rechecks the binding,
 action and campaign before asking the native queue to decide once. A button
 does not grant a session or permanent rule. Its prompt reserves a separate
-delivery under the same campaign. The host can reconcile a cumulative
+delivery under the same campaign. The worker waits for the provider receipt
+before accepting even an early tap. App-only requests keep their own finite
+deadline. Without one, they expire at the channel deadline.
+
+Generating a reply leaves the model reservation on hold. A host that has
+confirmed the total for the operation calls `SponsorBudget.reconcile` with
+`Expense.MODEL` and the actual microdollars, including zero for a verified
+local action. Expiring unmatched delivery evidence never releases a claim.
+The host can check a cumulative
 statement with SponsorBudget.audit_statement inside a transaction. Commit
 the pause on mismatch. A missing or unexpected line fails reconciliation.
 An audit never frees money reserved for an uncertain outcome.

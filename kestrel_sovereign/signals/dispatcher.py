@@ -1284,7 +1284,11 @@ class SignalDispatcher:
 
             if signal.source != SOURCE_NAME or signal.mode != SignalMode.COGNITION:
                 raise ValueError("Private dispatch requires a channel message")
-            source = build_channel_message_registration()
+            # Hosts may have a private inbox without installing a paired-device
+            # feature. Where installed, its channel policy remains authoritative.
+            source = self._registry.get(SOURCE_NAME)
+            if source is None:
+                source = build_channel_message_registration()
             private_channel = replace(
                 source, log_redaction=replace(source.log_redaction, summarize=lambda _: "private direct message")
             )

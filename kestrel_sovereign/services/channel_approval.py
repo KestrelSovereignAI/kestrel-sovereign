@@ -190,32 +190,36 @@ def approval_listener(
     serial = asyncio.Lock()
 
     async def notify(request: ApprovalRequest):
-        if (
-            request.once_only or request.sovereign_once or request.native_action is not None
-            or request.audit_action != "tool_execution"
-        ):
+        eligible = (
+            not request.once_only and not request.sovereign_once and request.native_action is None
+            and request.audit_action == "tool_execution"
+        )
+        description = policy.describe(request) if eligible else None
+        # Preserve a finite native deadline for an app-only request. An
+        # otherwise unbounded waiter must not stall the entire channel.
+        if not description and request.timeout_seconds is not None:
             return
-        description = policy.describe(request)
-        if not description:
-            return
-        prompt = None
         try:
             seconds = policy.lifetime.total_seconds()
             if request.timeout_seconds is not None:
                 seconds = min(seconds, request.timeout_seconds)
             async with asyncio.timeout(seconds):
+                if not description:
+                    await request.resume_event.wait()
+                    return
                 async with serial:
                     if request.resume_event.is_set():
                         return
                     prompt = ApprovalPrompt(work, policy, request, description)
-                    await send(prompt)
-                    await prompt.wait(queue)
+                    try:
+                        await send(prompt)
+                        await prompt.wait(queue)
+                    finally:
+                        # All pending prompts for a turn share one connection.
+                        await prompt.remove()
         except (TimeoutError, TurnRefused, ProtocolError, WebhookOutcomeUnknown, WebhookRequestError, ConnectionError):
             if request.status is ApprovalStatus.PENDING and request.decision_operation is None:
                 request.channel_retirement = "cancelled"
                 queue.cancel_request(request.id)
-        finally:
-            if prompt is not None:
-                await prompt.remove()
 
     return notify

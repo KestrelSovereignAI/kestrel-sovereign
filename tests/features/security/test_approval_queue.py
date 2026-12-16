@@ -494,15 +494,31 @@ async def test_ui_only_request_keeps_its_own_deadline():
         assert await waiter == (True, "once")
 
 
-async def test_private_dispatch_obeys_shutdown_and_allows_only_its_own_ask(tmp_path):
+async def test_ui_only_request_without_owner_deadline_cannot_block_private_worker():
+    from kestrel_sovereign.services.channel_approval import ApprovalPolicy, approval_listener
+
+    queue = ApprovalQueue()
+    policy = ApprovalPolicy(lambda _: None, "Once", "Deny", timedelta(seconds=0.1), 0.01)
+    with queue.channel_approvals(approval_listener(queue, None, None, policy)):
+        async with asyncio.timeout(1):
+            assert await queue.request_approval("FilesFeature", "write", {}) == (False, "cancelled")
+    assert not queue.pending_count
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+async def test_private_dispatch_obeys_shutdown_and_allows_only_its_own_ask(tmp_path, quiet):
+    from datetime import time
+
     from kestrel_sdk.channels import ChannelMessage, MessageDirection
-    from kestrel_sdk.signals import Status
+    from kestrel_sdk.signals import AttentionPolicy, Status
     from kestrel_sovereign.agent.turn_lifecycle import TurnLifecycleMixin, current_turn_is_signal_driven
     from kestrel_sovereign.features.security.hooks import HookInput, SecurityHook
     from kestrel_sovereign.features.security.permissions import PermissionLevel, PermissionStore
     from kestrel_sovereign.signals import OrderedLockManager, SignalDispatcher, SignalLogStore, SourceRegistry
     from kestrel_sovereign.signals.context import bind_current_signal
-    from kestrel_sovereign.signals.sources.channels import build_signal_for_channel_message
+    from kestrel_sovereign.signals.sources.channels import (
+        build_channel_message_registration, build_signal_for_channel_message,
+    )
     from kestrel_sovereign.storage.db import SQLiteBackend
 
     backend = SQLiteBackend(str(tmp_path / "signals.db"))
@@ -511,8 +527,14 @@ async def test_private_dispatch_obeys_shutdown_and_allows_only_its_own_ask(tmp_p
     await store.initialize()
     agent = TurnLifecycleMixin()
     agent.did = "did:test:channel"
+    registry = SourceRegistry()
+    if quiet:
+        source = build_channel_message_registration()
+        source.attention_policy = AttentionPolicy(quiet_hours=(time(11), time(13)))
+        registry.register(source)
     dispatcher = SignalDispatcher(
-        agent=agent, registry=SourceRegistry(), lock_manager=OrderedLockManager(), store=store
+        agent=agent, registry=registry, lock_manager=OrderedLockManager(), store=store,
+        clock=lambda: datetime(2026, 1, 1, 12, tzinfo=timezone.utc),
     )
     permissions = PermissionStore(str(tmp_path / "permissions.db"))
     await permissions.initialize()
@@ -554,6 +576,12 @@ async def test_private_dispatch_obeys_shutdown_and_allows_only_its_own_ask(tmp_p
     try:
         await dispatcher.initialize_durable_delivery()
         async with asyncio.timeout(5):
+            if quiet:
+                release.set()
+                result = await dispatcher.dispatch_private_message(incoming(), execute)
+                assert result.status == Status.DROPPED_QUIET_HOURS
+                assert not entered.is_set() and not decisions
+                return
             task = asyncio.create_task(dispatcher.dispatch_private_message(incoming(), execute))
             await entered.wait()
             closing = asyncio.create_task(dispatcher.shutdown_durable_delivery())
