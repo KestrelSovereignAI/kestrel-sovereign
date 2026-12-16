@@ -306,6 +306,13 @@ nav {
     color: rgba(255, 255, 255, 0.8);
 }
 
+/* Advanced-only (#4481): outside Advanced a row shows its name and status
+   only. `panels-collapsed` is set on the reveal scope by Panels.initReveal; a
+   console without a reveal (chat disabled) never carries it. */
+.panels-collapsed .agent-info .agent-description {
+    display: none;
+}
+
 /* Per-agent activity indicator. Hidden by default; the row's
    `.agent-thinking` class (toggled by refreshAgentThinkingDot
    based on state.waitingAgents) gates its visibility. Lets a

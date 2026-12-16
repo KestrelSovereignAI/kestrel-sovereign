@@ -167,7 +167,9 @@ export function createDefaultAgentAdapter(api = API) {
 // div would break the row layout), letting the component prepend the
 // component-owned status dot and append its shared controls around it. The
 // status dot and Stop affordance are component-owned, so this renderer does
-// not draw either one.
+// not draw either one. The `.agent-description` byline is Advanced-only: a
+// collapsed reveal scope (`panels-collapsed`, Panels.initReveal) hides it in
+// CSS, so a row rebuilt in either state follows the reveal (#4481).
 function makeConsoleRenderer() {
     return (item) => {
         const doc = typeof document !== 'undefined' ? document : null;

@@ -381,6 +381,62 @@ UI.register({
   },
 });
 
+// The mixer is Advanced-only (#4481): a collapsed reveal scope hides every
+// `.agent-voice-controls` inside it, and the arm button is the only place that
+// shows WHICH agent the mic is armed to. An armed mic is never hidden, so a
+// collapse about to hide the armed agent's visible mixer first releases the mic
+// (`releaseArmedMic`) — `panels:reveal` is emitted before the scope class
+// changes, while the controls are still on screen. Subscribed at import (like
+// the registrations above) so no mount order can leave an armed mic unwatched;
+// with nothing armed it does nothing. Focus leaving an armed agent whose mixer
+// is already collapsed is the other way to lose sight of it (`onAgentSwitch`).
+bus.on('panels:reveal', (payload) => {
+  if (!payload || payload.revealed !== false || armedAgent === NO_AGENT) return;
+  if (collapseHidesArmedMixer(payload.scopeEl)) releaseArmedMic();
+});
+
+// The armed agent's mixer controls inside `root` (its card carries the voice
+// key attribute; `querySelectorAll` matches that ancestor even outside `root`).
+function armedMixerControls(root) {
+  const key = cssEscape(voiceKeyToAttr(armedAgent));
+  return [...root.querySelectorAll(`[data-voice-agent-key="${key}"] .agent-voice-controls`)];
+}
+
+function isCollapsedAway(controls) {
+  return !!controls.closest('.panels-collapsed');
+}
+
+// True when collapsing `scopeEl` hides the armed agent's mixer while it is
+// visible now: one inside the scope that no collapsed scope already hides. A
+// scope that cannot be inspected is treated as hiding it — releasing the mic is
+// the safe direction.
+function collapseHidesArmedMixer(scopeEl) {
+  if (!scopeEl || typeof scopeEl.querySelectorAll !== 'function') return true;
+  return armedMixerControls(scopeEl).some((controls) => !isCollapsedAway(controls));
+}
+
+// True when the armed agent has mixer controls and a collapsed reveal scope
+// hides every one of them: nothing on screen shows the agent the mic is armed
+// to once focus (and with it the chat mic) is elsewhere.
+function armedMixerCollapsed() {
+  const controls = armedMixerControls(document);
+  return controls.length > 0 && controls.every(isCollapsedAway);
+}
+
+// Release an armed mic whose controls are going out of sight. Disarming alone
+// is not enough: on the pipeline path an input mute only drops frames, leaving
+// the microphone track open and the capture worklet running, and the chat mic
+// would keep showing the session live while speech went nowhere. Stopping the
+// armed agent's live session disarms it, ends capture, releases the track and
+// returns the chat mic to idle, from where it can start (and re-arm) again. An
+// armed agent with no live session only needs disarming.
+function releaseArmedMic() {
+  if (armedAgent === NO_AGENT) return;
+  const session = sessionForAgent(armedAgent);
+  if (isSessionLive(session)) void stopSession(session);
+  else setArmedAgent(NO_AGENT);
+}
+
 // Voice picker modal (modal-root zone): replaces the old append-to-document.body
 // mount with the shared overlay root.
 UI.register({
@@ -401,6 +457,13 @@ function onAgentSwitch(prevAgent, nextAgent) {
   const prevSession = prevAgent === undefined ? null : sessionForAgent(prevAgent);
   const nextSession = sessionForAgent(nextAgent);
   if (prevSession?.ownsSelector) releaseSelectorOwnership(prevSession);
+  // Focus changes never move the armed mic. With the armed agent's mixer
+  // collapsed (#4481), though, only the chat mic showed it — and the chat mic
+  // follows focus without naming its agent. Leaving that agent would keep it
+  // listening out of sight, so the switch releases its mic instead.
+  if (armedAgent !== NO_AGENT && armedAgent !== nextAgent && armedMixerCollapsed()) {
+    releaseArmedMic();
+  }
 
   applyActiveSessionPolicy();
   applyActiveSessionState();
@@ -484,7 +547,7 @@ function refreshAgentVoiceCard(agentName) {
   const pane = getOrCreateChatPane(agentName);
   const outputMuted = isOutputMuted(agentName, session);
   row.dataset.voiceState = session.state;
-  row.classList.toggle('agent-voice-live', session.state !== State.IDLE && session.state !== State.ERROR);
+  row.classList.toggle('agent-voice-live', isSessionLive(session));
   row.classList.toggle('agent-voice-speaking', session.state === State.SPEAKING);
   row.classList.toggle('agent-voice-muted', outputMuted);
   row.classList.toggle('agent-voice-soloed', soloAgent === agentName);
@@ -753,9 +816,15 @@ function isOutputMuted(agent, session = sessionForAgent(agent)) {
 // ---------------------------------------------------------------------------
 
 
+// A session is live from the moment it starts connecting until it is stopped or
+// fails: the states the mic toggles OFF from, and the ones a card shows live.
+function isSessionLive(session) {
+  return session.state !== State.IDLE && session.state !== State.ERROR;
+}
+
 async function toggleSession() {
   const session = controlSession();
-  if (session.state === State.IDLE || session.state === State.ERROR) {
+  if (!isSessionLive(session)) {
     await startSession(session);
   } else {
     await stopSession(session);
@@ -2433,6 +2502,11 @@ function injectStyles() {
     .agent-item.offline .agent-voice-controls {
       pointer-events: none;
       opacity: 0.5;
+    }
+    /* Advanced-only (#4481): a collapsed reveal scope hides the mixer. The
+       panels:reveal subscriber releases an armed mic before this applies. */
+    .panels-collapsed .agent-voice-controls {
+      display: none;
     }
 
     .kestrel-voice-modal {

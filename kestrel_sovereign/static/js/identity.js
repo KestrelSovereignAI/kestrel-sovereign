@@ -194,7 +194,10 @@ export function initNavigation() {
     // collapsing returns to the Chat tab; the toggle hides when only one tab is
     // available and tracks runtime gating changes (nav MutationObserver). The
     // revealed state persists across reloads so an operator who lives in
-    // Advanced isn't re-collapsed every load.
+    // Advanced isn't re-collapsed every load. The reveal's scope is the body,
+    // the nearest element holding both the nav strip and #agents-pane, so its
+    // `panels-collapsed` class also reaches the agent rows, whose mixer and
+    // byline are Advanced-only (#4481).
     const advancedToggle = document.getElementById('advanced-toggle-btn');
     // Chat-first reveal only makes sense when there IS a chat to be first:
     // a `chat`-disabled console is an ALL-PANELS console. Before #2350 this
@@ -208,6 +211,7 @@ export function initNavigation() {
             navEl,
             activate: activatePanel,
             anchor: advancedToggle,
+            scopeEl: document.body,
             storageKey: 'kestrel:console-advanced',
         });
     } else if (navEl) {

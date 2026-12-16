@@ -301,6 +301,7 @@ cross-referenced to the voice trigger it replaces:
 | `tools_updated` | Backend emitted progressive tool disclosure (#1315) | `subscribeSSE('tools_updated', …)` ([voice/ui.js:258](../../../kestrel_sovereign/static/js/voice/ui.js)) |
 | `capabilities:changed` | Enabled-feature/capability set changed | (none — voice assumes static caps; new requirement) |
 | `panel:shown` | A lazily-loaded panel became visible | (none — core lazy-loads panels on tab click; `panel-section` needs it) |
+| `panels:reveal` | A reveal (Advanced) state was applied; payload `{ revealed, scopeEl }`, emitted before the scope's `panels-revealed` / `panels-collapsed` classes change | (none — #4481: voice releases an armed mic, stopping its session, before a collapse hides its mixer) |
 
 ---
 

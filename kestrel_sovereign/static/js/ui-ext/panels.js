@@ -486,11 +486,19 @@ export function _reset() {
 //                  button, or an embedder's own button). When absent, a
 //                  component-owned `<button.nav-advanced-toggle>` is created and
 //                  placed via `mountToggle`.
-//   - `scopeEl`    element that carries the `panels-revealed` class (embeds gate
-//                  host chrome on it). Defaults to `navEl`.
+//   - `scopeEl`    element that carries the `panels-revealed` class while revealed
+//                  and `panels-collapsed` while collapsed (embeds gate host chrome
+//                  on them). Defaults to `navEl`. Anything outside a reveal scope
+//                  carries neither class and therefore counts as Advanced: a host
+//                  with no reveal (a chat-disabled console) hides nothing.
 //   - `onReveal`   host callback fired on every state application (incl. initial).
 //   - `storageKey` localStorage key persisting the revealed state across reloads
 //                  (default on for both callers). `false`/`null` disables it.
+//
+// Every state application also emits `panels:reveal` `{ revealed, scopeEl }` on
+// the ui-ext bus BEFORE the scope classes change, so a module whose controls the
+// collapse is about to hide (voice's armed mic, #4481) can act on that state
+// while its controls are still on screen.
 
 // Reveal-state persistence delegates to the shared ui_state.mjs raw helpers
 // (#2298). The on-disk format ('1'/'0', with legacy 'true' still read) is
@@ -506,7 +514,7 @@ export function _reset() {
  * @param {string} [opts.toggleLabel]           component-owned button text (default 'Advanced')
  * @param {string} [opts.toggleClassName]       component-owned button class (default 'nav-advanced-toggle')
  * @param {(btn: HTMLElement) => void} [opts.mountToggle]  place a component-owned button
- * @param {HTMLElement} [opts.scopeEl]          element carrying `panels-revealed` (default navEl)
+ * @param {HTMLElement} [opts.scopeEl]          element carrying `panels-revealed` / `panels-collapsed` (default navEl)
  * @param {(revealed: boolean) => void} [opts.onReveal]    host callback
  * @param {string|false|null} [opts.storageKey] localStorage persistence key (default off unless provided)
  * @returns {{revealed: boolean, setRevealed(next?: boolean): boolean, toggleReveal(next?: boolean): boolean, syncToggle(): void, destroy(): void} | null}
@@ -549,14 +557,21 @@ export function initReveal(opts = {}) {
     }
 
     function _applyRevealState() {
+        // Announced before anything below hides, so a subscriber acts while the
+        // controls this collapse hides are still visible (#4481).
+        bus.emit('panels:reveal', { revealed: _revealed, scopeEl: _scope });
         // Collapsed: hide the whole nav strip (chat-only, no tab headers).
         // Revealed: show the gated strip (Chat first).
         navEl.style.display = _revealed ? '' : 'none';
         if (_toggleEl) _toggleEl.setAttribute('aria-pressed', _revealed ? 'true' : 'false');
-        // Host observability: a `panels-revealed` class on `scopeEl` (zero-JS
-        // hosts gate CSS on it) plus an `onReveal` callback for JS hosts. Both
-        // fire on every application, including the initial one.
-        if (_scope && _scope.classList) _scope.classList.toggle('panels-revealed', _revealed);
+        // Host observability: `panels-revealed` / `panels-collapsed` classes on
+        // `scopeEl` (zero-JS hosts gate CSS on them) plus an `onReveal` callback
+        // for JS hosts. Both are projections of `_revealed` and fire on every
+        // application, including the initial one.
+        if (_scope && _scope.classList) {
+            _scope.classList.toggle('panels-revealed', _revealed);
+            _scope.classList.toggle('panels-collapsed', !_revealed);
+        }
         if (typeof onReveal === 'function') {
             try { onReveal(_revealed); } catch (_) { /* host bug must not wedge the toggle */ }
         }
@@ -646,10 +661,13 @@ export function initReveal(opts = {}) {
         destroy() {
             _detachToggle();
             if (_navObserver) { _navObserver.disconnect(); _navObserver = null; }
-            // Clear the reveal scope class so host chrome gated on it doesn't
-            // stay revealed after teardown. onReveal is NOT fired here — destroy
-            // is teardown, not a state change (a remount re-applies).
-            if (_scope && _scope.classList) _scope.classList.remove('panels-revealed');
+            // Clear the reveal scope classes so host chrome gated on them doesn't
+            // stay revealed (or collapsed) after teardown: with no reveal left,
+            // the scope counts as Advanced again. onReveal is NOT fired here —
+            // destroy is teardown, not a state change (a remount re-applies).
+            if (_scope && _scope.classList) {
+                _scope.classList.remove('panels-revealed', 'panels-collapsed');
+            }
             if (_toggleEl) {
                 if (_toggleOwned) {
                     _toggleEl.remove();

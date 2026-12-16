@@ -96,16 +96,27 @@ test('console boots, authenticates, and answers !status from the fresh agent', a
     await expect(banner).not.toContainText('MISCONFIG');
   });
 
-  await test.step('the Advanced toggle reveals the panel tabs', async () => {
+  await test.step('the Advanced toggle reveals the panel tabs and the agent row details', async () => {
     // The console is chat-first (#2229/#2350): the tab strip starts hidden
     // and only this toggle reveals it. A fresh browser context has no
     // persisted reveal state, so it must start collapsed.
     const advanced = page.locator('#advanced-toggle-btn');
+    const row = page.locator('#agents-pane .agent-item');
+    // Outside Advanced a row shows its name and status only (#4481). The
+    // mixer exists only when voice is enabled; when it does, it hides too.
+    const byline = row.locator('.agent-description');
+    const mixer = row.locator('.agent-voice-controls');
     await expect(advanced).toHaveAttribute('aria-pressed', 'false');
     await expect(page.locator('nav .nav-tabs')).toBeHidden();
+    await expect(row.locator('.agent-name')).toBeVisible();
+    await expect(row.locator('.agent-status-dot')).toBeVisible();
+    await expect(byline).toBeHidden();
+    await expect(mixer).toBeHidden();
     await advanced.click();
     await expect(advanced).toHaveAttribute('aria-pressed', 'true');
     await expect(page.locator('nav .nav-tabs')).toBeVisible();
+    await expect(byline).toBeVisible();
+    await expect(row.locator('.agent-voice-controls:visible')).toHaveCount(await mixer.count());
   });
 
   await test.step('the Identity panel shows the fresh agent DID', async () => {

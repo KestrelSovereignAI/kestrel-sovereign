@@ -85,6 +85,7 @@ Each agent with a live voice session owns a playback chain. Today that's `create
 You have one mic. **Arm/Record** on an agent card routes your mic to that agent's session.
 - v1: **exactly one agent is input-armed at a time** (arming B disarms A). This is push-to-talk-with-a-target and it neatly sidesteps turn-taking.
 - The mic-arm state becomes per-pane, so it survives tab switches like every other composer field.
+- The card controls are Advanced-only (#4481), and an armed mic is never hidden. Collapsing Advanced over the armed agent's card, or switching away from the armed agent while its card is collapsed, stops that agent's session: the mic is disarmed and capture ends. Disarming alone would leave a pipeline session's microphone open with its frames dropped.
 
 ### Inter-agent bus — "do agents hear each other?"
 This is the rabbit hole, and the move that fills it in: **don't make it audio.** Agents in the same room exchange **text turns over A2A** — the signed, ordered, persisted agent-to-agent transport already documented in [docs/diagrams/11-a2a-protocol.md](../diagrams/11-a2a-protocol.md). The voice layer is a skin: it converts *your* speech to a turn and renders *their* turns to your ears. Agent-to-agent never touches the audio graph.
