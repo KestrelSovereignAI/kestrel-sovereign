@@ -3,11 +3,12 @@
 import asyncio
 import hashlib
 import secrets
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
 
 from kestrel_sdk.channels.webhook import IncomingSelection, PrivateReply, ReplyButton
+from kestrel_sdk.isolated_feature import ProtocolError
 from kestrel_sdk.spending import CostCeiling, Expense
 from kestrel_sdk.webhooks import WebhookOutcomeUnknown, WebhookRequestError
 
@@ -45,8 +46,8 @@ async def record_selection(box: PrivateInbox, conn, event: IncomingSelection, re
     return bool(
         await conn.fetchval(
             """
-        UPDATE kestrel_private_choices SET approved=($1=permit)
-        WHERE campaign=$2 AND account=$3 AND session=$4 AND receipt=$5
+        UPDATE kestrel_private_choices SET approved=($1=permit),selected_receipt=$5
+        WHERE campaign=$2 AND account=$3 AND session=$4 AND (receipt=$5 OR receipt IS NULL)
           AND ($1=permit OR $1=deny) AND approved IS NULL AND expires_at>clock_timestamp()
           AND date_trunc('second',created_at)<=to_timestamp($6)
         RETURNING TRUE
@@ -71,10 +72,8 @@ class ApprovalPrompt:
         self.permit, self.deny = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
 
     def reply(self, media_notice: str) -> PrivateReply:
-        return PrivateReply(
-            account=self.work.inbox.account,
-            incoming=self.work.turn.event,
-            text=self.description,
+        return self.work.prepare_reply(
+            self.description,
             buttons=[
                 ReplyButton(choice_id=self.permit, label=self.policy.permit_label),
                 ReplyButton(choice_id=self.deny, label=self.policy.deny_label),
@@ -120,6 +119,19 @@ class ApprovalPrompt:
                     raise TurnRefused("Approval prompt expired")
             if quote.overhead:
                 await box.budget.reconcile(conn, self.operation, Expense.OVERHEAD, quote.overhead)
+            # The provider can deliver a tap before returning the acceptance
+            # receipt. Stage the choices with the charge, but require both
+            # receipts to agree before exposing a decision to the queue.
+            await conn.execute(
+                """
+                INSERT INTO kestrel_private_choices
+                    (operation,campaign,account,session,permit,deny,expires_at)
+                VALUES ($1,$2,$3,$4,$5,$6,LEAST($7,$8,clock_timestamp()+$9::interval))
+                """,
+                self.operation, box.budget.campaign, box.account, turn.route.session,
+                _digest(self.permit), _digest(self.deny), turn.route.expires_at,
+                box.window.ends_at, self.policy.lifetime,
+            )
 
     async def unsent(self):
         async with self.work.conn.transaction():
@@ -127,26 +139,17 @@ class ApprovalPrompt:
 
     async def accepted(self, receipt: bytes):
         receipt = self.work.inbox.receipt_scope(receipt)
-        box, conn, turn = self.work.inbox, self.work.conn, self.work.turn
+        box, conn = self.work.inbox, self.work.conn
         async with conn.transaction():
             await box.budget.record_pending(conn, self.operation, Expense.DELIVERY, receipt)
             await box.match_receipt(conn, receipt)
             await conn.execute(
                 """
-                INSERT INTO kestrel_private_choices
-                    (operation,campaign,account,session,receipt,permit,deny,expires_at)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,LEAST($8,$9,clock_timestamp()+$10::interval))
-            """,
-                self.operation,
-                box.budget.campaign,
-                box.account,
-                turn.route.session,
-                receipt,
-                _digest(self.permit),
-                _digest(self.deny),
-                turn.route.expires_at,
-                box.window.ends_at,
-                self.policy.lifetime,
+                UPDATE kestrel_private_choices SET receipt=$2,
+                    approved=CASE WHEN selected_receipt=$2 THEN approved END
+                WHERE operation=$1 AND receipt IS NULL
+                """,
+                self.operation, receipt,
             )
 
     async def wait(self, queue: ApprovalQueue):
@@ -157,7 +160,7 @@ class ApprovalPrompt:
                 row = await conn.fetchrow(
                     """
                     SELECT approved FROM kestrel_private_choices WHERE operation=$1
-                    AND expires_at>clock_timestamp() FOR UPDATE
+                    AND receipt IS NOT NULL AND expires_at>clock_timestamp() FOR UPDATE
                 """,
                     self.operation,
                 )
@@ -180,11 +183,21 @@ class ApprovalPrompt:
         await self.work.conn.execute("DELETE FROM kestrel_private_choices WHERE operation=$1", self.operation)
 
 
-def approval_listener(queue: ApprovalQueue, work: ChannelWork, sender, policy: ApprovalPolicy):
+def approval_listener(
+    queue: ApprovalQueue, work: ChannelWork, send: Callable[[ApprovalPrompt], Awaitable[None]], policy: ApprovalPolicy
+):
     """Share the native UI's waiter. A stale, withdrawn or interrupted offer cannot resume it."""
     serial = asyncio.Lock()
 
     async def notify(request: ApprovalRequest):
+        if (
+            request.once_only or request.sovereign_once or request.native_action is not None
+            or request.audit_action != "tool_execution"
+        ):
+            return
+        description = policy.describe(request)
+        if not description:
+            return
         prompt = None
         try:
             seconds = policy.lifetime.total_seconds()
@@ -194,20 +207,10 @@ def approval_listener(queue: ApprovalQueue, work: ChannelWork, sender, policy: A
                 async with serial:
                     if request.resume_event.is_set():
                         return
-                    description = policy.describe(request)
-                    if (
-                        not description
-                        or request.once_only
-                        or request.sovereign_once
-                        or request.native_action is not None
-                        or request.audit_action != "tool_execution"
-                    ):
-                        await request.resume_event.wait()
-                        return
                     prompt = ApprovalPrompt(work, policy, request, description)
-                    await sender.send(prompt)
+                    await send(prompt)
                     await prompt.wait(queue)
-        except (TimeoutError, TurnRefused, WebhookOutcomeUnknown, WebhookRequestError, ConnectionError):
+        except (TimeoutError, TurnRefused, ProtocolError, WebhookOutcomeUnknown, WebhookRequestError, ConnectionError):
             if request.status is ApprovalStatus.PENDING and request.decision_operation is None:
                 request.channel_retirement = "cancelled"
                 queue.cancel_request(request.id)

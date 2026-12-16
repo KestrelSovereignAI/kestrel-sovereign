@@ -292,23 +292,44 @@ class ApprovalQueue:
     @contextmanager
     def channel_approvals(self, listener: OnRequestAddedCallback):
         """Only this queue and invocation may forward a live prompt to a private channel."""
+        from kestrel_sovereign.signals.context import get_current_signal
+
         live = True
+        origin = get_current_signal()
 
-        async def notify(request):
-            if live and request.status is ApprovalStatus.PENDING:
-                await listener(request)
+        def active():
+            return live and get_current_signal() is origin
 
-        with self.bind_channel((self, notify)):
+        with self.bind_channel((self, listener, active)):
             try:
                 yield
             finally:
                 live = False
 
+    def _live_channel(self):
+        channel = self._channel_listener.get()
+        if channel is not None and channel[0] is self and channel[2]():
+            return channel[1]
+        return None
+
+    @classmethod
+    def has_interactive_channel(cls, queue, session_id: str) -> bool:
+        """A nested signal or a copied, retired turn cannot borrow the owner's waiter."""
+        from kestrel_sovereign.signals.context import get_current_signal
+        from kestrel_sovereign.signals.sources.channels import SOURCE_NAME
+
+        signal = get_current_signal()
+        binding = cls._channel_listener.get()
+        return bool(
+            binding and binding[0] is queue and binding[2]() and session_id
+            and signal is not None and signal.source == SOURCE_NAME and signal.session_id == session_id
+        )
+
     async def _notify_request_added(self, request: ApprovalRequest) -> None:
         await self._notify_ui(request)
-        listener = self._channel_listener.get()
-        if listener is not None and listener[0] is self:
-            await listener[1](request)
+        listener = self._live_channel()
+        if listener is not None and request.status is ApprovalStatus.PENDING:
+            await listener(request)
 
     async def _notify_ui(self, request: ApprovalRequest) -> None:
         if self._on_request_added is None:
@@ -876,8 +897,7 @@ class ApprovalQueue:
     async def submit_channel_decision(self, request: ApprovalRequest, approved: bool) -> DecisionResult:
         """Resolve one live, ordinary tool request. Never grant a session rule or operator approval."""
         if (
-            self._channel_listener.get() is None
-            or self._channel_listener.get()[0] is not self
+            self._live_channel() is None
             or self._pending.get(request.id) is not request
             or request.status is not ApprovalStatus.PENDING
             or request.native_action is not None

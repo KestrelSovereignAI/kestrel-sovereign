@@ -15,8 +15,10 @@ from kestrel_sdk.channels.webhook import (
     IncomingSelection,
     IncomingText,
     PrivateReply,
+    ReplyButton,
     UnsupportedMedia,
 )
+from kestrel_sdk.isolated_feature.protocol import ProtocolError, validate_host_ingress_payload
 from kestrel_sdk.spending import CostCeiling, Expense, SpendingWindow
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
@@ -92,10 +94,13 @@ class PrivateInbox:
                 ON kestrel_private_inbox(campaign,account,session,sequence);
             CREATE TABLE IF NOT EXISTS kestrel_private_choices (
                 operation BYTEA PRIMARY KEY, campaign TEXT NOT NULL, account TEXT NOT NULL,
-                session UUID NOT NULL, receipt BYTEA UNIQUE NOT NULL, permit BYTEA NOT NULL,
+                session UUID NOT NULL, receipt BYTEA UNIQUE, permit BYTEA NOT NULL,
                 deny BYTEA NOT NULL, approved BOOLEAN, created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
                 expires_at TIMESTAMPTZ NOT NULL
             );
+            ALTER TABLE kestrel_private_choices
+                ALTER COLUMN receipt DROP NOT NULL,
+                ADD COLUMN IF NOT EXISTS selected_receipt BYTEA;
             CREATE TABLE IF NOT EXISTS kestrel_private_evidence (
                 receipt BYTEA PRIMARY KEY, observed_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
             );
@@ -342,13 +347,22 @@ class ChannelWork:
                 await box.budget.reconcile(conn, self.operation, Expense.OVERHEAD, turn.quote.overhead)
         self.state = current
 
+    def prepare_reply(self, text: str, *, buttons: list[ReplyButton] | None = None) -> PrivateReply:
+        """Pass routing metadata only. Never echo private input into the outbound RPC."""
+        incoming = self.turn.event
+        if isinstance(incoming, IncomingText):
+            incoming = incoming.model_copy(update={"text": "[redacted]"})
+        try:
+            reply = PrivateReply(account=self.inbox.account, incoming=incoming, text=text, buttons=buttons)
+            validate_host_ingress_payload(reply.model_dump(mode="json"))
+        except (ValidationError, ProtocolError):
+            raise TurnRefused("Reply exceeds the channel contract") from None
+        return reply
+
     async def generated(self, text: str):
         if not text.strip() or self.state != "generating":
             raise TurnRefused("No generated response")
-        try:
-            PrivateReply(account=self.inbox.account, incoming=self.turn.event, text=text)
-        except ValidationError:
-            raise TurnRefused("Reply exceeds the channel contract") from None
+        self.prepare_reply(text)
         turn = self.turn.model_copy(update={"reply": text})
         async with self.conn.transaction():
             await self.inbox.budget.reconcile(self.conn, self.operation, Expense.MODEL, turn.quote.model)
@@ -370,10 +384,7 @@ class ChannelWork:
             text = self.turn.reply
         else:
             raise TurnRefused("No reply ready")
-        try:
-            return PrivateReply(account=self.inbox.account, incoming=self.turn.event, text=text)
-        except ValidationError:
-            raise TurnRefused("Invalid stored reply") from None
+        return self.prepare_reply(text)
 
     async def accepted(self, receipt: bytes):
         """Keep only the receipt digest. The agent owns the sole conversation transcript."""

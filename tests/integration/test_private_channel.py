@@ -180,7 +180,8 @@ async def test_rollback_and_erasure_after_acceptance(channel):
 
 
 @pytest.mark.parametrize("approve", [True, False])
-async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channel, approve):
+@pytest.mark.parametrize("early", [None, b"receipt", b"wrong"])
+async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channel, approve, early):
     import time
     from datetime import timedelta
 
@@ -207,8 +208,6 @@ async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channe
             await prompt.claim(Expense.DELIVERY)
             with pytest.raises(TurnRefused):
                 await prompt.claim(Expense.DELIVERY)
-            await prompt.accepted(b"receipt")
-            assert await work.conn.fetchval("SELECT count(*) FROM kestrel_private_choices") == 1
             assert (await box.budget.snapshot(work.conn)).remaining == box.window.limit_micros - 150
 
             async def select(peer, receipt, index):
@@ -223,9 +222,15 @@ async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channe
                 async with replica.pool.acquire() as conn, conn.transaction():
                     return await record_selection(replica, conn, event, receipt)
 
+            if early:
+                assert not await select("two", early, 0)
+                assert await select("one", early, 0 if approve else 1)
+                assert not request.resume_event.is_set()
+            await prompt.accepted(b"receipt")
+            assert await work.conn.fetchval("SELECT count(*) FROM kestrel_private_choices") == 1
             assert not await select("two", b"receipt", 0)
             assert not await select("one", b"wrong", 0)
-            assert await select("one", b"receipt", 0 if approve else 1)
+            assert await select("one", b"receipt", 0 if approve else 1) is (early != b"receipt")
             assert not await select("one", b"receipt", 1 if approve else 0)
             await prompt.wait(queue)
             assert not await select("one", b"receipt", 0)
@@ -285,8 +290,27 @@ async def test_paid_work_refuses_nested_transactions_and_oversized_replies(chann
         await work.claim(Expense.MODEL)
         with pytest.raises(TurnRefused):
             await work.generated("z" * 16385)
+        with pytest.raises(TurnRefused):
+            await work.generated("あ" * 12000)
         await work.discard()
         assert (await box.budget.snapshot(work.conn)).held == 100
+
+
+async def test_reply_fits_rpc_without_echoing_inbound_message(channel):
+    from kestrel_sdk.isolated_feature.protocol import validate_host_ingress_payload
+
+    box = channel()
+    event = IncomingText(message_id="a", peer="one", timestamp=1, text="あ" * 9000)
+    async with box.pool.acquire() as conn, conn.transaction():
+        assert await box.observe(conn, b"a" * 32)
+        assert await box.enqueue(conn, b"a" * 32, event)
+    async with box.next() as work:
+        await work.claim(Expense.MODEL)
+        await work.generated("あ" * 2000)
+        reply = work.reply("notice")
+        validate_host_ingress_payload(reply.model_dump(mode="json"))
+        assert reply.incoming.text != event.text
+        assert reply.text == "あ" * 2000
 
 
 async def test_no_delivery_claim_after_definitive_connection_failure(channel):
@@ -298,6 +322,32 @@ async def test_no_delivery_claim_after_definitive_connection_failure(channel):
         await work.discard()
         view = await box.budget.snapshot(work.conn)
         assert view.held == 0 and view.committed == 5
+
+
+async def test_worker_without_reply_ingress_retires_pending_prompt(channel):
+    from datetime import timedelta
+
+    from kestrel_sdk.channels.webhook import CHANNEL_PREPARE
+    from kestrel_sdk.isolated_feature import IsolatedFeatureService
+
+    from kestrel_sovereign.features.security.approval_queue import ApprovalQueue
+    from kestrel_sovereign.services.channel_approval import ApprovalPolicy, approval_listener
+
+    service = IsolatedFeatureService(name="no-replies", version="1")
+
+    async def prepare(prompt):
+        await service.call_host_ingress(CHANNEL_PREPARE, prompt.reply("").model_dump(mode="json"))
+
+    box = channel()
+    assert await submit(box, b"a", "one")
+    async with box.next() as work:
+        await work.claim(Expense.MODEL)
+        queue = ApprovalQueue()
+        policy = ApprovalPolicy(lambda req: req.tool_name, "Once", "Deny", timedelta(seconds=2), 0.1)
+        with queue.channel_approvals(approval_listener(queue, work, prepare, policy)):
+            assert await queue.request_approval("TaskFeature", "list_my_tasks", {}) == (False, "cancelled")
+        assert not queue.pending_requests
+        assert await work.conn.fetchval("SELECT count(*) FROM kestrel_private_choices") == 0
 
 
 async def test_receipts_cannot_jump_between_accounts(channel):
