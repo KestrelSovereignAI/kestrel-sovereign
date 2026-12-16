@@ -158,6 +158,77 @@ name and the viewer-visible states, such as the
 [Google tutorial expectations](google-workspace/rendered.eye.toml).
 Fix the Flight script and regenerate the affected cut when a frame fails review.
 
+### Editing a recorded scene in Scarlet
+
+Keep the original capture and use a separate Scarlet project for the scene.
+Use the project-pinned MCP tools to inspect the footage and save the edit.
+Keep the opening state, visible UI action, and resulting state in that shot.
+Trim idle time around the action when narration and footage have different
+timing. Enter the new clip in the same Flight scene and render into a new
+directory so Eye checks the revised scenes and captions together.
+
+For headless runs, `ScarletVideo` in [scarlet_video.py](scarlet_video.py)
+imports footage over loopback and queues a delivery export by the exact saved
+project and timeline version. Preserve the returned render ticket before
+waiting, so a retry can download the same render by ID. The export includes a
+SHA-256 digest for the workflow's artifact record. Read the access token from
+the isolated engine's private token file and keep media and tokens out of git.
+
+Pass the source SHA-256 recorded at capture to `import_clip` as
+`expected_sha256`. Use the saved receipt from the selected revision.
+Computing a new digest from a candidate file would accept a different take
+under the same name. Import stages one private copy while checking the
+bytes and discards it after the request. Allow disk space for the source.
+
+Use [propose_scene](scarlet_edit.py) for a trim of one recorded shot.
+Pass a caller scoped to the agent’s mounted `project_get`, `timeline_get`
+and `timeline_propose` tools. Supply the project, imported media, clip ID,
+the original brief and an exact source range. A follow-up includes the saved
+scene as `previous`. Scarlet updates the edges against that version.
+The adapter reloads both versions and checks the clip, media and timing.
+
+After the preview renders, show it beside the existing scene. Pass the
+producer’s explicit choice and the preview file and receipt to
+`choose_revision`. It checks the parent revision, export binding and digest.
+A rejection selects the earlier saved revision. Only the selected revision
+can become an input to the next Flight cut. A failed or missing decision
+leaves the current episode unchanged. The caller still owns authorization
+and must persist the decision and selected revision before advancing.
+
+#### Reproduce the editor handoff
+
+The [design note](../docs/design/AGENT_VIDEO_PRODUCTION.md) distinguishes
+the experimental export stage from the planned editing workflow. For the
+live integration test, use a private checkout with Core test dependencies,
+Workflows with external job links, and [the draft MCP implementation](https://github.com/KestrelSovereignAI/kestrel-feature-mcp/pull/86)
+with local stdio profiles. Verify the checkout provides `kestrel_feature_mcp.local`. Set `SCARLET_ENGINE` to the installed engine executable and
+`SCARLET_TEST_CLIP` to an isolated 1920 by 1080, 30 fps demonstration MP4
+at least seven seconds long. Put a visible action between seconds 3 and 7.
+Set `SCARLET_TEST_CLIP_SHA256` from that file’s archived checksum record.
+Use a fresh private temporary directory outside git with FFprobe on PATH.
+
+```sh
+umask 077
+export SCARLET_ENGINE SCARLET_TEST_CLIP SCARLET_TEST_CLIP_SHA256
+: "${SCARLET_TEST_CLIP_SHA256:?Set the expected digest from the recording receipt}"
+: "${SCARLET_ENGINE:?Set the local engine path}" "${SCARLET_TEST_CLIP:?Set the source clip}"
+python -m pytest -q -rs tests/integration/test_scarlet_workflow.py
+```
+
+Require both tests to pass. The live test mounts three tools on a disposable
+agent, saves a three-second selection, and adds one more second of recorded
+lead-in in a second revision. It claims an attempt before requesting a render,
+lets the producer lease expire, restarts Scarlet and reopens the Workflows
+database. A second worker claims the run. The expired claim is rejected.
+The new worker retrieves the single retained export, checks the duration
+and digest, records the receipt and releases only that attempt's hold.
+It exercises both decisions, a stale parent, a misbound export and a changed
+file. Inspect `source.json`, `scene.mp4`, `revisions.json` and `export.json` in the test
+directory. Keep only the clip and receipts as evidence. The engine directory contains private state.
+An unconfirmed attempt requires reconciliation. Never start a second render
+to resolve an unknown outcome. The test invokes the tools directly and does
+not exercise natural-language delegation, a host restart or publishing.
+
 ## Review and upload a rendered video
 
 Use Flight's [rendered-cut export](https://github.com/KestrelSovereignAI/kestrel-flight#render-a-narrated-cut)

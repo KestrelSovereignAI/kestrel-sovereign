@@ -3976,6 +3976,21 @@
     },
     {
       "existing_code_refs": [
+        "demos/README.md",
+        "demos/demo_video.py"
+      ],
+      "findings": [],
+      "missing_code_refs": [],
+      "missing_links": [],
+      "path": "docs/design/AGENT_VIDEO_PRODUCTION.md",
+      "privacy": "review-before-public",
+      "render": "internal",
+      "status": "proposed",
+      "title": "Agent video production",
+      "type": "Design Note"
+    },
+    {
+      "existing_code_refs": [
         "kestrel_sovereign/feature_registry.py",
         "pyproject.toml"
       ],
