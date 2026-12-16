@@ -18,8 +18,8 @@ generated: true
 Auto-generated file-tree + per-file purpose index. Always-loaded context for the kestrel-agent
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
-**Generated:** 2026-12-15
-**Scope:** 4047 tracked files (3102 `.py`, 414 `.md`, 531 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Generated:** 2026-12-16
+**Scope:** 4060 tracked files (3115 `.py`, 414 `.md`, 531 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -86,7 +86,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/_doctor_postgres_probe.py** — Bounded asyncpg worker for ``kestrel doctor``.
   - `class ProbeError`; `class ProbeConnectionError`; `class ProbeQueryError`; `def fetch_rows_in_process(dsn, sql, params)`; `def main()`
 - **kestrel_sovereign/_regular_file.py** — Bounded reads of a file that must be a regular file.
-  - `class NotARegularFileError`; `def read_regular_file(path)`
+  - `class NotARegularFileError`; `class RegularFileLengthChangedError`; `def open_regular_file(path)`; `def read_regular_file(path)`; `def read_measured_regular_file(path)`
 - **kestrel_sovereign/_subprocess_helpers.py** — Shared subprocess helpers for the host-side bash-to-Python ports (epic #1050).
   - `def is_windows()`; `def new_process_group_kwargs()`; `def run_streaming(cmd)`; `def start_background_process(cmd)`; `def stop_process(proc)`; `def wait_for_health(port)`
 - **kestrel_sovereign/a2a/__init__.py** — Kestrel's native A2A host integration.
@@ -488,6 +488,8 @@ Repo entry points and standard project files.
   - `def clear_repo_cache()`; `async def discover_accessible_repos()`; `async def github_repos(org, include_private)`; `async def github_proxy(path, request)`
 - **kestrel_sovereign/endpoints/hold.py** — Sovereign host door for durable Hold latches and their receipts.
   - `class HoldBody`; `class HoldReleaseBody`; `async def host_hold_state(request, response)`; `async def host_hold_receipts(request, response, since, until, …)`; `async def set_host_hold(request, response, body)`; `async def release_host_hold(request, response, body)`
+- **kestrel_sovereign/endpoints/host_releases.py** — Sovereign host door for delegated refund obligations (#4328).
+  - `class OperatorReasonBody`; `class ResolveObligationBody`; `class SettleObligationsBody`; `async def resolve_delegated_obligation(request, response, body)`; `async def settle_open_delegated_obligations(request, response, body)`
 - **kestrel_sovereign/endpoints/host_stop.py** — Sovereign host door for cooperative, receipt-gated Stop fan-out.
   - `class HostStopBody`; `class PeerStopCircuitResetBody`; `async def host_stop_status(request, response)`; `async def peer_stop_circuit_state(request, response)`; `async def reset_peer_stop_circuit(request, response, body)`; `async def peer_stop_circuit_events(request, response, target, limit)`; `async def stop_host(request, response, body)`; `async def host_stop_receipts(request, response, since, until, …)`
 - **kestrel_sovereign/endpoints/mcp_oauth.py** — Public web OAuth client identity and callback shell; neither grants authority.
@@ -563,7 +565,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/features/audit_anchor/hasher.py** — Deterministic hashing of audit log entries.
   - `class AuditHasher`
 - **kestrel_sovereign/features/base.py** — —
-  - `def report_flattened_outcome_unknown(error)`; `class SubagentContextBudgetExceeded`; `def is_flat_toolresult_envelope(value)`; `def orchestrator_result_cap()`; `def serialized_result_len(result)`; `def largest_fitting_result(build, lo, hi)`; `class Feature`
+  - `def report_flattened_outcome_unknown(error)`; `class SubagentContextBudgetExceeded`; `def is_flat_toolresult_envelope(value)`; `def is_isolated_proxy_feature(feature)`; `def feature_hook_name(feature)`; `def orchestrator_result_cap()`; `def serialized_result_len(result)`; `def largest_fitting_result(build, lo, hi)`; `…`
 - **kestrel_sovereign/features/bootstrap/__init__.py** — Bootstrap feature for agent wake-up, discovery commands, and file convention.
 - **kestrel_sovereign/features/bootstrap/feature.py** — Bootstrap Feature - Commands for agent wake-up and discovery management.
   - `class RenameOutcome`; `async def rename_agent_core(agent, new_name)`; `class BootstrapFeature`
@@ -805,11 +807,11 @@ Repo entry points and standard project files.
   - `def repair_json_text(text)`; `def repair_unparseable_summary(text)`; `def mask_sensitive(data)`; `def remask_summary(summary)`; `def summarize_args(args, max_length)`
 - **kestrel_sovereign/features/security/component.yaml** — (configuration)
 - **kestrel_sovereign/features/security/feature.py** — Kestrel Security Feature - Main feature class.
-  - `def default_permission_for_feature(feature_name, fallback)`; `def default_permission_for_tool(feature_name, tool_name)`; `class SecurityFeature`
+  - `def default_permission_for_feature(feature_name, fallback)`; `def default_permission_for_tool(feature_name, tool_name)`; `def permission_tool_names(feature, tools)`; `class SecurityFeature`
 - **kestrel_sovereign/features/security/hooks.py** — Kestrel Security - Security Hook Implementation.
   - `def reserved_session_id(session_id)`; `class SecurityHook`
 - **kestrel_sovereign/features/security/permissions.py** — Kestrel Security - Hierarchical Permission Storage.
-  - `def fold_query(text)`; `def fold_stored_summary(text)`; `class UnknownFeatureError`; `class PermissionLevel`; `def assert_sdk_permission_level_parity()`; `class ToolPermission`; `class FeaturePermissions`; `def compose_restrictive_permission(sovereign_level, declared_level)`; `…`
+  - `def fold_query(text)`; `def fold_stored_summary(text)`; `class RetiredPermissionGroupError`; `class UnknownFeatureError`; `class PermissionLevel`; `def assert_sdk_permission_level_parity()`; `class ToolPermission`; `class FeaturePermissions`; `…`
 - **kestrel_sovereign/features/skills/__init__.py** — Skills Feature — extract reusable procedural knowledge from work sessions.
 - **kestrel_sovereign/features/skills/feature.py** — Skills Feature — extract, store, and recall reusable procedural knowledge.
   - `class SkillsFeature`
@@ -1296,6 +1298,8 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/multi_agent/__init__.py** — Kestrel MultiAgent - registry of agents managed by a single Kestrel Host.
 - **kestrel_sovereign/multi_agent/agent_manager.py** — In-process multi-agent manager for Kestrel.
   - `def cancel_remote_work_at_shutdown_budget(cancel_remote_work, owner)`; `class HostedIsolatedRuntimeLifecyclePolicy`; `def public_exception_type_name(error)`; `class RuntimeOffboardingRetainedError`; `class RuntimeOffboardingNotPerformedError`; `class ChildTerminationReconciliationError`; `class ChildTerminationNotPerformedError`; `class PersistedSpawnParentUnavailableError`; `…`
+- **kestrel_sovereign/multi_agent/agent_release.py** — One gate for every irreversible release of a stopped agent's resources.
+  - `class AgentReleaseHeld`; `class AgentReleaseAdmitted`; `class AgentResourceReleases`; `def standalone_spawn_manager_of(agent)`; `def release_reports()`; `def not_yet_released_summary(reports)`
 - **kestrel_sovereign/multi_agent/config.py** — MultiAgent Configuration - Registry of agents managed by a Kestrel Host.
   - `def spawn_retirement_denies_startup(data_dir)`; `class HostConfig`; `class LocalAgentConfig`; `class RemoteAgentConfig`; `class MultiAgentConfig`; `def resolve_multi_agent_path(env)`; `def host_registry_path(env, base)`; `def load_host_registry(env, base)`; `…`
 - **kestrel_sovereign/multi_agent/liveness.py** — Whether a live process is serving an agent, however it was launched (#3522).
@@ -1551,12 +1555,16 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/signals/store.py** — signal_log persistence.
   - `class SignalLogStore`
 - **kestrel_sovereign/source_identity.py** — Read file bytes and verify the path still identifies their source.
-  - `def read_file_identity(path)`; `def verified_source_target(path, opened_identity)`
+  - `def read_file_identity(path)`; `def read_regular_file_identity(path)`; `def verified_source_target(path, opened_identity)`
 - **kestrel_sovereign/spawn/__init__.py** — Spawn subsystem for Kestrel agent delegation.
 - **kestrel_sovereign/spawn/authority_registry.py** — Host-owned durable authority witnesses for locally spawned agents.
   - `def standalone_spawn_manager_base_dir(storage_path)`; `def spawn_authority_host_base_dir(storage_path)`; `class SpawnAuthorityWitness`; `class PendingSpawnAuthority`; `class SpawnAuthorityRegistry`
+- **kestrel_sovereign/spawn/delegated_obligations.py** — The host's durable pointer to every unsettled delegated refund (#4328).
+  - `class DelegatedObligationStoreError`; `class DelegatedRefundHeld`; `def utc_now()`; `class DelegatedRefundObligation`; `class SettlementPassRecord`; `def pass_is_due(record, now)`; `def has_open_descendant_obligation(record, records)`; `def leaf_first(scope, records)`; `…`
 - **kestrel_sovereign/spawn/delegated_wallet.py** — DelegatedWallet: Budget delegation for spawned child agents.
-  - `class WalletProtocol`; `class DurableDebitProviderProtocol`; `class DurableDelegatedAllocationProviderProtocol`; `class DurableDelegatedChildWalletProviderProtocol`; `class DurableDelegatedChildWalletReleaseProviderProtocol`; `def has_durable_delegated_child_wallet_provisioning_contract(wallet)`; `class BudgetExceededError`; `class DelegatedSpendOutcomeUnknown`; `…`
+  - `class WalletProtocol`; `class DurableDebitProviderProtocol`; `class DurableDelegatedAllocationProviderProtocol`; `class DurableDelegatedChildWalletProviderProtocol`; `class DurableDelegatedChildWalletReleaseProviderProtocol`; `def has_durable_delegated_child_wallet_provisioning_contract(wallet)`; `class DelegatedAllocationStatus`; `class DelegatedSettlementCapability`; `…`
+- **kestrel_sovereign/spawn/durable_json.py** — Durable whole-file JSON replacement for host-side spawn records.
+  - `def write_json_atomically(path, payload)`
 - **kestrel_sovereign/spawn/lifecycle.py** — Spawned Agent Lifecycle Management.
   - `class SpawnStatus`; `class SpawnMode`; `class TerminationRefusalState`; `class SpawnResult`; `class SpawnedAgentLifecycle`
 - **kestrel_sovereign/spawn/mandate.py** — SpawnMandate: Data structure and cryptographic operations for DID delegation chains.
@@ -1812,6 +1820,8 @@ Repo entry points and standard project files.
   - `class LighthouseDownloadLimitError`; `class LighthouseDownloadTimeoutError`; `def deal_records(status)`; `async def list_all_uploads(client)`; `class UploadBody`; `def describe_upload_failure(exc)`; `class LighthouseGateway`; `class LighthouseRestClient`
 - **kestrel_sovereign/storage/retention.py** — Retention helpers for the soft-delete migration (#764).
   - `def load_trash_config()`; `def resolve_retention_days()`; `def load_forgetting_config()`; `def agent_privacy_mode(agent)`; `class TelemetryRetention`; `def load_telemetry_retention()`; `def resolve_telemetry_retention(section)`; `async def delete_rows_in_batches(db)`
+- **kestrel_sovereign/storage/retirement.py** — Whether an agent's storage has let go, asked before any irreversible release.
+  - `class StorageRetirementHandle`; `def agent_raw_storage(agent)`; `def agent_storage_retirement_handle(agent)`
 - **kestrel_sovereign/storage/saved_items_store.py** — Saved Items Store for Kestrel.
   - `class SavedItemType`; `class SourceType`; `def get_schema(schema_id)`; `def list_schemas()`; `def validate_structured_content(content, schema_id)`; `class SavedItem`; `class SavedItemsStore`
 - **kestrel_sovereign/storage/schema_router.py** — Schema-aware routing: promote extracted structure to typed storage.
@@ -2026,7 +2036,7 @@ Repo entry points and standard project files.
 - **scripts/bench_prompt_cache.py** — Benchmark prompt-cache behavior against a running llama-server.
   - `def build_stable_system_prompt()`; `async def one_turn(client, base_url, messages)`; `async def run_benchmark(base_url, turns)`; `def main()`
 - **scripts/bench_prompt_cache_providers.py** — Multi-provider prompt-cache benchmark for issue #703.
-  - `class TurnResult`; `class ProviderResult`
+  - `def resolve_anthropic_bench_model()`; `def anthropic_bench_options(model)`; `class TurnResult`; `class ProviderResult`
 - **scripts/benchmark_memory_quality.py** — Measure conversation-memory retrieval quality against a curated corpus.
   - `class QualityMetrics`; `def cosine(a, b)`; `def rank_query()`; `def summarize(query_results)`; `async def evaluate(args)`; `def build_parser()`; `def main()`
 - **scripts/build_docs_site.py** — Project the OKF docs corpus into a published documentation site.
@@ -3331,6 +3341,8 @@ Repo entry points and standard project files.
   - `def identities()`; `async def agents(db_backend, identities)`; `async def test_agent_local_status_shows_only_own_pins_and_no_node_identity(agents, identities)`; `async def test_a_cid_without_a_receipt_is_never_reported(identities)`; `async def test_daemon_failure_is_a_connection_failure_not_an_ownership_answer(identities)`; `async def test_node_view_refuses_every_non_sovereign_caller(identities, caller)`; `async def test_node_view_gives_the_sovereign_the_whole_daemon(agents, identities)`; `async def test_node_view_finds_the_adapter_on_a_multi_agent_host(identities)`; `…`
 - **tests/integration/test_isolated_feature_config_transition.py** — Real SDK config-transition exchange through the isolated host proxy.
   - `async def test_proxy_forwards_empty_config_through_real_subprocess_wrapper(monkeypatch, tmp_path)`; `async def test_hosted_idle_retirement_reaps_and_cold_starts_real_subprocess(monkeypatch, tmp_path)`; `async def test_hosted_idle_monitor_reclaims_and_reprovisions_real_managed_venv(tmp_path)`; `async def test_proxy_uses_negotiated_sdk_transition_before_replacement(monkeypatch, tmp_path, merge_existing)`; `async def test_cancelled_host_ingress_keeps_real_sdk_rpc_admitted_until_child_settles(monkeypatch, tmp_path)`; `async def test_cancelled_host_ingress_replays_original_cancellation_after_late_wire_failure(monkeypatch, tmp_path)`; `async def test_terminal_shutdown_kills_permanently_wedged_subprocess_host_ingress(monkeypatch, tmp_path)`; `async def test_shutdown_cannot_orphan_subprocess_during_unhealthy_supervisor_stop(monkeypatch, tmp_path)`; `…`
+- **tests/integration/test_isolated_feature_permissions.py** — Exercise canonical permissions against a real isolated SDK subprocess.
+  - `async def test_isolated_dispatch_and_leaf_use_visible_permission_rows(native_tool_effect_agent, tmp_path, monkeypatch)`
 - **tests/integration/test_kestrel_feature_github_create_issue.py** — Integration: create_issue via kestrel-feature-github (#1579).
   - `def stub_agent()`; `def scrub_github_tokens(monkeypatch)`; `async def test_create_issue_returns_ok_against_stub_github(stub_agent)`; `async def test_create_issue_bypasses_shell_subprocess(stub_agent)`
 - **tests/integration/test_key_management.py** — Integration Tests for API Key Management System.
@@ -3572,7 +3584,7 @@ Repo entry points and standard project files.
 - **tests/integration/test_parallel_tool_original_admission.py** — Actual tool-batch admission owns each accepted Task through native PG work.
   - `async def test_parallel_tool_admission_joins_original_children_and_closes_refusal(native_pg, monkeypatch, stage, kind, …)`; `async def test_parallel_join_keeps_actual_outer_withdrawal_and_source(native_pg, monkeypatch, stage, kind, …)`
 - **tests/integration/test_peer_feature_administration.py** — Changes approved in one agent’s chat apply to just the named local peer.
-  - `def test_approve_peer_feature_changes_from_chat(tmp_path, monkeypatch)`
+  - `def test_approve_peer_feature_changes_from_chat(tmp_path, monkeypatch)`; `async def test_peer_permission_outcome_at_admission(tmp_path, monkeypatch, case)`
 - **tests/integration/test_person_resolver_tenancy_backends.py** — Person-concept listing is tenant-scoped on both backends (#3228).
   - `async def test_bound_stores_over_one_database_never_list_each_others_people(db_backend)`; `async def test_unbound_store_lists_by_exact_prefix_not_containment(db_backend)`
 - **tests/integration/test_phoenix_runtime.py** — Exercise the optional tracing service through the real host proxy.
@@ -4341,6 +4353,8 @@ Repo entry points and standard project files.
   - `class TestConstructionDisplayNameFloor`; `class TestAgentStampsAndPropagates`; `def otel_llm_exporter(monkeypatch)`; `class TestLlmSpanCarriesRealAgentName`
 - **tests/unit/test_agent_prefix_consolidation.py** — Regression tests for the /agent → /api/agent prefix consolidation (#871).
   - `def test_canonical_api_agent_prefix_serves_agent_routes()`; `def test_deprecated_agent_prefix_still_resolves(caplog)`; `def test_deprecation_log_dedupes_per_path_and_ua()`
+- **tests/unit/test_agent_release_gate.py** — The release gate of #4328 PR-A1, on every irreversible release.
+  - `def test_every_release_is_held_while_storage_has_not_let_go(kind, pending, reason)`; `async def test_a_running_shutdown_holds_whatever_the_database_says()`; `def test_a_reopen_ends_the_quarantine_reservation_hold()`; `def test_a_new_lifespan_keys_only_on_live_facts()`; `def test_condition_7_the_in_flight_marker_refuses_a_new_lifespan_while_set()`; `def test_condition_7_a_manager_with_a_release_in_flight_refuses_a_new_lifespan(tmp_path)`; `def test_retaining_a_handle_drops_the_handles_that_have_let_go()`; `def test_no_irreversible_release_skips_the_gate()`; `…`
 - **tests/unit/test_agent_runtime_endpoint_contracts.py** — Focused contract tests for agent runtime/status endpoints.
   - `def test_context_status_reports_whole_window_utilization_and_warning_band()`; `def test_context_status_full_query_param_runs_rag()`; `def test_context_status_uses_context_manager_dry_plan_and_preserves_unknowns()`; `def test_context_status_real_empty_plan_has_no_silent_prune_warning()`; `def test_context_status_full_path_wires_read_only_memory_retriever()`; `def test_context_status_full_path_uses_last_user_turn_as_rag_query()`; `def test_context_status_full_path_labels_rag_when_no_user_turn_available()`; `def test_context_status_surfaces_route_cap_when_binding(monkeypatch)`; `…`
 - **tests/unit/test_agent_service_keys_key_hash_migration.py** — Regression: agent_service_keys schema drift on legacy databases.
@@ -4861,6 +4875,10 @@ Repo entry points and standard project files.
   - `class ListedNames`; `def test_deidentified_preset_dimensions_stay_distinct_from_anonymous()`; `def test_safe_harbor_identifier_list_has_all_eighteen_categories()`; `def test_pii_redaction_is_not_deidentification()`; `def test_every_category_can_be_removed_by_schema(category)`; `def test_generalizations_follow_safe_harbor()`; `def test_dates_ninety_years_old_are_aggregated_in_every_date_role()`; `def test_evidence_counts_each_birth_year_once()`; `…`
 - **tests/unit/test_deidentified_storage_gate.py** — The evidence-gated de-identified save on PrivacyEnforcingStorage (#1761).
   - `async def sqlite_storage(tmp_path)`; `async def test_generic_writes_stay_refused_in_deidentified_mode()`; `async def test_deidentified_save_persists_records_with_their_evidence(sqlite_storage)`; `async def test_downloaded_records_carry_a_verifiable_evidence_artifact(tmp_path)`; `async def test_saved_documents_leak_no_source_value_and_are_encrypted(tmp_path, monkeypatch)`; `async def test_records_are_never_stored_without_their_evidence(sqlite_storage, monkeypatch)`; `async def test_save_takes_its_assurance_from_the_verified_bytes(evidence_type, message)`; `async def test_save_requires_a_pipeline_result(not_a_result)`; `…`
+- **tests/unit/test_delegated_settlement.py** — Delegated refunds settle only through the creditor wallet's declared guarantee.
+  - `def test_the_declared_capability_names_the_exact_status_shape()`; `def test_a_wallet_that_cannot_settle_is_refused_by_name(wallet, storage, depth, reason)`; `def test_a_declared_status_read_without_the_exact_shape_is_refused_by_name(capability)`; `async def test_a_status_shape_that_is_not_a_tuple_is_held_at_settlement(capability)`; `def test_a_declaration_that_is_not_a_capability_is_refused_by_name()`; `def test_a_capability_lent_by_a_proxy_is_not_a_declaration()`; `def test_a_declaring_wallet_passes_and_one_covering_fencing_may_grant_spawn_rights()`; `def test_the_gate_reads_the_backend_beneath_a_real_privacy_wrapper(tmp_path)`; `…`
+- **tests/unit/test_delegated_settlement_ordering.py** — The core ordering rule for delegated settlement (#4328 PR-A, ct-4328-3 Part C).
+  - `def test_a_missing_or_invalid_not_found_declaration_is_refused_by_name(not_found, reason)`; `def test_a_declared_not_found_class_is_accepted_whatever_its_name()`; `def test_a_declared_zero_close_the_wallet_does_not_have_is_refused_by_name()`; `async def test_a_spawn_needs_the_reserve_and_settlement_needs_only_the_release()`; `async def test_a_spawn_on_an_incomplete_declaration_is_refused_before_any_allocation(tmp_path)`; `class DelegatedAllocationNotFound`; `def test_a_status_read_error_is_classified_by_declared_type_and_base_code(error, route)`; `def test_the_declared_not_found_class_is_tested_before_f(tmp_path)`; `…`
 - **tests/unit/test_delegated_wallet.py** — Tests for DelegatedWallet budget delegation and ceiling enforcement.
   - `class Currency`; `class WalletAgent`; `class TestBudgetAllocation`; `async def test_applied_then_cancelled_child_debit_reconciles_before_refund()`; `async def test_ambiguous_child_debit_refuses_refund_after_transport_error()`; `async def test_ceiling_enforcement_blocks_overspend()`; `async def test_ceiling_enforcement_zero_budget()`; `async def test_spend_rejects_non_positive()`; `…`
 - **tests/unit/test_delivery_feature.py** — Unit tests for the DeliveryFeature, DeliveryQueue, and data models.
@@ -4889,6 +4907,8 @@ Repo entry points and standard project files.
   - `def test_build_target_dataclass_fields()`; `def test_build_result_dataclass_defaults()`; `def test_build_error_carries_image_ref_and_command()`; `def test_default_targets_match_bash_script()`; `def test_resolve_github_token_env_wins(monkeypatch)`; `def test_resolve_github_token_falls_back_to_gh(monkeypatch)`; `def test_resolve_github_token_returns_none_when_neither_source(monkeypatch)`; `def test_resolve_github_token_returns_none_when_gh_missing(monkeypatch)`; `…`
 - **tests/unit/test_deploy_cloudrun.py** — Unit tests for Cloud Run deployment provider.
   - `def test_pinned_secret_files_are_created_and_reconciled(deployment_profile)`; `def test_secret_file_cannot_overlap_implicit_cloud_sql_mount(deployment_profile)`; `def manual_secret_file(deployment_profile)`; `def test_declared_manual_secret_file_is_adopted_and_then_managed(manual_secret_file)`; `def test_manual_secret_file_adoption_refuses_drift_atomically(manual_secret_file, drift)`; `def test_seeded_demo_deployment_refuses_multiple_serving_targets(deployment_profile, max_instances, percentages, manual_count, …)`; `def mock_services_client()`; `def mock_logging_client()`; `…`
+- **tests/unit/test_deploy_cloudrun_golden.py** — Golden tests: what the Cloud Run deploy provider returns and raises today.
+  - `def isolate_credential_discovery(monkeypatch, tmp_path)`; `def services_client_class()`; `def services(services_client_class)`; `def logging_client_class()`; `def cloud_logging(logging_client_class)`; `def run_sdk_not_importable(monkeypatch, services_client_class)`; `def logging_sdk_not_importable(monkeypatch, logging_client_class)`; `def provider()`; `…`
 - **tests/unit/test_deploy_config_reconciliation.py** — Drift guard for the live ``deploy_config.toml``.
   - `def live_config()`; `def test_live_config_loads_into_manager(live_config)`; `def test_dev_profile_has_bash_parity_secrets(live_config)`; `def test_dev_profile_has_bash_parity_env_vars(live_config)`; `def test_dev_profile_uses_multi_agent_image(live_config)`; `async def test_azure_mount_rejection_is_scoped_to_its_deploy(live_config, field, reference)`; `def test_dev_publication_selects_the_pinned_demo_registration(live_config)`; `def test_prod_profile_has_bash_parity_secrets(live_config)`; `…`
 - **tests/unit/test_deploy_feature.py** — Unit tests for Deploy Feature.
@@ -5373,6 +5393,8 @@ Repo entry points and standard project files.
   - `def test_instantiate_host_features_uses_provided_classes(tmp_path)`; `def test_manifest_can_disable_host_feature(tmp_path)`; `def test_manifest_enables_host_scoped_entry(tmp_path)`; `def test_manifest_ignores_non_host_scoped_entries(tmp_path)`; `def test_absent_manifest_enables_everything_discovered(tmp_path)`; `def test_manifest_default_disables_a_feature_it_never_names(tmp_path)`; `def test_an_explicit_entry_beats_the_manifest_default(tmp_path)`; `def test_a_class_name_entry_also_beats_the_manifest_default(tmp_path)`; `…`
 - **tests/unit/test_host_key_storage.py** — Unit tests for HostKeyStorage.
   - `async def db(tmp_path)`; `class TestHostKeyStorageRoundTrip`; `class TestHostKeyStorageQueries`; `class TestHostKeyStorageDelete`; `class TestHostAgentIsolation`
+- **tests/unit/test_host_release_routes.py** — The sovereign host door for delegated refund obligations (#4328).
+  - `async def test_every_route_is_sovereign_only(tmp_path, path, body)`; `async def test_every_route_refuses_without_a_fleet_manager(path, body)`; `async def test_an_operator_resolves_the_record_a_held_refund_left_after_a_restart(tmp_path)`; `async def test_a_malformed_obligation_record_reads_as_an_unreadable_store(tmp_path, malformation)`; `async def test_an_operator_retries_an_open_obligation_once_after_a_crash(tmp_path, monkeypatch)`; `def test_the_server_mounts_the_operator_routes()`
 - **tests/unit/test_host_service_discovery_identity.py** — Opaque discovery comparison never substitutes for a fresh original lease.
   - `async def test_same_epoch_fresh_identity_matches_but_closed_checker_stays_closed()`; `async def test_same_service_and_registration_reregister_has_new_discovery_identity()`; `async def test_shared_set_seal_and_same_implementation_do_not_conflate_service_registrations()`; `async def test_binding_resolver_aba_changes_metadata_without_reviving_old_lease(tmp_path)`; `async def test_active_operation_cannot_survive_original_binding_aba(tmp_path)`; `async def test_publication_identity_and_generation_each_change_discovery_identity(tmp_path, change)`; `async def test_publication_state_aba_with_new_generation_cannot_reuse_identity(tmp_path)`; `async def test_another_binding_to_same_agent_registry_cannot_reuse_identity(tmp_path)`; `…`
 - **tests/unit/test_host_service_operations.py** — Original registration identity, agent binding and cold publication fences.
@@ -5672,7 +5694,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_model_preference_solvency.py** — —
   - `async def test_check_solvency_skips_when_wallet_feature_disabled(caplog)`
 - **tests/unit/test_model_script_defaults.py** — Contracts for model-selecting operational scripts.
-  - `def test_character_verification_script_uses_resolved_anthropic_default()`; `def test_character_verification_script_allows_explicit_override()`
+  - `def test_character_verification_script_uses_resolved_anthropic_default()`; `def test_character_verification_script_allows_explicit_override()`; `def test_anthropic_cache_benchmark_defaults_to_sonnet_55(monkeypatch)`; `def test_anthropic_cache_benchmark_preserves_override(monkeypatch)`; `def test_anthropic_cache_benchmark_rejects_blank_override(monkeypatch, override)`; `def test_cache_benchmark_reports_request_errors_as_failures(status, expected)`; `async def test_cache_benchmark_skips_cloud_providers_without_keys(monkeypatch)`
 - **tests/unit/test_model_selection_contracts.py** — Contracts for shared config-driven model selection helpers.
   - `def test_resolve_concrete_model_route_scoped_never_uses_vendor_cache()`; `def test_resolve_concrete_model_non_route_scoped_still_resolves_default()`; `def test_resolve_provider_default_prefers_explicit_model()`; `def test_resolve_provider_default_uses_selection_hints_against_cached_models()`; `def test_resolve_provider_default_prefers_newest_matching_model_from_discovery()`; `def test_resolve_provider_default_uses_vendor_catalog_for_subscription_route()`; `def test_rank_cached_candidates_handles_unix_epoch_created_at()`; `def test_rank_cached_candidates_also_handles_iso_created_at()`; `…`
 - **tests/unit/test_model_set_openrouter.py** — Unit tests for model-set command with OpenRouter models.
@@ -5863,6 +5885,8 @@ Repo entry points and standard project files.
   - `async def db(tmp_path)`; `class TestSDKUserBYOK`; `class TestFoundationResolverUserBYOK`
 - **tests/unit/test_payer_resolver_user_master.py** — Unit tests for USER_MASTER_PROVISIONED (#1646).
   - `async def db(tmp_path)`; `class TestUserMasterKeyStorage`; `class TestMintUnderUserMaster`
+- **tests/unit/test_peer_permission_batch.py** — Real permission-store transactions for one reviewed set of named tools.
+  - `async def store(tmp_path)`; `async def levels(store)`; `async def test_one_approved_batch_survives_reopen_and_preserves_other_rows(store)`; `async def test_revalidate_approved_policy_under_the_write_lock(store, case)`; `async def test_only_explicit_registered_edits(store, changes)`; `async def test_transaction_rolls_back_all_edits_and_audit(store, failure)`; `async def test_no_approver_no_edit_and_complete_audit(store)`; `async def test_static_registration_would_reverse_the_proposal(store, tool, level)`; `…`
 - **tests/unit/test_peer_stop_circuit.py** — Fleet circuit breaker for repeated peer Stop (#3170).
   - `async def test_threshold_opens_refuses_and_is_receipted(db_backend, caplog)`; `async def test_count_survives_a_restart(db_backend)`; `async def test_window_boundary_closes_the_circuit_automatically(db_backend)`; `async def test_a_status_read_receipts_recovery_nobody_observed(db_backend)`; `async def test_only_stops_that_stopped_work_count(db_backend)`; `async def test_a_retry_of_one_operation_is_counted_once(db_backend)`; `async def test_a_retry_from_before_a_reset_faces_the_reopened_circuit(db_backend)`; `async def test_a_retry_from_an_expired_window_is_counted_again(db_backend)`; `…`
 - **tests/unit/test_peer_stop_signals.py** — Peer Stop rides the authenticated signal rails (#3169).
@@ -5874,7 +5898,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_permission_seam_contracts.py** — Permission seam contracts across command, A2A, and tool execution paths.
   - `def compute_approval_boundary()`; `async def test_a2a_skill_uses_feature_class_name_for_permission_hooks(permission_manager)`; `async def test_command_routing_uses_same_permission_identity_as_a2a_skill(permission_manager)`; `async def test_stale_approval_rejected_before_executor(compute_approval_boundary)`; `async def test_replayed_approval_rejected_before_executor(compute_approval_boundary)`; `async def test_forged_empty_feature_scope_cannot_bypass_privileged_allow(tmp_path)`; `async def permission_manager(native_a2a_backend_factory)`
 - **tests/unit/test_permission_store_dual_casing.py** — ``PermissionStore.get_permission`` resolves rows under both PascalCase and snake_case forms, picking the more permissive of any duplicates.
-  - `def test_snake_case_matches_feature_tool_name()`; `def test_resolve_levels_picks_allow_over_ask()`; `def test_resolve_levels_deny_wins()`; `def test_resolve_levels_always_ask_wins_over_allow()`; `async def test_get_permission_finds_pascalcase_when_queried_pascal(tmp_path)`; `async def test_get_permission_finds_pascalcase_when_queried_snake(tmp_path)`; `async def test_get_permission_finds_snakecase_when_queried_pascal(tmp_path)`; `async def test_get_permission_picks_more_permissive_of_two_rows(tmp_path)`; `…`
+  - `def test_snake_case_matches_feature_tool_name()`; `def test_resolve_levels_picks_allow_over_ask()`; `def test_resolve_levels_deny_wins()`; `def test_resolve_levels_always_ask_wins_over_allow()`; `async def test_get_permission_finds_pascalcase_when_queried_pascal(tmp_path)`; `async def test_isolated_permission_reconciliation_preserves_restrictions_and_source(tmp_path)`; `async def test_relaxing_a_legacy_alias_does_not_replay_other_alias_restrictions(tmp_path)`; `async def test_isolated_permission_reconciliation_refuses_ambiguous_grant(tmp_path)`; `…`
 - **tests/unit/test_person_resolution_through_the_linker.py** — Person resolution reaches its fuzzy and pending passes on the production path (#3259).
   - `async def pipeline(tmp_path)`; `async def test_a_first_name_shared_by_two_people_is_pending_through_the_pipeline(pipeline)`; `async def test_one_other_person_with_the_first_name_is_a_fuzzy_match(pipeline)`; `async def test_a_mention_never_resolves_to_itself(pipeline)`; `async def test_linker_names(pipeline, text, people)`; `async def test_a_classified_word_next_to_a_name_is_not_part_of_it(pipeline)`; `async def test_candidates_are_people_never_a_month(pipeline)`; `async def test_a_confirmed_match_converges(pipeline)`; `…`
 - **tests/unit/test_person_resolver_privacy_surface.py** — Person resolution reads through the privacy-governed graph facade (#3228).
@@ -6150,7 +6174,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_secret_exclusion_parity.py** — A secret must be excluded from every channel that ships the tree.
   - `def channel_repos(tmp_path_factory)`; `def test_every_channel_excludes_every_secret(channel, path, channel_repos)`; `def test_no_channel_excludes_source_it_must_ship(channel, path, channel_repos)`; `def test_dockerignore_secret_rules_match_at_any_depth(path, channel_repos)`
 - **tests/unit/test_security_endpoint_contracts.py** — Focused contract tests for security endpoints.
-  - `def test_security_tree_pending_and_audit_endpoints_serialize_expected_shapes()`; `def test_security_permission_mutation_endpoints_validate_levels_and_scope()`; `def test_security_approval_and_cancellation_endpoints_preserve_queue_contracts()`; `def test_security_approve_serializes_awaiter_gone_flag()`; `def test_security_global_auto_mode_endpoints_support_scopes()`; `def test_security_global_auto_mode_rejects_invalid_scope()`; `def test_security_endpoints_return_503_when_feature_is_unavailable()`
+  - `def test_security_tree_pending_and_audit_endpoints_serialize_expected_shapes()`; `def test_retired_proxy_permissions_are_read_only_over_http(tmp_path)`; `def test_security_permission_mutation_endpoints_validate_levels_and_scope()`; `def test_security_approval_and_cancellation_endpoints_preserve_queue_contracts()`; `def test_security_approve_serializes_awaiter_gone_flag()`; `def test_security_global_auto_mode_endpoints_support_scopes()`; `def test_security_global_auto_mode_rejects_invalid_scope()`; `def test_security_endpoints_return_503_when_feature_is_unavailable()`
 - **tests/unit/test_security_feature.py** — Unit Tests for Kestrel Security Feature.
   - `def track_store(store)`; `class TestPermissionStore`; `class TestApprovalQueue`; `class TestSecurityHook`; `class TestSecurityIntegration`; `class TestApprovalQueueScopePersistence`; `class TestSecurityFeature`; `class TestSetPermissionUnknownTarget`; `…`
 - **tests/unit/test_security_feature_lookup.py** — Regression test for the security-feature-lookup bug.
@@ -6314,7 +6338,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_soul_revision.py** — A durable, audited SOUL revision path, and honest reporting of file-only edits (#3779).
   - `def data_key(monkeypatch)`; `def agent_dir(tmp_path)`; `async def test_revision_survives_a_restart_and_records_who_and_why(tmp_path, agent_dir)`; `async def test_revision_of_an_unchanged_file_writes_no_version(tmp_path, agent_dir)`; `async def test_revision_refuses_a_non_sovereign_caller(tmp_path, agent_dir, caller)`; `async def test_revision_requires_a_reason(tmp_path, agent_dir)`; `async def test_revision_reports_a_failed_promotion_instead_of_succeeding(tmp_path, agent_dir, monkeypatch)`; `async def test_revision_is_refused_in_a_volatile_privacy_mode(tmp_path, agent_dir, mode)`; `…`
 - **tests/unit/test_source_identity.py** — File provenance follows the bytes read through a descriptor.
-  - `def test_retargeted_symlink_cannot_claim_bytes_from_prior_target(tmp_path)`; `def test_unchanged_alias_reports_its_read_target(tmp_path)`; `def test_retarget_during_source_verification_is_refused(tmp_path, monkeypatch)`
+  - `def test_retargeted_symlink_cannot_claim_bytes_from_prior_target(tmp_path)`; `def test_unchanged_alias_reports_its_read_target(tmp_path)`; `def test_retarget_during_source_verification_is_refused(tmp_path, monkeypatch)`; `def test_regular_file_identity_refuses_a_length_change_while_reading(tmp_path, monkeypatch, delta, relation)`; `def test_regular_file_identity_reads_the_descriptor_it_checked(tmp_path)`; `def test_regular_file_identity_refuses_a_fifo_without_waiting_for_a_writer(tmp_path)`; `def test_ordinary_reader_keeps_bytes_when_descriptor_metadata_fails(tmp_path, monkeypatch)`
 - **tests/unit/test_sovereign_override_pins.py** — Tests for sovereign override of memory pins.
   - `class FakeDB`; `async def test_sovereign_delete_cleans_up_pins()`; `async def test_sovereign_override_all_pins()`; `async def test_sovereign_override_specific_pins()`; `async def test_sovereign_override_clears_decay_protected_flag()`; `async def test_pins_cannot_resist_sovereign_deletion()`; `async def test_sovereign_override_with_custom_reason()`; `async def test_sovereign_override_all_preserves_released_pins()`
 - **tests/unit/test_sovereign_persistence.py** — Tests for sovereign-first persistence architecture.
@@ -6954,6 +6978,8 @@ Repo entry points and standard project files.
   - `async def settle_occurrences(runner)`; `async def tick_and_settle(runner)`; `async def dispatch_scheduled_tool(feature, task_name, arguments)`
 - **tests/utils/semantic_mutation_faults.py** — Fault the original semantic revision boundary after real predecessor writes.
   - `def immutable_revision_conflict(monkeypatch, store)`
+- **tests/utils/settlement_wallet.py** — Fake wallets for the declared delegated settlement contract (#4328).
+  - `class FakeCurrency`; `class FakeAllocationNotFound`; `class FakeCurrencyMismatch`; `class FakeLedgerInconsistent`; `class FakeRequiresFencing`; `class PlainWallet`; `class UndeclaredDurableWallet`; `class SettlementWallet`; `…`
 - **tests/utils/test_result_analyzer.py** — Test Result Analyzer for Agent Reflection.
   - `class InsightType`; `class TestInsight`; `class TestPattern`; `class TestResultAnalyzer`
 - **tests/utils/tls.py** — Shared real TLS certificate and isolated HTTP server fixtures.
