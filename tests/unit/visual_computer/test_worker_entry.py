@@ -258,7 +258,7 @@ def canonical_private_worker_programs():
         # Normal installed tests MUST use the actual packaged programs.
         directory = Path(str(files("kestrel_sovereign.visual_computer").joinpath("_worker_programs"))).resolve(strict=True)
         assert directory.parent == Path(worker_entry.__file__).resolve().parent
-    names = ("controller", "wire", "sandbox_checks", "worker", "two_domain_worker", "broker_worker")
+    names = ("controller", "wire", "sandbox_checks", "workspace", "worker", "two_domain_worker", "broker_worker")
     previous = {name: sys.modules.get(name) for name in names}
     loaded = {}
     try:

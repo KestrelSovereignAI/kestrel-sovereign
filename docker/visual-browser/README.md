@@ -329,3 +329,35 @@ origin derives from its unique Docker ownership label and cannot be configured
 through normal settings. Production code has no TLS bypass, custom trust or
 certificate option. This measures owned HTTPS behavior, not public HTTPS
 interoperability.
+
+## Assembling and sealing the EC2 appliance
+
+Start with a verified Amazon Linux 2023 ARM64 UEFI disk in an isolated build
+VM. Install the signed ARM64 Amazon SSM Agent package from offline media.
+Build both worker images from the same Core wheel in the target requirements
+lock. Assemble a read-only payload with the approved Docker 29.8.2 ARM64
+static bundle named `docker-29.8.2.tgz`, both images exported as
+`worker-images.tar`, the original Core wheel, and `image-facts.json`.
+The image receipt contains a `browser` and a `broker` object. Each records
+its actual `oci_index_digest` and `loaded_arm64_config_digest` from the
+exported images.
+
+Generate `SHA256SUMS` for these four inputs and record the digest of that
+manifest outside the payload with the base disk, source commit and Core wheel
+identities. Run `install-ec2-appliance /path/to/payload <manifest-sha256>`
+as root in the build VM. It verifies the payload, pins the local Docker daemon,
+verifies the exact Core package bytes in each loaded ARM64 image, and installs
+the enrollment units and entry point. The enrollment controller runs the
+approved broker image's installed Core package. The installer selects the EC2
+datasource and enables SSM Agent for the next boot. The appliance starts the
+enrollment listener after cloud configuration writes the launch signer.
+The SSM agent can run only while that listener is active.
+
+Remove build-only credentials and media, clear cloud-init's build metadata
+and reset the machine ID before sealing the disk. Record the resulting
+disk's SHA-256 and bind that digest to the reviewed snapshot and AMI.
+
+On EC2, cloud-init retrieves Core's launch user data through IMDSv2, writes
+the per-launch public signer, and starts the loopback enrollment socket. The
+image starts the SSM agent after the enrollment socket. Cold-boot the sealed disk against
+token-required EC2 metadata to verify the exact startup path before upload.

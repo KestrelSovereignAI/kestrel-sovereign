@@ -1,0 +1,10 @@
+[Unit]
+Description=Kestrel offline worker image store
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/dockerd --host unix:///run/docker.sock --bridge none --iptables=false --ip6tables=false --ip-forward=false --storage-driver=vfs
+
+[Install]
+WantedBy=multi-user.target

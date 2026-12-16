@@ -72,3 +72,10 @@ def test_worker_image_asserts_the_pinned_sdk(dockerfile):
         (root / "docker/visual-browser" / dockerfile).read_text(),
     )
     assert asserted == [pinned], (dockerfile, asserted, pinned)
+
+
+def test_ec2_enrollment_controller_uses_isolated_python():
+    root = Path(__file__).parents[3]
+    launcher = (root / "docker/visual-browser/ec2-guest-bootstrap").read_text()
+    assert ('--entrypoint python "$controller_image" -IBu -m '
+            'kestrel_sovereign.visual_computer.aws_guest_entry') in launcher

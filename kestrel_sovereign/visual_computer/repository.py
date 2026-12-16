@@ -32,6 +32,8 @@ from kestrel_sovereign.security.envelope_keys import resolve_envelope_key
 from kestrel_sovereign.storage.initialization_errors import repository_initialization_errors
 from .step import PlanningRecord, StepIntent
 from .runpod_quote_storage import _RunpodEnvironmentEnvelope
+from .aws_ec2_state import AwsEc2FleetState
+from .aws_ssm_custody import AwsSsmLeaseState
 
 
 class CustodyIntegrityError(ResourceError):
@@ -94,6 +96,8 @@ class CustodyRecord(BaseModel):
     human_control_epoch: int | None = None
     acquisition: _AcquisitionEnvelope | None = Field(default=None, exclude=True, repr=False)
     remote_environment: _RunpodEnvironmentEnvelope | None = Field(default=None, exclude=True, repr=False)
+    aws_ssm: AwsSsmLeaseState | None = Field(default=None, exclude=True, repr=False)
+    aws_ec2: AwsEc2FleetState | None = Field(default=None, exclude=True, repr=False)
     phase: Literal["retired", "admitted", "quoted", "acquiring", "leased", "opening", "active", "fenced", "unknown", "releasing", "released"] = "admitted"
 
 
@@ -268,6 +272,10 @@ class VisualCustodyRepository:
             payload["acquisition"] = value.acquisition.private_value()
         if isinstance(value, CustodyRecord) and value.remote_environment is not None:
             payload["remote_environment"] = value.remote_environment.private_value()
+        if isinstance(value, CustodyRecord) and value.aws_ssm is not None:
+            payload["aws_ssm"] = value.aws_ssm.model_dump(mode="json")
+        if isinstance(value, CustodyRecord) and value.aws_ec2 is not None:
+            payload["aws_ec2"] = value.aws_ec2.model_dump(mode="json")
         return AEADCipher(self._key).encrypt(json.dumps(payload).encode(), aad=f"{owner}:{identity}".encode())
 
     def _open(self, owner, identity, payload, model, *, key=None):
@@ -290,6 +298,10 @@ class VisualCustodyRepository:
                 self._validate_acquisition_record(record)
             if model is CustodyRecord:
                 self._validate_remote_record(record)
+                if record.aws_ssm is not None:
+                    record.aws_ssm.require_lease(record)
+                if record.aws_ec2 is not None:
+                    record.aws_ec2.require_record(record)
             return record
         except (DecryptionError, ValueError, TypeError, KeyError, ResourceConflict):
             raise CustodyIntegrityError("visual custody verification failed") from None
@@ -417,6 +429,20 @@ class VisualCustodyRepository:
             return current
 
     async def save(self, scope, record, guard=None):
+        return await self._save(scope, record, guard)
+
+    async def advance_aws_ssm(self, scope, record, next_state, *, guard):
+        if type(next_state) is not AwsSsmLeaseState or guard is None:
+            raise ResourceConflict("original guarded SSM lease transition required")
+        return await self._save(scope, record, guard, aws_ssm=AwsSsmLeaseState.model_validate(next_state))
+
+    async def advance_aws_ec2(self, scope, record, next_state, *, guard, lease=None, phase=None):
+        if type(next_state) is not AwsEc2FleetState or guard is None:
+            raise ResourceConflict("original guarded EC2 Fleet transition required")
+        return await self._save(scope, record, guard, aws_ec2=AwsEc2FleetState.model_validate(next_state),
+                                ec2_lease=lease, ec2_phase=phase)
+
+    async def _save(self, scope, record, guard, *, aws_ssm=None, aws_ec2=None, ec2_lease=None, ec2_phase=None):
         async with self._transaction(guard):
             owner = self._owner(scope)
             await self._lock_owner(owner)
@@ -430,6 +456,26 @@ class VisualCustodyRepository:
                 raise ResourceConflict("original acquisition requires its native checkpoint CAS")
             if previous.remote_environment != record.remote_environment:
                 raise ResourceConflict("original remote environment requires its current native quote CAS")
+            if previous.aws_ssm != record.aws_ssm:
+                raise ResourceConflict("original SSM lease requires its own custody transition")
+            if previous.aws_ec2 != record.aws_ec2:
+                raise ResourceConflict("original EC2 Fleet requires its own custody transition")
+            if aws_ec2 is not None:
+                if previous != record or previous.phase not in {"quoted", "acquiring", "releasing"}:
+                    raise ResourceConflict("original Core lease changed before the EC2 transition")
+                aws_ec2.require_successor(previous.aws_ec2, releasing=previous.phase == "releasing")
+                expected_phase = ("acquiring" if aws_ec2.stage == "template_pending" else
+                                  "leased" if aws_ec2.stage == "worker_ready" else None)
+                if (ec2_phase != expected_phase or
+                        (previous.phase == "quoted") != (ec2_phase == "acquiring")):
+                    raise ResourceConflict("original EC2 transition and lease phase differ")
+            if aws_ssm is not None:
+                if (previous.phase not in {"leased", "opening", "releasing"}
+                        or previous != record):
+                    raise ResourceConflict("original Core lease changed before the SSM transition")
+                aws_ssm.require_lease(previous)
+                aws_ssm.require_successor(previous.aws_ssm, releasing=previous.phase == "releasing",
+                    fleet_retired=previous.aws_ec2 is not None and previous.aws_ec2.stage == "retired")
             if previous.remote_environment is not None and previous.quote != record.quote:
                 raise ResourceConflict('Original remote quote cannot be repriced')
             self._validate_acquisition_record(record)
@@ -447,6 +493,8 @@ class VisualCustodyRepository:
             released = record.phase == "released" and record.lease is not None and record.lease.state == "released"
             if record.phase == "released" and not released:
                 raise ResourceConflict("release requires verified physical lease retirement")
+            if released and previous.aws_ssm is not None and not previous.aws_ssm.retired:
+                raise ResourceConflict("release requires original SSM and EC2 retirement receipts")
             if previous.phase == "released" and record != previous:
                 raise ResourceConflict("released visual custody is immutable")
             if released:
@@ -455,12 +503,26 @@ class VisualCustodyRepository:
                 record.connection = record.frame = record.pending_control = None
                 record.last_control = record.control_receipt = None
             updated = record.model_copy(update={"revision": record.revision + 1})
+            if aws_ssm is not None:
+                updated.aws_ssm = aws_ssm
+            if aws_ec2 is not None:
+                updated.aws_ec2 = aws_ec2
+                if ec2_lease is not None:
+                    updated.lease = ec2_lease
+                if ec2_phase is not None:
+                    updated.phase = ec2_phase
+            if updated.aws_ec2 is not None:
+                updated.aws_ec2.require_record(updated)
             count = await self.db.execute("UPDATE visual_computer_requests SET payload = ?, revision = revision + 1, released = ? WHERE owner = ? AND request_id = ? AND revision = ?", (self._seal(owner, record.request.request_id, updated), int(released), owner, record.request.request_id, record.revision))
             if count != 1:
                 raise ResourceConflict("visual custody changed concurrently; reconcile")
             if released:
                 await self.db.execute("DELETE FROM visual_computer_actions WHERE owner = ? AND session_key = ? AND pending = 0", (owner, self._address("session", record.session_id)))
         record.revision += 1
+        if aws_ssm is not None:
+            record.aws_ssm = aws_ssm
+        if aws_ec2 is not None:
+            record.aws_ec2, record.lease, record.phase = updated.aws_ec2, updated.lease, updated.phase
 
     @staticmethod
     def _unacquired(record):

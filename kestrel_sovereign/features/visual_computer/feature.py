@@ -86,6 +86,8 @@ class VisualComputerFeature(Feature):
         if not providers or not drivers:
             raise ValueError("visual provider and driver factories must be explicitly configured")
         for name, settings in providers.items():
+            if name == "aws-ec2-browser":
+                settings["signing_key"] = hmac.new(key, b"kestrel-aws-visual-provider-v1", hashlib.sha256).digest()
             if name == "local-two-domain-worker":
                 settings["credential_key"] = hmac.new(key, b"kestrel-two-domain-worker-v1", hashlib.sha256).digest()
             if name == "local-docker-browser":
@@ -96,6 +98,10 @@ class VisualComputerFeature(Feature):
             max_hourly_cost_usd=Decimal(str(self._cfg.get("max_hourly_cost_usd", "0"))),
             max_total_cost_usd=Decimal(str(self._cfg.get("max_total_cost_usd", "0"))),
             operation_seconds=self._cfg.get("operation_seconds", 30))
+        if "aws-ec2-browser" in providers:
+            from kestrel_sovereign.visual_computer.aws_provider import MIN_AWS_OPERATION_SECONDS
+            if min(policy.operation_seconds, policy.max_lifetime_seconds) < MIN_AWS_OPERATION_SECONDS:
+                raise ValueError("the AWS visual provider requires a four-minute Core operation window")
         authority = HostCapabilityAuthority(capability="visual-computer", label="visual computer",
             non_disclosing_actions=frozenset({VisualAction.STOP.value, VisualAction.RELEASE.value, VisualAction.HUMAN_REVOKE.value}),
             priority_actions=frozenset({VisualAction.STOP.value, VisualAction.RELEASE.value, VisualAction.HUMAN_REVOKE.value}),

@@ -1,0 +1,14 @@
+[Unit]
+Description=Kestrel EC2 private enrollment socket
+DefaultDependencies=no
+Requires=sysinit.target
+Wants=cloud-config.service
+After=sysinit.target cloud-config.service
+Conflicts=shutdown.target
+Before=shutdown.target
+ConditionPathExists=/run/kestrel-ec2/enrollment-signer.pub
+
+[Socket]
+ListenStream=127.0.0.1:41403
+Accept=yes
+MaxConnections=1

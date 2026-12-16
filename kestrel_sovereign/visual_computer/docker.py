@@ -538,7 +538,24 @@ class DockerComputerDriver:
         return DockerHumanControl(self)
 
     def workspace_transfer(self):
-        return DockerWorkspaceTransfer(self)
+        from .workspace_client import WorkspaceTransferClient
+        return WorkspaceTransferClient(self._workspace_exchange)
+
+    async def _workspace_exchange(self, session, operation, arguments):
+        cleanup = operation in {"release_export", "abort_import"}
+
+        async def dispatch(current=None):
+            return await self._rpc(session.session_id, "workspace", {
+                "session": session.model_dump(mode="json"), "operation": operation, "arguments": arguments},
+                cleanup=cleanup, current=current)
+
+        if cleanup or self.workspace_guard is None:
+            # Cleanup retains original accepted IDs and grants no file bytes.
+            # Bare SDK callers retain authorization responsibility.
+            return await dispatch()
+        from .workspace_client import workspace_transfer_id
+        return await self._guarded_call(session, workspace_transfer_id(arguments),
+                                        self.workspace_guard, dispatch, workspace=True)
 
     async def _bound(self, connection, *, cleanup=False):
         try:
@@ -791,79 +808,6 @@ class DockerComputerDriver:
                 "session": session.model_dump(mode="json"), "action_id": entry[0]}, priority=True)
         return _record(ComputerSession, await self._rpc(session.session_id, "control", {
             "session": session.model_dump(mode="json"), "request": request.model_dump(mode="json")}, priority=True))
-
-
-class DockerWorkspaceTransfer:
-    """Negotiated bounded extension; the host ArtifactService remains the broker."""
-
-    def __init__(self, driver):
-        self.driver = driver
-
-    async def _call(self, session, operation, arguments):
-        cleanup = operation in {"release_export", "abort_import"}
-        async def dispatch(current=None):
-            return await self.driver._rpc(session.session_id, "workspace", {
-                "session": session.model_dump(mode="json"), "operation": operation, "arguments": arguments},
-                cleanup=cleanup,current=current)
-        if cleanup or self.driver.workspace_guard is None:
-            # Cleanup retains original accepted IDs; it grants no file bytes or
-            # installation. Bare SDK callers retain authorization responsibility.
-            return await dispatch()
-        transfer_id = (arguments["request"]["transfer_id"] if "request" in arguments
-                       else arguments.get("snapshot_id",arguments.get("transfer_id")))
-        if not isinstance(transfer_id,str) or not transfer_id:
-            raise ResourceUnsupported("workspace_original_transfer_id_required")
-        return await self.driver._guarded_call(session,transfer_id,self.driver.workspace_guard,dispatch,workspace=True)
-
-    async def prepare_export(self, session, request):
-        from kestrel_sdk.workspaces import WorkspaceSnapshot
-        return _record(WorkspaceSnapshot, await self._call(session, "prepare_export", {"request": request.model_dump(mode="json")}))
-
-    async def read_export(self, session, snapshot_id, path):
-        status = await self.status(session, snapshot_id)
-        if status is None or status.snapshot is None:
-            raise ResourceNotFound("workspace_snapshot_unavailable")
-        file = next((file for file in status.snapshot.manifest.files if file.path == path), None)
-        if file is None:
-            raise ResourceNotFound("workspace_file_not_selected")
-        result = await self._call(session, "read_export", {"snapshot_id": snapshot_id, "path": path})
-        try:
-            content = base64.b64decode(result["content_base64"], validate=True)
-            if len(content) != file.size_bytes or hashlib.sha256(content).hexdigest() != file.sha256:
-                raise ValueError
-            return SecretBytes(content)
-        except (KeyError, ValueError, TypeError):
-            raise ResourceOutcomeUnknown("workspace_snapshot_integrity_failure") from None
-
-    async def release_export(self, session, transfer_id):
-        from kestrel_sdk.workspaces import WorkspaceTransferStatus
-        return _record(WorkspaceTransferStatus, await self._call(session, "release_export", {"transfer_id": transfer_id}))
-
-    async def prepare_import(self, session, request):
-        from kestrel_sdk.workspaces import WorkspaceTransferStatus
-        return _record(WorkspaceTransferStatus, await self._call(session, "prepare_import", {"request": request.model_dump(mode="json")}))
-
-    async def write_import_file(self, session, transfer_id, file, content):
-        from kestrel_sdk.workspaces import WorkspaceTransferStatus
-        value = content.get_secret_value()
-        if len(value) > 128 * 1024 or len(value) != file.size_bytes or hashlib.sha256(value).hexdigest() != file.sha256:
-            raise ResourceUnsupported("workspace_file_exceeds_transport_or_integrity_bounds")
-        return _record(WorkspaceTransferStatus, await self._call(session, "write_import_file", {
-            "transfer_id": transfer_id, "file": file.model_dump(mode="json"),
-            "content_base64": base64.b64encode(value).decode()}))
-
-    async def commit_import(self, session, transfer_id):
-        from kestrel_sdk.workspaces import WorkspaceMaterialization
-        return _record(WorkspaceMaterialization, await self._call(session, "commit_import", {"transfer_id": transfer_id}))
-
-    async def abort_import(self, session, transfer_id):
-        from kestrel_sdk.workspaces import WorkspaceTransferStatus
-        return _record(WorkspaceTransferStatus, await self._call(session, "abort_import", {"transfer_id": transfer_id}))
-
-    async def status(self, session, transfer_id):
-        from kestrel_sdk.workspaces import WorkspaceTransferStatus
-        result = await self._call(session, "status", {"transfer_id": transfer_id})
-        return _record(WorkspaceTransferStatus, result) if result is not None else None
 
 
 def environment_provider_factory(*, settings: Mapping[str, object]):

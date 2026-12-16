@@ -18,7 +18,7 @@ from kestrel_sovereign._async_ownership import OwnedTaskAdmission, create_owned_
 from kestrel_sovereign.execution_custody import _explicit_control_chain
 from kestrel_sovereign.visual_computer import worker_broker as broker
 from kestrel_sovereign.visual_computer.worker_profile import (
-    CONTRACT, DATA, DRIVER, LABEL, OPERATIONS, PROFILE, LocalWorkerProfile,
+    CONTRACT, DATA, DRIVER, LABEL, OPERATIONS, PRIVATE, PROFILE, LocalWorkerProfile,
     container_arguments, host_configuration, verify_container,
 )
 
@@ -37,9 +37,9 @@ def child_settings(role):
     return {**value, "roles": {role.value: value["roles"][role.value]}}
 
 
-def test_closed_roles_profiles_and_absent_extensions():
+def test_closed_roles_profiles_and_workspace_capability():
     profile = LocalWorkerProfile("browser@sha256:"+"a"*64, "broker@sha256:"+"b"*64)
-    assert "files" not in OPERATIONS and "navigate" not in OPERATIONS
+    assert "files" in OPERATIONS and "navigate" not in OPERATIONS
     assert DRIVER != "local-docker-browser"
     browser = container_arguments(profile, "browser", "c"*64)
     priority = host_configuration("broker", "c"*64)
@@ -52,6 +52,19 @@ def test_closed_roles_profiles_and_absent_extensions():
     assert broker.LaneRole.PRIORITY.capacity == 2
     with pytest.raises(ResourceUnsupported):
         container_arguments(profile, "arbitrary-role", "c"*64)
+
+
+def test_appliance_chromium_home_is_private_and_profile_bound():
+    browser = "browser@sha256:" + "a" * 64
+    broker = "broker@sha256:" + "b" * 64
+    local = LocalWorkerProfile(browser, broker)
+    guest = LocalWorkerProfile(browser, broker, fixed_loopback_ports=True)
+    identity = "c" * 64
+    arguments = container_arguments(guest, "browser", identity)
+    assert arguments[arguments.index("--env") + 1] == "HOME=" + PRIVATE
+    assert "--env" not in container_arguments(local, "browser", identity)
+    assert "--env" not in container_arguments(guest, "broker", identity)
+    assert guest.digest() != local.digest()
 
 
 def test_broker_atomic_publication_uses_only_no_follow_linkat_policy():
@@ -946,9 +959,9 @@ def test_v2_network_refuses_foreign_or_unmeasured_topology(measured_normal_netwo
         _verify_broker_network(network, native_id, identity, {cid})
 
 
-def test_v2_profile_refuses_v1_image_contract(measured_created_broker_profile):
+def test_workspace_profile_refuses_v2_image_contract(measured_created_broker_profile):
     record, image, profile, identity = measured_created_broker_profile
-    assert CONTRACT == "core-sdk046-two-domain-v2"
-    image["Config"]["Labels"][LABEL + ".contract"] = "core-sdk046-two-domain-v1"
+    assert CONTRACT == "core-sdk055-two-domain-workspace-v3"
+    image["Config"]["Labels"][LABEL + ".contract"] = "core-sdk046-two-domain-v2"
     with pytest.raises(ResourceUnsupported, match="fixed_two_domain_container_profile_differs"):
         verify_container(record, image, profile, "broker", identity)

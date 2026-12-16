@@ -1,0 +1,10 @@
+[Unit]
+Description=Kestrel EC2 authenticated guest enrollment
+Requires=kestrel-appliance-docker.service
+After=kestrel-appliance-docker.service
+
+[Service]
+ExecStart=/usr/local/libexec/kestrel-ec2-guest-bootstrap --launched
+StandardInput=socket
+StandardOutput=inherit
+StandardError=journal
