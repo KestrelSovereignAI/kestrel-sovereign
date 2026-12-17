@@ -5,6 +5,7 @@ Tests the Cloud Run provider with mocked google-cloud-run SDK.
 """
 
 import asyncio
+import logging
 import os
 from dataclasses import replace
 from datetime import datetime
@@ -27,6 +28,8 @@ from kestrel_sovereign.features.deploy.providers.cloudrun import (
     _apply_managed_template,
     _secret_file_volume_name,
 )
+from tests.shared.environment_guard import unset_environment
+from tests.shared.failure_log_records import failure_records
 
 
 def test_pinned_secret_files_are_created_and_reconciled(deployment_profile):
@@ -974,3 +977,91 @@ class TestCloudRunProviderList:
         assert result[0]["status"] == "active"
         assert result[0]["url"] == "https://kestrel-dev-abc123.run.app"
         assert result[1]["name"] == "kestrel-prod"
+
+
+CLOUD_RUN_LOGGER = "kestrel_sovereign.features.deploy.providers.cloudrun"
+
+
+class TestFailureLogRecords:
+    """What each operation logs when its SDK call fails (#2540).
+
+    The golden tests pin the returned and raised values; these pin the log
+    record each failure leaves, which the shared policy must keep on the
+    provider's own logger, at ERROR, with the traceback attached.
+    """
+
+    @pytest.fixture
+    def provider(self, monkeypatch, tmp_path, mock_services_client, mock_logging_client):
+        unset_environment(monkeypatch, "GOOGLE_APPLICATION_CREDENTIALS", "GCP_SERVICE_ACCOUNT_KEY")
+        monkeypatch.setattr(
+            "kestrel_sovereign.features.deploy._gcp_auth._project_local_creds_path",
+            lambda: tmp_path / "absent-service-account.json",
+        )
+        provider = CloudRunProvider(project_id="test-project")
+        provider._services_client = MagicMock()
+        provider._logging_client = MagicMock()
+        return provider
+
+    async def test_deploy(self, provider, deployment_profile, caplog):
+        error = ServiceUnavailable("API down")
+        provider._services_client.get_service.side_effect = error
+
+        with caplog.at_level(logging.INFO, logger=CLOUD_RUN_LOGGER):
+            with pytest.raises(DeployManagerError, match="^Deployment failed: 503 API down$"):
+                await provider.deploy("gcr.io/p/i:1", "kestrel-dev", deployment_profile)
+
+        assert failure_records(caplog) == [
+            (CLOUD_RUN_LOGGER, logging.ERROR, "Deployment failed: 503 API down", error)
+        ]
+
+    @pytest.mark.parametrize(
+        ("operation", "message"),
+        [
+            pytest.param("get_status", "Failed to get status: 503 API down", id="get_status"),
+            pytest.param("teardown", "Teardown failed: 503 API down", id="teardown"),
+        ],
+    )
+    async def test_raising_operations(self, provider, caplog, operation, message):
+        error = ServiceUnavailable("API down")
+        provider._services_client.list_services.side_effect = error
+
+        with caplog.at_level(logging.INFO, logger=CLOUD_RUN_LOGGER):
+            with pytest.raises(DeployManagerError, match=f"^{message}$"):
+                await getattr(provider, operation)("kestrel-dev")
+
+        assert failure_records(caplog) == [(CLOUD_RUN_LOGGER, logging.ERROR, message, error)]
+
+    async def test_get_logs(self, provider, caplog):
+        error = ServiceUnavailable("API down")
+        provider._logging_client.list_entries.side_effect = error
+
+        with caplog.at_level(logging.INFO, logger=CLOUD_RUN_LOGGER):
+            assert await provider.get_logs("kestrel-dev") == "Error fetching logs: 503 API down"
+
+        assert failure_records(caplog) == [
+            (CLOUD_RUN_LOGGER, logging.ERROR, "Failed to get logs: 503 API down", error)
+        ]
+
+    async def test_list_deployments(self, provider, caplog):
+        error = ServiceUnavailable("API down")
+        provider._services_client.list_services.side_effect = error
+
+        with caplog.at_level(logging.INFO, logger=CLOUD_RUN_LOGGER):
+            assert await provider.list_deployments() == []
+
+        assert failure_records(caplog) == [
+            (CLOUD_RUN_LOGGER, logging.ERROR, "Failed to list deployments: 503 API down", error)
+        ]
+
+    @pytest.mark.parametrize("operation", ["get_status", "teardown", "list_deployments"])
+    async def test_missing_dependency_is_not_logged(self, provider, caplog, operation):
+        provider._services_client.list_services.side_effect = ImportError("No module named 'grpc'")
+        args = () if operation == "list_deployments" else ("kestrel-dev",)
+
+        with caplog.at_level(logging.INFO, logger=CLOUD_RUN_LOGGER):
+            with pytest.raises(
+                DeployManagerError, match="^Missing dependency: No module named 'grpc'$"
+            ):
+                await getattr(provider, operation)(*args)
+
+        assert failure_records(caplog) == []

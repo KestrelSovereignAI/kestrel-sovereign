@@ -12,10 +12,17 @@ from dataclasses import replace
 from pathlib import PurePosixPath
 from typing import Any, Dict, List, Optional
 
-from ..contract import SERVICE_OPERATIONS
+from ..contract import SERVICE_OPERATIONS, ContractOperation
 from ..models import DeployManagerError, DeploymentProfile
 from ..persistence import validate_cloudrun_persistence
 from .base import DeployProvider
+from .policy import (
+    failed_listing,
+    failed_log_fetch,
+    missing_sdk,
+    offline_status,
+    operation_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -259,9 +266,7 @@ class CloudRunProvider(DeployProvider):
 
                 self._services_client = ServicesClient()
             except ImportError as e:
-                raise DeployManagerError(
-                    "google-cloud-run not installed. Run: pip install google-cloud-run"
-                ) from e
+                raise missing_sdk("google-cloud-run") from e
         return self._services_client
 
     @staticmethod
@@ -291,9 +296,7 @@ class CloudRunProvider(DeployProvider):
 
                 self._logging_client = cloud_logging.Client(project=self.project_id)
             except ImportError as e:
-                raise DeployManagerError(
-                    "google-cloud-logging not installed. Run: pip install google-cloud-logging"
-                ) from e
+                raise missing_sdk("google-cloud-logging") from e
         return self._logging_client
 
     async def deploy(
@@ -440,11 +443,8 @@ class CloudRunProvider(DeployProvider):
                 )
             return deployment
 
-        except ImportError as e:
-            raise DeployManagerError(f"Missing dependency: {e}") from e
         except Exception as e:
-            logger.error(f"Deployment failed: {e}", exc_info=True)
-            raise DeployManagerError(f"Deployment failed: {e}") from e
+            raise operation_error(ContractOperation.DEPLOY, e, logger) from e
 
     async def _allow_unauthenticated(self, client, service_path: str) -> Optional[str]:
         """Bind ``allUsers`` to ``roles/run.invoker`` on the service.
@@ -536,18 +536,10 @@ class CloudRunProvider(DeployProvider):
                         "health": "healthy" if status == "active" else "unknown",
                     }
 
-            return {
-                "status": "offline",
-                "service_url": None,
-                "revision": None,
-                "health": "unknown",
-            }
+            return offline_status()
 
-        except ImportError as e:
-            raise DeployManagerError(f"Missing dependency: {e}") from e
         except Exception as e:
-            logger.error(f"Failed to get status: {e}", exc_info=True)
-            raise DeployManagerError(f"Failed to get status: {e}") from e
+            raise operation_error(ContractOperation.GET_STATUS, e, logger) from e
 
     async def teardown(self, service_name: str) -> Dict[str, Any]:
         """Delete a Cloud Run service."""
@@ -585,11 +577,8 @@ class CloudRunProvider(DeployProvider):
                 "message": f"Service {service_name} deleted successfully",
             }
 
-        except ImportError as e:
-            raise DeployManagerError(f"Missing dependency: {e}") from e
         except Exception as e:
-            logger.error(f"Teardown failed: {e}", exc_info=True)
-            raise DeployManagerError(f"Teardown failed: {e}") from e
+            raise operation_error(ContractOperation.TEARDOWN, e, logger) from e
 
     async def get_logs(self, service_name: str, lines: int = 100) -> str:
         """Get recent logs from Cloud Logging."""
@@ -627,13 +616,8 @@ class CloudRunProvider(DeployProvider):
 
             return "\n".join(log_lines)
 
-        except ImportError as e:
-            raise DeployManagerError(
-                "google-cloud-logging not installed. Run: pip install google-cloud-logging"
-            ) from e
         except Exception as e:
-            logger.error(f"Failed to get logs: {e}", exc_info=True)
-            return f"Error fetching logs: {e}"
+            return failed_log_fetch(e, logger, sdk="google-cloud-logging")
 
     async def list_deployments(self) -> List[Dict[str, Any]]:
         """List all Kestrel agent deployments."""
@@ -659,8 +643,5 @@ class CloudRunProvider(DeployProvider):
 
             return deployments
 
-        except ImportError as e:
-            raise DeployManagerError(f"Missing dependency: {e}") from e
         except Exception as e:
-            logger.error(f"Failed to list deployments: {e}", exc_info=True)
-            return []
+            return failed_listing(ContractOperation.LIST_DEPLOYMENTS, e, logger)

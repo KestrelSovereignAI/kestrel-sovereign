@@ -24,6 +24,10 @@ class DeployProvider(ABC):
     ``contract_operations`` (#4412 X1). The base declares none, so a subclass
     that does not declare is refused by every release strategy, whatever
     methods it has. See :mod:`kestrel_sovereign.features.deploy.contract`.
+
+    What an operation returns or raises when its provider call fails is
+    shared policy (#2540), in :mod:`.policy`: a backend keeps its own SDK
+    calls and ``try``/``except`` and takes the failure result from there.
     """
 
     contract_operations: ClassVar[FrozenSet[ContractOperation]] = frozenset()
