@@ -1,5 +1,5 @@
 """
-Webhook Feature -- generic webhook receiver for the Kestrel agent.
+Webhook Feature -- generic webhook ingress and operator-configured egress.
 
 Allows features and operators to register custom HTTP webhook endpoints
 with configurable authentication. All webhook receives are logged for
@@ -10,6 +10,8 @@ Tools:
     !webhooks history                         -- recent webhook receive log
     !webhooks register <name> <auth_type>     -- register a new webhook endpoint
     !webhooks remove <name>                   -- unregister a webhook
+    !webhooks destinations                    -- list outbound destination names
+    !webhooks send <destination> <payload>   -- post a JSON object to a named destination
 
 Database tables (created on initialize):
     webhook_config -- persisted webhook endpoint registrations
@@ -18,16 +20,25 @@ Database tables (created on initialize):
 
 import json
 import logging
+import os
 import uuid
 from datetime import datetime, timezone
 from typing import List
 
-from kestrel_sovereign.features.base import Feature, tool
-from kestrel_sovereign.features.storage_access import resolve_feature_database
 from kestrel_sdk.tools.base import ToolCategory
 from kestrel_sdk.tools.result import ToolResult
 
+from kestrel_sovereign.execution_custody import require_execution_work
+from kestrel_sovereign.features.base import Feature, tool
+from kestrel_sovereign.features.storage_access import resolve_feature_database
+from kestrel_sovereign.tool_effect_errors import ToolEffectOutcomeUnconfirmed
+
 from .models import WebhookAuthType, WebhookConfig
+from .outbound import (
+    OutboundWebhook,
+    OutboundWebhookConfigurationError,
+    load_outbound_webhooks,
+)
 from .receiver import WebhookReceiver
 
 logger = logging.getLogger(__name__)
@@ -35,7 +46,7 @@ logger = logging.getLogger(__name__)
 
 class WebhookFeature(Feature):
     """
-    Generic webhook receiver feature.
+    Generic webhook feature.
 
     On ``initialize()``, creates database tables for webhook configuration
     and audit logging, loads any persisted webhooks, and makes the
@@ -46,11 +57,16 @@ class WebhookFeature(Feature):
     ``/webhooks/{name}`` endpoints after features load.
     """
 
+    def __init__(self, agent):
+        super().__init__(agent)
+        self._outbound_webhooks: dict[str, OutboundWebhook] = {}
+
     @property
     def tool_description(self) -> str:
         return (
             "Manage generic webhook endpoints - register, remove, list webhooks "
-            "and view recent webhook receive history for security audit"
+            "and view recent webhook receive history for security audit. "
+            "Send JSON to named outbound destinations configured by the host operator."
         )
 
     async def initialize(self):
@@ -66,6 +82,11 @@ class WebhookFeature(Feature):
 
         # Agent identity (DID is the canonical source of truth)
         self._agent_id = self.agent.did
+        self._outbound_webhooks = {}
+        try:
+            self._outbound_webhooks = load_outbound_webhooks(os.environ, self._agent_id)
+        except OutboundWebhookConfigurationError as error:
+            logger.error("Outbound webhooks disabled (agent=%s): %s", self._agent_id, error)
 
         # Create tables
         if self._db:
@@ -203,6 +224,67 @@ class WebhookFeature(Feature):
     # ------------------------------------------------------------------
     # Tools
     # ------------------------------------------------------------------
+
+    def get_tools(self):
+        tools = super().get_tools()
+        if self._outbound_webhooks:
+            return tools
+        return [tool for tool in tools if tool.name not in {"webhooks_destinations", "webhooks_send"}]
+
+    @tool(
+        "webhooks_destinations",
+        "List the configured outbound webhook destination names",
+        category=ToolCategory.COMMUNICATION,
+        command_prefix="!webhooks destinations",
+    )
+    async def webhooks_destinations(self) -> ToolResult:
+        names = sorted(self._outbound_webhooks)
+        return ToolResult.ok(f"{len(names)} outbound webhook destination(s) configured.", data={"destinations": names})
+
+    @tool(
+        "webhooks_send",
+        "Send a JSON object to a configured outbound webhook destination. HTTP acceptance does not confirm delivery.",
+        category=ToolCategory.COMMUNICATION,
+        command_prefix="!webhooks send",
+    )
+    async def webhooks_send(self, destination: str, payload: dict) -> ToolResult:
+        """Post a JSON object to one named webhook.
+
+        Args:
+            destination: Configured name from webhooks_destinations.
+            payload: JSON object expected by the destination.
+        """
+        route = self._outbound_webhooks.get(destination)
+        if route is None:
+            return ToolResult.failed("Unknown outbound webhook destination. Use webhooks_destinations to list names.")
+
+        from kestrel_sdk.webhooks import (
+            WebhookOutcomeUnknown,
+            WebhookRequestError,
+            post_webhook_json,
+        )
+
+        try:
+            status = await post_webhook_json(
+                route.url.get_secret_value(),
+                payload,
+                bearer_token=route.bearer_token.get_secret_value() if route.bearer_token is not None else None,
+                before_dispatch=lambda: require_execution_work(self.agent),
+            )
+        except WebhookRequestError as error:
+            return ToolResult.failed(str(error))
+        except WebhookOutcomeUnknown:
+            raise ToolEffectOutcomeUnconfirmed("Webhook response was unconfirmed. Verify it before resending.") from None
+
+        if 300 <= status < 400 or status == 408 or status >= 500:
+            raise ToolEffectOutcomeUnconfirmed(f"Webhook returned HTTP {status}. Verify the outcome before resending.")
+        data = {"destination": destination, "http_status": status}
+        if not 200 <= status < 300:
+            return ToolResult.failed(f"Webhook '{destination}' rejected the request (HTTP {status}).", data=data)
+        return ToolResult.ok(
+            f"Webhook '{destination}' accepted the request (HTTP {status}). Downstream delivery is unverified.",
+            data=data,
+        )
 
     @tool(
         "webhooks_list",

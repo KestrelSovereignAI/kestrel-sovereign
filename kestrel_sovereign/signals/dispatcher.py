@@ -1257,6 +1257,10 @@ class SignalDispatcher:
             raise ExecutionAuthorityError(
                 'Original signal dispatch refuses an enclosing transaction; commit before dispatch/enqueue')
 
+    async def dispatch_private_message(self, signal: Signal, process_input: Callable) -> SignalResult:
+        """Run one channel turn under this agent's lifecycle, locks, journal and quotas."""
+        return await self.dispatch_signal(signal, _private_input=process_input)
+
     async def dispatch_signal(
         self,
         signal: Signal,
@@ -1267,12 +1271,27 @@ class SignalDispatcher:
         _durable_terminal_consumer_id: Optional[str] = None,
         _durable_admission_fence: Any = None,
         _journal_completion=None,
+        _private_input: Callable | None = None,
     ) -> SignalResult:
         """Awaits the full lifecycle. Used by callers that need the result
         (scheduler, heartbeat). Ordinary failures return `Status.FAILED`.
         Execution-authority loss and uncertain commits remain typed errors
         so the owning invocation can reconcile instead of retrying effects."""
         self._require_standalone_native_outcome_entry()
+        private_channel = None
+        if _private_input is not None:
+            from .sources.channels import SOURCE_NAME, build_channel_message_registration
+
+            if signal.source != SOURCE_NAME or signal.mode != SignalMode.COGNITION:
+                raise ValueError("Private dispatch requires a channel message")
+            # Hosts may have a private inbox without installing a paired-device
+            # feature. Where installed, its channel policy remains authoritative.
+            source = self._registry.get(SOURCE_NAME)
+            if source is None:
+                source = build_channel_message_registration()
+            private_channel = replace(
+                source, log_redaction=replace(source.log_redaction, summarize=lambda _: "private direct message")
+            )
         if _journal_completion is None:
             _journal_completion = []
         elif type(_journal_completion) is not list or _journal_completion:
@@ -1325,7 +1344,7 @@ class SignalDispatcher:
             staged_admission.add_done_callback(publish_resident_admission)
         try:
             async with self._admit_durable_operation(), self._joined_original_outcome_scope(signal.id):
-                registration = self._registry.get(signal.source)
+                registration = self._registry.get(signal.source) if private_channel is None else private_channel
                 if registration is not None:
                     from kestrel_sovereign.signals.outcome_custody import (
                         _AcceptedSignalOutcome, _OriginalSignalOutcome,
@@ -1347,6 +1366,8 @@ class SignalDispatcher:
                     durable_terminal_consumer_id=_durable_terminal_consumer_id,
                     durable_admission_fence=_durable_admission_fence,
                     original_outcome_acceptance=original_acceptance,
+                    registration=registration,
+                    private_input=_private_input,
                     _journal_completion=_journal_completion,
                 )
                 # Handler code may invoke scheduling helpers, but only this
@@ -4699,9 +4720,10 @@ class SignalDispatcher:
         durable_admission_fence: Any = None,
         original_outcome_acceptance: Any = None,
         _journal_completion=None,
+        registration: SourceRegistration | None,
+        private_input: Callable | None = None,
     ) -> SignalResult:
         # Step 1: validation
-        registration = self._registry.get(signal.source)
         if registration is None:
             return self._fail(
                 signal,
@@ -5233,6 +5255,10 @@ class SignalDispatcher:
                 registration=registration,
             )
 
+        if private_input is not None:
+            return await self._route_after_durable_persistence(
+                signal, registration, start, private_input=private_input
+            )
         return await self._route_after_durable_persistence(
             signal, registration, start
         )
@@ -6921,6 +6947,7 @@ class SignalDispatcher:
         signal: Signal,
         registration: SourceRegistration,
         start: float,
+        *, private_input: Callable | None = None,
     ) -> SignalResult:
         """Run the post-commit policy and cognition stages for a signal."""
         held_result = await self._held_signal_result(
@@ -6980,7 +7007,7 @@ class SignalDispatcher:
             )
 
         # Step 6 + 7: acquire locks and route
-        result = await self._route_under_locks(signal, registration, start)
+        result = await self._route_under_locks(signal, registration, start, private_input=private_input)
         if self._hold_prevented_execution(result):
             # The unconditional turn seam is later than source policy. If Hold
             # wins there, unwind only this attempt's in-memory accounting so a
@@ -7173,6 +7200,7 @@ class SignalDispatcher:
         signal: Signal,
         registration: SourceRegistration,
         start: float,
+        *, private_input: Callable | None = None,
     ) -> SignalResult:
         # CONVERSATION must never be in registration.resources — registry
         # validates this at registration time. The guard here is defense in
@@ -7233,7 +7261,7 @@ class SignalDispatcher:
 
                 if signal.mode == SignalMode.COGNITION:
                     return await self._dispatch_cognition(
-                        signal, registration, start
+                        signal, registration, start, private_input=private_input
                     )
 
                 # Unreachable — validation step rejected unknown modes.
@@ -7274,6 +7302,7 @@ class SignalDispatcher:
         signal: Signal,
         registration: SourceRegistration,
         start: float,
+        *, private_input: Callable | None = None,
     ) -> SignalResult:
         assert registration.prompt_template is not None
 
@@ -7332,7 +7361,7 @@ class SignalDispatcher:
                 "signal.dispatch.cognition", span_attrs
             ) as span:
                 result = await self._run_cognition_with_audit(
-                    signal, registration, start, audit
+                    signal, registration, start, audit, private_input=private_input
                 )
                 if span is not None:
                     span.set_attribute(
@@ -7447,6 +7476,7 @@ class SignalDispatcher:
         registration: SourceRegistration,
         start: float,
         audit: "_ConstitutionAudit",
+        *, private_input: Callable | None = None,
     ) -> SignalResult:
         route_owner_task = asyncio.current_task()
         setattr(signal, _REPLY_MESSAGE_ID_ATTR, None)
@@ -7496,9 +7526,10 @@ class SignalDispatcher:
         # CONVERSATION -> privacy-transition span. What IS decided here is only
         # whether this agent can evaluate it at all; see
         # `kestrel_sovereign/signals/pre_turn_guard.py`.
+        process_input = self._agent.process_input if private_input is None else private_input
         pre_turn_guard = getattr(registration, "pre_turn_guard", None)
         if pre_turn_guard is not None and not _agent_declares_kwarg(
-            self._agent.process_input, "pre_turn_guard"
+            process_input, "pre_turn_guard"
         ):
             return self._fail(
                 signal,
@@ -7889,10 +7920,10 @@ class SignalDispatcher:
         # Inspect the signature once up-front so we know whether the
         # kwargs are accepted; if not, log and skip silently.
         accepts_addendum = _agent_accepts_kwarg(
-            self._agent.process_input, "system_prompt_addendum"
+            process_input, "system_prompt_addendum"
         )
         accepts_budget = _agent_accepts_kwarg(
-            self._agent.process_input, "system_prompt_budget_bytes"
+            process_input, "system_prompt_budget_bytes"
         )
         # Codex round-19 P2 + round-20 P2: refuse pre-execution when
         # the canary directive can't reach the model. CRITICAL: this
@@ -7978,7 +8009,7 @@ class SignalDispatcher:
 
             budget = registration.system_prompt_budget_bytes
             accepts_anchored = _agent_accepts_kwarg(
-                self._agent.process_input, "anchored_doctrine"
+                process_input, "anchored_doctrine"
             )
             # Resolve anchored doctrine for full-injection sources so the
             # agent's system-prompt assembler can deliver doctrine content
@@ -8023,9 +8054,9 @@ class SignalDispatcher:
             # holds a second registration for this same generation until its
             # selected delivery is settled, so cooperative Stop cannot publish a
             # receipt in the process-input/terminal-NACK crash window.
-            if _agent_accepts_kwarg(self._agent.process_input, "invocation_id"):
+            if _agent_accepts_kwarg(process_input, "invocation_id"):
                 process_input_kwargs["invocation_id"] = signal.id
-            if _agent_accepts_kwarg(self._agent.process_input, 'invocation_provenance'):
+            if _agent_accepts_kwarg(process_input, 'invocation_provenance'):
                 from kestrel_sovereign.signals.effect_provenance import signal_effect_provenance
 
                 process_input_kwargs['invocation_provenance'] = (
@@ -8061,7 +8092,7 @@ class SignalDispatcher:
             # still the signal's: nobody is watching a minted session, so the wake
             # stays INTERNAL. Guarded by signature inspection like the other
             # optional kwargs.
-            if _agent_accepts_kwarg(self._agent.process_input, "session_id"):
+            if _agent_accepts_kwarg(process_input, "session_id"):
                 process_input_kwargs["session_id"] = (
                     signal.session_id or new_session_id()
                 )
@@ -8070,7 +8101,7 @@ class SignalDispatcher:
             # internal COGNITION prompt to an "Autonomous wake" chip on reload
             # instead of surfacing the raw instruction template as a user message.
             # Guarded by signature inspection like the other optional kwargs.
-            if _agent_accepts_kwarg(self._agent.process_input, "signal_wake"):
+            if _agent_accepts_kwarg(process_input, "signal_wake"):
                 process_input_kwargs["signal_wake"] = {
                     "source": signal.source,
                     "mode": signal.mode.value,
@@ -8081,7 +8112,7 @@ class SignalDispatcher:
             # row here: by this wake's own stamp, never "the newest reply in the
             # session", which in an autonomous chain can be another wake's.
             wake_reply: Optional[WakeReplyReceipt] = None
-            if _agent_accepts_kwarg(self._agent.process_input, "wake_reply"):
+            if _agent_accepts_kwarg(process_input, "wake_reply"):
                 wake_reply = WakeReplyReceipt(signal_id=signal.id)
                 process_input_kwargs["wake_reply"] = wake_reply
 
@@ -8093,13 +8124,13 @@ class SignalDispatcher:
                     if process_input_kwargs:
                         result, execution_withdrawal, injection_tracking = (
                             await await_monitored_execution(
-                                self._agent.process_input(prompt, **process_input_kwargs)
+                                process_input(prompt, **process_input_kwargs)
                             )
                         )
                     else:
                         result, execution_withdrawal, injection_tracking = (
                             await await_monitored_execution(
-                                self._agent.process_input(prompt)
+                                process_input(prompt)
                             )
                         )
                 except PreTurnRefusal as refusal:
@@ -8188,7 +8219,8 @@ class SignalDispatcher:
                 start,
                 registration,
                 audit=audit,
-                cognition_result=result,
+                # Private prose is available to echo verification above only.
+                cognition_result=None if private_input is not None else result,
                 turn_id=(
                     cognition_turn_ids[0]
                     if len(cognition_turn_ids) == 1

@@ -1,0 +1,347 @@
+"""Single-window, sponsor-only authorizations on a host's PostgreSQL connection.
+
+All mutations require the caller's transaction. Commit the claim before the
+external effect. An ambiguous outcome remains claimed, including after restart.
+"""
+
+from datetime import datetime
+
+import asyncpg
+from kestrel_sdk.spending import (
+    BudgetSnapshot,
+    CostCeiling,
+    Expense,
+    SpendingWindow,
+    validate_micros,
+)
+
+
+class BudgetConflict(ValueError):
+    """The budget, reservation or evidence does not match its original authority."""
+
+
+class SponsorBudget:
+    def __init__(self, campaign: str):
+        if not campaign.strip():
+            raise ValueError("Missing campaign")
+        self.campaign = campaign
+
+    @staticmethod
+    async def install(conn: asyncpg.Connection) -> None:
+        """Run once at provisioning in the embedding host's database."""
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS kestrel_sponsor_budgets (
+                campaign TEXT PRIMARY KEY,
+                sponsor TEXT NOT NULL,
+                starts_at TIMESTAMPTZ NOT NULL,
+                ends_at TIMESTAMPTZ NOT NULL,
+                limit_micros BIGINT NOT NULL CHECK (limit_micros > 0),
+                fixed_hold_micros BIGINT NOT NULL CHECK (fixed_hold_micros >= 0),
+                held BIGINT NOT NULL DEFAULT 0 CHECK (held >= 0),
+                committed BIGINT NOT NULL DEFAULT 0 CHECK (committed >= 0),
+                paused BOOLEAN NOT NULL DEFAULT FALSE,
+                CHECK (starts_at < ends_at),
+                CHECK (held >= fixed_hold_micros),
+                CHECK (held <= limit_micros - committed)
+            );
+            CREATE TABLE IF NOT EXISTS kestrel_sponsor_expenses (
+                campaign TEXT NOT NULL REFERENCES kestrel_sponsor_budgets(campaign),
+                operation BYTEA NOT NULL,
+                binding BYTEA NOT NULL,
+                component TEXT NOT NULL,
+                ceiling BIGINT NOT NULL CHECK (ceiling > 0),
+                claimed_at TIMESTAMPTZ,
+                receipt BYTEA,
+                actual BIGINT CHECK (actual BETWEEN 0 AND ceiling),
+                PRIMARY KEY (campaign, operation, component),
+                UNIQUE (campaign, receipt),
+                CHECK (receipt IS NULL OR claimed_at IS NOT NULL)
+            );
+        """)
+
+    @staticmethod
+    def _transaction(conn: asyncpg.Connection):
+        if not conn.is_in_transaction():
+            raise RuntimeError("Sponsor operations require an active transaction")
+
+    async def activate(self, conn: asyncpg.Connection, window: SpendingWindow) -> BudgetSnapshot:
+        """A retry cannot renew, expand or transfer a campaign."""
+        self._transaction(conn)
+        await conn.execute(
+            """
+            INSERT INTO kestrel_sponsor_budgets
+                (campaign,sponsor,starts_at,ends_at,limit_micros,fixed_hold_micros,held)
+            VALUES ($1,$2,$3,$4,$5,$6,$6) ON CONFLICT (campaign) DO NOTHING
+        """,
+            self.campaign,
+            window.sponsor,
+            window.starts_at,
+            window.ends_at,
+            window.limit_micros,
+            window.fixed_hold_micros,
+        )
+        view = await self.snapshot(conn)
+        if view.window != window:
+            raise BudgetConflict("A different window already owns this campaign")
+        return view
+
+    async def snapshot(self, conn: asyncpg.Connection) -> BudgetSnapshot:
+        row = await conn.fetchrow("SELECT * FROM kestrel_sponsor_budgets WHERE campaign=$1", self.campaign)
+        if row is None:
+            raise BudgetConflict("No spending window has been authorized")
+        window = SpendingWindow(
+            row["sponsor"], row["starts_at"], row["ends_at"], row["limit_micros"], row["fixed_hold_micros"]
+        )
+        return BudgetSnapshot(window, row["committed"], row["held"], row["paused"])
+
+    async def pause(self, conn: asyncpg.Connection) -> None:
+        self._transaction(conn)
+        await conn.execute("UPDATE kestrel_sponsor_budgets SET paused=TRUE WHERE campaign=$1", self.campaign)
+        await self._release_unused(conn, None)
+
+    async def cancel_binding(self, conn: asyncpg.Connection, binding: bytes) -> None:
+        """Release unused work on withdrawal. Any claim with an unknown outcome survives."""
+        if not binding:
+            raise ValueError("Require a route key")
+        await self.lock(conn)
+        await self._release_unused(conn, binding)
+
+    async def cancel_operation(self, conn: asyncpg.Connection, operation: bytes) -> None:
+        """Discard one stale turn without releasing a claimed or ambiguous effect."""
+        if not operation:
+            raise ValueError("Require an operation key")
+        await self.lock(conn)
+        await self._release_unused(conn, None, operation)
+
+    async def _release_unused(
+        self, conn: asyncpg.Connection, binding: bytes | None, operation: bytes | None = None
+    ) -> None:
+        await conn.execute(
+            """
+            WITH unused AS (
+                UPDATE kestrel_sponsor_expenses SET actual=0
+                 WHERE campaign=$1 AND claimed_at IS NULL AND actual IS NULL
+                   AND ($2::bytea IS NULL OR binding=$2) AND ($3::bytea IS NULL OR operation=$3)
+                RETURNING ceiling
+            )
+            UPDATE kestrel_sponsor_budgets SET held=held-(SELECT COALESCE(sum(ceiling),0) FROM unused)
+             WHERE campaign=$1
+            """,
+            self.campaign,
+            binding,
+            operation,
+        )
+
+    async def lock(self, conn: asyncpg.Connection) -> None:
+        self._transaction(conn)
+        if not await conn.fetchval(
+            "SELECT TRUE FROM kestrel_sponsor_budgets WHERE campaign=$1 FOR UPDATE", self.campaign
+        ):
+            raise BudgetConflict("No spending window has been authorized")
+
+    async def reserve(
+        self,
+        conn: asyncpg.Connection,
+        window: SpendingWindow,
+        operation: bytes,
+        binding: bytes,
+        quote: CostCeiling,
+    ) -> bool:
+        """Only a first, funded reservation can return true, even across replicas."""
+        if not operation or not binding:
+            raise ValueError("Require stable operation and route keys")
+        await self.lock(conn)
+        view = await self.snapshot(conn)
+        if view.window != window:
+            raise BudgetConflict("Sponsor authority changed")
+        if await conn.fetchval(
+            """
+            SELECT TRUE FROM kestrel_sponsor_expenses WHERE campaign=$1 AND operation=$2
+        """,
+            self.campaign,
+            operation,
+        ):
+            return False
+        if not view.permits(await conn.fetchval("SELECT clock_timestamp()"), quote.total):
+            return False
+        await conn.execute(
+            """
+            UPDATE kestrel_sponsor_budgets SET held=held+$2 WHERE campaign=$1
+        """,
+            self.campaign,
+            quote.total,
+        )
+        await conn.executemany(
+            """
+            INSERT INTO kestrel_sponsor_expenses (campaign,operation,binding,component,ceiling)
+            VALUES ($1,$2,$3,$4,$5)
+        """,
+            [
+                (self.campaign, operation, binding, item.value, quote.amount(item))
+                for item in Expense
+                if quote.amount(item)
+            ],
+        )
+        return True
+
+    async def claim(
+        self,
+        conn: asyncpg.Connection,
+        window: SpendingWindow,
+        operation: bytes,
+        binding: bytes,
+        item: Expense,
+        required: int,
+        *,
+        expires_at: datetime,
+    ) -> bool:
+        """Recheck a fresh upper bound and the route's deadline immediately before each effect."""
+        if not validate_micros(required):
+            raise ValueError("Positive upper bound required")
+        await self.lock(conn)
+        view = await self.snapshot(conn)
+        now = await conn.fetchval("SELECT clock_timestamp()")
+        if view.window != window or not view.permits(now, 0) or now >= expires_at:
+            return False
+        return bool(
+            await conn.fetchval(
+                """
+            UPDATE kestrel_sponsor_expenses SET claimed_at=clock_timestamp()
+             WHERE campaign=$1 AND operation=$2 AND binding=$3 AND component=$4 AND ceiling >= $5
+               AND claimed_at IS NULL AND actual IS NULL
+            RETURNING TRUE
+        """,
+                self.campaign,
+                operation,
+                binding,
+                item.value,
+                required,
+            )
+        )
+
+    async def record_pending(
+        self, conn: asyncpg.Connection, operation: bytes, item: Expense, receipt: bytes
+    ) -> None:
+        """Record provider acceptance. This deliberately leaves the full amount on hold."""
+        await self.lock(conn)
+        if not receipt or not await conn.fetchval(
+            """
+            UPDATE kestrel_sponsor_expenses SET receipt=$4
+             WHERE campaign=$1 AND operation=$2 AND component=$3 AND claimed_at IS NOT NULL
+               AND (receipt=$4 OR (receipt IS NULL AND actual IS NULL))
+            RETURNING TRUE
+        """,
+            self.campaign,
+            operation,
+            item.value,
+            receipt,
+        ):
+            raise BudgetConflict("Provider reference conflicts with the claim")
+
+    async def reconcile(self, conn: asyncpg.Connection, operation: bytes, item: Expense, actual: int) -> bool:
+        """Settle a known result once. Zero releases unclaimed work or a confirmed no-charge failure."""
+        validate_micros(actual)
+        await self.lock(conn)
+        row = await conn.fetchrow(
+            """
+            SELECT ceiling,actual,claimed_at FROM kestrel_sponsor_expenses
+             WHERE campaign=$1 AND operation=$2 AND component=$3 FOR UPDATE
+        """,
+            self.campaign,
+            operation,
+            item.value,
+        )
+        if row is None or (actual and not row["claimed_at"]):
+            raise BudgetConflict("No matching authorized expense")
+        if row["actual"] is not None:
+            if row["actual"] != actual:
+                raise BudgetConflict("Conflicting settlement")
+            return False
+        if actual > row["ceiling"]:
+            raise BudgetConflict("Expense exceeds its authorized upper bound")
+        await conn.execute(
+            """
+            UPDATE kestrel_sponsor_expenses SET actual=$4
+             WHERE campaign=$1 AND operation=$2 AND component=$3
+        """,
+            self.campaign,
+            operation,
+            item.value,
+            actual,
+        )
+        await conn.execute(
+            """
+            UPDATE kestrel_sponsor_budgets SET held=held-$2,committed=committed+$3 WHERE campaign=$1
+        """,
+            self.campaign,
+            row["ceiling"],
+            actual,
+        )
+        return True
+
+    async def confirm_delivery(self, conn: asyncpg.Connection, receipt: bytes) -> bool:
+        """Charge the full reserved delivery bound on definitive delivery evidence."""
+        self._transaction(conn)
+        row = await conn.fetchrow(
+            """
+            SELECT operation,ceiling FROM kestrel_sponsor_expenses
+             WHERE campaign=$1 AND receipt=$2 AND component=$3
+        """,
+            self.campaign,
+            receipt,
+            Expense.DELIVERY.value,
+        )
+        if row is None:
+            return False
+        return await self.reconcile(conn, row["operation"], Expense.DELIVERY, row["ceiling"])
+
+    async def audit_statement(
+        self,
+        conn: asyncpg.Connection,
+        *,
+        fixed_micros: int,
+        charges: dict[tuple[bytes, Expense], int],
+    ) -> bool:
+        """Compare one complete, cumulative statement without releasing any uncertain spend.
+
+        Each entry totals all calls for one operation and component. A discrepancy pauses
+        dispatch in this transaction. The caller must commit even on a negative result.
+        """
+        validate_micros(fixed_micros)
+        for (operation, part), amount in charges.items():
+            if not isinstance(operation, bytes) or not operation or not isinstance(part, Expense):
+                raise ValueError("Expected operation and component")
+            validate_micros(amount)
+        await self.lock(conn)
+        view = await self.snapshot(conn)
+        rows = await conn.fetch(
+            """
+            SELECT operation,component,ceiling,actual,claimed_at
+            FROM kestrel_sponsor_expenses WHERE campaign=$1
+        """,
+            self.campaign,
+        )
+        covered = {}
+        held = view.window.fixed_hold_micros
+        committed = 0
+        for row in rows:
+            settled = row["actual"]
+            if settled is None:
+                held += row["ceiling"]
+            else:
+                committed += settled
+            if row["claimed_at"] is not None:
+                covered[(row["operation"], Expense(row["component"]))] = (settled, row["ceiling"])
+        verified = (
+            held == view.held
+            and committed == view.committed
+            and fixed_micros <= view.window.fixed_hold_micros
+            and covered.keys() == charges.keys()
+            and all(
+                charges[key] <= ceiling if actual is None else charges[key] == actual
+                for key, (actual, ceiling) in covered.items()
+            )
+        )
+        if not verified:
+            await self.pause(conn)
+        return verified

@@ -226,14 +226,14 @@ class SecurityHook(Hook):
             # answer the queue; ask the queue not to block-and-wait forever but
             # to return a non-blocking no_approver denial instead (#2111).
             #
-            # A signal-driven turn (an A2A task, a wake) is just as unattended,
-            # and it waits while holding the agent's conversation lock, so one
-            # unanswered approval stopped every later turn the agent had: user
-            # chat, wakes and peer questions alike (#3439).
+            # Signal-driven turns hold the conversation lock (#3439). Only a
+            # live owner-channel waiter for this exact signal can answer here.
             signal_driven = current_turn_is_signal_driven()
             allow_blocking = (
                 input.session_id not in NON_INTERACTIVE_SESSION_IDS
-                and not signal_driven
+                and (not signal_driven or ApprovalQueue.has_interactive_channel(
+                    self.approval_queue, input.session_id
+                ))
             )
             approved, scope = await self.approval_queue.request_approval(
                 feature_name=feature_name,

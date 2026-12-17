@@ -1,6 +1,6 @@
 [project]
 name = "kestrel_sovereign"
-version = "0.66.21"
+version = "0.67.0"
 description = "Kestrel Sovereign AI Agent Framework - Constitutional AI with cryptographic identity"
 readme = "README.md"
 requires-python = ">=3.11.5,<3.15"
@@ -116,7 +116,8 @@ dependencies = [
     # governed action binding ABI used by Task controls and approval hooks.
     # 0.56.0 owns ``kestrel_sdk.tools.resolve_command_prefix``, the one
     # whole-word, longest-first ``!command`` prefix resolver (#4308).
-    "kestrel-sovereign-sdk[a2a,httpx,tracing]>=0.56.0,<1",
+    # 0.58.0 adds private channel replies and non-renewing cost ceilings.
+    "kestrel-sovereign-sdk[a2a,httpx,tracing]>=0.58.0,<1",
     # Captured native action schemas use the fixed 2020-12 validator and an
     # explicit no-network reference registry before and after policy hooks.
     "jsonschema>=4.26.0",

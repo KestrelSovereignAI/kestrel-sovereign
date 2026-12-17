@@ -3116,7 +3116,7 @@ all = [
 
 [[package]]
 name = "kestrel-sovereign"
-version = "0.66.21"
+version = "0.67.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
@@ -3384,7 +3384,7 @@ requires-dist = [
     { name = "kestrel-sovereign", extras = ["search"], marker = "extra == 'all-features'" },
     { name = "kestrel-sovereign", extras = ["test"], marker = "extra == 'full'" },
     { name = "kestrel-sovereign", extras = ["wallet"], marker = "extra == 'all-features'" },
-    { name = "kestrel-sovereign-sdk", extras = ["a2a", "httpx", "tracing"], specifier = ">=0.56.0,<1" },
+    { name = "kestrel-sovereign-sdk", extras = ["a2a", "httpx", "tracing"], specifier = ">=0.58.0,<1" },
     { name = "kestrel-sovereign-sdk", extras = ["metrics"], marker = "extra == 'observability'" },
     { name = "markdown-it-py", marker = "extra == 'test'", specifier = ">=4.2,<5" },
     { name = "mcp", marker = "extra == 'mcp-server'", specifier = ">=2.3.0" },
@@ -3482,15 +3482,15 @@ test = [
 
 [[package]]
 name = "kestrel-sovereign-sdk"
-version = "0.56.0"
+version = "0.58.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "idna" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/39/07/54c492f449d683d1fbb5f02aefc04e2dfc5e6374f261ee3dd12eb8c899f4/kestrel_sovereign_sdk-0.56.0.tar.gz", hash = "sha256:887c50dc5a182384c4d0ac7f7c5de34680b44bcddebac467b4c915b42a835299", size = 606791, upload-time = "2026-12-07T19:58:17.488Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/11/d8/a1233fd46ad8e917a1ece3570028390678492295f9a22da17b80f799e628/kestrel_sovereign_sdk-0.58.0.tar.gz", hash = "sha256:672925cd2278c181b01cf4efbaf864f8f2d8b6e392ea499cb66ad9c204bf69fc", size = 626573, upload-time = "2026-12-16T22:31:14.358Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9f/8a/c4f17642a69431941b3390db1b1092229197e2a5a60858f5dd5ce87f9515/kestrel_sovereign_sdk-0.56.0-py3-none-any.whl", hash = "sha256:ceb0192507c271d9f5ff6afcd6a7af2ad7230925051c711b63093bb9f75c8ca7", size = 715310, upload-time = "2026-12-07T19:58:19.029Z" },
+    { url = "https://files.pythonhosted.org/packages/bd/b7/725932f4a7f92574cb018f077f07105744b9907f46081a69aa5486fa94f4/kestrel_sovereign_sdk-0.58.0-py3-none-any.whl", hash = "sha256:929c36206b4b714868fe3c93b16d61098e6644a7f5f6fd4500a9660482af4ffd", size = 739113, upload-time = "2026-12-16T22:31:12.629Z" },
 ]
 
 [package.optional-dependencies]

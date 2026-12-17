@@ -1546,6 +1546,7 @@ class TaskManager:
 
         # Mark the tool as typed for the duration of its call, so what it
         # writes is attributed to the caller rather than to the agent (#2652).
+        from kestrel_sovereign.features.security.approval_queue import ApprovalQueue
         from kestrel_sovereign.llm.provider_policy import command_authored_scope
 
         task = None
@@ -1556,6 +1557,7 @@ class TaskManager:
                     skill_id=skill_id,
                     args=args,
                     sync=True,
+                    session_id=ApprovalQueue.interactive_channel_session(),
                 )
 
             # Extract result from task artifacts

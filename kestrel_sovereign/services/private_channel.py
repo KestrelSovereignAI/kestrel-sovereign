@@ -1,0 +1,448 @@
+"""Encrypted, account-scoped admissions and one-shot effects for sponsored direct channels."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from uuid import UUID
+
+import asyncpg
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from kestrel_sdk.channels.webhook import (
+    IncomingSelection,
+    IncomingText,
+    PrivateReply,
+    ReplyButton,
+    UnsupportedMedia,
+)
+from kestrel_sdk.isolated_feature.protocol import ProtocolError, validate_host_ingress_payload
+from kestrel_sdk.spending import CostCeiling, Expense, SpendingWindow
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+
+from ..signals.sources.channels import build_channel_message_registration
+from .sponsor_budget import SponsorBudget
+
+
+class PrivateRoute(BaseModel):
+    """A new generation, owner or peer must never inherit an old conversation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
+    session: UUID = Field(repr=False)
+    conversation_id: UUID = Field(repr=False)
+    owner: str = Field(min_length=1, repr=False)
+    companion: str = Field(min_length=1, repr=False)
+    did: str = Field(min_length=1, repr=False)
+    generation: int = Field(ge=0)
+    expires_at: AwareDatetime
+
+
+class PrivateTurn(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
+    route: PrivateRoute = Field(repr=False)
+    event: IncomingText | UnsupportedMedia = Field(discriminator="kind", repr=False)
+    reply: str | None = Field(default=None, min_length=1, repr=False)
+    quote: CostCeiling
+
+
+class TurnRefused(RuntimeError):
+    """A previously queued turn no longer has authority to proceed."""
+
+
+Resolver = Callable[
+    [asyncpg.Connection, IncomingText | IncomingSelection | UnsupportedMedia], Awaitable[PrivateRoute | None]
+]
+
+
+class PrivateInbox:
+    """All admissions use the caller's transaction. The worker owns a pooled session lock.
+
+    After a crash we resume queued work and saved replies. A committed effect claim
+    without its result is ambiguous and must never be replayed.
+    """
+
+    def __init__(
+        self,
+        *,
+        pool: asyncpg.Pool,
+        account: str,
+        key: bytes,
+        budget: SponsorBudget,
+        window: SpendingWindow,
+        resolve: Resolver,
+        quote: CostCeiling,
+    ):
+        if len(key) != 32 or not account or not quote.model or not quote.delivery:
+            raise ValueError("Require an account, independent 256-bit key, and both costs")
+        self.pool, self.account, self.cipher = pool, account, AESGCM(key)
+        self.budget, self.window, self.resolve = budget, window, resolve
+        self.evidence_retention = timedelta(days=build_channel_message_registration().retention_days)
+        self.quote = quote
+
+    @staticmethod
+    async def install(conn: asyncpg.Connection) -> None:
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS kestrel_private_inbox (
+                sequence BIGSERIAL UNIQUE,
+                operation BYTEA PRIMARY KEY, campaign TEXT NOT NULL, account TEXT NOT NULL,
+                session UUID, sealed BYTEA, receipt BYTEA UNIQUE,
+                state TEXT NOT NULL CHECK(state IN ('discarded','queued','generating','ready',
+                       'sending','accepted','delivered','unknown')),
+                CHECK ((session IS NULL) = (sealed IS NULL))
+            );
+            ALTER TABLE kestrel_private_inbox ADD COLUMN IF NOT EXISTS retry_at TIMESTAMPTZ;
+            CREATE INDEX IF NOT EXISTS kestrel_private_session
+                ON kestrel_private_inbox(campaign,account,session,sequence);
+            CREATE INDEX IF NOT EXISTS kestrel_private_pending
+                ON kestrel_private_inbox(campaign,account,session,sequence)
+                WHERE state IN ('queued','generating','ready','sending');
+            CREATE TABLE IF NOT EXISTS kestrel_private_choices (
+                operation BYTEA PRIMARY KEY, campaign TEXT NOT NULL, account TEXT NOT NULL,
+                session UUID NOT NULL, receipt BYTEA UNIQUE, permit BYTEA NOT NULL,
+                deny BYTEA NOT NULL, approved BOOLEAN, created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+                expires_at TIMESTAMPTZ NOT NULL
+            );
+            ALTER TABLE kestrel_private_choices
+                ALTER COLUMN receipt DROP NOT NULL,
+                ADD COLUMN IF NOT EXISTS selected_receipt BYTEA;
+            CREATE TABLE IF NOT EXISTS kestrel_private_evidence (
+                receipt BYTEA PRIMARY KEY, observed_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+            );
+            CREATE INDEX IF NOT EXISTS kestrel_private_evidence_age ON kestrel_private_evidence(observed_at);
+        """)
+
+    def _seal(self, operation: bytes, turn: PrivateTurn) -> bytes:
+        nonce = os.urandom(12)
+        return nonce + self.cipher.encrypt(nonce, turn.model_dump_json().encode(), operation)
+
+    def _open(self, row) -> PrivateTurn:
+        data = row["sealed"]
+        turn = PrivateTurn.model_validate_json(self.cipher.decrypt(data[:12], data[12:], row["operation"]))
+        if turn.route.session != row["session"]:
+            raise TurnRefused("Invalid session")
+        return turn
+
+    async def observe(self, conn, operation: bytes) -> bool:
+        """Insert a terminal tombstone even for an unbound or denied message."""
+        if not conn.is_in_transaction() or len(operation) != 32:
+            raise ValueError("Require a transaction and keyed event digest")
+        return bool(
+            await conn.fetchval(
+                """
+            INSERT INTO kestrel_private_inbox(operation,campaign,account,state)
+            VALUES ($1,$2,$3,'discarded') ON CONFLICT DO NOTHING RETURNING TRUE
+        """,
+                operation,
+                self.budget.campaign,
+                self.account,
+            )
+        )
+
+    async def enqueue(self, conn, operation: bytes, event: IncomingText | UnsupportedMedia) -> bool:
+        route = await self.resolve(conn, event)
+        if route is None:
+            return False
+        quote = self.quote
+        if isinstance(event, UnsupportedMedia):
+            quote = CostCeiling(0, quote.delivery, quote.overhead)
+        if not await self.budget.reserve(conn, self.window, operation, route.session.bytes, quote):
+            return False
+        turn = PrivateTurn(route=route, event=event, quote=quote)
+        if not await conn.fetchval(
+            """
+            UPDATE kestrel_private_inbox SET state='queued',session=$2,sealed=$3
+            WHERE operation=$1 AND campaign=$4 AND account=$5 AND state='discarded' RETURNING TRUE
+        """,
+            operation,
+            route.session,
+            self._seal(operation, turn),
+            self.budget.campaign,
+            self.account,
+        ):
+            raise TurnRefused("Missing admission record")
+        return True
+
+    async def forget(self, conn, session: UUID) -> None:
+        await self.budget.cancel_binding(conn, session.bytes)
+        await conn.execute(
+            "DELETE FROM kestrel_private_choices WHERE campaign=$1 AND account=$2 AND session=$3",
+            self.budget.campaign,
+            self.account,
+            session,
+        )
+        await conn.execute(
+            """
+            UPDATE kestrel_private_inbox SET state='discarded',session=NULL,sealed=NULL,receipt=NULL
+            WHERE campaign=$1 AND account=$2 AND session=$3
+        """,
+            self.budget.campaign,
+            self.account,
+            session,
+        )
+
+    async def _reap(self, conn):
+        """Return unused reserves after an offline, cascading host deletion."""
+        await conn.execute("DELETE FROM kestrel_private_choices WHERE expires_at<=clock_timestamp()")
+        # Only transient receipt hashes expire. The sponsor ledger retains
+        # every unresolved claim until separately verified settlement.
+        await conn.execute(
+            "DELETE FROM kestrel_private_evidence WHERE observed_at <= clock_timestamp() - $1::interval",
+            self.evidence_retention,
+        )
+        rows = await conn.fetch(
+            """
+            SELECT DISTINCT i.operation FROM kestrel_private_inbox i
+            JOIN kestrel_sponsor_expenses e USING(campaign,operation)
+            WHERE i.campaign=$1 AND i.account=$2 AND i.state='discarded'
+              AND e.claimed_at IS NULL AND e.actual IS NULL
+        """,
+            self.budget.campaign,
+            self.account,
+        )
+        if rows:
+            async with conn.transaction():
+                for row in rows:
+                    await self.budget.cancel_operation(conn, row["operation"])
+
+    async def _session_heads(self, conn):
+        """Bound each fetch without skipping a busy owner's first turn."""
+        page_size = self.pool.get_max_size()
+        after = 0
+        while True:
+            rows = await conn.fetch(
+                """
+                SELECT session,operation,sequence FROM (
+                SELECT DISTINCT ON (session) session,operation,sequence,retry_at
+                FROM kestrel_private_inbox WHERE campaign=$1 AND account=$2
+                    AND state IN ('queued','generating','ready','sending')
+                ORDER BY session,sequence) AS heads
+                WHERE sequence>$3 AND (retry_at IS NULL OR retry_at<=clock_timestamp())
+                ORDER BY sequence LIMIT $4
+            """,
+                self.budget.campaign,
+                self.account,
+                after,
+                page_size,
+            )
+            for row in rows:
+                yield row
+            if len(rows) < page_size:
+                return
+            after = rows[-1]["sequence"]
+
+    @asynccontextmanager
+    async def next(self):
+        """One worker per session. Connection reset releases the lock even on cancellation."""
+        async with self.pool.acquire() as conn:
+            await self._reap(conn)
+            async for candidate in self._session_heads(conn):
+                session = str(candidate["session"])
+                if not await conn.fetchval("SELECT pg_try_advisory_lock(hashtextextended($1,0))", session):
+                    continue
+                try:
+                    row = await conn.fetchrow(
+                        """
+                        SELECT * FROM kestrel_private_inbox WHERE operation=$1
+                        AND state IN ('queued','generating','ready','sending') AND session=$2
+                        AND (retry_at IS NULL OR retry_at<=clock_timestamp())
+                    """,
+                        candidate["operation"],
+                        candidate["session"],
+                    )
+                    if row is not None:
+                        yield ChannelWork(self, conn, row)
+                        return
+                finally:
+                    await conn.execute("SELECT pg_advisory_unlock(hashtextextended($1,0))", session)
+            yield None
+
+    def receipt_scope(self, receipt: bytes) -> bytes:
+        if not receipt:
+            raise TurnRefused("Empty receipt")
+        prefix = json.dumps([self.budget.campaign, self.account]).encode()
+        return hashlib.sha256(prefix + receipt).digest()
+
+    async def delivered(self, conn, receipt: bytes) -> bool:
+        receipt = self.receipt_scope(receipt)
+        # Serialize with acceptance even when Meta's status beats the HTTP response.
+        await self.budget.lock(conn)
+        if await conn.fetchval(
+            "SELECT TRUE FROM kestrel_sponsor_expenses WHERE campaign=$1 AND receipt=$2 AND actual IS NOT NULL",
+            self.budget.campaign,
+            receipt,
+        ):
+            return False
+        await conn.execute(
+            "INSERT INTO kestrel_private_evidence(receipt) VALUES($1) ON CONFLICT DO NOTHING", receipt
+        )
+        return await self.match_receipt(conn, receipt)
+
+    async def match_receipt(self, conn, receipt: bytes) -> bool:
+        if not await conn.fetchval("SELECT TRUE FROM kestrel_private_evidence WHERE receipt=$1", receipt):
+            return False
+        confirmed = await self.budget.confirm_delivery(conn, receipt)
+        if confirmed:
+            await conn.execute(
+                """
+                UPDATE kestrel_private_inbox SET state='delivered',receipt=NULL WHERE receipt=$1 AND state='accepted' AND campaign=$2 AND account=$3
+            """,
+                receipt,
+                self.budget.campaign,
+                self.account,
+            )
+            await conn.execute("DELETE FROM kestrel_private_evidence WHERE receipt=$1", receipt)
+        return confirmed
+
+
+class ChannelWork:
+    def __init__(self, inbox: PrivateInbox, conn, row):
+        self.inbox, self.conn, self.operation = inbox, conn, row["operation"]
+        self.turn, self.state = inbox._open(row), row["state"]
+
+    def require_dispatch_boundary(self):
+        if self.conn.is_in_transaction():
+            raise TurnRefused("A paid claim requires its own committed transaction")
+
+    async def unsent(self):
+        """Only a definitive pre-send failure can release a dispatched claim."""
+        async with self.conn.transaction():
+            await self.inbox.budget.reconcile(self.conn, self.operation, Expense.DELIVERY, 0)
+            await self.conn.execute(
+                """
+                 UPDATE kestrel_private_inbox SET state='discarded',session=NULL,sealed=NULL
+                  WHERE operation=$1 AND state='sending'
+            """,
+                self.operation,
+            )
+        self.state = "discarded"
+
+    async def defer_preparation(self, delay: float) -> bool:
+        """Back off only a saved reply with no delivery claim, never past its authority."""
+        return bool(await self.conn.fetchval(
+            """
+            UPDATE kestrel_private_inbox SET retry_at=LEAST($2, clock_timestamp()+$3::interval)
+            WHERE operation=$1 AND state='ready' AND clock_timestamp()<$2 RETURNING TRUE
+            """,
+            self.operation,
+            min(self.turn.route.expires_at, self.inbox.window.ends_at),
+            timedelta(seconds=delay),
+        ))
+
+    async def discard(self):
+        async with self.conn.transaction():
+            await self.inbox.budget.cancel_operation(self.conn, self.operation)
+            await self.conn.execute(
+                """
+                UPDATE kestrel_private_inbox SET session=NULL,sealed=NULL,
+                state=CASE WHEN state IN ('sending','generating') THEN 'unknown' ELSE 'discarded' END
+                WHERE operation=$1 AND state IN ('queued','ready','generating','sending')
+            """,
+                self.operation,
+            )
+
+    async def claim(self, item: Expense):
+        """Commit before the external effect, after the host has prepared all other inputs."""
+        self.require_dispatch_boundary()
+        turn, box, conn = self.turn, self.inbox, self.conn
+        if item not in (Expense.MODEL, Expense.DELIVERY):
+            raise TurnRefused("Not a dispatchable expense")
+        model = item == Expense.MODEL
+        previous = "queued" if model or isinstance(turn.event, UnsupportedMedia) else "ready"
+        current = "generating" if model else "sending"
+        async with conn.transaction():
+            if (
+                await box.resolve(conn, turn.event) != turn.route
+                or self.state != previous
+                or (model and not isinstance(turn.event, IncomingText))
+                or turn.quote.delivery != box.quote.delivery
+                or turn.quote.overhead != box.quote.overhead
+                or (isinstance(turn.event, IncomingText) and turn.quote.model != box.quote.model)
+            ):
+                raise TurnRefused("Expired or changed authority")
+            items = [item]
+            if previous == "queued" and turn.quote.overhead:
+                items.insert(0, Expense.OVERHEAD)
+            for expense in items:
+                if not await box.budget.claim(
+                    conn,
+                    box.window,
+                    self.operation,
+                    turn.route.session.bytes,
+                    expense,
+                    turn.quote.amount(expense),
+                    expires_at=turn.route.expires_at,
+                ):
+                    raise TurnRefused("Expense no longer authorized")
+            if not await conn.fetchval(
+                """
+                UPDATE kestrel_private_inbox SET state=$3 WHERE operation=$1 AND state=$2 RETURNING TRUE
+            """,
+                self.operation,
+                previous,
+                current,
+            ):
+                raise TurnRefused("Turn already claimed")
+            if Expense.OVERHEAD in items:
+                await box.budget.reconcile(conn, self.operation, Expense.OVERHEAD, turn.quote.overhead)
+        self.state = current
+
+    def prepare_reply(self, text: str, *, buttons: list[ReplyButton] | None = None) -> PrivateReply:
+        """Pass routing metadata only. Never echo private input into the outbound RPC."""
+        incoming = self.turn.event
+        if isinstance(incoming, IncomingText):
+            incoming = incoming.model_copy(update={"text": "[redacted]"})
+        try:
+            reply = PrivateReply(account=self.inbox.account, incoming=incoming, text=text, buttons=buttons)
+            validate_host_ingress_payload(reply.model_dump(mode="json"))
+        except (ValidationError, ProtocolError):
+            raise TurnRefused("Reply exceeds the channel contract") from None
+        return reply
+
+    async def generated(self, text: str):
+        if not text.strip() or self.state != "generating":
+            raise TurnRefused("No generated response")
+        self.prepare_reply(text)
+        turn = self.turn.model_copy(update={"reply": text})
+        async with self.conn.transaction():
+            # A command or a local refusal can produce text without a model
+            # call. Keep the ceiling held until actual usage is reconciled.
+            if not await self.conn.fetchval(
+                """
+                UPDATE kestrel_private_inbox SET state='ready',sealed=$2
+                WHERE operation=$1 AND state='generating' RETURNING TRUE
+            """,
+                self.operation,
+                self.inbox._seal(self.operation, turn),
+            ):
+                raise TurnRefused("Session withdrawn")
+        self.state, self.turn = "ready", turn
+
+    def reply(self, media_notice: str) -> PrivateReply:
+        if isinstance(self.turn.event, UnsupportedMedia) and self.state == "queued":
+            text = media_notice
+        elif self.state == "ready" and self.turn.reply:
+            text = self.turn.reply
+        else:
+            raise TurnRefused("No reply ready")
+        return self.prepare_reply(text)
+
+    async def accepted(self, receipt: bytes):
+        """Keep only the receipt digest. The agent owns the sole conversation transcript."""
+        receipt = self.inbox.receipt_scope(receipt)
+        if self.state != "sending":
+            raise TurnRefused("No pending send")
+        async with self.conn.transaction():
+            await self.inbox.budget.record_pending(self.conn, self.operation, Expense.DELIVERY, receipt)
+            await self.conn.execute(
+                """
+                UPDATE kestrel_private_inbox SET state='accepted',receipt=$2,session=NULL,sealed=NULL
+                WHERE operation=$1 AND state='sending'
+            """,
+                self.operation,
+                receipt,
+            )
+            await self.inbox.match_receipt(self.conn, receipt)
+        self.state = "accepted"
