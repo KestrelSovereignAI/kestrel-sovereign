@@ -1947,9 +1947,8 @@ class ConstitutionMixin:
             self._feature_lifecycle_repair_verified = False
 
         # Boot-time integrity enforcement must not depend on a provider. A
-        # consent reflection invokes an LLM (and model discovery), and the
-        # conversation event below requests a provider embedding. Replaying
-        # either on every cold restore both incurs cost and delays the safety
+        # consent reflection invokes an LLM (and model discovery). Replaying
+        # it on every cold restore both incurs cost and delays the safety
         # latch. The durable constitution-state event is the startup audit
         # record; retain the conversational notification only for a first
         # transition after the agent is ready.
@@ -2005,6 +2004,10 @@ class ConstitutionMixin:
         privacy_agent = getattr(self, "privacy_agent", None)
         if notify_conversation and privacy_agent is not None:
             try:
+                # Written under the state guard, and at turn admission under
+                # CONVERSATION as well. Depending on the route, a provider
+                # embedding can wait for tens of minutes or without bound, so
+                # the notice is stored without one (#4462).
                 await privacy_agent.add_conversation(
                     role="system",
                     content=f"SAFE MODE ACTIVATED: {reason}",
@@ -2013,6 +2016,7 @@ class ConstitutionMixin:
                         "reason": reason,
                         "timestamp": self._get_timestamp(),
                     },
+                    embed=False,
                 )
             except Exception as exc:  # noqa: BLE001 - boundary is already durable
                 from kestrel_sovereign.execution_custody import (

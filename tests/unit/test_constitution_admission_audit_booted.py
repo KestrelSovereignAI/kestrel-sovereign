@@ -6,11 +6,13 @@ AuditAnchorFeature) and scripts only what its providers answer, to show:
 
 - a failed audit at admission enters Safe Mode with the integrity cause; the
   Safe Mode entry's consent reflection runs once, inside locked admission,
-  and its conversation event makes one embedding; no cognition request is
-  made for the turn and no admission token is installed;
+  and its conversation event is stored with no embedding; no cognition
+  request is made for the turn and no admission token is installed;
 - while that reflection runs, ``!safe-mode`` and ``!verify-constitution``
   wait on the constitution state guard admission holds, and both answer
   once admission ends;
+- with every embedding request blocked forever, that Safe Mode entry still
+  ends and both recovery commands answer within 10 s;
 - the pass path, the anchor hook included, makes no model, provider or
   embedding call and opens no remote connection, below and at the
   auto-anchor threshold.
@@ -82,7 +84,7 @@ class _Providers:
     are told apart by the reflection's system prompt.
     """
 
-    def __init__(self, agent, monkeypatch):
+    def __init__(self, agent, monkeypatch, *, embedding_adapter=None):
         self.reflection_entered = asyncio.Event()
         self.reflection_gate = asyncio.Event()
         self.reflection_gate.set()
@@ -94,7 +96,7 @@ class _Providers:
             **(service.config or {}), "route_priority": [provider["name"]],
         })
         monkeypatch.setattr(service, "_mandate_preference", {})
-        self.adapter = UsageReportingAdapter()
+        self.adapter = embedding_adapter or UsageReportingAdapter()
         embedding = service._new_embedding_service(_provider(self.adapter))
         monkeypatch.setattr(service, "get_embedding_service", lambda *_a, **_k: embedding)
 
@@ -212,21 +214,25 @@ def _record_safe_mode_entries(agent):
     return entries
 
 
-def _record_reflections(agent, monkeypatch):
-    """Record each consent reflection: its action, where it ran, its duration.
+def _inside_locked_admission(agent):
+    """Whether the calling task holds the state guard and the live turn.
 
-    "Inside locked admission" means the calling task holds both the
-    constitution state guard and the live turn, the CONVERSATION hold.
+    The live turn is the CONVERSATION hold.
     """
+    return (
+        vars(agent).get("_constitution_state_lock_owner") is asyncio.current_task()
+        and _live_turn_binding(agent) is not None
+    )
+
+
+def _record_reflections(agent, monkeypatch):
+    """Record each consent reflection: its action, where it ran, its duration."""
     consent = agent.features["ConsentFeature"]
     native = consent.request_consent
     calls = []
 
     async def recorded(action_type, details):
-        inside_admission = (
-            vars(agent).get("_constitution_state_lock_owner") is asyncio.current_task()
-            and _live_turn_binding(agent) is not None
-        )
+        inside_admission = _inside_locked_admission(agent)
         start = time.monotonic()
         record = await native(action_type, details)
         calls.append((action_type, inside_admission, time.monotonic() - start, record))
@@ -257,6 +263,63 @@ def _waits_for_the_state_guard(task):
         "ConstitutionMixin._constitution_state_guard" in frames
         and "Lock.acquire" in {frame.name for frame in parked_frames(task)}
     )
+
+
+async def _notice_row_vectors(agent):
+    """``(embedding_vec, embedding_profile_id)`` of each persisted Safe Mode notice."""
+    storage = agent._raw_storage
+    rows = await storage.conversation.get_full_history_with_ids()
+    vectors = []
+    for row in rows:
+        if row["role"] == "system" and str(row["content"]).startswith("SAFE MODE ACTIVATED"):
+            stored = await storage.db.fetchone(
+                "SELECT embedding_vec, embedding_profile_id FROM conversation_history "
+                "WHERE id = ?",
+                (row["id"],),
+            )
+            vectors.append(tuple(stored))
+    return vectors
+
+
+class _EmbeddingNeverAnswers(UsageReportingAdapter):
+    """An embedding route whose every request waits forever."""
+
+    def __init__(self):
+        super().__init__()
+        self.never = asyncio.Event()
+
+    async def _respond(self, payload, usage_sink):
+        self.texts.append(payload)
+        self.started.set()
+        await self.never.wait()
+
+
+def _instant_consent(agent, monkeypatch):
+    """A consent reflection that answers at once, recording where it ran."""
+    consent = agent.features["ConsentFeature"]
+    calls = []
+    entered = asyncio.Event()
+
+    async def instant(action_type, details):
+        calls.append((action_type, _inside_locked_admission(agent)))
+        entered.set()
+
+    monkeypatch.setattr(consent, "request_consent", instant)
+    return calls, entered
+
+
+def _record_embed_requests(agent, monkeypatch):
+    """The content of every conversation write that asked for an embedding."""
+    store = agent._raw_storage.conversation
+    native = store._maybe_embed
+    contents = []
+
+    async def recorded(content):
+        contents.append(content)
+        return await native(content)
+
+    monkeypatch.setattr(store, "_maybe_embed", recorded)
+    return contents
 
 
 @pytest.mark.asyncio
@@ -291,12 +354,12 @@ async def test_a_failed_admission_audit_with_consent_loaded(
         # Neither the pre-lock nor the locked gate installed an admission token.
         assert tokens == [None, None]
         # No cognition request for the turn. The Safe Mode entry made its own
-        # two, counted apart: the reflection's chat request and the
-        # conversation event's embedding.
+        # chat request, counted apart: the reflection's. Its conversation
+        # event is stored without an embedding.
         assert providers.cognition == 0
         assert providers.reflections == 1
-        assert len(providers.embeddings) == 1
-        assert "SAFE MODE ACTIVATED" in str(providers.embeddings[0])
+        assert providers.embeddings == []
+        assert await _notice_row_vectors(agent) == [(None, None)]
         assert agent._safe_mode is True
         assert agent._safe_mode_cause == SafeModeCause.INTEGRITY.value
         assert FINDING in agent._safe_mode_reason
@@ -359,6 +422,75 @@ async def test_recovery_commands_wait_behind_the_admission_safe_mode_entry(tmp_p
         [(action, inside_admission, _seconds, record)] = reflections
         assert action == "safe_mode_entry" and inside_admission
         assert record is not None and record.timed_out is False
+
+
+@pytest.mark.asyncio
+async def test_recovery_commands_answer_while_every_embedding_hangs(tmp_path, monkeypatch):
+    """A hung embedding route cannot hold a Safe Mode entry at turn admission.
+
+    The path under test is turn admission: ``process_input`` → the locked
+    ``_genesis_audit_cognition_block`` →
+    ``_run_due_constitution_audit_locked(source="turn_admission")`` →
+    ``enter_safe_mode`` → ``_enter_safe_mode_locked``. That entry writes the
+    ``SAFE MODE ACTIVATED`` notice through ``privacy_agent.add_conversation``
+    while it holds the constitution state guard and the turn holds
+    CONVERSATION. Here every embedding request waits forever and the consent
+    reflection answers at once, so an embedding request from the notice write
+    would hold both indefinitely. The write passes ``embed=False``: no
+    embedding is requested, the row is stored with no vector, and
+    ``!safe-mode`` and ``!verify-constitution``, queued behind that
+    admission, each answer within 10 s (rv-4462-4).
+    """
+    adapter = _EmbeddingNeverAnswers()
+    async with _agent(tmp_path, name="AdmissionStall", features={"ConsentFeature"}) as agent:
+        providers = _Providers(agent, monkeypatch, embedding_adapter=adapter)
+        await _deadline_passes_during_the_wait(agent)
+        _fail_audits_outside_the_commit(agent)
+        consents, entered = _instant_consent(agent, monkeypatch)
+        embed_requests = _record_embed_requests(agent, monkeypatch)
+        native_routine = ConstitutionMixin._run_due_constitution_audit_locked
+        sources = []
+
+        async def observed_routine(self, **kwargs):
+            sources.append(kwargs["source"])
+            return await native_routine(self, **kwargs)
+
+        monkeypatch.setattr(ConstitutionMixin, "_run_due_constitution_audit_locked", observed_routine)
+        tasks = []
+        try:
+            turn = asyncio.create_task(agent.process_input("hello"))
+            tasks.append(turn)
+            await asyncio.wait_for(entered.wait(), 10)
+            # The Safe Mode entry at admission is under way and still holds
+            # the state guard and CONVERSATION; both commands queue behind it.
+            assert not turn.done()
+            safe_mode = asyncio.create_task(
+                agent.process_input("!safe-mode", caller=CallerContext.sovereign())
+            )
+            verify = asyncio.create_task(agent.process_input("!verify-constitution"))
+            tasks.extend([safe_mode, verify])
+            status = await asyncio.wait_for(safe_mode, 10)
+            verification = await asyncio.wait_for(verify, 10)
+            result = await asyncio.wait_for(turn, 10)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+        assert status.startswith("🚨 SAFE MODE ACTIVE"), status
+        assert FINDING in verification, verification
+        assert "SAFE MODE ACTIVE" in result, result
+        assert sources[0] == "turn_admission"
+        # One Safe Mode entry notified the conversation, inside locked admission.
+        assert consents == [("safe_mode_entry", True)]
+        # The notice row never asked for an embedding, so none was awaited.
+        assert not any(str(content).startswith("SAFE MODE ACTIVATED") for content in embed_requests)
+        assert not any("SAFE MODE ACTIVATED" in str(text) for text in adapter.texts)
+        assert await _notice_row_vectors(agent) == [(None, None)]
+        assert providers.cognition == 0
+        assert agent._safe_mode is True
+        assert agent._safe_mode_cause == SafeModeCause.INTEGRITY.value
 
 
 def _seed_unanchored_entries(agent, count):
