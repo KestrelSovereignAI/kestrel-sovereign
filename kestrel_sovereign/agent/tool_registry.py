@@ -117,6 +117,10 @@ class _ToolExecution:
     tool_name: str | None = None
     owner: str | None = None
     owner_lease: object | None = None
+    # The selected tool's declared effect boundary for this call (#4096, R11).
+    # ``started`` still means the handler was entered; a failure raised before
+    # the boundary was marked is known, not uncertain (``refused_before_effect``).
+    effect_boundary: object | None = None
 
     def capture_registration(self, agent, tool_name, tool, binding=None):
         """Snapshot the engine's own selection, before any awaited approval."""

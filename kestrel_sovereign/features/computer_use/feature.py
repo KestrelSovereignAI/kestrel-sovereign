@@ -46,6 +46,7 @@ from kestrel_sovereign.paths import agent_workspace_path
 from kestrel_sovereign.constitution.hierarchy import DANGEROUS_CAPABILITIES
 from kestrel_sovereign.execution_custody import is_tool_execution_terminal_error
 from kestrel_sovereign.features.base import Feature, tool
+from kestrel_sovereign.tools.effect_journal import declares_effect_boundary, mark_tool_effect_boundary
 from kestrel_sdk.tools.result import ToolResult, ToolResultStatus
 from kestrel_sdk.tools.base import ToolCategory
 
@@ -769,6 +770,17 @@ class ComputerUseFeature(Feature):
         and the caller settled the call as an unconfirmed effect. Execution
         control is audited the same way and then re-raised, because it is
         the host's to act on, not a result.
+
+        Each tool marks its effect boundary only once this returns allowed
+        (#4096, R11). On a door that passes the tool's boundary to
+        ``execute_tool_effect`` (today only the direct-tool door,
+        ``_dispatch_direct_tool``), an ordinary error raised before the mark
+        is a known failure. Every other door (the named/governed door, the
+        feature-subagent leaf, the scheduler) passes no boundary, so the mark
+        does nothing there and the original rule holds: an ordinary error
+        raised after the handler started is an uncertain effect. Nothing here
+        can run the operation later: approving a request whose waiting call
+        has gone runs nothing, it only records the decision.
         """
         allowed_by: List[str] = []
         payload = dict(base_payload)
@@ -1268,6 +1280,7 @@ class ComputerUseFeature(Feature):
         category=ToolCategory.FILE_OPERATIONS,
         command_prefix="!fs-read",
     )
+    @declares_effect_boundary
     async def fs_read(self, path: str) -> ToolResult:
         """Read a file the sovereign has authorized.
 
@@ -1283,6 +1296,7 @@ class ComputerUseFeature(Feature):
         )
         if not outcome:
             return ToolResult.failed(error=outcome.denied_reason)
+        mark_tool_effect_boundary()
 
         payload = outcome.payload  # type: ignore[attr-defined]
         resolved = Path(payload["path"])
@@ -1327,6 +1341,7 @@ class ComputerUseFeature(Feature):
         category=ToolCategory.FILE_OPERATIONS,
         command_prefix="!fs-list",
     )
+    @declares_effect_boundary
     async def fs_list(self, path: str) -> ToolResult:
         """List a directory the sovereign has authorized.
 
@@ -1342,6 +1357,7 @@ class ComputerUseFeature(Feature):
         )
         if not outcome:
             return ToolResult.failed(error=outcome.denied_reason)
+        mark_tool_effect_boundary()
 
         payload = outcome.payload  # type: ignore[attr-defined]
         resolved = Path(payload["path"])
@@ -1381,6 +1397,7 @@ class ComputerUseFeature(Feature):
         category=ToolCategory.FILE_OPERATIONS,
         command_prefix="!fs-write",
     )
+    @declares_effect_boundary
     async def fs_write(self, path: str, content: str) -> ToolResult:
         """Write to a file (always approval-gated).
 
@@ -1410,6 +1427,7 @@ class ComputerUseFeature(Feature):
         )
         if not outcome:
             return ToolResult.failed(error=outcome.denied_reason)
+        mark_tool_effect_boundary()
 
         payload = outcome.payload  # type: ignore[attr-defined]
         resolved = Path(payload["path"])
@@ -1446,6 +1464,7 @@ class ComputerUseFeature(Feature):
         category=ToolCategory.FILE_OPERATIONS,
         command_prefix="!fs-edit",
     )
+    @declares_effect_boundary
     async def fs_edit(
         self, path: str, old_text: str, new_text: str, occurrence: int = 1
     ) -> ToolResult:
@@ -1518,6 +1537,7 @@ class ComputerUseFeature(Feature):
         )
         if not outcome:
             return ToolResult.failed(error=outcome.denied_reason)
+        mark_tool_effect_boundary()
 
         payload = outcome.payload  # type: ignore[attr-defined]
         resolved = Path(payload["path"])
@@ -1573,6 +1593,7 @@ class ComputerUseFeature(Feature):
         category=ToolCategory.SYSTEM,
         command_prefix="!shell",
     )
+    @declares_effect_boundary
     async def shell(
         self,
         command: str,
@@ -1719,6 +1740,7 @@ class ComputerUseFeature(Feature):
         )
         if not outcome:
             return ToolResult.failed(error=outcome.denied_reason)
+        mark_tool_effect_boundary()
 
         payload = outcome.payload  # type: ignore[attr-defined]
         resolved_cwd = Path(payload["cwd"]) if payload.get("cwd") else None

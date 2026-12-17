@@ -84,6 +84,60 @@ def _requires_original_terminal_error(error: BaseException | None) -> bool:
             for item in execution_evidence_carriers(error)))
 
 
+_EFFECT_BOUNDARY_DECLARATION = '_kestrel_tool_effect_boundary'
+
+
+@dataclass(eq=False, repr=False)
+class ToolEffectBoundary:
+    """Where one call of a declaring tool may begin its effect (#4096, R11).
+
+    A tool declares a boundary with :func:`declares_effect_boundary` and marks
+    it with :func:`mark_tool_effect_boundary` at the last point before its
+    first side effect. Nothing it does before the mark may be able to cause
+    the effect later without a new call: a queued job, a deferred execution or
+    an approval whose grant runs the effect goes after the mark.
+    """
+
+    marked: bool = False
+
+
+def declares_effect_boundary(func):
+    """Declare that a ``@tool`` method marks its effect boundary.
+
+    The declaration belongs to the tool selected for a call, so code the tool
+    calls cannot declare a boundary for it. It takes effect only on a door
+    that passes the boundary to :func:`execute_tool_effect` (today only the
+    direct-tool door). An undeclared tool, or a declared one run through any
+    other door, keeps the original rule: any ordinary failure raised after its
+    handler started is an uncertain effect.
+    """
+    setattr(func, _EFFECT_BOUNDARY_DECLARATION, True)
+    return func
+
+
+def method_declares_effect_boundary(func) -> bool:
+    """Whether a ``@tool`` method (or its bound method) declared a boundary."""
+    return getattr(func, _EFFECT_BOUNDARY_DECLARATION, False) is True
+
+
+def tool_effect_boundary(tool: object) -> ToolEffectBoundary | None:
+    """A new boundary for one call of ``tool``, or None when it declares none."""
+    return ToolEffectBoundary() if getattr(tool, 'declares_effect_boundary', False) is True else None
+
+
+def refused_before_effect(boundary: ToolEffectBoundary | None, error: BaseException | None) -> bool:
+    """Whether a raised ``error`` is a known failure because the effect never began.
+
+    Only a declared boundary that was not marked qualifies, and never by the
+    error's type: an ``OSError`` can come from either side of an effect.
+    Cancellation, terminal errors and errors that carry reconciliation
+    evidence keep their original classification.
+    """
+    return (boundary is not None and not boundary.marked and error is not None
+        and not _requires_original_terminal_error(error)
+        and not requires_tool_effect_reconciliation(error))
+
+
 def _record_uncertain_effect(turn, error: BaseException, *,
         message: str = 'tool_effect_outcome_unconfirmed') -> BaseException:
     """Retain the original cause once, independently of acknowledged claims."""
@@ -319,6 +373,23 @@ _current_execution: ContextVar[_ToolEffectExecution | None] = ContextVar(
 )
 
 
+# Like the execution proof, the boundary belongs to the claimed handler and
+# what it runs in its own context; a turn-scope handoff does not carry it.
+_current_boundary: ContextVar[ToolEffectBoundary | None] = ContextVar(
+    'kestrel_tool_effect_boundary', default=None,
+)
+
+
+def mark_tool_effect_boundary() -> None:
+    """Record that the running call's effect may begin from this point on.
+
+    A no-op outside a claimed call of a tool that declared a boundary.
+    """
+    boundary = _current_boundary.get()
+    if boundary is not None:
+        boundary.marked = True
+
+
 def current_tool_effect_execution(owner: Any) -> _ToolEffectExecution:
     """Require the exact running handler, rather than a journal description."""
     frame = _current_execution.get()
@@ -467,12 +538,19 @@ async def execute_tool_effect(
     expected_generation: int | None = None,
     execution_lifetime: Callable[[], AbstractAsyncContextManager] | None = None,
     witness: object | None = None,
+    effect_boundary: ToolEffectBoundary | None = None,
 ) -> Any:
     """Claim durably and revalidate the selected registration before execution.
 
     The registry generation is retained in claim evidence, but admission uses
     the selected tool's validator. Unrelated tools can mount or unmount while
     a claim waits for permission.
+
+    ``effect_boundary`` is the selected tool's declared boundary (#4096, R11).
+    An ordinary failure it raises before marking it settles ``RETURNED_ERROR``
+    and fences nothing, as a known conflict does; after the mark, or with no
+    declared boundary, it settles ``UNCONFIRMED``. A journaled effect started
+    inside the handler marks the handler's boundary too.
     """
     turn = current_tool_effect_turn(owner)
     if turn is None:
@@ -542,10 +620,16 @@ async def execute_tool_effect(
                     frame = (_ToolEffectExecution(owner, turn, claim, witness,
                         arguments_json, asyncio.current_task()) if witness is not None else None)
                     execution_token = _current_execution.set(frame)
+                    enclosing = _current_boundary.get()
+                    if enclosing is not None:
+                        # This effect is the enclosing handler's effect too.
+                        enclosing.marked = True
+                    boundary_token = _current_boundary.set(effect_boundary)
                     try:
                         started = True
                         result = await execute()
                     finally:
+                        _current_boundary.reset(boundary_token)
                         if frame is not None:
                             frame.live = False
                         _current_execution.reset(execution_token)
@@ -560,14 +644,15 @@ async def execute_tool_effect(
                 error = execution_error
             finally:
                 _current_claim.reset(token)
-            known_conflict = not returned and is_known_tool_conflict(error)
+            known_failure = not returned and (is_known_tool_conflict(error)
+                or refused_before_effect(effect_boundary, error))
             state = (
                 "NOT_EXECUTED" if not started else
-                "RETURNED_ERROR" if known_conflict else
+                "RETURNED_ERROR" if known_failure else
                 "UNCONFIRMED" if error is not None else
                 "RETURNED_ERROR" if returned_error else "RETURNED_OK"
             )
-            if started and error is not None and not known_conflict:
+            if started and error is not None and not known_failure:
                 error = _record_uncertain_effect(turn, error)
             try:
                 # Ordinary SQL authority is required. A revoked runtime may
