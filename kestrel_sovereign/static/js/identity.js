@@ -6,7 +6,7 @@
 import API from './api.js';
 import { state, PRIVACY_MODES, Toast, Modal, loadCommands, renderTextError } from './ui.js';
 import { renderIdentityDangerZone } from './identity-danger-zone.js';
-import { disconnectNotifications, connectNotifications, loadModels, updateContextStatus, updateThinkingIndicator, mountChatPane, wipeAgentChatPane, setPaneAwaitingNewSession, refreshAgentThinkingDot, stopAgentDetailed, prepareHostStop, renderModelFooterHtml, appendMessagePart, renderSignalWakeChip, handleRestartStatus, renderAgentContentHtml, mountToolRenderers, messageAttachmentsHtml, appendExternalAssistantLabel } from './chat.js';
+import { disconnectNotifications, connectNotifications, loadModels, updateContextStatus, updateThinkingIndicator, mountChatPane, wipeAgentChatPane, setPaneAwaitingNewSession, refreshAgentThinkingDot, stopAgentDetailed, prepareHostStop, renderModelFooterHtml, appendMessagePart, renderHistoryNotice, handleRestartStatus, renderAgentContentHtml, mountToolRenderers, messageAttachmentsHtml, appendExternalAssistantLabel } from './chat.js';
 import { forceScrollToBottom } from './chat_scroll.js';
 import { generateIdenticon } from './identicon.js';
 // #2199: the standalone conversations pane is now a `mountConversations`
@@ -2030,12 +2030,9 @@ window.loadConversation = async function(sessionId, options = {}) {
                 continue;
             }
 
-            // A persisted COGNITION signal wake collapses to a compact
-            // "Autonomous wake" chip rather than surfacing the raw internal
-            // instruction template as a user message. Shared with history.js
-            // so both conversation loaders render it identically.
-            if (msg.role === 'user' && msg.metadata && msg.metadata.signal_wake) {
-                renderSignalWakeChip(msg, chatContainer);
+            // Keep machine-authored context readable and separately attributed.
+            if (msg.role === 'operator_notice' || (msg.role === 'user' && msg.metadata?.signal_wake)) {
+                renderHistoryNotice(msg, chatContainer);
                 continue;
             }
 

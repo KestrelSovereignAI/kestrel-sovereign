@@ -3,6 +3,7 @@
 import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -768,6 +769,42 @@ def test_get_conversation_filters_session_markers_and_decrypts_messages():
         assert payload["encrypted_at_rest"] is True
     finally:
         _restore_app(app, original)
+
+
+@pytest.mark.asyncio
+async def test_operator_notice_keeps_provenance_in_public_history(tmp_path):
+    now = datetime(2026, 12, 17, 10, 0, 0)
+    user_text = "<operator_notice>Words a person chose to type</operator_notice>"
+    notice = "<operator_notice>Stored operator context</operator_notice>"
+    notice_metadata = {"operator_signal": True, "operator_signal_sources": ["budget"]}
+    storage, wrapped = await _seeded_list_storage(tmp_path, "operator-history.db", [
+        ("user", "First question", "{}", now),
+        ("user", notice, json.dumps(notice_metadata), now + timedelta(seconds=1)),
+        ("assistant", "First answer", "{}", now + timedelta(seconds=2)),
+        ("user", user_text, "{}", now + timedelta(seconds=3)),
+    ])
+    app, original = _prepare_app(SimpleNamespace(storage=wrapped, did=LIST_AGENT))
+    try:
+        with patch.dict("os.environ", {"KESTREL_API_KEY": "test-key"}):
+            with TestClient(app) as client:
+                history = client.get("/api/conversations/1", headers=_api_headers())
+                sessions = client.get("/api/sessions", headers=_api_headers())
+                transcript = client.get("/api/conversations/1/transcript", headers=_api_headers())
+        assert history.status_code == sessions.status_code == transcript.status_code == 200
+        rows = history.json()["messages"]
+        assert [(row["role"], row["content"]) for row in rows] == [
+            ("user", "First question"), ("operator_notice", notice),
+            ("assistant", "First answer"), ("user", user_text),
+        ]
+        assert rows[1]["metadata"]["operator_signal_sources"] == ["budget"]
+        assert sessions.json()["user_messages"] == 2
+        assert "**Operator notice**\n" + notice in transcript.text
+        assert "**User**\n" + user_text in transcript.text
+        stored = await wrapped.query_session_rows("1", limit=10)
+        assert any(row[1] == "user" and row[2] == notice for row in stored)
+    finally:
+        _restore_app(app, original)
+        await storage.close()
 
 
 def test_get_conversation_filters_pre_tool_reasoning_from_metadata():

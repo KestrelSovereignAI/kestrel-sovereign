@@ -40,13 +40,24 @@ def _public_metadata(meta):
     return public
 
 
+def _display_role(role, metadata):
+    """Attribute a stored provider fallback by provenance in public history."""
+    if role == "user" and isinstance(metadata, dict) and metadata.get("operator_signal"):
+        return "operator_notice"
+    return role
+
+
 @router.get("/sessions")
 async def list_sessions(request: Request, limit: int = Query(50, ge=1, le=500)):
     """List conversation sessions with summary info."""
     try:
         agent = get_agent(request)
         storage = agent.storage
-        history = await storage.get_conversation_history(limit)
+        stored = await storage.get_conversation_history(limit)
+        history = [
+            {**message, "role": _display_role(message.get("role"), message.get("metadata"))}
+            for message in stored
+        ]
         for message in history:
             if "metadata" in message:
                 public_meta = _public_metadata(message.get("metadata"))
@@ -392,7 +403,7 @@ async def get_conversation(request: Request, session_id: str, limit: int = Query
 
             message = {
                 "id": msg_id,
-                "role": role,
+                "role": _display_role(role, meta),
                 "content": display_content,
                 "encrypted": is_encrypted or decryption_failed,
                 "metadata": _public_metadata(meta),
@@ -1016,8 +1027,9 @@ async def get_conversation_transcript(request: Request, session_id: str, decrypt
             role_display = {
                 "user": "**User**",
                 "assistant": "**Assistant**",
-                "system": "_System_"
-            }.get(role, f"**{role.capitalize()}**")
+                "system": "_System_",
+                "operator_notice": "**Operator notice**",
+            }.get(_display_role(role, meta), f"**{role.capitalize()}**")
 
             # Add message to transcript
             time_str = timestamp.strftime("%H:%M:%S")
