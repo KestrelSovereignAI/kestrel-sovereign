@@ -1458,6 +1458,12 @@ class AnthropicAdapter(LLMAdapter):
 
         return messages
 
+    def _project_tool_names(
+        self, params: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        """Return the outbound request and its wire-to-registry tool names."""
+        return params, {}
+
     def _convert_tools_to_anthropic_format(
         self,
         tools: List[Dict[str, Any]]
@@ -1567,6 +1573,7 @@ class AnthropicAdapter(LLMAdapter):
             # refresh the access token if it is near expiry. No-ops on the
             # API-key route. See _apply_oauth_request_shaping / CLAUDE_CODE_IDENTITY.
             api_params = self._apply_oauth_request_shaping(api_params)
+            api_params, tool_names = self._project_tool_names(api_params)
             await self._ensure_fresh_oauth_token(client)
             model_ceiling = await self._apply_output_ceiling(
                 client, model, api_params, kwargs, cancel_token,
@@ -1617,7 +1624,8 @@ class AnthropicAdapter(LLMAdapter):
             if cut_block is not None:
                 logger.warning(
                     "Dropping tool call %s from an Anthropic response cut by "
-                    "%s: its arguments are incomplete", cut_block.name, stop_reason,
+                    "%s: its arguments are incomplete",
+                    tool_names.get(cut_block.name, cut_block.name), stop_reason,
                 )
 
             # Parse response. The text is every text block in order, joined as
@@ -1637,7 +1645,7 @@ class AnthropicAdapter(LLMAdapter):
                         parsed_tool_calls = []
                     parsed_tool_calls.append(ToolCall(
                         id=block.id,
-                        name=block.name,
+                        name=tool_names.get(block.name, block.name),
                         arguments=decode_tool_arguments(block.input)
                     ))
             content = "".join(text_blocks) if text_blocks else None
@@ -1779,6 +1787,7 @@ class AnthropicAdapter(LLMAdapter):
             # refresh the access token if it is near expiry. No-ops on the
             # API-key route. See _apply_oauth_request_shaping / CLAUDE_CODE_IDENTITY.
             api_params = self._apply_oauth_request_shaping(api_params)
+            api_params, tool_names = self._project_tool_names(api_params)
             await self._ensure_fresh_oauth_token(client)
             model_ceiling = await self._apply_output_ceiling(
                 client, model, api_params, kwargs, cancel_token,
@@ -1883,11 +1892,12 @@ class AnthropicAdapter(LLMAdapter):
                             last_block_type = block.type
 
                             if block.type == 'tool_use':
+                                tool_name = tool_names.get(block.name, block.name)
                                 initial_arguments = decode_tool_arguments(block.input)
                                 # Start accumulating a new tool call
                                 tool_calls_accumulator[block_index] = {
                                     "id": block.id,
-                                    "name": block.name,
+                                    "name": tool_name,
                                     "arguments": json.dumps(initial_arguments) if initial_arguments else ""
                                 }
                                 current_tool_block_index = block_index
@@ -1912,7 +1922,7 @@ class AnthropicAdapter(LLMAdapter):
                                 pending_tool_marker = ToolCallStarted(
                                     index=block_index,
                                     id=block.id,
-                                    name=block.name,
+                                    name=tool_name,
                                 )
 
                     # Content block delta - actual content chunks

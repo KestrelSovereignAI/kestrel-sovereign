@@ -17,11 +17,14 @@ Requirements:
 How it works:
 1. Anthropic SDK is initialized with auth_token= instead of api_key=
 2. All API calls use Bearer token auth automatically
-3. Everything else (messages, tools, streaming) is identical to AnthropicAdapter
+3. Messages and streaming use AnthropicAdapter. Plan tool requests translate
+   conflicting custom names, and replies restore the Kestrel registry names.
 """
 import logging
+from typing import Any
 
 from .anthropic_adapter import AnthropicAdapter, anthropic_model_info
+from kestrel_sdk.llm import LLMProtocolError
 from kestrel_sovereign.execution_custody import retain_native_execution_http_client_close
 
 logger = logging.getLogger(__name__)
@@ -31,10 +34,9 @@ class ClaudeMaxAdapter(AnthropicAdapter):
     """
     Adapter for Claude Max subscription using OAuth token auth.
 
-    Subclasses AnthropicAdapter — the only difference is authentication
-    (auth_token vs api_key) which is handled at client creation time in
-    the provider registry. All message handling, tool use, streaming,
-    and structured output are inherited from AnthropicAdapter.
+    The provider registry configures OAuth. This adapter also translates
+    conflicting tool names at the Plan Messages API boundary. Kestrel keeps
+    the registered names for dispatch and permission checks.
     """
 
     def _uses_claude_code_identity(self) -> bool:
@@ -50,6 +52,67 @@ class ClaudeMaxAdapter(AnthropicAdapter):
         the request-level v5 features (prompt caching, reasoning) inherited from
         AnthropicAdapter — not token counting or raw passthrough."""
         return False
+
+    def _project_tool_names(
+        self, params: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        """Use Claude Plan's accepted names without changing Kestrel tool IDs."""
+        tools = params.get("tools", [])
+        advertised = {tool["name"] for tool in tools if "name" in tool}
+        custom = {tool["name"] for tool in tools if "input_schema" in tool}
+        history = {
+            block["name"]
+            for message in params["messages"]
+            if message["role"] == "assistant" and isinstance(message["content"], list)
+            for block in message["content"]
+            if isinstance(block, dict) and block.get("type") == "tool_use"
+        }
+        occupied = advertised | history
+        aliases: dict[str, str] = {}
+        # A lowercase single underscore after "mcp" causes Plan to reject
+        # ordinary function definitions. MCP connector names have two.
+        for name in sorted(custom | history):
+            if not name.startswith("mcp_") or name.startswith("mcp__"):
+                continue
+            # Preserve name length and avoid collisions with already advertised
+            # tools and names used by earlier calls in this request.
+            for prefix in ("MCP_", "Mcp_", "MCp_", "McP_", "mCP_", "mCp_", "mcP_"):
+                alias = prefix + name.removeprefix("mcp_")
+                if alias not in occupied:
+                    aliases[name] = alias
+                    occupied.add(alias)
+                    break
+            else:
+                raise LLMProtocolError(f"No unambiguous Claude Plan tool name for {name!r}.")
+        if not aliases:
+            return params, {}
+
+        def rename(block: dict[str, Any]) -> dict[str, Any]:
+            name = block.get("name")
+            return {**block, "name": aliases[name]} if name in aliases else block
+
+        projected = dict(params)
+        if tools:
+            projected["tools"] = [
+                rename(tool) if "input_schema" in tool else tool for tool in tools
+            ]
+        projected["messages"] = [
+            {
+                **message,
+                "content": [
+                    rename(block)
+                    if isinstance(block, dict) and block.get("type") == "tool_use" else block
+                    for block in message["content"]
+                ],
+            }
+            if message["role"] == "assistant" and isinstance(message["content"], list)
+            else message
+            for message in params["messages"]
+        ]
+        choice = params.get("tool_choice")
+        if isinstance(choice, dict) and choice.get("type") == "tool":
+            projected["tool_choice"] = rename(choice)
+        return projected, {aliases[name]: name for name in custom & aliases.keys()}
 
     async def list_models(self, client=None):
         """List models using this route's OAuth-authenticated SDK client."""
