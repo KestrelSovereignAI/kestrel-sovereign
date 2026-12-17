@@ -1571,3 +1571,98 @@ async def test_backend_blocked_at_boot_recovers_on_first_admitted_tool(tmp_path,
     await feature.shutdown()
     assert (await feature.fs_read(path=str(note))).error.startswith("readiness:")
     assert feature._backend is None
+
+
+# --- #4478: a ``..`` argv token reaches the deny check; tool paths still refuse ``..``
+
+import os  # noqa: E402
+
+from kestrel_sovereign.features.computer_use.policy import Decision  # noqa: E402
+
+
+@pytest.mark.asyncio
+async def test_shell_dotdot_token_into_a_deny_listed_path_is_refused(tmp_path: Path):
+    """C5 through ``_run_gates``: an auto-approved reader whose ``..`` argument
+    resolves into ``deny_paths`` is refused and audited as the path denial,
+    naming the realpath."""
+    (tmp_path / "proj").mkdir()
+    (tmp_path / "secret").mkdir()
+    (tmp_path / "secret" / "creds").write_text("aws keys")
+    queue = FakeApprovalQueue(decision=(True, "once"))
+    agent = FakeAgent(
+        privacy=PrivacyConfig(computer_access=True),
+        grants={"shell_execution_sandboxed", "shell_execution_host"},
+        queue=queue,
+    )
+    feature = await _make_f137_feature(tmp_path, agent)
+    argv = ["cat", "../secret/creds"]
+    assert feature._binary_policy.evaluate(argv).decision is Decision.ALLOW
+    rule = f"deny:{tmp_path / 'secret'}"
+
+    envelope = await feature.shell(
+        command=" ".join(argv), cwd=str(tmp_path / "proj"), timeout=5
+    )
+
+    assert envelope.status is ToolResultStatus.ERROR
+    assert envelope.error == f"path_policy:{rule}"
+    assert queue.calls == []
+    [row] = _audit_rows(tmp_path)
+    assert row["tool"] == "shell"
+    assert row["outcome"] == "denied"
+    assert row["allowed_by"] == [
+        "privacy", "constitution", "policy", "denied:path_policy"
+    ]
+    assert row["args"]["rule"] == rule
+    assert row["args"]["denied_path"] == os.path.realpath(
+        tmp_path / "secret" / "creds"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_dotdot_path_arg_is_still_refused_by_path_safety(workspace: Path):
+    """#4478 leaves ``path_arg`` alone: a ``..`` there is refused, even where
+    it would resolve to an allow-listed file."""
+    queue = FakeApprovalQueue(decision=(True, "once"))
+    agent = FakeAgent(
+        privacy=PrivacyConfig(computer_access=True),
+        grants={"filesystem_read", "shell_execution_sandboxed", "shell_execution_host"},
+        queue=queue,
+    )
+    feature = await _make_feature(workspace, agent=agent)
+    await feature.initialize()
+    path = f"{workspace}/../{workspace.name}/ok.txt"
+
+    envelope = await feature.fs_read(path=path)
+
+    assert envelope.status is not ToolResultStatus.OK
+    assert envelope.error.startswith("path_safety:"), envelope.error
+    assert queue.calls == []
+    [row] = _audit_rows(workspace)
+    assert row["allowed_by"][-1] == "denied:path_safety"
+    assert row["args"]["raw_path"] == path
+    assert "traversal" in row["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_dotdot_cwd_is_still_refused_by_path_safety(tmp_path: Path):
+    """#4478 leaves ``cwd_arg`` alone: a ``..`` there is refused, even where
+    it would resolve to an allow-listed directory."""
+    (tmp_path / "proj").mkdir()
+    queue = FakeApprovalQueue(decision=(True, "once"))
+    agent = FakeAgent(
+        privacy=PrivacyConfig(computer_access=True),
+        grants={"shell_execution_sandboxed", "shell_execution_host"},
+        queue=queue,
+    )
+    feature = await _make_f137_feature(tmp_path, agent)
+    cwd = f"{tmp_path / 'proj'}/../proj"
+
+    envelope = await feature.shell(command="echo hi", cwd=cwd, timeout=5)
+
+    assert envelope.status is not ToolResultStatus.OK
+    assert envelope.error.startswith("path_safety:"), envelope.error
+    assert queue.calls == []
+    [row] = _audit_rows(tmp_path)
+    assert row["allowed_by"][-1] == "denied:path_safety"
+    assert row["args"]["raw_cwd"] == cwd
+    assert "traversal" in row["error"]
