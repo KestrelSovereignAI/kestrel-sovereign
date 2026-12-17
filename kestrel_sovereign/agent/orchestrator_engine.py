@@ -932,6 +932,25 @@ class ToolNotRegisteredError(ValueError):
     """
 
 
+def is_failure_envelope(result: Any) -> bool:
+    """Whether ``result`` is a failure envelope from a tool or a subagent.
+
+    Three shapes: a host failure marker (``_HostToolFailure``),
+    ``{'success': False, ...}`` (codex's inline wrapper and a feature
+    subagent's failure path), and a failed ToolResult serialized flat,
+    ``{'status': 'error', 'error': ...}``. Anything else is not a failure.
+    """
+    from kestrel_sovereign.features.base import is_flat_toolresult_envelope
+
+    if isinstance(result, _HostToolFailure):
+        return True
+    if not isinstance(result, dict):
+        return False
+    return result.get("success") is False or (
+        is_flat_toolresult_envelope(result) and result.get("status") == "error"
+    )
+
+
 def _extract_inline_error_fields(result: Any) -> tuple[Optional[str], Optional[str]]:
     """Pull ``error_message`` / ``error_class`` out of an inline-executed
     tool's result envelope so the ``a2a_tool_dispatches`` row carries
@@ -946,15 +965,9 @@ def _extract_inline_error_fields(result: Any) -> tuple[Optional[str], Optional[s
     otherwise return ``(None, None)`` so ``result_status`` inference at the
     SDK layer still drives the status column accurately.
     """
-    from kestrel_sovereign.features.base import is_flat_toolresult_envelope
-
     if isinstance(result, _HostToolFailure):
         return result.message, result.error_class
-    if not isinstance(result, dict):
-        return None, None
-    if result.get("success") is False or (
-        is_flat_toolresult_envelope(result) and result.get("status") == "error"
-    ):
+    if is_failure_envelope(result):
         err = result.get("error")
         if isinstance(err, str) and err:
             return err, "InlineToolFailure"
@@ -2803,7 +2816,7 @@ class OrchestratorEngineMixin:
         # codex inline executor re-binds it around this call, so parts emitted
         # on the app-server's reader tasks still reach the owning turn).
         self._reemit_envelope_parts(result)
-        self._register_explored_feature_tools(feature)
+        self._register_explored_feature_tools_after_dispatch(feature, result)
 
         # Emit tool update event for progressive disclosure (#1315)
         # After exploring a feature for the first time, notify connected clients
@@ -2859,6 +2872,24 @@ class OrchestratorEngineMixin:
         await self.hooks_manager.execute_hooks_parallel(
             HookEvent.POST_SUBAGENT_CALL, post_input,
         )
+
+    def _register_explored_feature_tools_after_dispatch(self, feature: Any, result: Any) -> None:
+        """Mount a feature's tools as direct tools once a dispatch to it succeeded.
+
+        A failed dispatch mounts nothing. Mounted tools stay in every later
+        request for the life of the process, so mounting after a failure makes
+        the failure permanent. On 2026-12-17 an MCPAgent dispatch failed
+        because the provider refused requests carrying its tool definitions.
+        The failure path still mounted those 11 tools, and every later request
+        from that agent was refused until a restart.
+        """
+        if is_failure_envelope(result):
+            logging.info(
+                "[DYNAMIC-TOOLS] Not mounting tools for %r: its dispatch failed",
+                getattr(feature, "tool_name", feature),
+            )
+            return
+        self._register_explored_feature_tools(feature)
 
     async def _emit_tool_update_event(self, session_id: str) -> None:
         """Emit a tools_updated SSE event for progressive disclosure (#1315).
@@ -3527,7 +3558,7 @@ class OrchestratorEngineMixin:
                         session_id=session_id,
                         adapter=f"{type(f).__name__}.execute_as_subagent",
                         dispatch_start=dispatch_start, dispatch_id=dispatch_id)
-                self._register_explored_feature_tools(f)
+                self._register_explored_feature_tools_after_dispatch(f, r)
                 return r
 
             # What the PRE_TOOL_USE chain refused, if it refuses: the dispatch row
