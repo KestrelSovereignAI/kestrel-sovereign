@@ -18,8 +18,8 @@ generated: true
 Auto-generated file-tree + per-file purpose index. Always-loaded context for the kestrel-agent
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
-**Generated:** 2026-12-16
-**Scope:** 4060 tracked files (3115 `.py`, 414 `.md`, 531 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Generated:** 2026-12-17
+**Scope:** 4076 tracked files (3130 `.py`, 415 `.md`, 531 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -676,6 +676,8 @@ Repo entry points and standard project files.
   - `def setup_gcp_auth()`
 - **kestrel_sovereign/features/deploy/build.py** — Docker image build/push port — replaces ``scripts/cloudrun/build.sh``.
   - `class BuildTarget`; `class BuildResult`; `class BuildError`; `def resolve_github_token()`; `def build_target(target)`; `def build_all()`
+- **kestrel_sovereign/features/deploy/contract.py** — Release-contract identities and declared capabilities (#4412, rv-4412-1).
+  - `class ContractOperation`; `class CapabilityDeclarationError`; `class MissingCapabilityError`; `def declared_capabilities(backend)`; `def require_capabilities(backend, required)`; `class InexactIdentityError`; `class ImageDigestRef`; `class SecretStoreKind`; `…`
 - **kestrel_sovereign/features/deploy/core.py** — Deploy Core Manager Operations.
   - `class DeployManagerCore`
 - **kestrel_sovereign/features/deploy/feature.py** — Deploy Feature for Kestrel agents.
@@ -802,7 +804,7 @@ Repo entry points and standard project files.
   - `def scheduler_tick_in_progress_limit_seconds()`; `def classify_disablement()`; `def is_supersedable(disablement)`; `def superseded_disablement(disablement)`; `async def superseding_schedules(db, paused_ids)`; `async def ensure_runtime_status_table(db)`; `def scheduler_status_parameters(feature)`; `async def emit_runtime_status(db)`; `…`
 - **kestrel_sovereign/features/security/__init__.py** — Kestrel Security Feature - Permission management and approval queue.
 - **kestrel_sovereign/features/security/approval_queue.py** — Kestrel Security - Queue-based Approval System.
-  - `class ApprovalStatus`; `class ApprovalRequest`; `class DecisionResult`; `class DenialClassification`; `def classify_denial(scope)`; `class ApprovalQueue`
+  - `class ApprovalStatus`; `class ApprovalRequest`; `class DecisionResult`; `class DenialClassification`; `def classify_denial(scope)`; `class ChannelListener`; `class ApprovalQueue`
 - **kestrel_sovereign/features/security/args_summary.py** — Shared masking + summarization for security audit ``args_summary`` values.
   - `def repair_json_text(text)`; `def repair_unparseable_summary(text)`; `def mask_sensitive(data)`; `def remask_summary(summary)`; `def summarize_args(args, max_length)`
 - **kestrel_sovereign/features/security/component.yaml** — (configuration)
@@ -929,13 +931,15 @@ Repo entry points and standard project files.
   - `class TavilySearchProvider`
 - **kestrel_sovereign/features/web_search/tool.py** — Web Search Tool for Kestrel Agents.
   - `class WebSearchTool`; `def get_web_search_tool()`
-- **kestrel_sovereign/features/webhooks/__init__.py** — Generic Webhook Receiver feature for Kestrel agents.
+- **kestrel_sovereign/features/webhooks/__init__.py** — Generic webhook feature for Kestrel agents.
 - **kestrel_sovereign/features/webhooks/auth.py** — Authentication handlers for incoming webhooks.
-  - `class WebhookAuth`; `class NoAuth`; `class BearerTokenAuth`; `class HMACSignatureAuth`; `class IPAllowlistAuth`; `def create_auth_handler(auth_type_value, auth_config)`
-- **kestrel_sovereign/features/webhooks/feature.py** — Webhook Feature -- generic webhook receiver for the Kestrel agent.
+  - `class NoAuth`; `class BearerTokenAuth`; `class IPAllowlistAuth`; `def create_auth_handler(auth_type_value, auth_config)`
+- **kestrel_sovereign/features/webhooks/feature.py** — Webhook Feature -- generic webhook ingress and operator-configured egress.
   - `class WebhookFeature`
 - **kestrel_sovereign/features/webhooks/models.py** — Data models for the generic webhook receiver.
   - `class WebhookAuthType`; `class WebhookConfig`; `class WebhookEvent`
+- **kestrel_sovereign/features/webhooks/outbound.py** — Operator-owned configuration for named outbound webhooks.
+  - `class OutboundWebhookConfigurationError`; `class OutboundWebhook`; `def load_outbound_webhooks(environ, agent_did)`
 - **kestrel_sovereign/features/webhooks/receiver.py** — WebhookReceiver -- manages registered webhook endpoints and processes requests.
   - `def unknown_webhook_result(name)`; `def build_webhook_dispatch_router(receiver_provider)`; `class WebhookReceiver`
 - **kestrel_sovereign/features/wellness/__init__.py** — —
@@ -1417,13 +1421,15 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/security/request_auth.py** — Request-owned interactive credentials for private response delivery.
   - `class AuthenticatedSessionMiddleware`; `class RetainedCredentialProof`; `class InteractiveRequestAuthentication`; `class RequestAuthenticationService`; `def current_request_authentication()`; `class InteractiveAuthenticationLifetimeMiddleware`
 - **kestrel_sovereign/security/request_body.py** — Read a bounded JSON body before entering private capability operations.
-  - `class InvalidJSONRequest`; `async def read_json_model(request, model)`
+  - `class InvalidJSONRequest`; `class JSONRequestTooLarge`; `async def read_json_bytes(request)`; `async def read_json_model(request, model)`
 - **kestrel_sovereign/security/sealed_capsule.py** — Sealed capsule — Wave 4 sub-PR 3 of Quantum Hardening (#921, #919).
   - `class SealedCapsuleError`; `def seal_capsule(payload)`; `def open_capsule(capsule, classical_keypair, pq_keypair)`
 - **kestrel_sovereign/security/service_key_storage.py** — Service API Key Storage for Kestrel.
   - `class StoredKeyCiphertextMissingError`; `class ServiceKeyInfo`; `class UsageRecord`; `class ServiceKeyStorage`
 - **kestrel_sovereign/security/signature_verification.py** — The one verifier for v2 ``{alg, kid, sig}`` signature arrays (#2487).
   - `def verification_method_kid(vm_id)`; `class VerificationMethodIndex`; `def index_verification_methods(verification_methods)`; `def decode_verification_method_key(vm)`; `class RejectedSignatureEntry`; `class SignatureVerification`; `def verify_signature_entries(data, signatures, verification_methods)`
+- **kestrel_sovereign/security/signed_channel.py** — Host-owned WebSub challenge and signed channel ingress, before tenant selection.
+  - `def signed_channel_router(path)`; `def isolated_channel_router(path)`
 - **kestrel_sovereign/security/sovereign_key.py** — Process-local provenance for the sovereign API key.
   - `def sovereign_key_fingerprint(key)`; `def normalize_sovereign_api_key(key)`; `def mark_ephemeral_sovereign_key(key)`; `def is_ephemeral_sovereign_key(key)`
 - **kestrel_sovereign/security/sponsor_key_storage.py** — Sponsor Master Key Storage + beneficiary roster for Kestrel.
@@ -1440,15 +1446,27 @@ Repo entry points and standard project files.
   - `class UserMasterKeyInfo`; `class UserMasterKeyStorage`
 - **kestrel_sovereign/security/verify_policy.py** — Verify-policy modes for signed identity artifacts.
   - `class VerifyPolicy`; `class Context`; `def default_policy_for(context)`; `class PolicyResult`; `def evaluate_signatures(signatures, policy)`
+- **kestrel_sovereign/security/webhook_auth.py** — Webhook authentication shared by minimal callback hosts and agent features.
+  - `class WebhookAuth`; `class HMACSignatureAuth`
 - **kestrel_sovereign/server.py** — A FastAPI server to expose Kestrel agent functionality as a service.
   - `def load_server_dotenv(package_dir)`; `def get_api_key()`; `async def verify_api_key(request, api_key_header, token)`; `async def lifespan(app)`; `class MultiAgentAgentRoutingMiddleware`; `def canonical_rate_limit_exceeded_handler(request, exc)`; `class CanonicalCORSMiddleware`; `async def logging_context_middleware(request, call_next)`; `…`
 - **kestrel_sovereign/services/__init__.py** — Kestrel Services.
+- **kestrel_sovereign/services/channel_approval.py** — A single-use private channel response to a live native approval request.
+  - `class ApprovalPolicy`; `async def record_selection(box, conn, event, receipt)`; `class ApprovalPrompt`; `def approval_listener(queue, work, send, policy)`
+- **kestrel_sovereign/services/channel_delivery.py** — Private feature formatting, host-owned credentials and exactly one dispatch attempt.
+  - `class ChannelSender`; `async def dispatch_next(inbox, sender, execution)`; `async def serve_private_channel(inbox, sender, execution)`
+- **kestrel_sovereign/services/channel_runtime.py** — Dispatch a verified private message to the owner's existing Kestrel runtime.
+  - `async def generate_private_reply(work, agent)`
 - **kestrel_sovereign/services/key_resolution.py** — Key Resolution Service for Kestrel.
   - `class KeyNotConfiguredError`; `class KeyUnreadableError`; `class KeyResolutionService`; `async def resolve_key(provider, agent_did, storage, require)`
 - **kestrel_sovereign/services/payer_resolver.py** — PayerResolver — concrete foundation impl of `kestrel_sdk.payer_policy.PayerResolver`.
   - `class FoundationPayerResolver`; `async def open_host_db()`; `def load_policy_from_toml()`
+- **kestrel_sovereign/services/private_channel.py** — Encrypted, account-scoped admissions and one-shot effects for sponsored direct channels.
+  - `class PrivateRoute`; `class PrivateTurn`; `class TurnRefused`; `class PrivateInbox`; `class ChannelWork`
 - **kestrel_sovereign/services/process_host_database.py** — Standalone process custody for the deployment's existing host-key store.
   - `async def open_process_host_database(path)`
+- **kestrel_sovereign/services/sponsor_budget.py** — Single-window, sponsor-only authorizations on a host's PostgreSQL connection.
+  - `class BudgetConflict`; `class SponsorBudget`
 - **kestrel_sovereign/setup/__init__.py** — Kestrel setup wizard package.
 - **kestrel_sovereign/setup/constitution_reanchor.py** — Constitution reanchor — write path for ``kestrel constitution reanchor``.
   - `class ReanchorTargetError`; `class ReanchorTarget`; `async def resolve_reanchor_target(agent_dir)`; `class ConstitutionRagIndex`; `class ReanchorResult`; `async def reanchor_constitution()`; `async def runtime_record_is_pending(target)`
@@ -2300,7 +2318,7 @@ Repo entry points and standard project files.
 - **docs/architecture/FEATURE_CLI_ADAPTERS.md** — Feature-Owned CLI Adapters — > Status: **Active**.
 - **docs/architecture/FILECOIN_WALLET.md** — Filecoin Wallet Integration — > **See Also**: For the complete multi-chain wallet system with transaction signing, ERC-20 tokens, and fiat on-ramp, see **[WALLET_SYSTEM.md](WALLET_SYSTEM.md)**.
 - **docs/architecture/GITHUB_FEATURE_DESIGN.md** — GitHub Feature Design — > **Implementation status (last verified 2026-05-10):** the GitHub feature ships as the optional `kestrel-feature-github` package and is discovered through the `kestrel_sovereign.features` entry-poin…
-- **docs/architecture/HOSTED_ISOLATED_RUNTIME_LIFECYCLE.md** — Hosted isolated runtime lifecycle — ## Hosted Telegram dispatch authority
+- **docs/architecture/HOSTED_ISOLATED_RUNTIME_LIFECYCLE.md** — Hosted isolated runtime lifecycle — ## Signed callbacks for a shared account
 - **docs/architecture/HOST_SERVICE_DISCOVERY.md** — Retained host service discovery — `OperatorRuntimeRegistry` remains the sole service registration authority.
 - **docs/architecture/INCREMENTAL_BACKUP.md** — Incremental Backup — Page-Aligned Content-Addressed Deltas for Active Agents — **Status (2026-06-27): Design spike for [#1842](https://github.com/KestrelSovereignAI/kestrel-sovereign/issues/1842).** No implementation yet.
 - **docs/architecture/LLM_PROVIDER_CAPABILITIES.md** — LLM Provider Capabilities — Kestrel tracks adapter-level capabilities separately from per-model `ModelInfo`.
@@ -2647,6 +2665,7 @@ Repo entry points and standard project files.
 - **docs/releases/v0.66.7.md** — 0.66.7 — Native MCP custody foundation — Candidate release notes.
 - **docs/releases/v0.66.8.md** — 0.66.8 — Native MCP Task observation — - Supply the original installation's OAuth client identity during agent startup so background Task reads can verify it independently of a browser session.
 - **docs/releases/v0.66.9.md** — 0.66.9 — Native MCP Task controls — - Govern Task input updates and cancellations through the original tool registration, operator permission and durable effect journal.
+- **docs/releases/v0.67.0.md** — 0.67.0 — Private channels and sponsored delivery — The webhooks feature can send to configured destinations, including Teams Workflows.
 - **docs/research/4097-plan-allowance-step0.md** — Plan allowance, step 0: what the anthropic:plan route and the Claude CLI report — **Issue:** #4097, step 0 only.
 - **docs/research/DEVELOPMENT_THROUGHPUT.md** — Development Throughput: Scion, CI, and Parallel Lanes — **Started:** 2026-10-16.
 - **docs/research/FLUX2_TRAINING_CONFIG.md** — FLUX.2 LoRA Training Configuration — **Source**: [SimpleTuner FLUX2.md Quickstart](https://github.com/bghira/SimpleTuner/blob/main/documentation/quickstart/FLUX2.md)
@@ -3601,6 +3620,8 @@ Repo entry points and standard project files.
   - `async def test_actual_preference_drain_keeps_withdrawal_without_polluting_latch(native_memory_owners, monkeypatch, door, kind)`
 - **tests/integration/test_privacy_doctrine_anchor_volatile.py** — Doctrine-anchoring must survive the privacy graph boundary in volatile modes.
   - `async def test_doctrine_anchor_persists_in_volatile_mode(tmp_path, mode)`; `async def test_volatile_first_anchor_omits_new_source_provenance(tmp_path, mode)`; `async def test_first_anchor_holds_privacy_gate_through_commit(tmp_path, monkeypatch)`; `async def test_first_anchor_captures_bootstrap_bytes_and_source_together(tmp_path, monkeypatch)`; `async def test_full_doctrine_first_wake_anchors_in_volatile_mode(tmp_path, mode)`; `async def test_doctrine_anchor_is_idempotent_in_volatile_mode(tmp_path)`
+- **tests/integration/test_private_channel.py** — —
+  - `async def channel(ledger)`; `async def submit(box, key, peer, media)`; `async def test_replay_restart_and_late_receipt_do_not_duplicate_agent_history(channel)`; `async def test_media_early_receipt_and_ambiguous_claim(channel)`; `async def test_discard_releases_only_unclaimed_after_offline_deletion(channel)`; `async def test_rollback_and_erasure_after_acceptance(channel)`; `async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channel, approve, early)`; `async def test_sponsor_pause_and_expiry_cannot_resume_a_channel_action(channel)`; `…`
 - **tests/integration/test_private_lifecycle_ingress_originals.py** — Reserved lifecycle RPCs use the SAME private native handoff, not data admission.
   - `async def lifecycle_component(monkeypatch, tmp_path, backend, records)`; `async def test_reserved_lifecycle_rpc_keeps_actual_original_native_handoff(native_pg, tmp_path, monkeypatch, name)`; `async def test_known_ack_with_actual_private_caller_withdrawal_does_not_poison_next_call(native_pg, tmp_path, monkeypatch, phase)`
 - **tests/integration/test_private_sdk_original_lifetime.py** — Actual localhost SDK pools have an explicit owning lifetime; no paid I/O.
@@ -3771,6 +3792,8 @@ Repo entry points and standard project files.
   - `async def test_spawn_retirement_retains_body_and_actual_observer_evidence(native_pg, onboarding_owner, monkeypatch, surface, …)`
 - **tests/integration/test_spawned_by_restart_authority.py** — Durable spawned-by authority crosses a real SQLite restart boundary.
   - `async def test_spawned_by_restart_descendant_authority_round_trip_sqlite(tmp_path)`; `async def test_host_witness_repairs_crash_before_signed_child_edge_sqlite(tmp_path)`
+- **tests/integration/test_sponsor_budget.py** — —
+  - `async def ledger(native_pg)`; `async def test_two_hosts_race_for_last_funds_and_replay(ledger)`; `async def test_partial_costs_restart_expiry_and_unknown_outcomes(ledger)`; `async def test_missing_window_expired_future_and_rollback(ledger)`; `async def test_fixed_exposure_and_withdrawal_protect_claimed_work(ledger)`; `async def test_ten_people_fixed_hold_concurrent_statements_and_nonrenewal(ledger, underreport)`
 - **tests/integration/test_sqlite_close_join_observation.py** — Actual cancelled-write drain and worker close retain join control/local C.
   - `async def test_sqlite_close_keeps_original_drain_observation_and_actual_withdrawal(native_pg, tmp_path, monkeypatch, remove)`
 - **tests/integration/test_sqlite_deadline_drain_withdrawals.py** — Close timeout and the earlier native drain retain every delivered caller C.
@@ -4911,6 +4934,8 @@ Repo entry points and standard project files.
   - `def isolate_credential_discovery(monkeypatch, tmp_path)`; `def services_client_class()`; `def services(services_client_class)`; `def logging_client_class()`; `def cloud_logging(logging_client_class)`; `def run_sdk_not_importable(monkeypatch, services_client_class)`; `def logging_sdk_not_importable(monkeypatch, logging_client_class)`; `def provider()`; `…`
 - **tests/unit/test_deploy_config_reconciliation.py** — Drift guard for the live ``deploy_config.toml``.
   - `def live_config()`; `def test_live_config_loads_into_manager(live_config)`; `def test_dev_profile_has_bash_parity_secrets(live_config)`; `def test_dev_profile_has_bash_parity_env_vars(live_config)`; `def test_dev_profile_uses_multi_agent_image(live_config)`; `async def test_azure_mount_rejection_is_scoped_to_its_deploy(live_config, field, reference)`; `def test_dev_publication_selects_the_pinned_demo_registration(live_config)`; `def test_prod_profile_has_bash_parity_secrets(live_config)`; `…`
+- **tests/unit/test_deploy_contract.py** — Release-contract identities and declared capabilities (#4475, rv-4412-1 X1, X2).
+  - `def test_service_operations_are_the_original_provider_surface()`; `def test_cloud_run_and_azure_declare_exactly_what_they_implement(provider)`; `def test_a_provider_instance_carries_its_class_declaration()`; `def test_the_base_provider_declares_nothing()`; `def test_a_declared_requirement_passes_silently()`; `def test_a_missing_capability_is_refused_by_name(provider, name)`; `def test_each_undeclared_release_operation_is_refused_by_its_own_name(provider, operation)`; `def test_the_check_runs_before_any_side_effect()`; `…`
 - **tests/unit/test_deploy_feature.py** — Unit tests for Deploy Feature.
   - `def sample_config()`; `class TestDeployManagerCoreInit`; `class TestDeployManagerCoreProfiles`; `class TestDeployManagerCoreProvider`; `class TestDeployManagerCoreSessions`; `class TestDeployFeature`; `class TestDeployAgentDocs`; `class TestDeployManager`
 - **tests/unit/test_deploy_health_probe.py** — Contract tests for the shared deployment health probe.
@@ -5839,6 +5864,8 @@ Repo entry points and standard project files.
   - `def network_export_sentinel(monkeypatch)`; `def test_autouse_fixture_disables_llm_tracing_by_default()`; `def test_llm_span_cycle_never_exports_over_network(network_export_sentinel)`; `def test_endpoint_set_run_uses_in_memory_exporter_not_network(monkeypatch, network_export_sentinel)`
 - **tests/unit/test_outbound_fetch_tls.py** — Exercise Core's production fetch callers over real verified TLS and HTTP.
   - `def test_did_fetch_preserves_idna2008_host_sni_and_proxy_isolation(outbound_tls)`; `def test_did_fetch_enforces_the_real_peer_certificate(outbound_tls)`; `def test_avatar_uses_real_tls_and_refuses_http_redirects(outbound_tls, path, status, served)`; `def test_extracted_tls_fixture_still_supports_the_load_test_memory_bio(tmp_path)`
+- **tests/unit/test_outbound_webhook_config.py** — —
+  - `def test_destination_configuration_is_scoped_and_secrets_are_not_repr()`; `def test_invalid_config_refuses_inline_secrets_and_unsafe_names(invalid)`; `def test_configured_destination_requires_the_paired_sdk(monkeypatch)`
 - **tests/unit/test_owned_callback_reader.py** — Actual reader callbacks settle their waiting caller on native terminal exit.
   - `async def test_owned_reader_delivers_the_original_terminal_without_waiting_forever(reader_type, kind)`; `async def test_owned_reader_preserves_its_reply_contract(reader_type)`; `async def test_owned_reader_retains_caller_withdrawal_through_callback_settlement(reader_type, kind, tmp_path)`; `async def test_owned_reader_refuses_a_withdrawn_callback_before_admission(reader_type)`; `async def test_owned_reader_settles_native_admission_failure_before_callback_entry(reader_type, accepted, tmp_path)`; `async def test_owned_reader_joins_callback_when_completion_publication_fails(reader_type, published, withdrawal, tmp_path)`
 - **tests/unit/test_owned_callback_source.py** — Original callback Task/context, one-item handoff and actual FD retirement.
@@ -5963,6 +5990,8 @@ Repo entry points and standard project files.
   - `async def test_private_dispatch_metrics_survive_without_payload_or_error_text(tmp_path, name, mode)`; `async def test_security_decision_elides_private_arguments_at_its_actual_write(tmp_path)`; `def test_other_tool_diagnostics_keep_existing_policy()`
 - **tests/unit/test_private_capability_telemetry.py** — Private routes stay private at early tracing and inner error boundaries.
   - `async def test_inner_error_handler_does_not_log_cached_private_url_or_exception(caplog, capability)`; `async def test_legacy_artifact_error_handler_redacts_cached_url_and_exception(caplog, escaped_to_outer_handler)`; `async def test_actual_otel_excludes_private_targets_before_span_creation(monkeypatch, env)`; `def test_redacted_llm_span_preserves_original_failure_without_exporting_chain()`; `async def test_native_llm_rows_elide_private_calls_without_mutating_inputs_or_metrics(tmp_path, mode)`; `def test_actual_llm_spans_elide_private_arguments_and_linked_results(output_shape)`; `async def test_native_llm_row_elides_malformed_private_payload_envelope(tmp_path)`; `def test_actual_llm_span_bounds_cyclic_diagnostic_history_without_mutation()`
+- **tests/unit/test_private_command.py** — Run an explicit command through the private dispatcher and native permission hook.
+  - `async def test_ask_command_keeps_private_conversation(native_feature_case, tmp_path)`
 - **tests/unit/test_private_delivery.py** — Private capability leases cover real ASGI delivery, not a response queue.
   - `def scope()`; `async def receive()`; `def private_response(a, request)`; `async def test_missing_outer_boundary_refuses_before_resolving_private_context()`; `async def test_private_response_retains_authority_until_actual_body_acknowledgement()`; `async def test_body_preparation_does_not_block_revocation_and_build_rechecks_authority()`; `async def test_transport_failure_releases_operation_without_a_second_private_body()`; `async def test_public_and_non_http_requests_do_not_require_private_admission()`
 - **tests/unit/test_private_inference_routing.py** — Host-only, fail-closed routing tests for private inference leases.
@@ -6319,6 +6348,8 @@ Repo entry points and standard project files.
   - `def test_builds_every_source_the_builtin_names()`; `def test_all_sources_are_action_mode_with_handlers()`; `def test_register_is_idempotent_and_reports_new_names()`; `def test_register_skips_a_preexisting_source()`; `def test_register_no_registry_is_noop()`; `async def dispatcher(tmp_path)`; `async def test_fleet_stalled_sweep_observes_and_quotes(dispatcher)`; `async def test_fleet_stalled_sweep_zero_is_ok(dispatcher)`; `…`
 - **tests/unit/test_signature_verification.py** — The shared signature-entry verifier, and every public surface built on it (#2487).
   - `def material()`; `def test_valid_signatures_still_verify(material, surface)`; `def test_malformed_material_is_a_rejection_not_an_exception(material, surface, kind, name)`; `def test_malformed_extra_entries_do_not_hide_valid_signatures(material, surface)`; `def test_verified_entries_and_rejections_keep_input_order(material)`; `def test_verified_entries_are_copies(material)`; `def test_duplicate_kid_is_fatal_and_names_both_ids(material)`; `def test_unknown_kid_is_named(material)`; `…`
+- **tests/unit/test_signed_channel_webhook.py** — —
+  - `def signed(body)`; `async def endpoint()`; `def test_requires_finite_timeout(timeout)`; `async def test_challenge_is_plaintext_and_does_not_dispatch(endpoint)`; `async def test_verifies_original_bytes_before_normalizing(endpoint)`; `async def test_authenticated_rejection_signal_contains_no_payload(endpoint, caplog)`; `async def test_success_requires_durable_handoff(endpoint, message_id, status)`; `async def test_rejected_ignored_and_wrong_account_batches_never_commit(endpoint, body, status)`; `…`
 - **tests/unit/test_skills_feature.py** — Unit tests for SkillsFeature and Skill serialization.
   - `class TestSkillModel`; `class TestHelpers`; `async def feature(tmp_path)`; `class TestToolRegistration`; `class TestExtractCandidates`; `class TestSkillSave`; `class TestListShowDelete`; `class TestModuleConstants`; `…`
 - **tests/unit/test_sleep_consolidation_routing.py** — #1674 P3: the sleep cycle consolidates through the single MemorySystem.consolidate() chokepoint (so it inherits the forgetting deletion tier), not the lower-level MemoryConsolidator.run_consolidation…
