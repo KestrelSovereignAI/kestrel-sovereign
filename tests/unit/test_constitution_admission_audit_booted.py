@@ -5,8 +5,12 @@ boots a real agent (real privacy wrapper, real ConsentFeature or
 AuditAnchorFeature) and scripts only what its providers answer, to show:
 
 - a failed audit at admission enters Safe Mode with the integrity cause; the
-  Safe Mode entry's consent reflection and conversation event run, and no
-  cognition request is made for the turn;
+  Safe Mode entry's consent reflection runs once, inside locked admission,
+  and its conversation event makes one embedding; no cognition request is
+  made for the turn and no admission token is installed;
+- while that reflection runs, ``!safe-mode`` and ``!verify-constitution``
+  wait on the constitution state guard admission holds, and both answer
+  once admission ends;
 - the pass path, the anchor hook included, makes no model, provider or
   embedding call and opens no remote connection, below and at the
   auto-anchor threshold.
@@ -20,6 +24,7 @@ import asyncio
 import json
 import socket
 import sqlite3
+import time
 from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
 
@@ -27,13 +32,23 @@ import httpx
 import pytest
 
 from kestrel_sovereign.agent.constitution import (
+    _CONSTITUTION_ADMISSION,
     ConstitutionMixin,
     SafeModeCause,
     _DueAuditOutcome,
 )
+from kestrel_sovereign.agent.turn_lifecycle import _live_turn_binding
+from kestrel_sovereign.auth import CallerContext
+from kestrel_sovereign.await_chain import parked_frames, walk_await_chain
 from tests.shared.booted_agent import booted_agent
 from tests.unit.test_embedding_usage_recording import UsageReportingAdapter, _provider
 from tests.unit.test_generation_gate import MODEL, _Daemon, _final, _route
+
+# A hard bound, independent of the event loop: pytest-timeout's signal timer
+# fires even if the Safe Mode entry at admission deadlocks or blocks the loop,
+# where the ``asyncio.wait_for`` bounds inside the tests would not (rv-4462-3,
+# stop rule 4). The value is the unit tier's own per-test timeout in CI.
+pytestmark = pytest.mark.timeout(60)
 
 DAY = timedelta(hours=24)
 EPSILON = timedelta(seconds=1)
@@ -197,14 +212,65 @@ def _record_safe_mode_entries(agent):
     return entries
 
 
+def _record_reflections(agent, monkeypatch):
+    """Record each consent reflection: its action, where it ran, its duration.
+
+    "Inside locked admission" means the calling task holds both the
+    constitution state guard and the live turn, the CONVERSATION hold.
+    """
+    consent = agent.features["ConsentFeature"]
+    native = consent.request_consent
+    calls = []
+
+    async def recorded(action_type, details):
+        inside_admission = (
+            vars(agent).get("_constitution_state_lock_owner") is asyncio.current_task()
+            and _live_turn_binding(agent) is not None
+        )
+        start = time.monotonic()
+        record = await native(action_type, details)
+        calls.append((action_type, inside_admission, time.monotonic() - start, record))
+        return record
+
+    monkeypatch.setattr(consent, "request_consent", recorded)
+    return calls
+
+
+def _record_admission_tokens(agent):
+    """The admission token after each genesis gate call: pre-lock, then locked."""
+    native = agent._genesis_audit_cognition_block
+    tokens = []
+
+    async def observed(user_input):
+        block = await native(user_input)
+        tokens.append(_CONSTITUTION_ADMISSION.get())
+        return block
+
+    agent._genesis_audit_cognition_block = observed
+    return tokens
+
+
+def _waits_for_the_state_guard(task):
+    """Whether ``task`` is parked acquiring the constitution state lock."""
+    frames = [frame.name for node in walk_await_chain(task) for frame in node.frames]
+    return (
+        "ConstitutionMixin._constitution_state_guard" in frames
+        and "Lock.acquire" in {frame.name for frame in parked_frames(task)}
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_a_failed_admission_audit_with_consent_loaded(tmp_path, monkeypatch, streaming):
+async def test_a_failed_admission_audit_with_consent_loaded(
+    tmp_path, monkeypatch, record_property, streaming,
+):
     async with _agent(tmp_path, name="AdmissionConsent", features={"ConsentFeature"}) as agent:
         providers = _Providers(agent, monkeypatch)
         audited = await _deadline_passes_during_the_wait(agent)
         audits = _fail_audits_outside_the_commit(agent)
         entries = _record_safe_mode_entries(agent)
+        reflections = _record_reflections(agent, monkeypatch)
+        tokens = _record_admission_tokens(agent)
         assert agent._raw_storage.owns_open_transaction is False
 
         async def turn():
@@ -216,8 +282,17 @@ async def test_a_failed_admission_audit_with_consent_loaded(tmp_path, monkeypatc
 
         assert "SAFE MODE ACTIVE" in result, result
         assert audits == ["audit"] and entries == [True]
+        # Exactly one consent reflection, run to completion inside locked
+        # admission (rv-4462-3 accepts the model call there).
+        [(action, inside_admission, seconds, record)] = reflections
+        assert action == "safe_mode_entry" and inside_admission
+        assert record is not None and record.timed_out is False
+        record_property("consent_reflection_seconds", round(seconds, 4))
+        # Neither the pre-lock nor the locked gate installed an admission token.
+        assert tokens == [None, None]
         # No cognition request for the turn. The Safe Mode entry made its own
-        # two: one consent reflection and the conversation event's embedding.
+        # two, counted apart: the reflection's chat request and the
+        # conversation event's embedding.
         assert providers.cognition == 0
         assert providers.reflections == 1
         assert len(providers.embeddings) == 1
@@ -237,7 +312,7 @@ async def test_a_failed_admission_audit_with_consent_loaded(tmp_path, monkeypatc
 async def test_recovery_commands_wait_behind_the_admission_safe_mode_entry(tmp_path, monkeypatch):
     """While the consent reflection runs at admission, both recovery commands wait.
 
-    Neither bypasses the turn queue. Each takes the state guard in its own
+    Neither bypasses the turn queue. Each parks on the state guard in its own
     pre-lock audit check, which locked admission holds through the Safe Mode
     entry, and each answers once admission ends.
     """
@@ -246,15 +321,26 @@ async def test_recovery_commands_wait_behind_the_admission_safe_mode_entry(tmp_p
         providers.reflection_gate.clear()
         await _deadline_passes_during_the_wait(agent)
         _fail_audits_outside_the_commit(agent)
+        reflections = _record_reflections(agent, monkeypatch)
         tasks = []
         try:
             tasks.append(asyncio.create_task(agent.process_input("hello")))
             await asyncio.wait_for(providers.reflection_entered.wait(), 30)
-            for command in ("!safe-mode", "!verify-constitution"):
-                tasks.append(asyncio.create_task(agent.process_input(command)))
-            for _ in range(100):
-                await asyncio.sleep(0)
-            assert not any(task.done() for task in tasks)
+            commands = [
+                asyncio.create_task(agent.process_input("!safe-mode", caller=CallerContext.sovereign())),
+                asyncio.create_task(agent.process_input("!verify-constitution")),
+            ]
+            tasks.extend(commands)
+
+            async def both_parked():
+                while not all(_waits_for_the_state_guard(task) for task in commands):
+                    assert not any(task.done() for task in tasks)
+                    await asyncio.sleep(0.001)
+
+            # Well inside ConsentFeature's own 5 s reflection timeout, so the
+            # reflection is still the one in flight when both are parked.
+            await asyncio.wait_for(both_parked(), 3)
+            assert reflections == [] and not any(task.done() for task in tasks)
             providers.reflection_gate.set()
             turn, status, verification = await asyncio.wait_for(asyncio.gather(*tasks), 30)
         finally:
@@ -265,11 +351,14 @@ async def test_recovery_commands_wait_behind_the_admission_safe_mode_entry(tmp_p
                 with suppress(asyncio.CancelledError):
                     await task
         assert "SAFE MODE ACTIVE" in turn
-        assert isinstance(status, str) and status
-        assert isinstance(verification, str) and verification
+        assert status.startswith("🚨 SAFE MODE ACTIVE"), status
+        assert FINDING in verification, verification
         assert providers.cognition == 0
         # Entering an already-active restriction reflects no second time.
         assert providers.reflections == 1
+        [(action, inside_admission, _seconds, record)] = reflections
+        assert action == "safe_mode_entry" and inside_admission
+        assert record is not None and record.timed_out is False
 
 
 def _seed_unanchored_entries(agent, count):
