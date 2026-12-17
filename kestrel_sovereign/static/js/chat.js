@@ -2374,17 +2374,13 @@ export async function handleSignalCompleted(payload) {
 }
 
 /**
- * Render a persisted COGNITION signal-wake prompt turn (tagged
- * ``metadata.signal_wake`` by the dispatcher) as a compact, expandable
- * "Autonomous wake" chip instead of dumping the raw internal instruction
- * template as a user message. Mirrors the live ``signal-wake-message``
- * attribution above; keeps the row auditable (the raw prompt is behind a
- * ``<details>``) and manageable (delete / purge).
+ * Render a persisted autonomous wake or operator notice with attribution and
+ * expandable audit details. The history API projects operator fallbacks with
+ * the operator_notice role, using trusted storage metadata.
  *
- * Shared by both history loaders (history.js and identity.js), which resolve
- * their own append target — pass it in, or omit to use the mounted pane.
+ * Pass the history pane, or omit it to use the currently mounted pane.
  */
-export function renderSignalWakeChip(msg, target = null) {
+export function renderHistoryNotice(msg, target = null) {
     if (!target) {
         const visibleAgent = state.mountedChatAgent;
         const visiblePane = visibleAgent === undefined
@@ -2394,11 +2390,16 @@ export function renderSignalWakeChip(msg, target = null) {
     }
     if (!target) return;
 
-    const wake = (msg.metadata && msg.metadata.signal_wake) || {};
-    const source = String(wake.source || 'signal');
+    const isOperatorNotice = msg.role === 'operator_notice';
+    const wake = msg.metadata?.signal_wake || {};
+    const operatorSources = msg.metadata?.operator_signal_sources;
+    const source = isOperatorNotice && Array.isArray(operatorSources)
+        ? operatorSources.join(', ') : '';
 
     const div = document.createElement('div');
-    div.className = 'message agent-message signal-wake-message';
+    div.className = isOperatorNotice
+        ? 'message operator-notice-message signal-wake-message'
+        : 'message agent-message signal-wake-message';
     if (msg.id) div.dataset.messageId = msg.id;
 
     if (msg.id) {
@@ -2408,7 +2409,9 @@ export function renderSignalWakeChip(msg, target = null) {
     const attribution = document.createElement('div');
     attribution.className = 'signal-wake-attribution';
     const label = document.createElement('span');
-    label.textContent = `🐦 Autonomous wake (${source})`;
+    label.textContent = isOperatorNotice
+        ? (source ? `Operator notice · ${source}` : 'Operator notice')
+        : `🐦 Autonomous wake (${wake.source || 'signal'})`;
     attribution.appendChild(label);
     div.appendChild(attribution);
 
@@ -2418,7 +2421,7 @@ export function renderSignalWakeChip(msg, target = null) {
         const details = document.createElement('details');
         details.className = 'signal-wake-details';
         const summary = document.createElement('summary');
-        summary.textContent = 'wake context';
+        summary.textContent = isOperatorNotice ? 'Show notice' : 'wake context';
         details.appendChild(summary);
         const pre = document.createElement('div');
         pre.className = 'message-content signal-wake-prompt';
