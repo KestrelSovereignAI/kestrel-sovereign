@@ -3300,6 +3300,15 @@ ABSOLUTE PROHIBITION - NEVER FABRICATE:
                             command_prefix=self._schema_data.get("command_prefix")
                         )
 
+                    @property
+                    def declares_effect_boundary(self) -> bool:
+                        """Whether the method marks its effect boundary (#4096)."""
+                        from kestrel_sovereign.tools.effect_journal import (
+                            method_declares_effect_boundary,
+                        )
+
+                        return method_declares_effect_boundary(self.func)
+
                     @execution_work_operation
                     async def execute(self, **kwargs) -> Dict[str, Any]:
                         host_owns_errors = host_owns_tool_error_boundary(self.feature.agent)

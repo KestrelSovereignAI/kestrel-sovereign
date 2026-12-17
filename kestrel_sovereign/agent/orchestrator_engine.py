@@ -1062,7 +1062,7 @@ async def _run_tool_execution(host, operation, *, execution, dispatch_meta,
     and final shaping must not reach an adapter outside that protection.
     """
     from kestrel_sovereign.tools.effect_journal import (
-        current_tool_effect_turn, requires_tool_effect_reconciliation,
+        current_tool_effect_turn, refused_before_effect, requires_tool_effect_reconciliation,
     )
 
     turn = current_tool_effect_turn(host)
@@ -1100,8 +1100,10 @@ async def _run_tool_execution(host, operation, *, execution, dispatch_meta,
             raise error
         if not recover_audited:
             _raise_terminal_tool_error(error, dispatch_meta)
+        # The same classification the effect journal settled the claim with.
         unknown = execution.returned or (
             execution.started and not isinstance(error, ResourceConflict)
+            and not refused_before_effect(execution.effect_boundary, error)
         )
         if unknown:
             # Anti-repeat evidence must reach the owning turn before Stop can
@@ -3865,16 +3867,20 @@ class OrchestratorEngineMixin:
                 execution.returned = True
                 return result
 
-            from kestrel_sovereign.tools.effect_journal import execute_tool_effect
+            from kestrel_sovereign.tools.effect_journal import (
+                execute_tool_effect, tool_effect_boundary,
+            )
 
             registration = [hook_feature_name, tool_name]
             if native is not None:
                 registration.append({'native_action': native.context.to_dict()})
+            # The journal and ``_run_tool_execution`` read this one record.
+            execution.effect_boundary = tool_effect_boundary(t) if native is None else None
             return await execute_tool_effect(self, registration=registration,
                 arguments=effective_args, execute=execute_registered,
                 expected_generation=selected_generation,
                 validate_registration=bound_tool.require_current if bound_tool is not None else registration_validator,
-                witness=execution)
+                witness=execution, effect_boundary=execution.effect_boundary)
 
         async def run():
             from kestrel_sovereign.tools.effect_journal import require_persistent_tool_effects
@@ -3929,8 +3935,13 @@ class OrchestratorEngineMixin:
                     TOOL_OUTCOME_UNCONFIRMED,
                     error_class="ResourceOutcomeUnknown", status="error",
                 )
+            from kestrel_sovereign.tools.effect_journal import refused_before_effect
+
+            # A raise nobody anticipated is named by its type for the model;
+            # its message alone may not say what failed (#4096, R11).
+            refused = execution.started and refused_before_effect(execution.effect_boundary, e)
             return await _failed(
-                str(e),
+                f"{type(e).__name__}: {e}" if refused else str(e),
                 error_class=type(e).__name__,
                 status="timeout" if isinstance(e, TimeoutError) else "error",
             )
