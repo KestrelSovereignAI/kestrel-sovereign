@@ -1,0 +1,356 @@
+"""#4462 on a booted agent: the audit at locked admission with real features.
+
+The integration file drives the admission matrix on both backends. This one
+boots a real agent (real privacy wrapper, real ConsentFeature or
+AuditAnchorFeature) and scripts only what its providers answer, to show:
+
+- a failed audit at admission enters Safe Mode with the integrity cause; the
+  Safe Mode entry's consent reflection and conversation event run, and no
+  cognition request is made for the turn;
+- the pass path, the anchor hook included, makes no model, provider or
+  embedding call and opens no remote connection, below and at the
+  auto-anchor threshold.
+
+The clock is driven through ``_constitution_clock``, never by sleeping.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+import sqlite3
+from contextlib import asynccontextmanager, suppress
+from datetime import timedelta
+
+import httpx
+import pytest
+
+from kestrel_sovereign.agent.constitution import (
+    ConstitutionMixin,
+    SafeModeCause,
+    _DueAuditOutcome,
+)
+from tests.shared.booted_agent import booted_agent
+from tests.unit.test_embedding_usage_recording import UsageReportingAdapter, _provider
+from tests.unit.test_generation_gate import MODEL, _Daemon, _final, _route
+
+DAY = timedelta(hours=24)
+EPSILON = timedelta(seconds=1)
+FINDING = "INTEGRITY FAILURE: booted probe finding at admission"
+_LOOPBACK = ("127.", "::1", "localhost")
+#: ConsentFeature's reflection system prompt; any other chat is cognition.
+_REFLECTION = "You are reflecting on a change to your own configuration."
+
+
+class _Gated(httpx.AsyncByteStream):
+    """A complete chat reply, sent once ``gate`` opens."""
+
+    def __init__(self, lines, gate):
+        self._lines = lines
+        self._gate = gate
+
+    async def __aiter__(self):
+        await self._gate.wait()
+        for line in self._lines:
+            yield line
+
+    async def aclose(self):
+        return None
+
+
+class _Providers:
+    """A real Ollama route on an in-process daemon, plus a counted embedding route.
+
+    Nothing in ``LLMService`` is patched for chat: the consent reflection and
+    the turn's cognition both reach the daemon through the real service, and
+    are told apart by the reflection's system prompt.
+    """
+
+    def __init__(self, agent, monkeypatch):
+        self.reflection_entered = asyncio.Event()
+        self.reflection_gate = asyncio.Event()
+        self.reflection_gate.set()
+        self.daemon = _Daemon(self._answer)
+        service = agent.llm_service
+        provider = _route(agent, "local", self.daemon)
+        monkeypatch.setattr(service, "providers", [provider])
+        monkeypatch.setattr(service, "config", {
+            **(service.config or {}), "route_priority": [provider["name"]],
+        })
+        monkeypatch.setattr(service, "_mandate_preference", {})
+        self.adapter = UsageReportingAdapter()
+        embedding = service._new_embedding_service(_provider(self.adapter))
+        monkeypatch.setattr(service, "get_embedding_service", lambda *_a, **_k: embedding)
+
+    @staticmethod
+    def _system(body):
+        return " ".join(
+            str(message.get("content", "")) for message in body.get("messages", [])
+            if message.get("role") == "system"
+        )
+
+    def _answer(self, body):
+        streamed = bool(body.get("stream"))
+        if _REFLECTION in self._system(body):
+            self.reflection_entered.set()
+            reply = "I accept the restriction."
+        else:
+            reply = "Noted."
+        if streamed:
+            lines = [
+                (json.dumps({"model": MODEL, "message": {"role": "assistant", "content": reply},
+                             "done": False}) + "\n").encode(),
+                (json.dumps(_final("stop")) + "\n").encode(),
+            ]
+        else:
+            lines = [(json.dumps(_final("stop", reply)) + "\n").encode()]
+        gate = self.reflection_gate if _REFLECTION in self._system(body) else _OPEN
+        return httpx.Response(
+            200, headers={"content-type": "application/x-ndjson"}, stream=_Gated(lines, gate),
+        )
+
+    @property
+    def reflections(self):
+        return sum(1 for body in self.daemon.chats if _REFLECTION in self._system(body))
+
+    @property
+    def cognition(self):
+        return len(self.daemon.chats) - self.reflections
+
+    @property
+    def embeddings(self):
+        return list(self.adapter.texts)
+
+    def counts(self):
+        return len(self.daemon.chats), len(self.adapter.texts)
+
+
+class _AlwaysOpen:
+    async def wait(self):
+        return True
+
+
+_OPEN = _AlwaysOpen()
+
+
+@asynccontextmanager
+async def _agent(tmp_path, *, name, features):
+    """A booted agent past genesis, with finite native cleanup reserved."""
+    from kestrel_sovereign.storage.db import sqlite
+    from kestrel_sovereign.testing.native_shutdown_budget import reserve_native_shutdown_budget
+
+    with pytest.MonkeyPatch.context() as cleanup:
+        cleanup.setattr(sqlite, "AIOSQLITE_WORKER_SHUTDOWN_TIMEOUT_S",
+                        max(5.0, sqlite.AIOSQLITE_WORKER_SHUTDOWN_TIMEOUT_S))
+        async with booted_agent(
+            tmp_path, name=name, provenance=f"test:4462-{name}", features=features,
+        ) as agent:
+            reserve_native_shutdown_budget(agent, cleanup)
+            await agent.llm_service._ensure_db_initialized()
+            yield agent
+
+
+async def _deadline_passes_during_the_wait(agent):
+    """Start one second before the deadline; it passes while the turn queues."""
+    state = await agent._constitution_state_store.load(agent.agent_id)
+    audited = state.last_successful_audit_at
+    assert audited is not None and not state.safe_mode
+    clock = [audited + DAY - EPSILON]
+    agent._constitution_clock = lambda: clock[0]
+    lifecycle = agent._turn_lifecycle
+
+    @asynccontextmanager
+    async def waits_past_the_deadline():
+        clock[0] = max(clock[0], audited + DAY + EPSILON)
+        async with lifecycle() as turn:
+            yield turn
+
+    agent._turn_lifecycle = waits_past_the_deadline
+    return audited
+
+
+def _fail_audits_outside_the_commit(agent):
+    """The admission audit finds a violation; in-commit attestation stays real."""
+    native = agent._verify_constitution_integrity
+    calls = []
+
+    async def verifier():
+        if agent._raw_storage.owns_open_transaction is True:
+            return await native()
+        calls.append("audit")
+        return False, FINDING
+
+    agent._verify_constitution_integrity = verifier
+    return calls
+
+
+def _record_safe_mode_entries(agent):
+    entries = []
+
+    async def recorded(reason, *, cause=SafeModeCause.INTEGRITY.value):
+        entered = await ConstitutionMixin.enter_safe_mode(agent, reason, cause=cause)
+        entries.append(entered)
+        return entered
+
+    agent.enter_safe_mode = recorded
+    return entries
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_a_failed_admission_audit_with_consent_loaded(tmp_path, monkeypatch, streaming):
+    async with _agent(tmp_path, name="AdmissionConsent", features={"ConsentFeature"}) as agent:
+        providers = _Providers(agent, monkeypatch)
+        audited = await _deadline_passes_during_the_wait(agent)
+        audits = _fail_audits_outside_the_commit(agent)
+        entries = _record_safe_mode_entries(agent)
+        assert agent._raw_storage.owns_open_transaction is False
+
+        async def turn():
+            if streaming:
+                return "".join([part async for part in agent.process_input_streaming("hello")])
+            return await agent.process_input("hello")
+
+        result = await asyncio.wait_for(turn(), 30)
+
+        assert "SAFE MODE ACTIVE" in result, result
+        assert audits == ["audit"] and entries == [True]
+        # No cognition request for the turn. The Safe Mode entry made its own
+        # two: one consent reflection and the conversation event's embedding.
+        assert providers.cognition == 0
+        assert providers.reflections == 1
+        assert len(providers.embeddings) == 1
+        assert "SAFE MODE ACTIVATED" in str(providers.embeddings[0])
+        assert agent._safe_mode is True
+        assert agent._safe_mode_cause == SafeModeCause.INTEGRITY.value
+        assert FINDING in agent._safe_mode_reason
+        assert agent._constitution_state_load_error is None
+        state = await agent._constitution_state_store.load(agent.agent_id)
+        assert state.safe_mode and state.safe_mode_cause == SafeModeCause.INTEGRITY.value
+        assert state.last_successful_audit_at == audited
+        events = await agent._constitution_state_store.list_events(agent.agent_id)
+        assert events[-1]["event_type"] == "safe_mode_entered"
+
+
+@pytest.mark.asyncio
+async def test_recovery_commands_wait_behind_the_admission_safe_mode_entry(tmp_path, monkeypatch):
+    """While the consent reflection runs at admission, both recovery commands wait.
+
+    Neither bypasses the turn queue. Each takes the state guard in its own
+    pre-lock audit check, which locked admission holds through the Safe Mode
+    entry, and each answers once admission ends.
+    """
+    async with _agent(tmp_path, name="AdmissionRecovery", features={"ConsentFeature"}) as agent:
+        providers = _Providers(agent, monkeypatch)
+        providers.reflection_gate.clear()
+        await _deadline_passes_during_the_wait(agent)
+        _fail_audits_outside_the_commit(agent)
+        tasks = []
+        try:
+            tasks.append(asyncio.create_task(agent.process_input("hello")))
+            await asyncio.wait_for(providers.reflection_entered.wait(), 30)
+            for command in ("!safe-mode", "!verify-constitution"):
+                tasks.append(asyncio.create_task(agent.process_input(command)))
+            for _ in range(100):
+                await asyncio.sleep(0)
+            assert not any(task.done() for task in tasks)
+            providers.reflection_gate.set()
+            turn, status, verification = await asyncio.wait_for(asyncio.gather(*tasks), 30)
+        finally:
+            providers.reflection_gate.set()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+        assert "SAFE MODE ACTIVE" in turn
+        assert isinstance(status, str) and status
+        assert isinstance(verification, str) and verification
+        assert providers.cognition == 0
+        # Entering an already-active restriction reflects no second time.
+        assert providers.reflections == 1
+
+
+def _seed_unanchored_entries(agent, count):
+    security = next(
+        feature for feature in agent.features.values()
+        if type(feature).__name__ == "SecurityFeature"
+    )
+    path = security.permission_store.db_path
+    with sqlite3.connect(path) as db:
+        db.executemany(
+            "INSERT INTO security_audit_log "
+            "(feature_name, tool_name, action, decision, created_at) VALUES (?,?,?,?,?)",
+            [
+                ("AdmissionProbe", "probe", "exec", "allowed", f"2026-12-17T12:{i % 60:02d}:{i // 60:02d}")
+                for i in range(count)
+            ],
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("anchoring", [False, True])
+async def test_the_admission_pass_path_calls_no_provider(tmp_path, monkeypatch, anchoring):
+    from kestrel_sovereign.features.audit_anchor.feature import AUTO_ANCHOR_THRESHOLD
+
+    async with _agent(tmp_path, name="AdmissionPass", features={"AuditAnchorFeature"}) as agent:
+        providers = _Providers(agent, monkeypatch)
+        audited = await _deadline_passes_during_the_wait(agent)
+        if anchoring:
+            _seed_unanchored_entries(agent, AUTO_ANCHOR_THRESHOLD)
+        anchor = next(
+            feature for feature in agent.features.values()
+            if type(feature).__name__ == "AuditAnchorFeature"
+        )
+        native_anchor = anchor.anchor_audit
+        anchored = []
+
+        async def recorded_anchor():
+            result = await native_anchor()
+            anchored.append((result.data or {}).get("status"))
+            return result
+
+        monkeypatch.setattr(anchor, "anchor_audit", recorded_anchor)
+
+        remote, observing = [], [False]
+        native_connect = socket.socket.connect
+
+        def observed_connect(sock, address):
+            host = address[0] if isinstance(address, tuple) else str(address)
+            if observing[0] and not str(host).startswith(_LOOPBACK):
+                remote.append(host)
+            return native_connect(sock, address)
+
+        monkeypatch.setattr(socket.socket, "connect", observed_connect)
+        native_routine = ConstitutionMixin._run_due_constitution_audit_locked
+        windows = []
+
+        async def observed_routine(self, **kwargs):
+            before = providers.counts()
+            observing[0] = True
+            try:
+                outcome = await native_routine(self, **kwargs)
+            finally:
+                observing[0] = False
+            windows.append((kwargs["source"], outcome, before, providers.counts()))
+            return outcome
+
+        monkeypatch.setattr(ConstitutionMixin, "_run_due_constitution_audit_locked", observed_routine)
+
+        result = await asyncio.wait_for(agent.process_input("hello"), 30)
+
+        assert "SAFE MODE" not in result.upper(), result
+        [(source, outcome, before, after)] = windows
+        assert source == "turn_admission" and outcome is _DueAuditOutcome.RECORDED
+        # No model, provider or embedding request inside the audit, hook
+        # included, and no remote connection.
+        assert after == before == (0, 0)
+        assert remote == []
+        assert anchored == (["anchored"] if anchoring else [])
+        assert agent._safe_mode is False
+        state = await agent._constitution_state_store.load(agent.agent_id)
+        assert state.last_successful_audit_at == audited + DAY + EPSILON
+        assert state.interaction_count == 0
+        # The turn itself then made its cognition request.
+        assert providers.cognition == 1
