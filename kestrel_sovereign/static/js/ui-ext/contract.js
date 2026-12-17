@@ -59,6 +59,7 @@
  *   | 'tools_updated'
  *   | 'capabilities:changed'
  *   | 'panel:shown'
+ *   | 'panels:reveal'
  * )} SlotEvent
  */
 

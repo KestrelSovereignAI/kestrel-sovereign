@@ -146,7 +146,7 @@ export function attachDelegatedNav(navEl, activate) {
  *          its original parent/position. Ordering follows `before` (as in
  *          registerPanel); a host tab with no `before` registered first lands
  *          before the core panels (Chat-first).
- * @param {boolean|{toggleLabel?: string, anchor?: HTMLElement, scopeEl?: HTMLElement, onReveal?: (revealed: boolean) => void, storageKey?: string|false}} [config.reveal]
+ * @param {boolean|{toggleLabel?: string, anchor?: HTMLElement, scopeEl?: HTMLElement, onReveal?: (revealed: boolean) => void, storageKey?: string|false, revealed?: boolean}} [config.reveal]
  *        - opt-in collapsed/"Advanced" mode (#2211). Omitted/falsy = today's
  *          always-visible nav strip (standalone console, unchanged). When set,
  *          the mount renders COLLAPSED: the nav strip is hidden (no tab headers)
@@ -159,14 +159,35 @@ export function attachDelegatedNav(navEl, activate) {
  *          (default `'Advanced'`). If everything is gated off so only the first
  *          tab remains, there is nothing to reveal — no toggle is emitted (chat
  *          only). The returned handle gains `toggleReveal(next?)` and a
- *          `revealed` getter so a host can restore the revealed/collapsed state
- *          (alongside the active tab) across a `destroy()`/remount on agent
- *          switch: capture `handle.revealed` + the active tab before destroy,
- *          then after remount call `handle.toggleReveal(wasRevealed)` and
- *          `handle.activate(savedPanelId)`. The revealed state is also persisted
- *          to `localStorage` under `reveal.storageKey` (default
- *          `'kestrel:panels-revealed'`; pass `false` to disable) so a reload
- *          restores it (#2229).
+ *          `revealed` getter. The revealed state is persisted to `localStorage`
+ *          under `reveal.storageKey` (default `'kestrel:panels-revealed'`; pass
+ *          `false` to disable) so a reload restores it (#2229).
+ *
+ *          `reveal.scopeEl` (default: `containerEl`) carries `panels-revealed`
+ *          while revealed and `panels-collapsed` while collapsed; `destroy()`
+ *          removes both. Host chrome can gate on either class. Agent rows inside
+ *          the scope follow the reveal (#4481): while it is collapsed they show
+ *          only the agent's name and status, hiding the voice mixer
+ *          (`.agent-voice-controls`) and the byline (`.agent-description`).
+ *          A row with no collapsed scope around it shows both, so an embed whose
+ *          rows should follow its reveal must mount its agent list inside
+ *          `reveal.scopeEl`. Every state application, including the initial
+ *          one, emits `panels:reveal` `{ revealed, scopeEl }` on the ui-ext bus
+ *          before the scope classes change. On a collapse that would hide the
+ *          armed agent's visible mixer, voice first releases the mic, stopping
+ *          that agent's session.
+ *
+ *          To keep the revealed/collapsed state (and the active tab) across a
+ *          `destroy()`/remount on agent switch, capture `handle.revealed` and
+ *          the active tab before destroy, pass the state back as
+ *          `reveal.revealed` to the remount, then call
+ *          `handle.activate(savedPanelId)`. `reveal.revealed` sets the state
+ *          the remount starts in, overriding the persisted one, so a revealed
+ *          remount never passes through a collapse. Calling
+ *          `handle.toggleReveal(wasRevealed)` after the remount restores the
+ *          strip too, but the remount first applies its starting state: with no
+ *          persisted "revealed" (e.g. `storageKey: false`) that is a collapse,
+ *          which releases a mic armed to an agent whose row is inside the scope.
  * @returns {Promise<{activate(panelId: string): void, destroy(): void, toggleReveal(next?: boolean): boolean, revealed: boolean}>}
  */
 export async function mountPanels(containerEl, config = {}) {
@@ -316,6 +337,7 @@ export async function mountPanels(containerEl, config = {}) {
                 ? revealOpts.scopeEl : containerEl,
             onReveal: typeof revealOpts.onReveal === 'function' ? revealOpts.onReveal : null,
             storageKey,
+            revealed: typeof revealOpts.revealed === 'boolean' ? revealOpts.revealed : null,
         });
     }
 

@@ -312,6 +312,61 @@ test('persisted "revealed" is reapplied when tabs ARRIVE after a single-tab boot
     handle.destroy();
 });
 
+// #4481: `revealed` is the state a reveal STARTS in. A host restoring its
+// pre-destroy() state through it gets that state from the first application,
+// so a revealed remount never passes through a collapse.
+test('a requested starting state is the first application and overrides the persisted one (#4481)', () => {
+    for (const [requested, persisted] of [[true, null], [true, '0'], [false, '1']]) {
+        const seed = persisted === null ? {} : { 'kestrel:console-advanced': persisted };
+        const store = makeStore(seed);
+        const { navEl, toggle } = bootConsole(store);
+        const applied = [];
+        const handle = Panels.initReveal({
+            navEl, anchor: toggle, activate: () => {},
+            storageKey: 'kestrel:console-advanced',
+            revealed: requested,
+            onReveal: (r) => applied.push(r),
+        });
+        const label = `requested ${requested}, persisted ${persisted}`;
+        assert.equal(handle.revealed, requested, `${label}: starts in the requested state`);
+        assert.equal(applied[0], requested, `${label}: the first application is the requested state`);
+        assert.ok(applied.every((r) => r === requested), `${label}: no other state was applied`);
+        assert.equal(navEl.style.display === 'none', !requested, `${label}: strip follows`);
+        assert.equal(store.getItem('kestrel:console-advanced'), persisted,
+            `${label}: the starting state is not persisted`);
+        handle.destroy();
+    }
+});
+
+test('a requested starting state waits for tabs, and an explicit change supersedes it (#4481)', async () => {
+    const tick = () => new Promise((r) => setTimeout(r, 0)); // MutationObserver tick
+    const addTab = (dom, navEl, panelId) => {
+        const tab = dom.window.document.createElement('button');
+        tab.className = 'nav-tab';
+        tab.dataset.panel = panelId;
+        navEl.appendChild(tab);
+    };
+    const { dom, navEl, toggle } = bootConsole(makeStore());
+    navEl.innerHTML = '<button class="nav-tab" data-panel="chat">Chat</button>';
+    const handle = Panels.initReveal({
+        navEl, anchor: toggle, activate: () => {}, storageKey: false, revealed: true,
+    });
+    assert.equal(handle.revealed, false, 'nothing to reveal with one tab');
+
+    addTab(dom, navEl, 'identity');
+    await tick();
+    assert.equal(handle.revealed, true, 'the requested state applies once a second tab arrives');
+
+    toggle.click();
+    assert.equal(handle.revealed, false, 'the user collapses');
+    navEl.querySelector('[data-panel="identity"]').remove();
+    await tick();
+    addTab(dom, navEl, 'identity');
+    await tick();
+    assert.equal(handle.revealed, false, 'returning tabs honor the user\'s collapse, not the old request');
+    handle.destroy();
+});
+
 test('SOURCE CONTRACT: a chat-disabled console falls back to a visible strip (codex P2 on #2231)', () => {
     // When the `chat` capability is off, initNavigation prunes #panel-chat and
     // the Advanced toggle goes with it. identity.js must then UNHIDE the nav
