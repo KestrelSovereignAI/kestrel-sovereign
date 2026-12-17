@@ -7,6 +7,9 @@ was lost on:
 
 * test 5: a raise before the mark is a known failure. The model sees the
   exception's type, the claim is ``RETURNED_ERROR``, and the turn goes on.
+* #4495: a refusal ``shell`` makes before its gates (an unterminated quote,
+  an empty command, an invalid ``timeout`` or ``capture_output``) leaves
+  exactly one denied audit row and a failure, and the turn goes on.
 * test 6: a raise in the backend call, after the mark, is uncertain and
   fences the turn.
 * test 7: the same tool without its declaration keeps the original rule.
@@ -32,7 +35,7 @@ from kestrel_sovereign.tools import effect_journal
 from kestrel_sovereign.tools.effect_journal import (
     ToolEffectOutcomeUnconfirmed, current_tool_effect_turn,
 )
-from tests.unit.test_computer_use_feature import _f137_config
+from tests.unit.test_computer_use_feature import _audit_rows, _f137_config
 from tests.utils.native_tool_effects import drive_native
 
 
@@ -67,9 +70,9 @@ async def _computer_use_agent(native_tool_effect_agent, tmp_path: Path, monkeypa
     return agent, feature, executed
 
 
-async def _shell(agent, call_id: str, command: str):
+async def _shell(agent, call_id: str, command: str, **arguments):
     return await agent._dispatch_tool_call(
-        ToolCall(id=call_id, name="shell", arguments={"command": command}),
+        ToolCall(id=call_id, name="shell", arguments={"command": command, **arguments}),
         features_by_tool_name={}, known_tools={"shell"}, messages=[], iteration=0,
         user_message="", session_id=_SESSION,
     )
@@ -98,33 +101,27 @@ def test_every_computer_use_tool_declares_its_boundary():
     }
 
 
-@pytest.mark.parametrize("raise_site", ["escaping_gate", "unterminated_quote"])
 @pytest.mark.asyncio
 async def test_a_raise_before_the_mark_is_a_known_failure_on_the_direct_door(
-    tmp_path, monkeypatch, native_tool_effect_agent, raise_site,
+    tmp_path, monkeypatch, native_tool_effect_agent,
 ):
-    """Test 5. ``escaping_gate`` is the 2026-11-14 shape: a gate exception
-    that escapes ``_run_gates``, as one did before #4104 caught it.
-    ``unterminated_quote`` is a raise from ``shell`` today: ``shlex`` refuses
-    the command before any gate runs. Either way the claim is
+    """Test 5, in the 2026-11-14 shape: a gate exception that escapes
+    ``_run_gates``, as one did before #4104 caught it. The claim is
     ``RETURNED_ERROR``, the turn is not fenced, the next call runs, and the
     model and the dispatch row name the exception's type."""
     agent, feature, executed = await _computer_use_agent(
-        native_tool_effect_agent, tmp_path, monkeypatch, did=f"did:test:boundary-5-{raise_site}")
-    if raise_site == "escaping_gate":
-        command, expected = "echo hi", "OSError"
-        real_run_gates = feature._run_gates
-        gate_calls = []
+        native_tool_effect_agent, tmp_path, monkeypatch, did="did:test:boundary-5")
+    command, expected = "echo hi", "OSError"
+    real_run_gates = feature._run_gates
+    gate_calls = []
 
-        async def raising_once(**kwargs):
-            gate_calls.append(kwargs["tool_name"])
-            if len(gate_calls) == 1:
-                raise _name_too_long()
-            return await real_run_gates(**kwargs)
+    async def raising_once(**kwargs):
+        gate_calls.append(kwargs["tool_name"])
+        if len(gate_calls) == 1:
+            raise _name_too_long()
+        return await real_run_gates(**kwargs)
 
-        monkeypatch.setattr(feature, "_run_gates", raising_once)
-    else:
-        command, expected = "echo 'unterminated", "ValueError"
+    monkeypatch.setattr(feature, "_run_gates", raising_once)
     seen = {}
 
     async def turn():
@@ -144,6 +141,89 @@ async def test_a_raise_before_the_mark_is_a_known_failure_on_the_direct_door(
     assert await _dispatch_rows(agent) == [
         ("shell", "error", expected), ("shell", "success", None),
     ]
+
+
+_ARGS_ECHO_HI = {"argv": ["echo", "hi"], "binary": "echo", "backend": "local"}
+
+
+@pytest.mark.parametrize(
+    "arguments, label, error, reason, audit_args",
+    [
+        pytest.param(
+            {"command": "echo 'unterminated"},
+            "parse_error",
+            "ValueError: No closing quotation",
+            "parse_error:ValueError: No closing quotation",
+            {"command": "echo 'unterminated", "backend": "local", "timeout": 60, "capture_output": False},
+            id="unterminated_quote",
+        ),
+        pytest.param(
+            {"command": "   "},
+            "empty_command",
+            "empty command",
+            "empty command",
+            {"argv": [], "backend": "local", "timeout": 60, "capture_output": False},
+            id="empty_command",
+        ),
+        pytest.param(
+            {"command": "echo hi", "timeout": "soon"},
+            "invalid_argument",
+            "timeout must be an integer number of seconds, got 'soon'",
+            "timeout must be an integer number of seconds, got 'soon'",
+            {**_ARGS_ECHO_HI, "timeout": "soon", "capture_output": False},
+            id="non_integer_timeout",
+        ),
+        pytest.param(
+            {"command": "echo hi", "timeout": 0},
+            "invalid_argument",
+            "timeout must be a positive number of seconds, got 0",
+            "timeout must be a positive number of seconds, got 0",
+            {**_ARGS_ECHO_HI, "timeout": 0, "capture_output": False},
+            id="non_positive_timeout",
+        ),
+        pytest.param(
+            {"command": "echo hi", "capture_output": "maybe"},
+            "invalid_argument",
+            "capture_output must be a boolean, got 'maybe'",
+            "capture_output must be a boolean, got 'maybe'",
+            {**_ARGS_ECHO_HI, "timeout": 60, "capture_output": "maybe"},
+            id="unrecognised_capture_output",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_refusal_before_the_gates_leaves_one_denied_row_on_the_direct_door(
+    tmp_path, monkeypatch, native_tool_effect_agent, arguments, label, error, reason, audit_args,
+):
+    """#4495. ``shell`` refuses these before ``_run_gates`` runs. Each leaves
+    exactly one audit row, ``denied:<label>`` with the arguments as far as
+    they were parsed (no ``binary`` when there is no first word), and the
+    model gets a failure. The turn is not fenced: the next call runs."""
+    agent, feature, executed = await _computer_use_agent(
+        native_tool_effect_agent, tmp_path, monkeypatch, did=f"did:test:pre-gate-{label}")
+    seen = {}
+
+    async def turn():
+        seen["refused"] = await _shell(agent, "tc-refused", **arguments)
+        seen["rows"] = _audit_rows(tmp_path) if (tmp_path / "audit.jsonl").exists() else []
+        seen["unconfirmed"] = list(current_tool_effect_turn(agent).unconfirmed)
+        seen["next"] = await _shell(agent, "tc-next", "echo next")
+
+    await drive_native(agent, turn)
+
+    assert len(seen["rows"]) == 1, seen["rows"]
+    [row] = seen["rows"]
+    assert seen["refused"]["success"] is False
+    assert seen["refused"]["error"] == reason, seen["refused"]
+    assert row["tool"] == "shell"
+    assert row["outcome"] == "denied"
+    assert row["allowed_by"] == [f"denied:{label}"]
+    assert row["error"] == error
+    assert row["args"] == audit_args
+    assert seen["unconfirmed"] == []
+    assert seen["next"]["status"] == "ok", seen["next"]
+    assert executed == [["echo", "next"]]
+    assert await _claims(agent) == [("RETURNED_ERROR",), ("RETURNED_OK",)]
 
 
 async def _fail_audit_writes(_record):

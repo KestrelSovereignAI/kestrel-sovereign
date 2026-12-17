@@ -1266,12 +1266,21 @@ async def _fail_audit_writes(record):
     raise OSError(errno.ENOSPC, "No space left on device")
 
 
+@pytest.mark.parametrize(
+    "command, refusal, logged",
+    [
+        ("echo hi", "gate_error:OSError: [Errno ", "gate error"),
+        ("echo 'unterminated", "parse_error:ValueError: No closing quotation", "parse error"),
+    ],
+    ids=["gate_error", "parse_error"],
+)
 @pytest.mark.asyncio
 async def test_a_gate_error_whose_audit_also_fails_still_refuses(
-    tmp_path: Path, monkeypatch, caplog
+    tmp_path: Path, monkeypatch, caplog, command: str, refusal: str, logged: str
 ):
     """The refusal stands without its row, says the row is missing, and the
-    failed audit write is logged at ERROR."""
+    failed audit write is logged at ERROR. ``parse_error`` is a refusal
+    ``shell`` makes before its gates (#4495), which audits the same way."""
     (tmp_path / "proj").mkdir()
     agent = FakeAgent(
         privacy=PrivacyConfig(computer_access=True),
@@ -1283,17 +1292,17 @@ async def test_a_gate_error_whose_audit_also_fails_still_refuses(
     monkeypatch.setattr(feature._audit, "write", _fail_audit_writes)
     caplog.set_level(logging.ERROR, logger=feature_module.__name__)
 
-    envelope = await feature.shell(command="echo hi", timeout=5)
+    envelope = await feature.shell(command=command, timeout=5)
 
     assert envelope.status is ToolResultStatus.ERROR
-    assert envelope.error.startswith("gate_error:OSError: [Errno ")
+    assert envelope.error.startswith(refusal), envelope.error
     assert envelope.error.endswith(
         "; the refusal was not audited: OSError: [Errno "
         f"{errno.ENOSPC}] No space left on device"
     )
     assert any(
         record.levelno == logging.ERROR
-        and record.getMessage().startswith("computer_use: could not audit the shell gate error")
+        and record.getMessage().startswith(f"computer_use: could not audit the shell {logged}")
         for record in caplog.records
     ), [record.getMessage() for record in caplog.records]
 

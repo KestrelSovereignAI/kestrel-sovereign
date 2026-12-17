@@ -175,6 +175,12 @@ Denials append `denied:<stage>` to `allowed_by` and set `outcome="denied"`:
 {"allowed_by": ["privacy", "constitution", "path_safety", "policy", "input_validation", "denied:approval:denied"], "outcome": "denied"}
 ```
 
+`shell` refuses some calls before the first stage runs, and each still writes its one row (#4495): a command `shlex` cannot tokenize is `denied:parse_error`, an empty one `denied:empty_command`, and an invalid `timeout` or `capture_output` `denied:invalid_argument`. The row's `error` says why, and its `args` hold the call's arguments as far as they were parsed:
+
+```json
+{"tool": "shell", "args": {"command": "echo 'unterminated", "backend": "local", "timeout": 60, "capture_output": false}, "allowed_by": ["denied:parse_error"], "outcome": "denied", "error": "ValueError: No closing quotation"}
+```
+
 Reading those rows back is the canonical way to reconstruct what happened.
 
 ## Capture retention
