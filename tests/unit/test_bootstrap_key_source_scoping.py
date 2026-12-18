@@ -524,6 +524,7 @@ def test_a_second_host_header_is_refused(served_standalone):
         "http://localhost:8000/path",
         "http://user@localhost:8000",
         "file://",
+        "ftp://localhost:8000",
     ],
 )
 def test_a_foreign_origin_is_refused(served_standalone, origin):

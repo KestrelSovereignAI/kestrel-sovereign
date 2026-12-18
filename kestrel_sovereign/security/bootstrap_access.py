@@ -121,7 +121,8 @@ def is_bootstrap_origin_allowed(origins: Iterable[str]) -> bool:
 
     A request without ``Origin`` passes: browsers omit it on a same-origin
     ``GET``, which the ``Host`` check covers. ``null`` (a sandboxed or opaque
-    origin) and any origin with a path, query or credentials are refused.
+    origin), a scheme other than ``http``/``https``, and any origin with a
+    path or query are refused. Credentials in the authority fail the host match.
     """
     for origin in origins:
         parts = urlsplit(origin.strip())
@@ -130,7 +131,6 @@ def is_bootstrap_origin_allowed(origins: Iterable[str]) -> bool:
             or parts.path
             or parts.query
             or parts.fragment
-            or "@" in parts.netloc
         ):
             return False
         host = _authority_host(parts.netloc)
