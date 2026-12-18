@@ -19,11 +19,13 @@ import logging
 import os
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 from time import monotonic
 from typing import Any, Callable, Dict, Optional
 
 from kestrel_sovereign.config import load_config
 
+from .build import BuildTarget
 from .contract import (
     ContractOperation,
     ImageDigestRef,
@@ -548,18 +550,36 @@ class DeployManagerCore:
     def image_name_for(self, profile_name: str) -> str:
         """The image a profile deploys, without registry or tag.
 
-        Derived from the profile's ``deployment_mode``: ``<image_name>``
-        (e.g. ``kestrel``, built from ``docker/Dockerfile.cloudrun``) for an
-        agent profile, ``<image_name>-multi_agent`` (built from
-        ``docker/Dockerfile.multi_agent``) for a multi_agent one. These are
-        :data:`~kestrel_sovereign.features.deploy.build.DEFAULT_TARGETS`'
-        names. The repository it lives in is the backend registry's call
+        Derived from ``[manager].image_name`` and the profile's
+        ``deployment_mode``: ``<image_name>`` for an agent profile,
+        ``<image_name>-multi_agent`` for a multi_agent one. It is the one
+        name for that image: :meth:`build_target_for` builds it and a
+        deploy or release reads back its digest. With Kestrel's default
+        ``image_name`` these are the names of
+        :data:`~kestrel_sovereign.features.deploy.build.DEFAULT_TARGETS`.
+        The repository it lives in is the backend registry's call
         (:meth:`~.registry.ImageRegistry.image_repository`).
         """
         profile = self.get_profile(profile_name)
         if profile.is_multi_agent:
             return f"{self.image_name}-multi_agent"
         return self.image_name
+
+    def build_target_for(self, profile_name: str) -> BuildTarget:
+        """The one image a profile deploys, as ``kestrel deploy build --profile`` builds it.
+
+        Named by :meth:`image_name_for`, the name a deploy or release reads
+        the digest of, and built from the profile's ``dockerfile`` (relative
+        to the build context). When the profile sets none, that is
+        ``docker/Dockerfile.multi_agent`` for a multi_agent profile and
+        ``docker/Dockerfile.cloudrun`` otherwise (#4412 L2c).
+        """
+        profile = self.get_profile(profile_name)
+        return BuildTarget(
+            image_name=self.image_name_for(profile_name),
+            dockerfile=Path(profile.dockerfile),
+            description=f"profile {profile_name!r}",
+        )
 
     def _resolve_secret_refs(
         self, provider: DeployProvider, profile_name: str, profile: DeploymentProfile

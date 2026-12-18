@@ -30,7 +30,7 @@ the CLI is a thin wrapper over `DeployManager` and the build/secrets ports.
 |---|---|
 | `uv run kestrel deploy build --tag <tag>` | Build + push single-agent and multi_agent images to GCR, and print the digest each pushed |
 | `uv run kestrel deploy build --tag <tag> --target kestrel-multi_agent` | Build + push the multi_agent image only |
-| `uv run kestrel deploy build --tag <tag> --profile <profile>` | Build + push the one image a profile deploys, to that profile's registry (the Azure path) |
+| `uv run kestrel deploy build --tag <tag> --profile <profile>` | Build + push the one image a profile deploys, from the profile's `dockerfile`, to that profile's registry (the Azure path, and any application's own image) |
 | `uv run kestrel deploy dev --tag <tag>` | Deploy `[profiles.dev]` (multi-agent host) to `kestrel-dev` |
 | `uv run kestrel deploy prod --tag <tag>` | Deploy `[profiles.prod]` to `kestrel-prod` |
 | `uv run kestrel deploy multi-agent-dev --tag <tag>` | Deploy the standalone multi_agent profile |
@@ -60,6 +60,25 @@ computed locally or parsed from build output. A multi-platform build must
 read back an image index. A deploy repeats that read and sends the backend
 `<repository>@sha256:...`, so the revision runs exactly the bytes the tag
 named at deploy time. The deploy result reports it as `image`.
+
+**Building for a profile.** `kestrel deploy build --tag <tag> --profile
+<name>` builds exactly one image, the one that profile deploys:
+
+- **Name.** It is `[manager].image_name` (default `kestrel`), with
+  `-multi_agent` appended for a `deployment_mode = "multi_agent"` profile.
+  This is the same name whose digest `kestrel deploy <profile>` and
+  `kestrel deploy release <profile>` read back for the tag.
+- **Dockerfile.** It is the profile's `dockerfile`, relative to the build
+  context. Unset, it is `docker/Dockerfile.multi_agent` for a multi_agent
+  profile and `docker/Dockerfile.cloudrun` otherwise.
+- **Hooks.** Only the `[[build.pre_build]]` hooks whose `images` name that
+  image run.
+
+Without `--profile` the build is unchanged: Kestrel's two images,
+`kestrel` and `kestrel-multi_agent`, from their fixed Dockerfiles, which is
+the path `deploy.yml` runs. An application with its own image, such as
+Frinz, sets `[manager].image_name` and the profile's `dockerfile` in its
+`deploy_config.toml` and builds with `--profile`.
 
 **No credential in a build.** A build gets no BuildKit `--secret`, no
 `--ssh` and no credential `--build-arg`. A Dockerfile that needs a private

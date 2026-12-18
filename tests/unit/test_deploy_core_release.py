@@ -12,6 +12,7 @@ probe is stubbed.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Dict
 
 import pytest
@@ -192,6 +193,21 @@ async def test_profile_without_secrets_does_not_need_resolve(monkeypatch):
     assert result["success"] is True, result
     assert backend.deploy_calls[0]["secrets"] == {}
     assert result["secret_refs"] == {}
+
+
+@pytest.mark.parametrize("mode, image", [("agent", "frinz"), ("multi_agent", "frinz-multi_agent")])
+async def test_deploy_reads_back_the_image_its_profile_build_produces(monkeypatch, mode, image):
+    """One source (#4412 L2c): the digest a deploy reads back is the image
+    ``kestrel deploy build --profile`` builds for that profile."""
+    config = _config()
+    config["manager"]["image_name"] = "frinz"
+    config["profiles"]["rel"].update(deployment_mode=mode, dockerfile="Dockerfile")
+    manager, backend = _manager(config, monkeypatch)
+    result = await manager.deploy_profile("rel", tag="v2.0.0")
+    assert result["success"] is True, result
+    target = manager.build_target_for("rel")
+    assert (target.image_name, target.dockerfile) == (image, Path("Dockerfile"))
+    assert backend.digest_reads == [(target.image_name, "v2.0.0")]
 
 
 # ---------------------------------------------------------------------------

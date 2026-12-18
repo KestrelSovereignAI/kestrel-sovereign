@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -25,6 +26,7 @@ from kestrel_sovereign.features.deploy.build import (
 from kestrel_sovereign.features.deploy.contract import ContractOperation, ImageDigestRef
 from kestrel_sovereign.features.deploy.providers.azure_container import AzureContainerProvider
 from kestrel_sovereign.features.deploy.providers.cloudrun import CloudRunProvider
+from tests.shared.environment_guard import unset_environment
 
 BUILD_ALL = "kestrel_sovereign.features.deploy.build.build_all"
 DIGEST = "sha256:" + "b" * 64
@@ -66,9 +68,15 @@ def _make_args(**overrides):
 
 @pytest.fixture
 def project(tmp_path, monkeypatch):
-    """``chdir`` into ``tmp_path`` with a minimal deploy_config.toml."""
+    """``chdir`` into ``tmp_path`` with a minimal deploy_config.toml.
+
+    Starts without ``GOOGLE_APPLICATION_CREDENTIALS``: a host ``.env`` that
+    names a key file the test cannot see would otherwise be cleared by the
+    Cloud Run auth path mid-test and trip the environment guard (#3671).
+    """
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("GCP_PROJECT_ID", raising=False)
+    unset_environment(monkeypatch, "GOOGLE_APPLICATION_CREDENTIALS")
     _write_config(tmp_path, '[manager]\ngcp_project_id = "test-project"\n')
     return tmp_path
 
@@ -254,13 +262,11 @@ def test_no_project_at_all_is_refused(tmp_path, monkeypatch, capsys):
     build_all.assert_not_called()
 
 
-def test_unscoped_build_ignores_profile_project_disagreement(tmp_path, monkeypatch):
+def test_unscoped_build_ignores_profile_project_disagreement(project):
     """Secrets sync refuses Cloud Run profiles on different projects; one
     unscoped build pushes to ``[manager].gcp_project_id`` regardless."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("GCP_PROJECT_ID", raising=False)
     _write_config(
-        tmp_path,
+        project,
         '[manager]\ngcp_project_id = "build-registry-project"\n'
         '[profiles.dev]\nprovider = "cloudrun"\ngcp_project_id = "alpha-project"\n'
         '[profiles.prod]\nprovider = "cloudrun"\ngcp_project_id = "beta-project"\n',
@@ -327,6 +333,10 @@ def _profiles_config(root: Path) -> None:
     )
 
 
+def _targets(build_all) -> list:
+    return [(t.image_name, t.dockerfile) for t in build_all.call_args.kwargs["targets"]]
+
+
 def test_profile_build_targets_that_profiles_registry_and_image(project):
     _profiles_config(project)
     rc, build_all = _run(_make_args(secrets_profile="dev"), [_ok("kestrel", "gcr.io/dev-project")])
@@ -334,7 +344,7 @@ def test_profile_build_targets_that_profiles_registry_and_image(project):
     kwargs = build_all.call_args.kwargs
     assert kwargs["registry"].project_id == "dev-project"
     assert kwargs["profile"].service_name == "kestrel-dev"
-    assert [t.image_name for t in kwargs["targets"]] == ["kestrel"]
+    assert _targets(build_all) == [("kestrel", Path("docker/Dockerfile.cloudrun"))]
 
 
 def test_multi_agent_profile_builds_the_multi_agent_image(project):
@@ -343,7 +353,92 @@ def test_multi_agent_profile_builds_the_multi_agent_image(project):
         _make_args(secrets_profile="host"), [_ok("kestrel-multi_agent", "gcr.io/dev-project")]
     )
     assert rc == 0
-    assert [t.image_name for t in build_all.call_args.kwargs["targets"]] == ["kestrel-multi_agent"]
+    assert _targets(build_all) == [("kestrel-multi_agent", Path("docker/Dockerfile.multi_agent"))]
+
+
+# An application other than Kestrel (Frinz): its own image name and
+# Dockerfiles, one agent profile and one multi_agent profile (#4412 L2c).
+APP_CONFIG = (
+    '[manager]\ngcp_project_id = "manager-project"\nimage_name = "frinz"\n'
+    '[profiles.frinz-dev]\nprovider = "cloudrun"\ngcp_project_id = "dev-project"\n'
+    'service_name = "frinz-dev"\nregion = "us-central1"\ndockerfile = "Dockerfile"\n'
+    '[profiles.frinz-host]\nprovider = "cloudrun"\ngcp_project_id = "dev-project"\n'
+    'service_name = "frinz-host"\nregion = "us-central1"\ndeployment_mode = "multi_agent"\n'
+    'dockerfile = "deploy/Dockerfile.host"\n'
+)
+
+
+def test_profile_builds_its_own_image_from_its_own_dockerfile(project):
+    _write_config(project, APP_CONFIG)
+    rc, build_all = _run(_make_args(secrets_profile="frinz-dev"))
+    assert rc == 0
+    assert _targets(build_all) == [("frinz", Path("Dockerfile"))]
+
+
+def test_multi_agent_profile_dockerfile_wins_over_the_mode_default(project):
+    _write_config(project, APP_CONFIG)
+    rc, build_all = _run(_make_args(secrets_profile="frinz-host"))
+    assert rc == 0
+    assert _targets(build_all) == [("frinz-multi_agent", Path("deploy/Dockerfile.host"))]
+
+
+def test_profile_build_target_is_the_image_its_release_reads_back(project):
+    """One source: the target is named by ``image_name_for``, the name a
+    release reads the digest of."""
+    _write_config(project, APP_CONFIG)
+    with patch(
+        "kestrel_sovereign.features.deploy.core.DeployManagerCore.image_name_for",
+        return_value="named-by-image-name-for",
+    ):
+        rc, build_all = _run(_make_args(secrets_profile="frinz-dev"))
+    assert rc == 0
+    assert _targets(build_all) == [("named-by-image-name-for", Path("Dockerfile"))]
+
+
+def test_unscoped_build_is_the_default_targets_whatever_the_profiles_say(project):
+    _write_config(project, APP_CONFIG)
+    rc, build_all = _run(_make_args(), [_ok("kestrel")])
+    assert rc == 0
+    assert build_all.call_args.kwargs["targets"] == list(DEFAULT_TARGETS)
+    assert build_all.call_args.kwargs["profile"] is None
+
+
+FRINZ_HOOK_TOML = (
+    "[[build.pre_build]]\n"
+    'name = "catalog-contracts-wheel"\n'
+    'images = ["frinz"]\n'
+    'command = ["make-contract-wheel"]\n'
+    'outputs = ["private-wheels"]\n'
+)
+
+
+def test_profile_build_runs_only_the_hooks_for_its_image(project, capsys):
+    """End to end through ``build_all`` (not mocked): ``--profile frinz-dev
+    --no-push`` runs the hook declared for ``frinz``, not the one declared
+    for ``kestrel-multi_agent``, then builds ``Dockerfile`` as ``frinz``."""
+    _write_config(project, APP_CONFIG + FRINZ_HOOK_TOML)
+    (project / "Dockerfile").write_text(
+        "FROM scratch\n"
+        "COPY --from=kestrel-prebuild private-wheels/ /app/.private-wheels/\n"
+    )
+    calls = []
+
+    def runner(cmd, *, env=None, input=None, cwd=None):
+        calls.append((list(cmd), cwd))
+        if cwd is not None:
+            (Path(cwd) / "private-wheels").mkdir()
+            (Path(cwd) / "private-wheels" / "contracts-1.0-py3-none-any.whl").write_text("w")
+        return SimpleNamespace(returncode=0, stderr="")
+
+    with patch("kestrel_sovereign.features.deploy.build._default_runner", runner):
+        rc = cmd_deploy(_make_args(secrets_profile="frinz-dev", no_push=True))
+    assert rc == 0, capsys.readouterr().err
+    hooks_run = [cmd for cmd, cwd in calls if cwd is not None]
+    assert hooks_run == [["make-contract-wheel"]]
+    (build,) = [cmd for cmd, cwd in calls if cwd is None]
+    assert Path(build[build.index("-f") + 1]).resolve() == (project / "Dockerfile").resolve()
+    assert build[build.index("-t") + 1] == "gcr.io/dev-project/frinz:v1.2.3"
+    assert "-> gcr.io/dev-project/frinz:v1.2.3" in capsys.readouterr().out
 
 
 def test_azure_profile_builds_into_its_registry(project, monkeypatch, capsys):
