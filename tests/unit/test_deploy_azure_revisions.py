@@ -253,6 +253,26 @@ async def test_a_write_that_outlasts_its_wait_is_named_as_one_that_may_apply(see
         await _create(seeded)
 
 
+async def test_a_new_revision_that_reads_back_with_traffic_is_refused(seeded):
+    """The write landed, but traffic reached the new revision: not a 0% create."""
+    apps = seeded.fake.container_apps
+    update = apps.begin_update
+
+    def routed_to_the_new_revision(**kwargs: Any) -> Any:
+        poller = update(**kwargs)
+        app = seeded.app()
+        app.configuration.ingress.traffic = [
+            TrafficWeight(revision_name=seeded.live.name, weight=50),
+            TrafficWeight(revision_name="frinz-api--rel-1", weight=50),
+        ]
+        seeded.fake._route(app)
+        return poller
+
+    apps.begin_update = routed_to_the_new_revision
+    with pytest.raises(DeployManagerError, match="a new revision must start at 0%"):
+        await _create(seeded)
+
+
 async def test_a_revision_of_that_name_running_other_bytes_is_not_taken_as_created(seeded):
     """Another writer took the suffix between the listing and the write."""
     apps = seeded.fake.container_apps
