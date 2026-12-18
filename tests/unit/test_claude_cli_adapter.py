@@ -9,6 +9,7 @@ from kestrel_sovereign.llm.claude_cli_adapter import (
     _tool_specifications,
 )
 from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+from kestrel_sovereign.llm.completion_protocol import GenerationProtocolError, adapter_call
 from kestrel_sovereign.llm.provider_registry import _ADAPTER_REGISTRY
 
 
@@ -84,3 +85,16 @@ def test_cli_environment_removes_ambient_credentials(monkeypatch):
     assert env["ANTHROPIC_API_KEY"] == env["KESTREL_API_KEY"] == ""
     assert "HOME" not in env
     assert "CLAUDE_CODE_ENTRYPOINT" not in env
+
+
+@pytest.mark.asyncio
+async def test_generation_failure_logs_adapter_reason_without_tool_payload(caplog):
+    pytest.importorskip("claude_agent_sdk")
+    tool = {"type": "function", "function": {"name": "mcp_list_servers", "description": "private tool payload"}}
+    adapter = ClaudeCliAdapter()
+    with pytest.raises(GenerationProtocolError) as failure:
+        await adapter_call(adapter.get_response(None, "auto", [], tools=[tool, tool]))
+
+    assert "Claude Plan received duplicate tool names" in caplog.text
+    assert "private tool payload" not in caplog.text
+    assert "duplicate tool names" not in str(failure.value)
