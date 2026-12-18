@@ -211,6 +211,21 @@ def test_invalid_hook_declaration_is_refused_before_building(tmp_path, monkeypat
     build_all.assert_not_called()
 
 
+def test_mistyped_build_context_placeholder_is_refused_before_building(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "deploy_config.toml").write_text(
+        '[manager]\ngcp_project_id = "test-project"\n'
+        '[[build.pre_build]]\nname = "x"\nimages = ["kestrel"]\n'
+        'command = ["prepare", "--repo-root", "{build_contxt}"]\noutputs = ["o"]\n'
+    )
+    rc, build_all = _run(_make_args())
+    assert rc == 1
+    assert "command element 3 holds '{build_contxt}'" in capsys.readouterr().err
+    build_all.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # The unscoped build: one Cloud Run registry
 # ---------------------------------------------------------------------------

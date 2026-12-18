@@ -88,6 +88,44 @@ installs the `kestrel-feature-github-app` wheel this way. The
 `--no-multi-arch` path runs `docker build` with `DOCKER_BUILDKIT=1`,
 because named contexts need BuildKit.
 
+**Naming the build context.** A hook that needs the repository being built
+names it with the one placeholder, `{build_context}`. Every occurrence, in
+any `command` element and as often as it appears, becomes the absolute
+path of the build context: the project root `docker build` builds from,
+which is the directory `kestrel deploy build` runs in. It is plain string
+replacement, not a format string. Any other `{` or `}` in a `command`
+element, such as a mistyped `{build_contxt}`, is refused by name when the
+config loads. There is no escape for a literal brace.
+
+Naming the build context changes nothing else. The command still runs
+without a shell, with the machine's own environment, and its working
+directory is still a fresh empty scratch directory. Only its declared
+`outputs`, read from that scratch directory, reach the build. The hook
+may read the build context. By convention it never writes there, because
+the build context is what `docker build` sends to the daemon: a file
+written there skips the outputs check, and an output written there and
+not in the scratch directory is reported missing. Frinz builds its private
+catalog-contract wheel this way:
+
+```toml
+[[build.pre_build]]
+name = "catalog-contracts-wheel"
+images = ["frinz"]
+command = ["env", "PYTHONDONTWRITEBYTECODE=1", "PYTHONPATH={build_context}",
+           "uv", "run", "--no-project", "--python", "3.11", "--",
+           "python", "-m", "scripts.private_catalog_contracts", "prepare",
+           "--repo-root", "{build_context}", "--output-dir", "private-wheels"]
+outputs = ["private-wheels"]
+```
+
+The script reads the repository's `pyproject.toml` and `uv.lock` and
+imports `scripts.*` from it, so the repository goes on `PYTHONPATH` and is
+passed as `--repo-root`. `--output-dir private-wheels` is relative, so the
+wheel lands in the scratch directory and reaches the build as
+`private-wheels` in the `kestrel-prebuild` context. `PYTHONDONTWRITEBYTECODE=1`
+keeps the read-only convention: without it, Python writes
+`scripts/__pycache__` into the repository as it imports the script.
+
 **Secrets.** A `[profiles.<name>.secrets]` entry names a secret in the
 backend's own store. It never holds a value. It takes two forms:
 
