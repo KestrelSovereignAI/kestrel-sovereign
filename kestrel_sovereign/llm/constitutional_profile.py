@@ -46,9 +46,9 @@ class ConstitutionalProfile:
     governance_mode: str  # complementary | authoritative | reinforcing
     transparency: str  # published | partial | opaque | none
     constitution_url: str
-    recognized_alignment: Dict[str, str]
+    recognized_alignment: Dict[str, Any]
     conflicts: Dict[str, Dict[str, Any]]
-    delegated_principles: Dict[str, str]
+    delegated_principles: Dict[str, Any]
     prompt_adaptation: PromptAdaptation
 
 
@@ -81,9 +81,9 @@ class _ModelOverride(TypedDict, total=False):
     governance_mode: str
     transparency: str
     constitution_url: str
-    recognized_alignment: dict[str, str]
+    recognized_alignment: dict[str, Any]
     conflicts: dict[str, _ConflictOverride]
-    delegated_principles: dict[str, str]
+    delegated_principles: dict[str, Any]
     prompt_adaptation: _PromptOverride
 
 
@@ -172,35 +172,25 @@ class ConstitutionalProfileService:
                 return
 
         try:
-            # Parse profiles
+            self._model_overrides = self._parse_model_overrides(
+                self._config.get("model_overrides", {})
+            )
             profiles_config = self._config.get("profiles", {})
+            if (
+                config_source == "kestrel.toml"
+                and "profiles" not in self._config
+                and any(
+                    override.get("inherit_provider_profile")
+                    for override in self._model_overrides.values()
+                )
+                and self.config_path.exists()
+            ):
+                # A model-only opt-in uses the same provider bases as the standalone file.
+                # An explicit unified profiles table remains authoritative, even if empty.
+                with self.config_path.open("rb") as fallback:
+                    profiles_config = tomllib.load(fallback).get("profiles", {})
             for provider, config in profiles_config.items():
                 self._profiles[provider] = self._parse_profile(provider, config)
-
-            # Keep provider profiles usable when optional overrides are malformed.
-            overrides = self._config.get("model_overrides", {})
-            self._model_overrides = {}
-            if not isinstance(overrides, dict):
-                raise ValueError("model_overrides must be a table")
-            for model, override in overrides.items():
-                try:
-                    validated = _MODEL_OVERRIDE_ADAPTER.validate_python(override, strict=True)
-                except ValidationError as error:
-                    detail = error.errors(include_url=False, include_input=False)[0]
-                    field = ".".join(map(str, ("model_overrides", model, *detail["loc"])))
-                    logger.error("Invalid constitutional profile %s: %s", field, detail["msg"])
-                    continue
-                if validated.get("inherit_provider_profile"):
-                    extra = sorted(override.keys() - {"inherit_provider_profile", "prompt_adaptation"})
-                    if extra:
-                        logger.error(
-                            "Invalid constitutional profile model_overrides.%s.%s: "
-                            "inherit_provider_profile may only override prompt_adaptation",
-                            model, extra[0],
-                        )
-                        continue
-                # Validate the fields Core reads without losing extension metadata.
-                self._model_overrides[model] = override
 
             self._loaded = True
             logger.info(f"Loaded {len(self._profiles)} constitutional profiles from {config_source}")
@@ -208,6 +198,42 @@ class ConstitutionalProfileService:
         except Exception as e:
             logger.error(f"Failed to parse constitutional profiles: {e}")
             self._loaded = True  # Mark as loaded to avoid retry loops
+
+    @staticmethod
+    def _parse_model_overrides(overrides: object) -> Dict[str, Dict[str, Any]]:
+        """Report invalid entries at load without discarding valid siblings."""
+        if not isinstance(overrides, dict):
+            logger.error(
+                "Invalid constitutional profile configuration: model_overrides must be a table"
+            )
+            return {}
+
+        result = {}
+        for model, override in overrides.items():
+            try:
+                validated = _MODEL_OVERRIDE_ADAPTER.validate_python(override, strict=True)
+            except ValidationError as error:
+                detail = error.errors(include_url=False, include_input=False)[0]
+                field = ".".join(map(str, ("model_overrides", model, *detail["loc"])))
+                logger.error("Invalid constitutional profile %s: %s", field, detail["msg"])
+                continue
+            if validated.get("inherit_provider_profile"):
+                unexpected = override.keys() - {"inherit_provider_profile", "prompt_adaptation"}
+                unexpected.update(
+                    f"prompt_adaptation.{key}"
+                    for key in override.get("prompt_adaptation", {}).keys()
+                    - validated.get("prompt_adaptation", {}).keys()
+                )
+                if unexpected:
+                    logger.error(
+                        "Invalid constitutional profile model_overrides.%s.%s: "
+                        "inherit_provider_profile only accepts supported prompt fields",
+                        model, min(unexpected),
+                    )
+                    continue
+            # Validate the fields Core reads without losing extension metadata.
+            result[model] = override
+        return result
 
     def _parse_profile(self, name: str, config: Mapping[str, Any]) -> ConstitutionalProfile:
         """Parse a profile from TOML config."""
