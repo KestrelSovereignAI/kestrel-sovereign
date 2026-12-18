@@ -788,6 +788,99 @@ after such a refusal. It checks the live bootstrap again after the final
 identity read. These are point-in-time checks. A later external edit can cause
 doctrine drift and needs its own preview and ratification.
 
+## Release lock (`deploy_lock`)
+
+A stop-the-world release (a migration job, then a new revision; #4412 L5)
+runs under the environment's release lock, so only one release runs against an
+environment at a time. The lock is one JSON object in an object store,
+written only with the store's conditional writes. Code:
+`kestrel_sovereign/features/deploy/lock.py` (the lock) and `lock_store.py`
+(where it lives).
+
+### Where it lives
+
+Each profile names its lock in a `deploy_lock` table. Nothing defaults, so a
+release refuses by name when any field is unset:
+
+```toml
+[profiles.frinz-prod.deploy_lock]
+store = "azure_blob"                                     # or "gcs"
+account_url = "https://<account>.blob.core.windows.net"  # azure_blob only
+bucket = "deploy-locks"   # the Azure container, or the GCS bucket
+key = "frinz/prod"        # one key per environment
+```
+
+Use a dedicated container or bucket, never one that holds an app's data.
+Provision it yourself, before the first release: nothing creates it, and a
+release refuses by name when it does not exist. The deploying identity must be
+able to list, read and write objects in it, for example with Storage Blob Data
+Contributor on the container or `roles/storage.objectUser` on the bucket.
+Overwriting a GCS object also needs delete permission. The lock uses the same
+credentials as the deploy providers: `DefaultAzureCredential` (an `az login`
+works) or the GCP chain in `_gcp_auth.py`.
+
+### Its numbers
+
+| Name | Value | Meaning |
+|---|---|---|
+| `LOCK_TTL` | 15 min | How long one acquisition or renewal holds the lease. |
+| `LOCK_RENEWAL_INTERVAL` | 30 s | How often the holder renews. |
+| `MAX_CLOCK_SKEW` | 30 s | The assumed most two hosts' clocks disagree by. |
+| `LOCK_SKEW_MARGIN` | 60 s | Added before a lease counts as expired, and taken off the holder's own window. |
+| `MAX_MUTATING_CALL` | 10 min | The longest a single provider call made under the lock may run. |
+| `LOCK_STORE_CALL_TIMEOUT` | 20 s | How long one call to the lock's store may take. |
+
+The holder starts a mutation only within 4 minutes (TTL − skew margin −
+longest call) of the write that last confirmed its lease. It measures that time
+on both its monotonic clock and its wall clock, so a laptop that sleeps
+mid-release comes back without the lock. Another release takes over a lease
+that was not released only once its own clock is past `expires_at` + 60 s.
+Both ends keep a call that started inside the window from overlapping a
+takeover. A renewal that is refused, or whose outcome cannot be confirmed, is
+not retried: the lease is lost and the release starts no further mutation.
+
+Each acquisition takes the next **fencing token**, and releasing keeps it, so
+tokens only grow. A release records the token with what it did. Cloud APIs do
+not check fencing tokens, so the lock cannot stop a request a provider receives
+after its caller gave up on it, or a host whose clock is wrong by more than
+30 s. That is the strongest guarantee available without fencing at the
+provider.
+
+### What to do with a lock
+
+Read the record with `read_deploy_lock` (below), or download the object. Its
+`state`, `holder`, `release_id`, `token` and `expires_at` say what you have:
+
+| State | What it means | What to do |
+|---|---|---|
+| `held`, `expires_at` in the future | A release is running, or one stopped within the last TTL. | Find the release by `holder` and `release_id`. If it died, wait: a new release takes over after `expires_at` + 60 s. |
+| `held`, `expires_at` + 60 s past | A release stopped without releasing. | Nothing: the next release takes over and continues the token. |
+| `released` | Free. | Nothing. |
+| `failed_hold` | A release failed at or after submitting its migration, so the schema may have moved. It never expires. | Inspect the database and the revisions, using `reason` and the release's own report. Then clear it with the token you read. |
+
+```python
+import asyncio
+
+from kestrel_sovereign.features.deploy.core import DeployManagerCore
+from kestrel_sovereign.features.deploy.lock import clear_failed_hold, read_deploy_lock
+from kestrel_sovereign.features.deploy.lock_store import (
+    DeployLockLocation,
+    open_deploy_lock_target,
+)
+
+profile = DeployManagerCore().profiles["frinz-prod"]
+target = asyncio.run(
+    open_deploy_lock_target(DeployLockLocation.from_profile("frinz-prod", profile))
+)
+print(asyncio.run(read_deploy_lock(target)))
+asyncio.run(clear_failed_hold(target, token=42, operator="<you>", note="<what you checked>"))
+```
+
+A clear names the token it read, so it clears only the hold that was
+inspected. Never delete the lock object: deletion restarts the token at 1. A
+stalled holder still cannot write over the new record, because every write
+carries a random per-acquisition nonce, but the token history is lost.
+
 ## Typical dev deploy flow
 
 ```bash

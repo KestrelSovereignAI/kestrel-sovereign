@@ -148,6 +148,10 @@ class DeploymentProfile:
     secret_files: Dict[str, str] = field(default_factory=dict)
     # Absolute secret-file path to the existing Cloud Run volume explicitly adopted there.
     secret_file_adoptions: Dict[str, str] = field(default_factory=dict)
+    # Where this environment's release lock lives (#4412 L4): the
+    # ``[profiles.<name>.deploy_lock]`` table, read by
+    # ``lock_store.DeployLockLocation.from_profile``. Nothing defaults.
+    deploy_lock: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def is_scale_to_zero(self) -> bool:
