@@ -44,10 +44,11 @@ async def channel(ledger):
 
     key = os.urandom(32)
 
-    def restart():
+    def restart(policy=None):
         return PrivateInbox(
             pool=pool,
             account="channel",
+            sponsor_policy=policy,
             key=key,
             resolve=resolve,
             quote=CostCeiling(100, 20, 5),
@@ -480,3 +481,61 @@ async def test_locked_session_page_cannot_starve_another_owner(channel):
                 assert work.turn.event.peer == "three"
         finally:
             await conn.execute("SELECT pg_advisory_unlock_all()")
+
+async def test_private_claim_supplies_only_its_own_authority(channel):
+    from kestrel_sdk.spending import InferenceTariff
+    from kestrel_sovereign.services.sponsor_dispatch import (
+        DispatchDenied, SponsorPolicy, current_dispatch,
+    )
+
+    policy = SponsorPolicy(model="provider/model", credential=os.urandom(32).hex(),
+                           provider_context_tokens=2, tariff=InferenceTariff(2,1,1,1,0))
+    box = channel(policy)
+    assert await submit(box, b"s", "one")
+    async with box.next() as work:
+        await work.claim(Expense.MODEL)
+        with await work.dispatch_scope():
+            dispatch = current_dispatch()
+            assert dispatch.authority.operation == work.operation
+            await dispatch.authorize(100)
+            with pytest.raises(DispatchDenied):
+                await dispatch.authorize(1)
+            await work.conn.execute("DELETE FROM bindings WHERE peer='one'")
+            with pytest.raises(DispatchDenied):
+                await dispatch.authorize(0)
+        assert current_dispatch() is None
+        await work.discard()
+
+
+async def test_private_billing_never_reaches_an_owner_only_callback(channel, tmp_path):
+    from kestrel_sdk.spending import InferenceTariff
+    from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
+    from kestrel_sovereign.llm.service import LLMService
+    from kestrel_sovereign.services.sponsor_dispatch import SponsorPolicy
+
+    box = channel(SponsorPolicy(model="provider/model", credential=os.urandom(32).hex(),
+        provider_context_tokens=2, tariff=InferenceTariff(2,1,1,1,0)))
+    assert await submit(box, b"m", "one")
+    llm = LLMService(agent_data_dir=tmp_path)
+    try:
+        async def charge(**usage):
+            await box.pool.execute("INSERT INTO billing VALUES ('owner')")
+
+        async def sponsored(*, sponsor_id, **usage):
+            await box.pool.execute("INSERT INTO billing VALUES ($1)", sponsor_id)
+
+        await box.pool.execute("CREATE TABLE billing (payer TEXT NOT NULL)")
+        async with box.next() as work:
+            await work.claim(Expense.MODEL)
+            with await work.dispatch_scope():
+                for callback in (charge, sponsored):
+                    llm.set_metering_callback(callback)
+                    await llm._log_llm_call(
+                        provider="openrouter", model=box.sponsor_policy.model,
+                        duration_ms=1, success=True, input_tokens=1, output_tokens=1,
+                        invocation_context=LLMInvocationContext(companion_id="one", user_id="one"),
+                    )
+            assert [r["payer"] for r in await work.conn.fetch("SELECT * FROM billing")] == [box.window.sponsor]
+            await work.discard()
+    finally:
+        await llm.close()

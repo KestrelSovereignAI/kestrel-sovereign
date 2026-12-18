@@ -1464,9 +1464,9 @@ kestrel-sovereign==0.67.0 \
     # via
     #   Core uv.lock (shared versions)
     #   -r requirements-two-domain.in
-kestrel-sovereign-sdk==0.58.0 \
-    --hash=sha256:672925cd2278c181b01cf4efbaf864f8f2d8b6e392ea499cb66ad9c204bf69fc \
-    --hash=sha256:929c36206b4b714868fe3c93b16d61098e6644a7f5f6fd4500a9660482af4ffd
+kestrel-sovereign-sdk==0.60.0 \
+    --hash=sha256:468850be083e9c1f5047899279ccd096e7b1123f9cce0989b26c4f2787d5dd75 \
+    --hash=sha256:f63a374a706ecd7a74c306fa65814584afec819b3ab2686c005c32061cc63809
     # via
     #   Core uv.lock (shared versions)
     #   -r requirements-two-domain.in

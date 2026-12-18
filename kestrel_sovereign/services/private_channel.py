@@ -25,6 +25,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationErro
 
 from ..signals.sources.channels import build_channel_message_registration
 from .sponsor_budget import SponsorBudget
+from .sponsor_dispatch import DispatchAuthority, SponsorPolicy, sponsored_dispatch
 
 
 class PrivateRoute(BaseModel):
@@ -118,6 +119,7 @@ class PrivateInbox(DeliveryEvidence):
         window: SpendingWindow,
         resolve: Resolver,
         quote: CostCeiling,
+        sponsor_policy: SponsorPolicy | None = None,
     ):
         if len(key) != 32 or not account or not quote.model or not quote.delivery:
             raise ValueError("Require an account, independent 256-bit key, and both costs")
@@ -126,6 +128,7 @@ class PrivateInbox(DeliveryEvidence):
         self.window, self.resolve = window, resolve
         self.evidence_retention = timedelta(days=build_channel_message_registration().retention_days)
         self.quote = quote
+        self.sponsor_policy = sponsor_policy
 
     @staticmethod
     async def install(conn: asyncpg.Connection) -> None:
@@ -313,6 +316,25 @@ class ChannelWork:
     def require_dispatch_boundary(self):
         if self.conn.is_in_transaction():
             raise TurnRefused("A paid claim requires its own committed transaction")
+
+    async def dispatch_scope(self):
+        """Derive authority from this inbox's own accepted message and live binding."""
+        from contextlib import nullcontext
+
+        box, turn = self.inbox, self.turn
+        if box.sponsor_policy is None:
+            if await box.budget.provider_limit(self.conn) is not None:
+                raise TurnRefused("Sponsor provider policy unavailable")
+            return nullcontext()
+
+        async def revalidate(conn):
+            return await box.resolve(conn, turn.event) == turn.route
+
+        grant = DispatchAuthority(
+            box.pool, box.budget, box.window, self.operation, turn.route.session.bytes,
+            min(box.window.ends_at, turn.route.expires_at), revalidate,
+        )
+        return sponsored_dispatch(grant, box.sponsor_policy)
 
     async def unsent(self):
         """Only a definitive pre-send failure can release a dispatched claim."""

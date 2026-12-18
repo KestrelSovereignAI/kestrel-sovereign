@@ -62,7 +62,7 @@ class _PrivateInvocation:
         # A verified owner message is an interactive turn, not a background wake.
         # Do not return prose to the signal log or replace the agent's provider.
         text, directive = _private_turn_inputs(self.work.turn.event, prompt, system_prompt_addendum)
-        with self.approvals:
+        with await self.work.dispatch_scope(), self.approvals:
             self.answer = await self.agent.process_input(
                 text,
                 session_id=session_id,

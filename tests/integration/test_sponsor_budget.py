@@ -358,6 +358,7 @@ async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger)
     )
     policy = SponsorPolicy(
         model="provider/model",
+        provider_context_tokens=2,
         credential="unit-test-sponsor-only",
         tariff=InferenceTariff(2, 1, 1, 1, 0),
         tools=(ToolAllowance(feature="Tasks", tool="list", micros=30),),
@@ -419,7 +420,10 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
     pool, budget, window = ledger
     tariff = InferenceTariff(400000, 500, 750000, 4500000, 550)
     policy = SponsorPolicy(
-        model="openai/gpt-5.4-mini", credential=secrets.token_hex(24), tariff=tariff
+        model="openai/gpt-5.4-mini",
+        provider_context_tokens=400000,
+        credential=secrets.token_hex(24),
+        tariff=tariff,
     )
     async with pool.acquire() as conn, conn.transaction():
         assert await budget.reserve(
@@ -438,6 +442,13 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
     async def active(conn):
         return await conn.fetchval("SELECT current_timestamp < $1", window.ends_at)
 
+    with pytest.raises(ValueError, match="full context"):
+        SponsorPolicy(
+            model=policy.model,
+            credential=policy.credential,
+            tariff=tariff,
+            provider_context_tokens=400001,
+        )
     adapter = OpenRouterAdapter()
     grant = DispatchAuthority(
         pool, budget, window, b"operation", b"binding", window.ends_at, active
@@ -446,6 +457,22 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
         async with adapter._client_lifetime(owner) as original:
             assert original is owner
         with sponsored_dispatch(grant, policy):
+            # Real provider leaf closes the coroutine without touching the
+            # owner's client, even on the explicit-model path.
+            attempt = owner.chat.completions.create(model=policy.model, messages=[])
+            from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
+
+            with pytest.raises(DispatchDenied):
+                await LLMService._run_provider_attempt(
+                    None,
+                    attempt,
+                    "owner",
+                    policy.model,
+                    path="get_response_with_model",
+                    invocation_context=LLMInvocationContext(),
+                    route={"adapter": owner},
+                )
+            assert attempt.cr_frame is None
             guard = SponsorTransport(current_dispatch())
             with pytest.raises(DispatchDenied):
                 guard.client("https://example.org/api/v1")
@@ -535,3 +562,22 @@ async def test_shared_provider_limit_cannot_reset_at_restart_or_change_of_turn(l
         assert await restarted.authorize_dispatch(
             conn, window, b"second", b"second", 21, expires_at=window.ends_at
         )
+
+
+async def test_pre_dispatch_schema_upgrades_on_old_host_restart(ledger):
+    pool, budget, window = ledger
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute(
+            "ALTER TABLE kestrel_sponsor_budgets DROP COLUMN provider_limit"
+        )
+        await conn.execute(
+            "ALTER TABLE kestrel_sponsor_expenses DROP COLUMN dispatched"
+        )
+        await budget.activate(conn, window)
+        assert await budget.reserve(
+            conn, window, b"key", b"owner", CostCeiling(1, 0, 0)
+        )
+        assert not await budget.authorize_dispatch(
+            conn, window, b"key", b"owner", 1, expires_at=window.ends_at
+        )
+        assert (await budget.activate(conn, window, receipts_only=True)).held == 1

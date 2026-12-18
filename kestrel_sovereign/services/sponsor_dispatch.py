@@ -33,11 +33,16 @@ class SponsorPolicy(BaseModel):
     )
     model: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
     credential: SecretStr = Field(min_length=16)
+    # Independent upper bound from the provider contract, across all eligible
+    # upstreams. Never substitute a caller's requested prompt size for this.
+    provider_context_tokens: int = Field(gt=0)
     tariff: InferenceTariff
     tools: tuple[ToolAllowance, ...] = ()
 
     @model_validator(mode="after")
     def check_limits(self):
+        if self.tariff.context_tokens < self.provider_context_tokens:
+            raise ValueError("Tariff must cover the provider's full context")
         if (
             self.model == "openrouter/auto"
             or not self.credential.get_secret_value().strip()
@@ -100,6 +105,19 @@ _active: ContextVar[SponsoredDispatch | None] = ContextVar(
 
 def current_dispatch() -> SponsoredDispatch | None:
     return _active.get()
+
+
+def require_sponsor_adapter(adapter: object, model: str | None = None) -> None:
+    """All adapter leaves, including explicit-model and streaming attempts."""
+    dispatch = current_dispatch()
+    if dispatch is None:
+        return
+    from ..llm.openrouter_adapter import OpenRouterAdapter
+
+    if dispatch.closed or type(adapter) is not OpenRouterAdapter:
+        raise DispatchDenied("Provider has no sponsor dispatch policy")
+    if model is not None and model != dispatch.policy.model:
+        raise DispatchDenied("Unapproved sponsor model")
 
 
 @contextmanager

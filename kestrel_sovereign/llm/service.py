@@ -4552,6 +4552,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         # Detect exactly which optional billing fields the callback opts into
         # so we stay backward-compatible with the original signature.
         optional_names = {
+            "sponsor_id",
             "cost",
             "cache_creation_input_tokens",
             "cache_read_input_tokens",
@@ -5017,6 +5018,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             return error
 
         try:
+            from ..services.sponsor_dispatch import require_sponsor_adapter
+
+            require_sponsor_adapter(route.get("adapter") if route else None, model)
             await require_native_execution_admission(self)
             self._guard_dispatch(
                 provider_name, model, path=path, force_local_only=force_local_only
@@ -5325,6 +5329,13 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                 accepted_optional = getattr(
                     self, "_metering_callback_optional_kwargs", frozenset()
                 )
+                from ..services.sponsor_dispatch import current_dispatch
+
+                dispatch = current_dispatch()
+                # Telemetry is already recorded. A legacy billing sink cannot
+                # safely distinguish a sponsor grant from an owner charge.
+                if dispatch is not None and "sponsor_id" not in accepted_optional:
+                    return
                 billable_prompt_tokens = input_tokens or 0
                 cache_buckets = {
                     "cache_creation_input_tokens": cache_creation_input_tokens,
@@ -5342,6 +5353,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                     completion_tokens=output_tokens or 0,
                 )
                 optional_values = {
+                    "sponsor_id": dispatch.authority.window.sponsor if dispatch else None,
                     "cost": cost,
                     "cache_creation_input_tokens": cache_creation_input_tokens,
                     "cache_read_input_tokens": cache_read_input_tokens,
@@ -5508,13 +5520,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
              from kestrel.toml + cached discovery (covers the fresh
              quickstart case where the route default is still ``"auto"``).
         """
-        from ..services.sponsor_dispatch import DispatchDenied, current_dispatch
+        from ..services.sponsor_dispatch import require_sponsor_adapter
 
-        if current_dispatch() is not None:
-            from .openrouter_adapter import OpenRouterAdapter
-
-            if type(provider.get("adapter")) is not OpenRouterAdapter:
-                raise DispatchDenied("Provider has no sponsor dispatch policy")
+        require_sponsor_adapter(provider.get("adapter"))
         if target_model and target_model != "auto":
             return target_model
         route_model = provider.get("model")
@@ -6438,6 +6446,7 @@ No other text or formatting.
                     provider_for_model["name"],
                     model_id,
                     path="get_response_with_model",
+                    route=provider_for_model,
                     invocation_context=invocation_context,
                     system_prompt=system_prompt,
                     user_prompt=user_prompt,

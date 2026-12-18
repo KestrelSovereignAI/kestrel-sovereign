@@ -125,8 +125,8 @@ _JSDELIVR_NPM_SCRIPT = re.compile(
 # consumer. Host feature acceptance remains a release prerequisite in README.md.
 # Version 0.55.0 adds the captured native-action and hook identity contracts.
 # Version 0.56.0 adds the shared ``!command`` prefix resolver (#4308).
-# Version 0.58.0 supplies the private-channel and sponsor spending contracts.
-SDK_RELEASE_CASCADE_SPECIFIERS = frozenset({(">=", "0.58.0"), ("<", "1")})
+# Version 0.60.0 supplies the per-attempt sponsor tariff contract.
+SDK_RELEASE_CASCADE_SPECIFIERS = frozenset({(">=", "0.60.0"), ("<", "1")})
 SDK_RELEASE_CASCADE_CONTRACTS = {
     "base": frozenset({"a2a", "httpx", "tracing"}),
     "observability": frozenset({"metrics"}),
@@ -508,7 +508,9 @@ def test_sdk_native_release_cascade_contract_is_declared():
         assert Version("0.55.0") not in specifier
         assert Version("0.56.0") not in specifier
         assert Version("0.57.0") not in specifier
-        assert Version("0.58.0") in specifier
+        assert Version("0.58.0") not in specifier
+        assert Version("0.59.0") not in specifier
+        assert Version("0.60.0") in specifier
         assert Version("1.0.0") not in specifier
 
 

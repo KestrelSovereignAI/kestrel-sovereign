@@ -74,9 +74,24 @@ class SponsorBudget:
         window: SpendingWindow,
         *,
         provider_limit: int | None = None,
+        receipts_only: bool = False,
     ) -> BudgetSnapshot:
         """A retry cannot renew, expand or transfer a campaign."""
         self._transaction(conn)
+        # Old embedding hosts ran install once. Upgrade those ledgers before
+        # even a read-only replica tries to resume their original window.
+        if not await conn.fetchval("""
+            SELECT count(*)=2 FROM pg_attribute
+             WHERE (attrelid,attname) IN (
+                 (to_regclass('kestrel_sponsor_budgets'), 'provider_limit'),
+                 (to_regclass('kestrel_sponsor_expenses'), 'dispatched')
+             ) AND NOT attisdropped
+        """):
+            await self.install(conn)
+        if receipts_only:
+            if provider_limit is not None:
+                raise BudgetConflict("A receipts-only host cannot approve a provider")
+            provider_limit = await self.provider_limit(conn)
         if (
             provider_limit is not None
             and validate_micros(provider_limit) > window.fixed_hold_micros
@@ -97,13 +112,16 @@ class SponsorBudget:
             provider_limit,
         )
         view = await self.snapshot(conn)
-        persisted = await conn.fetchval(
-            "SELECT provider_limit FROM kestrel_sponsor_budgets WHERE campaign=$1",
-            self.campaign,
-        )
+        persisted = await self.provider_limit(conn)
         if view.window != window or provider_limit != persisted:
             raise BudgetConflict("A different window already owns this campaign")
         return view
+
+    async def provider_limit(self, conn: asyncpg.Connection) -> int | None:
+        return await conn.fetchval(
+            "SELECT provider_limit FROM kestrel_sponsor_budgets WHERE campaign=$1",
+            self.campaign,
+        )
 
     async def snapshot(self, conn: asyncpg.Connection) -> BudgetSnapshot:
         row = await conn.fetchrow(

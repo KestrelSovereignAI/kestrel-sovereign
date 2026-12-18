@@ -73,6 +73,24 @@ key. Provision the tables once with `install` and bind the SDK
 `SpendingWindow` using `activate`. The window includes fixed exposure and
 cannot be changed on restart. Store opaque operation, binding and receipt keys.
 
+For hosted sponsor chat, activate a nonrenewing provider limit within the
+fixed hold. Pass the same `SponsorPolicy` on every `PrivateInbox` replica.
+Core derives a dispatch grant from the claimed binding and revalidates the
+original message before every model or tool attempt. An enrollment-only
+replica can use `receipts_only=True` to keep the existing limit. For an
+app turn, use `sponsored_dispatch` with its own committed claim and the
+same policy. A billing callback must explicitly accept `sponsor_id` and
+attribute that usage to the named funder. Owner-only callbacks receive
+no sponsored events. The ordinary telemetry sinks remain active.
+
+Set `provider_context_tokens` from the verified maximum accepted context
+across all eligible upstreams. The SDK tariff must cover at least that
+many input tokens plus the bounded output, all billing lines and fees.
+Only the exact approved OpenRouter model, plain text, function tools and
+explicitly priced tool registrations are eligible. An opaque session ID
+correlates repeated attempts to a single model claim. Never release an
+uncertain amount on the basis of the local metering callback alone.
+
 Reserve all upper bounds before work. In a fresh transaction validate the
 route and claim one component at its current upper bound. Commit the grant
 before the external action. A false result, failed commit or uncertain claim
