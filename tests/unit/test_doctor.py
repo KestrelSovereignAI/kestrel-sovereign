@@ -789,6 +789,42 @@ def test_an_unusable_packaged_constitution_fails_doctor(tmp_path, monkeypatch, h
     assert not any("constitution anchored to current file" in m for m in report.ok)
 
 
+def test_a_package_an_agent_cannot_be_rendered_from_fails_doctor(
+    tmp_path, monkeypatch
+):
+    """Readable, but this agent's anchored contract cannot be rendered from
+    it: the runtime audit fails closed on that too, so it is the agent's
+    failure rather than a skipped check. This goes beyond #4519, which is
+    about a package that cannot be read at all."""
+    from kestrel_sovereign.constitution import resolver
+
+    text = b"# Kestrel Constitution\nv1\n"
+    package = _patch_canonical(tmp_path, text)
+    monkeypatch.setattr("kestrel_sovereign.config.CONSTITUTION_PATH", str(package))
+    _seed_with_anchored_constitution(
+        tmp_path,
+        constitution_text=text,
+        stored_hash=hashlib.sha256(text).hexdigest(),
+    )
+    readable = resolver.resolve_governing_constitution_bytes
+
+    def render(*args, **kwargs):
+        if args:  # the per-agent render; the readability probe passes none
+            raise ValueError("cannot render this agent's contract")
+        return readable(**kwargs)
+
+    monkeypatch.setattr(resolver, "resolve_governing_constitution_bytes", render)
+
+    report = diagnose(tmp_path)
+
+    assert not report.ready
+    failures = [m for m in report.fail if "cannot render this agent" in m]
+    assert len(failures) == 1, report.fail
+    assert failures[0].startswith("Test:")
+    assert "Safe Mode" in failures[0]
+    assert _drift_messages(report) == [], report.warn
+
+
 def test_constitution_drift_silent_when_no_agents(tmp_path, monkeypatch):
     """No registered agents → no per-agent drift checks. The empty
     multi_agent is already failing the check_multi_agent step elsewhere; we

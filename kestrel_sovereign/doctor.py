@@ -2918,9 +2918,15 @@ def _check_constitution_drift(
             if not _fail_unusable_governing_source(
                 name, governing_source, exc, report
             ):
-                report.warn.append(
-                    f"{name}: constitution drift check skipped — cannot "
-                    f"resolve governing constitution: {exc}"
+                # The packaged default, readable a moment ago, that this
+                # agent's anchored contract cannot be rendered from. The
+                # runtime audit resolves it the same way and fails closed, so
+                # this is the agent's failure, not a skipped check. (Beyond
+                # #4519, which is about a package that cannot be read.)
+                report.fail.append(
+                    f"{name}: cannot resolve its governing constitution from "
+                    f"the packaged {governing_source.path} ({exc}); the agent "
+                    f"will fail its integrity audit and enter Safe Mode."
                 )
             _record_verdict(
                 verdicts,
@@ -3018,9 +3024,10 @@ def _fail_unusable_governing_source(
     """Fail readiness when the runtime audit would fail on this source.
 
     Returns False, reporting nothing, only for the unpinned packaged default
-    that no descriptor selected. When it cannot be read, that source fails the
-    audit too, and the caller reports it once for the whole fleet
-    (:func:`_unusable_package_failure`).
+    that no descriptor selected. That source fails the audit too, but the
+    caller words its failure: an unreadable package is one fact for the whole
+    fleet (:func:`_unusable_package_failure`), while a package one agent's
+    contract cannot be rendered from is that agent's.
 
     Anything a descriptor configured fails closed at the audit and so fails
     here: a descriptor or trust root that cannot be resolved or verified, and
