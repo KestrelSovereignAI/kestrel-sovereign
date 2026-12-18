@@ -498,6 +498,19 @@ async def test_private_claim_supplies_only_its_own_authority(channel):
         with await work.dispatch_scope():
             dispatch = current_dispatch()
             assert dispatch.authority.operation == work.operation
+            from datetime import UTC, datetime, timedelta
+
+            from kestrel_sovereign.features.security.approval_queue import ApprovalQueue, ApprovalRequest
+            from kestrel_sovereign.services.channel_approval import ApprovalPolicy, approval_listener
+
+            async def forbidden_offer(prompt):
+                pytest.fail("unpriced tool must not trigger a billable approval")
+
+            offer = ApprovalPolicy(lambda req: req.tool_name, "Once", "Deny", timedelta(seconds=2), 0.1)
+            listener = approval_listener(ApprovalQueue(), work, forbidden_offer, offer)
+            request = ApprovalRequest("test", "TaskFeature", "list_my_tasks", {}, datetime.now(UTC))
+            assert not listener.offers(request)
+            await listener.notify(request)
             import asyncio
             # The second connection is occupied just like another live worker.
             async with box.pool.acquire() as occupied:

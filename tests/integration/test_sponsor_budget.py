@@ -382,6 +382,10 @@ async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger)
         await current_dispatch().authorize(1)
 
     with sponsored_dispatch(authority, policy):
+        from kestrel_sovereign.kestrel_agent import KestrelAgent
+
+        with pytest.raises(DispatchDenied, match="Complete companion setup"):
+            await KestrelAgent._handle_bootstrap(None, "start")
         task = asyncio.create_task(later())
         await current_dispatch().tool(["Tasks", "list"])
         with pytest.raises(DispatchDenied):
@@ -483,6 +487,32 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
                 )
             assert attempt.cr_frame is None
             guard = SponsorTransport(current_dispatch())
+            endpoint = {
+                "context_length": policy.provider_context_tokens,
+                "pricing": {
+                    "prompt": "0.00000075",
+                    "completion": "0.0000045",
+                    "input_cache_read": "0.000000075",
+                },
+            }
+            catalog = {"id": policy.model, "endpoints": [endpoint]}
+            guard.require_bounded_endpoints(catalog)
+            for key, price in (
+                ("input_cache_write", "0.0000015"),
+                ("input_cache_write_1h", "0.000003"),
+                ("input_cache_read", "0.000000751"),
+                ("internal_reasoning", "0.0001"),
+                ("input_cache_read", "NaN"),
+                ("input_cache_read", "unknown"),
+            ):
+                other = {**endpoint, "pricing": {**endpoint["pricing"], key: price}}
+                with pytest.raises(DispatchDenied):
+                    guard.require_bounded_endpoints(
+                        {**catalog, "endpoints": [endpoint, other]}
+                    )
+            for invalid in ([], [{}], [{**endpoint, "context_length": 400001}]):
+                with pytest.raises(DispatchDenied):
+                    guard.require_bounded_endpoints({**catalog, "endpoints": invalid})
             with pytest.raises(DispatchDenied):
                 guard.client("https://example.org/api/v1")
             with pytest.raises(DispatchDenied):

@@ -1,7 +1,7 @@
 """Request-owned sponsor credentials and wire-level accounting for OpenRouter."""
 
 import json
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import httpx
@@ -23,6 +23,8 @@ class _SponsoredHTTPTransport(httpx.AsyncHTTPTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         from kestrel_sovereign.execution_custody import require_execution_work
 
+        require_execution_work()
+        await self.guard.verify_endpoints()
         require_execution_work()
         await self.guard.authorize(request)
         require_execution_work()
@@ -65,6 +67,60 @@ class SponsorTransport:
                 transport=_SponsoredHTTPTransport(self),
             ),
         )
+
+    async def verify_endpoints(self) -> None:
+        # max_price covers base token and request prices, not separate cache
+        # charges. Check every upstream, including alternate service tiers.
+        # This public, credential-free lookup carries no messages or headers
+        # from the billable request. A failed check stops before its debit.
+        from kestrel_sovereign.execution_custody import owned_native_http_client
+
+        model = self.dispatch.policy.model
+        async with owned_native_http_client(
+            httpx.AsyncClient(trust_env=False, follow_redirects=False)
+        ) as client:
+            response = await client.get(
+                f"https://openrouter.ai/api/v1/models/{model}/endpoints"
+            )
+            response.raise_for_status()
+            self.require_bounded_endpoints(response.json()["data"])
+
+    def require_bounded_endpoints(self, data: dict[str, Any]) -> None:
+        policy = self.dispatch.policy
+        endpoints = data.get("endpoints")
+        if (
+            data.get("id") != policy.model
+            or not isinstance(endpoints, list)
+            or not endpoints
+        ):
+            raise DispatchDenied("No verified sponsor endpoints")
+        for upstream in endpoints:
+            prices = upstream.get("pricing")
+            context = upstream.get("context_length")
+            if (
+                type(context) is not int
+                or not 0 < context <= policy.provider_context_tokens
+                or not isinstance(prices, dict)
+                or not {"prompt", "completion"} <= prices.keys()
+            ):
+                raise DispatchDenied("Unverified sponsor endpoint")
+            for name, value in prices.items():
+                # Native web search is not admitted by this text-only transport.
+                if name in {"prompt", "completion", "discount", "web_search"}:
+                    continue
+                try:
+                    rate = Decimal(str(value))
+                except InvalidOperation as exc:
+                    raise DispatchDenied("Invalid endpoint pricing") from exc
+                # Cache reads replace ordinary input. Reject additional writes
+                # (all TTLs) and any other separately billed token/effect class.
+                cap = (
+                    Decimal(policy.tariff.max_input_rate).scaleb(-12)
+                    if name == "input_cache_read"
+                    else 0
+                )
+                if not rate.is_finite() or not 0 <= rate <= cap:
+                    raise DispatchDenied("Unbounded endpoint surcharge")
 
     def options(self, model: str, options: dict[str, Any]) -> dict[str, Any]:
         policy = self.dispatch.policy

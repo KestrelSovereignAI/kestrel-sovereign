@@ -82,6 +82,12 @@ dispatch requires PostgreSQL READ COMMITTED so each attempt sees all prior
 debits after locking the campaign. The HTTP transport checks the selected
 public destination, credential and prices after native admission. Local
 routes and private gateways cannot be redirected to the public provider.
+Configure a working public OpenRouter route for the host before sponsorship.
+The host supplies the route, and the sponsor supplies the payment credential.
+The public endpoint catalog must cover each attempt. Additional cache writes,
+excess cache-read rates and unpriced surcharges stop dispatch before a debit.
+Complete companion bootstrap before starting a sponsored conversation. Only
+registered, priced tools can request a sponsored approval prompt.
 Core derives a dispatch grant from the claimed binding and revalidates the
 original message before every model or tool attempt. An enrollment-only
 replica can use `receipts_only=True` to keep the existing limit. For an

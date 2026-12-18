@@ -39,6 +39,12 @@ class SponsorPolicy(BaseModel):
     tariff: InferenceTariff
     tools: tuple[ToolAllowance, ...] = ()
 
+    def allowance(self, registration: object) -> ToolAllowance | None:
+        return next(
+            (rule for rule in self.tools if registration == [rule.feature, rule.tool]),
+            None,
+        )
+
     @model_validator(mode="after")
     def check_limits(self):
         if self.tariff.context_tokens < self.provider_context_tokens:
@@ -115,11 +121,10 @@ class SponsoredDispatch:
             raise DispatchDenied("Sponsor turn closed")
 
     async def tool(self, registration: object) -> None:
-        for rule in self.policy.tools:
-            if registration == [rule.feature, rule.tool]:
-                await self.authorize(rule.micros)
-                return
-        raise DispatchDenied("Tool has no approved spending bound")
+        rule = self.policy.allowance(registration)
+        if rule is None:
+            raise DispatchDenied("Tool has no approved spending bound")
+        await self.authorize(rule.micros)
 
 
 _active: ContextVar[SponsoredDispatch | None] = ContextVar(
