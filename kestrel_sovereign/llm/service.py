@@ -2915,6 +2915,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
 
     def _scoped_catalog_model_ids(self, provider: Dict[str, Any]) -> Optional[set[str]]:
         """Return scoped membership, or None when the route uses the vendor catalog."""
+        from .claude_cli_adapter import ClaudeCliAdapter
         from .codex_adapter import CodexAdapter
 
         adapter = provider.get("adapter")
@@ -2925,6 +2926,10 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             if live_ids is not None:
                 return live_ids
             return {model.id for model in catalogs.get(route_key, ())}
+        if isinstance(adapter, ClaudeCliAdapter):
+            live_models = adapter.current_catalog_models()
+            ids = {model.id for model in (live_models if live_models is not None else catalogs.get(route_key, ()))}
+            return ids | {f"anthropic/{model_id}" for model_id in ids}
         if route_key in catalogs:
             return {model.id for model in catalogs[route_key]}
         return None

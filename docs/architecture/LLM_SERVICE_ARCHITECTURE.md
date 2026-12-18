@@ -65,7 +65,7 @@ One vendor can have **several** routes. For example:
 | Route | Auth | Adapter | Purpose |
 |---|---|---|---|
 | `anthropic:api` | API key (`ANTHROPIC_API_KEY`) | `AnthropicAdapter` | Metered API billing |
-| `anthropic:plan` | OAuth (`ANTHROPIC_AUTH_TOKEN`) | `ClaudeMaxAdapter` | Claude Max subscription |
+| `anthropic:plan` | Claude Code sign-in | `ClaudeCliAdapter` | Claude subscription |
 | `openai:api` | API key (`OPENAI_API_KEY`) | `OpenAIAdapter` | Metered API billing |
 | `openai:plan` | OAuth (`CODEX_AUTH_TOKEN` / `~/.codex/auth.json`) | `CodexAdapter` | ChatGPT subscription |
 | `ollama:local` | none | `OllamaAdapter` | localhost (or `OLLAMA_HOST`) |
@@ -204,8 +204,7 @@ model          = "auto"
 selection_hints = ["sonnet", "haiku", "opus"]
 
 [llm.vendors.anthropic.routes.plan]
-adapter        = "ClaudeMaxAdapter"
-auth_token_env = "ANTHROPIC_AUTH_TOKEN"
+adapter        = "ClaudeCliAdapter"
 model          = "auto"
 
 [llm.vendors.openai]
@@ -242,7 +241,21 @@ selection_hints = ["chat"]
 
 > Pre-2026-05 setups put this same content in a standalone `llm_config.toml` at the repo root. That path was removed in epic #938; run `kestrel migrate-llm-config` to fold a legacy file into `kestrel.toml [llm]`.
 
-### Rules
+#### Claude Plan with Claude Code
+
+Install the `claude-plan` extra and configure `ClaudeCliAdapter` on the Anthropic
+Plan route. The host service account needs a signed-in Claude Code binary on
+`PATH`. A route can set `cli_path` to its absolute path. Claude Code 2.1.248 or
+later is required for verbatim prompts.
+
+Claude Code owns subscription authentication. For each model attempt, the
+adapter exposes the current Kestrel tool palette over native MCP and reads the
+model's selections. Kestrel executes them with its existing permissions, audit
+and tool-effect journal. An attempt uses a fresh CLI session and takes prior
+conversation and tool results from Kestrel's history. It uses no CLI transcript
+for later turns.
+
+## Rules
 
 - `model = "auto"` means "resolve via discovery using `selection_hints`." Never hardcode a specific ID.
 - `selection_hints` are substring patterns (e.g. `"sonnet"`, `"mini"`), not full IDs.
@@ -271,9 +284,7 @@ There are **two paths** depending on whether the adapter ships in this repo or a
 
 ### Per-vendor discovery rule
 
-Multiple routes can target the same vendor. Discovery runs **once per vendor**: we pick the first route whose adapter implements `list_models()`. Subscription adapters (`ClaudeMaxAdapter`, `CodexAdapter`) raise `NotImplementedError` — their routes share the api-route's catalog by virtue of being under the same vendor.
-
-This means `openai:plan` shows the same model list as `openai:api`, without alias tables.
+The Claude CLI route discovers its Plan models from Claude Code. Vendor-level discovery prefers an available API route. Route-level model resolution keeps the API and Plan inventories distinct.
 
 ### Discovery deadline
 

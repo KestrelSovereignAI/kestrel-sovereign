@@ -61,6 +61,7 @@ from .anthropic_adapter import AnthropicAdapter
 from .google_adapter import GoogleAdapter
 from .vertex_adapter import VertexAIAdapter
 from .openrouter_adapter import OpenRouterAdapter
+from .claude_cli_adapter import ClaudeCliAdapter, resolve_claude_cli
 from .claude_max_adapter import ClaudeMaxAdapter
 from .codex_adapter import CodexAdapter
 
@@ -74,6 +75,7 @@ LLM_PROVIDER_ENTRY_POINT_GROUP = "kestrel_sovereign.llm_providers"
 _ADAPTER_REGISTRY: Dict[str, type] = {
     "OpenAIAdapter": OpenAIAdapter,
     "AnthropicAdapter": AnthropicAdapter,
+    "ClaudeCliAdapter": ClaudeCliAdapter,
     "ClaudeMaxAdapter": ClaudeMaxAdapter,
     "CodexAdapter": CodexAdapter,
     "OpenRouterAdapter": OpenRouterAdapter,
@@ -438,6 +440,11 @@ class ProviderRegistry:
         Adapter-class-specific logic is here, NOT per-vendor. Adding a new
         vendor that reuses OpenAIAdapter requires no code changes — just config.
         """
+        # The CLI owns its subscription login. Keep the SDK/API route independent.
+        if adapter_cls is ClaudeCliAdapter:
+            cli = resolve_claude_cli(route_cfg.get("cli_path"))
+            return cli, adapter_cls(cli_path=cli, route=f"{vendor}:{route}")
+
         # --- Anthropic SDK (api key or OAuth) ---
         if adapter_cls in (AnthropicAdapter, ClaudeMaxAdapter):
             try:
