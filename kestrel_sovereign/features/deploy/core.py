@@ -570,11 +570,21 @@ class DeployManagerCore:
 
         Named by :meth:`image_name_for`, the name a deploy or release reads
         the digest of, and built from the profile's ``dockerfile`` (relative
-        to the build context). When the profile sets none, that is
+        to the build context). When the profile's ``deploy_config.toml``
+        table sets none, the profile loader defaults it to
         ``docker/Dockerfile.multi_agent`` for a multi_agent profile and
         ``docker/Dockerfile.cloudrun`` otherwise (#4412 L2c).
+
+        Raises:
+            DeployManagerError: the profile is unknown, or its ``dockerfile``
+                is not a non-empty string.
         """
         profile = self.get_profile(profile_name)
+        if not isinstance(profile.dockerfile, str) or not profile.dockerfile:
+            raise DeployManagerError(
+                f"profile {profile_name!r} dockerfile must be a non-empty path, "
+                f"relative to the build context (got {profile.dockerfile!r})"
+            )
         return BuildTarget(
             image_name=self.image_name_for(profile_name),
             dockerfile=Path(profile.dockerfile),

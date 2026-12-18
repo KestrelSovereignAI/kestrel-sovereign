@@ -70,7 +70,12 @@ named at deploy time. The deploy result reports it as `image`.
   `kestrel deploy release <profile>` read back for the tag.
 - **Dockerfile.** It is the profile's `dockerfile`, relative to the build
   context. Unset, it is `docker/Dockerfile.multi_agent` for a multi_agent
-  profile and `docker/Dockerfile.cloudrun` otherwise.
+  profile and `docker/Dockerfile.cloudrun` otherwise. A non-string or
+  empty value is refused by name. Mind its ignore file: BuildKit uses a
+  `<Dockerfile>.dockerignore` beside the named Dockerfile in place of the
+  root `.dockerignore`, which is what keeps `.env` and `credentials/` out
+  of the build context. A Dockerfile a profile names should have no such
+  file, or one that keeps those exclusions.
 - **Hooks.** Only the `[[build.pre_build]]` hooks whose `images` name that
   image run.
 

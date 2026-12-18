@@ -397,6 +397,17 @@ def test_profile_dockerfile_wins_even_for_a_default_target_name(project):
     assert _targets(build_all) == [("kestrel", Path("docker/Dockerfile.custom"))]
 
 
+@pytest.mark.parametrize("dockerfile", ["1", '""', "[]"])
+def test_profile_without_a_usable_dockerfile_is_refused_by_name(project, capsys, dockerfile):
+    """A non-string or empty ``dockerfile`` is refused naming the profile,
+    not a ``TypeError`` traceback or a build of the context directory."""
+    _write_config(project, APP_CONFIG.replace('dockerfile = "Dockerfile"', f"dockerfile = {dockerfile}"))
+    rc, build_all = _run(_make_args(secrets_profile="frinz-dev"))
+    assert rc == 1
+    assert "profile 'frinz-dev' dockerfile must be a non-empty path" in capsys.readouterr().err
+    build_all.assert_not_called()
+
+
 def test_profile_build_target_is_the_image_its_release_reads_back(project):
     """One source: the target is named by ``image_name_for``, the name a
     release reads the digest of."""
