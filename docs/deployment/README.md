@@ -110,7 +110,8 @@ nothing enforces it yet (#4553).
 This is the hook planned for Frinz's private catalog-contract wheel
 (#4412 item 4). It cannot run yet. Three pieces are missing: the
 `--repo-root` and `--output-dir` flags on Frinz's
-`scripts/private_catalog_contracts.py`, a Frinz Dockerfile that reads the
+`scripts.private_catalog_contracts` module (in the Frinz repository, not
+this one), a Frinz Dockerfile that reads the
 wheel from `kestrel-prebuild`, and a way for `kestrel deploy build` to
 build the `frinz` image. Today it builds only `kestrel` and
 `kestrel-multi_agent`.
