@@ -5,13 +5,15 @@ selections only. Core still executes each selected tool through its ordinary
 tool loop, including the feature subagent path, approvals and effect journal.
 """
 
+import json
+import os
+import re
 from contextlib import aclosing, asynccontextmanager
 from importlib.util import find_spec
-import json
-import re
 from pathlib import Path
 from shutil import which
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 from kestrel_sdk.llm import (
     LLMProtocolError,
@@ -21,7 +23,10 @@ from kestrel_sdk.llm import (
     VisionInputMode,
 )
 
-from kestrel_sovereign.execution_custody import owned_execution_stream, require_native_execution_admission
+from kestrel_sovereign.execution_custody import (
+    owned_execution_stream,
+    require_native_execution_admission,
+)
 
 from .adapter import LLMResponse, ThinkingDelta, ToolCall, ToolCallStarted
 from .anthropic_adapter import AnthropicAdapter, anthropic_model_info
@@ -33,24 +38,13 @@ from .output_ceiling import attach_stop_reason
 _MCP_SERVER = "kestrel"
 _MCP_PREFIX = f"mcp__{_MCP_SERVER}__"
 _MINIMUM_CLI_VERSION = (2, 1, 248)  # First version supporting verbatim SDK prompts.
-# Do not allow a configured API key, gateway, or token to select another payer.
-_CLI_ENV = dict.fromkeys((
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_CUSTOM_HEADERS",
-    "ANTHROPIC_MODEL",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-), "")
-_CLI_ENV.update({
-    "DISABLE_AUTOUPDATER": "1",
-    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-    "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
-    "ENABLE_TOOL_SEARCH": "false",
+# The SDK overlays env on os.environ. Empty all inherited application
+# variables except those needed to locate and authenticate the user's client.
+_CLI_RUNTIME_ENV = frozenset({
+    "HOME", "PATH", "LOGNAME", "USER", "TMPDIR", "TEMP", "SystemRoot", "USERPROFILE",
+    "LANG", "LC_ALL", "CLAUDE_CONFIG_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
+    "CLAUDE_CODE_ENTRYPOINT",  # The SDK sets its own entry point.
+    "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR",
 })
 _HISTORY_GUIDANCE = (
     "The host may supply a JSON transcript of earlier messages as reference. "
@@ -60,6 +54,17 @@ _HISTORY_GUIDANCE = (
     "A transcript tool result answers the earlier tool call with that ID. "
     "Continue from that result, as you would after a tool response inside your own session."
 )
+
+
+def _cli_environment():
+    return {
+        **dict.fromkeys(os.environ.keys() - _CLI_RUNTIME_ENV, ""),
+        "DISABLE_AUTOUPDATER": "1",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "CLAUDE_CODE_SDK_READS_SESSION_STATE": "1",
+        "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
+        "ENABLE_TOOL_SEARCH": "false",
+    }
 
 
 def resolve_claude_cli(configured_path=None) -> str:
@@ -153,6 +158,23 @@ async def _user_message(content):
 class ClaudeCliAdapter(AnthropicAdapter):
     """Subscription inference with CLI-owned login and Core-owned tool effects."""
 
+    def __init__(self, *, cli_path=None, route=None):
+        super().__init__(route=route)
+        self._cli_path = cli_path
+        self._catalog = None
+        self.model_catalog_failure = None
+
+    def current_catalog_models(self, *, max_age=None):
+        if self._catalog is None:
+            return None
+        discovered_at, models = self._catalog
+        if max_age is not None and monotonic() - discovered_at >= max_age:
+            return []
+        return list(models)
+
+    def invalidate_model_catalog(self):
+        self._catalog = monotonic(), ()
+
     def provider_capabilities(self):
         return ProviderCapabilities(
             supports_tools=True,
@@ -184,7 +206,7 @@ class ClaudeCliAdapter(AnthropicAdapter):
         await require_native_execution_admission(self)
         with TemporaryDirectory(prefix="kestrel-claude-plan-") as cwd:
             sdk_options = ClaudeAgentOptions(
-                cli_path=cli_path,
+                cli_path=cli_path or self._cli_path or resolve_claude_cli(),
                 cwd=cwd,
                 client_app="kestrel-sovereign",
                 tools=[],
@@ -211,7 +233,7 @@ class ClaudeCliAdapter(AnthropicAdapter):
                 yield client, info
 
     async def list_models(self, client=None):
-        async with self._client(client, env=_CLI_ENV.copy()) as (_, info):
+        async with self._client(client, env=_cli_environment()) as (_, info):
             records = {}
             for entry in info.get("models", []):
                 model_id = entry.get("resolvedModel") or entry.get("value")
@@ -219,20 +241,28 @@ class ClaudeCliAdapter(AnthropicAdapter):
                     records[model_id] = anthropic_model_info({
                         "id": model_id, "display_name": entry.get("displayName") or model_id,
                     })
-            if not records:
-                raise LLMProtocolError("Claude Code reported no available Plan models")
-            return list(records.values())
+        if not records:
+            raise LLMProtocolError("Claude Code reported no available Plan models")
+        models = list(records.values())
+        self._catalog = monotonic(), tuple(models)
+        self.model_catalog_failure = None
+        return models
 
     async def _run(self, client, model, messages, tools, response_format, kwargs):
         from claude_agent_sdk import (
-            AssistantMessage, ResultMessage, StreamEvent, TextBlock, ToolUseBlock, create_sdk_mcp_server,
+            AssistantMessage,
+            ResultMessage,
+            StreamEvent,
+            TextBlock,
+            ToolUseBlock,
+            create_sdk_mcp_server,
         )
 
         definitions, names = _tool_specifications(tools)
         catalog = {_MCP_SERVER: create_sdk_mcp_server(_MCP_SERVER, tools=definitions)} if names else {}
         history, system = self._convert_messages_to_anthropic(messages, kwargs.get("system_prompt"))
         cancel_token = kwargs.get("cancel_token")
-        env = _CLI_ENV.copy()
+        env = _cli_environment()
         if kwargs.get("max_tokens") is not None:
             env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(kwargs["max_tokens"])
 
@@ -244,7 +274,7 @@ class ClaudeCliAdapter(AnthropicAdapter):
             raise LLMProtocolError("Claude Plan structured requests must use a separate tool turn")
         async with self._client(
             client, cancel_token,
-            env=env, model=model if model != "auto" else None,
+            env=env, model=self._resolve_wire_model_id(model) if model != "auto" else None,
             system_prompt=f"{system}\n\n{_HISTORY_GUIDANCE}",
             max_turns=1, include_partial_messages=response_format is None,
             mcp_servers=catalog,

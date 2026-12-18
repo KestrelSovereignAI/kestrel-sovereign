@@ -7,8 +7,10 @@ import pytest
 from pydantic import BaseModel
 
 from kestrel_sovereign.llm.adapter import tool_call_history_entry
-from kestrel_sovereign.llm.claude_cli_adapter import ClaudeCliAdapter, resolve_claude_cli
-
+from kestrel_sovereign.llm.claude_cli_adapter import (
+    ClaudeCliAdapter,
+    resolve_claude_cli,
+)
 
 pytestmark = [
     pytest.mark.integration,
@@ -34,7 +36,7 @@ async def test_plan_selects_original_mcp_tool_and_reads_host_result():
         {"role": "system", "content": "Use the requested tool, then report its actual result."},
         {"role": "user", "content": "Call mcp_list_servers without arguments, then quote the confirmation."},
     ]
-    selection = await adapter.get_response(cli, "sonnet", messages, tools=palette)
+    selection = await adapter.get_response(cli, "anthropic/claude-sonnet-5-5", messages, tools=palette)
     call, = selection.tool_calls
     assert call.name == "mcp_list_servers"
     handler = next(candidate for candidate in tools if candidate.name == call.name)
