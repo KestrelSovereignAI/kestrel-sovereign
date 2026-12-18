@@ -165,6 +165,17 @@ def test_model_prompt_override_inherits_unspecified_provider_fields(
     assert provider.prompt_adaptation.deemphasize == ["honesty"]
 
 
+def test_inherited_prompt_lists_are_isolated_between_lookups(configured_model_overrides):
+    service = configured_model_overrides
+    first = service.get_state_of_mind("testvendor", "concise")
+    first.prompt_adaptation.emphasize.clear()
+    first.prompt_adaptation.deemphasize.append("fidelity")
+
+    second = service.get_state_of_mind("testvendor", "concise")
+    assert second.prompt_adaptation.emphasize == ["sovereignty"]
+    assert second.prompt_adaptation.deemphasize == []
+
+
 def test_governance_override_retains_full_replacement_semantics(
     configured_model_overrides,
 ):

@@ -6,6 +6,7 @@ recognizing worthy model constitutions as part of effective governance while mai
 Kestrel Constitution supremacy.
 """
 import logging
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
@@ -345,7 +346,7 @@ class ConstitutionalProfileService:
         if base_profile is None:
             base_profile = self.get_profile(provider)
         config = asdict(base_profile)
-        prompt_override = override["prompt_adaptation"]
+        prompt_override = deepcopy(override["prompt_adaptation"])
         config["prompt_adaptation"] = (
             {**config["prompt_adaptation"], **prompt_override} if prompt_override else {}
         )
