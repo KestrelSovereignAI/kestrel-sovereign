@@ -268,34 +268,67 @@ def _check_host_ownership_repair(
         report.warn.append(_ownership_repair_pending(where))
 
 
-def _read_sqlite_ownership_markers(database: Path) -> set[str] | _UnreadableDB | None:
-    """The ownership markers a SQLite database records, read without changing it.
+class _ReadOnlyOpenRefused(sqlite3.OperationalError):
+    """A local SQLite database doctor will not open, because opening it would
+    change it or misread it. ``str()`` is the reason, worded for the report."""
 
-    ``None`` when the database does not exist. It follows the diagnostic-open
-    contract of ``validate_sqlite_core_schema_readiness``: ``immutable=1``
-    without a WAL, ``mode=ro`` with a complete WAL pair, and a refusal for an
-    incomplete pair or a rollback journal, either of which a read-only open
-    would change or misread.
+
+def _connect_sqlite_read_only(database: Path) -> sqlite3.Connection:
+    """Open a local SQLite database for reading without changing it (#4518).
+
+    Doctor documents itself as making no changes, and a plain
+    ``sqlite3.connect(path)`` is a read-write open: it creates a missing file,
+    and closing the last connection to a WAL database checkpoints the WAL into
+    the main file and deletes both sidecars. This is the diagnostic-open
+    contract of ``validate_sqlite_core_schema_readiness`` instead:
+
+    - a missing database is refused, never created;
+    - with no WAL, ``mode=ro&immutable=1``, which creates no sidecars;
+    - with a complete WAL pair, ``mode=ro``, so committed frames still in the
+      WAL are read rather than ignored, and the WAL is never checkpointed;
+    - a rollback journal or an incomplete WAL pair is refused, because a
+      read-only open would roll it back, rebuild the missing ``-shm``, or
+      misread it.
+
+    The refusals raise :class:`_ReadOnlyOpenRefused`, an
+    ``sqlite3.OperationalError``, so callers report them through the same
+    ``sqlite3.DatabaseError`` handling as any other unreadable database. The
+    connection is ``query_only`` as well.
     """
     if not database.exists():
-        return None
+        raise _ReadOnlyOpenRefused(f"{database} does not exist")
     wal_present = Path(f"{database}-wal").exists()
     shm_present = Path(f"{database}-shm").exists()
     if Path(f"{database}-journal").exists() or wal_present != shm_present:
-        return _UnreadableDB(
-            reason=(
-                "it has a rollback journal or an incomplete WAL sidecar pair, "
-                "which a read-only check cannot open without changing it; the "
-                "next start recovers it"
-            )
+        raise _ReadOnlyOpenRefused(
+            "it has a rollback journal or an incomplete WAL sidecar pair, "
+            "which a read-only check cannot open without changing it; the "
+            "next start recovers it"
         )
     flags = "mode=ro" if wal_present else "mode=ro&immutable=1"
+    conn = sqlite3.connect(f"{database.absolute().as_uri()}?{flags}", uri=True)
     try:
-        with closing(
-            sqlite3.connect(f"{database.as_uri()}?{flags}", uri=True)
-        ) as conn:
-            conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA query_only = ON")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _read_sqlite_ownership_markers(database: Path) -> set[str] | _UnreadableDB | None:
+    """The ownership markers a SQLite database records, read without changing it.
+
+    ``None`` when the database does not exist. Otherwise it is opened through
+    :func:`_connect_sqlite_read_only`, whose refusals of a rollback journal or
+    an incomplete WAL pair are reported as their reason.
+    """
+    if not database.exists():
+        return None
+    try:
+        with closing(_connect_sqlite_read_only(database)) as conn:
             return _recorded_ownership_markers(conn)
+    except _ReadOnlyOpenRefused as exc:
+        return _UnreadableDB(reason=str(exc))
     except sqlite3.DatabaseError as exc:
         return _UnreadableDB(reason=f"DB unreadable ({exc})")
     except sqlite3.Error as exc:
@@ -1703,7 +1736,7 @@ def _discover_agent_did(anchor_path: Path):
     to discover would be circular.
     """
     try:
-        with closing(sqlite3.connect(str(anchor_path))) as conn, conn:
+        with closing(_connect_sqlite_read_only(anchor_path)) as conn:
             rows = conn.execute(_DISCOVER_AGENT_SQLITE).fetchall()
     except sqlite3.DatabaseError as exc:
         # 'file is not a database' (sqlcipher-encrypted) lands here.
@@ -1754,7 +1787,7 @@ def _has_ownership_ledger(source: _GovernanceSource) -> bool:
     """
     if source.reads_the_anchor:
         try:
-            with closing(sqlite3.connect(str(source.anchor_path))) as conn, conn:
+            with closing(_connect_sqlite_read_only(source.anchor_path)) as conn:
                 row = conn.execute(
                     "SELECT 1 FROM sqlite_master "
                     "WHERE type='table' AND name='graph_node_owners'"
@@ -2109,7 +2142,7 @@ def _fetch_rows(
 ) -> list:
     """Run one read-only query through the same database driver as the runtime."""
     if source.reads_the_anchor:
-        with closing(sqlite3.connect(str(source.anchor_path))) as conn, conn:
+        with closing(_connect_sqlite_read_only(source.anchor_path)) as conn:
             return conn.execute(sqlite_sql, sqlite_params).fetchall()
 
     return _fetch_postgres_rows_isolated(
