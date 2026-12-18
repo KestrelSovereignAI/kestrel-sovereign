@@ -117,7 +117,12 @@ preamble = ""
 deemphasize = []
 
 [{prefix}model_overrides.independent]
-delegated_principles = {{}}
+governance_mode = "authoritative"
+transparency = "none"
+
+[{prefix}model_overrides.private]
+transparency = "none"
+prompt_adaptation = {{preamble = "Local guidance"}}
 
 [{prefix}model_overrides.no-adaptation.prompt_adaptation]
 """,
@@ -146,17 +151,28 @@ def test_model_prompt_override_inherits_unspecified_provider_fields(
     assert provider.prompt_adaptation.deemphasize == ["honesty"]
 
 
-def test_model_can_clear_delegation_without_replacing_prompt(
+def test_governance_override_retains_full_replacement_semantics(
     configured_model_overrides,
 ):
     service = configured_model_overrides
-    state = service.get_state_of_mind("testvendor", "independent")
+    selected = service.get_profile_for_model("independent", "testvendor")
 
-    assert state.delegated_principles == []
-    assert state.prompt_adaptation.preamble == "Provider guidance"
+    assert selected.governance_mode == "authoritative"
+    assert selected.transparency == "none"
+    assert selected.constitution_url == ""
+    assert selected.delegated_principles == {}
+    assert selected.prompt_adaptation.preamble == ""
     assert service.get_state_of_mind("testvendor", "other").delegated_principles == [
         "history"
     ]
+
+
+def test_prompt_with_override_metadata_replaces_provider_profile(configured_model_overrides):
+    state = configured_model_overrides.get_state_of_mind("testvendor", "private")
+
+    assert state.transparency == "none"
+    assert state.delegated_principles == []
+    assert state.prompt_adaptation == PromptAdaptation("Local guidance", [], [])
 
 
 def test_explicit_empty_prompt_table_clears_adaptation(configured_model_overrides):
@@ -168,15 +184,37 @@ def test_explicit_empty_prompt_table_clears_adaptation(configured_model_override
     assert service.get_profile("testvendor").prompt_adaptation.preamble == "Provider guidance"
 
 
-def test_invalid_override_table_is_reported_without_losing_provider_profile(
-    tmp_path, monkeypatch, caplog,
+@pytest.mark.parametrize(
+    ("declaration", "diagnostic"),
+    [
+        ("model_overrides = []", "model_overrides must be a table"),
+        (
+            'model_overrides = {"some-model" = "complementary"}',
+            "Invalid constitutional profile model_overrides.some-model:",
+        ),
+        (
+            'model_overrides = {"some-model" = {delegated_principles = []}}',
+            "Invalid constitutional profile model_overrides.some-model.delegated_principles:",
+        ),
+        (
+            'model_overrides = {"some-model" = {conflicts = {sovereignty = "check"}}}',
+            "Invalid constitutional profile model_overrides.some-model.conflicts.sovereignty:",
+        ),
+        (
+            'model_overrides = {"some-model" = {prompt_adaptation = {emphasize = [1]}}}',
+            "Invalid constitutional profile model_overrides.some-model.prompt_adaptation.emphasize.0:",
+        ),
+    ],
+)
+def test_invalid_override_is_reported_without_losing_provider_profile(
+    tmp_path, monkeypatch, caplog, declaration, diagnostic,
 ):
     path = tmp_path / "kestrel.toml"
     monkeypatch.setattr(
         "kestrel_sovereign.llm.constitutional_profile._unified_config_path", lambda: path
     )
     path.write_text(
-        '[constitution]\nmodel_overrides = []\n'
+        f'[constitution]\n{declaration}\n'
         '[constitution.profiles.testvendor.prompt_adaptation]\n'
         'preamble = "Provider guidance"\n',
         encoding="utf-8",
@@ -186,7 +224,7 @@ def test_invalid_override_table_is_reported_without_losing_provider_profile(
     assert service.get_profile_for_model("some-model", "testvendor").prompt_adaptation.preamble == (
         "Provider guidance"
     )
-    assert "model_overrides must be a table" in caplog.text
+    assert diagnostic in caplog.text
 
 
 def test_get_state_of_mind(profile_service):

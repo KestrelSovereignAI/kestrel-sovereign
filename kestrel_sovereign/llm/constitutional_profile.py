@@ -8,7 +8,10 @@ Kestrel Constitution supremacy.
 import logging
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
+
+from pydantic import TypeAdapter, ValidationError
+from typing_extensions import TypedDict
 
 try:
     import tomllib
@@ -62,6 +65,25 @@ class StateOfMind:
     prompt_adaptation: PromptAdaptation
 
 
+class _PromptOverride(TypedDict, total=False):
+    preamble: str
+    emphasize: list[str]
+    deemphasize: list[str]
+
+
+class _ModelOverride(TypedDict, total=False):
+    governance_mode: str
+    transparency: str
+    constitution_url: str
+    recognized_alignment: dict[str, str]
+    conflicts: dict[str, dict[str, str]]
+    delegated_principles: dict[str, str]
+    prompt_adaptation: _PromptOverride
+
+
+_MODEL_OVERRIDE_ADAPTER = TypeAdapter(_ModelOverride)
+
+
 class ConstitutionalProfileService:
     """
     Service for managing constitutional profiles.
@@ -94,7 +116,7 @@ class ConstitutionalProfileService:
         self.config_path = config_path or DEFAULT_PROFILES_PATH
         self._config: Dict = {}
         self._profiles: Dict[str, ConstitutionalProfile] = {}
-        self._model_overrides: Dict[str, Dict] = {}
+        self._model_overrides: Dict[str, _ModelOverride] = {}
         self._loaded = False
 
     def load(self) -> None:
@@ -151,10 +173,18 @@ class ConstitutionalProfileService:
 
             # Keep provider profiles usable when optional overrides are malformed.
             overrides = self._config.get("model_overrides", {})
+            self._model_overrides = {}
             if not isinstance(overrides, dict):
-                self._model_overrides = {}
                 raise ValueError("model_overrides must be a table")
-            self._model_overrides = overrides
+            for model, override in overrides.items():
+                try:
+                    self._model_overrides[model] = _MODEL_OVERRIDE_ADAPTER.validate_python(
+                        override, strict=True
+                    )
+                except ValidationError as error:
+                    detail = error.errors(include_url=False, include_input=False)[0]
+                    field = ".".join(map(str, ("model_overrides", model, *detail["loc"])))
+                    logger.error("Invalid constitutional profile %s: %s", field, detail["msg"])
 
             self._loaded = True
             logger.info(f"Loaded {len(self._profiles)} constitutional profiles from {config_source}")
@@ -163,7 +193,7 @@ class ConstitutionalProfileService:
             logger.error(f"Failed to parse constitutional profiles: {e}")
             self._loaded = True  # Mark as loaded to avoid retry loops
 
-    def _parse_profile(self, name: str, config: Dict) -> ConstitutionalProfile:
+    def _parse_profile(self, name: str, config: Mapping[str, Any]) -> ConstitutionalProfile:
         """Parse a profile from TOML config."""
         prompt_config = config.get("prompt_adaptation", {})
         prompt_adaptation = PromptAdaptation(
@@ -235,9 +265,9 @@ class ConstitutionalProfileService:
         """
         Get constitutional profile for a specific model.
 
-        Inherits omitted fields from the provider profile, including individual
-        prompt adaptation fields. Explicit values replace the inherited fields.
-        An empty prompt adaptation table clears the whole adaptation.
+        Prompt-only overrides inherit omitted prompt fields and the provider's
+        governance profile. An empty prompt table clears the adaptation.
+        Overrides that redefine governance retain full replacement semantics.
 
         Args:
             model_id: Full model ID (e.g., "claude-sonnet-4-5-20250929")
@@ -248,19 +278,21 @@ class ConstitutionalProfileService:
         """
         base_profile = self.get_profile(provider)
         override = self._model_overrides.get(model_id)
-        if not override:
+        if not override or not {"governance_mode", "prompt_adaptation"}.intersection(override):
             return base_profile
 
-        base = asdict(base_profile)
-        merged = {**base, **override}
-        prompt_override = override.get("prompt_adaptation")
-        if prompt_override:
-            merged["prompt_adaptation"] = {
-                **base["prompt_adaptation"],
-                **prompt_override,
-            }
         logger.debug("Applying model-specific constitutional profile for %s", model_id)
-        return self._parse_profile(f"{provider}:{model_id}", merged)
+        name = f"{provider}:{model_id}"
+        if set(override) != {"prompt_adaptation"}:
+            # A governance replacement must not borrow provider claims or advice.
+            return self._parse_profile(name, override)
+
+        config = asdict(base_profile)
+        prompt_override = override["prompt_adaptation"]
+        config["prompt_adaptation"] = (
+            {**config["prompt_adaptation"], **prompt_override} if prompt_override else {}
+        )
+        return self._parse_profile(name, config)
 
     def get_state_of_mind(self, provider: str, model: str) -> StateOfMind:
         """
