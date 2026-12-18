@@ -70,6 +70,26 @@ cannot be confirmed (X3): such a renewal is never re-issued, and the lease
 is lost. :meth:`DeployLock.assert_held` is what a strategy calls before each
 mutation; it raises :class:`DeployLockLostError` from then on.
 
+Ending a lease
+--------------
+A store call the lock gave up on can still land: the provider client keeps
+sending, and may retry, after the lock has read the record back and found
+the write missing. Every write names the version it replaces, so a late one
+lands only if nothing else was written since, and then the record it leaves
+is this acquisition's own (same holder, nonce and token, a higher ``seq``).
+:meth:`DeployLock.release` and :meth:`DeployLock.fail_hold` therefore write
+over a record that is their own acquisition's late renewal, once, instead
+of reporting the lease lost to themselves.
+
+``failed_hold`` is the one state that must not be left unrecorded: a lease
+that simply expires lets the next release run against a schema a failed one
+may have moved. So :meth:`DeployLock.fail_hold` tries again, every renewal
+interval, while its outcome cannot be confirmed, until the lease's own
+takeover point, and then raises. Each attempt is a new write conditional on
+the version last confirmed, read back like any other: at most one can land,
+and a later attempt recognises an earlier one that did. A release is not
+retried: a lease that is not released expires, which is safe.
+
 What this does not guarantee
 ----------------------------
 Cloud provider APIs do not check fencing tokens. The lease stops a holder
@@ -859,9 +879,36 @@ class DeployLock:
 
         For a release that failed at or after submitting its migration: the
         schema may have moved, so no release may follow until someone looks.
-        Raises as :meth:`release` does.
+        An attempt whose outcome cannot be confirmed is tried again every
+        renewal interval until the lease's takeover point (see the module
+        docstring). Otherwise raises as :meth:`release` does.
+
+        Raises:
+            DeployLockUncertainError: no attempt could be confirmed before the
+                lease's takeover point.
         """
-        return await self._finish(LockState.FAILED_HOLD, _label("reason", reason, _MAX_REASON))
+        reason = _label("reason", reason, _MAX_REASON)
+        while True:
+            try:
+                return await self._finish(LockState.FAILED_HOLD, reason)
+            except DeployLockUncertainError as error:
+                lease = self._lease
+                if lease is None:
+                    raise
+                retry_at = self._now() + self._timing.renewal_interval
+                takeover = lease.record.free_after(self._timing)
+                if retry_at > takeover:
+                    raise DeployLockUncertainError(
+                        f"failed_hold of the deploy lock at {self._target.where} could not be "
+                        f"confirmed before its lease may be taken over at "
+                        f"{takeover.isoformat()}; read the record before another release"
+                    ) from error
+                logger.warning(
+                    "Deploy lock at %s: failed_hold not confirmed (%s); trying again",
+                    self._target.where,
+                    error,
+                )
+            await asyncio.sleep(self._timing.renewal_interval.total_seconds())
 
     async def _finish(self, state: LockState, reason: Optional[str]) -> LockRecord:
         verb = "release" if state is LockState.RELEASED else "fail_hold"
@@ -873,34 +920,63 @@ class DeployLock:
                 )
             lease = self._lease
             now = self._now()
-            record = replace(
-                lease.record,
-                state=state,
-                seq=lease.record.seq + 1,
-                renewed_at=now,
-                expires_at=now,
-                reason=reason,
-            )
-            written = False
-            try:
-                result = await self._io.write(record, expected_version=lease.version)
-                written = True
-            except (DeployLockUncertainError, DeployLockCorruptError) as error:
-                self._lose(f"{verb} could not be confirmed: {error}")
-                raise DeployLockUncertainError(
-                    f"{verb} of the deploy lock at {self._target.where} could not be "
-                    "confirmed; read the record before acting on it"
-                ) from error
-            finally:
-                if not written:
-                    # Cancelled or failed some other way: the outcome is unknown.
-                    self._lose(f"{verb} did not complete")
-            version = result.version
-            if version is None and result.observed is not None:
-                found = result.observed.record
-                if lease.record.is_ours(found) and found.state is state:
+            base, base_version, rebased = lease.record, lease.version, False
+            while True:
+                record = replace(
+                    base,
+                    state=state,
+                    seq=base.seq + 1,
+                    renewed_at=now,
+                    expires_at=now,
+                    reason=reason,
+                )
+                written = False
+                try:
+                    result = await self._io.write(record, expected_version=base_version)
+                    written = True
+                except (DeployLockUncertainError, DeployLockCorruptError) as error:
+                    self._lose(f"{verb} could not be confirmed: {error}")
+                    raise DeployLockUncertainError(
+                        f"{verb} of the deploy lock at {self._target.where} could not be "
+                        "confirmed; read the record before acting on it"
+                    ) from error
+                finally:
+                    if not written:
+                        # Cancelled or failed some other way: the outcome is unknown.
+                        self._lose(f"{verb} did not complete")
+                version = result.version
+                if version is not None or result.observed is None:
+                    break
+                observed = result.observed
+                found = observed.record
+                if not lease.record.is_ours(found):
+                    break
+                if found.state is state:
                     # An earlier call of this acquisition already ended it.
-                    version, record = result.observed.version, found
+                    version, record = observed.version, found
+                    break
+                if observed.version == base_version:
+                    # The record is still the one this write was conditional
+                    # on: the write has not landed, and may yet.
+                    self._lose(f"{verb} has not landed")
+                    raise DeployLockUncertainError(
+                        f"{verb} of the deploy lock at {self._target.where} has not landed and "
+                        f"may yet ({type(result.failure).__name__}); read the record before "
+                        "acting on it"
+                    ) from result.failure
+                if rebased or found.state is not LockState.HELD or found.seq <= base.seq:
+                    break
+                # A renewal of this acquisition landed after it was read back
+                # as missing. Nothing else has written since, so end the
+                # lease over it. Only one renewal can be in flight when the
+                # lease is lost, so this happens at most once.
+                logger.warning(
+                    "Deploy lock at %s: a renewal landed late (seq %d); writing %s over it",
+                    self._target.where,
+                    found.seq,
+                    state.value,
+                )
+                base, base_version, rebased = found, result.observed.version, True
             if version is None:
                 found_text = "nothing" if result.observed is None else _describe(result.observed.record)
                 self._lose(f"{verb} did not land; the record is now {found_text}")
@@ -977,15 +1053,11 @@ class DeployLock:
         if completed:
             await self.release()
             return
-        try:
-            await self.fail_hold("the release ended with an unhandled error")
-        except DeployLockError as error:
-            logger.error(
-                "Deploy lock at %s could not be left in failed_hold after an unhandled "
-                "error: %s",
-                self._target.where,
-                error,
-            )
+        # Raised from here, a lock error replaces the body's error, which
+        # stays in its exception chain: a failed_hold that was not recorded
+        # must reach the caller, because the lock no longer holds the next
+        # release back.
+        await self.fail_hold("the release ended with an unhandled error")
 
 
 # ---------------------------------------------------------------------------

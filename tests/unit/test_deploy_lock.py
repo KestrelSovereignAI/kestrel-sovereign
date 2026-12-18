@@ -68,6 +68,7 @@ class _Fault:
     operation: str
     error: BaseException
     land: bool
+    deferred: bool = False
 
 
 @dataclass
@@ -89,16 +90,29 @@ class FakeObjectStore:
         self.before: dict[str, Callable[[], None]] = {}
         self.calls: list[str] = []
         self.stored: list[bytes] = []
+        self._deferred: list[tuple[str, bytes, Callable[[Optional[_Object]], bool]]] = []
 
     # Test controls ---------------------------------------------------------
 
-    def inject(self, operation: str, error: BaseException, *, land: bool = False) -> None:
+    def inject(self, operation: str, error: BaseException, *, land: bool = False, deferred: bool = False) -> None:
         """Make the next ``operation`` call raise ``error``.
 
         For a write, ``land=True`` stores its bytes first (when its
         precondition holds) and then raises: the response was lost.
+        ``deferred=True`` raises at once and keeps the request, which
+        :meth:`land_deferred` applies later, precondition and all: a client
+        thread the caller gave up on, still sending.
         """
-        self._faults.append(_Fault(operation, error, land))
+        self._faults.append(_Fault(operation, error, land, deferred))
+
+    def land_deferred(self) -> bool:
+        """Apply the oldest deferred write if its precondition still holds."""
+        key, data, allowed = self._deferred.pop(0)
+        with self._mutex:
+            if not allowed(self._objects.get(key)):
+                return False
+            self._put(key, data)
+            return True
 
     def raw(self, key: str = KEY) -> Optional[bytes]:
         found = self._objects.get(key)
@@ -142,6 +156,9 @@ class FakeObjectStore:
         assert isinstance(data, bytes)
         fault = self._enter(operation)
         with self._mutex:
+            if fault is not None and fault.deferred:
+                self._deferred.append((key, data, allowed))
+                raise fault.error
             if fault is not None and not fault.land:
                 raise fault.error
             if not allowed(self._objects.get(key)):
@@ -756,6 +773,188 @@ async def test_release_after_a_lost_lease_lands_when_no_one_wrote_since(store):
     assert store.record() == released and released.state is LockState.RELEASED
 
 
+async def _lose_to_a_renewal_that_lands_late(store: FakeObjectStore, lock: DeployLock) -> LockRecord:
+    """A renewal times out, is read back as not landed, and then lands."""
+    store.inject("write_if_version_matches", TimeoutError("abandoned"), deferred=True)
+    with pytest.raises(DeployLockLostError):
+        await lock.renew()
+    assert store.land_deferred()
+    late = store.record()
+    assert late.state is LockState.HELD and late.seq == 1
+    return late
+
+
+async def test_fail_hold_is_recorded_over_this_acquisitions_own_late_renewal(store):
+    """Review P1: a fail_hold refused by our own late write must still be recorded."""
+    clock = FakeClock()
+    lock = lock_for(store, "runner-a", clock)
+    await lock.acquire("rel-1")
+    late = await _lose_to_a_renewal_that_lands_late(store, lock)
+
+    held = await lock.fail_hold("migration submitted, outcome unknown")
+
+    assert store.record() == held
+    assert held.state is LockState.FAILED_HOLD and held.seq == late.seq + 1
+    clock.advance(LOCK_TTL + LOCK_SKEW_MARGIN + timedelta(minutes=1))
+    with pytest.raises(DeployLockFailedHoldError):
+        await lock_for(store, "runner-b", clock).acquire("rel-2")
+
+
+async def test_release_is_recorded_over_this_acquisitions_own_late_renewal(store):
+    clock = FakeClock()
+    lock = lock_for(store, "runner-a", clock)
+    await lock.acquire("rel-1")
+    await _lose_to_a_renewal_that_lands_late(store, lock)
+
+    released = await lock.release()
+
+    assert store.record() == released and released.state is LockState.RELEASED
+    assert (await lock_for(store, "runner-b", clock).acquire("rel-2")).token == 2
+
+
+async def test_fail_hold_does_not_write_over_another_acquisition(store):
+    clock = FakeClock()
+    lock = lock_for(store, "runner-a", clock)
+    await lock.acquire("rel-1")
+    clock.advance(LOCK_TTL + LOCK_SKEW_MARGIN + timedelta(seconds=1))
+    taken = await lock_for(store, "runner-b", clock).acquire("rel-2")
+
+    with pytest.raises(DeployLockLostError, match="runner-b"):
+        await lock.fail_hold("too late")
+
+    assert store.record() == taken
+
+
+def _stored_states(store: FakeObjectStore, state: LockState) -> int:
+    return sum(json.loads(data)["state"] == state.value for data in store.stored)
+
+
+async def test_fail_hold_is_tried_again_while_its_write_has_not_landed(store):
+    """Review P2: a fail_hold that has not landed must not be left to the TTL."""
+    clock = FakeClock()
+    lock = lock_for(store, "runner-a", clock, FAST)
+    await lock.acquire("rel-1")
+    store.inject("write_if_version_matches", TimeoutError("abandoned"), deferred=True)
+
+    held = await lock.fail_hold("migration submitted, outcome unknown")
+
+    assert store.record() == held and held.state is LockState.FAILED_HOLD
+    assert store.calls.count("write_if_version_matches") == 2
+    # The first attempt, arriving now, finds the record already moved on.
+    assert not store.land_deferred()
+    assert store.record() == held
+    clock.advance(FAST.ttl + FAST.skew_margin + timedelta(seconds=1))
+    with pytest.raises(DeployLockFailedHoldError):
+        await lock_for(store, "runner-b", clock, FAST).acquire("rel-2")
+
+
+@pytest.mark.parametrize("landed", [False, True], ids=["not-landed", "landed"])
+async def test_fail_hold_is_tried_again_while_its_outcome_cannot_be_read(store, landed):
+    clock = FakeClock()
+    lock = lock_for(store, "runner-a", clock, FAST)
+    await lock.acquire("rel-1")
+    store.inject("write_if_version_matches", FakeTransportError("503"), land=landed)
+    store.inject("head", OSError("network down"))
+
+    held = await lock.fail_hold("migration failed")
+
+    assert store.record() == held and held.state is LockState.FAILED_HOLD
+    # Two attempts, and exactly one of them stored a failed_hold.
+    assert store.calls.count("write_if_version_matches") == 2
+    assert _stored_states(store, LockState.FAILED_HOLD) == 1
+
+
+async def test_fail_hold_that_cannot_be_confirmed_by_the_takeover_point_raises(store):
+    clock = FakeClock()
+    lock = lock_for(store, "runner-a", clock, FAST)
+    acquired = await lock.acquire("rel-1")
+
+    def store_down() -> None:
+        clock.advance(timedelta(seconds=4))
+        store.inject("write_if_version_matches", FakeTransportError("503"))
+        store.inject("head", OSError("network down"))
+
+    store.before["write_if_version_matches"] = store_down
+
+    with pytest.raises(DeployLockUncertainError, match="before its lease may be taken over"):
+        await lock.fail_hold("migration failed")
+
+    # Attempts at +4 s and +8 s are retried; at +12 s the takeover point
+    # (+10 s TTL, +1 s margin) has passed.
+    assert store.calls.count("write_if_version_matches") == 3
+    assert store.record() == acquired
+
+
+async def test_release_does_not_write_over_a_failed_hold_that_landed_late(store):
+    clock = FakeClock()
+    lock = lock_for(store, "runner-a", clock, FAST)
+    await lock.acquire("rel-1")
+    clock.advance(FAST.ttl + FAST.skew_margin + timedelta(seconds=1))
+    store.inject("write_if_version_matches", TimeoutError("abandoned"), deferred=True)
+    with pytest.raises(DeployLockUncertainError, match="before its lease may be taken over"):
+        await lock.fail_hold("migration failed")
+    assert store.land_deferred()
+    failed = store.record()
+    assert failed.state is LockState.FAILED_HOLD
+
+    with pytest.raises(DeployLockLostError, match="failed_hold"):
+        await lock.release()
+
+    assert store.record() == failed
+
+
+async def test_a_release_that_has_not_landed_is_not_reissued(store):
+    clock = FakeClock()
+    lock = lock_for(store, "runner-a", clock)
+    acquired = await lock.acquire("rel-1")
+    store.inject("write_if_version_matches", FakeTransportError("503"))
+
+    with pytest.raises(DeployLockUncertainError, match="has not landed"):
+        await lock.release()
+
+    assert store.calls.count("write_if_version_matches") == 1
+    assert store.record() == acquired
+    with pytest.raises(DeployLockLostError):
+        lock.assert_held()
+
+
+async def test_a_restored_older_record_of_this_acquisition_is_not_written_over(store):
+    """Our own record at a lower seq is not a late renewal: something rolled it back."""
+    clock = FakeClock()
+    lock = lock_for(store, "runner-a", clock)
+    acquired = await lock.acquire("rel-1")
+    await lock.renew()
+    store.put_raw(acquired.to_bytes())
+
+    with pytest.raises(DeployLockLostError):
+        await lock.release()
+
+    assert store.record() == acquired
+
+
+async def test_release_writes_over_its_own_late_renewal_only_once(store):
+    clock = FakeClock()
+    lock = lock_for(store, "runner-a", clock)
+    await lock.acquire("rel-1")
+    late_writes = 0
+
+    def another_late_renewal() -> None:
+        nonlocal late_writes
+        late_writes += 1
+        if late_writes > 3:
+            raise AssertionError("release kept writing over late renewals")
+        current = store.record()
+        store.put_raw(replace(current, seq=current.seq + 1).to_bytes())
+
+    store.before["write_if_version_matches"] = another_late_renewal
+
+    with pytest.raises(DeployLockLostError):
+        await lock.release()
+
+    assert late_writes == 2
+    assert store.record().state is LockState.HELD
+
+
 async def test_a_release_whose_outcome_was_unknown_can_be_retried(store):
     clock = FakeClock()
     lock = lock_for(store, "runner-a", clock)
@@ -971,6 +1170,44 @@ async def test_hold_leaves_failed_hold_when_the_body_raises(store):
             raise RuntimeError("migration failed")
 
     assert store.record().state is LockState.FAILED_HOLD
+
+
+async def test_hold_tries_failed_hold_again_until_it_is_confirmed(store):
+    lock = fast_lock(store)
+
+    with pytest.raises(RuntimeError, match="migration"):
+        async with lock.hold("rel-1"):
+            store.inject("write_if_version_matches", FakeTransportError("503"))
+            store.inject("head", OSError("network down"))
+            raise RuntimeError("migration failed")
+
+    assert store.record().state is LockState.FAILED_HOLD
+    assert _stored_states(store, LockState.FAILED_HOLD) == 1
+
+
+async def test_hold_surfaces_a_failed_hold_it_could_not_record(store):
+    """Review P2: an unrecorded failed_hold reaches the caller, never just a log."""
+    clock = FakeClock()
+    lock = lock_for(store, "runner-a", clock, FAST)
+
+    def store_down() -> None:
+        clock.advance(timedelta(seconds=4))
+        store.inject("write_if_version_matches", FakeTransportError("503"))
+        store.inject("head", OSError("network down"))
+
+    with pytest.raises(DeployLockUncertainError, match="failed_hold") as raised:
+        async with lock.hold("rel-1"):
+            store.before["write_if_version_matches"] = store_down
+            raise RuntimeError("migration failed")
+
+    chain, pending = [], [raised.value]
+    while pending:
+        link = pending.pop()
+        if link is not None and all(link is not seen for seen in chain):
+            chain.append(link)
+            pending += [link.__cause__, link.__context__]
+    assert any(isinstance(link, RuntimeError) and "migration" in str(link) for link in chain)
+    assert store.record().state is LockState.HELD
 
 
 async def test_hold_keeps_a_release_the_body_made_before_raising(store):
