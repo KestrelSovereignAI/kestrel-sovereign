@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -312,6 +313,27 @@ class ChannelWork:
     def __init__(self, inbox: PrivateInbox, conn, row):
         self.inbox, self.conn, self.operation = inbox, conn, row["operation"]
         self.turn, self.state = inbox._open(row), row["state"]
+        self._dispatch_lock = asyncio.Lock()
+
+    @asynccontextmanager
+    async def dispatch_transaction(self):
+        async with self._dispatch_lock:
+            self.require_dispatch_boundary()
+            async with self.conn.transaction():
+                yield self.conn
+
+    async def is_generating(self, conn) -> bool:
+        # Host binding, campaign, inbox. Same order as withdrawal.
+        box, turn = self.inbox, self.turn
+        if await box.resolve(conn, turn.event) != turn.route:
+            return False
+        await box.budget.lock(conn)
+        return bool(await conn.fetchval(
+            """SELECT TRUE FROM kestrel_private_inbox WHERE operation=$1
+                 AND campaign=$2 AND account=$3 AND session=$4
+                 AND state='generating' FOR SHARE""",
+            self.operation, box.budget.campaign, box.account, turn.route.session,
+        ))
 
     def require_dispatch_boundary(self):
         if self.conn.is_in_transaction():
@@ -327,12 +349,9 @@ class ChannelWork:
                 raise TurnRefused("Sponsor provider policy unavailable")
             return nullcontext()
 
-        async def revalidate(conn):
-            return await box.resolve(conn, turn.event) == turn.route
-
         grant = DispatchAuthority(
             box.pool, box.budget, box.window, self.operation, turn.route.session.bytes,
-            min(box.window.ends_at, turn.route.expires_at), revalidate,
+            min(box.window.ends_at, turn.route.expires_at), self.is_generating, self.dispatch_transaction,
         )
         return sponsored_dispatch(grant, box.sponsor_policy)
 

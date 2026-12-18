@@ -497,10 +497,16 @@ async def test_private_claim_supplies_only_its_own_authority(channel):
         with await work.dispatch_scope():
             dispatch = current_dispatch()
             assert dispatch.authority.operation == work.operation
-            await dispatch.authorize(100)
-            with pytest.raises(DispatchDenied):
-                await dispatch.authorize(1)
-            await work.conn.execute("DELETE FROM bindings WHERE peer='one'")
+            import asyncio
+            # The second connection is occupied just like another live worker.
+            async with box.pool.acquire() as occupied:
+                async with asyncio.timeout(3):
+                    await asyncio.gather(dispatch.authorize(40), dispatch.authorize(60))
+                with pytest.raises(DispatchDenied):
+                    await dispatch.authorize(1)
+                async with occupied.transaction():
+                    await box.forget(occupied, work.turn.route.session)
+            assert await work.conn.fetchval("SELECT TRUE FROM bindings WHERE peer='one'")
             with pytest.raises(DispatchDenied):
                 await dispatch.authorize(0)
         assert current_dispatch() is None
@@ -528,6 +534,20 @@ async def test_private_billing_never_reaches_an_owner_only_callback(channel, tmp
         async with box.next() as work:
             await work.claim(Expense.MODEL)
             with await work.dispatch_scope():
+                import httpx
+                import openai
+                from kestrel_sovereign.llm.retry import is_retryable_error
+                from kestrel_sovereign.services.sponsor_dispatch import DispatchDenied
+
+                rejected = DispatchDenied("Sponsor authorization unavailable")
+                assert not is_retryable_error(rejected)
+                request = httpx.Request("POST", "https://example.test")
+                wrapped = openai.APIConnectionError(request=request)
+                wrapped.__cause__ = rejected
+                assert not is_retryable_error(wrapped)
+                auth = openai.AuthenticationError("revoked", response=httpx.Response(401,request=request), body=None)
+                llm._maybe_disable_route({"name":"openrouter"}, auth)
+                assert "openrouter" not in llm._disabled_routes
                 for callback in (charge, sponsored):
                     llm.set_metering_callback(callback)
                     await llm._log_llm_call(

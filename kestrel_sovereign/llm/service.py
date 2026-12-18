@@ -2000,6 +2000,12 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         401/403. No-op for transient or caller-side errors. Logs once per
         route so repeated failures don't flood the log.
         """
+        from ..services.sponsor_dispatch import current_dispatch
+
+        # A request-owned sponsor credential says nothing about the health
+        # of the owner credential on this cached agent.
+        if current_dispatch() is not None:
+            return
         name = provider.get("name") if isinstance(provider, dict) else None
         if not name or name in self._disabled_routes:
             return
@@ -5312,12 +5318,17 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             logger.warning("Prometheus metrics failed for LLM call: %s", exc)
 
         # Trigger metering callback for billing (Phase 1: tracking only)
+        from ..services.sponsor_dispatch import current_dispatch
+
+        dispatch = current_dispatch()
+        accepted_optional = getattr(self, "_metering_callback_optional_kwargs", frozenset())
         metering_callback = getattr(self, "_metering_callback", None)
         billable_breakdown_available = (
             input_tokens is not None or output_tokens is not None
         )
         if (
             metering_callback
+            and (dispatch is None or "sponsor_id" in accepted_optional)
             and (success if meter_usage is None else meter_usage)
             and usage_available
             and billable_breakdown_available
@@ -5326,16 +5337,6 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             user_id = context.user_id
 
             if companion_id and user_id:
-                accepted_optional = getattr(
-                    self, "_metering_callback_optional_kwargs", frozenset()
-                )
-                from ..services.sponsor_dispatch import current_dispatch
-
-                dispatch = current_dispatch()
-                # Telemetry is already recorded. A legacy billing sink cannot
-                # safely distinguish a sponsor grant from an owner charge.
-                if dispatch is not None and "sponsor_id" not in accepted_optional:
-                    return
                 billable_prompt_tokens = input_tokens or 0
                 cache_buckets = {
                     "cache_creation_input_tokens": cache_creation_input_tokens,

@@ -74,7 +74,10 @@ key. Provision the tables once with `install` and bind the SDK
 cannot be changed on restart. Store opaque operation, binding and receipt keys.
 
 For hosted sponsor chat, activate a nonrenewing provider limit within the
-fixed hold. Pass the same `SponsorPolicy` on every `PrivateInbox` replica.
+fixed hold. This is the pooled ceiling for all external providers, including
+priced tool effects. Charge those to the same claim and reconcile their
+combined total. Do not use a model-only key limit as the pooled amount.
+Pass the same `SponsorPolicy` on every `PrivateInbox` replica.
 Core derives a dispatch grant from the claimed binding and revalidates the
 original message before every model or tool attempt. An enrollment-only
 replica can use `receipts_only=True` to keep the existing limit. For an

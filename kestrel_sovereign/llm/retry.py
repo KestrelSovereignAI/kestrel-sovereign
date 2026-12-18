@@ -418,6 +418,15 @@ def is_retryable_error(error: Exception) -> bool:
     """
     # A terminal generation verdict is not a transient transport error. Its
     # model name or rendered cap (for example, 1,500) cannot grant a retry.
+    from ..services.sponsor_dispatch import DispatchDenied
+
+    seen = set()
+    cause = error
+    while cause is not None and id(cause) not in seen:
+        if isinstance(cause, DispatchDenied):
+            return False
+        seen.add(id(cause))
+        cause = cause.__cause__
     if isinstance(error, IncompleteGenerationError):
         return False
 

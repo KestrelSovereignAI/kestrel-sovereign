@@ -1,7 +1,7 @@
 """One live dispatch scope for a claimed sponsor operation, inherited by child tasks."""
 
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
@@ -64,6 +64,20 @@ class DispatchAuthority:
     binding: bytes
     expires_at: datetime
     revalidate: Callable[[asyncpg.Connection], Awaitable[bool]]
+    checkout: Callable[[], AbstractAsyncContextManager[asyncpg.Connection]] | None = (
+        None
+    )
+
+    @asynccontextmanager
+    async def transaction(self):
+        # A channel worker already holds a session advisory lock. Never wait
+        # for another pool slot while a second worker could own the last one.
+        if self.checkout is not None:
+            async with self.checkout() as conn:
+                yield conn
+        else:
+            async with self.pool.acquire() as conn, conn.transaction():
+                yield conn
 
     @property
     def reference(self) -> str:
@@ -81,9 +95,18 @@ class SponsoredDispatch:
         a = self.authority
         if self.closed:
             raise DispatchDenied("Sponsor turn closed")
-        async with a.pool.acquire() as conn, conn.transaction():
-            if not await a.revalidate(conn) or not await a.budget.authorize_dispatch(
-                conn, a.window, a.operation, a.binding, amount, expires_at=a.expires_at
+        async with a.transaction() as conn:
+            if (
+                self.closed
+                or not await a.revalidate(conn)
+                or not await a.budget.authorize_dispatch(
+                    conn,
+                    a.window,
+                    a.operation,
+                    a.binding,
+                    amount,
+                    expires_at=a.expires_at,
+                )
             ):
                 raise DispatchDenied("Sponsor authorization unavailable")
         # An inherited context can outlive the parent while waiting for SQL.
