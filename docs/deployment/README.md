@@ -858,6 +858,13 @@ Read the record with `read_deploy_lock` (below), or download the object. Its
 | `released` | Free. | Nothing. |
 | `failed_hold` | A release failed at or after submitting its migration, so the schema may have moved. It never expires. | Inspect the database and the revisions, using `reason` and the release's own report. Then clear it with the token you read. |
 
+A failing release keeps trying to record `failed_hold` while the store is
+unreachable, until its lease could be taken over. If it then reports that
+`failed_hold` could not be recorded (`DeployLockUncertainError`), the record
+may still say `held`, and the next release will take it over once
+`expires_at` + 60 s has passed. Treat that release as a `failed_hold`: inspect
+the database and the revisions before starting another release.
+
 ```python
 import asyncio
 
