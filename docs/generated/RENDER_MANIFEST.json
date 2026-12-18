@@ -3961,6 +3961,7 @@
         ".github/workflows/weekly-analysis.yml",
         "AGENTS.md",
         "deploy_config.toml",
+        "kestrel_sovereign/features/deploy/lock.py",
         "kestrel_sovereign/server.py",
         "server.py"
       ],

@@ -117,7 +117,9 @@ dependencies = [
     # 0.56.0 owns ``kestrel_sdk.tools.resolve_command_prefix``, the one
     # whole-word, longest-first ``!command`` prefix resolver (#4308).
     # 0.58.0 adds private channel replies and non-renewing cost ceilings.
-    "kestrel-sovereign-sdk[a2a,httpx,tracing]>=0.58.0,<1",
+    # 0.59.0 declares ObjectStore.versions_unique_per_write, which the deploy
+    # lock reads (#4412 L4).
+    "kestrel-sovereign-sdk[a2a,httpx,tracing]>=0.59.0,<1",
     # Captured native action schemas use the fixed 2020-12 validator and an
     # explicit no-network reference registry before and after policy hooks.
     "jsonschema>=4.26.0",
@@ -365,6 +367,8 @@ phoenix = [
 # packages (#462). google-cloud-run stays here because the framework's
 # deploy feature still owns CloudRunProvider directly.
 cloud = [
+    # The deploy lock's object store backends (#4412 L4).
+    "kestrel-sovereign-sdk[azure,gcs]>=0.59.0,<1",
     "google-cloud-run>=0.15.0",
     "azure-mgmt-appcontainers>=3.0.0",
     "azure-identity>=1.15.0",

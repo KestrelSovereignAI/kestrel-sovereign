@@ -628,6 +628,21 @@ wheels = [
 ]
 
 [[package]]
+name = "azure-storage-blob"
+version = "12.31.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "azure-core" },
+    { name = "cryptography" },
+    { name = "isodate" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/6f/18/eb2ade6eede419d33493016ec3243ca9860f67d0bc71aa0461cda2cad0c4/azure_storage_blob-12.31.1.tar.gz", hash = "sha256:0d6e5b860a1357efc602db04cfa7c9950ac86126edcf7db89320cde281555fe5", size = 672417, upload-time = "2026-10-29T23:34:05.69Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1a/93/b9f0dc477827887aef64012946bdba65e9aad67084ad38044661a72fe47d/azure_storage_blob-12.31.1-py3-none-any.whl", hash = "sha256:9e012d5f4ab658b7cb8a4581329d7a7aa2bf5f39b4d63baeefaae7f9e90fe6f0", size = 455904, upload-time = "2026-10-29T23:34:07.459Z" },
+]
+
+[[package]]
 name = "bashkit"
 version = "0.19.0"
 source = { registry = "https://pypi.org/simple" }
@@ -3254,7 +3269,7 @@ all-features = [
     { name = "azure-mgmt-msi" },
     { name = "diffusers" },
     { name = "google-cloud-run" },
-    { name = "kestrel-sovereign-sdk", extra = ["metrics"] },
+    { name = "kestrel-sovereign-sdk", extra = ["azure", "gcs", "metrics"] },
     { name = "numpy" },
     { name = "ollama" },
     { name = "opentelemetry-api" },
@@ -3284,6 +3299,7 @@ cloud = [
     { name = "azure-mgmt-appcontainers" },
     { name = "azure-mgmt-msi" },
     { name = "google-cloud-run" },
+    { name = "kestrel-sovereign-sdk", extra = ["azure", "gcs"] },
 ]
 delivery = [
     { name = "resend" },
@@ -3299,7 +3315,7 @@ full = [
     { name = "azure-mgmt-msi" },
     { name = "diffusers" },
     { name = "google-cloud-run" },
-    { name = "kestrel-sovereign-sdk", extra = ["metrics"] },
+    { name = "kestrel-sovereign-sdk", extra = ["azure", "gcs", "metrics"] },
     { name = "markdown-it-py" },
     { name = "mcp" },
     { name = "numpy" },
@@ -3453,7 +3469,8 @@ requires-dist = [
     { name = "kestrel-sovereign", extras = ["search"], marker = "extra == 'all-features'" },
     { name = "kestrel-sovereign", extras = ["test"], marker = "extra == 'full'" },
     { name = "kestrel-sovereign", extras = ["wallet"], marker = "extra == 'all-features'" },
-    { name = "kestrel-sovereign-sdk", extras = ["a2a", "httpx", "tracing"], specifier = ">=0.58.0,<1" },
+    { name = "kestrel-sovereign-sdk", extras = ["a2a", "httpx", "tracing"], specifier = ">=0.59.0,<1" },
+    { name = "kestrel-sovereign-sdk", extras = ["azure", "gcs"], marker = "extra == 'cloud'", specifier = ">=0.59.0,<1" },
     { name = "kestrel-sovereign-sdk", extras = ["metrics"], marker = "extra == 'observability'" },
     { name = "markdown-it-py", marker = "extra == 'test'", specifier = ">=4.2,<5" },
     { name = "mcp", marker = "extra == 'mcp-server'", specifier = ">=2.3.0" },
@@ -3551,15 +3568,15 @@ test = [
 
 [[package]]
 name = "kestrel-sovereign-sdk"
-version = "0.58.0"
+version = "0.59.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "idna" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/11/d8/a1233fd46ad8e917a1ece3570028390678492295f9a22da17b80f799e628/kestrel_sovereign_sdk-0.58.0.tar.gz", hash = "sha256:672925cd2278c181b01cf4efbaf864f8f2d8b6e392ea499cb66ad9c204bf69fc", size = 626573, upload-time = "2026-12-16T22:31:14.358Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/38/6c/dafc4513fb1a86611bae9e6f8652a00ce3b87c498ddde8cf74d2ba8da209/kestrel_sovereign_sdk-0.59.0.tar.gz", hash = "sha256:85ae3ceee73b0ab3996e2dbb29da6b035443c07d44a93aa909cc9083e6ff7084", size = 629472, upload-time = "2026-12-18T15:50:44.109Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/bd/b7/725932f4a7f92574cb018f077f07105744b9907f46081a69aa5486fa94f4/kestrel_sovereign_sdk-0.58.0-py3-none-any.whl", hash = "sha256:929c36206b4b714868fe3c93b16d61098e6644a7f5f6fd4500a9660482af4ffd", size = 739113, upload-time = "2026-12-16T22:31:12.629Z" },
+    { url = "https://files.pythonhosted.org/packages/cc/a9/1b8dc286a8efcd87fd7e46b4d9ff86550eb200cc4e2c1e125687bfe0f7e9/kestrel_sovereign_sdk-0.59.0-py3-none-any.whl", hash = "sha256:74c65b91a8ed8060d37630dfba39b1d4d2b7a668edb33178ad0ae506a9b5fca8", size = 741377, upload-time = "2026-12-18T15:50:42.495Z" },
 ]
 
 [package.optional-dependencies]
@@ -3580,8 +3597,14 @@ a2a = [
     { name = "sse-starlette" },
     { name = "starlette" },
 ]
+azure = [
+    { name = "azure-storage-blob" },
+]
 crypto = [
     { name = "cryptography" },
+]
+gcs = [
+    { name = "google-cloud-storage" },
 ]
 httpx = [
     { name = "certifi" },

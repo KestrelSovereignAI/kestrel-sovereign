@@ -166,6 +166,7 @@ class DeployManagerCore:
                     registry=data.get("registry"),
                     key_vault_url=data.get("key_vault_url"),
                     managed_identity=data.get("managed_identity"),
+                    deploy_lock=data.get("deploy_lock", {}),
                 )
 
                 logger.debug(f"Loaded profile '{key}': {provider.value} -> {data['service_name']}")
