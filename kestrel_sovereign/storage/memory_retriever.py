@@ -858,7 +858,7 @@ class MemoryRetriever:
         query: Union[str, _RetrievalQuery],
         metadata: Dict[str, Any],
         emotional_context: Optional[MemoryMetadata],
-        created_at: Optional[str],
+        created_at: Optional[str | datetime],
         expanded_concepts: List[str],
         query_embedding: Optional[List[float]] = None,
         content_embedding: Optional[List[float]] = None,
@@ -896,7 +896,7 @@ class MemoryRetriever:
         query: Union[str, _RetrievalQuery],
         metadata: Dict[str, Any],
         emotional_context: Optional[MemoryMetadata],
-        created_at: Optional[str],
+        created_at: Optional[str | datetime],
         expanded_concepts: List[str],
         query_embedding: Optional[List[float]] = None,
         content_embedding: Optional[List[float]] = None,
@@ -1236,29 +1236,31 @@ class MemoryRetriever:
 
     def _score_recency(
         self,
-        created_at: Optional[str],
+        created_at: Optional[str | datetime],
         importance: float
     ) -> float:
         """
         Score recency with Ebbinghaus-inspired decay.
 
         Important memories decay slower (higher importance = longer half-life).
+
+        ``created_at`` is ISO text on SQLite and asyncpg's native naive-UTC
+        ``datetime`` on PostgreSQL. Both must score as the same stored instant,
+        as :func:`calculate_decay` already does (#4522): passing the PostgreSQL
+        datetime through unchanged raised ``TypeError`` against the aware
+        ``now`` and every memory fell back to the neutral 0.5, so recency had
+        no effect on ranking there.
         """
         if not created_at:
             return 0.5  # Neutral if no timestamp
 
         try:
-            # Parse timestamp
-            if isinstance(created_at, str):
-                # Handle various ISO formats
-                created_at = created_at.replace("Z", "+00:00")
-                if "+" not in created_at and "-" not in created_at[10:]:
-                    created = datetime.fromisoformat(created_at)
-                    created = created.replace(tzinfo=timezone.utc)
-                else:
-                    created = datetime.fromisoformat(created_at)
-            else:
-                created = created_at
+            from .timestamps import timestamp_column_value
+
+            created = timestamp_column_value(created_at)
+            if created.tzinfo is None:
+                # Stored timestamps are UTC on both backends.
+                created = created.replace(tzinfo=timezone.utc)
 
             now = datetime.now(timezone.utc)
             days_old = (now - created).total_seconds() / 86400
