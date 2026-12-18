@@ -253,6 +253,10 @@ def test_unified_model_only_inheritance_uses_configured_provider_source(
     [
         ("model_overrides = []", "model_overrides must be a table"),
         (
+            'model_overrides = {"some-model" = {inherit_provider_profile = true}}',
+            "Invalid constitutional profile model_overrides.some-model.prompt_adaptation:",
+        ),
+        (
             'model_overrides = {"some-model" = "complementary"}',
             "Invalid constitutional profile model_overrides.some-model:",
         ),
@@ -269,7 +273,8 @@ def test_unified_model_only_inheritance_uses_configured_provider_source(
             "Invalid constitutional profile model_overrides.some-model.prompt_adaptation.emphasize.0:",
         ),
         (
-            'model_overrides = {"some-model" = {inherit_provider_profile = true, transparancy = "none"}}',
+            'model_overrides = {"some-model" = {inherit_provider_profile = true, '
+            'prompt_adaptation = {}, transparancy = "none"}}',
             "Invalid constitutional profile model_overrides.some-model.transparancy:",
         ),
         (

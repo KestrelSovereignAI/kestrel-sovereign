@@ -173,9 +173,11 @@ deemphasize = []
 
 # Model-specific overrides
 # Existing overrides replace the provider profile. Set inherit_provider_profile
-# to true for a prompt-only override that inherits the provider governance
+# to true with a prompt_adaptation table to inherit the provider governance
 # profile and omitted prompt fields. Use empty strings or lists to clear
 # individual fields, or an empty prompt_adaptation table to clear the adaptation.
+# Context uses the configured model preference. Enable exact overrides only
+# when the serving model is fixed to that preference. See issue #4542.
 
 [model_overrides]
 # Claude models use Anthropic profile by default

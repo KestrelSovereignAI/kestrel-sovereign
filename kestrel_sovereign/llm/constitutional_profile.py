@@ -183,7 +183,7 @@ class ConstitutionalProfileService:
                 config_source == "kestrel.toml"
                 and "profiles" not in self._config
                 and any(
-                    override.get("inherit_provider_profile") and "prompt_adaptation" in override
+                    override.get("inherit_provider_profile")
                     for override in self._model_overrides.values()
                 )
                 and self.config_path.exists()
@@ -223,11 +223,18 @@ class ConstitutionalProfileService:
                 logger.error("Invalid constitutional profile %s: %s", field, detail["msg"])
                 continue
             if validated.get("inherit_provider_profile"):
+                if "prompt_adaptation" not in validated:
+                    logger.error(
+                        "Invalid constitutional profile model_overrides.%s.prompt_adaptation: "
+                        "inherit_provider_profile requires a prompt_adaptation table",
+                        model,
+                    )
+                    continue
                 unexpected = override.keys() - {"inherit_provider_profile", "prompt_adaptation"}
                 unexpected.update(
                     f"prompt_adaptation.{key}"
-                    for key in override.get("prompt_adaptation", {}).keys()
-                    - validated.get("prompt_adaptation", {}).keys()
+                    for key in override["prompt_adaptation"].keys()
+                    - validated["prompt_adaptation"].keys()
                 )
                 if unexpected:
                     logger.error(
@@ -334,8 +341,6 @@ class ConstitutionalProfileService:
                 return self._parse_profile(name, override)
             return self.get_profile(provider)
 
-        if "prompt_adaptation" not in override:
-            return self.get_profile(provider)
         base_profile = self._standalone_inheritance_profiles.get(self._resolve_provider(provider))
         if base_profile is None:
             base_profile = self.get_profile(provider)
