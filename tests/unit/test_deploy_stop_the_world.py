@@ -1381,3 +1381,64 @@ async def test_an_unconfirmed_failed_hold_is_retried_and_never_released(monkeypa
     assert result.outcome is ReleaseOutcome.FAILED_HOLD and result.lock_error is None
     assert (await h.lock_record()).state is LockState.FAILED_HOLD
     assert "failed_hold was confirmed on a later attempt" in result.notes
+
+
+async def test_a_promoted_revision_that_does_not_read_ready_leaves_failed_hold():
+    class UnreadyAfterPromote(FakeRevisionBackend):
+        async def promote(self, revision):
+            await super().promote(revision)
+            self.revisions[revision.name].ready = False
+
+    h = Harness()
+    backend = UnreadyAfterPromote(SERVICE)
+    backend.seed_live("live", LIVE)
+    backend.add_job(JOB, timedelta(milliseconds=400))
+    backend.new_execution_status = JobOutcome.SUCCEEDED
+    h.backend = backend
+    result = await h.run()
+
+    await _assert_failed_hold(h, result, ReleasePhase.CONFIRM)
+    assert "ready=False" in result.failure.message
+
+
+async def _lose_the_lease_without_a_takeover(h: Harness) -> None:
+    """Renewals stop confirming, so the lease is lost; nobody else takes the lock."""
+    h.store.inject("write_if_version_matches", FakeTransportError("reset"), key=KEY)
+    h.store.inject("head", FakeTransportError("reset"), key=KEY)
+    for _ in range(200):
+        try:
+            h.lock.assert_held()
+        except DeployLockNotHeldError:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("the release's lock never noticed")
+
+
+async def test_a_lease_lost_after_the_submit_still_ends_in_failed_hold():
+    h = Harness()
+
+    async def lose() -> None:
+        await _lose_the_lease_without_a_takeover(h)
+
+    h.backend.before["job_outcome"] = lose
+    result = await h.run()
+
+    assert result.outcome is ReleaseOutcome.LOCK_LOST and result.submitted
+    assert h.backend.calls[-1] == "job_outcome"
+    lock = await h.lock_record()
+    assert lock.state is LockState.FAILED_HOLD and lock.holder == "operator@host"
+    assert "lock lost after the migration was submitted" in lock.reason
+
+
+async def test_a_lease_lost_before_the_submit_stops_and_releases():
+    h = Harness()
+
+    async def lose() -> None:
+        await _lose_the_lease_without_a_takeover(h)
+
+    h.backend.before["check_job"] = lose
+    result = await h.run()
+
+    assert result.outcome is ReleaseOutcome.LOCK_LOST and not result.submitted
+    assert h.mutating_calls() == [] and h.traffic() == {LIVE_NAME: 100}
+    assert (await h.lock_record()).state is LockState.RELEASED
