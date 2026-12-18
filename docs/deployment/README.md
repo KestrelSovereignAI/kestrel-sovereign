@@ -39,6 +39,9 @@ the CLI is a thin wrapper over `DeployManager` and the build/secrets ports.
 | `uv run kestrel deploy logs <profile>` | Tail Cloud Run logs |
 | `uv run kestrel deploy teardown <profile>` | Delete a deployed service |
 | `uv run kestrel deploy health <profile>` | Probe the service's `/health` endpoint |
+| `uv run kestrel deploy release <profile> --tag <tag>` | Release a `strategy = "stop_the_world"` profile: quiesce, migrate once, gate and promote a new revision ([Stop-the-world releases](#stop-the-world-releases-kestrel-deploy-release)) |
+| `uv run kestrel deploy lock status <profile>` | Print the profile's release lock and its latest release record |
+| `uv run kestrel deploy lock clear-hold <profile> --token <n> --note <text>` | Clear a `failed_hold` after checking the database, acknowledging the release that left it |
 
 Run `uv run kestrel deploy --help` for the full flag set.
 
@@ -147,9 +150,9 @@ set vault values with Azure's own tools (`az keyvault secret set`).
 ### Azure release operations
 
 `AzureContainerProvider` declares the operations a stop-the-world release
-uses (#4412 L3): `create_revision`, `list_revisions`, `revision_url`,
-`promote`, `deactivate`, `rollback`, `quiesce`, `run_job`, `job_outcome`
-and `find_job_executions`. Cloud Run declares none of them yet, so a
+uses (#4412 L3, L5): `create_revision`, `list_revisions`, `revision_url`,
+`promote`, `deactivate`, `rollback`, `quiesce`, `run_job`, `check_job`,
+`job_outcome` and `find_job_executions`. Cloud Run declares none of them yet, so a
 release strategy that needs them refuses a Cloud Run profile by name
 before it changes anything. Each operation takes and returns exact
 identities: a `RevisionId`, a `JobExecutionId`, an `ImageDigestRef`.
@@ -343,7 +346,11 @@ creates the app can create it with only its holding revision. A listing
 with no application revision (every `Revision.holding` true) is then the
 first-install case.
 
-**Jobs.** `run_job` reads and checks the job, then records the submit
+**Jobs.** `check_job` makes every check `run_job` makes before its intent
+(the job, the image, the pinned secrets, the timeout) and nothing else: no
+intent, no submit. A release calls it while the app still serves, so a job
+that would be refused is refused before anything is quiesced; `run_job`
+checks again. `run_job` reads and checks the job, then records the submit
 intent (release id and job) through the caller's `SubmitIntentRecorder`.
 If recording raises, nothing is submitted. Then it starts the job once.
 The execution carries the release id as the environment variable
@@ -1088,13 +1095,13 @@ provider.
 
 ### What to do with a lock
 
-Read the record with `read_deploy_lock` (below), or download the object. Its
-`state`, `holder`, `release_id`, `token` and `expires_at` say what you have:
+Read the record with `kestrel deploy lock status <profile>`. Its `state`,
+`holder`, `release_id`, `token` and `expires_at` say what you have:
 
 | State | What it means | What to do |
 |---|---|---|
 | `held`, `expires_at` in the future | A release is running, or one stopped within the last TTL. | Find the release by `holder` and `release_id`. If it died, wait: a new release takes over after `expires_at` + 60 s. |
-| `held`, `expires_at` + 60 s past | A release stopped without releasing. | Nothing: the next release takes over and continues the token. |
+| `held`, `expires_at` + 60 s past | A release stopped without releasing. | Run `kestrel deploy lock status <profile>`. If its release record shows a `submit_intent_at`, the next release refuses into `failed_hold` (see [Stop-the-world releases](#stop-the-world-releases-kestrel-deploy-release)); otherwise it takes over and continues the token. |
 | `released` | Free. | Nothing. |
 | `failed_hold` | A release failed at or after submitting its migration, so the schema may have moved. It never expires. | Inspect the database and the revisions, using `reason` and the release's own report. Then clear it with the token you read. |
 
@@ -1105,28 +1112,190 @@ may still say `held`, and the next release will take it over once
 `expires_at` + 60 s has passed. Treat that release as a `failed_hold`: inspect
 the database and the revisions before starting another release.
 
-```python
-import asyncio
-
-from kestrel_sovereign.features.deploy.core import DeployManagerCore
-from kestrel_sovereign.features.deploy.lock import clear_failed_hold, read_deploy_lock
-from kestrel_sovereign.features.deploy.lock_store import (
-    DeployLockLocation,
-    open_deploy_lock_target,
-)
-
-profile = DeployManagerCore().profiles["frinz-prod"]
-target = asyncio.run(
-    open_deploy_lock_target(DeployLockLocation.from_profile("frinz-prod", profile))
-)
-print(asyncio.run(read_deploy_lock(target)))
-asyncio.run(clear_failed_hold(target, token=42, operator="<you>", note="<what you checked>"))
+```bash
+uv run kestrel deploy lock status frinz-prod
+uv run kestrel deploy lock clear-hold frinz-prod --token 42 --note "<what you checked>"
 ```
 
 A clear names the token it read, so it clears only the hold that was
 inspected. Never delete the lock object: deletion restarts the token at 1. A
 stalled holder still cannot write over the new record, because every write
 carries a random per-acquisition nonce, but the token history is lost.
+
+## Stop-the-world releases (`kestrel deploy release`)
+
+A profile that sets `strategy = "stop_the_world"` is **released**, never
+deployed: `kestrel deploy <profile>` (and the agent's `!deploy`) refuses it
+and names the release command (#4412 L5, rv-4412-1 item 6). A release runs
+the profile's migration job once, with nothing serving or holding the
+database, then moves all traffic to a new revision that passed a strict
+health gate. Code: `kestrel_sovereign/features/deploy/stop_the_world.py`
+(the strategy), `release_config.py` (the profile table) and
+`release_ledger.py` (the records). Rolling releases do not exist: there is
+no reviewed old/new schema contract yet.
+
+```bash
+uv run kestrel deploy release frinz-prod --tag v1.4.0
+```
+
+It prints the release id, the image digest, the phase it ended at and its
+outcome, then everything it recorded (`--json` for the same as JSON). It
+exits 0 only when the release succeeded and its record and lock end were
+confirmed.
+
+### Profile shape
+
+```toml
+[profiles.frinz-prod]
+provider = "azure_container_apps"
+service_name = "frinz-api"
+# ... registry, key_vault_url, managed_identity, managed_environment,
+# maintenance_image, [secrets], as in "Azure Container Apps profiles" above
+strategy = "stop_the_world"
+
+[profiles.frinz-prod.deploy_lock]
+store = "azure_blob"
+account_url = "https://<account>.blob.core.windows.net"
+bucket = "deploy-locks"
+key = "frinz/prod"
+
+[profiles.frinz-prod.release]
+database = "/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.DBforPostgreSQL/flexibleServers/<server>"
+migrate_job = "frinz-migrate"
+migrate_command = ["python", "-m", "frinz.container_entrypoint", "--migrate"]
+first_install_migrate_command = ["python", "-m", "frinz.container_entrypoint", "--migrate", "--fresh-install"]
+migrate_env = { FRINZ_ENV = "prod" }
+migrate_timeout_seconds = 2400
+health_path = "/health"
+health_json = { status = "ok" }
+health_attempts = 10
+health_timeout_seconds = 10
+drain_timeout_seconds = 300
+poll_interval_seconds = 5
+```
+
+Nothing defaults. An unset required field or an unknown one is refused by
+name before anything is read from the backend.
+
+| Field | Required | Meaning |
+|---|---|---|
+| `database` | yes | The restore point (Q3): the identifier of the database an operator would restore by point in time, for Azure Database for PostgreSQL the flexible server's resource id. Recorded before anything changes; **never acted on**. `"none:first_install"` declares there is nothing to restore and is accepted only when the release finds a first install. |
+| `migrate_job` | yes | The provisioned migration job (`run_job`'s `job`). |
+| `migrate_command` | yes | The command every release after the first runs. |
+| `first_install_migrate_command` | no | Run instead of `migrate_command` when the release finds a first install. The record names which one ran (`migrate_command_field`). Never chosen by a flag. |
+| `migrate_env` | yes | Literal environment for the job (may be `{}`). `${...}` is refused: secrets come from `[secrets]`, pinned. |
+| `migrate_timeout_seconds` | yes | How long the release waits for the job to reach a terminal outcome. It must be at least the job's `replicaTimeout` (1800 s for Frinz), or `check_job` refuses before anything is quiesced. |
+| `health_path` | yes | The path probed on the new revision's own URL. |
+| `health_json` | no | Top-level fields the health body must report, each with exactly this value and JSON type (`true` is not `1`). A mismatch names the fields, never the values. |
+| `health_attempts`, `health_timeout_seconds` | yes | The gate: at most this many probes, each bounded by this timeout, `poll_interval_seconds` apart. |
+| `drain_timeout_seconds` | yes | How long quiesce, the drain read-back and a rollback may wait. Must be shorter than `MAX_MUTATING_CALL` (600 s). |
+| `poll_interval_seconds` | yes | Between drain reads, job outcome reads and gate attempts. |
+
+The job gets only the `[secrets]` refs, as environment variables; a
+migration job mounts no files. The new revision gets the image digest and
+the same pinned refs.
+
+### What a release does
+
+1. **Capability check**: the backend declares every operation the strategy
+   calls, before any provider call. Cloud Run declares none of the revision
+   and job operations, so it is refused here by name.
+2. **Exact identities**: the digest the registry reports for `--tag`, and
+   each `[secrets]` entry pinned to one version.
+3. **Lock**: the profile's `deploy_lock`, renewed in the background. Before
+   every mutating provider call the release asserts it still holds the lock,
+   and every provider call is bounded by `MAX_MUTATING_CALL`.
+4. **Recovery**: if the latest release recorded a submit intent and neither
+   succeeded nor was cleared by an operator, this release refuses and leaves
+   the lock in `failed_hold` (C4). It lists the backend's executions for
+   that release id for the report only; an empty list never proves the job
+   did not run, and the job is never submitted again.
+5. **Record**: this release's record is created and named the latest.
+6. **Snapshot and classify** (`list_revisions`):
+   - every revision holding (the app as the infrastructure bootstraps it):
+     **first install**;
+   - all traffic on one application revision with a digest-pinned image:
+     **upgrade**, restorable to that revision;
+   - all traffic on a holding revision, application revisions present (an
+     earlier release failed and was cleared): **upgrade from held**, with
+     nothing to roll back to;
+   - no revision at all (an infrastructure fault), traffic split, or a
+     serving revision with no pinned digest: **refused by name**, nothing
+     changed.
+7. **Job check** (`check_job`), while the app still serves.
+8. **Restore point**: `database` and the time, recorded before any change.
+9. **Quiesce** (skipped on a first install, whose holding revision already
+   serves), then **drained** is confirmed by listing: only the holding
+   revision serves and is ready, every other revision is inactive with zero
+   replicas. The time is recorded as `drained_at`.
+10. **Migrate**: `run_job` with this release's record as its durable
+    submit-intent recorder. The intent (`submit_intent_at`) is written and
+    confirmed before the job is started. Then `job_outcome` is read until
+    terminal, within `migrate_timeout_seconds`; a failed read is read
+    again. Only `succeeded` continues.
+11. **New revision at 0%**, its suffix the release id (never reused).
+12. **Strict health gate** on the new revision's own URL: exactly `200`
+    (a redirect or `204` fails), and `health_json`. The holding revision is
+    never probed.
+13. **Promote**, then confirm by listing that the new revision holds 100%
+    and is ready, and nothing else carries traffic.
+14. **Succeeded** is recorded, then the lock is released.
+
+### When a release fails
+
+The migration submit splits the two regimes. Every failure names its phase.
+
+| Where it stopped | What the app is left on | Lock | What it means |
+|---|---|---|---|
+| Before anything changed (config, capability, resolve, lock, recovery read, record, snapshot, job check, restore point) | Unchanged | released (`refused`) | Fix the cause and release again. |
+| Recovery found an earlier release that may have migrated | Unchanged | `failed_hold` | See below. |
+| After quiesce, before the submit (drain, `run_job` refused with `NOT_SUBMITTED`) | Upgrade: the snapshot's serving revision, restored by `rollback` to its recorded digest. First install or held app: its holding revision | released (`aborted`; `refused` on a first install, where nothing had changed) | The database was not touched. Release again. |
+| The rollback failed, or a mutating call outlasted its bound before the submit | Possibly the holding revision (503) | `failed_hold` | Nothing ran against the database; check the revisions, then clear. |
+| At or after the submit: unconfirmed submit, job failed, cancelled or never terminal, revision create, gate, promote or confirm failed | The holding revision (503). This release's revision is deactivated if it exists and carries no traffic (a promote whose answer was lost may leave it serving: the record says so) | `failed_hold` | The migration may have run. See below. |
+| The lock was lost | Whatever it was at that moment: no further provider call is made | `lock_lost`; `failed_hold` is attempted if the submit had started | Read the status; treat a submitted release as `failed_hold`. |
+
+The job is never run again by a release, and nothing restores the database
+automatically.
+
+### Where the records live
+
+Beside the lock, in the same bucket or container:
+
+- `<key>.last-release`: names the latest release's id.
+- `<key>.releases/<release id>`: that release's record, written by
+  conditional writes and confirmed before the release goes on.
+
+A record holds the image digest, the pinned secret refs, the snapshot of
+every revision before anything changed, the restore point, `drained_at`,
+`submit_intent_at`, the execution id and its outcome, the new revision, the
+gate's result, every mutating call with the fencing token it ran under,
+notes, the failure, and an operator's clear. Job logs are not linked yet
+(#4549): look the execution up by its id.
+
+### Reading and clearing `failed_hold`
+
+1. `uv run kestrel deploy lock status <profile>`: the lock (`token`,
+   `reason`) and the latest release record. `requires_operator: true` means
+   the release recorded a submit intent with no confirmed success.
+2. Decide what the database needs. If there is no `submit_intent_at`, the
+   migration never started. Otherwise read the execution (`execution`, or
+   the job's execution history for `KESTREL_RELEASE_ID=<release id>`). To
+   restore, restore `restore_point.database` to a time after `drained_at`
+   and before `submit_intent_at`: nothing served or migrated in between.
+3. `uv run kestrel deploy lock clear-hold <profile> --token <token> --note "<what you checked or restored>"`.
+   It writes the clear into the latest release's record first, if that
+   release needs an operator, then releases the lock. Run it again if it
+   reports the clear unconfirmed. Clearing with the library's
+   `clear_failed_hold` alone leaves the record unacknowledged, and the next
+   release refuses again.
+4. The app stays on its holding revision until the next release, which
+   runs as an upgrade from a held app.
+
+A first install that failed after creating its revision leaves that
+inactive application revision behind, so the next release classifies the
+app as an upgrade and runs `migrate_command`, not
+`first_install_migrate_command`. To retry a true first install, restore the
+database to empty and recreate the app with only its holding revision.
 
 ## Typical dev deploy flow
 
