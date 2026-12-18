@@ -16,6 +16,7 @@ must name one too.
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 from collections.abc import Iterable
 from urllib.parse import urlsplit
@@ -82,8 +83,26 @@ def forwarding_header_names(header_names: Iterable[str]) -> list[str]:
     return sorted(found)
 
 
+def _canonical_host(host: str) -> str:
+    """``host`` lowercased, with an IP literal in its one canonical spelling.
+
+    ``0:0:0:0:0:0:0:1`` and ``::1`` name the same address; a client that
+    connects to a bind host spells it as configured (``cli_stop._origin``).
+    """
+    host = host.strip().lower()
+    try:
+        return ipaddress.ip_address(host).compressed
+    except ValueError:
+        return host
+
+
+def _allowed_header_hosts() -> set[str]:
+    """The allowed hosts as a ``Host`` or ``Origin`` may name them."""
+    return {_canonical_host(host) for host in bootstrap_allowed_hosts()}
+
+
 def _authority_host(authority: str) -> str | None:
-    """The host an HTTP authority (``host[:port]``) names, lowercased.
+    """The host an HTTP authority (``host[:port]``) names, canonicalized.
 
     ``None`` for anything that is not exactly a host with an optional numeric
     port: an empty value, an unbracketed IPv6 address, or trailing text.
@@ -99,7 +118,7 @@ def _authority_host(authority: str) -> str | None:
         rest = colon + port
     if rest and not (rest.startswith(":") and rest[1:].isdigit()):
         return None
-    return host or None
+    return _canonical_host(host) if host else None
 
 
 def is_bootstrap_authority_allowed(host_headers: Iterable[str]) -> bool:
@@ -113,7 +132,7 @@ def is_bootstrap_authority_allowed(host_headers: Iterable[str]) -> bool:
     if len(values) != 1:
         return False
     host = _authority_host(values[0])
-    return host is not None and host in bootstrap_allowed_hosts()
+    return host is not None and host in _allowed_header_hosts()
 
 
 def is_bootstrap_origin_allowed(origins: Iterable[str]) -> bool:
@@ -125,7 +144,10 @@ def is_bootstrap_origin_allowed(origins: Iterable[str]) -> bool:
     path or query are refused. Credentials in the authority fail the host match.
     """
     for origin in origins:
-        parts = urlsplit(origin.strip())
+        try:
+            parts = urlsplit(origin.strip())
+        except ValueError:  # e.g. an unclosed IPv6 bracket
+            return False
         if (
             parts.scheme not in ("http", "https")
             or parts.path
@@ -134,6 +156,6 @@ def is_bootstrap_origin_allowed(origins: Iterable[str]) -> bool:
         ):
             return False
         host = _authority_host(parts.netloc)
-        if host is None or host not in bootstrap_allowed_hosts():
+        if host is None or host not in _allowed_header_hosts():
             return False
     return True

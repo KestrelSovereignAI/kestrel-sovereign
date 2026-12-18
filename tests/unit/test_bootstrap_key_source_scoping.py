@@ -548,3 +548,40 @@ def test_an_operator_listed_host_names_this_host(served_standalone, monkeypatch)
 
     assert _issued(_request_key_as(served_standalone, "http://kestrel.internal:8000"))
 
+
+@pytest.mark.parametrize("host", ["[0:0:0:0:0:0:0:1]:8000", "[0::1]"])
+def test_an_expanded_ipv6_loopback_names_this_host(served_standalone, host):
+    assert _issued(_request_key_as(served_standalone, LOCAL_ORIGIN, [("Host", host)]))
+
+
+def test_kestrel_stop_bootstraps_a_server_bound_to_an_expanded_ipv6_loopback(
+    served_standalone,
+):
+    """``cli_stop`` connects to the bind host as configured, spelled as given."""
+    from kestrel_sovereign import cli_stop
+
+    attestation = SimpleNamespace(connect_host="0:0:0:0:0:0:0:1", port=8000)
+    authority = httpx.URL(cli_stop._origin(attestation)).netloc.decode()
+
+    assert authority == "[0:0:0:0:0:0:0:1]:8000"
+    assert _issued(
+        _request_key_as(served_standalone, LOCAL_ORIGIN, [("Host", authority)])
+    )
+
+
+@pytest.mark.parametrize("origin", ["http://[::1", "http://[localhost]:8000"])
+def test_a_malformed_origin_is_refused_not_an_error(served_standalone, origin):
+    response = _request_key_as(served_standalone, LOCAL_ORIGIN, [("Origin", origin)])
+
+    _assert_refused(response, 403)
+
+
+def test_an_operator_listed_name_matches_in_any_case(served_standalone, monkeypatch):
+    monkeypatch.setenv("KESTREL_BOOTSTRAP_ALLOWED_HOSTS", "Kestrel.Internal")
+
+    assert _issued(_request_key_as(served_standalone, "http://kestrel.internal:8000"))
+    response = _request_key_as(
+        served_standalone, LOCAL_ORIGIN, [("Origin", "http://KESTREL.internal:8000")]
+    )
+    assert _issued(response)
+
