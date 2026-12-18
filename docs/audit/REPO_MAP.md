@@ -18,8 +18,8 @@ generated: true
 Auto-generated file-tree + per-file purpose index. Always-loaded context for the kestrel-agent
 GitHub App (issue #791). Do **not** edit by hand — regenerate via `python scripts/generate_repo_map.py`.
 
-**Generated:** 2026-12-17
-**Scope:** 4076 tracked files (3130 `.py`, 415 `.md`, 531 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
+**Generated:** 2026-12-18
+**Scope:** 4087 tracked files (3139 `.py`, 415 `.md`, 533 other). Excludes `__pycache__`, `node_modules`, `.venv`, `.claude`, build artifacts.
 
 **Format per file:** `path — one-line purpose` plus the public top-level Python symbols on the next line
 (classes and functions; private `_name` skipped).
@@ -231,7 +231,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/agent/operator_signals.py** — Operator-signal producer seam for turn-time LLM delivery.
   - `class OperatorSignalProducer`; `class OperatorNoticeLifecycle`; `class OperatorSignalEvent`; `class OperatorSignalBatch`; `class OperatorTurnInjectionResult`; `async def inject_operator_turn(agent, messages, context_result, session_id, …)`; `def supports_inline_system_for_next_route(llm_service)`; `def state_of_mind_snapshot(state)`
 - **kestrel_sovereign/agent/orchestrator_engine.py** — Orchestrator engine mixin for tool execution and response handling.
-  - `class LLMCallInactivityTimeout`; `class LLMCallWatchdog`; `class IterationTracker`; `class ContextStats`; `class ToolNotRegisteredError`; `class OrchestratorEngineMixin`
+  - `class LLMCallInactivityTimeout`; `class LLMCallWatchdog`; `class IterationTracker`; `class ContextStats`; `class ToolNotRegisteredError`; `def is_failure_envelope(result)`; `class OrchestratorEngineMixin`
 - **kestrel_sovereign/agent/parts.py** — In-band typed-part emission for first-class console components (#1914).
   - `def part_collector()`; `def current_tool_publication_context(host, session_id)`; `def current_tool_publication_epoch(host, session_id)`; `def current_part_collector()`; `def bind_part_collector(collector)`; `def emit_part(part_type, data, part_id)`; `def sanitize_part(entry)`; `def drain_parts()`; `…`
 - **kestrel_sovereign/agent/preturn_state.py** — Pre-turn state-load block (epic #1290, D3).
@@ -697,6 +697,8 @@ Repo entry points and standard project files.
   - `class DeployProvider`
 - **kestrel_sovereign/features/deploy/providers/cloudrun.py** — Cloud Run Deployment Provider.
   - `class CloudRunProvider`
+- **kestrel_sovereign/features/deploy/providers/policy.py** — Shared result and exception policy for deployment providers (#2540).
+  - `def offline_status()`; `def operation_error(operation, error, log)`; `def failed_listing(operation, error, log)`; `def failed_log_fetch(error, log)`; `def missing_sdk(distribution)`
 - **kestrel_sovereign/features/deploy/secrets.py** — GCP Secret Manager sync — port of ``scripts/cloudrun/setup_secrets.sh``.
   - `class SecretSyncResult`; `def derive_secret_mapping(deploy_config, profile)`; `def load_env_file(path)`; `def sync_secret(client, project_id, secret_name, value)`; `def sync_all_secrets(deploy_config, env_path, project_id)`
 - **kestrel_sovereign/features/enum_coerce.py** — Shared helpers for agent-facing ``@tool`` parameters validated against a fixed set of values (priorities, statuses, modes, scopes, tiers, …).
@@ -1131,6 +1133,8 @@ Repo entry points and standard project files.
   - `class AttemptInactivityTimeout`; `class AttemptBound`; `def inherit_call_progress(context)`; `def report_call_progress()`; `def report_call_attempt(provider, model)`; `def bound_attempt_stream(route, provider, model, stream)`; `async def bound_attempt_call(route, provider, model, pending)`; `def call_progress_listener(listener, attempt_listener, attempt_bound)`
 - **kestrel_sovereign/llm/cancellation.py** — Shared LLM request-cancellation helpers.
   - `class AuthCancellationToken`; `def raise_if_cancelled(cancel_token)`; `async def anext_or_cancelled(iterator, cancel_token)`; `async def await_or_cancelled(awaitable, cancel_token)`; `async def await_or_auth_cancelled(awaitable, cancellation_token, exc_factory)`
+- **kestrel_sovereign/llm/claude_cli_adapter.py** — Claude Plan inference through the official Claude Agent SDK and CLI.
+  - `def resolve_claude_cli(configured_path)`; `class ClaudeCliAdapter`
 - **kestrel_sovereign/llm/claude_max_adapter.py** — Claude Max Subscription Adapter
   - `class ClaudeMaxAdapter`
 - **kestrel_sovereign/llm/codex_adapter.py** — Codex Provider Adapter — OpenAI ChatGPT subscription via the official ``@openai/codex`` app-server.
@@ -1955,7 +1959,7 @@ Repo entry points and standard project files.
 - **kestrel_sovereign/tools/effect_invocation.py** — Durable operation admission inside the canonical live invocation boundary.
   - `def current_service_operation_attribution()`; `class ToolEffectOperation`; `async def journal_tool_operation(owner, operation)`; `async def run_scheduled_tool_operation(owner)`; `def journal_async_invocation(function)`; `def journal_async_generator_invocation(function)`
 - **kestrel_sovereign/tools/effect_journal.py** — Revocable turn ownership and one acknowledged boundary for tool effects.
-  - `def tool_input_suspension(error)`; `def requires_tool_effect_reconciliation(error)`; `def is_known_tool_conflict(error)`; `def record_tool_effect_completion_failure(owner, error)`; `def capture_tool_effect_completion_failure()`; `def logical_operation_key(value)`; `def require_persistent_tool_effects(owner)`; `class ToolEffectTurn`; `…`
+  - `def tool_input_suspension(error)`; `def requires_tool_effect_reconciliation(error)`; `def is_known_tool_conflict(error)`; `class ToolEffectBoundary`; `def declares_effect_boundary(func)`; `def method_declares_effect_boundary(func)`; `def tool_effect_boundary(tool)`; `def refused_before_effect(boundary, error)`; `…`
 - **kestrel_sovereign/tools/execution_outcome.py** — Private host-generated failures, distinct from an audit receipt.
 - **kestrel_sovereign/tools/invocation_outcome.py** — One tool invocation's outcome, as a closed set of immutable variants (#3977).
   - `class Success`; `class ControlDeny`; `class Cancelled`; `class Deferred`; `class Error`; `def classify_tool_invocation()`; `def project_public(outcome)`
@@ -2770,6 +2774,8 @@ Repo entry points and standard project files.
 - **tests/frontend/agent_hold_controls.test.mjs** — (mjs asset)
 - **tests/frontend/agent_list.test.mjs** — (mjs asset)
 - **tests/frontend/agent_list_pane.test.mjs** — (mjs asset)
+- **tests/frontend/agent_row_advanced.test.mjs** — (mjs asset)
+- **tests/frontend/agent_row_advanced_chat_disabled.test.mjs** — (mjs asset)
 - **tests/frontend/agent_set_model_selector_sync.test.mjs** — (mjs asset)
 - **tests/frontend/api_client.test.mjs** — (mjs asset)
 - **tests/frontend/api_client_dispatch_pinning.test.mjs** — (mjs asset)
@@ -3012,6 +3018,8 @@ Repo entry points and standard project files.
   - `async def test_cache_prompt_reaches_wire_for_llama_cpp()`; `async def test_cache_prompt_absent_from_wire_for_other_vendors(vendor)`; `async def test_real_llama_server_accepts_cache_prompt()`
 - **tests/integration/test_child_settlement_actual_withdrawal.py** — Actual child-settlement withdrawal cannot be replaced with a new cancellation.
   - `async def test_child_termination_retains_actual_settlement_withdrawal(native_pg, onboarding_owner, monkeypatch, surface, …)`
+- **tests/integration/test_claude_cli_plan_real.py** — An opt-in Plan turn through Claude Code and the released MCP Feature.
+  - `async def test_plan_selects_original_mcp_tool_and_reads_host_result()`; `async def test_plan_uses_validated_structured_output()`
 - **tests/integration/test_cli_retirement_original_withdrawal.py** — Actual CLI observer withdrawal remains alongside native body/close receipts.
   - `async def test_actual_cli_retirement_keeps_original_observer_withdrawal(native_memory_owners, tmp_path, monkeypatch, body_kind, …)`; `async def test_initialization_wrapper_retains_original_joined_withdrawal(native_memory_owners, tmp_path, monkeypatch, body_kind, …)`
 - **tests/integration/test_cli_verify_install_fresh_venv.py** — Live subprocess regression for the verify-install package installer (#3020).
@@ -4012,6 +4020,8 @@ Repo entry points and standard project files.
   - `class ResourceUsage`; `class CostTracker`; `class track_cost`
 - **tests/shared/environment_guard.py** — Put back, and fail, whatever leaves ``os.environ`` changed (#3671).
   - `def register(config)`; `def unset_environment(monkeypatch)`; `def snapshot_environment()`; `def restore_environment(expected)`; `def pytest_sessionstart(session)`; `def pytest_runtest_teardown(item, nextitem)`; `def pytest_sessionfinish(session)`; `def pytest_runtest_makereport(item, call)`; `…`
+- **tests/shared/failure_log_records.py** — The WARNING-or-worse log records a test captured, in a comparable form.
+  - `def failure_records(caplog)`
 - **tests/shared/genesis_audit.py** — Deterministic genesis auditor for tests that exercise later boundaries.
   - `async def deterministic_safe_genesis_auditor(_prompt)`; `async def complete_deterministic_genesis_audit(agent)`
 - **tests/shared/git_environment.py** — Keep the session's git location variables out of the test process (#4376).
@@ -4586,6 +4596,8 @@ Repo entry points and standard project files.
   - `def test_ci_is_actually_called_by_publish()`; `def test_every_nested_workflow_is_within_its_callers_ceiling()`; `def test_every_requested_scope_is_within_the_ceiling()`; `def test_known_escalations_are_still_declared(job_name, scope, level)`; `def test_ceiling_is_declared_on_the_calling_job_not_inherited()`
 - **tests/unit/test_claim_extraction_precision.py** — Action items and decisions must be commitments, not conversation (#2852).
   - `class TestInterrogativesAreNotCommitments`; `class TestNegationIsNotCommitment`; `class TestFillerTailIsNotCommitment`; `class TestDecisionsUseTheSameGuard`; `class TestConfidenceCarriesInformation`; `class TestProductionFalsePositivesAreGone`; `class TestNegationVetoIsScopedToTheCommitment`; `class TestConfidenceOnTheProductionPath`; `…`
+- **tests/unit/test_claude_cli_adapter.py** — —
+  - `def test_plan_registry_is_provider_specific()`; `def test_message_projection_keeps_historical_roles_and_tool_reference()`; `async def test_cli_tool_only_records_selection()`; `def test_duplicate_cli_tools_fail_before_registration()`; `def test_cli_plan_owns_its_model_catalog_alongside_codex()`; `def test_cli_environment_removes_ambient_credentials(monkeypatch)`
 - **tests/unit/test_clean_install_genesis.py** — Release rehearsal may defer test genesis, never synthesize a pass.
   - `def test_defer_predicate_requires_test_marker_and_no_auditor(test_instance, mode, injected, expected)`; `async def test_test_instance_pending_genesis_never_calls_embedding_model(tmp_path, monkeypatch)`
 - **tests/unit/test_clean_install_local.py** — The local clean-install rehearsal refuses unsafe state and cleans up fail-closed.
@@ -4734,6 +4746,8 @@ Repo entry points and standard project files.
   - `async def test_exec_hands_the_vector_to_the_argv_mode_unchanged()`; `async def test_exec_passes_the_timeout_environment_and_cwd_through()`; `async def test_exec_reports_a_missing_exit_code_as_a_failure()`; `async def test_exec_refuses_an_empty_vector()`; `def test_the_backend_still_requires_the_sandboxed_grant()`; `async def test_a_capture_past_the_ceiling_holds_all_of_it_and_is_complete(tmp_path, monkeypatch)`; `async def test_the_returned_strings_stay_clipped_at_the_ceiling(tmp_path, monkeypatch)`; `async def test_non_utf8_bytes_survive_the_capture_byte_for_byte(tmp_path, monkeypatch)`; `…`
 - **tests/unit/test_computer_use_durable_capture.py** — A long review must leave an artifact, and a clipped one must not read as a verdict (#3243).
   - `class FakeApprovalQueue`; `class FakeSecurityFeature`; `class FakeAgent`; `def workspace(tmp_path)`; `def queue()`; `async def test_a_capture_survives_output_far_larger_than_the_inline_cap(tmp_path)`; `async def test_without_a_capture_the_same_output_is_clipped_and_says_so(tmp_path)`; `async def test_the_capture_path_is_allocated_by_the_runtime(workspace, queue)`; `…`
+- **tests/unit/test_computer_use_effect_boundary.py** — ComputerUse as the first effect-boundary adopter (#4096, ruling R11).
+  - `def test_every_computer_use_tool_declares_its_boundary()`; `async def test_a_raise_before_the_mark_is_a_known_failure_on_the_direct_door(tmp_path, monkeypatch, native_tool_effect_agent, raise_site)`; `async def test_a_raise_in_the_backend_call_after_the_mark_fences_the_turn(tmp_path, monkeypatch, native_tool_effect_agent)`; `async def test_without_its_declaration_the_same_raise_is_uncertain(tmp_path, monkeypatch, native_tool_effect_agent)`; `async def test_approving_an_orphaned_request_runs_nothing(tmp_path, monkeypatch, native_tool_effect_agent, scope, …)`
 - **tests/unit/test_computer_use_feature.py** — Tests for ComputerUseFeature gate ordering and lifecycle (#838).
   - `class FakeApprovalQueue`; `class FakeSecurityFeature`; `class FakeAgent`; `def workspace(tmp_path)`; `async def test_disabled_feature_returns_error(tmp_path)`; `async def test_privacy_gate_blocks_when_flag_off(workspace)`; `async def test_constitution_gate_blocks_without_grant(workspace)`; `async def test_deny_path_hard_rejects_before_approval(workspace)`; `…`
 - **tests/unit/test_computer_use_policy.py** — Tests for the path & binary policy resolvers (#835).
@@ -4923,7 +4937,7 @@ Repo entry points and standard project files.
 - **tests/unit/test_dependency_contract.py** — Security contracts for declared dependencies and the resolved lock.
   - `def test_installed_remote_mcp_campaign_requires_the_public_feature_contract()`; `def test_native_a2a_streams_require_server_scoped_shutdown()`; `def test_shared_sdk_owns_the_current_https_trust_bundle_policy()`; `def test_banned_packages_not_declared()`; `def test_banned_packages_not_locked()`; `def test_security_floors_are_declared()`; `def test_security_floors_are_locked()`; `def test_transitive_security_floors_are_locked()`; `…`
 - **tests/unit/test_deploy_azure.py** — Unit tests for Azure Container Apps deployment provider.
-  - `def deployment_profile()`; `def provider_and_client()`; `async def test_deploy_logs_create_only_for_resource_not_found(deployment_profile, provider_and_client, caplog)`; `async def test_deploy_logs_update_when_resource_exists(deployment_profile, provider_and_client, caplog)`; `async def test_deploy_does_not_misclassify_lookup_failure_as_absent(deployment_profile, provider_and_client)`; `async def test_deploy_lookup_preserves_caller_cancellation(deployment_profile, provider_and_client)`
+  - `def deployment_profile()`; `def provider_and_client()`; `async def test_deploy_logs_create_only_for_resource_not_found(deployment_profile, provider_and_client, caplog)`; `async def test_deploy_logs_update_when_resource_exists(deployment_profile, provider_and_client, caplog)`; `async def test_deploy_does_not_misclassify_lookup_failure_as_absent(deployment_profile, provider_and_client)`; `async def test_deploy_lookup_preserves_caller_cancellation(deployment_profile, provider_and_client)`; `def provider()`; `def client(provider)`; `…`
 - **tests/unit/test_deploy_bugs.py** — Unit tests for deploy feature bug fixes (#101).
   - `def sample_config_with_azure()`; `def sample_config_cloudrun_only()`; `class TestBug1AzureResourceGroup`; `class TestBug2ReadinessStatusCodes`; `class TestBug3TempFileCleanup`; `class TestIssue2473ReadinessGatesDeploySuccess`
 - **tests/unit/test_deploy_build.py** — Tests for ``kestrel_sovereign.features.deploy.build``.
@@ -4944,6 +4958,8 @@ Repo entry points and standard project files.
   - `class TestDeployStatus`; `class TestDeployProviderType`; `class TestDeploymentProfile`; `class TestDeploymentSession`; `class TestDeployManagerError`
 - **tests/unit/test_deploy_oidc_workflow.py** — Deployment must authenticate every cloud job through the shared OIDC action.
   - `def test_production_rollout_hold_preserves_explicit_dispatch_and_dev()`; `def test_all_cloud_deployment_jobs_use_the_shared_federated_identity()`; `def test_federation_configuration_fails_before_authentication_when_incomplete(missing, value)`
+- **tests/unit/test_deploy_provider_policy.py** — The shared deploy-provider result and exception policy (#2540, #4476).
+  - `class SdkError`; `class TestOfflineStatus`; `class TestOperationError`; `class TestFailedListing`; `class TestX4DecisionReads`; `def test_every_backend_decision_read_has_an_x4_test()`; `class TestFailedLogFetch`; `def test_missing_sdk()`; `…`
 - **tests/unit/test_deploy_secrets.py** — Tests for ``kestrel_sovereign.features.deploy.secrets``.
   - `def deploy_config_two_profiles()`; `def deploy_config_with_azure_substitutions()`; `def mock_secret_client()`; `def test_derive_secret_mapping_single_profile(deploy_config_two_profiles)`; `def test_derive_secret_mapping_all_profiles_dedupes(deploy_config_two_profiles)`; `def test_operator_managed_secret_is_never_a_sync_destination()`; `def test_operator_managed_secret_configuration_must_list_names(entries)`; `def test_derive_secret_mapping_skips_dollar_substitutions(deploy_config_with_azure_substitutions)`; `…`
 - **tests/unit/test_destroy_legacy_key.py** — Tests for ``scripts/quantum_destroy_legacy_key.py``.
@@ -5242,6 +5258,8 @@ Repo entry points and standard project files.
   - `def original_withdrawals(monkeypatch)`; `async def test_reserved_source_retires_without_a_consumer_pull(trigger, fail, eager)`; `async def test_cancelled_original_finally_is_not_a_private_stop_ack(route)`; `async def test_stream_close_retains_every_actual_withdrawal(original_withdrawals, phase, fail)`; `async def test_failed_owner_publication_preserves_explicit_withdrawal_policy(original_withdrawals, retain)`; `async def test_explicit_withdrawal_preserves_actual_finalizer_task_context_and_fds(trigger, close_kind, fail)`; `async def test_bad_withdrawal_refuses_before_iterator_acquisition(kind)`
 - **tests/unit/test_execution_sync_http.py** — Actual direct native TLS, original restrictions and joined thread custody.
   - `def peer(tmp_path)`; `def client(peer)`; `async def test_write_predicates_cannot_retire_authority_then_send_native_body(peer, monkeypatch, retirement)`; `async def test_real_native_https_keeps_original_checker_and_existing_pool(peer)`; `async def test_revoke_after_actual_verified_tls_before_first_http_byte(peer, monkeypatch)`; `async def test_every_partial_native_socket_send_rechecks_original_restriction(peer, monkeypatch)`; `async def test_pooled_reused_connection_uses_each_original_owner_not_first_owner(peer)`; `async def test_original_body_revocation_refuses_private_bytes(peer, monkeypatch)`; `…`
+- **tests/unit/test_explored_tools_mount_after_success.py** — A feature's tools are mounted as direct tools only after a dispatch succeeds.
+  - `async def test_failed_dispatch_mounts_no_tools(native_tool_effect_agent, dispatch)`; `async def test_successful_dispatch_mounts_tools(native_tool_effect_agent, dispatch)`; `async def test_failure_then_success_mounts_on_the_success(native_tool_effect_agent)`; `def test_register_after_dispatch_skips_every_failure_shape()`; `def test_is_failure_envelope(result, failed)`
 - **tests/unit/test_external_conversation_history.py** — Imported assistant output cannot become this agent's prior response.
   - `def test_external_assistant_replays_as_attributed_untrusted_input()`; `def test_history_admission_counts_the_exact_attributed_external_bytes()`
 - **tests/unit/test_external_feature_subagent_dispatch.py** — External (SDK-base) features must be dispatchable like in-tree features.
@@ -6618,6 +6636,8 @@ Repo entry points and standard project files.
   - `async def test_tool_dispatch_schema_uses_database_dialect_helpers()`; `async def test_tool_dispatch_write_path_redacts_and_queries(tmp_path)`; `async def test_llm_call_observability_records_and_filters_agent_did(tmp_path)`; `async def test_broken_direct_tool_dispatch_writes_failure_row(native_tool_effect_agent)`; `def test_redact_args_json_caps_large_payloads()`
 - **tests/unit/test_tool_effect_bound_operation.py** — Actual bound-tool dispatch, native lifecycle, SQL claims and file effects.
   - `async def bound_operation(owner, tmp_path, request)`; `async def test_parallel_batch_retains_original_privacy_ownership_for_its_native_leaves(bound_operation)`; `async def test_nested_foreign_parallel_batch_retains_its_original_privacy_frame(bound_operation)`; `async def test_external_async_a2a_worker_retains_original_privacy_ownership(bound_operation)`; `async def test_nested_external_operation_retains_its_original_privacy_frame(bound_operation, lane)`; `async def test_nested_foreign_operation_retains_its_original_privacy_frame(bound_operation, lane)`; `async def test_bound_operation_fences_retry_before_another_native_effect(bound_operation)`; `async def test_invalid_operation_id_cannot_reach_native_admission(bound_operation, operation_id)`; `…`
+- **tests/unit/test_tool_effect_boundary.py** — The effect-boundary mark on ``execute_tool_effect`` (#4096, ruling R11).
+  - `async def owner(native_tool_effect_agent)`; `async def test_a_raise_before_the_mark_is_a_known_failure_and_the_turn_continues(owner, tmp_path)`; `async def test_a_raise_after_the_mark_is_uncertain_and_fences_the_turn(owner, tmp_path)`; `async def test_a_tool_that_declares_no_boundary_keeps_the_original_rule(owner)`; `async def test_cancellation_before_the_mark_is_unchanged(owner)`; `async def test_observed_uncertainty_before_the_mark_still_fences(owner)`; `async def test_a_journaled_effect_inside_the_handler_marks_its_boundary(owner, tmp_path)`; `def test_a_boundary_is_declared_only_by_the_selected_tool()`; `…`
 - **tests/unit/test_tool_effect_errors.py** — Lightweight classification keeps original store and journal error identities.
   - `def test_existing_store_and_journal_exports_preserve_exact_error_types()`; `def test_original_terminal_and_suspension_evidence_are_not_flattened_to_cancellation()`
 - **tests/unit/test_tool_effect_execution.py** — Native SQL/file effects and real Agent carrier ownership, without READY boot.
