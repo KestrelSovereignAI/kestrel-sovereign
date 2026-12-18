@@ -306,7 +306,7 @@ async def test_attempts_partition_one_claim_across_workers_retries_and_restart(l
     assert await attempt(0)
     with pytest.raises(ValueError):
         await attempt(-1)
-    assert sum(await asyncio.gather(*(attempt(50) for _ in range(4)))) == 2
+    assert (await asyncio.gather(*(attempt(50) for _ in range(4)))).count(expires) == 2
     assert await attempt(1)
     assert not await attempt(1)
     async with pool.acquire() as conn, conn.transaction():
@@ -363,6 +363,7 @@ async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger)
     )
     policy = SponsorPolicy(
         model="provider/model",
+        provider_slug="provider",
         provider_context_tokens=2,
         credential="unit-test-sponsor-only",
         tariff=InferenceTariff(2, 1, 1, 1, 0),
@@ -457,6 +458,7 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
     tariff = InferenceTariff(400000, 500, 750000, 4500000, 550)
     policy = SponsorPolicy(
         model="openai/gpt-5.4-mini",
+        provider_slug="openai",
         provider_context_tokens=400000,
         credential=secrets.token_hex(24),
         tariff=tariff,
@@ -483,6 +485,7 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
             model=policy.model,
             credential=policy.credential,
             tariff=tariff,
+            provider_slug=policy.provider_slug,
             provider_context_tokens=400001,
         )
     adapter = OpenRouterAdapter()
@@ -514,7 +517,18 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
                 )
             assert attempt.cr_frame is None
             guard = SponsorTransport(current_dispatch())
+            from kestrel_sovereign.services.sponsor_dispatch import sponsor_routes
+
+            public = {"adapter": adapter, "base_url": "https://openrouter.ai/api/v1"}
+            assert sponsor_routes(
+                [
+                    {"adapter": adapter, "base_url": "https://example.org/api/v1"},
+                    {"adapter": adapter, "local": True},
+                    public,
+                ]
+            ) == [public]
             endpoint = {
+                "tag": policy.provider_slug,
                 "context_length": policy.provider_context_tokens,
                 "pricing": {
                     "prompt": "0.00000075",
@@ -524,6 +538,10 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
             }
             catalog = {"id": policy.model, "endpoints": [endpoint]}
             guard.require_bounded_endpoints(catalog)
+            with pytest.raises(DispatchDenied, match="missing"):
+                guard.require_bounded_endpoints(
+                    {**catalog, "endpoints": [{**endpoint, "tag": "other"}]}
+                )
             for key, price in (
                 ("input_cache_write", "0.0000015"),
                 ("input_cache_write_1h", "0.000003"),
@@ -532,7 +550,11 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
                 ("input_cache_read", "NaN"),
                 ("input_cache_read", "unknown"),
             ):
-                other = {**endpoint, "pricing": {**endpoint["pricing"], key: price}}
+                other = {
+                    **endpoint,
+                    "tag": "openai/variant",
+                    "pricing": {**endpoint["pricing"], key: price},
+                }
                 with pytest.raises(DispatchDenied):
                     guard.require_bounded_endpoints(
                         {**catalog, "endpoints": [endpoint, other]}
@@ -595,6 +617,7 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
                     **opts,
                 )
                 assert body["session_id"] == grant.reference
+                assert body["provider"]["only"] == [policy.provider_slug]
 
                 # Exercise the transport's guard offline without sending requests.
                 async def check(*, headers=None, **replace):
@@ -616,6 +639,7 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
 
                 for invalid in (
                     {"provider": {}},
+                    {"provider": {**body["provider"], "only": ["other"]}},
                     {"n": 2},
                     {"max_completion_tokens": 501},
                     {"tools": [{"type": "web_search"}]},
@@ -623,7 +647,34 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
                 ):
                     with pytest.raises(DispatchDenied):
                         await check(**invalid)
-                await check()
+                if stream:
+                    from kestrel_sovereign.execution_custody import (
+                        bind_native_execution_admission,
+                    )
+
+                    passed_debit = False
+                    until = datetime.now(UTC) + timedelta(seconds=1)
+                    await pool.execute(
+                        "UPDATE kestrel_sponsor_expenses SET dispatch_until=$1 WHERE operation=$2",
+                        until,
+                        grant.operation,
+                    )
+
+                    async def hold_until_expired():
+                        nonlocal passed_debit
+                        passed_debit = True
+                        await asyncio.sleep(
+                            max(0, (until - datetime.now(UTC)).total_seconds())
+                        )
+
+                    with (
+                        bind_native_execution_admission(hold_until_expired),
+                        pytest.raises(DispatchDenied, match="expired"),
+                    ):
+                        await check()
+                    assert passed_debit
+                else:
+                    await check()
                 with pytest.raises(DispatchDenied):
                     await check()
             assert not owner.is_closed()
@@ -688,6 +739,12 @@ async def test_pre_dispatch_schema_upgrades_on_old_host_restart(ledger):
         )
         await conn.execute(
             "ALTER TABLE kestrel_sponsor_expenses DROP COLUMN dispatch_until"
+        )
+        assert (
+            await budget.activate(conn, window, receipts_only=True)
+        ).window == window
+        assert not await conn.fetchval(
+            "SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid='kestrel_sponsor_expenses'::regclass AND attname='dispatch_until' AND NOT attisdropped)"
         )
         assert await budget.reserve(
             conn, window, b"legacy", b"owner", CostCeiling(10, 0, 0)

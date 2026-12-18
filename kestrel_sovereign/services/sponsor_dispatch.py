@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from hashlib import sha256
 
 import asyncpg
@@ -32,6 +32,10 @@ class SponsorPolicy(BaseModel):
         frozen=True, extra="forbid", hide_input_in_errors=True, strict=True
     )
     model: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    # Contract must cover this complete routing prefix, including new variants.
+    provider_slug: str = Field(
+        pattern=r"^[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*)*$"
+    )
     credential: SecretStr = Field(min_length=16)
     # Independent upper bound from the provider contract, across all eligible
     # upstreams. Never substitute a caller's requested prompt size for this.
@@ -103,27 +107,30 @@ class SponsoredDispatch:
         self.policy = policy
         self.closed = False
 
-    async def authorize(self, amount: int) -> None:
+    def require_live(self, deadline: datetime) -> None:
+        if self.closed or datetime.now(UTC) >= deadline:
+            raise DispatchDenied("Sponsor turn closed or expired")
+
+    async def authorize(self, amount: int) -> datetime:
         a = self.authority
         if self.closed:
             raise DispatchDenied("Sponsor turn closed")
         async with a.transaction() as conn:
-            if (
-                self.closed
-                or not await a.revalidate(conn)
-                or not await a.budget.authorize_dispatch(
-                    conn,
-                    a.window,
-                    a.operation,
-                    a.binding,
-                    amount,
-                    expires_at=a.expires_at,
-                )
-            ):
+            if self.closed or not await a.revalidate(conn):
+                raise DispatchDenied("Sponsor authorization unavailable")
+            deadline = await a.budget.authorize_dispatch(
+                conn,
+                a.window,
+                a.operation,
+                a.binding,
+                amount,
+                expires_at=a.expires_at,
+            )
+            if deadline is None:
                 raise DispatchDenied("Sponsor authorization unavailable")
         # An inherited context can outlive the parent while waiting for SQL.
-        if self.closed:
-            raise DispatchDenied("Sponsor turn closed")
+        self.require_live(deadline)
+        return deadline
 
     async def tool(self, registration: object) -> None:
         rule = self.policy.allowance(registration)
@@ -163,6 +170,20 @@ def require_sponsor_adapter(
         raise DispatchDenied("Provider has no sponsor dispatch policy")
     if model is not None and model != dispatch.policy.model:
         raise DispatchDenied("Unapproved sponsor model")
+
+
+def sponsor_routes(routes: list[dict]) -> list[dict]:
+    """Filter before choosing a model route. Keep the final transport guard."""
+    if current_dispatch() is None:
+        return routes
+    eligible = []
+    for route in routes:
+        try:
+            require_sponsor_adapter(route.get("adapter"), route=route)
+        except DispatchDenied:
+            continue
+        eligible.append(route)
+    return eligible
 
 
 @contextmanager

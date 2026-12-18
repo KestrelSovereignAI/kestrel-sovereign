@@ -302,7 +302,11 @@ class PrivateInbox(DeliveryEvidence):
                         candidate["session"],
                     )
                     if row is not None:
-                        yield ChannelWork(self, conn, row)
+                        work = ChannelWork(self, conn, row)
+                        try:
+                            yield work
+                        finally:
+                            await work.finish_dispatch()
                         return
                 finally:
                     await conn.execute("SELECT pg_advisory_unlock(hashtextextended($1,0))", session)
@@ -314,10 +318,19 @@ class ChannelWork:
         self.inbox, self.conn, self.operation = inbox, conn, row["operation"]
         self.turn, self.state = inbox._open(row), row["state"]
         self._dispatch_lock = asyncio.Lock()
+        self._dispatch_finished = False
+
+    async def finish_dispatch(self):
+        # Stop new borrowers before waiting for an in-flight transaction.
+        self._dispatch_finished = True
+        async with self._dispatch_lock:
+            pass
 
     @asynccontextmanager
     async def dispatch_connection(self):
         async with self._dispatch_lock:
+            if self._dispatch_finished:
+                raise TurnRefused("Dispatch finished")
             self.require_dispatch_boundary()
             yield self.conn
 
@@ -383,6 +396,7 @@ class ChannelWork:
         ))
 
     async def discard(self):
+        await self.finish_dispatch()
         async with self.conn.transaction():
             await self.inbox.budget.cancel_operation(self.conn, self.operation)
             await self.conn.execute(
@@ -459,6 +473,7 @@ class ChannelWork:
     async def generated(self, text: str):
         if not text.strip() or self.state != "generating":
             raise TurnRefused("No generated response")
+        await self.finish_dispatch()
         self.prepare_reply(text)
         turn = self.turn.model_copy(update={"reply": text})
         async with self.conn.transaction():

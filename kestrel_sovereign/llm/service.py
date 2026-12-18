@@ -2039,9 +2039,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         if current_dispatch() is not None:
             # Owner-key failures do not describe the request-owned credential.
             # The host's explicit route denials above remain authoritative.
-            from .openrouter_adapter import OpenRouterAdapter
+            from ..services.sponsor_dispatch import sponsor_routes
 
-            return [p for p in src if type(p.get("adapter")) is OpenRouterAdapter]
+            return sponsor_routes(src)
         if not self._disabled_routes:
             return src
         return [p for p in src if p.get("name") not in self._disabled_routes]
@@ -6374,8 +6374,10 @@ No other text or formatting.
         """Get a response using a specific model."""
         self._check_policy()
         invocation_context = self._resolve_invocation_context(invocation_context)
+        from ..services.sponsor_dispatch import sponsor_routes
+
         provider_for_model = None
-        permitted = self._without_denied(self.providers)
+        permitted = sponsor_routes(self._without_denied(self.providers))
 
         def matches_model(provider: Dict[str, Any]) -> bool:
             if model_id in provider["model"]:

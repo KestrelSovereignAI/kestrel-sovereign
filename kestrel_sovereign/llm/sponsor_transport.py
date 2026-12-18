@@ -21,19 +21,12 @@ class _SponsoredHTTPTransport(httpx.AsyncHTTPTransport):
         self.guard = guard
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        from kestrel_sovereign.execution_custody import (
-            require_execution_work,
-            require_native_execution_admission,
-        )
+        from kestrel_sovereign.execution_custody import require_execution_work
 
         require_execution_work()
         await self.guard.verify_endpoints()
         require_execution_work()
         await self.guard.authorize(request)
-        # The native owner may have retired during the catalog or SQL waits.
-        await require_native_execution_admission()
-        if self.guard.dispatch.closed:
-            raise DispatchDenied("Sponsor turn closed")
         return await super().handle_async_request(request)
 
 
@@ -100,7 +93,18 @@ class SponsorTransport:
             or not endpoints
         ):
             raise DispatchDenied("No verified sponsor endpoints")
+        # A base slug matches additional variants. The independent provider
+        # contract must bound the whole prefix, even if the catalog changes.
+        matched = False
         for upstream in endpoints:
+            tag = upstream.get("tag")
+            if not isinstance(tag, str) or not tag:
+                raise DispatchDenied("Unknown sponsor provider")
+            if tag != policy.provider_slug and not tag.startswith(
+                policy.provider_slug + "/"
+            ):
+                continue
+            matched |= tag == policy.provider_slug
             prices = upstream.get("pricing")
             context = upstream.get("context_length")
             if (
@@ -127,6 +131,8 @@ class SponsorTransport:
                 )
                 if not rate.is_finite() or not 0 <= rate <= cap:
                     raise DispatchDenied("Unbounded endpoint surcharge")
+        if not matched:
+            raise DispatchDenied("Approved sponsor endpoint missing")
 
     def options(self, model: str, options: dict[str, Any]) -> dict[str, Any]:
         policy = self.dispatch.policy
@@ -156,6 +162,7 @@ class SponsorTransport:
             "usage": {"include": True},
             "session_id": self.dispatch.authority.reference,
             "provider": {
+                "only": [policy.provider_slug],
                 "allow_fallbacks": False,
                 "require_parameters": True,
                 "max_price": {
@@ -218,6 +225,7 @@ class SponsorTransport:
             or not 0 < output <= tariff.output_tokens
             or routing
             != {
+                "only": [policy.provider_slug],
                 "allow_fallbacks": False,
                 "require_parameters": True,
                 "max_price": {
@@ -228,4 +236,11 @@ class SponsorTransport:
             }
         ):
             raise DispatchDenied("Unbounded sponsor request")
-        await self.dispatch.authorize(tariff.ceiling(output_tokens=output))
+        from kestrel_sovereign.execution_custody import (
+            require_native_execution_admission,
+        )
+
+        deadline = await self.dispatch.authorize(tariff.ceiling(output_tokens=output))
+        # Native admission may itself block past the committed claim's expiry.
+        await require_native_execution_admission()
+        self.dispatch.require_live(deadline)

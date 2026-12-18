@@ -79,8 +79,15 @@ class SponsorBudget:
     ) -> BudgetSnapshot:
         """A retry cannot renew, expand or transfer a campaign."""
         self._transaction(conn)
+        if receipts_only:
+            if provider_limit is not None:
+                raise BudgetConflict("A receipts-only host cannot approve a provider")
+            view = await self.snapshot(conn)
+            if view.window != window:
+                raise BudgetConflict("Receipts belong to another spending window")
+            return view
         # Old embedding hosts ran install once. Upgrade those ledgers before
-        # even a read-only replica tries to resume their original window.
+        # enabling paid dispatch. A receipt processor never needs DDL.
         if not await conn.fetchval("""
             SELECT count(*)=3 FROM pg_attribute
              WHERE (attrelid,attname) IN (
@@ -90,13 +97,6 @@ class SponsorBudget:
              ) AND NOT attisdropped
         """):
             await self.install(conn)
-        if receipts_only:
-            if provider_limit is not None:
-                raise BudgetConflict("A receipts-only host cannot approve a provider")
-            view = await self.snapshot(conn)
-            if view.window != window:
-                raise BudgetConflict("Receipts belong to another spending window")
-            return view
         if (
             provider_limit is not None
             and validate_micros(provider_limit) > window.fixed_hold_micros
@@ -308,11 +308,12 @@ class SponsorBudget:
         required: int,
         *,
         expires_at: datetime,
-    ) -> bool:
+    ) -> datetime | None:
         """Consume part of a claimed model/tool hold before one irreversible attempt.
 
         A retry is another attempt. Timeouts and cancellations never refund it.
         This partitions a hold, so it does not count against the campaign twice.
+        Return the earliest permitted deadline for a final pre-send check.
         Resolve the active binding and commit in this transaction before sending.
         """
         if not await self.can_dispatch(
@@ -323,19 +324,17 @@ class SponsorBudget:
             required,
             expires_at=expires_at,
         ):
-            return False
-        return bool(
-            await conn.fetchval(
-                """UPDATE kestrel_sponsor_expenses SET dispatched=dispatched+$4
+            return None
+        return await conn.fetchval(
+            """UPDATE kestrel_sponsor_expenses SET dispatched=dispatched+$4
                  WHERE campaign=$1 AND operation=$2 AND component=$3
                    AND clock_timestamp() < LEAST(dispatch_until, $5::timestamptz)
-                RETURNING TRUE""",
-                self.campaign,
-                operation,
-                Expense.MODEL.value,
-                required,
-                expires_at,
-            )
+                RETURNING LEAST(dispatch_until, $5::timestamptz)""",
+            self.campaign,
+            operation,
+            Expense.MODEL.value,
+            required,
+            min(expires_at, window.ends_at),
         )
 
     async def can_dispatch(

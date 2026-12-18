@@ -489,7 +489,7 @@ async def test_private_claim_supplies_only_its_own_authority(channel, tmp_path):
         DispatchDenied, SponsorPolicy, ToolAllowance, current_dispatch,
     )
 
-    policy = SponsorPolicy(model="provider/model", credential=os.urandom(32).hex(),
+    policy = SponsorPolicy(model="provider/model", provider_slug="provider", credential=os.urandom(32).hex(),
                            provider_context_tokens=2, tariff=InferenceTariff(2,1,1,1,0),
                            tools=(ToolAllowance(feature="Other", tool="expensive", micros=101),))
     box = channel(policy)
@@ -557,7 +557,7 @@ async def test_private_billing_never_reaches_an_owner_only_callback(channel, tmp
     from kestrel_sovereign.llm.service import LLMService
     from kestrel_sovereign.services.sponsor_dispatch import SponsorPolicy
 
-    box = channel(SponsorPolicy(model="provider/model", credential=os.urandom(32).hex(),
+    box = channel(SponsorPolicy(model="provider/model", provider_slug="provider", credential=os.urandom(32).hex(),
         provider_context_tokens=2, tariff=InferenceTariff(2,1,1,1,0)))
     assert await submit(box, b"m", "one")
     llm = LLMService(agent_data_dir=tmp_path)
@@ -611,3 +611,21 @@ async def test_missing_policy_refuses_before_claim_or_overhead(channel):
             await work.claim(Expense.MODEL)
         assert not await work.conn.fetchval("SELECT count(*) FROM kestrel_sponsor_expenses WHERE claimed_at IS NOT NULL")
         await work.discard()
+
+
+@pytest.mark.parametrize("finish", ["generated", "discard"])
+async def test_sponsor_finalization_drains_borrowed_channel_connection(channel, finish):
+    import asyncio
+
+    box = channel()
+    assert await submit(box, b"d", "one")
+    async with box.next() as work:
+        await work.claim(Expense.MODEL)
+        async with work.dispatch_connection() as conn:
+            task = asyncio.create_task(work.generated("Oi") if finish == "generated" else work.discard())
+            await conn.execute("SELECT 1")
+            assert not task.done()
+        await task
+        with pytest.raises(TurnRefused, match="finished"):
+            async with work.dispatch_connection():
+                pytest.fail("worker must have stopped lending the connection")
