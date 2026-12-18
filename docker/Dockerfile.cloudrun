@@ -17,6 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     gcc \
     python3-dev \
+    tini \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy uv from official image (faster than pip install uv)
@@ -72,6 +73,10 @@ EXPOSE 8080
 # Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
     CMD curl -f http://localhost:${PORT}/health || exit 1
+
+# tini runs as PID 1 so orphaned descendants of subprocesses are reaped
+# and signals reach uvicorn; without an init they stay zombies (#4514).
+ENTRYPOINT ["/usr/bin/tini", "--"]
 
 # Restore durable identity or bootstrap an explicit disposable demo, then serve
 CMD ["/app/docker/cloudrun_entrypoint.sh"]
