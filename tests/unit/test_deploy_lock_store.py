@@ -10,6 +10,10 @@ from datetime import timedelta
 from typing import Any, Optional
 
 import pytest
+
+pytest.importorskip("azure.storage.blob", reason="azure-storage-blob not installed (cloud extras)")
+pytest.importorskip("google.cloud.storage", reason="google-cloud-storage not installed (cloud extras)")
+
 from azure.core.exceptions import AzureError, ResourceNotFoundError, ServiceRequestError
 from google.api_core.exceptions import Forbidden, GoogleAPIError, NotFound
 from google.auth.exceptions import GoogleAuthError
