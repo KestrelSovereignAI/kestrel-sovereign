@@ -4,7 +4,7 @@ import sys
 import pytest
 from kestrel_sdk.llm import LLMProtocolError
 
-from kestrel_sovereign.llm.adapter import LLMResponse, ToolCallStarted
+from kestrel_sovereign.llm.adapter import LLMResponse, ThinkingDelta, ToolCallStarted
 from kestrel_sovereign.llm.claude_cli_adapter import (
     _HISTORY_GUIDANCE,
     _TOOL_SELECTION_CORRECTION,
@@ -114,6 +114,7 @@ _WIRE_REPLAY = r"""
 import json
 from pathlib import Path
 import sys
+import time
 
 if "--version" in sys.argv:
     print("2.1.352 (Claude Code)")
@@ -132,11 +133,12 @@ for line in sys.stdin:
         })
     elif incoming["type"] == "user":
         repair = any("Your last response selected an unavailable tool" in arg for arg in sys.argv)
+        tools = [arg for arg in sys.argv if arg.startswith("--allowedTools=")]
         with Path(__file__).with_suffix(".attempts").open("a") as attempts:
             attempts.write(json.dumps({
                 "repair": repair,
                 "content": incoming["message"]["content"],
-                "tools": [arg for arg in sys.argv if arg.startswith("--allowedTools=")],
+                "tools": tools,
                 "model": [arg for arg in sys.argv if arg.startswith("--model=")],
                 "system": next(arg.removeprefix("--system-prompt=") for arg in sys.argv
                                if arg.startswith("--system-prompt=")),
@@ -144,12 +146,24 @@ for line in sys.stdin:
         approved = {"type": "tool_use", "id": "repair-id" if repair else "discarded-id",
                     "name": "mcp__kestrel__mcp_list_servers", "input": {}}
         unapproved = {"type": "tool_use", "id": "unavailable-id", "name": "Bash", "input": {}}
-        text = "Replacement" if repair else "Speculative"
-        emit(type="stream_event", uuid="stream-id", session_id="fixture", event={
-            "type": "content_block_delta", "delta": {"type": "text_delta", "text": text},
-        })
+        if tools:
+            text = "Replacement" if repair else "Speculative"
+            emit(type="stream_event", uuid="stream-id", session_id="fixture", event={
+                "type": "content_block_delta", "delta": {"type": "text_delta", "text": text},
+            })
+        if not repair and Path(__file__).with_suffix(".progress").exists():
+            emit(type="stream_event", uuid="thinking-id", session_id="fixture", event={
+                "type": "content_block_delta",
+                "delta": {"type": "thinking_delta", "thinking": "Picking an allowed tool"},
+            })
+            deadline = time.monotonic() + 5
+            acknowledgement = Path(__file__).with_suffix(".progress-ack")
+            while not acknowledgement.exists():
+                if time.monotonic() >= deadline:
+                    sys.exit("Thinking event did not arrive while the attempt was in progress")
+                time.sleep(0.01)
         strict_boundary = Path(__file__).with_suffix(".bad-stop").exists()
-        blocks = [approved]
+        blocks = [approved] if tools else []
         if not strict_boundary and (not repair or Path(__file__).with_suffix(".reject").exists()):
             blocks.append(unapproved)
         emit(type="assistant", message={"model": "claude-opus-5-5", "content": blocks})
@@ -160,16 +174,16 @@ for line in sys.stdin:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("second_rejected,bad_stop", [(False, False), (True, False), (False, True)])
-async def test_cli_recovers_one_unadvertised_selection(tmp_path, second_rejected, bad_stop):
+@pytest.mark.parametrize("case", ["recover", "reject", "bad-stop", "no-tools"])
+async def test_cli_recovers_one_unadvertised_selection(tmp_path, case):
     pytest.importorskip("claude_agent_sdk")
     cli = tmp_path / "claude-fixture"
     cli.write_text(f"#!{sys.executable}\n" + _WIRE_REPLAY)
     cli.chmod(0o700)
-    if second_rejected:
-        cli.with_suffix(".reject").touch()
-    if bad_stop:
-        cli.with_suffix(".bad-stop").touch()
+    if case in ("reject", "bad-stop"):
+        cli.with_suffix(f".{case}").touch()
+    if case == "recover":
+        cli.with_suffix(".progress").touch()
 
     adapter = ClaudeCliAdapter()
     events = []
@@ -185,11 +199,17 @@ async def test_cli_recovers_one_unadvertised_selection(tmp_path, second_rejected
                 }]},
                 {"role": "tool", "tool_call_id": "previous-id", "content": "Previous tool receipt"},
             ],
-            tools=[{"type": "function", "function": {"name": "mcp_list_servers"}}],
+            tools=(
+                None if case == "no-tools"
+                else [{"type": "function", "function": {"name": "mcp_list_servers"}}]
+            ),
         )):
-            events.append(event)
+            if isinstance(event, ThinkingDelta):
+                cli.with_suffix(".progress-ack").touch()
+            else:
+                events.append(event)
 
-    if second_rejected or bad_stop:
+    if case != "recover":
         with pytest.raises(GenerationProtocolError, match="invalid generation protocol"):
             await collect()
         assert events == []
@@ -204,15 +224,16 @@ async def test_cli_recovers_one_unadvertised_selection(tmp_path, second_rejected
         assert (call.id, call.name) == ("repair-id", "mcp_list_servers")
 
     attempts = [json.loads(line) for line in cli.with_suffix(".attempts").read_text().splitlines()]
-    assert [attempt.pop("repair") for attempt in attempts] == (
-        [False] if bad_stop else [False, True]
-    )
+    expected = [False, True] if case in ("recover", "reject") else [False]
+    assert [attempt.pop("repair") for attempt in attempts] == expected
     prompts = [attempt.pop("system") for attempt in attempts]
     assert prompts[0] == f"Use the agent's original instructions.\n\n{_HISTORY_GUIDANCE}"
-    if not bad_stop:
+    if expected[-1]:
         assert prompts[1] == f"{prompts[0]}\n\n{_TOOL_SELECTION_CORRECTION}"
     original = attempts[0]
-    assert original["tools"] == ["--allowedTools=mcp__kestrel__mcp_list_servers"]
+    assert original["tools"] == (
+        [] if case == "no-tools" else ["--allowedTools=mcp__kestrel__mcp_list_servers"]
+    )
     assert original["model"] == ["--model=claude-opus-5-5"]
     transcript = json.dumps(original["content"])
     assert "previous-id" in transcript and "Previous tool receipt" in transcript
