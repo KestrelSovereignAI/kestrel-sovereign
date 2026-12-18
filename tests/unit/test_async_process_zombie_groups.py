@@ -68,17 +68,18 @@ def _unreaped(pid: int) -> bool:
     return True
 
 
-def test_group_left_with_only_an_exited_child_is_dead_and_reaped(spawned):
+def test_group_left_with_only_exited_children_is_dead_and_reaped(spawned):
     leader = spawned(["sleep", "30"], 0)
-    member = spawned(["true"], leader)
-    _wait_until_exited(member)
+    members = [spawned(["true"], leader) for _ in range(2)]
+    for member in members:
+        _wait_until_exited(member)
     os.kill(leader, signal.SIGKILL)
     os.waitpid(leader, 0)  # what asyncio does for the root
 
     proc = SimpleNamespace(pid=leader, returncode=-signal.SIGKILL)
 
     assert _async_process._process_tree_alive(proc) is False
-    assert not _unreaped(member)
+    assert not any(_unreaped(member) for member in members)
 
 
 def test_unreaped_root_is_left_for_asyncio(spawned):
