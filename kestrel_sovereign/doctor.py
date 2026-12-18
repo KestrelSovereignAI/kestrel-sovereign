@@ -2767,8 +2767,9 @@ def _check_constitution_drift(
     Safe-Mode at its next audit. So is a source a descriptor selected that is
     missing, unreadable or empty (#3451): a selected source never falls back
     to the package, so the runtime audit fails on it exactly as on a bad
-    signature. Only the unpinned packaged default, which no descriptor chose,
-    is reported as a skipped check when it cannot be read.
+    signature. The unpinned packaged default, which no descriptor chose, has
+    no fallback either: the audit fails closed on it, so an unreadable package
+    is a failure too, reported once for the fleet (#4519).
 
     ``deployed_content`` judges the agents against the governing sources a
     deploy is about to install instead of the files on disk (#3517, #3522).
@@ -2977,7 +2978,7 @@ def _readable_governing_source(
     file on disk (#3517, #3522).
 
     An unreadable packaged default is the same fact for every agent it
-    governs, so its warning is reported once.
+    governs, so its failure is reported once (#4519).
     """
     from kestrel_sovereign.constitution.resolver import (
         resolve_governing_constitution_bytes,
@@ -3001,12 +3002,9 @@ def _readable_governing_source(
         if not _fail_unusable_governing_source(
             reading.name, governing_source, exc, report
         ):
-            message = (
-                f"Constitution drift check skipped — cannot read canonical "
-                f"{governing_source.path}: {exc}"
-            )
-            if message not in report.warn:
-                report.warn.append(message)
+            message = _unusable_package_failure(governing_source, exc)
+            if message not in report.fail:
+                report.fail.append(message)
         return None, str(exc)
     return governing_source, None
 
@@ -3020,7 +3018,10 @@ def _fail_unusable_governing_source(
     """Fail readiness when the runtime audit would fail on this source.
 
     Returns False, reporting nothing, only for the unpinned packaged default
-    that no descriptor selected, which the caller reports as a skipped check.
+    that no descriptor selected. When it cannot be read, that source fails the
+    audit too, and the caller reports it once for the whole fleet
+    (:func:`_unusable_package_failure`).
+
     Anything a descriptor configured fails closed at the audit and so fails
     here: a descriptor or trust root that cannot be resolved or verified, and
     a source it selected that is missing, unreadable, empty or ambiguous
@@ -3057,6 +3058,24 @@ def _fail_unusable_governing_source(
         )
         return True
     return False
+
+
+def _unusable_package_failure(governing_source, exc: Exception) -> str:
+    """The failure line for an unpinned packaged constitution that cannot be read.
+
+    It used to be a warning ("Constitution drift check skipped"), and warnings
+    leave ``ready`` true. The runtime audit has no such fallback: it resolves
+    the same file through the same resolver and, when it cannot, puts the
+    agent in Safe Mode (``INTEGRITY FAILURE: Cannot resolve authoritative
+    governing constitution``). #3451 made the descriptor-selected sources fail;
+    this is the packaged default they left behind (#4519).
+    """
+    return (
+        f"Packaged governing constitution {governing_source.path} cannot be "
+        f"read ({exc}). No source descriptor selects another source, so every "
+        f"agent it governs will fail its integrity audit and enter Safe Mode. "
+        f"Reinstall kestrel-sovereign to restore it."
+    )
 
 
 # Mirror kestrel_sovereign.setup.overlay_anchor — importing that module here

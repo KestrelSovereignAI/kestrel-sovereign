@@ -259,8 +259,8 @@ def _deploy_reader(deployed_content: DeployedContent) -> DeployedContent:
     """``deployed_content``, asked once per path, failing as the gate fails.
 
     The drift check reads an ``OSError`` or ``ValueError`` as a property of
-    the governing source, and an unreadable unpinned package as a skipped
-    check. A failure to produce what the deploy leaves is neither: nothing
+    the governing source: an audit failure of every agent that source
+    governs. A failure to produce what the deploy leaves is not one: nothing
     has been learned about any agent, so it must refuse.
     """
 
