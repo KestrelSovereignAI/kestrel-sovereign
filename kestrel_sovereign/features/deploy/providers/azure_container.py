@@ -1689,11 +1689,14 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         **The caller pins every secret; nothing is resolved here.**
         ``secret_refs`` maps each env var to its pinned ref and must cover
         ``profile.secrets``. ``secret_file_refs`` maps each absolute file
-        path to its pinned ref and must cover ``profile.secret_files``. A
-        release resolves both through this backend's ``SecretStore``
+        path to its pinned ref and must cover ``profile.secret_files``. As
+        with ``secret_refs``, an entry the profile does not declare is sent
+        too, so the caller passes exactly what it records. The release that
+        calls this must resolve both through this backend's ``SecretStore``
         (``DeployManagerCore._resolve_secret_refs`` and
-        ``_resolve_secret_file_refs``) and records both, so the versions it
-        records are the versions the revision reads. Each pinned version is
+        ``_resolve_secret_file_refs``) and record both, so the versions it
+        records are the versions the revision reads; no caller in core does
+        yet (the release strategies are later #4412 layers). Each pinned version is
         read through an app secret named for it (``<env var>-<version>`` or
         ``<secret name>-<version>``) that references exactly that Key Vault
         version as the profile's identity. Each file's directory is one

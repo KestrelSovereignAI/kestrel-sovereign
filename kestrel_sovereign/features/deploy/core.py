@@ -548,10 +548,11 @@ class DeployManagerCore:
 
         Each entry is resolved like a ``[secrets]`` entry: ``<name>`` pins
         the store's current version now, ``<name>:<version>`` names one.
-        A release passes the result to ``create_revision`` as
-        ``secret_file_refs`` and records it beside the ``[secrets]`` refs,
+        The release that calls ``create_revision`` must pass the result as
+        ``secret_file_refs`` and record it beside the ``[secrets]`` refs,
         so the versions it records are the versions it mounts. The backend
-        resolves nothing itself (#4412 L3b).
+        resolves nothing itself (#4412 L3b). Nothing calls this yet: the
+        release strategies that do are later #4412 layers.
         """
         return self._pin_profile_secrets(
             provider, profile_name, profile, "secret_files", profile.secret_files

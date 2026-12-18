@@ -267,6 +267,12 @@ async def test_a_path_that_is_not_absolute_and_normalised_is_refused_by_name(fri
     assert frinz.fake.calls == []
 
 
+async def test_a_path_that_is_not_a_string_is_refused_before_azure(frinz):
+    with pytest.raises(TypeError, match="secret ref key must be a str, not int"):
+        await _create(frinz, {ROOT_PATH: ROOT_REF, 7: ROOT_REF})
+    assert frinz.fake.calls == []
+
+
 async def test_directories_inside_each_other_are_refused(frinz):
     files = {f"{ROOT_DIRECTORY}/root.json": ROOT_REF, f"{ROOT_DIRECTORY}/keys/key.pem": ROOT_REF}
     frinz.profile = dataclasses.replace(frinz.profile, secret_files=dict.fromkeys(files, ROOT_SECRET))

@@ -134,7 +134,9 @@ registry password or admin key is read from the environment.
 Secrets reach the app as Key Vault references, never as values. Each
 `[secrets]` entry becomes an app secret whose `keyVaultUrl` is the pinned
 version's URI, read by `managed_identity`. A bare name pins the newest
-enabled version. Resolving it lists version metadata only, and needs
+version, and is refused if that version is disabled, expired or not yet
+active; it never falls back to an older one. Resolving it lists version
+metadata only, and needs
 permission to read secret metadata in the vault (for example, Key Vault
 Reader). The managed identity needs AcrPull on the registry and Key Vault
 Secrets User on the vault. Kestrel does not yet check that the identity can
@@ -197,8 +199,8 @@ runs the recorded digest.
 
 **Secret files.** `secret_files` maps an absolute file path to a secret in
 the profile's Key Vault, written like a `[secrets]` entry: `<name>` pins
-the newest enabled version when the release is made, and
-`<name>:<version id>` pins that one. `create_revision` mounts each file
+the newest version when the release is made (refused if that version is
+not enabled), and `<name>:<version id>` pins that one. `create_revision` mounts each file
 read-only at its path:
 
 - The file's version becomes an app secret named for it
@@ -219,13 +221,16 @@ read-only at its path:
 - `secret_file_adoptions` adopts a manual Cloud Run volume, so an Azure
   profile that sets it is refused by name.
 
-The backend resolves nothing. The release pins each `[secret_files]`
-entry through the profile's store, as it pins `[secrets]`
-(`DeployManagerCore._resolve_secret_file_refs`), and passes the result to
-`create_revision` as `secret_file_refs` (path -> `VersionedSecretRef`),
-beside `secret_refs` (env var -> `VersionedSecretRef`). It records both,
-so the versions it records are the versions the revision reads. A
-declared file with no pinned ref is refused before Azure is called. A
+The backend resolves nothing. The release that calls `create_revision`
+must pin each `[secret_files]` entry through the profile's store, as it
+pins `[secrets]` (`DeployManagerCore._resolve_secret_file_refs`), pass the
+result as `secret_file_refs` (path -> `VersionedSecretRef`) beside
+`secret_refs` (env var -> `VersionedSecretRef`), and record both, so the
+versions it records are the versions the revision reads. No release in
+core calls `create_revision` yet; the release strategies are later #4412
+layers. A declared file with no pinned ref is refused before Azure is
+called. As with `secret_refs`, an entry the profile does not declare is
+mounted too, so a caller passes exactly what it records. A
 `${VAR}` in a `[secret_files]` entry is refused, as in `[secrets]`: an
 entry names a secret, never a value.
 
@@ -236,7 +241,7 @@ and `readiness`, and each one declares an HTTP GET probe:
 | Key | Meaning |
 |---|---|
 | `path` | Required. The request path, starting with `/`. |
-| `port` | The container port. It defaults to the profile's `port`. |
+| `port` | The container port. It defaults to the profile's `port`. The release does not compare that with the app's ingress target port, so set `port` when they differ. |
 | `initial_delay_seconds`, `period_seconds`, `timeout_seconds`, `failure_threshold` | Whole numbers. Each one left out is not sent. |
 
 **Unset means undeclared.** A kind that is left out declares no probe, so
