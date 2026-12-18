@@ -77,6 +77,13 @@ For hosted sponsor chat, activate a nonrenewing provider limit within the
 fixed hold. This is the pooled ceiling for all external providers, including
 priced tool effects. Charge those to the same claim and reconcile their
 combined total. Do not use a model-only key limit as the pooled amount.
+The provider ceiling is already reserved in the campaign's fixed hold.
+Use `snapshot.provider` for its pending, settled and remaining amounts.
+Each attempt consumes that pool once. Do not add its spend to the enclosing
+balance. Delivery and per-turn overhead use the separate unallocated funds.
+When auditing, `fixed_micros` covers setup and incremental hosting. Include
+the provider charges only in the operation breakdown.
+
 Pass the same `SponsorPolicy` on every `PrivateInbox` replica. Sponsor
 dispatch requires PostgreSQL READ COMMITTED so each attempt sees all prior
 debits after locking the campaign. The HTTP transport checks the selected
@@ -90,7 +97,7 @@ include regional or service variants. Require the external provider limit
 to cover all eligible variants and any tariff changes between checks.
 Check the public endpoint catalog on every attempt. Additional cache writes,
 excess cache-read rates and unpriced surcharges stop dispatch before a debit.
-Core commits each debit in its own transaction. The final transport check
+After native admission, Core revalidates consent and commits each debit in its own transaction. The final transport check
 honors the earliest deadline returned by `authorize_dispatch`, even when
 the last native admission check takes extra time. Expiry after debit
 keeps the amount reserved until reconciliation.

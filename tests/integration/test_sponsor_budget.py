@@ -310,7 +310,7 @@ async def test_attempts_partition_one_claim_across_workers_retries_and_restart(l
     assert await attempt(1)
     assert not await attempt(1)
     async with pool.acquire() as conn, conn.transaction():
-        assert (await budget.snapshot(conn)).held == window.fixed_hold_micros + 151
+        assert (await budget.snapshot(conn)).held == window.fixed_hold_micros + 50
         await budget.reconcile(conn, op, Expense.MODEL, 12)
     assert not await attempt(0)
     async with pool.acquire() as conn, conn.transaction():
@@ -412,6 +412,7 @@ async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger)
     with sponsored_dispatch(authority, policy):
         from kestrel_sovereign.kestrel_agent import KestrelAgent
 
+        assert await KestrelAgent.check_solvency(None) == policy.model
         with pytest.raises(DispatchDenied, match="Complete companion setup"):
             await KestrelAgent._handle_bootstrap(None, "start")
         task = asyncio.create_task(later())
@@ -432,10 +433,12 @@ async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger)
         await current_dispatch().authorize(1)
 
 
-@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("stream", "withdraw"), [(False, False), (True, False), (True, True)]
+)
 @pytest.mark.parametrize("ledger", [1_000_000], indirect=True)
 async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
-    ledger, stream, monkeypatch
+    ledger, stream, withdraw, monkeypatch, tmp_path
 ):
     import json
     import secrets
@@ -500,6 +503,13 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
         async with adapter._client_lifetime(owner) as original:
             assert original is owner
         with sponsored_dispatch(grant, policy):
+            service = LLMService(agent_data_dir=tmp_path)
+            try:
+                with pytest.raises(DispatchDenied, match="Unapproved sponsor model"):
+                    await service.get_response_with_model("unapproved:latest", "", "Oi")
+            finally:
+                await service.close()
+
             # Real provider leaf closes the coroutine without touching the
             # owner's client, even on the explicit-model path.
             attempt = owner.chat.completions.create(model=policy.model, messages=[])
@@ -647,12 +657,33 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
                 ):
                     with pytest.raises(DispatchDenied):
                         await check(**invalid)
-                if stream:
+                if withdraw:
                     from kestrel_sovereign.execution_custody import (
                         bind_native_execution_admission,
                     )
 
-                    passed_debit = False
+                    async def stop_sponsor():
+                        async with pool.acquire() as conn, conn.transaction():
+                            await budget.pause(conn)
+
+                    with (
+                        bind_native_execution_admission(stop_sponsor),
+                        pytest.raises(DispatchDenied),
+                    ):
+                        await check()
+                    assert (
+                        await pool.fetchval(
+                            "SELECT dispatched FROM kestrel_sponsor_expenses WHERE operation=$1",
+                            grant.operation,
+                        )
+                        == 0
+                    )
+                elif stream:
+                    from kestrel_sovereign.execution_custody import (
+                        bind_native_execution_admission,
+                    )
+
+                    entered_admission = False
                     until = datetime.now(UTC) + timedelta(seconds=1)
                     await pool.execute(
                         "UPDATE kestrel_sponsor_expenses SET dispatch_until=$1 WHERE operation=$2",
@@ -661,8 +692,8 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
                     )
 
                     async def hold_until_expired():
-                        nonlocal passed_debit
-                        passed_debit = True
+                        nonlocal entered_admission
+                        entered_admission = True
                         while (
                             remaining := (until - datetime.now(UTC)).total_seconds()
                         ) > 0:
@@ -670,10 +701,17 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
 
                     with (
                         bind_native_execution_admission(hold_until_expired),
-                        pytest.raises(DispatchDenied, match="expired"),
+                        pytest.raises(DispatchDenied, match="unavailable"),
                     ):
                         await check()
-                    assert passed_debit
+                    assert entered_admission
+                    assert (
+                        await pool.fetchval(
+                            "SELECT dispatched FROM kestrel_sponsor_expenses WHERE operation=$1",
+                            grant.operation,
+                        )
+                        == 0
+                    )
                 else:
                     await check()
                 with pytest.raises(DispatchDenied):
@@ -826,7 +864,7 @@ async def test_legacy_claim_cannot_acquire_paid_authority(ledger):
         )
 
 
-@pytest.mark.parametrize("ledger", [90], indirect=True)
+@pytest.mark.parametrize("ledger", [100], indirect=True)
 async def test_statement_cannot_exceed_authorized_attempts(ledger):
     pool, budget, window = ledger
     async with pool.acquire() as conn, conn.transaction():
@@ -842,4 +880,50 @@ async def test_statement_cannot_exceed_authorized_attempts(ledger):
         assert not await budget.audit_statement(
             conn, fixed_micros=0, charges={(b"op", Expense.MODEL): 51}
         )
+        assert (await budget.snapshot(conn)).paused
+
+
+async def test_provider_hold_is_counted_once_through_settlement_and_restart(ledger):
+    pool, _, original = ledger
+    window = replace(original, limit_micros=100, fixed_hold_micros=100)
+    budget = SponsorBudget("prepaid")
+    op, owner = b"one", b"owner"
+    async with pool.acquire() as conn, conn.transaction():
+        await budget.activate(conn, window, provider_limit=100)
+        assert not await budget.reserve(
+            conn, window, b"too much", owner, CostCeiling(101, 0, 0)
+        )
+        assert not await budget.reserve(
+            conn, window, b"delivery", owner, CostCeiling(0, 1, 0)
+        )
+        assert await budget.reserve(conn, window, op, owner, CostCeiling(100, 0, 0))
+        assert await budget.claim(
+            conn, window, op, owner, Expense.MODEL, 100, expires_at=window.ends_at
+        )
+        assert await budget.authorize_dispatch(
+            conn, window, op, owner, 100, expires_at=window.ends_at
+        )
+        pending = await budget.snapshot(conn)
+        assert (
+            pending.held == 100 and pending.remaining == pending.provider.remaining == 0
+        )
+        assert pending.provider.held == 100 and pending.provider.committed == 0
+        assert await budget.reconcile(conn, op, Expense.MODEL, 80)
+    async with pool.acquire() as conn, conn.transaction():
+        view = await SponsorBudget("prepaid").activate(conn, window, provider_limit=100)
+        assert (view.remaining, view.held, view.committed) == (0, 100, 0)
+        assert (
+            view.provider.remaining,
+            view.provider.held,
+            view.provider.committed,
+        ) == (20, 0, 80)
+        assert not await budget.reserve(
+            conn, window, b"over", owner, CostCeiling(21, 0, 0)
+        )
+        assert await budget.reserve(conn, window, b"last", owner, CostCeiling(20, 0, 0))
+        await budget.cancel_operation(conn, b"last")
+        assert await budget.snapshot(conn) == view
+        charges = {(op, Expense.MODEL): 80}
+        assert await budget.audit_statement(conn, fixed_micros=0, charges=charges)
+        assert not await budget.audit_statement(conn, fixed_micros=1, charges=charges)
         assert (await budget.snapshot(conn)).paused

@@ -4,6 +4,7 @@ All mutations require the caller's transaction. Commit the claim before the
 external effect. An ambiguous outcome remains claimed, including after restart.
 """
 
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 import asyncpg
@@ -18,6 +19,13 @@ from kestrel_sdk.spending import (
 
 class BudgetConflict(ValueError):
     """The budget, reservation or evidence does not match its original authority."""
+
+
+@dataclass(frozen=True, slots=True)
+class SponsorSnapshot(BudgetSnapshot):
+    """Provider commitments are a breakdown of the fixed hold, never additive."""
+
+    provider: BudgetSnapshot | None
 
 
 class SponsorBudget:
@@ -101,9 +109,8 @@ class SponsorBudget:
              ) AND NOT attisdropped
         """):
             await self.install(conn)
-        if (
-            provider_limit is not None
-            and validate_micros(provider_limit) > window.fixed_hold_micros
+        if provider_limit is not None and not (
+            0 < validate_micros(provider_limit) <= window.fixed_hold_micros
         ):
             raise BudgetConflict("Provider liability exceeds the fixed hold")
         await conn.execute(
@@ -135,11 +142,23 @@ class SponsorBudget:
             self.campaign,
         )
 
-    async def snapshot(self, conn: asyncpg.Connection) -> BudgetSnapshot:
+    async def snapshot(self, conn: asyncpg.Connection) -> SponsorSnapshot:
         row = await conn.fetchrow(
-            """SELECT sponsor,starts_at,ends_at,limit_micros,fixed_hold_micros,committed,held,paused
-                 FROM kestrel_sponsor_budgets WHERE campaign=$1""",
+            """SELECT sponsor,starts_at,ends_at,limit_micros,fixed_hold_micros,committed,held,paused,
+                      (to_jsonb(b)->>'provider_limit')::bigint AS provider_limit,
+                      usage.settled,usage.pending
+                 FROM kestrel_sponsor_budgets b
+                 LEFT JOIN LATERAL (
+                    SELECT COALESCE(SUM(actual),0)::bigint AS settled,
+                           COALESCE(SUM((to_jsonb(e)->>'dispatched')::bigint)
+                                    FILTER (WHERE actual IS NULL),0)::bigint AS pending
+                      FROM kestrel_sponsor_expenses e
+                     WHERE e.campaign=b.campaign AND component=$2
+                       AND to_jsonb(b)->>'provider_limit' IS NOT NULL
+                 ) usage ON TRUE
+                WHERE b.campaign=$1""",
             self.campaign,
+            Expense.MODEL.value,
         )
         if row is None:
             raise BudgetConflict("No spending window has been authorized")
@@ -150,7 +169,19 @@ class SponsorBudget:
             row["limit_micros"],
             row["fixed_hold_micros"],
         )
-        return BudgetSnapshot(window, row["committed"], row["held"], row["paused"])
+        provider = None
+        if row["provider_limit"] is not None:
+            provider = BudgetSnapshot(
+                replace(
+                    window, limit_micros=row["provider_limit"], fixed_hold_micros=0
+                ),
+                row["settled"],
+                row["pending"],
+                row["paused"],
+            )
+        return SponsorSnapshot(
+            window, row["committed"], row["held"], row["paused"], provider
+        )
 
     async def pause(self, conn: asyncpg.Connection) -> None:
         self._transaction(conn)
@@ -188,14 +219,17 @@ class SponsorBudget:
                 UPDATE kestrel_sponsor_expenses SET actual=0
                  WHERE campaign=$1 AND claimed_at IS NULL AND actual IS NULL
                    AND ($2::bytea IS NULL OR binding=$2) AND ($3::bytea IS NULL OR operation=$3)
-                RETURNING ceiling
+                RETURNING ceiling,component
             )
-            UPDATE kestrel_sponsor_budgets SET held=held-(SELECT COALESCE(sum(ceiling),0) FROM unused)
-             WHERE campaign=$1
+            UPDATE kestrel_sponsor_budgets b SET held=held-(
+                SELECT COALESCE(sum(ceiling),0) FROM unused
+                 WHERE component<>$4 OR to_jsonb(b)->>'provider_limit' IS NULL
+            ) WHERE campaign=$1
             """,
             self.campaign,
             binding,
             operation,
+            Expense.MODEL.value,
         )
 
     async def lock(self, conn: asyncpg.Connection) -> None:
@@ -229,16 +263,22 @@ class SponsorBudget:
             operation,
         ):
             return False
-        if not view.permits(
-            await conn.fetchval("SELECT clock_timestamp()"), quote.total
-        ):
+        now = await conn.fetchval("SELECT clock_timestamp()")
+        # The complete provider pool is already held. Each operation gets a
+        # ceiling inside it. Only the serialized dispatch consumes that pool.
+        amount = quote.total
+        if view.provider is not None:
+            if not view.provider.permits(now, quote.model):
+                return False
+            amount -= quote.model
+        if not view.permits(now, amount):
             return False
         await conn.execute(
             """
             UPDATE kestrel_sponsor_budgets SET held=held+$2 WHERE campaign=$1
         """,
             self.campaign,
-            quote.total,
+            amount,
         )
         await conn.executemany(
             """
@@ -359,21 +399,12 @@ class SponsorBudget:
             raise BudgetConflict("Sponsor dispatch requires READ COMMITTED")
         await self.lock(conn)
         view = await self.snapshot(conn)
-        if view.window != window or view.paused or not await self.provider_limit(conn):
-            return False
-        # The campaign lock serializes this sum with claims, settlement and pause.
-        # A confirmed actual can release the difference. Unknown calls retain
-        # their full attempted amount across all participants and restarts.
-        if not await conn.fetchval(
-            """
-            SELECT provider_limit IS NOT NULL AND provider_limit > 0 AND provider_limit >= $3::bigint + (
-                SELECT COALESCE(SUM(COALESCE(actual, dispatched)),0)
-                  FROM kestrel_sponsor_expenses WHERE campaign=$1 AND component=$2
-            ) FROM kestrel_sponsor_budgets WHERE campaign=$1
-            """,
-            self.campaign,
-            Expense.MODEL.value,
-            amount,
+        if (
+            view.window != window
+            or view.provider is None
+            or not view.provider.permits(
+                await conn.fetchval("SELECT clock_timestamp()"), amount
+            )
         ):
             return False
         return bool(
@@ -461,6 +492,10 @@ class SponsorBudget:
             item.value,
             actual,
         )
+        if provider_limit is not None:
+            # Above, the provider breakdown moved from pending to settled.
+            # Its enclosing fixed hold remains reserved for the whole window.
+            return True
         await conn.execute(
             """
             UPDATE kestrel_sponsor_budgets SET held=held-$2,committed=committed+$3 WHERE campaign=$1
@@ -526,12 +561,13 @@ class SponsorBudget:
         committed = 0
         for row in rows:
             settled = row["actual"]
-            if settled is None:
-                held += row["ceiling"]
-            else:
-                committed += settled
+            item = Expense(row["component"])
+            if item is not Expense.MODEL or provider_limit is None:
+                if settled is None:
+                    held += row["ceiling"]
+                else:
+                    committed += settled
             if row["claimed_at"] is not None:
-                item = Expense(row["component"])
                 covered[(row["operation"], item)] = (
                     settled,
                     self._authorized_maximum(row, item, provider_limit),
@@ -539,7 +575,7 @@ class SponsorBudget:
         verified = (
             held == view.held
             and committed == view.committed
-            and fixed_micros <= view.window.fixed_hold_micros
+            and fixed_micros <= view.window.fixed_hold_micros - (provider_limit or 0)
             and covered.keys() == charges.keys()
             and (
                 provider_limit is None

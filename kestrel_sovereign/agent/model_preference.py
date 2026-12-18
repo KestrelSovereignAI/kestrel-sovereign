@@ -411,6 +411,11 @@ class ModelPreferenceMixin:
         ETH, MATIC, or other non-FIL assets are correctly classified as solvent.
         FIL balance is checked as a fallback for FIL-only wallets.
         """
+        from ..services.sponsor_dispatch import current_dispatch
+
+        if dispatch := current_dispatch():
+            # The owner wallet has no role in the sponsor's payment decision.
+            return dispatch.policy.model
         wallet = getattr(self, "wallet", None)
         if wallet is None:
             logging.debug("Solvency check skipped: wallet feature is not available.")

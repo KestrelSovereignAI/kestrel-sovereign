@@ -6374,8 +6374,12 @@ No other text or formatting.
         """Get a response using a specific model."""
         self._check_policy()
         invocation_context = self._resolve_invocation_context(invocation_context)
-        from ..services.sponsor_dispatch import sponsor_routes
+        from ..services.sponsor_dispatch import DispatchDenied, current_dispatch, sponsor_routes
 
+        if dispatch := current_dispatch():
+            if model_id != dispatch.policy.model:
+                raise DispatchDenied("Unapproved sponsor model")
+            auto_pull = False
         provider_for_model = None
         permitted = sponsor_routes(self._without_denied(self.providers))
 

@@ -240,7 +240,7 @@ class SponsorTransport:
             require_native_execution_admission,
         )
 
-        deadline = await self.dispatch.authorize(tariff.ceiling(output_tokens=output))
-        # Native admission may itself block past the committed claim's expiry.
+        # Native checks can wait while consent is withdrawn. Revalidate the
+        # binding under lock and commit the debit as the final awaited step.
         await require_native_execution_admission()
-        self.dispatch.require_live(deadline)
+        await self.dispatch.authorize(tariff.ceiling(output_tokens=output))
