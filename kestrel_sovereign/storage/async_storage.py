@@ -15,7 +15,9 @@ import logging
 import tarfile
 import tempfile
 import shutil
+import zlib
 import hashlib
+from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, UTC
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Union
@@ -84,6 +86,14 @@ _DELETE_ID_BATCH = 500
 # (space separator). ISO-8601 (``T`` separator, optional offset/microseconds) is
 # handled by ``datetime.fromisoformat`` directly.
 _SQLITE_TS_FORMATS = ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S")
+
+
+class BackupRestoreError(ValueError):
+    """A backup blob this storage cannot restore. Nothing was written (#4524).
+
+    A ``ValueError`` so callers that already treat bad input as a failure keep
+    doing so; the sovereignty import reports it as a failed import.
+    """
 
 
 def _parse_utc_datetime(value) -> Optional[datetime]:
@@ -2989,228 +2999,316 @@ class AsyncStorage:
         """
         Restores from a backup blob created by create_backup_blob.
         Extracts the database and conversation history.
-        
+
+        The restore is all or nothing, and repeatable (#4524):
+
+        * A blob that is not a tar archive, or holds no ``kestrel.db``, or
+          whose ``kestrel.db`` SQLite cannot read, raises
+          :class:`BackupRestoreError`. It used to log a warning and return
+          ``messages_restored: 0``, which the import tool reported as success.
+        * Every row is written in one transaction, so an error part-way leaves
+          no restored row behind.
+        * A backup row already in this agent's history (same role, content
+          and ``created_at``) is not written again, so restoring the same blob
+          twice leaves the same rows as restoring it once. Rows repeated
+          inside one backup are kept, as many times as the backup holds them.
+
+        The tar is read and its database extracted off the event loop.
+
         Args:
             backup_blob: The gzipped tar archive bytes
-            
+
         Returns:
-            Dict with restoration statistics
+            Dict with restoration statistics. ``messages_restored`` counts rows
+            written; ``messages_already_present`` counts rows skipped because
+            this agent's history already held them.
+
+        Raises:
+            BackupRestoreError: the blob cannot be restored; nothing was written.
         """
         if not self._initialized:
             await self.initialize()
-            
-        stats = {"messages_restored": 0}
-        
+
+        stats: Dict[str, Any] = {"messages_restored": 0, "messages_already_present": 0}
+        temp_dir = tempfile.mkdtemp(prefix="kestrel-restore-")
         try:
-            # Try to open as gzipped tar first
-            buffer = io.BytesIO(backup_blob)
-            with tarfile.open(fileobj=buffer, mode='r:gz') as tar:
-                await self._restore_from_tar(tar, stats)
-        except tarfile.ReadError as e:
-            logger.warning(f"Backup blob is not a valid gzipped tar file: {e}")
-            # Try uncompressed tar
-            try:
-                buffer = io.BytesIO(backup_blob)
-                with tarfile.open(fileobj=buffer, mode='r') as tar:
-                    await self._restore_from_tar(tar, stats)
-            except tarfile.ReadError:
-                logger.warning("Backup blob is not a tar file at all, skipping restoration")
-        
-        return stats
-    
-    async def _restore_from_tar(self, tar: tarfile.TarFile, stats: Dict[str, Any]) -> None:
-        """Helper to restore from an opened tar archive."""
-        temp_dir = tempfile.mkdtemp()
-        try:
-            tar.extractall(temp_dir, filter='data')
-            
-            backup_db_path = os.path.join(temp_dir, 'kestrel.db')
-            if os.path.exists(backup_db_path):
-                # Use async database to read from backup
-                import aiosqlite
-                async with aiosqlite.connect(backup_db_path) as backup_conn:
-                    info_cursor = await backup_conn.execute(
-                        "PRAGMA table_info(conversation_history)"
-                    )
-                    backup_info = await info_cursor.fetchall()
-                    backup_cols = [
-                        row[1]
-                        for row in backup_info
-                    ]
-                    has_model = "model" in backup_cols
-                    has_provider = "provider" in backup_cols
-                    has_deleted_at = "deleted_at" in backup_cols
-                    # Preserve the original created_at ORDER and select it +
-                    # deleted_at so the restore is FAITHFUL (#F265): rewriting
-                    # created_at to now() destroyed history ordering, and
-                    # dropping deleted_at resurrected trashed (soft-deleted)
-                    # messages. session_id rides inside ``metadata`` and is
-                    # carried verbatim; the indexed column is re-derived from
-                    # it below, so a backup taken before that column existed
-                    # restores with it populated wherever the stored id is
-                    # inside the column's contract, and NULL where it is not
-                    # (#2958).
-                    cursor = await backup_conn.execute(
-                        "SELECT role, content, metadata"
-                        + (", model" if has_model else ", NULL AS model")
-                        + (", provider" if has_provider else ", NULL AS provider")
-                        + ", created_at"
-                        + (", deleted_at" if has_deleted_at else ", NULL AS deleted_at")
-                        + " FROM conversation_history"
-                        # SOURCE order, deterministic and nothing more. The
-                        # chronological ordering is done in Python below,
-                        # because it has to be done by the same parser that
-                        # normalises the value (#3049).
-                        + " ORDER BY id"
-                    )
-                    conversations = await cursor.fetchall()
-
-                    # Ordered chronologically HERE, not in SQL, and by the same
-                    # parser that canonicalises the value a few lines down.
-                    #
-                    # New ids are assigned in this order and
-                    # `get_conversation_history()` sorts by id, so this ordering
-                    # IS the restored transcript's reading order. Ordering by
-                    # the backup's raw TEXT got it wrong — a space (0x20) sorts
-                    # before `T` (0x54), so `'2026-01-02 07:04:05+01:00'`
-                    # compared LESS than `'2026-01-02T03:04:05'` and an
-                    # hour-later row was renumbered first (#3049).
-                    #
-                    # SQLite's own `julianday` is not the answer either, and
-                    # this is the trap `_derived_from` in `conversation_sessions`
-                    # already documents: the two parsers DISAGREE. Measured,
-                    # `parse_stored_timestamp('20260102T050405')` dates it while
-                    # `julianday` returns NULL — so a SQL ordering would file
-                    # that row as undatable and put it first, while the Python
-                    # pass a moment later dates it perfectly well. One rule, one
-                    # parser, or the restore sorts by one answer and stores
-                    # another.
-                    #
-                    # A row nothing can date sorts FIRST, which is the answer
-                    # `canonical_order` gives — undatable means earliest,
-                    # always. Python's sort is stable, so rows sharing an
-                    # instant keep the source id order this SELECT returned:
-                    # `created_at` is often second-granularity, and a tie that
-                    # reordered would swap user/assistant turns (codex P2).
-                    conversations.sort(
-                        key=lambda row: (
-                            (parsed := parse_stored_timestamp(row[5])) is not None,
-                            parsed or _UNDATABLE_SORT_FILLER,
-                        )
-                    )
-
-                    # created_at/deleted_at come out of the SQLite backup as
-                    # TEXT strings. Binding a string to a Postgres TIMESTAMP
-                    # column fails: PostgresBackend._strip_tz only handles
-                    # NORMALIZED on both backends, not just PostgreSQL (#3009).
-                    #
-                    # This restores from a backup's SQLite FILE, so `created_at`
-                    # is whatever text the source database happened to hold —
-                    # an older kestrel's spelling, an import, a hand-edited row.
-                    # Passing it through verbatim (which the SQLite path did,
-                    # because asyncpg was the only reason to convert) is the one
-                    # writer in this codebase that can put a value into
-                    # `conversation_history.created_at` that no reader can date.
-                    # Every other writer takes CURRENT_TIMESTAMP or goes through
-                    # `SovereignAdapter._restored_created_at`, which parses and
-                    # re-spells; this now agrees with it.
-                    #
-                    # The column cannot enforce this itself: SQLite has no
-                    # datetime type, so `TIMESTAMP` is NUMERIC affinity and an
-                    # ISO string is stored as TEXT. The rule has to live at the
-                    # writers until #3009 adds the CHECK.
-                    #
-                    # A value nothing can date is no longer written as-is:
-                    # since #3009 the column carries a CHECK, so "as-is" is not
-                    # an option the database still offers, and a restore that
-                    # raised on one bad row of a hundred thousand would lose
-                    # the whole history to save a field. It takes the stamp of
-                    # its nearest readable neighbour instead — the same rule
-                    # the boot migration applies, from `derived_stamp`, and the
-                    # same one every reader was already applying to such a row
-                    # on the fly. Nothing is invented and nothing is silent:
-                    # the original text is logged, and the count is returned to
-                    # the caller in `stats`. That is where the restore's report
-                    # goes, rather than into `conversation_history_undated` —
-                    # the migration needs that table because it overwrites the
-                    # only copy of the original, and a restore does not: the
-                    # backup it is reading still holds it.
-                    is_pg = self.backend_type == "postgres"
-
-                    def _ts(val):
-                        """Bind a nullable stamp — `deleted_at`, which may be
-                        genuinely absent and carries no canonical guarantee."""
-                        if val is None:
-                            return None
-                        parsed = _parse_utc_datetime(val)
-                        if parsed is None:
-                            return val
-                        naive_utc = parsed.replace(tzinfo=None)
-                        return parsed if is_pg else naive_utc.strftime(
-                            "%Y-%m-%d %H:%M:%S"
-                        )
-
-                    # Computed over the whole ordered list, not row by row, so
-                    # a run of undatable rows at the very START of a history
-                    # can still borrow forward from the first readable row
-                    # after it instead of falling to 1970.
-                    stamps = fill_undatable([row[5] for row in conversations])
-
-                    for (
-                        role, content, metadata_json, model, provider,
-                        created_at, deleted_at,
-                    ), (stamp, origin) in zip(conversations, stamps):
-                        if origin != "stored":
-                            stats["messages_with_unreadable_created_at"] = (
-                                stats.get("messages_with_unreadable_created_at", 0)
-                                + 1
-                            )
-                            logger.warning(
-                                "restore: created_at %r cannot be dated; "
-                                "storing %s, taken from this row's %s (#3009)",
-                                created_at, stamp, origin,
-                            )
-                        # Insert into the current database under this agent_id,
-                        # PRESERVING created_at (ordering) and deleted_at (trash
-                        # stays trash — a restore must not un-delete rows).
-                        await self.db.execute_commit(
-                            "INSERT INTO conversation_history "
-                            "(agent_id, role, content, model, provider, metadata, "
-                            "session_id, created_at, deleted_at) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                            (
-                                self.agent_id, role, content, model, provider,
-                                metadata_json,
-                                column_session_id(metadata_json),
-                                created_at_bind(self.backend_type, stamp),
-                                _ts(deleted_at),
-                            )
-                        )
-                        stats["messages_restored"] += 1
-
-            if stats.get("messages_restored"):
-                # The rows just written are from a backup taken before #3120's
-                # pass, so their legacy ones do not yet say which session they
-                # are in. Run it here rather than leave it to a restart: a
-                # lifecycle op on a restored session would otherwise be
-                # inferring membership from neighbours until one happened.
-                stamped = await stamp_legacy_sessions(self.db, self.agent_id)
-                stats["legacy_rows_stamped"] = stamped["stamped"]
-                stats["legacy_rows_refused"] = stamped["refused"]
-                stats["legacy_rows_incomplete"] = stamped["incomplete"]
-                if stamped["incomplete"]:
-                    # Reported rather than swallowed: a lifecycle write landed
-                    # beside the pass, so some restored rows still do not name
-                    # their session.
-                    logger.warning(
-                        "restore: %s legacy rows still do not name their "
-                        "session for %s; run `kestrel storage stamp-sessions` "
-                        "(#3120)",
-                        stamped["incomplete"], self.agent_id,
-                    )
+            backup_db_path = await asyncio.to_thread(
+                self._extract_backup_database, backup_blob, temp_dir
+            )
+            await self._restore_from_database(backup_db_path, stats)
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
-    
+
+        return stats
+
+    @staticmethod
+    def _extract_backup_database(backup_blob: bytes, dest_dir: str) -> str:
+        """Extract a backup's ``kestrel.db`` into ``dest_dir`` and return its path.
+
+        Accepts a gzipped or an uncompressed tar, as before. Only the database
+        member is extracted, with the ``data`` filter.
+        """
+        try:
+            # ``r:*`` detects the compression, so a gzipped and a plain tar
+            # both open here.
+            with tarfile.open(fileobj=io.BytesIO(backup_blob), mode="r:*") as tar:
+                member = next(
+                    (
+                        candidate for candidate in tar.getmembers()
+                        if os.path.normpath(candidate.name) == "kestrel.db"
+                    ),
+                    None,
+                )
+                if member is None or not member.isfile():
+                    raise BackupRestoreError(
+                        "the backup holds no kestrel.db; nothing was restored"
+                    )
+                tar.extract(member, dest_dir, filter="data")
+        except (tarfile.TarError, EOFError, OSError, zlib.error) as error:
+            # EOFError, OSError and zlib.error: a truncated or corrupt
+            # compressed stream, which tarfile reports as itself.
+            raise BackupRestoreError(
+                f"the backup could not be read as a tar archive ({error}); "
+                "nothing was restored"
+            ) from error
+        return os.path.join(dest_dir, member.name)
+
+    async def _restore_from_database(
+        self, backup_db_path: str, stats: Dict[str, Any]
+    ) -> None:
+        """Restore conversation history from an extracted backup database."""
+        import sqlite3
+
+        assert self.db is not None  # restore_from_backup_blob initialized it
+
+        # Read the whole backup before writing anything. A file SQLite cannot
+        # read, or one with no conversation history, is a bad backup, not an
+        # empty one (#4524).
+        import aiosqlite
+
+        try:
+            async with aiosqlite.connect(backup_db_path) as backup_conn:
+                info_cursor = await backup_conn.execute(
+                    "PRAGMA table_info(conversation_history)"
+                )
+                backup_info = await info_cursor.fetchall()
+                backup_cols = [
+                    row[1]
+                    for row in backup_info
+                ]
+                has_model = "model" in backup_cols
+                has_provider = "provider" in backup_cols
+                has_deleted_at = "deleted_at" in backup_cols
+                # Preserve the original created_at ORDER and select it +
+                # deleted_at so the restore is FAITHFUL (#F265): rewriting
+                # created_at to now() destroyed history ordering, and
+                # dropping deleted_at resurrected trashed (soft-deleted)
+                # messages. session_id rides inside ``metadata`` and is
+                # carried verbatim; the indexed column is re-derived from
+                # it below, so a backup taken before that column existed
+                # restores with it populated wherever the stored id is
+                # inside the column's contract, and NULL where it is not
+                # (#2958).
+                cursor = await backup_conn.execute(
+                    "SELECT role, content, metadata"
+                    + (", model" if has_model else ", NULL AS model")
+                    + (", provider" if has_provider else ", NULL AS provider")
+                    + ", created_at"
+                    + (", deleted_at" if has_deleted_at else ", NULL AS deleted_at")
+                    + " FROM conversation_history"
+                    # SOURCE order, deterministic and nothing more. The
+                    # chronological ordering is done in Python below,
+                    # because it has to be done by the same parser that
+                    # normalises the value (#3049).
+                    + " ORDER BY id"
+                )
+                conversations = await cursor.fetchall()
+        except sqlite3.Error as error:
+            raise BackupRestoreError(
+                f"the backup's kestrel.db could not be read ({error}); "
+                "nothing was restored"
+            ) from error
+
+        # Ordered chronologically HERE, not in SQL, and by the same
+        # parser that canonicalises the value a few lines down.
+        #
+        # New ids are assigned in this order and
+        # `get_conversation_history()` sorts by id, so this ordering
+        # IS the restored transcript's reading order. Ordering by
+        # the backup's raw TEXT got it wrong — a space (0x20) sorts
+        # before `T` (0x54), so `'2026-01-02 07:04:05+01:00'`
+        # compared LESS than `'2026-01-02T03:04:05'` and an
+        # hour-later row was renumbered first (#3049).
+        #
+        # SQLite's own `julianday` is not the answer either, and
+        # this is the trap `_derived_from` in `conversation_sessions`
+        # already documents: the two parsers DISAGREE. Measured,
+        # `parse_stored_timestamp('20260102T050405')` dates it while
+        # `julianday` returns NULL — so a SQL ordering would file
+        # that row as undatable and put it first, while the Python
+        # pass a moment later dates it perfectly well. One rule, one
+        # parser, or the restore sorts by one answer and stores
+        # another.
+        #
+        # A row nothing can date sorts FIRST, which is the answer
+        # `canonical_order` gives — undatable means earliest,
+        # always. Python's sort is stable, so rows sharing an
+        # instant keep the source id order this SELECT returned:
+        # `created_at` is often second-granularity, and a tie that
+        # reordered would swap user/assistant turns (codex P2).
+        conversations.sort(
+            key=lambda row: (
+                (parsed := parse_stored_timestamp(row[5])) is not None,
+                parsed or _UNDATABLE_SORT_FILLER,
+            )
+        )
+
+        # created_at/deleted_at come out of the SQLite backup as
+        # TEXT strings. Binding a string to a Postgres TIMESTAMP
+        # column fails: PostgresBackend._strip_tz only handles
+        # NORMALIZED on both backends, not just PostgreSQL (#3009).
+        #
+        # This restores from a backup's SQLite FILE, so `created_at`
+        # is whatever text the source database happened to hold —
+        # an older kestrel's spelling, an import, a hand-edited row.
+        # Passing it through verbatim (which the SQLite path did,
+        # because asyncpg was the only reason to convert) is the one
+        # writer in this codebase that can put a value into
+        # `conversation_history.created_at` that no reader can date.
+        # Every other writer takes CURRENT_TIMESTAMP or goes through
+        # `SovereignAdapter._restored_created_at`, which parses and
+        # re-spells; this now agrees with it.
+        #
+        # The column cannot enforce this itself: SQLite has no
+        # datetime type, so `TIMESTAMP` is NUMERIC affinity and an
+        # ISO string is stored as TEXT. The rule has to live at the
+        # writers until #3009 adds the CHECK.
+        #
+        # A value nothing can date is no longer written as-is:
+        # since #3009 the column carries a CHECK, so "as-is" is not
+        # an option the database still offers, and a restore that
+        # raised on one bad row of a hundred thousand would lose
+        # the whole history to save a field. It takes the stamp of
+        # its nearest readable neighbour instead — the same rule
+        # the boot migration applies, from `derived_stamp`, and the
+        # same one every reader was already applying to such a row
+        # on the fly. Nothing is invented and nothing is silent:
+        # the original text is logged, and the count is returned to
+        # the caller in `stats`. That is where the restore's report
+        # goes, rather than into `conversation_history_undated` —
+        # the migration needs that table because it overwrites the
+        # only copy of the original, and a restore does not: the
+        # backup it is reading still holds it.
+        is_pg = self.backend_type == "postgres"
+
+        def _ts(val):
+            """Bind a nullable stamp — `deleted_at`, which may be
+            genuinely absent and carries no canonical guarantee."""
+            if val is None:
+                return None
+            parsed = _parse_utc_datetime(val)
+            if parsed is None:
+                return val
+            naive_utc = parsed.replace(tzinfo=None)
+            return parsed if is_pg else naive_utc.strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+
+        # Computed over the whole ordered list, not row by row, so
+        # a run of undatable rows at the very START of a history
+        # can still borrow forward from the first readable row
+        # after it instead of falling to 1970.
+        stamps = fill_undatable([row[5] for row in conversations])
+
+        def _identity(role: Any, content: Any, created_at: Any) -> tuple:
+            """What makes a backup row one this history already holds.
+
+            ``created_at`` is compared as the instant it is stored as here
+            (``created_at_bind`` truncates to seconds on SQLite), so the
+            backend's spelling of it does not matter. ``metadata`` and
+            ``deleted_at`` are left out: a later stamp pass or trash does not
+            make a restored row a different message.
+            """
+            return (role, content, parse_stored_timestamp(created_at))
+
+        # One transaction for every row, so an error part-way leaves none of
+        # them (#4524). It used to be one autocommitted INSERT per row: a
+        # failure left a partial history, and a second attempt then wrote the
+        # rows that had landed a second time.
+        async with self.db.transaction(immediate=True):
+            # Read inside the transaction so a concurrent writer cannot slip a
+            # row between this count and the writes that rely on it.
+            present = Counter(
+                _identity(role, content, created_at)
+                for role, content, created_at in await self.db.fetchall(
+                    "SELECT role, content, created_at FROM conversation_history "
+                    "WHERE agent_id = ?",
+                    (self.agent_id,),
+                )
+            )
+            for (
+                role, content, metadata_json, model, provider,
+                created_at, deleted_at,
+            ), (stamp, origin) in zip(conversations, stamps):
+                if origin != "stored":
+                    stats["messages_with_unreadable_created_at"] = (
+                        stats.get("messages_with_unreadable_created_at", 0)
+                        + 1
+                    )
+                    logger.warning(
+                        "restore: created_at %r cannot be dated; "
+                        "storing %s, taken from this row's %s (#3009)",
+                        created_at, stamp, origin,
+                    )
+                created_at_value = created_at_bind(self.backend_type, stamp)
+                # Already here, from an earlier restore of this backup (or the
+                # history it was taken from): skip it rather than write a
+                # duplicate. Counted, so a row the backup holds twice is still
+                # written twice into an empty history.
+                identity = _identity(role, content, created_at_value)
+                if present[identity] > 0:
+                    present[identity] -= 1
+                    stats["messages_already_present"] += 1
+                    continue
+                # Insert into the current database under this agent_id,
+                # PRESERVING created_at (ordering) and deleted_at (trash
+                # stays trash — a restore must not un-delete rows).
+                await self.db.execute(
+                    "INSERT INTO conversation_history "
+                    "(agent_id, role, content, model, provider, metadata, "
+                    "session_id, created_at, deleted_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        self.agent_id, role, content, model, provider,
+                        metadata_json,
+                        column_session_id(metadata_json),
+                        created_at_value,
+                        _ts(deleted_at),
+                    )
+                )
+                stats["messages_restored"] += 1
+
+        if stats.get("messages_restored"):
+            # The rows just written are from a backup taken before #3120's
+            # pass, so their legacy ones do not yet say which session they
+            # are in. Run it here rather than leave it to a restart: a
+            # lifecycle op on a restored session would otherwise be
+            # inferring membership from neighbours until one happened.
+            stamped = await stamp_legacy_sessions(self.db, self.agent_id)
+            stats["legacy_rows_stamped"] = stamped["stamped"]
+            stats["legacy_rows_refused"] = stamped["refused"]
+            stats["legacy_rows_incomplete"] = stamped["incomplete"]
+            if stamped["incomplete"]:
+                # Reported rather than swallowed: a lifecycle write landed
+                # beside the pass, so some restored rows still do not name
+                # their session.
+                logger.warning(
+                    "restore: %s legacy rows still do not name their "
+                    "session for %s; run `kestrel storage stamp-sessions` "
+                    "(#3120)",
+                    stamped["incomplete"], self.agent_id,
+                )
+
     async def record_backup_artifact(self, agent_id: str, result: Any) -> str:
         """
         Records a backup artifact in the graph and links it to the agent.
