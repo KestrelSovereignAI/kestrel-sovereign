@@ -620,8 +620,9 @@ deemphasize = []
 # to true for a prompt-only override that inherits the provider governance
 # profile and omitted prompt fields. Use empty strings or lists to clear
 # individual fields, or an empty prompt_adaptation table to clear the adaptation.
-# A model-only opt-in with no constitution.profiles table uses the bundled
-# profiles. An explicit constitution.profiles table takes precedence.
+# A model-only opt-in with no constitution.profiles table inherits from the
+# bundled profile for that model. An explicit constitution.profiles table
+# takes precedence. Other models keep their existing provider profile lookup.
 
 [constitution.model_overrides]
 # Claude models use Anthropic profile by default

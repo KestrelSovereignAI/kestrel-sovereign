@@ -73,7 +73,6 @@ class _PromptOverride(TypedDict, total=False):
 
 class _ConflictOverride(TypedDict, total=False):
     severity: str
-    description: str
 
 
 class _ModelOverride(TypedDict, total=False):
@@ -122,6 +121,7 @@ class ConstitutionalProfileService:
         self.config_path = config_path or DEFAULT_PROFILES_PATH
         self._config: Dict = {}
         self._profiles: Dict[str, ConstitutionalProfile] = {}
+        self._standalone_inheritance_profiles: Dict[str, ConstitutionalProfile] = {}
         self._model_overrides: Dict[str, Dict[str, Any]] = {}
         self._loaded = False
 
@@ -175,22 +175,27 @@ class ConstitutionalProfileService:
             self._model_overrides = self._parse_model_overrides(
                 self._config.get("model_overrides", {})
             )
-            profiles_config = self._config.get("profiles", {})
+            for provider, config in self._config.get("profiles", {}).items():
+                self._profiles[provider] = self._parse_profile(provider, config)
+
+            self._standalone_inheritance_profiles = {}
             if (
                 config_source == "kestrel.toml"
                 and "profiles" not in self._config
                 and any(
-                    override.get("inherit_provider_profile")
+                    override.get("inherit_provider_profile") and "prompt_adaptation" in override
                     for override in self._model_overrides.values()
                 )
                 and self.config_path.exists()
             ):
-                # A model-only opt-in uses the same provider bases as the standalone file.
-                # An explicit unified profiles table remains authoritative, even if empty.
+                # Only opted-in models can use these bases. Putting them in
+                # _profiles would change governance for unlisted models too.
                 with self.config_path.open("rb") as fallback:
                     profiles_config = tomllib.load(fallback).get("profiles", {})
-            for provider, config in profiles_config.items():
-                self._profiles[provider] = self._parse_profile(provider, config)
+                self._standalone_inheritance_profiles = {
+                    provider: self._parse_profile(provider, config)
+                    for provider, config in profiles_config.items()
+                }
 
             self._loaded = True
             logger.info(f"Loaded {len(self._profiles)} constitutional profiles from {config_source}")
@@ -318,19 +323,22 @@ class ConstitutionalProfileService:
         Returns:
             ConstitutionalProfile with model-specific overrides applied
         """
-        base_profile = self.get_profile(provider)
+        self._ensure_loaded()
         override = self._model_overrides.get(model_id)
         if not override:
-            return base_profile
+            return self.get_profile(provider)
 
         name = f"{provider}:{model_id}"
         if not override.get("inherit_provider_profile"):
             if "governance_mode" in override or "prompt_adaptation" in override:
                 return self._parse_profile(name, override)
-            return base_profile
+            return self.get_profile(provider)
 
         if "prompt_adaptation" not in override:
-            return base_profile
+            return self.get_profile(provider)
+        base_profile = self._standalone_inheritance_profiles.get(self._resolve_provider(provider))
+        if base_profile is None:
+            base_profile = self.get_profile(provider)
         config = asdict(base_profile)
         prompt_override = override["prompt_adaptation"]
         config["prompt_adaptation"] = (

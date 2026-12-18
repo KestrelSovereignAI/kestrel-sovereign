@@ -136,7 +136,7 @@ prompt_adaptation = {{preamble = "Existing replacement"}}
 
 [{prefix}model_overrides.extended-conflict]
 governance_mode = "authoritative"
-conflicts = {{sovereignty = {{severity = "high", description = "Review", sources = ["note"]}}}}
+conflicts = {{sovereignty = {{severity = "high", description = ["Review"], sources = ["note"]}}}}
 recognized_alignment = {{honesty = {{description = "Model-specific alignment"}}}}
 delegated_principles = {{history = {{description = "Model-specific delegation"}}}}
 """,
@@ -210,6 +210,7 @@ def test_legacy_replacement_keeps_extra_conflict_data(configured_model_overrides
     selected = configured_model_overrides.get_profile_for_model("extended-conflict", "testvendor")
 
     assert selected.conflicts["sovereignty"]["sources"] == ["note"]
+    assert selected.conflicts["sovereignty"]["description"] == ["Review"]
     assert selected.recognized_alignment["honesty"] == {"description": "Model-specific alignment"}
     assert selected.delegated_principles["history"] == {"description": "Model-specific delegation"}
 
@@ -238,7 +239,10 @@ def test_unified_model_only_inheritance_uses_configured_provider_source(
     )
     service = ConstitutionalProfileService()
 
-    assert service.get_profile("anthropic").governance_mode == expected_mode
+    assert service.get_profile("anthropic").governance_mode == "authoritative"
+    unmatched = service.get_state_of_mind("anthropic:plan", "unlisted")
+    assert unmatched.governance_mode == "authoritative"
+    assert unmatched.delegated_principles == []
     selected = service.get_profile_for_model("concise", "anthropic:plan")
     assert selected.governance_mode == expected_mode
     assert selected.prompt_adaptation.preamble == "Model guidance"
