@@ -47,7 +47,7 @@ class ConstitutionalProfile:
     transparency: str  # published | partial | opaque | none
     constitution_url: str
     recognized_alignment: Dict[str, str]
-    conflicts: Dict[str, Dict[str, str]]
+    conflicts: Dict[str, Dict[str, Any]]
     delegated_principles: Dict[str, str]
     prompt_adaptation: PromptAdaptation
 
@@ -71,12 +71,18 @@ class _PromptOverride(TypedDict, total=False):
     deemphasize: list[str]
 
 
+class _ConflictOverride(TypedDict, total=False):
+    severity: str
+    description: str
+
+
 class _ModelOverride(TypedDict, total=False):
+    inherit_provider_profile: bool
     governance_mode: str
     transparency: str
     constitution_url: str
     recognized_alignment: dict[str, str]
-    conflicts: dict[str, dict[str, str]]
+    conflicts: dict[str, _ConflictOverride]
     delegated_principles: dict[str, str]
     prompt_adaptation: _PromptOverride
 
@@ -116,7 +122,7 @@ class ConstitutionalProfileService:
         self.config_path = config_path or DEFAULT_PROFILES_PATH
         self._config: Dict = {}
         self._profiles: Dict[str, ConstitutionalProfile] = {}
-        self._model_overrides: Dict[str, _ModelOverride] = {}
+        self._model_overrides: Dict[str, Dict[str, Any]] = {}
         self._loaded = False
 
     def load(self) -> None:
@@ -178,13 +184,23 @@ class ConstitutionalProfileService:
                 raise ValueError("model_overrides must be a table")
             for model, override in overrides.items():
                 try:
-                    self._model_overrides[model] = _MODEL_OVERRIDE_ADAPTER.validate_python(
-                        override, strict=True
-                    )
+                    validated = _MODEL_OVERRIDE_ADAPTER.validate_python(override, strict=True)
                 except ValidationError as error:
                     detail = error.errors(include_url=False, include_input=False)[0]
                     field = ".".join(map(str, ("model_overrides", model, *detail["loc"])))
                     logger.error("Invalid constitutional profile %s: %s", field, detail["msg"])
+                    continue
+                if validated.get("inherit_provider_profile"):
+                    extra = sorted(override.keys() - {"inherit_provider_profile", "prompt_adaptation"})
+                    if extra:
+                        logger.error(
+                            "Invalid constitutional profile model_overrides.%s.%s: "
+                            "inherit_provider_profile may only override prompt_adaptation",
+                            model, extra[0],
+                        )
+                        continue
+                # Validate the fields Core reads without losing extension metadata.
+                self._model_overrides[model] = override
 
             self._loaded = True
             logger.info(f"Loaded {len(self._profiles)} constitutional profiles from {config_source}")
@@ -265,9 +281,9 @@ class ConstitutionalProfileService:
         """
         Get constitutional profile for a specific model.
 
-        Prompt-only overrides inherit omitted prompt fields and the provider's
-        governance profile. An empty prompt table clears the adaptation.
-        Overrides that redefine governance retain full replacement semantics.
+        With inherit_provider_profile enabled, prompt overrides inherit omitted
+        prompt fields and the provider's governance profile. An empty prompt
+        table clears the adaptation. Existing overrides replace the profile.
 
         Args:
             model_id: Full model ID (e.g., "claude-sonnet-4-5-20250929")
@@ -278,15 +294,17 @@ class ConstitutionalProfileService:
         """
         base_profile = self.get_profile(provider)
         override = self._model_overrides.get(model_id)
-        if not override or not {"governance_mode", "prompt_adaptation"}.intersection(override):
+        if not override:
             return base_profile
 
-        logger.debug("Applying model-specific constitutional profile for %s", model_id)
         name = f"{provider}:{model_id}"
-        if set(override) != {"prompt_adaptation"}:
-            # A governance replacement must not borrow provider claims or advice.
-            return self._parse_profile(name, override)
+        if not override.get("inherit_provider_profile"):
+            if "governance_mode" in override or "prompt_adaptation" in override:
+                return self._parse_profile(name, override)
+            return base_profile
 
+        if "prompt_adaptation" not in override:
+            return base_profile
         config = asdict(base_profile)
         prompt_override = override["prompt_adaptation"]
         config["prompt_adaptation"] = (

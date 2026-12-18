@@ -172,11 +172,10 @@ emphasize = ["sovereignty", "honesty", "fidelity", "data_sanctity"]
 deemphasize = []
 
 # Model-specific overrides
-# A prompt_adaptation-only override inherits the provider profile and omitted
-# prompt fields. Use empty strings or lists to clear individual fields, or an
-# empty prompt_adaptation table to clear the entire adaptation. A model profile
-# that sets governance_mode, or combines prompt adaptation with governance
-# fields, replaces the provider profile and must supply its own governance data.
+# Existing overrides replace the provider profile. Set inherit_provider_profile
+# to true for a prompt-only override that inherits the provider governance
+# profile and omitted prompt fields. Use empty strings or lists to clear
+# individual fields, or an empty prompt_adaptation table to clear the adaptation.
 
 [model_overrides]
 # Claude models use Anthropic profile by default
@@ -184,5 +183,7 @@ deemphasize = []
 # Add specific overrides here if needed
 
 # Example: set only the prompt preamble for a specific model.
+# [model_overrides."your-model-id"]
+# inherit_provider_profile = true
 # [model_overrides."your-model-id".prompt_adaptation]
 # preamble = ""

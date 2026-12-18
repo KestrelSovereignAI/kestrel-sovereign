@@ -112,6 +112,9 @@ preamble = "Provider guidance"
 emphasize = ["sovereignty"]
 deemphasize = ["honesty"]
 
+[{prefix}model_overrides.concise]
+inherit_provider_profile = true
+
 [{prefix}model_overrides.concise.prompt_adaptation]
 preamble = ""
 deemphasize = []
@@ -124,7 +127,16 @@ transparency = "none"
 transparency = "none"
 prompt_adaptation = {{preamble = "Local guidance"}}
 
-[{prefix}model_overrides.no-adaptation.prompt_adaptation]
+[{prefix}model_overrides.no-adaptation]
+inherit_provider_profile = true
+prompt_adaptation = {{}}
+
+[{prefix}model_overrides.legacy-prompt]
+prompt_adaptation = {{preamble = "Existing replacement"}}
+
+[{prefix}model_overrides.extended-conflict]
+governance_mode = "authoritative"
+conflicts = {{sovereignty = {{severity = "high", description = "Review", sources = ["note"]}}}}
 """,
         encoding="utf-8",
     )
@@ -184,6 +196,21 @@ def test_explicit_empty_prompt_table_clears_adaptation(configured_model_override
     assert service.get_profile("testvendor").prompt_adaptation.preamble == "Provider guidance"
 
 
+def test_legacy_prompt_only_entry_keeps_full_replacement(configured_model_overrides):
+    state = configured_model_overrides.get_state_of_mind("testvendor", "legacy-prompt")
+
+    assert state.governance_mode == "authoritative"
+    assert state.delegated_principles == []
+    assert state.prompt_adaptation == PromptAdaptation("Existing replacement", [], [])
+
+
+def test_legacy_replacement_keeps_extra_conflict_data(configured_model_overrides):
+    selected = configured_model_overrides.get_profile_for_model("extended-conflict", "testvendor")
+
+    assert selected.conflicts["sovereignty"]["sources"] == ["note"]
+    assert selected.delegated_principles == {}
+
+
 @pytest.mark.parametrize(
     ("declaration", "diagnostic"),
     [
@@ -203,6 +230,10 @@ def test_explicit_empty_prompt_table_clears_adaptation(configured_model_override
         (
             'model_overrides = {"some-model" = {prompt_adaptation = {emphasize = [1]}}}',
             "Invalid constitutional profile model_overrides.some-model.prompt_adaptation.emphasize.0:",
+        ),
+        (
+            'model_overrides = {"some-model" = {inherit_provider_profile = true, transparancy = "none"}}',
+            "Invalid constitutional profile model_overrides.some-model.transparancy:",
         ),
     ],
 )
