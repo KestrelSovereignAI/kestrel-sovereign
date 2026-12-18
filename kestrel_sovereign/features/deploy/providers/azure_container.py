@@ -27,7 +27,8 @@ them:
 * Secrets are application-scoped and shared by every revision, so a
   revision's secrets are app secrets named by their pinned version
   (``<env-name>-<version>``): a later release adds its own names and never
-  changes what an earlier revision reads.
+  changes what an earlier revision reads. A secret file is the same kind of
+  app secret, projected by a Secret volume into its directory (#4412 L3b).
 * A model built from the SDK carries defaults (``Configuration`` says
   ``Single``, ``Ingress`` says ``external=False``), so an update is always
   the app as read, changed in the fields the operation owns, and its
@@ -37,9 +38,22 @@ them:
 import asyncio
 import logging
 import os
+import posixpath
 import re
 from datetime import timedelta
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar
+from pathlib import PurePosixPath
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    TypeVar,
+)
 from urllib.parse import urlsplit
 
 import httpx
@@ -66,6 +80,7 @@ from ..contract import (
     require_secret_refs,
 )
 from ..models import DeployManagerError, DeploymentProfile
+from ..probes import HttpProbe, ProbeKind, declared_probes
 from ..registry import (
     ImageRegistry,
     RegistryCredentials,
@@ -73,7 +88,7 @@ from ..registry import (
     Runner,
     new_registry_client,
 )
-from ..secrets import SecretStore, parse_secret_reference
+from ..secrets import SecretStore, parse_secret_reference, secret_file_volume_name
 from .base import DeployProvider, require_declared_secret_refs
 from .policy import (
     failed_listing,
@@ -149,6 +164,34 @@ _EXECUTION_OUTCOMES: Mapping[str, JobOutcome] = {
 _APP_SECRET_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
 #: A job name, as Container Apps accepts it and a JobExecutionId requires.
 _JOB_NAME = re.compile(r"[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?")
+#: The volume type that projects app secrets into files. A Secret volume
+#: that lists no secrets mounts every app secret, so one is never sent empty.
+_SECRET_VOLUME = "Secret"
+#: Container Apps' name for each declared probe kind, and the scheme every
+#: declared probe uses: a profile declares HTTP GET probes only.
+_ACA_PROBE_TYPES: Mapping[ProbeKind, str] = {
+    ProbeKind.STARTUP: "Startup",
+    ProbeKind.LIVENESS: "Liveness",
+    ProbeKind.READINESS: "Readiness",
+}
+_ACA_PROBE_SCHEME = "HTTP"
+#: The inclusive range of each probe timing Container Apps accepts. The
+#: delay, period and timeout ranges are the REST spec's (``ContainerAppProbe``,
+#: 2025-07-01). For ``failureThreshold`` the spec's text says 1-10, but the
+#: platform's own default probes use 240 (startup) and 48 (readiness), and
+#: Microsoft reports both accepted (microsoft/azure-container-apps#1100), so
+#: the bound here is the platform's own 240. A lower limit Container Apps
+#: enforces for one probe type refuses the write
+#: (``ContainerAppProbeFailureThresholdOutOfRange``), and ``create_revision``
+#: then reads the revision back as not created, with Azure's error.
+_ACA_PROBE_RANGES: Mapping[str, Tuple[int, int]] = {
+    "initial_delay_seconds": (1, 60),
+    "period_seconds": (1, 240),
+    "timeout_seconds": (1, 240),
+    "failure_threshold": (1, 240),
+}
+#: A ``secret_files`` path has the file's directory and name below ``/``.
+_MIN_SECRET_FILE_PARTS = 3
 
 _T = TypeVar("_T")
 
@@ -293,19 +336,149 @@ def _is_ready(found: Any) -> bool:
     )
 
 
-def _app_secret_name(env_name: str, ref: VersionedSecretRef) -> str:
-    """The app secret a revision reads ``env_name`` from: one per pinned version."""
-    name = f"{env_name.lower().replace('_', '-')}-{ref.version}"
+def _app_secret_name(label: str, ref: VersionedSecretRef) -> str:
+    """The app secret a revision reads ``ref`` through: one per pinned version.
+
+    ``label`` is the env var that reads it, or, for a secret file, the
+    secret's own name in the vault.
+    """
+    name = f"{label.lower().replace('_', '-')}-{ref.version}"
     if _APP_SECRET_NAME.fullmatch(name) is None:
         raise DeployManagerError(
-            f"secret {env_name} cannot name a Container Apps secret ({name!r}); "
-            "use letters, digits and underscores"
+            f"secret {label} cannot name a Container Apps secret ({name!r}); "
+            "use letters, digits, hyphens and underscores, starting with a letter or digit"
         )
     return name
 
 
 def _key_vault_secret_url(vault_url: str, ref: VersionedSecretRef) -> str:
     return f"{vault_url}/secrets/{ref.name}/{ref.version}"
+
+
+def _want_app_secret(
+    wanted: Dict[str, str], label: str, ref: VersionedSecretRef, vault_url: str
+) -> str:
+    """Add the app secret that reads ``ref`` to ``wanted`` (name -> Key Vault URL).
+
+    The name is ``<label>-<version>`` (:func:`_app_secret_name`) and the URL
+    names that exact version (X2). Entries that pin the same version under
+    one name share its app secret; one name for two references is refused.
+    Returns the name.
+    """
+    name = _app_secret_name(label, ref)
+    url = _key_vault_secret_url(vault_url, ref)
+    if wanted.setdefault(name, url) != url:
+        raise DeployManagerError(
+            f"two secrets map to the app secret name {name!r} with different Key Vault "
+            "references; rename one"
+        )
+    return name
+
+
+def _refuse_secret_file_adoptions(profile: DeploymentProfile) -> None:
+    """``secret_file_adoptions`` adopts a manual Cloud Run volume; Azure has none."""
+    if profile.secret_file_adoptions:
+        raise DeployManagerError(
+            "secret_file_adoptions is supported only on Cloud Run, where it adopts an "
+            "existing manual volume; remove it from this Azure profile"
+        )
+
+
+def _secret_file_layout(paths: Iterable[str]) -> Dict[str, Dict[str, str]]:
+    """Group ``secret_files`` paths by directory: ``{directory: {file name: path}}``.
+
+    Each path must be absolute and normalised (as ``posixpath.normpath``
+    writes it, one leading ``/``), name a file below a directory other than
+    ``/``, be printable, and hold no ``:``, which a Container Apps mount path
+    cannot. Each directory is one read-only volume mount, holding every
+    file declared in it, so a directory inside another one is refused.
+    """
+    layout: Dict[str, Dict[str, str]] = {}
+    for path in sorted(paths):
+        pure = PurePosixPath(path)
+        if (
+            not path.startswith("/")
+            or path.startswith("//")
+            or posixpath.normpath(path) != path
+            or len(pure.parts) < _MIN_SECRET_FILE_PARTS
+            or ":" in path
+            or not path.isprintable()
+        ):
+            raise DeployManagerError(
+                f"secret_files path {path!r} is not an absolute, normalised path to a file "
+                "below a directory (for example /var/run/app/key.json), without ':'"
+            )
+        layout.setdefault(str(pure.parent), {})[pure.name] = path
+    directories = sorted(layout)
+    for outer in directories:
+        for inner in directories:
+            if inner != outer and PurePosixPath(inner).is_relative_to(outer):
+                raise DeployManagerError(
+                    f"secret_files mount {outer} and {inner}, one inside the other; each "
+                    "directory is one read-only secret volume, so put the files in "
+                    "directories that do not contain each other"
+                )
+    return {directory: dict(sorted(layout[directory].items())) for directory in directories}
+
+
+def _secret_file_volumes(
+    layout: Mapping[str, Mapping[str, str]], app_secrets: Mapping[str, str]
+) -> Tuple[List[Any], List[Any]]:
+    """One Secret volume per directory, and the container's mount of each.
+
+    ``layout`` is :func:`_secret_file_layout`'s; ``app_secrets`` maps each
+    path to the app secret it reads. Each volume lists exactly its own
+    files, each projected at its file name.
+    """
+    from azure.mgmt.appcontainers.models import SecretVolumeItem, Volume, VolumeMount
+
+    volumes: List[Any] = []
+    mounts: List[Any] = []
+    for directory, files in layout.items():
+        name = secret_file_volume_name(directory)
+        volumes.append(
+            Volume(
+                name=name,
+                storage_type=_SECRET_VOLUME,
+                secrets=[
+                    SecretVolumeItem(secret_ref=app_secrets[path], path=file_name)
+                    for file_name, path in files.items()
+                ],
+            )
+        )
+        mounts.append(VolumeMount(volume_name=name, mount_path=directory))
+    return volumes, mounts
+
+
+def require_aca_probes(profile: DeploymentProfile) -> Tuple[HttpProbe, ...]:
+    """The profile's declared probes, refused by name outside Container Apps' ranges."""
+    probes = declared_probes(profile)
+    for probe in probes:
+        for timing, value in probe.timings().items():
+            low, high = _ACA_PROBE_RANGES[timing]
+            if not low <= value <= high:
+                raise DeployManagerError(
+                    f"{_profile_label(profile)}: [probes.{probe.kind.value}] {timing} = "
+                    f"{value} is outside {low}-{high}, the range Container Apps accepts; "
+                    "leave it unset for the platform's default"
+                )
+    return probes
+
+
+def _container_probes(probes: Sequence[HttpProbe]) -> List[Any]:
+    """The declared probes as Container Apps HTTP GET probes, timings as declared."""
+    from azure.mgmt.appcontainers.models import ContainerAppProbe, ContainerAppProbeHttpGet
+
+    return [
+        ContainerAppProbe(
+            type=_ACA_PROBE_TYPES[probe.kind],
+            http_get=ContainerAppProbeHttpGet(
+                path=probe.path, port=probe.port, scheme=_ACA_PROBE_SCHEME
+            ),
+            **probe.timings(),
+        )
+        for probe in probes
+    ]
 
 
 def _revision_mode(app: Any) -> str:
@@ -714,10 +887,18 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         ``profile.secrets`` entry: each becomes an app secret that ACA reads
         from the vault as the profile's managed identity (rv-4412-1 item 2).
         No secret value is sent, and the profile's own strings are not.
+        The profile's declared ``probes`` are written on the container.
+        ``secret_files`` is refused: only ``create_revision`` mounts them,
+        from the versions a release pins and records.
         """
-        if profile.secret_files or profile.secret_file_adoptions:
-            field = "secret_files" if profile.secret_files else "secret_file_adoptions"
-            raise DeployManagerError(f"{field} is supported only on Cloud Run")
+        _refuse_secret_file_adoptions(profile)
+        if profile.secret_files:
+            raise DeployManagerError(
+                "secret_files on Azure are mounted only by the release operations "
+                "(create_revision), which mount the Key Vault versions a release pins; "
+                "deploy does not mount secret files"
+            )
+        probes = require_aca_probes(profile)
         image = require_image_digest(image)
         refs = require_declared_secret_refs(profile, secrets, self.secret_store_kind)
         aca_names: Dict[str, str] = {}
@@ -784,6 +965,7 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
                     "cpu": float(profile.cpu),
                     "memory": profile.memory,
                 },
+                probes=_container_probes(probes) or None,
             )
 
             # Build scale rules
@@ -1305,6 +1487,8 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         scale: Any,
         weights: Mapping[str, int],
         secrets: Optional[List[Any]],
+        *,
+        volumes: Sequence[Any] = (),
     ) -> RevisionId:
         """Create ``revision`` at 0% traffic, keeping ``weights`` exactly.
 
@@ -1312,6 +1496,11 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         revision is not in it. Created means read back by its exact id,
         running ``image``, with no traffic; a write that failed or ran past
         its wait is read back the same way and never re-issued.
+
+        ``volumes`` is the new revision's whole volume list, and it is sent
+        even when empty: the update is a merge patch, so a template that
+        left volumes out would keep the previous revision's. The holding
+        revision passes none and so mounts nothing.
         """
         from azure.mgmt.appcontainers.models import (
             Configuration,
@@ -1335,6 +1524,7 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             containers=[container],
             init_containers=[],
             scale=scale,
+            volumes=list(volumes),
         )
         write_error: Optional[BaseException] = None
         try:
@@ -1485,19 +1675,46 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         *,
         revision_suffix: str,
         env_vars: Optional[Mapping[str, str]] = None,
+        secret_file_refs: Optional[Mapping[str, VersionedSecretRef]] = None,
     ) -> RevisionId:
         """Create ``<app>--<revision_suffix>`` running ``image``, at 0% traffic.
 
         The app must exist in multiple-revision mode with ingress, run as
         the profile's identity, in its environment, pulling from its
         registry; and some revision must hold all of its traffic, which is
-        kept exactly. Each secret is the Key Vault version ``secret_refs``
-        pins, read through an app secret named for that version. A suffix
-        that already names a revision is refused: one suffix, one release.
-        The result is the revision's exact id, read back.
+        kept exactly. A suffix that already names a revision is refused:
+        one suffix, one release. The result is the revision's exact id,
+        read back.
+
+        **The caller pins every secret; nothing is resolved here.**
+        ``secret_refs`` maps each env var to its pinned ref and must cover
+        ``profile.secrets``. ``secret_file_refs`` maps each absolute file
+        path to its pinned ref and must cover ``profile.secret_files``. As
+        with ``secret_refs``, an entry the profile does not declare is sent
+        too, so the caller passes exactly what it records. The release that
+        calls this must resolve both through this backend's ``SecretStore``
+        (``DeployManagerCore._resolve_secret_refs`` and
+        ``_resolve_secret_file_refs``) and record both, so the versions it
+        records are the versions the revision reads; no caller in core does
+        yet (the release strategies are later #4412 layers). Each pinned version is
+        read through an app secret named for it (``<env var>-<version>`` or
+        ``<secret name>-<version>``) that references exactly that Key Vault
+        version as the profile's identity. Each file's directory is one
+        Secret volume holding the files declared in it, mounted read-only
+        there; ``secret_file_adoptions`` is refused.
+
+        The profile's declared ``probes`` are written on the container as
+        HTTP GET probes, timings as declared; a kind it does not declare
+        keeps the platform's default probe.
         """
         image = require_image_digest(image)
         refs = require_declared_secret_refs(profile, secret_refs, self.secret_store_kind)
+        file_refs = require_declared_secret_refs(
+            profile, secret_file_refs, self.secret_store_kind, field="secret_files"
+        )
+        _refuse_secret_file_adoptions(profile)
+        layout = _secret_file_layout(file_refs)
+        probes = require_aca_probes(profile)
         suffix = require_revision_suffix(revision_suffix)
         if suffix.startswith(HOLDING_SUFFIX_PREFIX):
             raise InexactIdentityError(
@@ -1507,7 +1724,8 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         revision = RevisionId(profile.service_name, _revision_name(profile.service_name, suffix))
         try:
             return await asyncio.to_thread(
-                self._create_revision, profile, image, refs, revision, dict(env_vars or {})
+                self._create_revision,
+                profile, image, refs, file_refs, layout, probes, revision, dict(env_vars or {}),
             )
         except DeployManagerError as e:
             raise operation_error(ContractOperation.CREATE_REVISION, e, logger) from e
@@ -1517,6 +1735,9 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         profile: DeploymentProfile,
         image: ImageDigestRef,
         refs: Mapping[str, VersionedSecretRef],
+        file_refs: Mapping[str, VersionedSecretRef],
+        layout: Mapping[str, Mapping[str, str]],
+        probes: Sequence[HttpProbe],
         revision: RevisionId,
         env_vars: Mapping[str, str],
     ) -> RevisionId:
@@ -1527,7 +1748,7 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             Scale,
         )
 
-        identity = self.preflight(profile, image, refs)
+        identity = self.preflight(profile, image, {**refs, **file_refs})
         service = profile.service_name
         app = self._settled_app(service)
         self._require_app_bindings(app, profile, identity, image)
@@ -1547,25 +1768,31 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             )
         env = [EnvironmentVar(name=key, value=value) for key, value in plain.items()]
         wanted: Dict[str, str] = {}
-        if refs:
+        file_secrets: Dict[str, str] = {}
+        if refs or file_refs:
             vault_url = require_key_vault_url(profile)
             for key, ref in refs.items():
-                name = _app_secret_name(key, ref)
-                if name in wanted:
-                    raise DeployManagerError(
-                        f"two secrets map to the app secret name {name!r}; rename one"
+                env.append(
+                    EnvironmentVar(
+                        name=key, secret_ref=_want_app_secret(wanted, key, ref, vault_url)
                     )
-                wanted[name] = _key_vault_secret_url(vault_url, ref)
-                env.append(EnvironmentVar(name=key, secret_ref=name))
+                )
+            for path, ref in file_refs.items():
+                file_secrets[path] = _want_app_secret(wanted, ref.name, ref, vault_url)
         secrets = self._merged_app_secrets(app, service, identity, wanted) if wanted else None
+        volumes, mounts = _secret_file_volumes(layout, file_secrets)
         container = Container(
             name=service,
             image=str(image),
             env=env,
             resources=ContainerResources(cpu=float(profile.cpu), memory=profile.memory),
+            probes=_container_probes(probes) or None,
+            volume_mounts=mounts or None,
         )
         scale = Scale(min_replicas=profile.min_instances, max_replicas=profile.max_instances)
-        return self._write_revision(app, revision, image, container, scale, weights, secrets)
+        return self._write_revision(
+            app, revision, image, container, scale, weights, secrets, volumes=volumes
+        )
 
     async def revision_url(self, revision: RevisionId) -> str:
         """``https://`` and the revision's own FQDN, for the 0%-traffic health gate.

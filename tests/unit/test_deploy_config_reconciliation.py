@@ -164,14 +164,20 @@ def test_dev_profile_uses_multi_agent_image(live_config):
     )
 
 
-@pytest.mark.parametrize("field, reference", [("secret_files", "demo-seed:1"), ("secret_file_adoptions", "manual-demo")])
-async def test_azure_mount_rejection_is_scoped_to_its_deploy(live_config, field, reference):
+@pytest.mark.parametrize(
+    "field, reference, refusal",
+    [
+        ("secret_files", "demo-seed:1", "secret_files on Azure are mounted only by the release operations"),
+        ("secret_file_adoptions", "manual-demo", "secret_file_adoptions is supported only on Cloud Run"),
+    ],
+)
+async def test_azure_mount_rejection_is_scoped_to_its_deploy(live_config, field, reference, refusal):
     live_config["profiles"]["azure-dev"][field] = {"/run/secrets/demo": reference}
     manager = DeployManager(config=live_config)
     assert manager.get_profile("dev").provider is DeployProviderType.CLOUD_RUN
     profile = manager.get_profile("azure-dev")
     provider = AzureContainerProvider(subscription_id="test", resource_group="test")
-    with pytest.raises(DeployManagerError, match=f"{field} is supported only on Cloud Run"):
+    with pytest.raises(DeployManagerError, match=refusal):
         await provider.deploy("registry.test/kestrel:demo", profile.service_name, profile)
 
 

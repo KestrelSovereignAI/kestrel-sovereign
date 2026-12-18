@@ -24,21 +24,31 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def require_declared_secret_refs(
-    profile: "DeploymentProfile", refs: object, store: SecretStoreKind
-) -> Mapping[str, VersionedSecretRef]:
-    """The pinned refs a deploy sends: one for every ``profile.secrets`` entry.
+#: The profile tables that declare pinned secrets: env var -> secret, and
+#: absolute file path -> secret (#4412 L3b).
+_SECRET_DECLARATIONS = ("secrets", "secret_files")
 
-    ``refs`` must hold :class:`VersionedSecretRef` values of ``store`` only
-    (see :func:`~..contract.require_secret_refs`), and must cover every
-    secret the profile declares: a declared secret is never dropped, and
-    the profile's own strings are never sent in its place.
+
+def require_declared_secret_refs(
+    profile: "DeploymentProfile", refs: object, store: SecretStoreKind, *, field: str = "secrets"
+) -> Mapping[str, VersionedSecretRef]:
+    """The pinned refs a deploy sends: one for every entry of the profile's ``field``.
+
+    ``field`` is ``secrets`` (refs keyed by env var) or ``secret_files``
+    (refs keyed by absolute file path). ``refs`` must hold
+    :class:`VersionedSecretRef` values of ``store`` only (see
+    :func:`~..contract.require_secret_refs`), and must cover every entry the
+    profile declares there: a declared secret is never dropped, and the
+    profile's own strings are never sent in its place.
     """
+    if field not in _SECRET_DECLARATIONS:
+        raise ValueError(f"field must be one of {', '.join(_SECRET_DECLARATIONS)}, not {field!r}")
     checked = require_secret_refs({} if refs is None else refs, store)
-    missing = sorted(set(profile.secrets) - set(checked))
+    declared = profile.secrets if field == "secrets" else profile.secret_files
+    missing = sorted(set(declared) - set(checked))
     if missing:
         raise DeployManagerError(
-            f"no pinned reference was passed for declared secrets {', '.join(missing)}; "
+            f"no pinned reference was passed for declared {field} {', '.join(missing)}; "
             "resolve them through the backend's secret store before deploying"
         )
     return checked

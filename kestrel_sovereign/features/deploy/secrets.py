@@ -18,6 +18,8 @@ Public surface
 
 * :class:`SecretStore` — the interface a backend implements.
 * :func:`parse_secret_reference` — the profile entry grammar.
+* :func:`secret_file_volume_name` — the volume Kestrel mounts a
+  ``secret_files`` directory from, on every backend.
 * :func:`derive_secret_mapping` — extract the ``{env_var: secret_name}``
   dict from a parsed deploy config (single profile or all, deduped).
 * :func:`load_env_file` — thin wrapper around ``dotenv.dotenv_values``.
@@ -52,6 +54,7 @@ project setup time.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from abc import ABC, abstractmethod
@@ -118,6 +121,16 @@ def parse_secret_reference(reference: object) -> Tuple[str, Optional[str]]:
 def secret_ref_text(ref: VersionedSecretRef) -> str:
     """``<name>:<version>``: how a pinned ref is written back into a profile."""
     return f"{ref.name}:{ref.version}"
+
+
+def secret_file_volume_name(directory: str) -> str:
+    """The volume a backend mounts at ``directory`` for the profile's ``secret_files``.
+
+    Named by the directory alone, so every release mounts a directory from
+    the volume of the same name, and Cloud Run recognises the volumes
+    Kestrel manages by it.
+    """
+    return "kestrel-secret-file-" + hashlib.sha256(directory.encode()).hexdigest()[:16]
 
 
 class SecretStore(ABC):
