@@ -2,7 +2,6 @@
 Unit tests for Constitutional Profile Service.
 """
 import pytest
-from pathlib import Path
 
 from kestrel_sovereign.llm.constitutional_profile import (
     ConstitutionalProfileService,
@@ -86,6 +85,108 @@ def test_get_profile_for_model(profile_service):
 
     assert profile.governance_mode == "complementary"
     assert profile.transparency == "published"
+
+
+@pytest.fixture(params=["unified", "standalone"])
+def configured_model_overrides(request, tmp_path, monkeypatch):
+    unified_path = tmp_path / "kestrel.toml"
+    standalone_path = tmp_path / "constitutional_profiles.toml"
+    monkeypatch.setattr(
+        "kestrel_sovereign.llm.constitutional_profile._unified_config_path",
+        lambda: unified_path,
+    )
+    prefix = "constitution." if request.param == "unified" else ""
+    selected_path = unified_path if prefix else standalone_path
+    selected_path.write_text(
+        f"""
+[{prefix}profiles.testvendor]
+governance_mode = "complementary"
+transparency = "published"
+constitution_url = "https://example.test/constitution"
+recognized_alignment = {{honesty = "shared"}}
+conflicts = {{sovereignty = {{severity = "high", description = "review"}}}}
+delegated_principles = {{history = "recorded"}}
+
+[{prefix}profiles.testvendor.prompt_adaptation]
+preamble = "Provider guidance"
+emphasize = ["sovereignty"]
+deemphasize = ["honesty"]
+
+[{prefix}model_overrides.concise.prompt_adaptation]
+preamble = ""
+deemphasize = []
+
+[{prefix}model_overrides.independent]
+delegated_principles = {{}}
+
+[{prefix}model_overrides.no-adaptation.prompt_adaptation]
+""",
+        encoding="utf-8",
+    )
+    return ConstitutionalProfileService(config_path=standalone_path)
+
+
+def test_model_prompt_override_inherits_unspecified_provider_fields(
+    configured_model_overrides,
+):
+    service = configured_model_overrides
+    provider = service.get_profile("testvendor")
+    selected = service.get_profile_for_model("concise", "testvendor:api")
+
+    assert selected.governance_mode == provider.governance_mode == "complementary"
+    assert selected.transparency == provider.transparency == "published"
+    assert selected.constitution_url == provider.constitution_url
+    assert selected.recognized_alignment == provider.recognized_alignment
+    assert selected.conflicts == provider.conflicts
+    assert selected.delegated_principles == provider.delegated_principles
+    assert selected.prompt_adaptation.preamble == ""
+    assert selected.prompt_adaptation.deemphasize == []
+    assert selected.prompt_adaptation.emphasize == ["sovereignty"]
+    assert provider.prompt_adaptation.preamble == "Provider guidance"
+    assert provider.prompt_adaptation.deemphasize == ["honesty"]
+
+
+def test_model_can_clear_delegation_without_replacing_prompt(
+    configured_model_overrides,
+):
+    service = configured_model_overrides
+    state = service.get_state_of_mind("testvendor", "independent")
+
+    assert state.delegated_principles == []
+    assert state.prompt_adaptation.preamble == "Provider guidance"
+    assert service.get_state_of_mind("testvendor", "other").delegated_principles == [
+        "history"
+    ]
+
+
+def test_explicit_empty_prompt_table_clears_adaptation(configured_model_overrides):
+    service = configured_model_overrides
+    selected = service.get_profile_for_model("no-adaptation", "testvendor")
+
+    assert selected.prompt_adaptation == PromptAdaptation("", [], [])
+    assert selected.governance_mode == "complementary"
+    assert service.get_profile("testvendor").prompt_adaptation.preamble == "Provider guidance"
+
+
+def test_invalid_override_table_is_reported_without_losing_provider_profile(
+    tmp_path, monkeypatch, caplog,
+):
+    path = tmp_path / "kestrel.toml"
+    monkeypatch.setattr(
+        "kestrel_sovereign.llm.constitutional_profile._unified_config_path", lambda: path
+    )
+    path.write_text(
+        '[constitution]\nmodel_overrides = []\n'
+        '[constitution.profiles.testvendor.prompt_adaptation]\n'
+        'preamble = "Provider guidance"\n',
+        encoding="utf-8",
+    )
+    service = ConstitutionalProfileService()
+
+    assert service.get_profile_for_model("some-model", "testvendor").prompt_adaptation.preamble == (
+        "Provider guidance"
+    )
+    assert "model_overrides must be a table" in caplog.text
 
 
 def test_get_state_of_mind(profile_service):

@@ -6,7 +6,7 @@ recognizing worthy model constitutions as part of effective governance while mai
 Kestrel Constitution supremacy.
 """
 import logging
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -149,8 +149,12 @@ class ConstitutionalProfileService:
             for provider, config in profiles_config.items():
                 self._profiles[provider] = self._parse_profile(provider, config)
 
-            # Parse model overrides
-            self._model_overrides = self._config.get("model_overrides", {})
+            # Keep provider profiles usable when optional overrides are malformed.
+            overrides = self._config.get("model_overrides", {})
+            if not isinstance(overrides, dict):
+                self._model_overrides = {}
+                raise ValueError("model_overrides must be a table")
+            self._model_overrides = overrides
 
             self._loaded = True
             logger.info(f"Loaded {len(self._profiles)} constitutional profiles from {config_source}")
@@ -231,7 +235,9 @@ class ConstitutionalProfileService:
         """
         Get constitutional profile for a specific model.
 
-        Checks for model-specific overrides first, then falls back to provider profile.
+        Inherits omitted fields from the provider profile, including individual
+        prompt adaptation fields. Explicit values replace the inherited fields.
+        An empty prompt adaptation table clears the whole adaptation.
 
         Args:
             model_id: Full model ID (e.g., "claude-sonnet-4-5-20250929")
@@ -240,23 +246,21 @@ class ConstitutionalProfileService:
         Returns:
             ConstitutionalProfile with model-specific overrides applied
         """
-        self._ensure_loaded()
-
-        # Get base profile for provider
         base_profile = self.get_profile(provider)
+        override = self._model_overrides.get(model_id)
+        if not override:
+            return base_profile
 
-        # Check for model-specific override
-        if model_id in self._model_overrides:
-            override = self._model_overrides[model_id]
-            # Apply overrides to base profile
-            # For now, if there's a model override, create a new profile
-            # In practice, you'd merge the override with the base
-            if "governance_mode" in override or "prompt_adaptation" in override:
-                logger.info(f"Applying model-specific override for {model_id}")
-                # Parse the override as a full profile
-                return self._parse_profile(f"{provider}:{model_id}", override)
-
-        return base_profile
+        base = asdict(base_profile)
+        merged = {**base, **override}
+        prompt_override = override.get("prompt_adaptation")
+        if prompt_override:
+            merged["prompt_adaptation"] = {
+                **base["prompt_adaptation"],
+                **prompt_override,
+            }
+        logger.debug("Applying model-specific constitutional profile for %s", model_id)
+        return self._parse_profile(f"{provider}:{model_id}", merged)
 
     def get_state_of_mind(self, provider: str, model: str) -> StateOfMind:
         """

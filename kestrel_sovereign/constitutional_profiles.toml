@@ -172,14 +172,16 @@ emphasize = ["sovereignty", "honesty", "fidelity", "data_sanctity"]
 deemphasize = []
 
 # Model-specific overrides
-# These override provider-level settings for specific models
+# Omitted fields inherit the provider settings. Each supplied field replaces its
+# inherited value, including empty strings, lists, and tables. The same applies
+# to individual fields under prompt_adaptation. An empty prompt_adaptation table
+# clears the entire adaptation.
 
 [model_overrides]
 # Claude models use Anthropic profile by default
 # OpenAI models use openai profile by default
 # Add specific overrides here if needed
 
-# Example: If a specific model has different alignment
-# [model_overrides."gpt-5-mini"]
-# governance_mode = "complementary"
-# ...
+# Example: set only the prompt preamble for a specific model.
+# [model_overrides."your-model-id".prompt_adaptation]
+# preamble = "Follow the Kestrel Constitution."
