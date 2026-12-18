@@ -2173,6 +2173,7 @@ class ModelDiscoveryMixin:
         if not hasattr(self, 'providers') or not isinstance(self.providers, list):
             return []
 
+        from .claude_cli_adapter import ClaudeCliAdapter
         from .claude_max_adapter import ClaudeMaxAdapter
         from .codex_adapter import CodexAdapter
 
@@ -2185,7 +2186,10 @@ class ModelDiscoveryMixin:
         for vendor, routes in routes_by_vendor.items():
             # Prefer canonical API routes when present. OAuth-only Claude plan
             # installs still fall back to their plan route and discover there.
-            non_sub = [r for r in routes if not isinstance(r.get("adapter"), (ClaudeMaxAdapter, CodexAdapter))]
+            non_sub = [
+                route for route in routes
+                if not isinstance(route.get("adapter"), (ClaudeCliAdapter, ClaudeMaxAdapter, CodexAdapter))
+            ]
             chosen.append((vendor, (non_sub or routes)[0]))
         return chosen
 
