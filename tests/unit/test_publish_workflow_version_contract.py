@@ -105,7 +105,12 @@ def test_publish_requires_the_installed_wheel_release_check() -> None:
     build, check, publish = (jobs[job] for job in ("build", "mcp-release-acceptance", "publish"))
     assert check["needs"] == "build" and publish["needs"] == "mcp-release-acceptance"
     assert all("if" not in job and "continue-on-error" not in job for job in (check, publish))
-    checkout, download, gate = check["steps"]
+    source, checkout, download, gate, plan, receipt = check["steps"]
+    assert source["uses"].startswith("actions/checkout@")
+    assert source["with"] == {
+        "ref": "${{ inputs.ref || github.ref }}",
+        "persist-credentials": False,
+    }
     assert checkout["with"]["repository"] == "KestrelSovereignAI/kestrel-feature-mcp"
     assert re.fullmatch(r"[a-f0-9]{40}", checkout["with"]["ref"])
     assert checkout["with"]["persist-credentials"] is False
@@ -114,6 +119,10 @@ def test_publish_requires_the_installed_wheel_release_check() -> None:
     artifact = next(step["with"]["name"] for step in build["steps"] if step.get("uses", "").startswith("actions/upload-artifact@"))
     assert download["with"]["name"] == artifact
     assert gate["with"] == {"candidate": "core", "artifacts": download["with"]["path"]}
-    assert "if" not in gate and "continue-on-error" not in gate
+    assert all("if" not in step and "continue-on-error" not in step for step in (gate, plan, receipt))
+    assert "scripts/release/check_plan_routes.py --contract-only" in plan["run"]
+    assert '--browser-receipt "$RUNNER_TEMP/mcp-release-acceptance/build.json"' in plan["run"]
+    assert receipt["uses"].startswith("actions/upload-artifact@")
+    assert receipt["with"]["if-no-files-found"] == "error"
     assert next(step["with"]["name"] for step in publish["steps"]
                 if step.get("uses", "").startswith("actions/download-artifact@")) == artifact
