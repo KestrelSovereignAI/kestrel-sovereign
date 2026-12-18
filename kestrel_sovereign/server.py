@@ -5516,6 +5516,98 @@ async def _missing_required_a2a_cards(app: FastAPI, manager) -> list[str]:
     return missing
 
 
+# The public /health reads the required A2A cards' verdict through this cache
+# (#4527). Each card read takes a lifecycle lease, runs a custody check and
+# reads the agent's public profile; an unauthenticated caller must not be able
+# to make the server do that on every request, and a card read that hangs must
+# not hold a readiness probe. The authenticated /health/detailed reads live.
+_A2A_CARD_VERDICT_TTL_S = 5.0
+_A2A_CARD_VERDICT_DEADLINE_S = 2.0
+
+
+@dataclass(frozen=True)
+class _A2ACardVerdict:
+    key: tuple
+    missing: tuple[str, ...]
+    checked_at: float
+
+
+async def _cached_missing_required_a2a_cards(app: FastAPI, manager) -> list[str]:
+    """``_missing_required_a2a_cards`` read at most once per TTL, under a deadline.
+
+    The verdict is keyed by the required keys and the exact publication each
+    one resolves to, so registering, replacing or withdrawing an agent is seen
+    at once; a change behind a publication is seen within the TTL. One caller
+    reads while the others wait for its verdict. A read that misses the
+    deadline is cancelled, like a database-bound health check, and the probe
+    fails closed: every required card counts as missing until the next read.
+    """
+    import time as _time
+
+    required: frozenset[str] = getattr(
+        app.state, "required_a2a_card_keys", frozenset()
+    )
+    if not required:
+        return []
+    agents = manager.list_agents() if manager is not None else {}
+    key = tuple(
+        (name, id(getattr(agents.get(name), "_native_a2a_publication", None)))
+        for name in sorted(required)
+    )
+
+    def fresh() -> _A2ACardVerdict | None:
+        verdict = getattr(app.state, "a2a_card_verdict", None)
+        if (
+            isinstance(verdict, _A2ACardVerdict)
+            and verdict.key == key
+            and _time.monotonic() - verdict.checked_at < _A2A_CARD_VERDICT_TTL_S
+        ):
+            return verdict
+        return None
+
+    verdict = fresh()
+    if verdict is not None:
+        return list(verdict.missing)
+    # One lock per running loop: an asyncio.Lock binds to the loop it first
+    # waits on, and tests drive the module's app from several loops.
+    loop = asyncio.get_running_loop()
+    owner = getattr(app.state, "a2a_card_verdict_lock", None)
+    if not (isinstance(owner, tuple) and owner[0] is loop):
+        owner = app.state.a2a_card_verdict_lock = (loop, asyncio.Lock())
+    lock = owner[1]
+    reading = False
+    deadline: asyncio.Timeout | None = None
+    try:
+        async with asyncio.timeout(_A2A_CARD_VERDICT_DEADLINE_S) as deadline:
+            async with lock:
+                verdict = fresh()
+                if verdict is None:
+                    reading = True
+                    missing = await _missing_required_a2a_cards(app, manager)
+                    verdict = _A2ACardVerdict(
+                        key, tuple(missing), _time.monotonic()
+                    )
+                    app.state.a2a_card_verdict = verdict
+    except TimeoutError as error:
+        if (
+            is_execution_control_error(error)
+            or deadline is None
+            or not deadline.expired()
+        ):
+            raise
+        logger.warning(
+            "Required A2A card check did not finish within %g seconds",
+            _A2A_CARD_VERDICT_DEADLINE_S,
+        )
+        closed = tuple(sorted(required))
+        if reading:
+            app.state.a2a_card_verdict = _A2ACardVerdict(
+                key, closed, _time.monotonic()
+            )
+        return list(closed)
+    return list(verdict.missing)
+
+
 @app.get("/health")
 async def health_check(request: Request, response: Response):
     """Return a stable, public-safe readiness probe for load balancers.
@@ -5569,7 +5661,7 @@ async def health_check(request: Request, response: Response):
         or scheduler_failures
         or not scheduler_workers_available
         or not invocation_owners_healthy
-        or await _missing_required_a2a_cards(request.app, manager)
+        or await _cached_missing_required_a2a_cards(request.app, manager)
     ):
         return JSONResponse(
             status_code=503,
@@ -6021,6 +6113,9 @@ async def health_detailed(request: Request):
             )
             result = {"status": "unhealthy", "checks": []}
         if isinstance(result, dict):
+            # Copied: the result can be HealthFeature's cached history entry,
+            # and tracing must not be frozen into it (#4526).
+            result = dict(result)
             result.setdefault("tracing", tracing)
         if scheduler_unavailable:
             content = dict(result) if isinstance(result, dict) else {

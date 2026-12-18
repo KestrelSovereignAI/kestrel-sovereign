@@ -139,14 +139,18 @@ async def test_manager_commits_native_routes_and_card_as_one_publication(publica
 
 @pytest.mark.parametrize("fault", ["policy", "identity", "registration"])
 async def test_public_card_revalidates_the_exact_recipient_generation(
-    publication, fault
+    publication, fault, monkeypatch
 ):
     import httpx
     from starlette.exceptions import HTTPException
 
+    from kestrel_sovereign import server
     from kestrel_sovereign.a2a.native_routes import native_card_path
     from kestrel_sovereign.server import health_check, health_detailed
 
+    # The public probe caches its card verdict (#4527); this test is about
+    # the verdict, so read it on every request.
+    monkeypatch.setattr(server, "_A2A_CARD_VERDICT_TTL_S", 0.0)
     p = publication
     p.app.state.agent_manager = p.host
     p.app.state.required_a2a_card_keys = frozenset({"registered-agent"})
@@ -300,7 +304,7 @@ async def test_native_preparation_refuses_registry_from_another_app(publication)
 @pytest.mark.parametrize("changed", ["signing DID", "signing keys", "tenant", "database", None])
 @pytest.mark.parametrize("native_a2a_backend_factory", ["sqlite"], indirect=True)
 async def test_seeded_route_publishes_only_the_pinned_signer_and_boot_tenant(
-    publication, tmp_path, changed,
+    publication, tmp_path, changed, monkeypatch,
 ):
     import httpx
     import json
@@ -313,9 +317,13 @@ async def test_seeded_route_publishes_only_the_pinned_signer_and_boot_tenant(
     from kestrel_sovereign.a2a.native_card import REQUIRED_NATIVE_EXTENSIONS
     from kestrel_sovereign.a2a.native_publication import prepare_hosted_native_publication
     from kestrel_sovereign.a2a.native_sender import SENDER_PROOF_HEADER, sign_native_request
+    from kestrel_sovereign import server
     from kestrel_sovereign.identity.demo_seed import DEMO_SEED_STATE_TABLE, demo_signing_key_fingerprint
     from kestrel_sovereign.server import health_check
 
+    # The public probe caches its card verdict (#4527); this test is about
+    # the verdict, so read it on every request.
+    monkeypatch.setattr(server, "_A2A_CARD_VERDICT_TTL_S", 0.0)
     p = publication
     did = p.recipient.identity.signing_did
     tenant = p.recipient.task_manager.task_store.scope.tenant

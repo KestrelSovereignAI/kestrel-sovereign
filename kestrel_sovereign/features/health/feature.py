@@ -67,6 +67,11 @@ DEFAULT_INTERVAL_SECONDS = 60
 # Maximum health results to keep in memory.
 MAX_IN_MEMORY_HISTORY = 100
 
+# A cached result older than this many loop intervals is never served as
+# current (#4515). The loop writes one per interval, so an older result means
+# its ticks have stopped producing results.
+STALE_AFTER_INTERVALS = 2
+
 
 async def purge_health_log(
     db, *, agent_id: str, older_than: str, max_rows: int
@@ -117,6 +122,8 @@ class HealthFeature(Feature):
         self._health_persist_control: BaseException | None = None
         self._running = False
         self._in_memory_history: List[Dict[str, Any]] = []
+        self._latest_at: Optional[float] = None
+        self._refresh_lock: Optional[asyncio.Lock] = None
         self._start_time = time.monotonic()
 
         self._db = resolve_feature_database(self.agent)
@@ -535,6 +542,7 @@ class HealthFeature(Feature):
             )
 
         self._in_memory_history.append(result)
+        self._latest_at = time.monotonic()
         if len(self._in_memory_history) > MAX_IN_MEMORY_HISTORY:
             self._in_memory_history = self._in_memory_history[-MAX_IN_MEMORY_HISTORY:]
 
@@ -604,10 +612,74 @@ class HealthFeature(Feature):
         return await self._run_health()
 
     async def get_latest(self) -> Dict[str, Any]:
-        """Return the most recent result, running one if none exist."""
-        if self._in_memory_history:
-            return self._in_memory_history[-1]
-        return await self._run_health()
+        """Return a copy of the most recent result while it is still current.
+
+        The result is a copy, so a caller that decorates it cannot change the
+        cached history entry (#4526). A result older than
+        ``STALE_AFTER_INTERVALS`` intervals is not served as current (#4515):
+        one caller runs a fresh pass while the others wait for it. If that
+        pass raises, the old result comes back marked ``stale`` and
+        ``unhealthy``, never as it was.
+        """
+        latest = self._current_result()
+        if latest is not None:
+            return dict(latest)
+        lock = getattr(self, "_refresh_lock", None)
+        if lock is None:
+            lock = self._refresh_lock = asyncio.Lock()
+        async with lock:
+            latest = self._current_result()
+            if latest is not None:
+                return dict(latest)
+            previous = (
+                self._in_memory_history[-1] if self._in_memory_history else None
+            )
+            previous_at = getattr(self, "_latest_at", None)
+            try:
+                return dict(await self._run_health())
+            except Exception as error:
+                if is_execution_control_error(error) or previous is None:
+                    raise
+                logger.warning(
+                    "HealthFeature: refreshing a stale result failed",
+                    exc_info=True,
+                )
+                return self._stale_result(previous, previous_at, error)
+
+    def _current_result(self) -> Optional[Dict[str, Any]]:
+        """The newest result if it is younger than the staleness limit."""
+        latest_at = getattr(self, "_latest_at", None)
+        if not self._in_memory_history or latest_at is None:
+            return None
+        limit = STALE_AFTER_INTERVALS * self._interval_seconds
+        if time.monotonic() - latest_at > limit:
+            return None
+        return self._in_memory_history[-1]
+
+    @staticmethod
+    def _stale_result(
+        previous: Dict[str, Any],
+        previous_at: Optional[float],
+        error: BaseException,
+    ) -> Dict[str, Any]:
+        result = dict(previous)
+        age = (
+            f"{time.monotonic() - previous_at:.0f} seconds old"
+            if previous_at is not None
+            else "of unknown age"
+        )
+        result.update(
+            {
+                "status": "unhealthy",
+                "overall_healthy": False,
+                "stale": True,
+                "stale_reason": (
+                    f"The newest health result is {age}, and a fresh pass "
+                    f"raised {type(error).__name__}"
+                ),
+            }
+        )
+        return result
 
     def get_status(self) -> Dict[str, Any]:
         """Return static status info about the feature (no LLM, no IO)."""
