@@ -99,6 +99,11 @@ refusal never repeats the entry. A running revision keeps the version it
 was deployed with, so after a rotation, redeploy to pick up the new
 version.
 
+A Cloud Run profile's optional `registry` must be a Google registry:
+`gcr.io`, `<region>.gcr.io`, or `<location>-docker.pkg.dev/<project>/<repo>`.
+The read-back presents a project-wide access token, so any other host is
+refused before one is minted.
+
 **What the deploying identity needs.** On Cloud Run it needs read access to
 the image repository, so it can read the manifest digest, and
 `secretmanager.versions.get` on every referenced secret. That permission
@@ -114,9 +119,13 @@ or missing:
 | Field | What it names |
 |---|---|
 | `region` | The Azure region. There is no default region. |
-| `registry` | The Azure Container Registry login server (`<name>.azurecr.io`). Images push and pull here. |
+| `registry` | The Azure Container Registry login server (`<name>.azurecr.io`, public cloud). Images push and pull here. Any other host is refused, because the push and the read-back present an Entra ID token to it. |
 | `managed_identity` | The resource id of the user-assigned managed identity the app runs as. It pulls from the registry and reads the vault. |
 | `key_vault_url` | The Key Vault (`https://<vault>.vault.azure.net`) holding the profile's `[secrets]`. It is required when the profile names any. |
+
+Deploy still creates the Container Apps environment `kestrel-env` when it is
+missing. Removing that, so the environment becomes a checked precondition too,
+is #4412 L3.
 
 Build into the registry with `kestrel deploy build --tag <tag> --profile
 <azure-profile>`. The push authenticates with the Entra ID token of the

@@ -641,3 +641,21 @@ def test_default_runner_without_input_is_not_text_mode():
         _default_runner(["docker", "build"])
     assert run.call_args.kwargs["text"] is False
     assert run.call_args.kwargs["input"] is None
+
+
+def test_output_reached_through_a_symlinked_parent_is_refused(project, tmp_path_factory):
+    """``outputs = ["a/b"]`` with ``a`` a symlink would copy files from
+    outside the hook's directory into the build (review, minor)."""
+    outside = tmp_path_factory.mktemp("outside")
+    (outside / "wheels").mkdir()
+    (outside / "wheels" / "stolen.whl").write_text("not the hook's")
+    hook = PreBuildHook("nested", ("kestrel-multi_agent",), ("make",), ("a/wheels",))
+
+    def on_hook(cwd: Path) -> None:
+        os.symlink(outside, cwd / "a")
+
+    runner = Runner(on_hook=on_hook)
+    with pytest.raises(BuildError, match="not a regular file or directory"):
+        build_target(MULTI, registry=FakeRegistry(), tag=TAG, project_root=project,
+                     runner=runner, pre_build_hooks=(hook,))
+    assert runner.commands() == [["make"]]

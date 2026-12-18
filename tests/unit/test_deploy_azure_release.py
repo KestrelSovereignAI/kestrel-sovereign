@@ -384,7 +384,7 @@ def test_secret_without_versions_is_refused(provider):
 
 def test_missing_secret_is_refused(provider):
     _vault(provider, error=ResourceNotFoundError("nope"))
-    with pytest.raises(DeployManagerError, match="there is no secret 'k' in Key Vault"):
+    with pytest.raises(DeployManagerError, match="has no secret by the name this entry gives"):
         provider.resolve_secret(_profile(), "k")
 
 
@@ -628,3 +628,54 @@ def test_identity_check_without_the_sdk_is_refused_by_name(monkeypatch):
     monkeypatch.setitem(sys.modules, "azure.core.exceptions", None)
     with pytest.raises(DeployManagerError, match="azure-mgmt-msi not installed"):
         provider.preflight(_profile(), IMAGE, {})
+
+
+# ---------------------------------------------------------------------------
+# An Entra token goes to Azure Container Registry hosts only (review P2-1)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "registry",
+    ["ghcr.io/org", "kestrelacr.azurecr.io.attacker.example", "gcr.io/p", "attacker.example"],
+)
+def test_non_acr_registry_is_refused(registry):
+    with pytest.raises(DeployManagerError, match="is not an Azure Container Registry"):
+        require_registry(_profile(registry=registry))
+
+
+@pytest.mark.parametrize("registry", [REGISTRY, "kestrelacr.azurecr.io/team", "kestrel-a1b2c3.azurecr.io"])
+def test_acr_registries_are_accepted(registry):
+    assert require_registry(_profile(registry=registry)) == registry
+
+
+def test_no_token_is_exchanged_with_another_host(provider, monkeypatch):
+    provider._credential.get_token.return_value = SimpleNamespace(token="aad-token")
+    seen = _exchange(monkeypatch, lambda r: httpx.Response(200, json={"refresh_token": "rt"}))
+    with pytest.raises(DeployManagerError, match="is not an Azure Container Registry"):
+        provider.registry_credentials(None, "ghcr.io/org/kestrel")
+    provider._credential.get_token.assert_not_called()
+    assert seen == []
+
+
+# ---------------------------------------------------------------------------
+# A value-shaped entry is never echoed (review P2-4)
+# ---------------------------------------------------------------------------
+
+
+VALUE_SHAPED = "sk-proj-abc123def456"
+
+
+def test_missing_secret_does_not_echo_the_entry(provider):
+    _vault(provider, error=ResourceNotFoundError(f"Secret not found: {VALUE_SHAPED}"))
+    with pytest.raises(DeployManagerError) as exc:
+        provider.resolve_secret(_profile(), VALUE_SHAPED)
+    assert VALUE_SHAPED not in str(exc.value)
+
+
+def test_unreadable_vault_does_not_echo_the_entry(provider):
+    _vault(provider, error=HttpResponseError(f"Forbidden: /secrets/{VALUE_SHAPED}/versions"))
+    with pytest.raises(DeployManagerError) as exc:
+        provider.resolve_secret(_profile(), VALUE_SHAPED)
+    assert VALUE_SHAPED not in str(exc.value)
+    assert "HttpResponseError" in str(exc.value)

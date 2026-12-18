@@ -266,6 +266,26 @@ def load_pre_build_hooks(config: Optional[Mapping[str, Any]]) -> Tuple[PreBuildH
     return tuple(hooks)
 
 
+def _refuse_symlinked_parents(
+    scratch: Path, hook: PreBuildHook, output: str, image_ref: str
+) -> None:
+    """Refuse an output reached through a parent that is not a real directory.
+
+    ``outputs = ["a/b"]`` with ``a`` a symlink would otherwise stage files
+    from outside the hook's working directory.
+    """
+    for parent in reversed(PurePosixPath(output).parents[:-1]):
+        path = scratch / parent
+        if os.path.lexists(path) and not stat.S_ISDIR(path.lstat().st_mode):
+            raise BuildError(
+                image_ref,
+                list(hook.command),
+                f"output {output!r} is reached through {parent}, "
+                "which is not a regular file or directory",
+                step=f"pre-build hook {hook.name!r}",
+            )
+
+
 def _refuse_special_files(root: Path, hook: PreBuildHook, output: str, image_ref: str) -> None:
     """Refuse a symlink or special file at, or anywhere under, an output."""
     found = [root]
@@ -314,6 +334,7 @@ def _stage_pre_build(
                 step=f"pre-build hook {hook.name!r}",
             )
         for output in hook.outputs:
+            _refuse_symlinked_parents(scratch, hook, output, image_ref)
             produced = scratch / output
             if not os.path.lexists(produced):
                 raise BuildError(

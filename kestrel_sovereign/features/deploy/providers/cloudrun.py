@@ -8,6 +8,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 from dataclasses import replace
 from pathlib import PurePosixPath
 from typing import Any, Dict, List, Mapping, Optional
@@ -45,6 +46,26 @@ logger = logging.getLogger(__name__)
 _CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 #: The basic-auth user Google registries accept an access token under.
 _ACCESS_TOKEN_USER = "oauth2accesstoken"
+#: The registry hosts a project-wide Google access token may be sent to:
+#: Container Registry (``gcr.io`` and its regional hosts) and Artifact
+#: Registry (``<location>-docker.pkg.dev``).
+_GOOGLE_REGISTRY_HOST = re.compile(r"(?:[a-z]+\.)?gcr\.io|[a-z0-9]+(?:-[a-z0-9]+)*-docker\.pkg\.dev")
+
+
+def require_google_registry(repository: str) -> str:
+    """Return ``repository`` if it lives in a Google registry, else refuse.
+
+    The read-back presents an access token scoped to the deployer's whole
+    project, so a repository on any other host is refused before one is
+    minted.
+    """
+    host = repository.split("/", 1)[0]
+    if _GOOGLE_REGISTRY_HOST.fullmatch(host) is None:
+        raise DeployManagerError(
+            f"registry host {host!r} is not a Google registry (gcr.io, <region>.gcr.io "
+            "or <location>-docker.pkg.dev); a Cloud Run profile's registry must be one"
+        )
+    return repository
 
 
 def _is_seeded_demo(profile: DeploymentProfile) -> bool:
@@ -349,12 +370,16 @@ class CloudRunProvider(DeployProvider, ImageRegistry, SecretStore):
     def image_repository(self, profile: Optional[DeploymentProfile], image_name: str) -> str:
         """``<profile.registry or gcr.io/<project>>/<image_name>``."""
         base = profile.registry if profile is not None and profile.registry else None
-        return f"{base or f'gcr.io/{self.project_id}'}/{image_name}"
+        return require_google_registry(f"{base or f'gcr.io/{self.project_id}'}/{image_name}")
 
     def registry_credentials(
         self, profile: Optional[DeploymentProfile], repository: str
     ) -> RegistryCredentials:
-        """An access token from the provider's credential chain (``_gcp_auth``)."""
+        """An access token from the provider's credential chain (``_gcp_auth``).
+
+        Minted only for a repository in a Google registry.
+        """
+        require_google_registry(repository)
         try:
             import google.auth
             import google.auth.transport.requests

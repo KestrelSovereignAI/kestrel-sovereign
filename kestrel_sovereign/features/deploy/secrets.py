@@ -108,9 +108,9 @@ def parse_secret_reference(reference: object) -> Tuple[str, Optional[str]]:
     name, version = match["name"], match["version"]
     if version is not None and version.lower() in _MOVING_VERSIONS:
         raise InexactIdentityError(
-            f"secret reference {reference!r} pins the moving alias {version!r}; "
-            f"write {name!r} to pin the current version when the release is made, "
-            f"or {name}:<version>"
+            f"a [secrets] entry pins the moving alias {version!r}; write the "
+            "secret's name alone to pin the current version when the release is "
+            "made, or <name>:<version>"
         )
     return name, version
 
@@ -407,16 +407,20 @@ def resolve_secret_manager_version(
         VersionedSecretRef(SecretStoreKind.SECRET_MANAGER, name, version)
     path = f"projects/{project_id}/secrets/{name}/versions/{version or 'latest'}"
     which = f"version {version}" if version else "the current version"
+    # Until the lookup succeeds the entry may not name a secret at all (a
+    # pasted value fits the name grammar), so these messages, and the API
+    # error text that quotes the request path, never repeat it.
     try:
         found = client.get_secret_version(request={"name": path})
     except gcp_exc.NotFound as error:
         raise DeployManagerError(
-            f"Secret Manager has no {which} of secret {name!r} in project {project_id!r}"
+            f"Secret Manager in project {project_id!r} has no {which} of the "
+            "secret this entry names"
         ) from error
     except gcp_exc.GoogleAPICallError as error:
         raise DeployManagerError(
-            f"Secret Manager lookup of {which} of secret {name!r} in project "
-            f"{project_id!r} failed: {error}"
+            f"Secret Manager lookup of {which} of the secret this entry names in "
+            f"project {project_id!r} failed ({type(error).__name__}, HTTP {error.code})"
         ) from error
     if found.state != SecretVersion.State.ENABLED:
         state = getattr(found.state, "name", found.state)

@@ -9,6 +9,11 @@ are deployed by digest; secrets live in one Key Vault and reach the app as
 Key Vault references read by a user-assigned managed identity, never as
 values. The registry, vault and identity are provisioned out of band (X5):
 this backend checks them and refuses by name, and never creates them.
+
+One provisioning step remains: ``deploy`` still gets or creates the
+Container Apps environment (``_get_or_create_environment``). Removing it,
+so the environment is a declared, checked precondition too, is #4412 L3
+(au-4412-1 C2).
 """
 
 import asyncio
@@ -52,6 +57,10 @@ logger = logging.getLogger(__name__)
 _ACR_TOKEN_SCOPE = "https://containerregistry.azure.net/.default"
 #: The fixed user name ACR takes a refresh token under (documented by ACR).
 _ACR_REFRESH_TOKEN_USER = "00000000-0000-0000-0000-000000000000"
+#: An Azure Container Registry login server in the public cloud, the one
+#: audience ``_ACR_TOKEN_SCOPE`` names. An Entra ID token is exchanged with
+#: no other host.
+_ACR_HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.azurecr\.io")
 _MANAGED_IDENTITY_ID = re.compile(
     r"/subscriptions/(?P<subscription>[^/]+)/resourceGroups/(?P<group>[^/]+)"
     r"/providers/Microsoft\.ManagedIdentity/userAssignedIdentities/(?P<name>[^/]+)",
@@ -119,6 +128,21 @@ def require_key_vault_url(profile: DeploymentProfile) -> str:
     return f"https://{parts.hostname}"
 
 
+def require_acr_host(repository: str) -> str:
+    """The login server of ``repository``, refused unless it is an ACR.
+
+    The push and the read-back present an Entra ID token exchanged with
+    this host, so any other host is refused before a token is requested.
+    """
+    host = repository.split("/", 1)[0]
+    if _ACR_HOST.fullmatch(host) is None:
+        raise DeployManagerError(
+            f"registry host {host!r} is not an Azure Container Registry "
+            "(<name>.azurecr.io); an Azure profile's registry must be one"
+        )
+    return host
+
+
 def require_registry(profile: Optional[DeploymentProfile]) -> str:
     """The profile's Azure Container Registry (login server[/namespace])."""
     registry = ((profile.registry if profile is not None else None) or "").strip().rstrip("/")
@@ -129,6 +153,7 @@ def require_registry(profile: Optional[DeploymentProfile]) -> str:
             "Azure Container Registry the profile sets (registry = "
             "'<name>.azurecr.io'), which is never created. Build with --profile"
         )
+    require_acr_host(registry)
     return registry
 
 
@@ -248,7 +273,7 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         login, a workload identity, a managed identity). No password or
         admin key is read from the environment.
         """
-        host = repository.split("/", 1)[0]
+        host = require_acr_host(repository)
         # The credential first: it refuses by name when the SDK is missing,
         # and azure-core (the exceptions below) ships with it.
         credential = self._get_credential()
@@ -295,7 +320,7 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         the environment, and never into the build.
         """
         credentials = self.registry_credentials(profile, repository)
-        host = repository.split("/", 1)[0]
+        host = require_acr_host(repository)
         result = runner(
             ["docker", "login", host, "--username", credentials.username, "--password-stdin"],
             input=credentials.password,
@@ -335,13 +360,23 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         client = self._get_secret_client(vault_url)
         from azure.core.exceptions import AzureError, ResourceNotFoundError
 
-        where = f"secret {name!r} in Key Vault {vault_url}"
+        # Until the vault answers, the entry may not name a secret at all (a
+        # pasted value fits the name grammar), so these two messages, and the
+        # SDK error text that quotes the request URL, never repeat it.
         try:
             versions = list(client.list_properties_of_secret_versions(name))
         except ResourceNotFoundError as e:
-            raise DeployManagerError(f"there is no {where}") from e
+            raise DeployManagerError(
+                f"Key Vault {vault_url} has no secret by the name this entry gives"
+            ) from e
         except AzureError as e:
-            raise DeployManagerError(f"could not list the versions of {where}: {e}") from e
+            status = getattr(e, "status_code", None)
+            detail = f"{type(e).__name__}, HTTP {status}" if status else type(e).__name__
+            raise DeployManagerError(
+                f"could not list the versions of the secret this entry names in "
+                f"Key Vault {vault_url} ({detail})"
+            ) from e
+        where = f"secret {name!r} in Key Vault {vault_url}"
         if not versions:
             raise DeployManagerError(f"{where} has no versions")
         if version is None:
@@ -403,7 +438,9 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         The region, registry and identity must be set; the image must come
         from the profile's registry (the identity is its pull credential);
         the vault must be set when the profile names secrets; and the
-        identity must exist. Nothing is created.
+        identity must exist. The preflight creates nothing. (``deploy``
+        still gets or creates the Container Apps environment after it; that
+        goes in #4412 L3.)
         """
         require_region(profile)
         identity = require_managed_identity(profile)
@@ -482,7 +519,8 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
                 )
             aca_names[aca_name] = key
         try:
-            # What must already exist is checked before anything is created.
+            # What must already exist is checked before the environment
+            # get-or-create below (removed in #4412 L3) and the app write.
             identity = await asyncio.to_thread(self.preflight, profile, image, refs)
             from azure.core.exceptions import ResourceNotFoundError
             from azure.mgmt.appcontainers.models import (

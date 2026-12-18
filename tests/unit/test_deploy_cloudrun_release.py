@@ -166,13 +166,13 @@ def test_non_reference_is_refused_before_the_api(provider, reference):
 
 def test_missing_version_is_refused(provider):
     provider._secret_client.get_secret_version.side_effect = gcp_exc.NotFound("absent")
-    with pytest.raises(DeployManagerError, match="has no version 4 of secret 'k' in project 'test-project'"):
+    with pytest.raises(DeployManagerError, match="project 'test-project' has no version 4 of the secret this entry names"):
         provider.resolve_secret(_profile(), "k:4")
 
 
 def test_failed_lookup_is_refused(provider):
     provider._secret_client.get_secret_version.side_effect = gcp_exc.PermissionDenied("no")
-    with pytest.raises(DeployManagerError, match="lookup of the current version of secret 'k'.*failed"):
+    with pytest.raises(DeployManagerError, match=r"lookup of the current version of the secret this entry names .*failed \(PermissionDenied, HTTP 403\)"):
         provider.resolve_secret(_profile(), "k")
 
 
@@ -237,3 +237,68 @@ def test_registry_credentials_without_google_auth_are_refused_by_name(provider, 
     monkeypatch.setitem(sys.modules, "google.auth", None)
     with pytest.raises(DeployManagerError, match="google-auth not installed"):
         provider.registry_credentials(None, "gcr.io/test-project/kestrel")
+
+
+# ---------------------------------------------------------------------------
+# A Google access token goes to Google registries only (review P2-1)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "registry",
+    ["ghcr.io/org", "gcr.io.attacker.example/p", "docker.io/library", "kestrelacr.azurecr.io"],
+)
+def test_non_google_registry_is_refused(provider, registry):
+    with pytest.raises(DeployManagerError, match="is not a Google registry"):
+        provider.image_repository(_profile(registry=registry), "kestrel")
+
+
+@pytest.mark.parametrize(
+    "registry",
+    ["gcr.io/p", "us.gcr.io/p", "eu.gcr.io/p", "us-docker.pkg.dev/p/repo",
+     "europe-west4-docker.pkg.dev/p/repo"],
+)
+def test_google_registries_are_accepted(provider, registry):
+    assert provider.image_repository(_profile(registry=registry), "kestrel") == f"{registry}/kestrel"
+
+
+def test_no_token_is_minted_for_another_host(provider, monkeypatch):
+    def default(scopes):
+        raise AssertionError("a token was minted for a non-Google registry")
+
+    monkeypatch.setattr("google.auth.default", default)
+    with pytest.raises(DeployManagerError, match="is not a Google registry"):
+        provider.registry_credentials(None, "ghcr.io/org/kestrel")
+
+
+# ---------------------------------------------------------------------------
+# A value-shaped entry is never echoed (review P2-4)
+# ---------------------------------------------------------------------------
+
+
+VALUE_SHAPED = "sk-proj-abc123def456"
+
+
+def test_missing_secret_does_not_echo_the_entry(provider):
+    provider._secret_client.get_secret_version.side_effect = gcp_exc.NotFound(
+        f"Secret [projects/p/secrets/{VALUE_SHAPED}] not found"
+    )
+    with pytest.raises(DeployManagerError) as exc:
+        provider.resolve_secret(_profile(), VALUE_SHAPED)
+    assert VALUE_SHAPED not in str(exc.value)
+
+
+def test_failed_lookup_does_not_echo_the_entry(provider):
+    provider._secret_client.get_secret_version.side_effect = gcp_exc.PermissionDenied(
+        f"Permission denied on resource 'projects/p/secrets/{VALUE_SHAPED}/versions/latest'"
+    )
+    with pytest.raises(DeployManagerError) as exc:
+        provider.resolve_secret(_profile(), VALUE_SHAPED)
+    assert VALUE_SHAPED not in str(exc.value)
+    assert "PermissionDenied" in str(exc.value)
+
+
+def test_alias_refusal_does_not_echo_the_entry(provider):
+    with pytest.raises(InexactIdentityError) as exc:
+        provider.resolve_secret(_profile(), f"{VALUE_SHAPED}:latest")
+    assert VALUE_SHAPED not in str(exc.value)
