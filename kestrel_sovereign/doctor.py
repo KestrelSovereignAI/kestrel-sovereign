@@ -805,11 +805,21 @@ def _read_postgres_cluster_identity(
                 f"PostgreSQL Hold {label} database is unreachable: "
                 f"{_safe(exc, source)}"
             )
-        elif failure == "runtime_database":
+        elif failure == "runtime_database" and _postgres_probe_sqlstate(
+            exc
+        ) == _SQLSTATE_INSUFFICIENT_PRIVILEGE:
             report.fail.append(
                 f"PostgreSQL Hold {label} cluster identity NOT verified: "
                 "the runtime role requires EXECUTE on "
                 f"pg_catalog.pg_control_system() ({_safe(exc, source)})"
+            )
+        elif failure == "runtime_database":
+            sqlstate = _postgres_probe_sqlstate(exc)
+            report.fail.append(
+                f"PostgreSQL Hold {label} cluster identity NOT verified: "
+                "the identity query failed"
+                + (f" with SQLSTATE {sqlstate}" if sqlstate else "")
+                + f" ({_safe(exc, source)})"
             )
         elif failure == "diagnostic_timeout":
             report.fail.append(
@@ -2165,7 +2175,14 @@ class _PostgresProbeConnectionError(_PostgresProbeError):
 
 
 class _PostgresProbeQueryError(_PostgresProbeError):
-    """Asyncpg connected, but the read-only governance query failed."""
+    """Asyncpg connected, but the read-only governance query failed.
+
+    ``sqlstate`` is the server's error code when the worker reported one.
+    """
+
+    def __init__(self, message: str, *, sqlstate: str | None = None) -> None:
+        super().__init__(message)
+        self.sqlstate = sqlstate
 
 
 class _PostgresProbeContextMissingError(_PostgresProbeError):
@@ -2180,11 +2197,30 @@ class _PostgresProbeTimeoutError(_PostgresProbeError):
         self.partial_diagnostic = partial_diagnostic
 
 
+#: ``insufficient_privilege``: the only SQLSTATE that means a missing grant.
+_SQLSTATE_INSUFFICIENT_PRIVILEGE = "42501"
+#: The server went away under an open connection: a reachability failure,
+#: not something the query did (#4531).
+_SQLSTATE_CONNECTION_LOST = frozenset({"57P01", "57P02", "57P03"})
+_SQLSTATE_TEXT = re.compile(r"[0-9A-Z]{5}")
+
+
+def _postgres_probe_sqlstate(exc: BaseException) -> str | None:
+    """The SQLSTATE a probe query failure carried, if any."""
+    sqlstate = getattr(exc, "sqlstate", None)
+    if isinstance(exc, _PostgresProbeQueryError) and isinstance(sqlstate, str):
+        return sqlstate
+    return None
+
+
 def _postgres_probe_failure_kind(exc: BaseException) -> str:
     """Classify runtime impact without inferring it from rendered text."""
     if isinstance(exc, _PostgresProbeConnectionError):
         return "connection"
     if isinstance(exc, _PostgresProbeQueryError):
+        sqlstate = _postgres_probe_sqlstate(exc) or ""
+        if sqlstate.startswith("08") or sqlstate in _SQLSTATE_CONNECTION_LOST:
+            return "connection"
         return "runtime_database"
     if isinstance(exc, _PostgresProbeTimeoutError):
         return "diagnostic_timeout"
@@ -2258,7 +2294,7 @@ def _postgres_fetch_rows_in_process(
     except ProbeConnectionError as exc:
         raise _PostgresProbeConnectionError(str(exc)) from exc
     except ProbeQueryError as exc:
-        raise _PostgresProbeQueryError(str(exc)) from exc
+        raise _PostgresProbeQueryError(str(exc), sqlstate=exc.sqlstate) from exc
     except ProbeError as exc:
         raise _PostgresProbeError(str(exc)) from exc
 
@@ -2460,10 +2496,20 @@ def _fetch_postgres_rows_isolated(
             dsn_identity,
             child_env,
         )
+        if response.get("kind") == ERROR_KIND_QUERY:
+            sqlstate = response.get("sqlstate")
+            raise _PostgresProbeQueryError(
+                message,
+                sqlstate=(
+                    sqlstate
+                    if isinstance(sqlstate, str)
+                    and _SQLSTATE_TEXT.fullmatch(sqlstate)
+                    else None
+                ),
+            )
         error_type = {
             ERROR_KIND_CONNECTION: _PostgresProbeConnectionError,
             ERROR_KIND_DIAGNOSTIC: _PostgresProbeError,
-            ERROR_KIND_QUERY: _PostgresProbeQueryError,
         }.get(response.get("kind"), _PostgresProbeError)
         raise error_type(message)
 

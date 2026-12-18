@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 import sys
 
 ERROR_KIND_CONNECTION = "connection"
@@ -26,7 +27,32 @@ class ProbeConnectionError(ProbeError):
 
 
 class ProbeQueryError(ProbeError):
-    """The connection opened, but the governance query failed."""
+    """The connection opened, but the governance query failed.
+
+    ``sqlstate`` is the server's five-character error code when the driver
+    reported one, so the parent can say *why* the query failed (#4531): only
+    ``42501`` (``insufficient_privilege``) is a missing grant.
+    """
+
+    def __init__(self, message: str, *, sqlstate: str | None = None) -> None:
+        super().__init__(message)
+        self.sqlstate = sqlstate
+
+
+_SQLSTATE = re.compile(r"[0-9A-Z]{5}")
+
+
+def sqlstate_of(exc: BaseException) -> str | None:
+    """Return the first well-formed SQLSTATE in ``exc``'s cause chain."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        code = getattr(current, "sqlstate", None)
+        if isinstance(code, str) and _SQLSTATE.fullmatch(code):
+            return code
+        current = current.__cause__ or current.__context__
+    return None
 
 
 def _emit_phase(*, connected: bool) -> None:
@@ -83,7 +109,12 @@ async def _fetch_rows(
     except Exception as exc:
         with contextlib.suppress(Exception):
             await connection.close()
-        raise ProbeQueryError(str(exc)) from exc
+        sqlstate = sqlstate_of(exc)
+        if sqlstate is None and isinstance(exc, OSError):
+            # The socket failed under an open connection: that is a
+            # connection failure, not something the query itself did.
+            raise ProbeConnectionError(str(exc)) from exc
+        raise ProbeQueryError(str(exc), sqlstate=sqlstate) from exc
 
     rows = [list(record) for record in records]
     try:
@@ -131,9 +162,10 @@ def main() -> None:
             {"ok": False, "kind": ERROR_KIND_CONNECTION, "error": str(exc)}
         )
     except ProbeQueryError as exc:
-        output = json.dumps(
-            {"ok": False, "kind": ERROR_KIND_QUERY, "error": str(exc)}
-        )
+        response = {"ok": False, "kind": ERROR_KIND_QUERY, "error": str(exc)}
+        if exc.sqlstate is not None:
+            response["sqlstate"] = exc.sqlstate
+        output = json.dumps(response)
     except Exception as exc:  # noqa: BLE001 - protocol carries redacted text later
         output = json.dumps(
             {"ok": False, "kind": ERROR_KIND_DIAGNOSTIC, "error": str(exc)}

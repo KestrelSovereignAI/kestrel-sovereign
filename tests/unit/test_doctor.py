@@ -2374,6 +2374,155 @@ def test_asyncpg_worker_binds_query_to_expected_cluster_connection():
     ]
 
 
+class _SqlStateError(Exception):
+    """Stand-in for an asyncpg ``PostgresError``: only ``sqlstate`` matters."""
+
+    def __init__(self, message: str, sqlstate: str) -> None:
+        super().__init__(message)
+        self.sqlstate = sqlstate
+
+
+def _failing_query_connect(error: BaseException):
+    class _Connection:
+        async def fetchval(self, _sql):
+            return "cluster-a"
+
+        async def fetch(self, _sql, *_params):
+            raise error
+
+        async def close(self):
+            pass
+
+    async def connect(_dsn):
+        return _Connection()
+
+    return connect
+
+
+@pytest.mark.parametrize("sqlstate", ["42501", "42P01", "57014"])
+def test_asyncpg_worker_carries_the_query_sqlstate(sqlstate):
+    """#4531: the parent can only classify what the worker reports."""
+
+    from kestrel_sovereign.doctor import (
+        _postgres_fetch_rows_in_process,
+        _PostgresProbeQueryError,
+    )
+
+    with pytest.raises(_PostgresProbeQueryError) as raised:
+        _postgres_fetch_rows_in_process(
+            "postgresql://runtime/database",
+            "SELECT 1",
+            (),
+            connect=_failing_query_connect(_SqlStateError("boom", sqlstate)),
+        )
+
+    assert raised.value.sqlstate == sqlstate
+
+
+def test_asyncpg_worker_finds_the_sqlstate_under_a_wrapper():
+    from kestrel_sovereign.doctor import (
+        _postgres_fetch_rows_in_process,
+        _PostgresProbeQueryError,
+    )
+
+    try:
+        raise _SqlStateError("permission denied", "42501")
+    except _SqlStateError as inner:
+        wrapped = RuntimeError("query failed")
+        wrapped.__cause__ = inner
+
+    with pytest.raises(_PostgresProbeQueryError) as raised:
+        _postgres_fetch_rows_in_process(
+            "postgresql://runtime/database",
+            "SELECT 1",
+            (),
+            connect=_failing_query_connect(wrapped),
+        )
+
+    assert raised.value.sqlstate == "42501"
+
+
+def test_asyncpg_worker_reports_a_dropped_socket_as_a_connection_failure():
+    """A socket error under an open connection is not a query or grant fault."""
+
+    from kestrel_sovereign.doctor import (
+        _postgres_fetch_rows_in_process,
+        _postgres_probe_failure_kind,
+        _PostgresProbeConnectionError,
+    )
+
+    with pytest.raises(_PostgresProbeConnectionError) as raised:
+        _postgres_fetch_rows_in_process(
+            "postgresql://runtime/database",
+            "SELECT 1",
+            (),
+            connect=_failing_query_connect(ConnectionResetError("reset")),
+        )
+
+    assert _postgres_probe_failure_kind(raised.value) == "connection"
+
+
+@pytest.mark.parametrize(
+    ("sqlstate", "kind"),
+    [
+        ("42501", "runtime_database"),
+        ("42P01", "runtime_database"),
+        (None, "runtime_database"),
+        ("08006", "connection"),
+        ("57P01", "connection"),
+    ],
+)
+def test_query_failures_are_classified_by_sqlstate(sqlstate, kind):
+    from kestrel_sovereign.doctor import (
+        _postgres_probe_failure_kind,
+        _PostgresProbeQueryError,
+    )
+
+    error = _PostgresProbeQueryError("failed", sqlstate=sqlstate)
+
+    assert _postgres_probe_failure_kind(error) == kind
+
+
+@pytest.mark.parametrize(
+    ("reported", "expected"),
+    [("42501", "42501"), ("not-a-code", None), (42501, None), (None, None)],
+)
+def test_isolated_probe_transports_only_a_well_formed_sqlstate(
+    tmp_path,
+    monkeypatch,
+    reported,
+    expected,
+):
+    import subprocess
+
+    from kestrel_sovereign.doctor import (
+        _fetch_postgres_rows_isolated,
+        _PostgresProbeQueryError,
+    )
+
+    response = {"ok": False, "kind": "query", "error": "permission denied"}
+    if reported is not None:
+        response["sqlstate"] = reported
+
+    class _Process:
+        returncode = 0
+
+        def communicate(self, _payload, timeout):
+            return json.dumps(response), ""
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_k: _Process())
+
+    with pytest.raises(_PostgresProbeQueryError) as raised:
+        _fetch_postgres_rows_isolated(
+            "postgresql://runtime/database",
+            "SELECT 1",
+            postgres_env={},
+            postgres_cwd=str(tmp_path),
+        )
+
+    assert raised.value.sqlstate == expected
+
+
 def test_asyncpg_worker_rejects_query_connection_on_another_cluster():
     """A load-balancer reselection cannot be labelled with an earlier identity."""
 
@@ -4570,15 +4719,40 @@ def test_postgres_doctor_rejects_same_hold_evidence_url_without_probing(
         ("evidence", "connection", "evidence database is unreachable", ""),
         (
             "primary",
-            "query",
+            "query-42501",
             "requires EXECUTE on pg_catalog.pg_control_system",
             "",
         ),
         (
             "evidence",
-            "query",
+            "query-42501",
             "requires EXECUTE on pg_catalog.pg_control_system",
             "",
+        ),
+        # #4531: only insufficient_privilege is a missing grant.
+        (
+            "primary",
+            "query",
+            "cluster identity NOT verified: the identity query failed",
+            "requires EXECUTE",
+        ),
+        (
+            "evidence",
+            "query-42P01",
+            "the identity query failed with SQLSTATE 42P01",
+            "requires EXECUTE",
+        ),
+        (
+            "evidence",
+            "query-57P01",
+            "evidence database is unreachable",
+            "requires EXECUTE",
+        ),
+        (
+            "primary",
+            "query-08006",
+            "primary database is unreachable",
+            "requires EXECUTE",
         ),
         (
             "primary",
@@ -4615,9 +4789,15 @@ def test_postgres_doctor_probes_hold_database_connectivity_and_privilege(
 
     def _fail_cluster_probe(dsn, sql, params=(), **kwargs):
         if dsn == failed_dsn and "pg_control_system" in sql:
+            if failure.startswith("query"):
+                _kind, _, sqlstate = failure.partition("-")
+                error = doctor._PostgresProbeQueryError(
+                    "injected evidence probe failure"
+                )
+                error.sqlstate = sqlstate or None
+                raise error
             error_type = {
                 "connection": doctor._PostgresProbeConnectionError,
-                "query": doctor._PostgresProbeQueryError,
                 "timeout": doctor._PostgresProbeTimeoutError,
                 "tooling": doctor._PostgresProbeError,
             }[failure]
