@@ -34,6 +34,7 @@ from kestrel_sovereign.features.deploy.models import (
     ReadinessStatus,
 )
 from kestrel_sovereign.features.deploy.providers.azure_container import AzureContainerProvider
+from tests.shared.fake_release_backend import FAKE_DIGEST, FakeReleaseBackend
 
 
 # Repo root: tests/unit/<this_file> -> ../../ -> repo root.
@@ -145,9 +146,9 @@ def test_dev_profile_uses_multi_agent_image(live_config):
     """The dev service runs the multi-agent host (Kestrel + kestrel-demo).
 
     With ``deployment_mode = "multi_agent"``,
-    :meth:`DeployManagerCore.build_image_reference` resolves to
-    ``gcr.io/<project>/kestrel-multi_agent:<tag>`` — matching what
-    ``kestrel deploy build`` and ``.github/workflows/deploy.yml`` push.
+    :meth:`DeployManagerCore.image_name_for` names ``kestrel-multi_agent``
+    — matching what ``kestrel deploy build`` and
+    ``.github/workflows/deploy.yml`` push.
     """
     manager = DeployManager(config=live_config)
     dev = manager.get_profile("dev")
@@ -158,11 +159,8 @@ def test_dev_profile_uses_multi_agent_image(live_config):
         "the kestrel-multi_agent image (matches build.sh / deploy.yml)."
     )
 
-    ref = manager.build_image_reference("dev", "v1.2.3")
-    assert ref.endswith("/kestrel-multi_agent:v1.2.3"), (
-        f"Expected dev image ref to end with /kestrel-multi_agent:v1.2.3, "
-        f"got {ref!r}. build_image_reference may have lost the multi_agent "
-        f"suffix logic."
+    assert manager.image_name_for("dev") == "kestrel-multi_agent", (
+        "image_name_for may have lost the multi_agent suffix logic."
     )
 
 
@@ -327,10 +325,7 @@ def test_prod_profile_uses_single_agent_image(live_config):
         "is not implemented."
     )
 
-    ref = manager.build_image_reference("prod", "v1.2.3")
-    assert ref.endswith("/kestrel:v1.2.3"), (
-        f"Expected prod image ref to end with /kestrel:v1.2.3, got {ref!r}."
-    )
+    assert manager.image_name_for("prod") == "kestrel"
 
 
 def test_multi_agent_dev_profile_has_bash_parity_secrets(live_config):
@@ -610,14 +605,14 @@ def test_kestrel_allowed_emails_expansion(live_config, monkeypatch):
     )
 
 
-def test_build_image_reference_uses_profile_scoped_project(live_config):
+def test_profile_scoped_project_picks_the_registry(live_config):
     """Codex review on the final epic→main PR: when a profile sets its
-    own ``gcp_project_id``, ``build_image_reference`` must use THAT
-    project, not the manager-level value. Otherwise a config with a
-    profile-scoped override silently builds the wrong image ref.
+    own ``gcp_project_id``, its images must come from THAT project's
+    registry, not the manager-level one. The registry is the profile's
+    backend (``get_provider``), bound to the profile's project.
 
     This synthetic config has manager=alpha, dev=alpha, prod=beta —
-    the prod image ref must point at beta.
+    the prod backend must be beta's.
     """
     config = {
         "manager": {"gcp_project_id": "alpha-project", "image_name": "kestrel"},
@@ -637,14 +632,25 @@ def test_build_image_reference_uses_profile_scoped_project(live_config):
         },
     }
     manager = DeployManager(config=config)
+    from kestrel_sovereign.features.deploy import core as core_mod
+    from kestrel_sovereign.features.deploy.providers.cloudrun import CloudRunProvider
 
-    assert (
-        manager.build_image_reference("dev", "v1")
-        == "gcr.io/alpha-project/kestrel:v1"
+    class _Registry(CloudRunProvider):
+        def __init__(self, project_id):
+            self.project_id = project_id
+
+    real_cls = core_mod.CloudRunProvider
+    core_mod.CloudRunProvider = _Registry
+    try:
+        dev, prod = manager.get_provider("dev"), manager.get_provider("prod")
+    finally:
+        core_mod.CloudRunProvider = real_cls
+
+    assert dev.image_repository(manager.get_profile("dev"), "kestrel") == (
+        "gcr.io/alpha-project/kestrel"
     )
-    assert (
-        manager.build_image_reference("prod", "v1")
-        == "gcr.io/beta-project/kestrel:v1"
+    assert prod.image_repository(manager.get_profile("prod"), "kestrel") == (
+        "gcr.io/beta-project/kestrel"
     ), "prod profile's gcp_project_id must override the manager-level value"
 
 
@@ -735,7 +741,7 @@ async def test_deploy_profile_rejects_empty_string_placeholder(
     monkeypatch.setenv("KESTREL_ALLOWED_EMAILS", "")
     manager = DeployManager(config=live_config)
 
-    result = await manager.deploy_profile("dev")
+    result = await manager.deploy_profile("dev", tag="v1.2.3")
 
     assert result["success"] is False
     msg = result["error"]
@@ -783,20 +789,7 @@ async def test_deploy_profile_rejects_empty_tag(live_config, monkeypatch):
     assert "Refusing to deploy 'dev'" in result["error"]
 
 
-class _StubProvider:
-    """Records the image/profile passed to ``deploy`` without contacting
-    any cloud. Used to assert the moving-alias guard's pass/fail
-    behavior without ever reaching real provider code, even when GCP
-    or Azure credentials happen to be present in the test env."""
-
-    def __init__(self):
-        self.deploy_calls: list[dict] = []
-
-    async def deploy(self, *, image, service_name, profile):
-        self.deploy_calls.append(
-            {"image": image, "service_name": service_name, "profile": profile}
-        )
-        return {"service_url": "https://stub", "revision": "stub-rev-1"}
+_StubProvider = FakeReleaseBackend
 
 
 def _install_offline_stubs(manager, monkeypatch) -> _StubProvider:
@@ -828,36 +821,28 @@ async def test_deploy_profile_accepts_concrete_version_tag(
 
     assert result["success"] is True
     assert len(stub.deploy_calls) == 1
-    assert stub.deploy_calls[0]["image"].endswith(":v0.15.1"), (
-        f"unexpected image ref: {stub.deploy_calls[0]['image']}"
-    )
+    # The tag names the push; the deploy pins the digest read back for it.
+    assert stub.digest_reads == [("kestrel-multi_agent", "v0.15.1")]
+    deployed = stub.deploy_calls[0]["image"]
+    assert str(deployed) == f"gcr.io/test-project/kestrel-multi_agent@{FAKE_DIGEST}"
+    assert result["image"] == str(deployed)
 
 
 @pytest.mark.asyncio
-async def test_deploy_profile_latest_tag_allowed_on_azure(
-    live_config, monkeypatch
-):
-    """Codex review caught: the moving-alias guard is Cloud Run-specific
-    (Admin v2 ``update_service`` compares image strings; #1441). Azure
-    Container Apps deploys are not known to share this bug, so the
-    guard must NOT block ``kestrel deploy azure-dev`` with the CLI
-    default tag — that would be a brand-new regression for an
-    unrelated provider. Provider + health check stubbed to keep this
-    fully offline."""
-    for var in (
-        "OPENAI_API_KEY", "KESTREL_API_KEY", "KESTREL_DATA_KEY",
-        "LIGHTHOUSE_API_KEY",
-    ):
-        monkeypatch.setenv(var, "test-placeholder")
+async def test_deploy_profile_latest_tag_refused_on_azure_too(live_config, monkeypatch):
+    """au-4412-1 C1: the moving-alias guard is no longer Cloud Run-only.
+    ``latest`` names whatever was pushed last on every registry, so Azure
+    refuses it before the backend is asked anything."""
     manager = DeployManager(config=live_config)
     stub = _install_offline_stubs(manager, monkeypatch)
 
-    result = await manager.deploy_profile("azure-dev", tag="latest")
+    for tag in ("latest", "current", "LATEST"):
+        result = await manager.deploy_profile("azure-dev", tag=tag)
 
-    # Guard must not fire for non-Cloud-Run providers.
-    assert result["success"] is True
-    assert len(stub.deploy_calls) == 1
-    assert stub.deploy_calls[0]["image"].endswith(":latest")
+        assert result["success"] is False
+        assert result["error"].startswith("Refusing to deploy 'azure-dev': image tag")
+    assert stub.digest_reads == []
+    assert stub.deploy_calls == []
 
 
 @pytest.mark.asyncio
@@ -879,7 +864,7 @@ async def test_deploy_profile_rejects_unresolved_placeholders(
     # deploy_profile catches DeployManagerError and returns it in the
     # ``error`` field of the result dict (matches the shape both the
     # agent !deploy tool and the kestrel deploy CLI render).
-    result = await manager.deploy_profile("dev")
+    result = await manager.deploy_profile("dev", tag="v1.2.3")
 
     assert result["success"] is False
     assert "unresolved" in result["error"]

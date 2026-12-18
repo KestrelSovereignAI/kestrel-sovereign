@@ -848,12 +848,13 @@ Scales to zero when idle ($0/month), auto-scales under load. Each sovereign agen
 # One-time: set up GCP secrets from .env
 uv run kestrel deploy secrets sync
 
-# Build and push to GCR (both single-agent and multi_agent images)
-uv run kestrel deploy build
+# Build and push to GCR (both single-agent and multi_agent images) under one
+# concrete tag; `latest` is refused, and the deploy pins the pushed digest
+uv run kestrel deploy build --tag v1.2.3
 
 # Deploy to dev (multi-agent host, always warm) or prod (single-agent, auto-scales)
-uv run kestrel deploy dev
-uv run kestrel deploy prod
+uv run kestrel deploy dev --tag v1.2.3
+uv run kestrel deploy prod --tag v1.2.3
 ```
 
 Profiles live in [`deploy_config.toml`](https://github.com/KestrelSovereignAI/kestrel-sovereign/blob/main/deploy_config.toml). See [`docs/deployment/README.md`](https://github.com/KestrelSovereignAI/kestrel-sovereign/blob/main/docs/deployment/README.md) for the full runbook (status, logs, teardown, health).

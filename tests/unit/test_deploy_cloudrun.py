@@ -18,6 +18,11 @@ pytest.importorskip("google.cloud.run_v2", reason="google-cloud-run not installe
 from google.api_core.exceptions import NotFound, ServiceUnavailable
 from google.cloud.run_v2.types import Condition
 
+from kestrel_sovereign.features.deploy.contract import (
+    ImageDigestRef,
+    SecretStoreKind,
+    VersionedSecretRef,
+)
 from kestrel_sovereign.features.deploy.models import (
     DeploymentProfile,
     DeployManagerError,
@@ -28,8 +33,20 @@ from kestrel_sovereign.features.deploy.providers.cloudrun import (
     _apply_managed_template,
     _secret_file_volume_name,
 )
+from kestrel_sovereign.features.deploy.secrets import parse_secret_reference
 from tests.shared.environment_guard import unset_environment
 from tests.shared.failure_log_records import failure_records
+
+IMAGE = ImageDigestRef("gcr.io/test-project/kestrel", "sha256:" + "b" * 64)
+
+
+def _refs(profile):
+    """The pinned refs a release resolves for ``profile``: version 1 when unpinned."""
+    refs = {}
+    for key, reference in profile.secrets.items():
+        name, version = parse_secret_reference(reference)
+        refs[key] = VersionedSecretRef(SecretStoreKind.SECRET_MANAGER, name, version or "1")
+    return refs
 
 
 def test_pinned_secret_files_are_created_and_reconciled(deployment_profile):
@@ -263,8 +280,8 @@ def deployment_profile():
             "KESTREL_DEPLOYMENT_PERSISTENCE": "ephemeral_demo",
         },
         secrets={
-            "OPENAI_API_KEY": "kestrel-openai-key:latest",
-            "KESTREL_API_KEY": "kestrel-api-key:latest",
+            "OPENAI_API_KEY": "kestrel-openai-key",
+            "KESTREL_API_KEY": "kestrel-api-key:3",
         },
     )
 
@@ -440,9 +457,9 @@ class TestCloudRunProviderDeploy:
         provider._services_client = mock_client
 
         result = await provider.deploy(
-            image="gcr.io/test-project/kestrel:latest",
+            image=IMAGE,
             service_name="kestrel-dev",
-            profile=deployment_profile,
+            profile=deployment_profile, secrets=_refs(deployment_profile),
         )
 
         assert result["service_url"] == "https://kestrel-dev-abc123.run.app"
@@ -488,9 +505,9 @@ class TestCloudRunProviderDeploy:
 
         with pytest.raises(DeployManagerError, match="explicitly set persistence_mode"):
             await provider.deploy(
-                image="gcr.io/test-project/kestrel:immutable",
+                image=IMAGE,
                 service_name="kestrel-dev",
-                profile=unsafe,
+                profile=unsafe, secrets=_refs(unsafe),
             )
 
     @pytest.mark.asyncio
@@ -518,9 +535,9 @@ class TestCloudRunProviderDeploy:
 
         with pytest.raises(DeployManagerError, match="requires KESTREL_DB_BACKEND=postgres"):
             await provider.deploy(
-                image="gcr.io/test-project/kestrel:immutable",
+                image=IMAGE,
                 service_name="kestrel-prod",
-                profile=durable,
+                profile=durable, secrets=_refs(durable),
                 env_vars={"KESTREL_DB_BACKEND": "sqlite"},
             )
 
@@ -547,9 +564,9 @@ class TestCloudRunProviderDeploy:
         provider._services_client = mock_client
 
         result = await provider.deploy(
-            image="gcr.io/test-project/kestrel:latest",
+            image=IMAGE,
             service_name="kestrel-dev",
-            profile=deployment_profile,
+            profile=deployment_profile, secrets=_refs(deployment_profile),
         )
 
         assert result["service_url"] == "https://kestrel-dev-xyz789.run.app"
@@ -578,8 +595,8 @@ class TestCloudRunProviderDeploy:
 
         with pytest.raises(DeployManagerError, match="single-container"):
             await provider.deploy(
-                image="gcr.io/test-project/kestrel:v1",
-                service_name="kestrel-dev", profile=deployment_profile)
+                image=IMAGE,
+                service_name="kestrel-dev", profile=deployment_profile, secrets=_refs(deployment_profile))
 
         client.update_service.assert_not_called()
         client.create_service.assert_not_called()
@@ -612,9 +629,9 @@ class TestCloudRunProviderDeploy:
 
         with pytest.raises(DeployManagerError, match="probe port conflicts"):
             await provider.deploy(
-                image="gcr.io/test-project/kestrel:v1",
+                image=IMAGE,
                 service_name="kestrel-dev",
-                profile=replace(deployment_profile, port=9090),
+                profile=replace(deployment_profile, port=9090), secrets=_refs(replace(deployment_profile, port=9090)),
             )
 
         client.update_service.assert_not_called()
@@ -645,9 +662,9 @@ class TestCloudRunProviderDeploy:
         provider._services_client = mock_client
 
         result = await provider.deploy(
-            image="gcr.io/test-project/kestrel:v1",
+            image=IMAGE,
             service_name="kestrel-dev",
-            profile=deployment_profile,
+            profile=deployment_profile, secrets=_refs(deployment_profile),
         )
 
         assert result["status"] == "active"
@@ -673,9 +690,9 @@ class TestCloudRunProviderDeploy:
 
         with pytest.raises(DeployManagerError, match="lookup unavailable"):
             await provider.deploy(
-                image="gcr.io/test-project/kestrel:latest",
+                image=IMAGE,
                 service_name="kestrel-dev",
-                profile=deployment_profile,
+                profile=deployment_profile, secrets=_refs(deployment_profile),
             )
 
         mock_client.create_service.assert_not_called()
@@ -694,9 +711,9 @@ class TestCloudRunProviderDeploy:
 
         with pytest.raises(asyncio.CancelledError):
             await provider.deploy(
-                image="gcr.io/test-project/kestrel:latest",
+                image=IMAGE,
                 service_name="kestrel-dev",
-                profile=deployment_profile,
+                profile=deployment_profile, secrets=_refs(deployment_profile),
             )
 
         mock_client.create_service.assert_not_called()
@@ -750,9 +767,9 @@ class TestCloudRunProviderDeploy:
         provider._services_client = mock_client
 
         await provider.deploy(
-            image="gcr.io/test-project/kestrel:latest",
+            image=IMAGE,
             service_name="kestrel-dev",
-            profile=deployment_profile,
+            profile=deployment_profile, secrets=_refs(deployment_profile),
         )
 
         sent = mock_client.update_service.call_args.kwargs["service"]
@@ -765,9 +782,7 @@ class TestCloudRunProviderDeploy:
         )
         assert sent.labels["team"] == "platform"
         # And the fields Kestrel manages were (re)applied.
-        assert sent.template.containers[0].image == (
-            "gcr.io/test-project/kestrel:latest"
-        )
+        assert sent.template.containers[0].image == str(IMAGE)
         assert list(sent.template.containers[0].volume_mounts), "provider update lost the Cloud SQL socket mount"
         assert sent.template.containers[0].volume_mounts[0].mount_path == "/cloudsql"
         assert sent.template.containers[0].startup_probe.tcp_socket.port == 8080
@@ -795,9 +810,9 @@ class TestCloudRunProviderDeploy:
 
         # Deploy with additional env vars
         result = await provider.deploy(
-            image="gcr.io/test-project/kestrel:latest",
+            image=IMAGE,
             service_name="kestrel-dev",
-            profile=deployment_profile,
+            profile=deployment_profile, secrets=_refs(deployment_profile),
             env_vars={"CUSTOM_VAR": "custom_value"},
         )
 
@@ -1008,7 +1023,7 @@ class TestFailureLogRecords:
 
         with caplog.at_level(logging.INFO, logger=CLOUD_RUN_LOGGER):
             with pytest.raises(DeployManagerError, match="^Deployment failed: 503 API down$"):
-                await provider.deploy("gcr.io/p/i:1", "kestrel-dev", deployment_profile)
+                await provider.deploy(IMAGE, "kestrel-dev", deployment_profile, None, _refs(deployment_profile))
 
         assert failure_records(caplog) == [
             (CLOUD_RUN_LOGGER, logging.ERROR, "Deployment failed: 503 API down", error)

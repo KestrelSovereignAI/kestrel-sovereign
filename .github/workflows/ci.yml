@@ -755,7 +755,7 @@ jobs:
         run: uv sync --frozen --extra cloud
 
       - name: Validate cloud provider test dependencies
-        run: uv run --frozen --extra cloud python -c "import google.cloud.run_v2; import azure.mgmt.appcontainers"
+        run: uv run --frozen --extra cloud python -c "import google.cloud.run_v2; import google.cloud.secretmanager; import azure.mgmt.appcontainers; import azure.keyvault.secrets; import azure.mgmt.msi"
 
       # jsdom (a devDependency) is required by tests/frontend. The lockfile's
       # `file:../kestrel-flight` entry is a symlink npm tolerates when the

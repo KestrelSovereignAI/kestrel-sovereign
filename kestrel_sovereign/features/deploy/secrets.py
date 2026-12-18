@@ -1,23 +1,32 @@
-"""GCP Secret Manager sync — port of ``scripts/cloudrun/setup_secrets.sh``.
+"""The secret-store half of the release contract, and Secret Manager sync.
 
-This module is the Python port of the bash setup script for sub-PR 1.2 of
-epic #1050 (host-side bash → Python). The original script hardcoded three
-secret names; this implementation derives the (env-var → secret-name)
-mapping from ``deploy_config.toml``'s ``[profiles.*.secrets]`` sections.
+``SecretStore`` (#4412 item 2, rv-4412-1) is how a release names secrets:
+by pinned reference, never by value. A profile's ``[secrets]`` entry names
+a secret in the profile's own store, ``<name>`` or ``<name>:<version>``; a
+store resolves it to one :class:`~.contract.VersionedSecretRef` when the
+release is made, and the provider's deploy call takes only those refs.
+A sync only ever adds a version, and reports the version it added.
+
+Secret Manager sync is the Python port of ``scripts/cloudrun/setup_secrets.sh``
+(sub-PR 1.2 of epic #1050). It derives the (env-var → secret-name) mapping
+from ``deploy_config.toml``'s ``[profiles.*.secrets]`` sections.
 ``[secret_sync].operator_managed`` reserves named credentials for explicit
 operator provisioning outside the local .env sync.
 
 Public surface
 --------------
 
+* :class:`SecretStore` — the interface a backend implements.
+* :func:`parse_secret_reference` — the profile entry grammar.
 * :func:`derive_secret_mapping` — extract the ``{env_var: secret_name}``
   dict from a parsed deploy config (single profile or all, deduped).
 * :func:`load_env_file` — thin wrapper around ``dotenv.dotenv_values``.
-* :func:`sync_secret` — create-or-update a single secret in GCP Secret
-  Manager.
+* :func:`sync_secret` — add a version to a single secret in GCP Secret
+  Manager (creating the secret if absent) and report the pinned ref.
+* :func:`resolve_secret_manager_version` — pin a Secret Manager reference.
 * :func:`sync_all_secrets` — orchestrator used by the CLI; iterates the
-  derived mapping, reads values from .env, and reports a per-secret
-  result.
+  derived mapping, reads values from .env, and syncs each through a
+  :class:`SecretStore`.
 
 Independence from :class:`DeployManager`
 ----------------------------------------
@@ -44,11 +53,95 @@ project setup time.
 from __future__ import annotations
 
 import logging
+import re
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+from .contract import (
+    InexactIdentityError,
+    SecretStoreKind,
+    VersionedSecretRef,
+)
+from .models import DeployManagerError
+
+if TYPE_CHECKING:
+    from .models import DeploymentProfile
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# The profile reference grammar and the store interface
+# ---------------------------------------------------------------------------
+
+# ``<name>`` or ``<name>:<version>``, in the characters secret names and
+# versions of every supported store use. No ``/``, ``$`` or whitespace: an
+# entry names a secret in the profile's own store and cannot name another
+# project, vault or URI, or carry a ``${VAR}`` value.
+_SECRET_REFERENCE = re.compile(r"(?P<name>[A-Za-z0-9_-]+)(?::(?P<version>[A-Za-z0-9]+))?")
+_MOVING_VERSIONS = frozenset({"latest", "current"})
+
+
+def parse_secret_reference(reference: object) -> Tuple[str, Optional[str]]:
+    """Split a profile ``[secrets]`` entry into ``(name, version or None)``.
+
+    ``None`` means "pin the store's current version when the release is
+    made". The name and version are checked against the store's own rules
+    when the store builds the :class:`~.contract.VersionedSecretRef`.
+
+    Raises:
+        InexactIdentityError: the entry is not ``<name>`` or
+            ``<name>:<version>``, or its version is ``latest``/``current``.
+            The message never repeats an entry that could be a value.
+        TypeError: ``reference`` is not a ``str``.
+    """
+    if type(reference) is not str:
+        raise TypeError(f"a secret reference must be a str, not {type(reference).__name__}")
+    match = _SECRET_REFERENCE.fullmatch(reference)
+    if match is None:
+        raise InexactIdentityError(
+            "a [secrets] entry must be <name> or <name>:<version>, naming a secret "
+            "in the profile's own store; it is never a value, a URI or another store"
+        )
+    name, version = match["name"], match["version"]
+    if version is not None and version.lower() in _MOVING_VERSIONS:
+        raise InexactIdentityError(
+            f"secret reference {reference!r} pins the moving alias {version!r}; "
+            f"write {name!r} to pin the current version when the release is made, "
+            f"or {name}:<version>"
+        )
+    return name, version
+
+
+def secret_ref_text(ref: VersionedSecretRef) -> str:
+    """``<name>:<version>``: how a pinned ref is written back into a profile."""
+    return f"{ref.name}:{ref.version}"
+
+
+class SecretStore(ABC):
+    """A backend's secret store (#4412 item 2): refs in, refs out.
+
+    :meth:`resolve_secret` is the RESOLVE_SECRET operation. A store that can
+    also add versions defines ``sync_secrets(profile, values, *, dry_run)``,
+    returning one :class:`SecretSyncResult` per entry of ``values`` (secret
+    name -> value) in order, and declares SYNC_SECRETS. Having the method is
+    not the declaration (X1); a store that cannot sync does not define it.
+    """
+
+    #: The kind of reference this store resolves.
+    secret_store_kind: SecretStoreKind
+
+    @abstractmethod
+    def resolve_secret(
+        self, profile: "DeploymentProfile", reference: str
+    ) -> VersionedSecretRef:
+        """Pin ``reference`` (a profile ``[secrets]`` entry) to one version.
+
+        The version must exist and be enabled. Only metadata is read: the
+        secret's value never enters this process.
+        """
 
 
 # ---------------------------------------------------------------------------
@@ -78,30 +171,27 @@ class SecretSyncResult:
     * ``"error"`` — GCP API call raised. Detail carries the message.
     * ``"dry-run-create"`` / ``"dry-run-update"`` — would-be action under
       ``--dry-run``; nothing was actually mutated.
+
+    ``ref`` is the version a ``created``/``updated`` sync added, pinned,
+    exactly as the store reported it; ``None`` for every other action.
     """
 
     secret_name: str
     env_var: str
     action: str
     detail: str = ""
+    ref: Optional[VersionedSecretRef] = None
 
 
 # ---------------------------------------------------------------------------
 # Config-driven mapping
 # ---------------------------------------------------------------------------
 
-# A Secret Manager secret reference in ``deploy_config.toml`` looks like
-# ``"<secret-name>:<version>"`` — e.g. ``"kestrel-openai-key:latest"``.
-# We deliberately do not validate the secret-name character class here:
-# GCP allows ``[A-Za-z0-9_-]+`` (no leading-letter restriction), and the
-# CloudRunProvider will mount whatever name the operator wrote regardless.
-# An overly strict regex was a real bug — codex caught a case where a
-# valid name starting with a digit or underscore was silently skipped,
-# leaving deploys without their Secret Manager entries.
-#
-# The only thing we *must* exclude is the ``${VAR}`` substitution shape
-# used by the azure-style profile section — those aren't GCP Secret
-# Manager refs and would point at nothing if synced.
+# A Cloud Run profile's ``[secrets]`` entry is a reference in the grammar of
+# :func:`parse_secret_reference`: ``<secret-name>`` or
+# ``<secret-name>:<version>``. The sync adds a version to the named secret,
+# so the version an entry pins does not matter to it. An entry that is not
+# a reference is refused rather than skipped: a deploy refuses it too.
 
 
 def _is_gcp_profile(profile_data: Optional[Dict[str, Any]]) -> bool:
@@ -113,37 +203,6 @@ def _is_gcp_profile(profile_data: Optional[Dict[str, Any]]) -> bool:
     """
     provider = ((profile_data or {}).get("provider") or "cloudrun").lower()
     return provider in {"cloudrun", "cloud_run"}
-
-
-def _is_secret_manager_ref(value: str) -> bool:
-    """Return True if ``value`` looks like a GCP Secret Manager
-    ``<secret-name>:<version>`` reference.
-
-    ``${...}`` substitution placeholders (azure-style) and values that
-    don't have the ``name:version`` colon shape are excluded so we don't
-    try to sync azure profiles or create garbage entries. We DON'T
-    validate the secret-name character class — let the GCP API itself
-    reject malformed names with a clear error rather than reinventing
-    its (changing) rules here.
-    """
-    if not isinstance(value, str):
-        return False
-    if value.startswith("${") and value.endswith("}"):
-        return False
-    if ":" not in value:
-        return False
-    name, _, version = value.partition(":")
-    # Both halves must be non-empty; ``${...}`` has already been excluded
-    # above so any leftover leading-``$`` would be a config typo and is
-    # safer skipped than synced.
-    if not name or not version or name.startswith("$"):
-        return False
-    return True
-
-
-def _strip_version(secret_ref: str) -> str:
-    """``"kestrel-openai-key:latest"`` → ``"kestrel-openai-key"``."""
-    return secret_ref.split(":", 1)[0]
 
 
 def derive_secret_mapping(
@@ -161,13 +220,13 @@ def derive_secret_mapping(
 
     Returns:
         Mapping from environment-variable name to GCP Secret Manager
-        secret name (without the ``:version`` suffix). Values like
-        ``${AZURE_OPENAI_KEY}`` are skipped — they're azure-style
-        substitutions, not Secret Manager refs.
+        secret name (without the ``:version`` suffix).
 
     Raises:
         ValueError: If two profiles map the same env var to different
-            synchronized secret names, or the operator-managed list is malformed.
+            synchronized secret names, an entry is not a secret reference
+            (a ``${VAR}`` value, a URI, a ``:latest`` pin), or the
+            operator-managed list is malformed.
         KeyError: If ``profile`` is given but doesn't exist in the config.
     """
     profiles = deploy_config.get("profiles", {}) or {}
@@ -220,14 +279,13 @@ def derive_secret_mapping(
     for prof_name, prof_data in profile_iter:
         secrets_section = (prof_data or {}).get("secrets", {}) or {}
         for env_var, raw_value in secrets_section.items():
-            if not _is_secret_manager_ref(raw_value):
-                logger.debug(
-                    "skipping non-Secret-Manager ref in profile=%s: %s=%r",
-                    prof_name, env_var, raw_value,
-                )
-                continue
-
-            secret_name = _strip_version(raw_value)
+            try:
+                secret_name, _ = parse_secret_reference(raw_value)
+            except TypeError as e:
+                raise ValueError(f"profile '{prof_name}' secrets.{env_var}: {e}") from e
+            except InexactIdentityError as e:
+                # The message never repeats the entry: it may be a value.
+                raise ValueError(f"profile '{prof_name}' secrets.{env_var}: {e}") from e
             if secret_name in operator_managed_names:
                 continue
             existing = mapping.get(env_var)
@@ -298,6 +356,82 @@ def _secret_path(client: Any, project_id: str, secret_name: str) -> str:
     return client.secret_path(project_id, secret_name)
 
 
+# What Secret Manager names a version: ``projects/<id or number>/secrets/
+# <name>/versions/<n>``. The project segment is often the project NUMBER,
+# so only the secret and version are read from it.
+_SECRET_MANAGER_VERSION = re.compile(
+    r"projects/[^/]+/secrets/(?P<secret>[^/]+)/versions/(?P<version>[^/]+)"
+)
+
+
+def _secret_manager_ref(resource_name: object, secret_name: str) -> VersionedSecretRef:
+    """The pinned ref for a version resource name Secret Manager returned.
+
+    Raises:
+        DeployManagerError: the name is not a version of ``secret_name``.
+        InexactIdentityError: its version is not a pinned version number.
+    """
+    match = (
+        _SECRET_MANAGER_VERSION.fullmatch(resource_name)
+        if isinstance(resource_name, str)
+        else None
+    )
+    if match is None or match["secret"] != secret_name:
+        raise DeployManagerError(
+            f"Secret Manager returned {resource_name!r}, not a version of {secret_name!r}"
+        )
+    return VersionedSecretRef(SecretStoreKind.SECRET_MANAGER, secret_name, match["version"])
+
+
+def resolve_secret_manager_version(
+    client: Any, project_id: str, reference: str
+) -> VersionedSecretRef:
+    """Pin a ``[secrets]`` entry to one enabled Secret Manager version.
+
+    ``<name>`` pins the version that is current now; ``<name>:<n>`` must
+    name an existing version. Either way the version's state must be
+    ``ENABLED``. Only version metadata is read (``versions.get``), never a
+    payload.
+
+    Raises:
+        InexactIdentityError: the entry is not a valid reference.
+        DeployManagerError: the version does not exist, is not enabled, or
+            the lookup failed. The message names the secret and project.
+    """
+    from google.api_core import exceptions as gcp_exc
+    from google.cloud.secretmanager import SecretVersion
+
+    name, version = parse_secret_reference(reference)
+    if version is not None:
+        # Validates the pinned form before the API is asked.
+        VersionedSecretRef(SecretStoreKind.SECRET_MANAGER, name, version)
+    path = f"projects/{project_id}/secrets/{name}/versions/{version or 'latest'}"
+    which = f"version {version}" if version else "the current version"
+    try:
+        found = client.get_secret_version(request={"name": path})
+    except gcp_exc.NotFound as error:
+        raise DeployManagerError(
+            f"Secret Manager has no {which} of secret {name!r} in project {project_id!r}"
+        ) from error
+    except gcp_exc.GoogleAPICallError as error:
+        raise DeployManagerError(
+            f"Secret Manager lookup of {which} of secret {name!r} in project "
+            f"{project_id!r} failed: {error}"
+        ) from error
+    if found.state != SecretVersion.State.ENABLED:
+        state = getattr(found.state, "name", found.state)
+        raise DeployManagerError(
+            f"{which} of secret {name!r} in project {project_id!r} is {state}, not ENABLED"
+        )
+    ref = _secret_manager_ref(found.name, name)
+    if version is not None and ref.version != version:
+        raise DeployManagerError(
+            f"Secret Manager answered version {ref.version} of secret {name!r} "
+            f"when asked for version {version}"
+        )
+    return ref
+
+
 def sync_secret(
     client: Any,
     project_id: str,
@@ -306,11 +440,13 @@ def sync_secret(
     *,
     dry_run: bool = False,
 ) -> SecretSyncResult:
-    """Create-or-update a single secret in GCP Secret Manager.
+    """Add a version to a single secret in GCP Secret Manager.
 
     Behaviour mirrors ``setup_secrets.sh``: if ``get_secret`` returns the
     secret exists, we add a new version; otherwise we ``create_secret``
     (replication policy ``automatic``) and then add the initial version.
+    A sync never changes an existing version. The result's ``ref`` is the
+    version Secret Manager reports it added.
 
     Args:
         client: A constructed
@@ -375,7 +511,7 @@ def sync_secret(
         # Add the version — this is the same call for both create and
         # update; Secret Manager versions are independent of the secret
         # container.
-        client.add_secret_version(
+        added = client.add_secret_version(
             request={
                 "parent": secret_full_path,
                 "payload": {"data": value.encode("utf-8")},
@@ -389,11 +525,24 @@ def sync_secret(
             detail=f"{type(e).__name__}: {e}",
         )
 
+    try:
+        ref = _secret_manager_ref(added.name, secret_name)
+    except DeployManagerError as e:
+        # The version was added but cannot be pinned from the answer; a
+        # sync that cannot say which version it added has not succeeded.
+        return SecretSyncResult(
+            secret_name=secret_name,
+            env_var="",
+            action=ACTION_ERROR,
+            detail=f"added a version but could not pin it: {e}",
+        )
+
     return SecretSyncResult(
         secret_name=secret_name,
         env_var="",
         action=ACTION_CREATED if not secret_exists else ACTION_UPDATED,
         detail="",
+        ref=ref,
     )
 
 
@@ -404,35 +553,34 @@ def sync_secret(
 def sync_all_secrets(
     deploy_config: Dict[str, Any],
     env_path: Path,
-    project_id: str,
+    store: Any,
     *,
     profile: Optional[str] = None,
     dry_run: bool = False,
 ) -> List[SecretSyncResult]:
-    """Sync every secret in ``deploy_config`` to GCP Secret Manager.
+    """Sync every secret in ``deploy_config`` through ``store``.
 
-    The Secret Manager API must be enabled on ``project_id`` before this
-    call. We deliberately do NOT call ``gcloud services enable
+    ``store`` is a backend that declares SYNC_SECRETS; the caller checks
+    the declaration before calling (X1). Today that is the Cloud Run
+    backend's Secret Manager, whose API must be enabled on the project
+    first. We deliberately do NOT call ``gcloud services enable
     secretmanager.googleapis.com`` (that would defeat the
-    Windows-friendly point of the bash-to-Python port). Enable it once
-    via the GCP console or, on a *nix box,
-    ``gcloud services enable secretmanager.googleapis.com``.
+    Windows-friendly point of the bash-to-Python port).
 
     Args:
         deploy_config: Parsed ``deploy_config.toml`` dict.
         env_path: Path to the ``.env`` file with secret values.
-        project_id: GCP project ID.
+        store: The backend that adds the versions.
         profile: If given, only that profile's secrets are synced.
-        dry_run: If True, no Secret Manager mutations are made and no
-            ``SecretManagerServiceClient`` is constructed for the
-            mutation path. ``get_secret`` calls are still issued via the
-            client so the preview reflects which secrets exist.
+        dry_run: If True, the store mutates nothing; it may still read
+            which secrets exist so the preview reflects reality.
 
     Returns:
         One :class:`SecretSyncResult` per secret-mapping entry. Missing
         env-var values produce a ``"skipped"`` result; no exception is
         raised so a partial sync (e.g. only OPENAI_API_KEY set in .env)
-        succeeds for the present keys.
+        succeeds for the present keys. A synced entry carries the pinned
+        ref of the version it added.
     """
     mapping = derive_secret_mapping(deploy_config, profile=profile)
 
@@ -445,13 +593,6 @@ def sync_all_secrets(
         return []
 
     env_values = load_env_file(env_path)
-
-    # SDK client is constructed lazily inside the loop, only on the first
-    # non-skipped value. This keeps ``--dry-run --env-file /dev/null``
-    # totally offline (every entry skips, client never constructed) and
-    # makes "no values present in .env" cases a no-op rather than a
-    # GCP-creds-required failure.
-    client: Any = None
 
     results: List[SecretSyncResult] = []
     for env_var, secret_name in mapping.items():
@@ -466,28 +607,10 @@ def sync_all_secrets(
             ))
             continue
 
-        if client is None:
-            # Lazy import + lazy construct — see module docstring.
-            # Reuse the deploy package's GCP auth chain so this command
-            # works in the same scenarios as `kestrel deploy <profile>`
-            # (project-local credentials/kestrel-agent-admin.json,
-            # GCP_SERVICE_ACCOUNT_KEY inline JSON, etc.). codex review on
-            # PR #1057 caught that constructing the client directly
-            # bypassed the project-local cred path.
-            from ._gcp_auth import setup_gcp_auth
-            from google.cloud import secretmanager
-
-            setup_gcp_auth()
-            client = secretmanager.SecretManagerServiceClient()
-
-        result = sync_secret(
-            client,
-            project_id,
-            secret_name,
-            value,
-            dry_run=dry_run,
-        )
-        # sync_secret doesn't know the env var name; stamp it here so the
+        # One entry per call keeps one result per env var, in order, even
+        # when two env vars name the same secret.
+        (result,) = store.sync_secrets(None, {secret_name: value}, dry_run=dry_run)
+        # The store doesn't know the env var name; stamp it here so the
         # CLI can render "created kestrel-openai-key <- OPENAI_API_KEY".
         result.env_var = env_var
         results.append(result)
@@ -496,7 +619,11 @@ def sync_all_secrets(
 
 
 __all__ = [
+    "SecretStore",
     "SecretSyncResult",
+    "parse_secret_reference",
+    "resolve_secret_manager_version",
+    "secret_ref_text",
     "ACTION_CREATED",
     "ACTION_UPDATED",
     "ACTION_SKIPPED",

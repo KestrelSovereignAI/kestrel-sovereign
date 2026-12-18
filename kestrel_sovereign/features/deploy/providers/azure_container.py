@@ -3,16 +3,41 @@ Azure Container Apps Deployment Provider.
 
 Implements deployment to Azure Container Apps using the azure-mgmt-appcontainers SDK.
 Supports both single-agent and multi_agent (multi-agent) deployment modes.
+
+Release contract (#4412 L2): images live in an Azure Container Registry and
+are deployed by digest; secrets live in one Key Vault and reach the app as
+Key Vault references read by a user-assigned managed identity, never as
+values. The registry, vault and identity are provisioned out of band (X5):
+this backend checks them and refuses by name, and never creates them.
 """
 
 import asyncio
 import logging
 import os
-from typing import Any, Dict, List, Optional
+import re
+from typing import Any, Dict, List, Mapping, Optional
+from urllib.parse import urlsplit
 
-from ..contract import SERVICE_OPERATIONS, ContractOperation
+import httpx
+
+from ..contract import (
+    SERVICE_OPERATIONS,
+    ContractOperation,
+    ImageDigestRef,
+    SecretStoreKind,
+    VersionedSecretRef,
+    require_image_digest,
+)
 from ..models import DeployManagerError, DeploymentProfile
-from .base import DeployProvider
+from ..registry import (
+    ImageRegistry,
+    RegistryCredentials,
+    RegistryError,
+    Runner,
+    new_registry_client,
+)
+from ..secrets import SecretStore, parse_secret_reference
+from .base import DeployProvider, require_declared_secret_refs
 from .policy import (
     failed_listing,
     failed_log_fetch,
@@ -23,8 +48,91 @@ from .policy import (
 
 logger = logging.getLogger(__name__)
 
+#: The Entra ID audience an ACR refresh-token exchange accepts.
+_ACR_TOKEN_SCOPE = "https://containerregistry.azure.net/.default"
+#: The fixed user name ACR takes a refresh token under (documented by ACR).
+_ACR_REFRESH_TOKEN_USER = "00000000-0000-0000-0000-000000000000"
+_MANAGED_IDENTITY_ID = re.compile(
+    r"/subscriptions/(?P<subscription>[^/]+)/resourceGroups/(?P<group>[^/]+)"
+    r"/providers/Microsoft\.ManagedIdentity/userAssignedIdentities/(?P<name>[^/]+)",
+    re.IGNORECASE,
+)
 
-class AzureContainerProvider(DeployProvider):
+
+def _profile_label(profile: DeploymentProfile) -> str:
+    return f"Azure Container Apps profile for service {profile.service_name!r}"
+
+
+def require_region(profile: DeploymentProfile) -> str:
+    """The profile's region; unset is refused, there is no default (rv-4412-1 item 7)."""
+    region = (profile.region or "").strip()
+    if not region:
+        raise DeployManagerError(
+            f"{_profile_label(profile)} sets no region; set region explicitly "
+            "(there is no default region)"
+        )
+    return region
+
+
+def require_managed_identity(profile: DeploymentProfile) -> str:
+    """The resource id of the user-assigned identity the app runs as."""
+    identity = (profile.managed_identity or "").strip()
+    if not identity:
+        raise DeployManagerError(
+            f"{_profile_label(profile)} sets no managed_identity; set it to the "
+            "resource id of the provisioned user-assigned managed identity that "
+            "reads the Key Vault and pulls from the registry (it is never created)"
+        )
+    if _MANAGED_IDENTITY_ID.fullmatch(identity) is None:
+        raise DeployManagerError(
+            f"managed_identity {identity!r} is not a user-assigned identity resource id "
+            "(/subscriptions/<id>/resourceGroups/<group>/providers/"
+            "Microsoft.ManagedIdentity/userAssignedIdentities/<name>)"
+        )
+    return identity
+
+
+def require_key_vault_url(profile: DeploymentProfile) -> str:
+    """The one Key Vault every ``[secrets]`` entry of the profile names."""
+    url = (profile.key_vault_url or "").strip()
+    if not url:
+        raise DeployManagerError(
+            f"{_profile_label(profile)} names secrets but sets no key_vault_url; "
+            "set it to the provisioned Key Vault (https://<vault>.vault.azure.net). "
+            "Secrets are Key Vault references only, and the vault is never created"
+        )
+    parts = urlsplit(url)
+    if (
+        parts.scheme != "https"
+        or not parts.hostname
+        or parts.path not in ("", "/")
+        or parts.query
+        or parts.fragment
+        or parts.username
+        or parts.password
+        or parts.port is not None
+    ):
+        raise DeployManagerError(
+            f"key_vault_url {url!r} is not a Key Vault URL: expected "
+            "https://<vault>.<cloud suffix> with no path"
+        )
+    return f"https://{parts.hostname}"
+
+
+def require_registry(profile: Optional[DeploymentProfile]) -> str:
+    """The profile's Azure Container Registry (login server[/namespace])."""
+    registry = ((profile.registry if profile is not None else None) or "").strip().rstrip("/")
+    if not registry:
+        where = _profile_label(profile) if profile is not None else "an unscoped build"
+        raise DeployManagerError(
+            f"{where} names no registry; Azure images push to the provisioned "
+            "Azure Container Registry the profile sets (registry = "
+            "'<name>.azurecr.io'), which is never created. Build with --profile"
+        )
+    return registry
+
+
+class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
     """
     Provider that deploys to Azure Container Apps.
 
@@ -41,12 +149,19 @@ class AzureContainerProvider(DeployProvider):
     Required environment variables:
     - AZURE_SUBSCRIPTION_ID: Azure subscription ID
     - AZURE_RESOURCE_GROUP: Resource group for container apps
-    - AZURE_LOCATION: Azure region (e.g., eastus2) — used only for new environments
+
+    The profile sets ``region`` (no default), ``registry`` (an ACR),
+    ``managed_identity`` and, when it names secrets, ``key_vault_url``.
     """
 
-    # Only the original service surface: no image push, secret refs, jobs or
-    # revision operations, so a strategy that needs any of them refuses by name.
-    contract_operations = SERVICE_OPERATIONS
+    # The service surface, the image registry, and secret resolution. Key
+    # Vault values are set provider-natively, so this store does not sync;
+    # jobs and revision operations arrive in L3. A strategy that needs any
+    # undeclared operation refuses by name.
+    contract_operations = SERVICE_OPERATIONS | frozenset(
+        {ContractOperation.PUSH_IMAGE, ContractOperation.RESOLVE_SECRET}
+    )
+    secret_store_kind = SecretStoreKind.KEY_VAULT
 
     def __init__(
         self,
@@ -55,7 +170,6 @@ class AzureContainerProvider(DeployProvider):
     ):
         self.subscription_id = subscription_id or os.getenv("AZURE_SUBSCRIPTION_ID")
         self.resource_group = resource_group or os.getenv("AZURE_RESOURCE_GROUP")
-        self.location = os.getenv("AZURE_LOCATION", "eastus2")
 
         if not self.subscription_id:
             raise DeployManagerError(
@@ -68,6 +182,7 @@ class AzureContainerProvider(DeployProvider):
 
         self._client = None
         self._credential = None
+        self._secret_clients: Dict[str, Any] = {}
 
     def _get_credential(self):
         """Get Azure credential using DefaultAzureCredential."""
@@ -93,6 +208,215 @@ class AzureContainerProvider(DeployProvider):
             except ImportError as e:
                 raise missing_sdk("azure-mgmt-appcontainers") from e
         return self._client
+
+    def _get_secret_client(self, vault_url: str):
+        """The Key Vault secrets client for ``vault_url``, one per vault."""
+        client = self._secret_clients.get(vault_url)
+        if client is None:
+            try:
+                from azure.keyvault.secrets import SecretClient
+            except ImportError as e:
+                raise missing_sdk("azure-keyvault-secrets") from e
+            client = SecretClient(vault_url=vault_url, credential=self._get_credential())
+            self._secret_clients[vault_url] = client
+        return client
+
+    def _get_identity_client(self, subscription_id: str):
+        """The managed-identity management client for ``subscription_id``."""
+        try:
+            from azure.mgmt.msi import ManagedServiceIdentityClient
+        except ImportError as e:
+            raise missing_sdk("azure-mgmt-msi") from e
+        return ManagedServiceIdentityClient(
+            credential=self._get_credential(), subscription_id=subscription_id
+        )
+
+    # ------------------------------------------------------------------
+    # ImageRegistry: the profile's Azure Container Registry
+    # ------------------------------------------------------------------
+
+    def image_repository(self, profile: Optional[DeploymentProfile], image_name: str) -> str:
+        """``<profile.registry>/<image_name>``; a profile without one refuses."""
+        return f"{require_registry(profile)}/{image_name}"
+
+    def registry_credentials(
+        self, profile: Optional[DeploymentProfile], repository: str
+    ) -> RegistryCredentials:
+        """An ACR refresh token, exchanged for this process's Entra ID token.
+
+        The Entra ID token comes from ``DefaultAzureCredential`` (the az
+        login, a workload identity, a managed identity). No password or
+        admin key is read from the environment.
+        """
+        host = repository.split("/", 1)[0]
+        # The credential first: it refuses by name when the SDK is missing,
+        # and azure-core (the exceptions below) ships with it.
+        credential = self._get_credential()
+        from azure.core.exceptions import AzureError
+
+        try:
+            aad_token = credential.get_token(_ACR_TOKEN_SCOPE).token
+        except AzureError as e:
+            raise DeployManagerError(
+                f"no Azure credential to authenticate to registry {host}: {e}"
+            ) from e
+        try:
+            with new_registry_client() as http:
+                response = http.post(
+                    f"https://{host}/oauth2/exchange",
+                    data={
+                        "grant_type": "access_token",
+                        "service": host,
+                        "access_token": aad_token,
+                    },
+                )
+        except httpx.HTTPError as e:
+            raise RegistryError(f"could not reach registry {host}: {e}") from e
+        if response.status_code != 200:
+            raise RegistryError(
+                f"registry {host} refused the Entra ID token exchange "
+                f"(HTTP {response.status_code}); does the deploying identity hold "
+                "AcrPush on it?"
+            )
+        try:
+            refresh_token = response.json().get("refresh_token")
+        except ValueError as e:
+            raise RegistryError(f"registry {host} answered its token exchange with non-JSON") from e
+        if not isinstance(refresh_token, str) or not refresh_token:
+            raise RegistryError(f"registry {host} answered its token exchange without a token")
+        return RegistryCredentials(_ACR_REFRESH_TOKEN_USER, refresh_token)
+
+    def authenticate_push(
+        self, profile: Optional[DeploymentProfile], repository: str, runner: Runner
+    ) -> None:
+        """``docker login`` to the ACR with an exchanged refresh token.
+
+        The token goes to docker on stdin, never on the command line or in
+        the environment, and never into the build.
+        """
+        credentials = self.registry_credentials(profile, repository)
+        host = repository.split("/", 1)[0]
+        result = runner(
+            ["docker", "login", host, "--username", credentials.username, "--password-stdin"],
+            input=credentials.password,
+        )
+        if result.returncode != 0:
+            raise RegistryError(
+                f"docker login to registry {host} failed (exit {result.returncode})"
+            )
+
+    # ------------------------------------------------------------------
+    # SecretStore: the profile's Key Vault, references only
+    # ------------------------------------------------------------------
+
+    def resolve_secret(self, profile: DeploymentProfile, reference: str) -> VersionedSecretRef:
+        """Pin a ``[secrets]`` entry to one enabled version in the profile's vault.
+
+        ``<name>`` pins the current version (the newest one created);
+        ``<name>:<version>`` must name an existing version. The version
+        must be enabled and inside its activation window. Only version
+        properties are listed: no secret value is read.
+
+        Raises:
+            InexactIdentityError: the entry is not a Key Vault reference.
+            DeployManagerError: the profile names no vault, the secret or
+                version does not exist, is disabled, expired or not yet
+                active, or the vault could not be read.
+        """
+        from datetime import datetime, timezone
+
+        vault_url = require_key_vault_url(profile)
+        name, version = parse_secret_reference(reference)
+        if version is not None:
+            # Validates the pinned form before the vault is asked.
+            VersionedSecretRef(self.secret_store_kind, name, version)
+        # The client first: it refuses by name when the SDK is missing, and
+        # azure-core (the exceptions below) ships with it.
+        client = self._get_secret_client(vault_url)
+        from azure.core.exceptions import AzureError, ResourceNotFoundError
+
+        where = f"secret {name!r} in Key Vault {vault_url}"
+        try:
+            versions = list(client.list_properties_of_secret_versions(name))
+        except ResourceNotFoundError as e:
+            raise DeployManagerError(f"there is no {where}") from e
+        except AzureError as e:
+            raise DeployManagerError(f"could not list the versions of {where}: {e}") from e
+        if not versions:
+            raise DeployManagerError(f"{where} has no versions")
+        if version is None:
+            undated = [found for found in versions if found.created_on is None]
+            if undated:
+                raise DeployManagerError(
+                    f"Key Vault reported a version of {where} without a creation time; "
+                    "the current version cannot be told apart"
+                )
+            chosen = max(versions, key=lambda found: found.created_on)
+            which = "the current version"
+        else:
+            matches = [found for found in versions if found.version == version]
+            if not matches:
+                raise DeployManagerError(f"{where} has no version {version}")
+            chosen = matches[0]
+            which = f"version {version}"
+        if chosen.enabled is not True:
+            raise DeployManagerError(f"{which} of {where} is disabled")
+        now = datetime.now(timezone.utc)
+        if chosen.expires_on is not None and chosen.expires_on <= now:
+            raise DeployManagerError(f"{which} of {where} expired at {chosen.expires_on}")
+        if chosen.not_before is not None and chosen.not_before > now:
+            raise DeployManagerError(
+                f"{which} of {where} is not active until {chosen.not_before}"
+            )
+        return VersionedSecretRef(self.secret_store_kind, name, chosen.version)
+
+    # ------------------------------------------------------------------
+    # Preflight: what must already exist (X5: never provisioned here)
+    # ------------------------------------------------------------------
+
+    def _require_identity_exists(self, identity: str) -> None:
+        """Refuse by name unless the user-assigned identity exists."""
+        parts = _MANAGED_IDENTITY_ID.fullmatch(identity)
+        # The client first: it refuses by name when the SDK is missing, and
+        # azure-core (the exceptions below) ships with it.
+        identities = self._get_identity_client(parts["subscription"]).user_assigned_identities
+        from azure.core.exceptions import AzureError, ResourceNotFoundError
+
+        try:
+            identities.get(resource_group_name=parts["group"], resource_name=parts["name"])
+        except ResourceNotFoundError as e:
+            raise DeployManagerError(
+                f"managed identity {identity} does not exist; provision it before "
+                "deploying (it is never created here)"
+            ) from e
+        except AzureError as e:
+            raise DeployManagerError(f"could not read managed identity {identity}: {e}") from e
+
+    def preflight(
+        self,
+        profile: DeploymentProfile,
+        image: ImageDigestRef,
+        refs: Mapping[str, VersionedSecretRef],
+    ) -> str:
+        """Check what the deploy relies on, and return the identity it runs as.
+
+        The region, registry and identity must be set; the image must come
+        from the profile's registry (the identity is its pull credential);
+        the vault must be set when the profile names secrets; and the
+        identity must exist. Nothing is created.
+        """
+        require_region(profile)
+        identity = require_managed_identity(profile)
+        registry = require_registry(profile)
+        if not image.repository.startswith(f"{registry}/"):
+            raise DeployManagerError(
+                f"image {image} is not in the profile's registry {registry}; "
+                "the app pulls only from that registry, as its managed identity"
+            )
+        if refs:
+            require_key_vault_url(profile)
+        self._require_identity_exists(identity)
+        return identity
 
     def _get_or_create_environment(self, region: str) -> str:
         """Get existing Container Apps Environment or create one.
@@ -128,17 +452,38 @@ class AzureContainerProvider(DeployProvider):
 
     async def deploy(
         self,
-        image: str,
+        image: ImageDigestRef,
         service_name: str,
         profile: DeploymentProfile,
         env_vars: Optional[Dict[str, str]] = None,
-        secrets: Optional[Dict[str, str]] = None,
+        secrets: Optional[Mapping[str, VersionedSecretRef]] = None,
     ) -> Dict[str, Any]:
-        """Deploy to Azure Container Apps."""
+        """Deploy to Azure Container Apps.
+
+        ``image`` is digest-pinned and must come from the profile's registry.
+        ``secrets`` holds a pinned Key Vault reference for every
+        ``profile.secrets`` entry: each becomes an app secret that ACA reads
+        from the vault as the profile's managed identity (rv-4412-1 item 2).
+        No secret value is sent, and the profile's own strings are not.
+        """
         if profile.secret_files or profile.secret_file_adoptions:
             field = "secret_files" if profile.secret_files else "secret_file_adoptions"
             raise DeployManagerError(f"{field} is supported only on Cloud Run")
+        image = require_image_digest(image)
+        refs = require_declared_secret_refs(profile, secrets, self.secret_store_kind)
+        aca_names: Dict[str, str] = {}
+        for key in refs:
+            # ACA secret names are lowercase alphanumerics and hyphens.
+            aca_name = key.lower().replace("_", "-")
+            if aca_name in aca_names:
+                raise DeployManagerError(
+                    f"secrets {aca_names[aca_name]} and {key} both map to the app "
+                    f"secret name {aca_name!r}; rename one"
+                )
+            aca_names[aca_name] = key
         try:
+            # What must already exist is checked before anything is created.
+            identity = await asyncio.to_thread(self.preflight, profile, image, refs)
             from azure.core.exceptions import ResourceNotFoundError
             from azure.mgmt.appcontainers.models import (
                 Configuration,
@@ -146,9 +491,14 @@ class AzureContainerProvider(DeployProvider):
                 ContainerApp,
                 EnvironmentVar,
                 Ingress,
+                ManagedServiceIdentity,
                 Scale,
                 Secret,
                 Template,
+                UserAssignedIdentity,
+            )
+            from azure.mgmt.appcontainers.models import (
+                RegistryCredentials as RegistryPullCredentials,
             )
 
             client = self._get_client()
@@ -164,21 +514,25 @@ class AzureContainerProvider(DeployProvider):
             for key, value in all_env_vars.items():
                 env_list.append(EnvironmentVar(name=key, value=value))
 
-            # Build secrets and secret env var references
+            # Key Vault references, each pinned to one version (X2) and read
+            # by the user-assigned identity. No value leaves this process.
+            vault_url = require_key_vault_url(profile) if refs else None
             secret_list = []
-            all_secrets = {**profile.secrets, **(secrets or {})}
-            for key, secret_value in all_secrets.items():
-                # Secret names must be lowercase alphanumeric + hyphens
-                secret_name = key.lower().replace("_", "-")
-                secret_list.append(Secret(name=secret_name, value=secret_value))
-                env_list.append(
-                    EnvironmentVar(name=key, secret_ref=secret_name)
+            for aca_name, key in aca_names.items():
+                ref = refs[key]
+                secret_list.append(
+                    Secret(
+                        name=aca_name,
+                        key_vault_url=f"{vault_url}/secrets/{ref.name}/{ref.version}",
+                        identity=identity,
+                    )
                 )
+                env_list.append(EnvironmentVar(name=key, secret_ref=aca_name))
 
             # Build container spec
             container = Container(
                 name=service_name,
-                image=image,
+                image=str(image),
                 env=env_list,
                 resources={
                     "cpu": float(profile.cpu),
@@ -202,10 +556,17 @@ class AzureContainerProvider(DeployProvider):
             # Build the container app
             container_app = ContainerApp(
                 location=profile.region,
+                identity=ManagedServiceIdentity(
+                    type="UserAssigned",
+                    user_assigned_identities={identity: UserAssignedIdentity()},
+                ),
                 managed_environment_id=env_id,
                 configuration=Configuration(
                     ingress=ingress,
                     secrets=secret_list if secret_list else None,
+                    registries=[
+                        RegistryPullCredentials(server=image.registry, identity=identity)
+                    ],
                 ),
                 template=Template(
                     containers=[container],

@@ -50,7 +50,7 @@ WORKDIR /app
 
 # System dependencies:
 #   curl  — diagnostics
-#   git   — pyproject.toml git+https:// deps (kestrel-talon, kestrel-feature-mcp)
+#   git   — kept for runtime use; no build step needs it since #4412 L2
 #   gcc + python3-dev — needed to compile native extensions for core deps
 #                        like webrtcvad that don't ship arm64 wheels.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -72,17 +72,12 @@ RUN sh docker/install_constitution_verifier.sh
 # Install the package and its declared dependencies in a dedicated runtime
 # virtual environment. UvExecutor fails closed outside a virtual environment
 # so agent-authored scripts cannot inherit Kestrel's own site-packages.
-# Heredoc + set -e also keeps an install failure from being swallowed by the
-# best-effort credential cleanup.
-RUN --mount=type=secret,id=github_token <<'EOF'
+# No credential reaches this build (#4412 L2): every dependency is public.
+# Heredoc + set -e keeps an install failure from being swallowed.
+RUN <<'EOF'
 set -e
 uv venv /app/.venv
-GIT_AUTH="$(cat /run/secrets/github_token 2>/dev/null || true)"
-if [ -n "$GIT_AUTH" ]; then
-    git config --global url."https://${GIT_AUTH}@github.com/".insteadOf "https://github.com/"
-fi
 uv pip install --python /app/.venv/bin/python --no-cache .
-git config --global --unset-all url."https://${GIT_AUTH}@github.com/".insteadOf 2>/dev/null || true
 EOF
 
 # Create non-root user for runtime.

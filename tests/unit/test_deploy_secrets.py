@@ -12,10 +12,13 @@ shape the SDK expects.
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
+from kestrel_sovereign.features.deploy.contract import SecretStoreKind, VersionedSecretRef
+from kestrel_sovereign.features.deploy.providers.cloudrun import CloudRunProvider
 from kestrel_sovereign.features.deploy.secrets import (
     ACTION_CREATED,
     ACTION_DRY_RUN_CREATE,
@@ -29,6 +32,7 @@ from kestrel_sovereign.features.deploy.secrets import (
     sync_all_secrets,
     sync_secret,
 )
+from tests.shared.environment_guard import unset_environment
 
 
 # ---------------------------------------------------------------------------
@@ -44,15 +48,15 @@ def deploy_config_two_profiles():
         "profiles": {
             "dev": {
                 "secrets": {
-                    "OPENAI_API_KEY": "kestrel-openai-key:latest",
-                    "KESTREL_API_KEY": "kestrel-api-key:latest",
-                    "KESTREL_DATA_KEY": "kestrel-data-key:latest",
+                    "OPENAI_API_KEY": "kestrel-openai-key",
+                    "KESTREL_API_KEY": "kestrel-api-key",
+                    "KESTREL_DATA_KEY": "kestrel-data-key:3",
                 },
             },
             "prod": {
                 "secrets": {
-                    "OPENAI_API_KEY": "kestrel-openai-key:latest",
-                    "KESTREL_API_KEY": "kestrel-api-key:latest",
+                    "OPENAI_API_KEY": "kestrel-openai-key",
+                    "KESTREL_API_KEY": "kestrel-api-key:2",
                     "ANTHROPIC_API_KEY": "kestrel-anthropic-key:1",
                 },
             },
@@ -61,33 +65,37 @@ def deploy_config_two_profiles():
 
 
 @pytest.fixture
-def deploy_config_with_azure_substitutions():
-    """An azure-style profile uses ``${VAR}`` placeholders for Key Vault
-    refs, which must be skipped — they're not GCP Secret Manager refs."""
-    return {
-        "profiles": {
-            "azure-dev": {
-                "secrets": {
-                    "OPENAI_API_KEY": "${AZURE_OPENAI_KEY}",
-                    "KESTREL_API_KEY": "${AZURE_KESTREL_KEY}",
-                },
-            },
-            "dev": {
-                "secrets": {
-                    "OPENAI_API_KEY": "kestrel-openai-key:latest",
-                },
-            },
-        },
-    }
-
-
-@pytest.fixture
 def mock_secret_client():
-    """Mock SecretManagerServiceClient with the path helpers wired."""
+    """Mock SecretManagerServiceClient with the path helpers wired.
+
+    ``add_secret_version`` answers the way Secret Manager does: with the
+    added version's resource name, under the project NUMBER.
+    """
     client = MagicMock()
     client.common_project_path.side_effect = lambda pid: f"projects/{pid}"
     client.secret_path.side_effect = lambda pid, name: f"projects/{pid}/secrets/{name}"
+    client.add_secret_version.side_effect = lambda request: SimpleNamespace(
+        name=request["parent"].replace("projects/test-project/", "projects/123456/")
+        + "/versions/4"
+    )
     return client
+
+
+@pytest.fixture
+def store(monkeypatch, tmp_path, mock_secret_client) -> CloudRunProvider:
+    """The Cloud Run backend's Secret Manager store, on the mocked client."""
+    unset_environment(monkeypatch, "GOOGLE_APPLICATION_CREDENTIALS", "GCP_SERVICE_ACCOUNT_KEY")
+    monkeypatch.setattr(
+        "kestrel_sovereign.features.deploy._gcp_auth._project_local_creds_path",
+        lambda: tmp_path / "absent-service-account.json",
+    )
+    provider = CloudRunProvider(project_id="test-project")
+    provider._secret_client = mock_secret_client
+    return provider
+
+
+def _pinned(name: str, version: str = "4") -> VersionedSecretRef:
+    return VersionedSecretRef(SecretStoreKind.SECRET_MANAGER, name, version)
 
 
 # ---------------------------------------------------------------------------
@@ -123,9 +131,9 @@ def test_operator_managed_secret_is_never_a_sync_destination():
     config = {
         "secret_sync": {"operator_managed": ["audit-key"]},
         "profiles": {
-            "dev": {"secrets": {"OPENAI_API_KEY": "shared-key:latest"}},
-            "prod": {"secrets": {"OPENAI_API_KEY": "audit-key:1", "OTHER": "other-key:latest"}},
-            "example": {"secrets": {"AUDIT_ALIAS": "audit-key:latest"}},
+            "dev": {"secrets": {"OPENAI_API_KEY": "shared-key"}},
+            "prod": {"secrets": {"OPENAI_API_KEY": "audit-key:1", "OTHER": "other-key"}},
+            "example": {"secrets": {"AUDIT_ALIAS": "audit-key"}},
         },
     }
     assert derive_secret_mapping(config) == {"OPENAI_API_KEY": "shared-key", "OTHER": "other-key"}
@@ -139,31 +147,51 @@ def test_operator_managed_secret_configuration_must_list_names(entries):
         derive_secret_mapping({"secret_sync": {"operator_managed": entries}})
 
 
-def test_derive_secret_mapping_skips_dollar_substitutions(
-    deploy_config_with_azure_substitutions,
-):
-    """``${...}`` (azure-style) substitutions are not GCP Secret Manager
-    refs and must be excluded from the mapping."""
-    mapping = derive_secret_mapping(deploy_config_with_azure_substitutions)
+@pytest.mark.parametrize(
+    ("entry", "says"),
+    [
+        ("${AZURE_OPENAI_KEY}", "must be <name> or <name>:<version>"),
+        ("sk-live value with spaces", "must be <name> or <name>:<version>"),
+        ("projects/p/secrets/s/versions/1", "must be <name> or <name>:<version>"),
+        ("kestrel-openai-key:latest", "pins the moving alias 'latest'"),
+        ("kestrel-openai-key:current", "pins the moving alias 'current'"),
+    ],
+)
+def test_a_cloud_run_entry_that_is_not_a_reference_is_refused(entry, says):
+    """A Cloud Run ``[secrets]`` entry names a secret; anything else is a
+    config error a deploy refuses too, so the sync refuses it by key
+    instead of skipping it. A value-shaped entry is never echoed."""
+    config = {"profiles": {"dev": {"secrets": {"OPENAI_API_KEY": entry}}}}
 
-    # Only the dev-profile GCP ref should survive.
-    assert mapping == {"OPENAI_API_KEY": "kestrel-openai-key"}
+    with pytest.raises(ValueError) as refused:
+        derive_secret_mapping(config)
+
+    assert str(refused.value).startswith("profile 'dev' secrets.OPENAI_API_KEY: ")
+    assert says in str(refused.value)
+    if says.startswith("must be"):
+        assert entry not in str(refused.value)
+
+
+def test_a_non_string_entry_is_refused_by_key():
+    config = {"profiles": {"dev": {"secrets": {"OPENAI_API_KEY": 7}}}}
+
+    with pytest.raises(ValueError, match="^profile 'dev' secrets.OPENAI_API_KEY: "):
+        derive_secret_mapping(config)
 
 
 def test_derive_secret_mapping_accepts_unusual_secret_names():
     """Codex review on PR #1057: GCP Secret Manager allows IDs starting
     with a digit or underscore. The old regex excluded those, silently
     skipping valid refs and leaving deploys without their Secret Manager
-    entries. The validator should accept any name with a colon and a
-    non-empty version, defer character-class validation to the GCP API.
+    entries. Any Secret Manager name is accepted, bare or pinned.
     """
     config = {
         "profiles": {
             "dev": {
                 "secrets": {
-                    "OPENAI_API_KEY": "0_legacy-secret:latest",     # leading digit
+                    "OPENAI_API_KEY": "0_legacy-secret",            # leading digit
                     "DATA_KEY": "_internal-secret:1",               # leading underscore
-                    "ALT_NAME": "name-with-many-dashes:v2.5.0",     # dotted version
+                    "ALT_NAME": "name-with-many-dashes:12",
                 },
             },
         },
@@ -190,7 +218,7 @@ def test_derive_secret_mapping_skips_non_cloudrun_profiles():
         "profiles": {
             "dev": {
                 "provider": "cloudrun",
-                "secrets": {"OPENAI_API_KEY": "kestrel-openai-key:latest"},
+                "secrets": {"OPENAI_API_KEY": "kestrel-openai-key"},
             },
             "azure-dev": {
                 "provider": "azure",
@@ -233,8 +261,8 @@ def test_derive_secret_mapping_conflicting_names_raises():
     deploy_config.toml rather than getting a silent winner."""
     config = {
         "profiles": {
-            "dev": {"secrets": {"OPENAI_API_KEY": "kestrel-openai-key:latest"}},
-            "prod": {"secrets": {"OPENAI_API_KEY": "different-name:latest"}},
+            "dev": {"secrets": {"OPENAI_API_KEY": "kestrel-openai-key"}},
+            "prod": {"secrets": {"OPENAI_API_KEY": "different-name:2"}},
         },
     }
 
@@ -352,6 +380,7 @@ def test_sync_secret_create_when_missing(mock_secret_client):
 
     assert result.action == ACTION_CREATED
     assert result.secret_name == "kestrel-openai-key"
+    assert result.ref == _pinned("kestrel-openai-key")
 
     # create_secret called with automatic replication on the project parent.
     mock_secret_client.create_secret.assert_called_once()
@@ -379,6 +408,7 @@ def test_sync_secret_update_when_exists(mock_secret_client):
     )
 
     assert result.action == ACTION_UPDATED
+    assert result.ref == _pinned("kestrel-openai-key")
     mock_secret_client.create_secret.assert_not_called()
     mock_secret_client.add_secret_version.assert_called_once()
     add_kwargs = mock_secret_client.add_secret_version.call_args.kwargs["request"]
@@ -400,6 +430,7 @@ def test_sync_secret_dry_run_create(mock_secret_client):
     )
 
     assert result.action == ACTION_DRY_RUN_CREATE
+    assert result.ref is None
     mock_secret_client.create_secret.assert_not_called()
     mock_secret_client.add_secret_version.assert_not_called()
 
@@ -442,6 +473,30 @@ def test_sync_secret_create_failure_returns_error_result(mock_secret_client):
 
     assert result.action == ACTION_ERROR
     assert "PermissionDenied" in result.detail or "no perm" in result.detail
+    assert result.ref is None
+
+
+@pytest.mark.parametrize(
+    "answered",
+    [
+        "projects/123456/secrets/another-secret/versions/4",
+        "projects/123456/secrets/kestrel-openai-key/versions/latest",
+        "projects/123456/secrets/kestrel-openai-key",
+        None,
+    ],
+)
+def test_sync_secret_that_cannot_pin_what_it_added_is_an_error(mock_secret_client, answered):
+    """A sync reports the exact version it added; an answer it cannot pin
+    to a numbered version of this secret is not a success."""
+    mock_secret_client.get_secret.return_value = MagicMock()
+    mock_secret_client.add_secret_version.side_effect = None
+    mock_secret_client.add_secret_version.return_value = SimpleNamespace(name=answered)
+
+    result = sync_secret(mock_secret_client, "test-project", "kestrel-openai-key", "v")
+
+    assert result.action == ACTION_ERROR
+    assert result.detail.startswith("added a version but could not pin it")
+    assert result.ref is None
 
 
 # ---------------------------------------------------------------------------
@@ -449,7 +504,7 @@ def test_sync_secret_create_failure_returns_error_result(mock_secret_client):
 # ---------------------------------------------------------------------------
 
 def test_sync_all_secrets_end_to_end(
-    deploy_config_two_profiles, tmp_path: Path, mock_secret_client,
+    deploy_config_two_profiles, tmp_path: Path, mock_secret_client, store,
 ):
     """Full orchestrator: derive mapping → load .env → sync each.
 
@@ -473,15 +528,11 @@ def test_sync_all_secrets_end_to_end(
     # All secrets missing → all 'created'.
     mock_secret_client.get_secret.side_effect = gcp_exc.NotFound("nope")
 
-    with patch(
-        "google.cloud.secretmanager.SecretManagerServiceClient",
-        return_value=mock_secret_client,
-    ):
-        results = sync_all_secrets(
-            deploy_config_two_profiles,
-            env_file,
-            "test-project",
-        )
+    results = sync_all_secrets(
+        deploy_config_two_profiles,
+        env_file,
+        store,
+    )
 
     by_env_var = {r.env_var: r for r in results}
     assert set(by_env_var.keys()) == {
@@ -491,10 +542,12 @@ def test_sync_all_secrets_end_to_end(
         "ANTHROPIC_API_KEY",
     }
 
-    # Three present in .env → created.
+    # Three present in .env → created, each reporting its pinned version.
     assert by_env_var["OPENAI_API_KEY"].action == ACTION_CREATED
     assert by_env_var["KESTREL_API_KEY"].action == ACTION_CREATED
     assert by_env_var["KESTREL_DATA_KEY"].action == ACTION_CREATED
+    assert by_env_var["OPENAI_API_KEY"].ref == _pinned("kestrel-openai-key")
+    assert by_env_var["KESTREL_DATA_KEY"].ref == _pinned("kestrel-data-key")
 
     # ANTHROPIC_API_KEY missing in .env → skipped, with explanatory detail.
     skipped = by_env_var["ANTHROPIC_API_KEY"]
@@ -503,7 +556,7 @@ def test_sync_all_secrets_end_to_end(
 
 
 def test_sync_all_secrets_filters_by_profile(
-    deploy_config_two_profiles, tmp_path: Path, mock_secret_client,
+    deploy_config_two_profiles, tmp_path: Path, mock_secret_client, store,
 ):
     """``profile='dev'`` syncs only dev's three secrets, not prod's
     ANTHROPIC_API_KEY."""
@@ -519,16 +572,12 @@ def test_sync_all_secrets_filters_by_profile(
 
     mock_secret_client.get_secret.side_effect = gcp_exc.NotFound("nope")
 
-    with patch(
-        "google.cloud.secretmanager.SecretManagerServiceClient",
-        return_value=mock_secret_client,
-    ):
-        results = sync_all_secrets(
-            deploy_config_two_profiles,
-            env_file,
-            "test-project",
-            profile="dev",
-        )
+    results = sync_all_secrets(
+        deploy_config_two_profiles,
+        env_file,
+        store,
+        profile="dev",
+    )
 
     env_vars_synced = {r.env_var for r in results}
     assert env_vars_synced == {"OPENAI_API_KEY", "KESTREL_API_KEY", "KESTREL_DATA_KEY"}
@@ -538,7 +587,7 @@ def test_sync_all_secrets_filters_by_profile(
 
 
 def test_sync_all_secrets_dry_run_does_not_mutate(
-    deploy_config_two_profiles, tmp_path: Path, mock_secret_client,
+    deploy_config_two_profiles, tmp_path: Path, mock_secret_client, store,
 ):
     """``dry_run=True`` issues only get_secret probes, never
     create_secret / add_secret_version."""
@@ -554,16 +603,12 @@ def test_sync_all_secrets_dry_run_does_not_mutate(
 
     mock_secret_client.get_secret.side_effect = gcp_exc.NotFound("nope")
 
-    with patch(
-        "google.cloud.secretmanager.SecretManagerServiceClient",
-        return_value=mock_secret_client,
-    ):
-        results = sync_all_secrets(
-            deploy_config_two_profiles,
-            env_file,
-            "test-project",
-            dry_run=True,
-        )
+    results = sync_all_secrets(
+        deploy_config_two_profiles,
+        env_file,
+        store,
+        dry_run=True,
+    )
 
     # All results should be dry-run-create (since get_secret raised NotFound).
     actions = {r.action for r in results}
@@ -574,14 +619,13 @@ def test_sync_all_secrets_dry_run_does_not_mutate(
 
 
 def test_sync_all_secrets_empty_mapping_returns_empty_list(tmp_path: Path):
-    """A config with no Secret Manager refs yields no work and an empty
-    result list — no exception, no SDK construction."""
+    """A config with no Cloud Run secrets yields no work and an empty
+    result list — no exception, and the store is never asked."""
     config = {
         "profiles": {
             "azure-dev": {
-                "secrets": {
-                    "OPENAI_API_KEY": "${AZURE_OPENAI_KEY}",
-                },
+                "provider": "azure",
+                "secrets": {"OPENAI_API_KEY": "kestrel-openai-key"},
             },
         },
     }
@@ -589,9 +633,7 @@ def test_sync_all_secrets_empty_mapping_returns_empty_list(tmp_path: Path):
     env_file = tmp_path / ".env"
     env_file.write_text("FOO=bar\n")
 
-    # We don't even need to mock the SDK — sync_all_secrets short-circuits
-    # before constructing the client when the mapping is empty.
-    results = sync_all_secrets(config, env_file, "test-project")
+    results = sync_all_secrets(config, env_file, object())
     assert results == []
 
 
@@ -602,7 +644,7 @@ def test_sync_all_secrets_missing_env_file_raises(
     notice. (The bash script also exited 1 in this case.)"""
     missing = tmp_path / "nonexistent.env"
     with pytest.raises(FileNotFoundError):
-        sync_all_secrets(deploy_config_two_profiles, missing, "test-project")
+        sync_all_secrets(deploy_config_two_profiles, missing, object())
 
 
 # ---------------------------------------------------------------------------

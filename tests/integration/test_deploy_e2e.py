@@ -8,7 +8,9 @@ Requirements:
 1. GCP_PROJECT_ID environment variable
 2. GOOGLE_APPLICATION_CREDENTIALS or GCP_SERVICE_ACCOUNT_KEY
 3. deploy_config.toml with valid profiles
-4. Container image pushed to GCR (gcr.io/PROJECT_ID/kestrel:latest)
+4. Container image pushed to GCR under a concrete tag (`kestrel deploy build
+   --tag <tag>`), named by KESTREL_E2E_IMAGE_TAG; the deploy pins its digest
+   and every [secrets] entry of the dev profile (#4412 L2)
 
 Run with:
     pytest tests/integration/test_deploy_e2e.py -v
@@ -211,10 +213,17 @@ class TestAzureProviderStub:
             resource_group="test-rg",
         )
 
+        from kestrel_sovereign.features.deploy.contract import ImageDigestRef
+
         profile = DeploymentProfile(
             provider=DeployProviderType.AZURE_CONTAINER_APPS,
             service_name="test",
-            region="eastus2",
+            region="westus3",
+            registry="testacr.azurecr.io",
+            managed_identity=(
+                "/subscriptions/test-sub-id/resourceGroups/test-rg/providers/"
+                "Microsoft.ManagedIdentity/userAssignedIdentities/test-identity"
+            ),
         )
 
         try:
@@ -223,8 +232,9 @@ class TestAzureProviderStub:
         except ImportError:
             pass
 
-        with pytest.raises(DeployManagerError, match="Missing dependency"):
-            await provider.deploy("image:latest", "test", profile)
+        image = ImageDigestRef("testacr.azurecr.io/kestrel", "sha256:" + "0" * 64)
+        with pytest.raises(DeployManagerError, match="not installed"):
+            await provider.deploy(image, "test", profile)
 
     def test_azure_provider_in_registry(self):
         """Test that Azure provider is recognized in core registry."""
@@ -257,6 +267,19 @@ class TestAzureProviderStub:
             provider = manager._get_provider(DeployProviderType.AZURE_CONTAINER_APPS)
             assert provider is not None
             assert type(provider).__name__ == "AzureContainerProvider"
+
+
+def _release_inputs(manager, provider, profile_name, profile):
+    """The digest and pinned secret refs a deploy takes (#4412 L2)."""
+    tag = os.getenv("KESTREL_E2E_IMAGE_TAG")
+    if not tag:
+        pytest.skip(
+            "KESTREL_E2E_IMAGE_TAG not set - name the concrete tag "
+            "`kestrel deploy build --tag` pushed"
+        )
+    image = provider.image_digest(profile, manager.image_name_for(profile_name), tag)
+    refs = manager._resolve_secret_refs(provider, profile_name, profile)
+    return image, refs
 
 
 @pytest.mark.cloud_resource
@@ -307,13 +330,15 @@ class TestCloudRunDeployE2E:
 
         # Get provider
         provider = manager._get_provider(profile.provider)
+        image, refs = _release_inputs(manager, provider, "dev", profile)
 
         try:
             # Deploy
             result = await provider.deploy(
-                image=f"gcr.io/{manager.gcp_project_id}/kestrel:latest",
+                image=image,
                 service_name=test_service_name,
                 profile=profile,
+                secrets=refs,
                 env_vars={"KESTREL_ENV": "test"},
             )
 
@@ -341,13 +366,15 @@ class TestCloudRunDeployE2E:
         profile.service_name = test_service_name
 
         provider = manager._get_provider(profile.provider)
+        image, refs = _release_inputs(manager, provider, "dev", profile)
 
         try:
             # Deploy
             result = await provider.deploy(
-                image=f"gcr.io/{manager.gcp_project_id}/kestrel:latest",
+                image=image,
                 service_name=test_service_name,
                 profile=profile,
+                secrets=refs,
             )
 
             service_url = result["service_url"]
@@ -374,13 +401,15 @@ class TestCloudRunDeployE2E:
         profile.service_name = test_service_name
 
         provider = manager._get_provider(profile.provider)
+        image, refs = _release_inputs(manager, provider, "dev", profile)
 
         try:
             # Deploy
             deploy_result = await provider.deploy(
-                image=f"gcr.io/{manager.gcp_project_id}/kestrel:latest",
+                image=image,
                 service_name=test_service_name,
                 profile=profile,
+                secrets=refs,
             )
 
             # Get status
@@ -408,12 +437,14 @@ class TestCloudRunDeployE2E:
         profile.service_name = test_service_name
 
         provider = manager._get_provider(profile.provider)
+        image, refs = _release_inputs(manager, provider, "dev", profile)
 
         # Deploy
         await provider.deploy(
-            image=f"gcr.io/{manager.gcp_project_id}/kestrel:latest",
+            image=image,
             service_name=test_service_name,
             profile=profile,
+            secrets=refs,
         )
 
         # Teardown

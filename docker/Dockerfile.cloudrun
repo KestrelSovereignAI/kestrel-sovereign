@@ -30,21 +30,16 @@ RUN sh docker/install_constitution_verifier.sh
 RUN chmod +x /app/docker/cloudrun_entrypoint.sh
 
 # Create the virtual environment and install.
-# Uses Docker secret for GitHub token to access private repos (kestrel-talon).
+# No credential reaches this build (#4412 L2): every dependency is public.
 # Heredoc + `set -e` ensures any failure (notably uv pip install) propagates
 # as a non-zero exit. The previous form ended the chain in `... || true`,
 # which under shell precedence wrapped the entire `&&`-chain — silently
 # swallowing install failures and tagging an empty image.
-RUN --mount=type=secret,id=github_token <<'EOF'
+RUN <<'EOF'
 set -e
 uv venv /app/.venv
-GIT_AUTH="$(cat /run/secrets/github_token 2>/dev/null || true)"
-if [ -n "$GIT_AUTH" ]; then
-    git config --global url."https://${GIT_AUTH}@github.com/".insteadOf "https://github.com/"
-fi
 uv pip install --python /app/.venv/bin/python '.[mcp-integration]'
 uv pip uninstall --python /app/.venv/bin/python ollama || true
-git config --global --unset-all url."https://${GIT_AUTH}@github.com/".insteadOf 2>/dev/null || true
 EOF
 
 # Cloud LLM config — LLMService reads [llm] from /app/kestrel.toml directly.

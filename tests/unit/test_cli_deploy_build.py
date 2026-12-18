@@ -1,28 +1,39 @@
 """CLI tests for ``kestrel deploy build``.
 
-Sub-PR 1.3 of epic #1050. Exercises argparse wiring and the dispatch
-into :mod:`kestrel_sovereign.features.deploy.build`. The build module
-itself is mocked here — its own behaviour is covered in
-``tests/unit/test_deploy_build.py``.
+Sub-PR 1.3 of epic #1050; brought under the release contract by #4412 L2.
+Exercises argparse wiring and the dispatch into
+:mod:`kestrel_sovereign.features.deploy.build`. ``build_all`` is mocked
+here; its own behaviour is covered in ``tests/unit/test_deploy_build.py``.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
-from kestrel_sovereign.cli_deploy import (
-    add_deploy_subcommands,
-    cmd_deploy,
-)
+from kestrel_sovereign.cli_deploy import add_deploy_subcommands, cmd_deploy
 from kestrel_sovereign.features.deploy.build import (
+    DEFAULT_TARGETS,
     BuildError,
     BuildResult,
-    BuildTarget,
-    DEFAULT_TARGETS,
+    PreBuildHook,
+)
+from kestrel_sovereign.features.deploy.contract import ContractOperation, ImageDigestRef
+from kestrel_sovereign.features.deploy.providers.azure_container import AzureContainerProvider
+from kestrel_sovereign.features.deploy.providers.cloudrun import CloudRunProvider
+
+BUILD_ALL = "kestrel_sovereign.features.deploy.build.build_all"
+DIGEST = "sha256:" + "b" * 64
+HOOK_TOML = (
+    "[[build.pre_build]]\n"
+    'name = "github-app-wheel"\n'
+    'images = ["kestrel-multi_agent"]\n'
+    'command = ["make-wheel"]\n'
+    'outputs = ["wheels"]\n'
 )
 
 
@@ -36,16 +47,14 @@ def _build_parser() -> argparse.ArgumentParser:
 def _make_args(**overrides):
     """Argparse-like namespace with all build-relevant defaults."""
     base = {
-        "target": None,
+        "target": "build",
         "profile": None,
-        "tag": "latest",
+        "tag": "v1.2.3",
         "lines": 100,
         "json": False,
-        # secrets sync flags (inert for build, but argparse populates them)
         "secrets_profile": None,
         "env_file": None,
         "dry_run": False,
-        # build flags
         "build_target": None,
         "no_push": False,
         "no_multi_arch": False,
@@ -56,49 +65,46 @@ def _make_args(**overrides):
 
 
 @pytest.fixture
-def fake_project_root(tmp_path, monkeypatch):
-    """``chdir`` into ``tmp_path`` so deploy_config.toml resolution lands
-    somewhere harmless. CLI helpers resolve relative to CWD (matches
-    ``kestrel_sovereign.config.load_config`` and the agent !deploy path).
-    """
+def project(tmp_path, monkeypatch):
+    """``chdir`` into ``tmp_path`` with a minimal deploy_config.toml."""
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GCP_PROJECT_ID", raising=False)
+    _write_config(tmp_path, '[manager]\ngcp_project_id = "test-project"\n')
     return tmp_path
 
 
-def _write_minimal_deploy_config(project_root: Path) -> None:
-    """Minimal deploy_config.toml that satisfies the build path's
-    project-ID resolution."""
-    (project_root / "deploy_config.toml").write_text(
-        '[manager]\n'
-        'gcp_project_id = "test-project"\n'
-    )
+def _write_config(root: Path, text: str) -> None:
+    (root / "deploy_config.toml").write_text(text + "\n" + HOOK_TOML)
 
 
-def _ok_build_result(image_name: str, *, pushed: bool = True) -> BuildResult:
-    target = next(
-        (t for t in DEFAULT_TARGETS if t.image_name == image_name),
-        BuildTarget(image_name, Path("docker/Dockerfile.cloudrun"), "test"),
-    )
+def _ok(image_name: str, repository_root: str = "gcr.io/test-project", *, pushed=True):
+    target = next(t for t in DEFAULT_TARGETS if t.image_name == image_name)
+    repository = f"{repository_root}/{image_name}"
     return BuildResult(
         target=target,
-        image_refs=[f"gcr.io/test-project/{image_name}:latest"],
+        image_refs=[f"{repository}:v1.2.3"],
         pushed=pushed,
+        image=ImageDigestRef(repository, DIGEST) if pushed else None,
         duration_seconds=12.5,
     )
+
+
+def _run(args, results=None, side_effect=None):
+    with patch(BUILD_ALL, return_value=results or [], side_effect=side_effect) as build_all:
+        rc = cmd_deploy(args)
+    return rc, build_all
 
 
 # ---------------------------------------------------------------------------
 # Argparse wiring
 # ---------------------------------------------------------------------------
 
-def test_argparse_build_basic():
-    """``kestrel deploy build`` parses with all defaults."""
-    parser = _build_parser()
-    args = parser.parse_args(["deploy", "build"])
 
-    assert args.command == "deploy"
+def test_argparse_build_has_no_default_tag():
+    args = _build_parser().parse_args(["deploy", "build"])
     assert args.target == "build"
-    assert args.tag == "latest"
+    # A default tag would be a moving alias (#4412 C1).
+    assert args.tag is None
     assert args.build_target is None
     assert args.no_push is False
     assert args.no_multi_arch is False
@@ -106,507 +112,385 @@ def test_argparse_build_basic():
 
 
 def test_argparse_build_all_flags():
-    """All documented build flags parse together."""
-    parser = _build_parser()
-    args = parser.parse_args([
+    args = _build_parser().parse_args([
         "deploy", "build",
         "--tag", "v1.2.3",
         "--target", "kestrel",
+        "--profile", "dev",
         "--no-push",
         "--no-multi-arch",
         "--platforms", "linux/amd64",
         "--json",
     ])
-
-    assert args.target == "build"
     assert args.tag == "v1.2.3"
     assert args.build_target == "kestrel"
+    assert args.secrets_profile == "dev"
     assert args.no_push is True
     assert args.no_multi_arch is True
     assert args.build_platforms == "linux/amd64"
     assert args.json is True
 
 
-def test_argparse_build_help_runs(capsys):
-    """``kestrel deploy --help`` mentions the build flags (smoke).
-
-    argparse exits with SystemExit(0) on --help, so we catch it.
-    """
-    parser = _build_parser()
+def test_argparse_help_mentions_the_build_flags(capsys):
     with pytest.raises(SystemExit):
-        parser.parse_args(["deploy", "--help"])
-
-    captured = capsys.readouterr()
-    # Long flag names should be present in the help.
-    assert "--no-push" in captured.out
-    assert "--no-multi-arch" in captured.out
-    assert "--platforms" in captured.out
+        _build_parser().parse_args(["deploy", "--help"])
+    out = capsys.readouterr().out
+    for flag in ("--no-push", "--no-multi-arch", "--platforms", "--profile", "--tag"):
+        assert flag in out
 
 
 # ---------------------------------------------------------------------------
-# Dispatcher: prerequisites
+# Prerequisites: config and tag
 # ---------------------------------------------------------------------------
 
-def test_cmd_deploy_build_missing_project_id(fake_project_root, monkeypatch, capsys):
-    """No GCP_PROJECT_ID env + no deploy_config.toml → friendly error."""
-    monkeypatch.delenv("GCP_PROJECT_ID", raising=False)
 
-    rc = cmd_deploy(_make_args(target="build"))
-
-    captured = capsys.readouterr()
-    assert rc == 1
-    assert "deploy_config.toml not found" in captured.err
-
-
-def test_cmd_deploy_build_uses_env_project_id(fake_project_root, monkeypatch):
-    """GCP_PROJECT_ID env wins outright — no deploy_config.toml needed.
-
-    Matches build.sh exactly (it never reads any config). The
-    Python-side fallback to deploy_config.toml is additive.
-    """
+def test_missing_deploy_config_is_refused(tmp_path, monkeypatch, capsys):
+    """The config declares the pre-build hooks, so a build needs it."""
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GCP_PROJECT_ID", "env-project")
-    # No deploy_config.toml in the fake_project_root — should still work.
-
-    fake_results = [_ok_build_result("kestrel"), _ok_build_result("kestrel-multi_agent")]
-    with patch(
-        "kestrel_sovereign.features.deploy.build.build_all",
-        return_value=fake_results,
-    ) as mock_build:
-        rc = cmd_deploy(_make_args(target="build"))
-
-    assert rc == 0
-    assert mock_build.call_args.kwargs["project_id"] == "env-project"
-
-
-def test_cmd_deploy_build_falls_back_to_config_project_id(fake_project_root, monkeypatch):
-    """No env var → deploy_config.toml's [manager].gcp_project_id."""
-    monkeypatch.delenv("GCP_PROJECT_ID", raising=False)
-    _write_minimal_deploy_config(fake_project_root)
-
-    fake_results = [_ok_build_result("kestrel"), _ok_build_result("kestrel-multi_agent")]
-    with patch(
-        "kestrel_sovereign.features.deploy.build.build_all",
-        return_value=fake_results,
-    ) as mock_build:
-        rc = cmd_deploy(_make_args(target="build"))
-
-    assert rc == 0
-    assert mock_build.call_args.kwargs["project_id"] == "test-project"
-
-
-# ---------------------------------------------------------------------------
-# Dispatcher: full build paths (mocked build_all)
-# ---------------------------------------------------------------------------
-
-def test_cmd_deploy_build_happy_path_pretty_output(fake_project_root, monkeypatch, capsys):
-    """Happy path: per-target line + summary footer, exit 0."""
-    monkeypatch.setenv("GCP_PROJECT_ID", "test-project")
-
-    fake_results = [_ok_build_result("kestrel"), _ok_build_result("kestrel-multi_agent")]
-    with patch(
-        "kestrel_sovereign.features.deploy.build.build_all",
-        return_value=fake_results,
-    ):
-        with patch(
-            "kestrel_sovereign.features.deploy.build.resolve_github_token",
-            return_value="ghp_test",
-        ):
-            rc = cmd_deploy(_make_args(target="build", tag="v1.2.3"))
-
-    captured = capsys.readouterr()
-    assert rc == 0
-    # Pre-build banner lines.
-    assert "building kestrel:" in captured.out
-    assert "building kestrel-multi_agent:" in captured.out
-    # Per-target completion lines.
-    assert "built kestrel" in captured.out
-    assert "built kestrel-multi_agent" in captured.out
-    assert "(pushed)" in captured.out
-    # Summary footer.
-    assert "2 built, 0 errors" in captured.out
-
-
-def test_cmd_deploy_build_target_filter(fake_project_root, monkeypatch):
-    """``--target kestrel`` narrows DEFAULT_TARGETS to one image."""
-    monkeypatch.setenv("GCP_PROJECT_ID", "test-project")
-
-    fake_results = [_ok_build_result("kestrel")]
-    with patch(
-        "kestrel_sovereign.features.deploy.build.build_all",
-        return_value=fake_results,
-    ) as mock_build:
-        with patch(
-            "kestrel_sovereign.features.deploy.build.resolve_github_token",
-            return_value=None,
-        ):
-            rc = cmd_deploy(_make_args(target="build", build_target="kestrel"))
-
-    assert rc == 0
-    targets = mock_build.call_args.kwargs["targets"]
-    assert len(targets) == 1
-    assert targets[0].image_name == "kestrel"
-
-
-def test_cmd_deploy_build_target_filter_unknown_errors(fake_project_root, monkeypatch, capsys):
-    """``--target bogus`` → exit 1 with available-targets hint."""
-    monkeypatch.setenv("GCP_PROJECT_ID", "test-project")
-
-    rc = cmd_deploy(_make_args(target="build", build_target="bogus"))
-
-    captured = capsys.readouterr()
+    rc, build_all = _run(_make_args())
     assert rc == 1
-    assert "unknown build target 'bogus'" in captured.err
-    # Both default target names listed for the operator.
-    assert "kestrel" in captured.err
-    assert "kestrel-multi_agent" in captured.err
+    assert "deploy_config.toml not found" in capsys.readouterr().err
+    build_all.assert_not_called()
 
 
-def test_cmd_deploy_build_rejects_env_placeholder_project_id(
-    fake_project_root, monkeypatch, capsys
-):
-    """Codex review on PR #1060: ``GCP_PROJECT_ID=your-gcp-project-id``
-    (the example placeholder) must be rejected the same way the config
-    fallback rejects it — silently building gcr.io/your-gcp-project-id/
-    is a misconfiguration the operator wants surfaced before docker
-    runs."""
+def test_missing_tag_is_refused(project, capsys):
+    rc, build_all = _run(_make_args(tag=None))
+    assert rc == 1
+    assert "requires --tag" in capsys.readouterr().err
+    build_all.assert_not_called()
+
+
+def test_missing_tag_is_refused_as_json(project, capsys):
+    rc, build_all = _run(_make_args(tag=None, json=True))
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["success"] is False
+    assert "requires --tag" in payload["error"]
+    build_all.assert_not_called()
+
+
+@pytest.mark.parametrize("tag", ["latest", "current"])
+def test_alias_tag_is_refused(project, capsys, tag):
+    rc, build_all = _run(_make_args(tag=tag))
+    assert rc == 1
+    assert f"image tag '{tag}' is a moving alias" in capsys.readouterr().err
+    build_all.assert_not_called()
+
+
+def test_positional_tag_is_honored(project):
+    rc, build_all = _run(_make_args(tag=None, profile="v9.9.9"), [_ok("kestrel")])
+    assert rc == 0
+    assert build_all.call_args.kwargs["tag"] == "v9.9.9"
+
+
+def test_explicit_tag_wins_over_positional(project):
+    rc, build_all = _run(_make_args(tag="v1.0.0", profile="v9.9.9"), [_ok("kestrel")])
+    assert rc == 0
+    assert build_all.call_args.kwargs["tag"] == "v1.0.0"
+
+
+def test_declared_hooks_reach_the_build(project):
+    rc, build_all = _run(_make_args(), [_ok("kestrel")])
+    assert rc == 0
+    assert build_all.call_args.kwargs["pre_build_hooks"] == (
+        PreBuildHook("github-app-wheel", ("kestrel-multi_agent",), ("make-wheel",), ("wheels",)),
+    )
+
+
+def test_invalid_hook_declaration_is_refused_before_building(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "deploy_config.toml").write_text(
+        '[manager]\ngcp_project_id = "test-project"\n'
+        '[[build.pre_build]]\nname = "x"\nimages = ["kestrel"]\n'
+        'command = ["c"]\noutputs = ["o"]\ntoken = "nope"\n'
+    )
+    rc, build_all = _run(_make_args())
+    assert rc == 1
+    assert "unknown keys token" in capsys.readouterr().err
+    build_all.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# The unscoped build: one Cloud Run registry
+# ---------------------------------------------------------------------------
+
+
+def test_env_project_picks_the_registry(project, monkeypatch):
+    monkeypatch.setenv("GCP_PROJECT_ID", "env-project")
+    rc, build_all = _run(_make_args(), [_ok("kestrel")])
+    assert rc == 0
+    registry = build_all.call_args.kwargs["registry"]
+    assert isinstance(registry, CloudRunProvider)
+    assert registry.project_id == "env-project"
+    assert build_all.call_args.kwargs["profile"] is None
+    assert [t.image_name for t in build_all.call_args.kwargs["targets"]] == [
+        "kestrel", "kestrel-multi_agent",
+    ]
+
+
+def test_config_project_is_the_fallback(project):
+    rc, build_all = _run(_make_args(), [_ok("kestrel")])
+    assert rc == 0
+    assert build_all.call_args.kwargs["registry"].project_id == "test-project"
+
+
+def test_placeholder_env_project_is_refused(project, monkeypatch, capsys):
     monkeypatch.setenv("GCP_PROJECT_ID", "your-gcp-project-id")
-
-    rc = cmd_deploy(_make_args(target="build"))
-
-    captured = capsys.readouterr()
+    rc, build_all = _run(_make_args())
     assert rc == 1
-    assert "placeholder" in captured.err
-    assert "your-gcp-project-id" in captured.err
+    err = capsys.readouterr().err
+    assert "placeholder" in err and "your-gcp-project-id" in err
+    build_all.assert_not_called()
 
 
-def test_cmd_deploy_build_unaffected_by_profile_project_disagreement(
-    fake_project_root, monkeypatch
-):
-    """Codex review on PR #1060 v3: secrets sync rejects configs whose
-    cloudrun profiles target different gcp_project_ids — correct there,
-    wrong for ``kestrel deploy build`` (one registry push regardless of
-    how many run targets the deploy_config defines). The build resolver
-    must use a build-specific path that only consults env +
-    ``[manager].gcp_project_id``.
-    """
+def test_no_project_at_all_is_refused(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("GCP_PROJECT_ID", raising=False)
-    (fake_project_root / "deploy_config.toml").write_text(
-        '[manager]\n'
-        'gcp_project_id = "build-registry-project"\n'
-        '\n'
-        '[profiles.dev]\n'
-        'provider = "cloudrun"\n'
-        'gcp_project_id = "alpha-project"\n'
-        '[profiles.dev.secrets]\n'
-        'KEY1 = "kestrel-key-a:latest"\n'
-        '\n'
-        '[profiles.prod]\n'
-        'provider = "cloudrun"\n'
-        'gcp_project_id = "beta-project"\n'
-        '[profiles.prod.secrets]\n'
-        'KEY2 = "kestrel-key-b:latest"\n'
+    _write_config(tmp_path, "[manager]\n")
+    rc, build_all = _run(_make_args())
+    assert rc == 1
+    assert "GCP project ID not set" in capsys.readouterr().err
+    build_all.assert_not_called()
+
+
+def test_unscoped_build_ignores_profile_project_disagreement(tmp_path, monkeypatch):
+    """Secrets sync refuses Cloud Run profiles on different projects; one
+    unscoped build pushes to ``[manager].gcp_project_id`` regardless."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GCP_PROJECT_ID", raising=False)
+    _write_config(
+        tmp_path,
+        '[manager]\ngcp_project_id = "build-registry-project"\n'
+        '[profiles.dev]\nprovider = "cloudrun"\ngcp_project_id = "alpha-project"\n'
+        '[profiles.prod]\nprovider = "cloudrun"\ngcp_project_id = "beta-project"\n',
+    )
+    rc, build_all = _run(_make_args(), [_ok("kestrel")])
+    assert rc == 0
+    assert build_all.call_args.kwargs["registry"].project_id == "build-registry-project"
+
+
+def test_target_filter(project):
+    rc, build_all = _run(_make_args(build_target="kestrel"), [_ok("kestrel")])
+    assert rc == 0
+    assert [t.image_name for t in build_all.call_args.kwargs["targets"]] == ["kestrel"]
+
+
+def test_unknown_target_is_refused(project, capsys):
+    rc, build_all = _run(_make_args(build_target="bogus"))
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "unknown build target 'bogus'" in err
+    assert "kestrel, kestrel-multi_agent" in err
+    build_all.assert_not_called()
+
+
+def test_push_requires_a_registry_that_declares_push_image(project, monkeypatch, capsys):
+    monkeypatch.setattr(
+        CloudRunProvider,
+        "contract_operations",
+        CloudRunProvider.contract_operations - {ContractOperation.PUSH_IMAGE},
+    )
+    rc, build_all = _run(_make_args())
+    assert rc == 1
+    assert "push_image" in capsys.readouterr().err
+    build_all.assert_not_called()
+
+
+def test_local_build_does_not_need_push_image(project, monkeypatch):
+    monkeypatch.setattr(
+        CloudRunProvider,
+        "contract_operations",
+        CloudRunProvider.contract_operations - {ContractOperation.PUSH_IMAGE},
+    )
+    rc, build_all = _run(_make_args(no_push=True), [_ok("kestrel", pushed=False)])
+    assert rc == 0
+
+
+# ---------------------------------------------------------------------------
+# --profile: the image one profile deploys, on that profile's backend
+# ---------------------------------------------------------------------------
+
+
+def _profiles_config(root: Path) -> None:
+    _write_config(
+        root,
+        '[manager]\ngcp_project_id = "manager-project"\n'
+        '[profiles.dev]\nprovider = "cloudrun"\ngcp_project_id = "dev-project"\n'
+        'service_name = "kestrel-dev"\nregion = "us-central1"\n'
+        '[profiles.host]\nprovider = "cloudrun"\ngcp_project_id = "dev-project"\n'
+        'service_name = "kestrel-host"\nregion = "us-central1"\ndeployment_mode = "multi_agent"\n'
+        '[profiles.az]\nprovider = "azure_container_apps"\nservice_name = "kestrel-az"\n'
+        'region = "westus3"\nregistry = "kestrelacr.azurecr.io"\n'
+        '[profiles.az_noreg]\nprovider = "azure_container_apps"\n'
+        'service_name = "kestrel-az2"\nregion = "westus3"\n',
     )
 
-    fake_results = [_ok_build_result("kestrel")]
-    with patch(
-        "kestrel_sovereign.features.deploy.build.build_all",
-        return_value=fake_results,
-    ) as mock_build:
-        with patch(
-            "kestrel_sovereign.features.deploy.build.resolve_github_token",
-            return_value=None,
-        ):
-            rc = cmd_deploy(_make_args(target="build"))
 
-    assert rc == 0, "build must succeed even if cloudrun profiles disagree on project_id"
-    assert mock_build.call_args.kwargs["project_id"] == "build-registry-project"
-
-
-def test_cmd_deploy_build_positional_tag_honored(fake_project_root, monkeypatch):
-    """Codex review on PR #1060: the bash ``build.sh v1.2.3`` shape
-    accepted the tag as a positional arg. The CLI's second positional
-    slot (named ``profile`` in argparse) must be honored as the tag
-    when ``target == "build"``, otherwise users get a silent
-    ``:latest`` push instead of their requested release tag.
-    """
-    monkeypatch.setenv("GCP_PROJECT_ID", "test-project")
-
-    fake_results = [_ok_build_result("kestrel")]
-    with patch(
-        "kestrel_sovereign.features.deploy.build.build_all",
-        return_value=fake_results,
-    ) as mock_build:
-        with patch(
-            "kestrel_sovereign.features.deploy.build.resolve_github_token",
-            return_value=None,
-        ):
-            rc = cmd_deploy(_make_args(
-                target="build",
-                profile="v1.2.3",
-            ))
-
+def test_profile_build_targets_that_profiles_registry_and_image(project):
+    _profiles_config(project)
+    rc, build_all = _run(_make_args(secrets_profile="dev"), [_ok("kestrel", "gcr.io/dev-project")])
     assert rc == 0
-    assert mock_build.call_args.kwargs["tag"] == "v1.2.3"
+    kwargs = build_all.call_args.kwargs
+    assert kwargs["registry"].project_id == "dev-project"
+    assert kwargs["profile"].service_name == "kestrel-dev"
+    assert [t.image_name for t in kwargs["targets"]] == ["kestrel"]
 
 
-def test_cmd_deploy_build_explicit_tag_wins_over_positional(
-    fake_project_root, monkeypatch
-):
-    """``--tag`` explicit value beats a positional value (explicit
-    beats implicit, matching the rest of the CLI)."""
-    monkeypatch.setenv("GCP_PROJECT_ID", "test-project")
-
-    fake_results = [_ok_build_result("kestrel")]
-    with patch(
-        "kestrel_sovereign.features.deploy.build.build_all",
-        return_value=fake_results,
-    ) as mock_build:
-        with patch(
-            "kestrel_sovereign.features.deploy.build.resolve_github_token",
-            return_value=None,
-        ):
-            rc = cmd_deploy(_make_args(
-                target="build",
-                profile="v1.2.3",
-                tag="v9.9.9",
-            ))
-
+def test_multi_agent_profile_builds_the_multi_agent_image(project):
+    _profiles_config(project)
+    rc, build_all = _run(
+        _make_args(secrets_profile="host"), [_ok("kestrel-multi_agent", "gcr.io/dev-project")]
+    )
     assert rc == 0
-    assert mock_build.call_args.kwargs["tag"] == "v9.9.9"
+    assert [t.image_name for t in build_all.call_args.kwargs["targets"]] == ["kestrel-multi_agent"]
 
 
-def test_cmd_deploy_build_no_push_propagates(fake_project_root, monkeypatch, capsys):
-    """``--no-push`` flows into build_all(push=False) and the rendered
-    line says ``(local only)``.
-
-    Codex review on PR #1060 v2: ``--no-push`` must default to a single
-    platform (buildx --load doesn't support multi-arch); without
-    ``--platforms`` the CLI now picks ``linux/amd64`` so the advertised
-    ``--no-push`` workflow works without extra flags.
-    """
-    monkeypatch.setenv("GCP_PROJECT_ID", "test-project")
-
-    fake_results = [_ok_build_result("kestrel", pushed=False)]
-    with patch(
-        "kestrel_sovereign.features.deploy.build.build_all",
-        return_value=fake_results,
-    ) as mock_build:
-        with patch(
-            "kestrel_sovereign.features.deploy.build.resolve_github_token",
-            return_value=None,
-        ):
-            rc = cmd_deploy(_make_args(
-                target="build",
-                build_target="kestrel",
-                no_push=True,
-            ))
-
-    captured = capsys.readouterr()
+def test_azure_profile_builds_into_its_registry(project, monkeypatch, capsys):
+    _profiles_config(project)
+    monkeypatch.setenv("AZURE_SUBSCRIPTION_ID", "00000000-0000-0000-0000-000000000001")
+    monkeypatch.setenv("AZURE_RESOURCE_GROUP", "kestrel-rg")
+    rc, build_all = _run(
+        _make_args(secrets_profile="az"), [_ok("kestrel", "kestrelacr.azurecr.io")]
+    )
     assert rc == 0
-    assert mock_build.call_args.kwargs["push"] is False
-    # Single-platform default for --no-push (multi-arch buildx --load
-    # only supports single-platform).
-    assert mock_build.call_args.kwargs["platforms"] == ("linux/amd64",)
-    assert "(local only)" in captured.out
+    assert isinstance(build_all.call_args.kwargs["registry"], AzureContainerProvider)
+    assert "-> kestrelacr.azurecr.io/kestrel:v1.2.3" in capsys.readouterr().out
 
 
-def test_cmd_deploy_build_no_multi_arch_propagates(fake_project_root, monkeypatch):
-    """``--no-multi-arch`` flows into build_all(multi_arch=False)."""
-    monkeypatch.setenv("GCP_PROJECT_ID", "test-project")
-
-    fake_results = [_ok_build_result("kestrel")]
-    with patch(
-        "kestrel_sovereign.features.deploy.build.build_all",
-        return_value=fake_results,
-    ) as mock_build:
-        with patch(
-            "kestrel_sovereign.features.deploy.build.resolve_github_token",
-            return_value=None,
-        ):
-            cmd_deploy(_make_args(
-                target="build",
-                build_target="kestrel",
-                no_multi_arch=True,
-            ))
-
-    assert mock_build.call_args.kwargs["multi_arch"] is False
+def test_azure_profile_without_a_registry_is_refused(project, monkeypatch, capsys):
+    _profiles_config(project)
+    monkeypatch.setenv("AZURE_SUBSCRIPTION_ID", "00000000-0000-0000-0000-000000000001")
+    monkeypatch.setenv("AZURE_RESOURCE_GROUP", "kestrel-rg")
+    rc, build_all = _run(_make_args(secrets_profile="az_noreg"))
+    assert rc == 1
+    assert "registry" in capsys.readouterr().err
+    build_all.assert_not_called()
 
 
-def test_cmd_deploy_build_platforms_propagates(fake_project_root, monkeypatch):
-    """``--platforms`` parses to a tuple; default falls back to amd64+arm64."""
-    monkeypatch.setenv("GCP_PROJECT_ID", "test-project")
-
-    fake_results = [_ok_build_result("kestrel")]
-    with patch(
-        "kestrel_sovereign.features.deploy.build.build_all",
-        return_value=fake_results,
-    ) as mock_build:
-        with patch(
-            "kestrel_sovereign.features.deploy.build.resolve_github_token",
-            return_value=None,
-        ):
-            cmd_deploy(_make_args(
-                target="build",
-                build_target="kestrel",
-                build_platforms="linux/amd64,linux/arm64,linux/arm/v7",
-            ))
-
-    platforms = mock_build.call_args.kwargs["platforms"]
-    assert platforms == ("linux/amd64", "linux/arm64", "linux/arm/v7")
+def test_profile_and_target_together_are_refused(project, capsys):
+    _profiles_config(project)
+    rc, build_all = _run(_make_args(secrets_profile="dev", build_target="kestrel"))
+    assert rc == 1
+    assert "drop --target" in capsys.readouterr().err
+    build_all.assert_not_called()
 
 
-def test_cmd_deploy_build_warns_when_no_token(fake_project_root, monkeypatch, capsys):
-    """No GITHUB_TOKEN → warning printed but build still runs (matches
-    bash script)."""
-    monkeypatch.setenv("GCP_PROJECT_ID", "test-project")
+def test_unknown_profile_is_refused(project, capsys):
+    _profiles_config(project)
+    rc, build_all = _run(_make_args(secrets_profile="nope"))
+    assert rc == 1
+    assert "nope" in capsys.readouterr().err
+    build_all.assert_not_called()
 
-    fake_results = [_ok_build_result("kestrel")]
-    with patch(
-        "kestrel_sovereign.features.deploy.build.build_all",
-        return_value=fake_results,
-    ):
-        with patch(
-            "kestrel_sovereign.features.deploy.build.resolve_github_token",
-            return_value=None,
-        ):
-            rc = cmd_deploy(_make_args(
-                target="build", build_target="kestrel",
-            ))
 
-    captured = capsys.readouterr()
+# ---------------------------------------------------------------------------
+# Flags reaching build_all
+# ---------------------------------------------------------------------------
+
+
+def test_push_defaults_to_two_platform_multi_arch(project):
+    rc, build_all = _run(_make_args(), [_ok("kestrel")])
+    kwargs = build_all.call_args.kwargs
+    assert (kwargs["push"], kwargs["multi_arch"], kwargs["platforms"]) == (
+        True, True, ("linux/amd64", "linux/arm64"),
+    )
+
+
+def test_no_push_defaults_to_one_platform(project, capsys):
+    rc, build_all = _run(_make_args(no_push=True), [_ok("kestrel", pushed=False)])
     assert rc == 0
-    assert "WARNING: No GITHUB_TOKEN" in captured.err
+    kwargs = build_all.call_args.kwargs
+    assert (kwargs["push"], kwargs["platforms"]) == (False, ("linux/amd64",))
+    assert "(local only)" in capsys.readouterr().out
 
 
-def test_cmd_deploy_build_error_surfaces_partial_results(fake_project_root, monkeypatch, capsys):
-    """BuildError from build_all → exit 1, stderr printed, partial
-    successes rendered so the operator sees what got built."""
-    monkeypatch.setenv("GCP_PROJECT_ID", "test-project")
+def test_no_multi_arch_propagates(project):
+    rc, build_all = _run(_make_args(no_multi_arch=True), [_ok("kestrel")])
+    assert build_all.call_args.kwargs["multi_arch"] is False
 
-    partial = _ok_build_result("kestrel")
+
+def test_platforms_are_split(project):
+    rc, build_all = _run(_make_args(build_platforms=" linux/arm64 , "), [_ok("kestrel")])
+    assert build_all.call_args.kwargs["platforms"] == ("linux/arm64",)
+
+
+def test_empty_platforms_are_refused(project, capsys):
+    rc, build_all = _run(_make_args(build_platforms=" , "))
+    assert rc == 1
+    assert "--platforms must be a non-empty" in capsys.readouterr().err
+    build_all.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+
+
+def test_pretty_output_reports_each_pushed_digest(project, capsys):
+    rc, _ = _run(_make_args(), [_ok("kestrel"), _ok("kestrel-multi_agent")])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "building kestrel: docker/Dockerfile.cloudrun -> gcr.io/test-project/kestrel:v1.2.3" in out
+    assert f"built kestrel in 12.5s (pushed as gcr.io/test-project/kestrel@{DIGEST})" in out
+    assert "built kestrel-multi_agent in 12.5s" in out
+    assert "2 built, 0 errors" in out
+
+
+def test_json_output_carries_the_digest(project, capsys):
+    rc, _ = _run(_make_args(json=True), [_ok("kestrel")])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert payload == {
+        "success": True,
+        "tag": "v1.2.3",
+        "results": [
+            {
+                "image_name": "kestrel",
+                "image_refs": ["gcr.io/test-project/kestrel:v1.2.3"],
+                "image": f"gcr.io/test-project/kestrel@{DIGEST}",
+                "pushed": True,
+                "duration_seconds": 12.5,
+            }
+        ],
+    }
+
+
+def _failure():
     err = BuildError(
-        image_ref="gcr.io/test-project/kestrel-multi_agent:latest",
-        command=["docker", "buildx", "build", "..."],
-        stderr="failed to fetch base image: 503",
-        partial_results=[partial],
+        "gcr.io/test-project/kestrel-multi_agent:v1.2.3",
+        ["docker", "buildx", "build", "."],
+        "boom",
+        step="docker build",
     )
+    err.partial_results = [_ok("kestrel")]
+    return err
 
-    with patch(
-        "kestrel_sovereign.features.deploy.build.build_all",
-        side_effect=err,
-    ):
-        with patch(
-            "kestrel_sovereign.features.deploy.build.resolve_github_token",
-            return_value="ghp_test",
-        ):
-            rc = cmd_deploy(_make_args(target="build"))
 
+def test_build_error_reports_partial_results(project, capsys):
+    rc, _ = _run(_make_args(), side_effect=_failure())
     captured = capsys.readouterr()
     assert rc == 1
-    # Partial success rendered.
-    assert "built kestrel" in captured.out
-    # Error message + stderr both visible.
-    assert "docker build failed for gcr.io/test-project/kestrel-multi_agent:latest" in captured.err
-    assert "failed to fetch base image" in captured.err
+    assert "built kestrel in 12.5s" in captured.out
+    assert "error: docker build failed for gcr.io/test-project/kestrel-multi_agent:v1.2.3" in captured.err
+    assert "boom" in captured.err
 
 
-def test_cmd_deploy_build_docker_not_installed_friendly_error(
-    fake_project_root, monkeypatch, capsys
-):
-    """If docker isn't on PATH, ``_default_runner`` raises FileNotFoundError
-    inside build_all. The CLI must surface this as a clean message, not
-    a Python traceback."""
-    monkeypatch.setenv("GCP_PROJECT_ID", "test-project")
-
-    with patch(
-        "kestrel_sovereign.features.deploy.build.build_all",
-        side_effect=FileNotFoundError("[Errno 2] No such file or directory: 'docker'"),
-    ):
-        with patch(
-            "kestrel_sovereign.features.deploy.build.resolve_github_token",
-            return_value=None,
-        ):
-            rc = cmd_deploy(_make_args(target="build"))
-
-    captured = capsys.readouterr()
+def test_build_error_as_json(project, capsys):
+    rc, _ = _run(_make_args(json=True), side_effect=_failure())
+    payload = json.loads(capsys.readouterr().out)
     assert rc == 1
-    assert "build failed" in captured.err
-    assert "docker" in captured.err
+    assert payload["success"] is False
+    assert payload["error"] == {
+        "step": "docker build",
+        "image_ref": "gcr.io/test-project/kestrel-multi_agent:v1.2.3",
+        "command": ["docker", "buildx", "build", "."],
+        "stderr": "boom",
+    }
+    assert [r["image_name"] for r in payload["results"]] == ["kestrel"]
 
 
-def test_cmd_deploy_build_json_output_happy_path(fake_project_root, monkeypatch, capsys):
-    """``--json`` emits a structured payload (success/results array)."""
-    import json as _json
-    monkeypatch.setenv("GCP_PROJECT_ID", "test-project")
-
-    fake_results = [_ok_build_result("kestrel"), _ok_build_result("kestrel-multi_agent")]
-    with patch(
-        "kestrel_sovereign.features.deploy.build.build_all",
-        return_value=fake_results,
-    ):
-        with patch(
-            "kestrel_sovereign.features.deploy.build.resolve_github_token",
-            return_value="ghp_test",
-        ):
-            rc = cmd_deploy(_make_args(target="build", tag="v1.2.3", json=True))
-
-    captured = capsys.readouterr()
-    assert rc == 0
-    parsed = _json.loads(captured.out)
-    assert parsed["success"] is True
-    assert parsed["project_id"] == "test-project"
-    assert parsed["tag"] == "v1.2.3"
-    assert len(parsed["results"]) == 2
-    names = [r["image_name"] for r in parsed["results"]]
-    assert names == ["kestrel", "kestrel-multi_agent"]
-    assert parsed["results"][0]["pushed"] is True
-
-
-def test_cmd_deploy_build_json_output_error_path(fake_project_root, monkeypatch, capsys):
-    """``--json`` on BuildError emits ``success=False`` + error block +
-    partial results."""
-    import json as _json
-    monkeypatch.setenv("GCP_PROJECT_ID", "test-project")
-
-    partial = _ok_build_result("kestrel")
-    err = BuildError(
-        image_ref="gcr.io/test-project/kestrel-multi_agent:latest",
-        command=["docker", "buildx", "build", "..."],
-        stderr="boom",
-        partial_results=[partial],
-    )
-
-    with patch(
-        "kestrel_sovereign.features.deploy.build.build_all",
-        side_effect=err,
-    ):
-        with patch(
-            "kestrel_sovereign.features.deploy.build.resolve_github_token",
-            return_value=None,
-        ):
-            rc = cmd_deploy(_make_args(target="build", json=True))
-
-    captured = capsys.readouterr()
+def test_docker_not_installed_is_a_friendly_error(project, capsys):
+    rc, _ = _run(_make_args(), side_effect=FileNotFoundError("docker"))
     assert rc == 1
-    parsed = _json.loads(captured.out)
-    assert parsed["success"] is False
-    assert parsed["error"]["image_ref"] == "gcr.io/test-project/kestrel-multi_agent:latest"
-    assert parsed["error"]["stderr"] == "boom"
-    # Partial successful result preserved in the array.
-    assert len(parsed["results"]) == 1
-    assert parsed["results"][0]["image_name"] == "kestrel"
-
-
-def test_cmd_deploy_build_empty_platforms_errors(fake_project_root, monkeypatch, capsys):
-    """``--platforms ,,,`` (all-empty) → friendly error rather than
-    invoking buildx with an empty platform list."""
-    monkeypatch.setenv("GCP_PROJECT_ID", "test-project")
-
-    rc = cmd_deploy(_make_args(
-        target="build",
-        build_platforms=",,,",
-    ))
-
-    captured = capsys.readouterr()
-    assert rc == 1
-    assert "non-empty" in captured.err
+    assert "build failed: docker" in capsys.readouterr().err

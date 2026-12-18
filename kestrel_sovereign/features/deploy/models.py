@@ -124,7 +124,23 @@ class DeploymentProfile:
     persistence_mode: str = "unspecified"
     dockerfile: str = "docker/Dockerfile.cloudrun"
     env_vars: Dict[str, str] = field(default_factory=dict)
+    #: Env var -> a secret in the profile's store: ``<name>`` (pinned to the
+    #: current version when the release is made) or ``<name>:<version>``.
+    #: Never a value: a deploy resolves these to pinned references.
     secrets: Dict[str, str] = field(default_factory=dict)
+
+    # Release-contract bindings (#4412 L2). Each names a resource provisioned
+    # out of band (X5); a backend refuses by name when one it needs is unset.
+    #: Registry repository prefix images push to, e.g. ``gcr.io/<project>``
+    #: or ``<name>.azurecr.io[/<namespace>]``. Cloud Run falls back to
+    #: ``gcr.io/<gcp_project_id>``; Azure has no fallback.
+    registry: Optional[str] = None
+    #: Azure only: the Key Vault every ``secrets`` entry names a secret in,
+    #: e.g. ``https://<vault>.vault.azure.net``. One profile, one vault.
+    key_vault_url: Optional[str] = None
+    #: Azure only: resource id of the user-assigned managed identity the app
+    #: runs as. It reads the Key Vault references and pulls from the registry.
+    managed_identity: Optional[str] = None
 
     # Provider-specific fields
     gcp_project_id: Optional[str] = None

@@ -48,7 +48,11 @@ class ContractOperation(Enum):
     GET_LOGS = "get_logs"
     LIST_DEPLOYMENTS = "list_deployments"
     HEALTH_CHECK = "health_check"
-    # Image registry and secret store.
+    # Image registry and secret store. A backend that declares PUSH_IMAGE
+    # implements :class:`~.registry.ImageRegistry`: its push, and the read
+    # of the digest the registry reports, which every release image is
+    # pinned through. RESOLVE_SECRET and SYNC_SECRETS are the two halves of
+    # :class:`~.secrets.SecretStore`; a store may resolve without syncing.
     PUSH_IMAGE = "push_image"
     SYNC_SECRETS = "sync_secrets"
     RESOLVE_SECRET = "resolve_secret"
@@ -353,8 +357,79 @@ class ImageDigestRef(_ExactIdentity):
             )
         return cls(repository, digest)
 
+    @property
+    def registry(self) -> str:
+        """The registry host the image lives in (``gcr.io``, ``x.azurecr.io``)."""
+        return self.repository.split("/", 1)[0]
+
     def __str__(self) -> str:
         return f"{self.repository}@{self.digest}"
+
+
+def require_image_repository(repository: object) -> str:
+    """Return ``repository`` if it is a pushable registry repository.
+
+    It must be a valid repository name with no tag or digest, and its first
+    component must be a registry host: a push needs to know which registry
+    it goes to, and a bare ``kestrel`` would mean Docker Hub.
+
+    Raises:
+        InexactIdentityError: ``repository`` carries a tag or digest, is not
+            a valid repository name, or names no registry host.
+        TypeError: ``repository`` is not a ``str``.
+    """
+    text = _text("image repository", repository)
+    _check_repository(text)
+    first, slash, _ = text.partition("/")
+    if not slash or not ("." in first or ":" in first or first == "localhost"):
+        raise InexactIdentityError(
+            f"image repository {text!r} names no registry host; a release image is "
+            "pushed to <registry-host>/<path>"
+        )
+    return text
+
+
+# A Docker tag: 1-128 characters, word characters, dots and dashes, not
+# starting with a dot or a dash.
+_RELEASE_TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
+
+
+def require_release_tag(tag: object) -> str:
+    """Return ``tag`` if it can name one release build (au-4412-1 C1).
+
+    A release pushes its image under a concrete tag and then pins the digest
+    the registry reports for it, so the tag is only how that one push is
+    found. ``latest``, ``current`` and an empty tag are refused for every
+    provider: they name whatever was pushed last, not this release.
+
+    Raises:
+        InexactIdentityError: the tag is empty, a moving alias, or not a
+            valid Docker tag.
+        TypeError: ``tag`` is not a ``str``.
+    """
+    text = _text("image tag", tag)
+    _refuse_alias("image tag", text)
+    if _RELEASE_TAG.fullmatch(text) is None:
+        raise InexactIdentityError(
+            f"image tag {text!r} is not a concrete release tag; pass one such as "
+            "v1.2.3 or dev-abc1234 (latest and current are refused)"
+        )
+    return text
+
+
+def require_image_digest(image: object) -> ImageDigestRef:
+    """Return ``image`` if it is exactly an :class:`ImageDigestRef`.
+
+    The provider boundary takes a digest-pinned image only; a string, even
+    one that reads ``repo@sha256:...``, is refused, so a tag cannot reach a
+    provider call through it (X2).
+    """
+    if type(image) is not ImageDigestRef:
+        raise TypeError(
+            f"image must be an ImageDigestRef ({_DIGEST_FORM}), "
+            f"not {_class_name(type(image))}"
+        )
+    return image
 
 
 class SecretStoreKind(Enum):
@@ -411,6 +486,40 @@ class VersionedSecretRef(_ExactIdentity):
                 f"secret {name!r} version {version!r} is not a pinned "
                 f"{self.store.value} version ({version_form})"
             )
+
+
+def require_secret_refs(
+    refs: object, store: SecretStoreKind
+) -> Mapping[str, VersionedSecretRef]:
+    """Return ``refs`` if it maps names to pinned refs in ``store`` only.
+
+    A provider's deploy call takes secret references, never values
+    (rv-4412-1 item 2). Anything else in the mapping, a value or a
+    reference string included, is refused before the provider is called.
+
+    Raises:
+        TypeError: ``refs`` is not a mapping of ``str`` to exactly
+            :class:`VersionedSecretRef`.
+        InexactIdentityError: a reference belongs to another kind of store.
+    """
+    if not isinstance(refs, Mapping):
+        raise TypeError(f"secret refs must be a mapping, not {_class_name(type(refs))}")
+    checked: dict[str, VersionedSecretRef] = {}
+    for key, ref in refs.items():
+        _text("secret ref key", key)
+        if type(ref) is not VersionedSecretRef:
+            # The type alone is named: the value may be the secret itself.
+            raise TypeError(
+                f"secret {key!r} must be a VersionedSecretRef, not "
+                f"{_class_name(type(ref))}; a deploy takes references, never values"
+            )
+        if ref.store is not store:
+            raise InexactIdentityError(
+                f"secret {key!r} is a {ref.store.value} reference; this backend "
+                f"resolves {store.value} references only"
+            )
+        checked[key] = ref
+    return checked
 
 
 _PARENT_NAME = re.compile(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")

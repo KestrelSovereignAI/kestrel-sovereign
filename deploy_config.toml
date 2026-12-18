@@ -20,6 +20,22 @@ health_check_path = "/health"
 # The operator provisions this audit credential and chooses its pinned version.
 operator_managed = ["kestrel-prod-openai-key"]
 
+# Pre-build hooks (#4412 L2). No credential is passed into a docker build.
+# A hook runs on the machine running `kestrel deploy build` (its own git
+# credentials included) in an empty working directory, and only its
+# declared `outputs` reach the build, as the `kestrel-prebuild` named
+# context. kestrel-feature-github-app is private and not on PyPI, so it is
+# built into a wheel here and Dockerfile.multi_agent installs the wheel.
+[[build.pre_build]]
+name = "github-app-wheel"
+images = ["kestrel-multi_agent"]
+command = [
+    "uv", "tool", "run", "--from", "pip", "pip", "wheel", "--no-deps",
+    "--wheel-dir", "wheels",
+    "git+https://github.com/KestrelSovereignAI/kestrel-feature-github-app.git",
+]
+outputs = ["wheels"]
+
 # =============================================================================
 # Cloud Run profiles (live)
 # =============================================================================
@@ -28,7 +44,7 @@ operator_managed = ["kestrel-prod-openai-key"]
 #
 # Mirrors legacy scripts/cloudrun/deploy_dev.sh. The dev profile runs the
 # multi-agent host and so deploys the
-# ``kestrel-multi_agent`` image — DeployManagerCore.build_image_reference
+# ``kestrel-multi_agent`` image — DeployManagerCore.image_name_for
 # derives that suffix from ``deployment_mode = "multi_agent"``. The legacy
 # bash deploy_dev.sh referenced ``kestrel-multi-agent`` (hyphen) which no
 # build path produced; sub-PR 1.4 reconciles on the underscore form that
@@ -70,19 +86,21 @@ KESTREL_REQUIRE_OAUTH = "true"
 KESTREL_ALLOWED_EMAILS = "${KESTREL_ALLOWED_EMAILS}"
 
 [profiles.dev.secrets]
-# Secrets are mounted from GCP Secret Manager
-# Format: secret-name:version
-OPENAI_API_KEY = "kestrel-openai-key:latest"
-ANTHROPIC_API_KEY = "kestrel-anthropic-key:latest"
-KESTREL_API_KEY = "kestrel-api-key:latest"
-LIGHTHOUSE_API_KEY = "kestrel-lighthouse-key:latest"
-GOOGLE_CLIENT_ID = "kestrel-google-client-id:latest"
-GOOGLE_CLIENT_SECRET = "kestrel-google-client-secret:latest"
-KESTREL_SESSION_SECRET = "kestrel-session-secret:latest"
-GITHUB_TOKEN = "github-read-kestrel:latest"
-GITHUB_APP_ID = "github-app-id:latest"
-GITHUB_APP_PRIVATE_KEY = "github-app-private-key:latest"
-GITHUB_APP_WEBHOOK_SECRET = "github-app-webhook-secret:latest"
+# Secrets are mounted from GCP Secret Manager, each pinned to one version.
+# Format: "secret-name" pins the version that is current when the release is
+# made (redeploy to pick up a rotation); "secret-name:N" pins version N.
+# ":latest" is refused: a release names one exact version (#4412).
+OPENAI_API_KEY = "kestrel-openai-key"
+ANTHROPIC_API_KEY = "kestrel-anthropic-key"
+KESTREL_API_KEY = "kestrel-api-key"
+LIGHTHOUSE_API_KEY = "kestrel-lighthouse-key"
+GOOGLE_CLIENT_ID = "kestrel-google-client-id"
+GOOGLE_CLIENT_SECRET = "kestrel-google-client-secret"
+KESTREL_SESSION_SECRET = "kestrel-session-secret"
+GITHUB_TOKEN = "github-read-kestrel"
+GITHUB_APP_ID = "github-app-id"
+GITHUB_APP_PRIVATE_KEY = "github-app-private-key"
+GITHUB_APP_WEBHOOK_SECRET = "github-app-webhook-secret"
 
 [profiles.dev.secret_files]
 "/var/run/kestrel-demo-seed/state/kestrel_prime.db.xz" = "kestrel-dev-a2a-db-seed:1"
@@ -181,15 +199,15 @@ KESTREL_ALLOWED_EMAILS = "${KESTREL_ALLOWED_EMAILS}"
 
 [profiles.prod.secrets]
 OPENAI_API_KEY = "kestrel-prod-openai-key:1"
-KESTREL_API_KEY = "kestrel-api-key:latest"
+KESTREL_API_KEY = "kestrel-api-key"
 KESTREL_DATABASE_URL = "kestrel-prod-database-url:1"
 KESTREL_HOLD_EVIDENCE_DATABASE_URL = "kestrel-prod-hold-evidence-database-url:1"
 KESTREL_HOLD_PAIR_ID = "kestrel-prod-hold-pair-id:1"
 KESTREL_DATA_KEY = "kestrel-data-key:1"
 KESTREL_IDENTITY_BUNDLE = "kestrel-prod-identity-bundle:1"
-GOOGLE_CLIENT_ID = "kestrel-google-client-id:latest"
-GOOGLE_CLIENT_SECRET = "kestrel-google-client-secret:latest"
-KESTREL_SESSION_SECRET = "kestrel-session-secret:latest"
+GOOGLE_CLIENT_ID = "kestrel-google-client-id"
+GOOGLE_CLIENT_SECRET = "kestrel-google-client-secret"
+KESTREL_SESSION_SECRET = "kestrel-session-secret"
 
 [profiles.prod.secret_files]
 "/var/run/kestrel-constitution/source/KESTREL_CONSTITUTION.md" = "kestrel-prod-constitution-source:2"
@@ -236,13 +254,13 @@ KESTREL_HOST_AUTOSTART = "true"
 KESTREL_ALLOWED_EMAILS = "${KESTREL_ALLOWED_EMAILS}"
 
 [profiles.multi-agent-dev.secrets]
-OPENAI_API_KEY = "kestrel-openai-key:latest"
-KESTREL_API_KEY = "kestrel-api-key:latest"
-KESTREL_DATA_KEY = "kestrel-data-key:latest"
-LIGHTHOUSE_API_KEY = "kestrel-lighthouse-key:latest"
-GOOGLE_CLIENT_ID = "kestrel-google-client-id:latest"
-GOOGLE_CLIENT_SECRET = "kestrel-google-client-secret:latest"
-KESTREL_SESSION_SECRET = "kestrel-session-secret:latest"
+OPENAI_API_KEY = "kestrel-openai-key"
+KESTREL_API_KEY = "kestrel-api-key"
+KESTREL_DATA_KEY = "kestrel-data-key"
+LIGHTHOUSE_API_KEY = "kestrel-lighthouse-key"
+GOOGLE_CLIENT_ID = "kestrel-google-client-id"
+GOOGLE_CLIENT_SECRET = "kestrel-google-client-secret"
+KESTREL_SESSION_SECRET = "kestrel-session-secret"
 
 # MultiAgent Production - Cloud Run (always warm)
 #
@@ -271,14 +289,23 @@ KESTREL_DEPLOYMENT_PERSISTENCE = "durable_sovereign"
 KESTREL_HOST_AUTOSTART = "true"
 
 [profiles.multi-agent-prod.secrets]
-OPENAI_API_KEY = "kestrel-openai-key:latest"
-KESTREL_API_KEY = "kestrel-api-key:latest"
-KESTREL_DATA_KEY = "kestrel-data-key:latest"
-LIGHTHOUSE_API_KEY = "kestrel-lighthouse-key:latest"
+OPENAI_API_KEY = "kestrel-openai-key"
+KESTREL_API_KEY = "kestrel-api-key"
+KESTREL_DATA_KEY = "kestrel-data-key"
+LIGHTHOUSE_API_KEY = "kestrel-lighthouse-key"
 
 # =============================================================================
 # Azure Container Apps Profiles
 # =============================================================================
+
+# An Azure profile also sets three provisioned resources, which deploy never
+# creates and refuses to run without (#4412 L2, X5):
+#   registry         = "<acr-name>.azurecr.io"   (images push and pull here)
+#   key_vault_url    = "https://<vault>.vault.azure.net"   (the [secrets] vault)
+#   managed_identity = "/subscriptions/<id>/resourceGroups/<group>/providers/
+#                       Microsoft.ManagedIdentity/userAssignedIdentities/<name>"
+# The identity pulls from the registry and reads the vault. Until they are
+# set, `kestrel deploy` refuses these profiles by name.
 
 # Azure MultiAgent Development (scales to zero)
 [profiles.azure-multi-agent-dev]
@@ -304,10 +331,11 @@ KESTREL_DEPLOYMENT_PERSISTENCE = "ephemeral_demo"
 KESTREL_HOST_AUTOSTART = "true"
 
 [profiles.azure-multi-agent-dev.secrets]
-OPENAI_API_KEY = "${OPENAI_API_KEY}"
-KESTREL_API_KEY = "${KESTREL_API_KEY}"
-KESTREL_DATA_KEY = "${KESTREL_DATA_KEY}"
-LIGHTHOUSE_API_KEY = "${LIGHTHOUSE_API_KEY}"
+# Key Vault secret names in this profile's key_vault_url, never values.
+OPENAI_API_KEY = "kestrel-openai-key"
+KESTREL_API_KEY = "kestrel-api-key"
+KESTREL_DATA_KEY = "kestrel-data-key"
+LIGHTHOUSE_API_KEY = "kestrel-lighthouse-key"
 
 # Azure Single-Agent Development (scales to zero)
 [profiles.azure-dev]
@@ -332,7 +360,8 @@ KESTREL_DB_PATH = "/app/agent_data"
 KESTREL_DEPLOYMENT_PERSISTENCE = "ephemeral_demo"
 
 [profiles.azure-dev.secrets]
-OPENAI_API_KEY = "${OPENAI_API_KEY}"
-KESTREL_API_KEY = "${KESTREL_API_KEY}"
-KESTREL_DATA_KEY = "${KESTREL_DATA_KEY}"
-LIGHTHOUSE_API_KEY = "${LIGHTHOUSE_API_KEY}"
+# Key Vault secret names in this profile's key_vault_url, never values.
+OPENAI_API_KEY = "kestrel-openai-key"
+KESTREL_API_KEY = "kestrel-api-key"
+KESTREL_DATA_KEY = "kestrel-data-key"
+LIGHTHOUSE_API_KEY = "kestrel-lighthouse-key"

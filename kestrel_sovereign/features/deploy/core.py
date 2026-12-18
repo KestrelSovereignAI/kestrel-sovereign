@@ -23,6 +23,13 @@ from typing import Any, Dict, Optional
 
 from kestrel_sovereign.config import load_config
 
+from .contract import (
+    ContractOperation,
+    ImageDigestRef,
+    VersionedSecretRef,
+    require_capabilities,
+    require_release_tag,
+)
 from .models import (
     ControlPlaneStatus,
     DeployManagerError,
@@ -42,6 +49,7 @@ from .providers._health import (
 from .providers.base import DeployProvider
 from .providers.cloudrun import CloudRunProvider
 from .persistence import validate_cloudrun_persistence
+from .secrets import secret_ref_text
 
 logger = logging.getLogger(__name__)
 
@@ -117,12 +125,14 @@ class DeployManagerCore:
                     logger.warning(f"Unknown provider '{provider_str}' in profile '{key}', skipping")
                     continue
 
-                # Expand environment variables in env_vars and secrets
+                # Expand environment variables in env_vars. ``[secrets]``
+                # entries are never expanded: each names a secret in the
+                # backend's store, and ``${VAR}`` there would be a value
+                # (rv-4412-1 item 2). Resolution refuses it by name.
                 raw_env = data.get("env_vars", {})
                 expanded_env = self._expand_env_vars(raw_env)
 
-                raw_secrets = data.get("secrets", {})
-                expanded_secrets = self._expand_env_vars(raw_secrets)
+                secrets = dict(data.get("secrets", {}))
                 secret_files = self._expand_env_vars(data.get("secret_files", {}))
 
                 # Determine default dockerfile based on deployment mode
@@ -148,11 +158,14 @@ class DeployManagerCore:
                     persistence_mode=data.get("persistence_mode", "unspecified"),
                     dockerfile=data.get("dockerfile", default_dockerfile),
                     env_vars=expanded_env,
-                    secrets=expanded_secrets,
+                    secrets=secrets,
                     secret_files=secret_files,
                     secret_file_adoptions=self._expand_env_vars(data.get("secret_file_adoptions", {})),
                     gcp_project_id=data.get("gcp_project_id") or self.gcp_project_id,
                     azure_resource_group=data.get("azure_resource_group"),
+                    registry=data.get("registry"),
+                    key_vault_url=data.get("key_vault_url"),
+                    managed_identity=data.get("managed_identity"),
                 )
 
                 logger.debug(f"Loaded profile '{key}': {provider.value} -> {data['service_name']}")
@@ -181,7 +194,6 @@ class DeployManagerCore:
         # "this value was literally empty in the TOML".
         raw_profile = (self.config.get("profiles", {}) or {}).get(profile_name, {}) or {}
         raw_env = raw_profile.get("env_vars", {}) or {}
-        raw_secrets = raw_profile.get("secrets", {}) or {}
 
         unresolved = []
         empty_after_expansion = []
@@ -204,7 +216,6 @@ class DeployManagerCore:
                     empty_after_expansion.append((section, key, raw))
 
         _check("env_vars", raw_env, profile.env_vars)
-        _check("secrets", raw_secrets, profile.secrets)
         _check("secret_files", raw_profile.get("secret_files", {}), profile.secret_files)
         _check("secret_file_adoptions", raw_profile.get("secret_file_adoptions", {}), profile.secret_file_adoptions)
 
@@ -229,27 +240,6 @@ class DeployManagerCore:
                 f"`kestrel deploy {profile_name}`. Affected: {details}"
             )
 
-    # Tags that point at moving aliases — deploying these silently
-    # no-ops on Cloud Run because the template comparison is by string,
-    # not by resolved digest. See #1441.
-    _MOVING_ALIAS_TAGS = frozenset({"", "latest"})
-
-    def _reject_moving_alias_tag(self, profile_name: str, tag: str) -> None:
-        """Raise DeployManagerError if ``tag`` is a moving alias."""
-        if tag in self._MOVING_ALIAS_TAGS:
-            image_ref_no_tag = self.build_image_reference(profile_name, "").rstrip(":")
-            raise DeployManagerError(
-                f"Refusing to deploy '{profile_name}': image tag is "
-                f"{tag!r}. Cloud Run treats moving aliases as stable "
-                f"strings and won't roll a new revision when the "
-                f"underlying digest changes (#1441). Pass a concrete "
-                f"tag such as `--tag v0.15.1` or `--tag dev-abc1234`. "
-                f"In CI, pass the build's resolved tag via "
-                f"`--tag ${{ needs.build.outputs.tag }}`. "
-                f"List recent tags with: gcloud container images "
-                f"list-tags {image_ref_no_tag} --limit 5"
-            )
-
     @staticmethod
     def _expand_env_vars(env_dict: Dict[str, str]) -> Dict[str, str]:
         """
@@ -272,6 +262,11 @@ class DeployManagerCore:
             else:
                 expanded[key] = value
         return expanded
+
+    def get_provider(self, profile_name: str) -> DeployProvider:
+        """The backend ``profile_name`` deploys through."""
+        profile = self.get_profile(profile_name)
+        return self._get_provider(profile.provider, gcp_project_id=profile.gcp_project_id)
 
     def _get_provider(
         self,
@@ -516,69 +511,55 @@ class DeployManagerCore:
     # feature returns structured ``error`` dicts).
     # ------------------------------------------------------------------
 
-    def build_image_reference(self, profile_name: str, tag: str = "latest") -> str:
+    def image_name_for(self, profile_name: str) -> str:
+        """The image a profile deploys, without registry or tag.
+
+        Derived from the profile's ``deployment_mode``: ``<image_name>``
+        (e.g. ``kestrel``, built from ``docker/Dockerfile.cloudrun``) for an
+        agent profile, ``<image_name>-multi_agent`` (built from
+        ``docker/Dockerfile.multi_agent``) for a multi_agent one. These are
+        :data:`~kestrel_sovereign.features.deploy.build.DEFAULT_TARGETS`'
+        names. The repository it lives in is the backend registry's call
+        (:meth:`~.registry.ImageRegistry.image_repository`).
         """
-        Build container image reference for a profile.
+        profile = self.get_profile(profile_name)
+        if profile.is_multi_agent:
+            return f"{self.image_name}-multi_agent"
+        return self.image_name
 
-        The image name is derived from the profile's ``deployment_mode``:
+    def _resolve_secret_refs(
+        self, provider: DeployProvider, profile_name: str, profile: DeploymentProfile
+    ) -> Dict[str, VersionedSecretRef]:
+        """Pin every ``[secrets]`` entry to one version in the backend's store."""
+        refs: Dict[str, VersionedSecretRef] = {}
+        for key, reference in profile.secrets.items():
+            if not isinstance(reference, str):
+                raise DeployManagerError(
+                    f"profile '{profile_name}' secrets.{key} must be a string naming a secret"
+                )
+            if "$" in reference:
+                # The message never repeats the entry: it may hold a value.
+                raise DeployManagerError(
+                    f"profile '{profile_name}' secrets.{key} uses ${{...}} substitution; "
+                    "a [secrets] entry names a secret in the backend's store and is never "
+                    "a value. Store the value with the backend (Secret Manager: "
+                    "`kestrel deploy secrets sync`) and name it here"
+                )
+            try:
+                refs[key] = provider.resolve_secret(profile, reference)
+            except DeployManagerError as e:
+                raise DeployManagerError(f"profile '{profile_name}' secrets.{key}: {e}") from e
+        return refs
 
-        * ``deployment_mode = "agent"`` (default) → ``<image_name>``
-          (e.g. ``kestrel``) — built from ``docker/Dockerfile.cloudrun``.
-        * ``deployment_mode = "multi_agent"`` → ``<image_name>-multi_agent``
-          (e.g. ``kestrel-multi_agent``) — built from
-          ``docker/Dockerfile.multi_agent``.
-
-        These names match :data:`kestrel_sovereign.features.deploy.build.DEFAULT_TARGETS`
-        and ``.github/workflows/deploy.yml`` so ``kestrel deploy build`` and
-        ``kestrel deploy <profile>`` always reference the same registry refs.
-        The legacy bash ``deploy_dev.sh``/``deploy_multi_agent_dev.sh`` used
-        a hyphenated ``kestrel-multi-agent`` orphan that no build path ever
-        produced; epic #1050 sub-PR 1.4 reconciled on the underscore form.
-
-        Args:
-            profile_name: Profile to look up. Unknown profiles fall back
-                to the manager-level ``image_name`` so callers exercising
-                the manager outside a profile context (legacy tests) still
-                get a sensible ref.
-            tag: Image tag (default ``latest``).
-
-        Returns:
-            Full image reference (e.g. ``gcr.io/project/kestrel-multi_agent:v1.2.3``).
-        """
-        # Resolve the image name from the profile's deployment_mode. We
-        # don't raise on an unknown profile because some legacy callers
-        # build a manager from a stripped-down config; they'll get the
-        # global single-agent name, which is the historical default.
-        image_name = self.image_name
-        profile = self.profiles.get(profile_name)
-        if profile is not None and profile.is_multi_agent:
-            image_name = f"{self.image_name}-multi_agent"
-
-        # Profile-scoped ``gcp_project_id`` wins over the manager-level
-        # value — DeployManagerCore._load_profiles populates
-        # ``profile.gcp_project_id`` with ``data.get("gcp_project_id")
-        # or self.gcp_project_id``, so it's already the resolved
-        # effective project. Without this, a config that legitimately
-        # sets ``[profiles.prod].gcp_project_id`` would build
-        # ``gcr.io/<manager-project>/...`` instead of the profile's.
-        # Codex review on the final epic→main PR.
-        gcp_project = (
-            (profile.gcp_project_id if profile is not None else None)
-            or self.gcp_project_id
-        )
-
-        # For Cloud Run, use GCR
-        if gcp_project:
-            return f"gcr.io/{gcp_project}/{image_name}:{tag}"
-
-        # Fallback to generic reference
-        return f"{image_name}:{tag}"
-
-    async def deploy_profile(
-        self, profile_name: str, tag: str = "latest"
-    ) -> Dict[str, Any]:
+    async def deploy_profile(self, profile_name: str, tag: str) -> Dict[str, Any]:
         """
         Deploy an agent to the cloud platform configured by ``profile_name``.
+
+        ``tag`` is a concrete release tag; ``latest``/``current`` are refused
+        for every backend (au-4412-1 C1). The image deployed is the digest
+        the backend's registry reports for that tag, and each ``[secrets]``
+        entry is pinned to one version in the backend's store. Both appear
+        in the result (``image``, ``secret_refs``).
 
         ``success`` is true only when the control plane created the
         revision AND it passed the readiness gate. The two are reported
@@ -608,23 +589,25 @@ class DeployManagerCore:
             # callers that bypass DeployManagerCore.
             validate_cloudrun_persistence(profile)
 
-            # Refuse to deploy a moving-alias tag on Cloud Run. Admin v2
-            # ``update_service`` compares the new template against the
-            # existing one as strings; if both reference ``:latest``,
-            # the underlying digest can change in the registry and the
-            # service silently keeps serving the prior revision. Every
-            # ``kestrel deploy`` invocation since the legacy bash scripts
-            # were retired hit this (#1441) — the workflow looked green
-            # but no new revision rolled out. Force callers to pass a
-            # concrete tag (``v0.15.1``, ``dev-abc1234``) so each deploy
-            # produces a unique image string. Other providers (Azure
-            # Container Apps) are not known to share this bug and are
-            # left at the prior default-``latest`` behavior; if they
-            # turn out to no-op similarly, widen this guard then.
-            if profile.provider == DeployProviderType.CLOUD_RUN:
-                self._reject_moving_alias_tag(profile_name, tag)
+            # A moving alias resolves to whatever was pushed last, so it is
+            # refused for every backend (#1441, au-4412-1 C1). The image is
+            # deployed by the digest its registry reports for this tag.
+            try:
+                tag = require_release_tag(tag)
+            except DeployManagerError as e:
+                raise DeployManagerError(
+                    f"Refusing to deploy '{profile_name}': {e} (#1441). Pass the concrete tag "
+                    "the image was built with (e.g. `--tag v1.2.3` or "
+                    "`--tag dev-abc1234`); in CI, `--tag ${{ needs.build.outputs.tag }}`"
+                ) from e
 
-            image = self.build_image_reference(profile_name, tag)
+            provider = self.get_provider(profile_name)
+            needed = {ContractOperation.DEPLOY, ContractOperation.PUSH_IMAGE}
+            if profile.secrets:
+                needed.add(ContractOperation.RESOLVE_SECRET)
+            require_capabilities(
+                provider, needed, needed_by=f"deploying profile {profile_name!r}"
+            )
 
             # Check if session already exists
             existing_session = await self.get_session(profile.service_name)
@@ -636,6 +619,15 @@ class DeployManagerCore:
                     "hint": f"Tear it down first (e.g. `kestrel deploy teardown {profile_name}`)",
                 }
 
+            # The digest and the pinned secret versions are read before a
+            # session exists, so a refusal leaves nothing behind.
+            image: ImageDigestRef = await asyncio.to_thread(
+                provider.image_digest, profile, self.image_name_for(profile_name), tag
+            )
+            secret_refs = await asyncio.to_thread(
+                self._resolve_secret_refs, provider, profile_name, profile
+            )
+
             # Create deployment session
             session = DeploymentSession(
                 service_name=profile.service_name,
@@ -646,8 +638,6 @@ class DeployManagerCore:
             )
             await self.add_session(session)
 
-            provider = self._get_provider(profile.provider, gcp_project_id=profile.gcp_project_id)
-
             logger.info(f"Deploying {image} to {profile.service_name}...")
             session.status = DeployStatus.DEPLOYING
 
@@ -657,6 +647,7 @@ class DeployManagerCore:
                 image=image,
                 service_name=profile.service_name,
                 profile=profile,
+                secrets=secret_refs,
             )
             control_plane = ControlPlaneStatus.SUCCEEDED
 
@@ -699,6 +690,10 @@ class DeployManagerCore:
                 "service_url": session.service_url,
                 "operation": deploy_result.get("operation"),
                 "readiness": readiness.to_dict(),
+                "image": str(image),
+                "secret_refs": {
+                    key: secret_ref_text(ref) for key, ref in secret_refs.items()
+                },
             }
             warnings = list(deploy_result.get("warnings") or [])
             if warnings:

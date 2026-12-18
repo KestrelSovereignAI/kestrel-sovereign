@@ -69,8 +69,9 @@ class DeployFeature(Feature):
             "Actions: status, deploy, teardown, logs, list, health "
             "(synonyms accepted: start=deploy; stop/delete=teardown; log=logs; ls=list; check=health). "
             "profile= is REQUIRED for the deploy, teardown, logs and health actions. "
-            "tag= must be a CONCRETE image tag (e.g. v0.15.1) for Cloud Run — the 'latest' "
-            "default is REJECTED by Cloud Run, so always pass an explicit tag when deploying."
+            "tag= is REQUIRED for deploy: the CONCRETE tag the image was built with "
+            "(e.g. v0.15.1); 'latest' and 'current' are refused on every platform, and the "
+            "image is deployed by the digest its registry reports for that tag."
         ),
         category=ToolCategory.SYSTEM,
         command_prefix="!deploy",
@@ -79,7 +80,7 @@ class DeployFeature(Feature):
         self,
         action: str = "status",
         profile: str = "",
-        tag: str = "latest",
+        tag: str = "",
     ) -> ToolResult:
         """
         Main entry point for agent deployment management.
@@ -95,7 +96,8 @@ class DeployFeature(Feature):
         Args:
             action: Action to perform — status, deploy (start), teardown (stop, delete), logs (log), list (ls), or health (check).
             profile: Deployment profile name; REQUIRED for deploy, teardown, logs and health actions (ignored for status and list).
-            tag: Image tag to deploy — must be a CONCRETE tag (e.g. v0.15.1) for Cloud Run; the 'latest' default is REJECTED by Cloud Run, so pass an explicit tag.
+            tag: Image tag to deploy; REQUIRED for deploy. A CONCRETE tag (e.g. v0.15.1):
+                'latest' and 'current' are refused on every platform.
 
         Returns (per action, under ToolResult.data):
             - status: active_deployments (int), sessions (list).
@@ -105,7 +107,7 @@ class DeployFeature(Feature):
 
         Examples:
             !deploy status
-            !deploy deploy profile=dev
+            !deploy deploy profile=dev tag=v1.2.3
             !deploy deploy profile=prod tag=v1.2.3
             !deploy teardown profile=dev
             !deploy logs profile=dev
@@ -289,7 +291,7 @@ class DeployFeature(Feature):
         except DeployManagerError as e:
             return {"success": False, "error": str(e)}
 
-    async def _deploy(self, profile_name: str, image_tag: str = "latest") -> Dict[str, Any]:
+    async def _deploy(self, profile_name: str, image_tag: str = "") -> Dict[str, Any]:
         """Deploy agent — delegates to ``DeployManagerCore.deploy_profile``.
 
         The agent-tool surface is the only one that knows the
@@ -297,10 +299,10 @@ class DeployFeature(Feature):
         "profile required" hint with the agent-flavored ``usage`` string
         stays here. The actual provider work lives on the manager.
 
-        ``image_tag`` defaults to ``"latest"`` for backward compat with
-        the agent-tool calling convention, but the manager will reject
-        it for Cloud Run profiles (#1441) — operators must pass a
-        concrete tag like ``!deploy deploy profile=dev tag=v0.15.1``.
+        ``image_tag`` is required: the manager refuses an empty tag and the
+        moving aliases ``latest``/``current`` for every platform (#1441,
+        #4412 C1), so callers pass a concrete tag like
+        ``!deploy deploy profile=dev tag=v0.15.1``.
         """
         if not profile_name:
             profiles = list(self.manager.profiles.keys())
@@ -309,6 +311,12 @@ class DeployFeature(Feature):
                 "error": "Profile required",
                 "available_profiles": profiles,
                 "usage": "!deploy deploy profile=dev tag=v0.15.1",
+            }
+        if not image_tag:
+            return {
+                "success": False,
+                "error": "Tag required: pass the concrete tag the image was built with",
+                "usage": f"!deploy deploy profile={profile_name} tag=v0.15.1",
             }
 
         return await self.manager.deploy_profile(profile_name, image_tag)
