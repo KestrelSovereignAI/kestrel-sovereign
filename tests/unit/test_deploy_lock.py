@@ -1210,6 +1210,86 @@ async def test_hold_surfaces_a_failed_hold_it_could_not_record(store):
     assert store.record().state is LockState.HELD
 
 
+async def test_hold_finishes_failed_hold_when_cancelled_while_recording_it(store):
+    """Review P2: a cancellation during cleanup waits for failed_hold, then propagates."""
+    lock = fast_lock(store)
+    loop = asyncio.get_running_loop()
+    task: asyncio.Task[None]
+
+    def cancel_once() -> None:
+        store.before.pop("write_if_version_matches")
+        loop.call_soon_threadsafe(task.cancel)
+
+    async def release() -> None:
+        async with lock.hold("rel-1"):
+            store.inject("write_if_version_matches", FakeTransportError("503"))
+            store.inject("head", OSError("network down"))
+            store.before["write_if_version_matches"] = cancel_once
+            raise RuntimeError("migration failed")
+
+    task = asyncio.create_task(release())
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert store.record().state is LockState.FAILED_HOLD
+
+
+async def test_hold_attempts_failed_hold_when_cancelled_while_a_renewal_is_in_flight(store):
+    """Review P2: a cancellation while the renewer finishes must not skip failed_hold."""
+    lock = fast_lock(store)
+    renewing, finish_renewal, fail_now = threading.Event(), threading.Event(), asyncio.Event()
+
+    def slow_renewal() -> None:
+        store.before.pop("write_if_version_matches")
+        renewing.set()
+        assert finish_renewal.wait(FAST.store_call_timeout.total_seconds() / 2)
+
+    store.before["write_if_version_matches"] = slow_renewal
+
+    async def release() -> None:
+        async with lock.hold("rel-1"):
+            await fail_now.wait()
+            raise RuntimeError("migration failed")
+
+    task = asyncio.create_task(release())
+    await _until(renewing.is_set)
+    fail_now.set()
+    await asyncio.sleep(0.05)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    finish_renewal.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert store.record().state is LockState.FAILED_HOLD
+
+
+async def test_hold_raises_an_unrecorded_failed_hold_over_a_cancellation(store):
+    clock = FakeClock()
+    lock = lock_for(store, "runner-a", clock, FAST)
+    loop = asyncio.get_running_loop()
+    task: asyncio.Task[None]
+
+    def store_down() -> None:
+        if clock.now == START:
+            loop.call_soon_threadsafe(task.cancel)
+        clock.advance(timedelta(seconds=4))
+        store.inject("write_if_version_matches", FakeTransportError("503"))
+        store.inject("head", OSError("network down"))
+
+    async def release() -> None:
+        async with lock.hold("rel-1"):
+            store.before["write_if_version_matches"] = store_down
+            raise RuntimeError("migration failed")
+
+    task = asyncio.create_task(release())
+    with pytest.raises(DeployLockUncertainError, match="failed_hold") as raised:
+        await task
+
+    assert any("cancel" in note for note in getattr(raised.value, "__notes__", []))
+    assert store.record().state is LockState.HELD
+
+
 async def test_hold_keeps_a_release_the_body_made_before_raising(store):
     lock = fast_lock(store)
 

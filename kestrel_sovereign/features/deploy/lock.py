@@ -1004,6 +1004,11 @@ class DeployLock:
         unclassified failure is treated as one after the migration, which
         needs an operator. A body that knows its failure came before the
         migration calls :meth:`release` itself before raising.
+
+        Ending the lease is not cut short by a cancellation: one that
+        arrives meanwhile waits for it and then propagates. If the lease
+        could not be ended, that lock error is raised instead, noting the
+        cancellation.
         """
         await self.acquire(release_id)
         stop = asyncio.Event()
@@ -1017,8 +1022,7 @@ class DeployLock:
             completed = True
         finally:
             stop.set()
-            await asyncio.wait([renewer])
-            await self._settle(completed)
+            await self._end_hold(renewer, completed)
         if not renewer.cancelled() and renewer.exception() is not None:
             raise renewer.exception()  # type: ignore[misc]
 
@@ -1046,6 +1050,41 @@ class DeployLock:
                 exc_info=task.exception(),
             )
             self._lose(f"its renewer failed with {type(task.exception()).__name__}")
+
+    async def _end_hold(self, renewer: "asyncio.Task[None]", completed: bool) -> None:
+        # Ending the lease runs in a task of its own, which cancelling this
+        # one does not reach: cut short, a failed_hold would go unrecorded
+        # and the lease would simply expire. The wait is bounded, because
+        # fail_hold gives up at the lease's takeover point.
+        ending = asyncio.create_task(
+            self._stop_and_settle(renewer, completed),
+            name=f"deploy-lock-end:{self._target.where}",
+        )
+        cancelled: Optional[asyncio.CancelledError] = None
+        while not ending.done():
+            try:
+                await asyncio.wait([ending])
+            except asyncio.CancelledError as error:
+                cancelled = error
+                logger.warning(
+                    "Deploy lock at %s: a cancellation waits until the lease is ended",
+                    self._target.where,
+                )
+        if cancelled is None:
+            ending.result()
+            return
+        failure = None if ending.cancelled() else ending.exception()
+        if failure is None:
+            raise cancelled
+        failure.add_note(
+            "raised in place of a cancellation that arrived while the deploy lock at "
+            f"{self._target.where} was being ended"
+        )
+        raise failure
+
+    async def _stop_and_settle(self, renewer: "asyncio.Task[None]", completed: bool) -> None:
+        await asyncio.wait([renewer])
+        await self._settle(completed)
 
     async def _settle(self, completed: bool) -> None:
         if self._phase not in (_Phase.HELD, _Phase.LOST):
