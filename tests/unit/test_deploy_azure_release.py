@@ -60,6 +60,10 @@ IDENTITY = (
     "/subscriptions/sub-1/resourceGroups/identity-rg/providers/"
     "Microsoft.ManagedIdentity/userAssignedIdentities/kestrel-runtime"
 )
+ENVIRONMENT = (
+    "/subscriptions/sub-1/resourceGroups/app-rg/providers/"
+    "Microsoft.App/managedEnvironments/kestrel-env"
+)
 IMAGE = ImageDigestRef(f"{REGISTRY}/kestrel", "sha256:" + "d" * 64)
 V_OLD = "0" * 31 + "1"
 V_NEW = "f" * 32
@@ -72,6 +76,7 @@ def _profile(**overrides) -> DeploymentProfile:
         region="westus3",
         registry=REGISTRY,
         managed_identity=IDENTITY,
+        managed_environment=ENVIRONMENT,
         key_vault_url=VAULT,
     )
     values.update(overrides)
@@ -87,6 +92,8 @@ def provider() -> AzureContainerProvider:
     provider = AzureContainerProvider(subscription_id="sub-1", resource_group="app-rg")
     provider._get_identity_client = MagicMock()
     provider._credential = MagicMock()
+    # Every Container Apps call is a fake: nothing here reaches Azure.
+    provider._client = MagicMock()
     return provider
 
 
@@ -486,9 +493,7 @@ def test_unreadable_identity_is_refused(provider):
 
 @pytest.fixture
 def deploying(provider):
-    client = MagicMock()
-    provider._client = client
-    provider._get_or_create_environment = MagicMock(return_value="/env/kestrel-env")
+    client = provider._client
     client.container_apps.get.side_effect = ResourceNotFoundError("absent")
     result = MagicMock()
     result.configuration.ingress.fqdn = "kestrel-az.example"
@@ -542,7 +547,36 @@ async def test_failed_preflight_creates_nothing(deploying):
     identities.get.side_effect = ResourceNotFoundError("absent")
     with pytest.raises(DeployManagerError, match="Deployment failed: .*does not exist"):
         await provider.deploy(IMAGE, "kestrel-az", _profile())
-    provider._get_or_create_environment.assert_not_called()
+    client.managed_environments.get.assert_not_called()
+    client.managed_environments.begin_create_or_update.assert_not_called()
+    client.container_apps.begin_create_or_update.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["Multiple", "multiple"])
+async def test_deploy_refuses_an_app_the_release_operations_manage(deploying, mode):
+    """deploy's whole-app write would switch it to single-revision mode (#4412 L3)."""
+    provider, client = deploying
+    client.container_apps.get.side_effect = None
+    client.container_apps.get.return_value.configuration.active_revisions_mode = mode
+    with pytest.raises(DeployManagerError, match="Deployment failed: .*multiple-revision mode"):
+        await provider.deploy(IMAGE, "kestrel-az", _profile())
+    client.container_apps.begin_create_or_update.assert_not_called()
+
+
+async def test_deploy_updates_an_existing_single_revision_app(deploying):
+    provider, client = deploying
+    client.container_apps.get.side_effect = None
+    client.container_apps.get.return_value.configuration.active_revisions_mode = "Single"
+    await provider.deploy(IMAGE, "kestrel-az", _profile())
+    client.container_apps.begin_create_or_update.assert_called_once()
+
+
+async def test_deploy_never_creates_the_environment(deploying):
+    provider, client = deploying
+    client.managed_environments.get.side_effect = ResourceNotFoundError("absent")
+    with pytest.raises(DeployManagerError, match="Deployment failed: .*does not exist; provision"):
+        await provider.deploy(IMAGE, "kestrel-az", _profile())
+    client.managed_environments.begin_create_or_update.assert_not_called()
     client.container_apps.begin_create_or_update.assert_not_called()
 
 

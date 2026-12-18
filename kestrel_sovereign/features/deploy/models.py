@@ -141,6 +141,13 @@ class DeploymentProfile:
     #: Azure only: resource id of the user-assigned managed identity the app
     #: runs as. It reads the Key Vault references and pulls from the registry.
     managed_identity: Optional[str] = None
+    #: Azure only: resource id of the provisioned Container Apps environment
+    #: the app and its jobs run in (#4412 L3, au-4412-1 C2). Never created.
+    managed_environment: Optional[str] = None
+    #: Azure only: ``<registry>/<repo>@sha256:<digest>`` of the image the
+    #: holding revision runs while the app is quiesced (#4412 L3). It answers
+    #: every request on ``port`` with 503 and opens no application connection.
+    maintenance_image: Optional[str] = None
 
     # Provider-specific fields
     gcp_project_id: Optional[str] = None

@@ -19,6 +19,11 @@ strategy and every backend, so they live here rather than in either:
   by its exact id. These value types refuse a tag, ``latest`` or ``current``
   when they are constructed, so a provider call that takes them cannot be
   handed one.
+
+The value types the revision and job operations exchange live here too
+(#4412 L3): :class:`Revision`, :class:`QuiesceRecord`, :class:`JobOutcome`,
+and the submit-intent port :class:`SubmitIntentRecorder` with its
+:class:`SubmitIntent` and :class:`JobSubmitError` (au-4412-1 C4).
 """
 
 from __future__ import annotations
@@ -26,7 +31,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, FrozenSet, Iterable, Mapping, Optional, Tuple
+from typing import Any, FrozenSet, Iterable, Mapping, Optional, Protocol, Tuple
 
 from .models import DeployManagerError
 
@@ -56,9 +61,12 @@ class ContractOperation(Enum):
     PUSH_IMAGE = "push_image"
     SYNC_SECRETS = "sync_secrets"
     RESOLVE_SECRET = "resolve_secret"
-    # One-shot jobs.
+    # One-shot jobs. FIND_JOB_EXECUTIONS is the recovery read: the
+    # executions a release submitted, found by the release id they carry
+    # (au-4412-1 C4).
     RUN_JOB = "run_job"
     JOB_OUTCOME = "job_outcome"
+    FIND_JOB_EXECUTIONS = "find_job_executions"
     # Revision operations.
     CREATE_REVISION = "create_revision"
     LIST_REVISIONS = "list_revisions"
@@ -575,3 +583,206 @@ class JobExecutionId(_ExactIdentity):
 
     def __str__(self) -> str:
         return self.name
+
+
+# ---------------------------------------------------------------------------
+# Revision and job operations (#4412 L3, rv-4412-1 items 3 and 4)
+# ---------------------------------------------------------------------------
+
+
+# A revision suffix: the part of a revision name a release chooses, so the
+# revision it creates is named before it exists and can be read back by that
+# exact id when the outcome of the create is unknown (X3). The grammar is the
+# intersection of what Cloud Run and Container Apps accept.
+_REVISION_SUFFIX = re.compile(r"[a-z](?:[a-z0-9-]{0,62}[a-z0-9])?")
+
+
+def require_revision_suffix(suffix: object) -> str:
+    """Return ``suffix`` if it can name one revision of a release.
+
+    Lowercase letters, digits and single hyphens, starting with a letter,
+    ending with a letter or digit, at most 64 characters. ``latest`` and
+    ``current`` are refused.
+
+    Raises:
+        InexactIdentityError: the suffix is an alias or outside the grammar.
+        TypeError: ``suffix`` is not a ``str``.
+    """
+    text = _text("revision suffix", suffix)
+    _refuse_alias("revision suffix", text)
+    if _REVISION_SUFFIX.fullmatch(text) is None or "--" in text:
+        raise InexactIdentityError(
+            f"revision suffix {text!r} is not a valid suffix: lowercase letters, digits "
+            "and single hyphens, starting with a letter, at most 64 characters"
+        )
+    return text
+
+
+@dataclass(frozen=True)
+class Revision:
+    """One revision of a service, as the backend reports it now.
+
+    ``image`` is the digest-pinned image the revision runs, or ``None`` when
+    it does not run exactly one digest-pinned image (a revision deployed by
+    tag before #4412 L2, for example). Such a revision can be listed and
+    quiesced, but never rolled back to: a rollback re-promotes recorded
+    bytes (X2).
+
+    ``traffic`` is the percentage of the service's traffic the revision
+    serves. ``active`` is ``True`` unless the backend reported the revision
+    inactive: an unreported state is never read as inactive. ``replicas``
+    is ``None`` when the backend did not report a count, which is never read
+    as zero. ``ready`` means the backend reports the revision active,
+    provisioned and running without failure. ``holding`` marks the
+    backend's own holding revision, which answers requests while the
+    service is quiesced and never runs the application.
+    """
+
+    id: RevisionId
+    image: Optional[ImageDigestRef]
+    traffic: int
+    active: bool
+    replicas: Optional[int]
+    ready: bool
+    holding: bool
+
+
+@dataclass(frozen=True)
+class QuiesceRecord:
+    """What ``quiesce`` did, returned only once drained was read back.
+
+    ``holding`` serves the service's traffic while it is quiesced.
+    ``quiesced`` lists the revisions it deactivated. ``prior_traffic`` is
+    the traffic split before it ran, by exact revision id: reversing a
+    quiesce is a ``rollback`` to one of those revisions.
+    """
+
+    holding: RevisionId
+    quiesced: Tuple[RevisionId, ...]
+    prior_traffic: Tuple[Tuple[RevisionId, int], ...]
+
+
+class JobOutcome(Enum):
+    """The outcome of one job execution, read back by its exact id.
+
+    Only ``SUCCEEDED`` is success. ``UNKNOWN`` covers a state the backend
+    did not report, reported ambiguously, or an execution it cannot find
+    (yet): it is never success, and it is not terminal, so a waiting caller
+    keeps reading until its own deadline and then treats it as failure (X3).
+    """
+
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    TIMED_OUT = "timed_out"
+    CANCELLED = "cancelled"
+    RUNNING = "running"
+    UNKNOWN = "unknown"
+
+    @property
+    def is_terminal(self) -> bool:
+        """Whether the execution has finished, one way or another."""
+        return self in _TERMINAL_OUTCOMES
+
+    @property
+    def succeeded(self) -> bool:
+        """Whether this outcome passes a gate: ``SUCCEEDED`` and nothing else."""
+        return self is JobOutcome.SUCCEEDED
+
+
+_TERMINAL_OUTCOMES = frozenset(
+    {JobOutcome.SUCCEEDED, JobOutcome.FAILED, JobOutcome.TIMED_OUT, JobOutcome.CANCELLED}
+)
+
+# A release id travels with a job execution as its label, so it must be a
+# plain token every backend can carry in an environment value or a label.
+_RELEASE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+
+def require_release_id(release_id: object) -> str:
+    """Return ``release_id`` if it can label a job execution.
+
+    1-128 characters: letters, digits, ``.``, ``_`` and ``-``, starting with
+    a letter or digit.
+
+    Raises:
+        InexactIdentityError: the id is outside that grammar.
+        TypeError: ``release_id`` is not a ``str``.
+    """
+    text = _text("release id", release_id)
+    if _RELEASE_ID.fullmatch(text) is None:
+        raise InexactIdentityError(
+            f"release id {text!r} is not a release id: 1-128 letters, digits, '.', '_' "
+            "or '-', starting with a letter or digit"
+        )
+    return text
+
+
+@dataclass(frozen=True)
+class SubmitIntent:
+    """A release's intent to submit one job, recorded before the submit (C4).
+
+    A crash can fall between a submit and the recording of the execution id
+    the backend assigns. The intent, recorded first, is what tells recovery
+    that the job may have run: an intent with no execution id is treated as
+    *at or after* submission, so the release goes to ``failed_hold`` and the
+    job is never submitted a second time.
+    """
+
+    release_id: str
+    job: str
+
+    def __post_init__(self) -> None:
+        require_release_id(self.release_id)
+        job = _text("job name", self.job)
+        if _PARENT_NAME.fullmatch(job) is None:
+            raise InexactIdentityError(f"job name {job!r} is not a valid name")
+
+
+class SubmitIntentRecorder(Protocol):
+    """Where a release durably records a submit intent (au-4412-1 C4).
+
+    ``run_job`` awaits :meth:`record_submit_intent` before it submits, and
+    submits nothing when it raises. The implementation must return only once
+    the intent is durable. Whether a write that raised landed is the
+    recorder's to say; a release that cannot tell treats the intent as
+    recorded, which is the safe reading.
+    """
+
+    async def record_submit_intent(self, intent: SubmitIntent) -> None: ...
+
+
+class JobSubmissionPhase(Enum):
+    """How far a refused or failed ``run_job`` got."""
+
+    #: Refused before any intent was recorded or submit was sent; nothing ran.
+    NOT_SUBMITTED = "not_submitted"
+    #: The intent was recorded and the submit was sent, or may have been;
+    #: its outcome is unknown. The job may run, and is never resubmitted.
+    AT_OR_AFTER_SUBMIT = "at_or_after_submit"
+
+
+class JobSubmitError(DeployManagerError):
+    """``run_job`` did not return an execution id.
+
+    Only ``phase is NOT_SUBMITTED`` proves nothing was submitted. Every
+    other way ``run_job`` can end without an id (this error at
+    ``AT_OR_AFTER_SUBMIT``, any other exception, cancellation) is at or
+    after submission for a release, which then goes to ``failed_hold``.
+    """
+
+    def __init__(
+        self,
+        phase: JobSubmissionPhase,
+        message: str,
+        intent: Optional[SubmitIntent] = None,
+    ) -> None:
+        if type(phase) is not JobSubmissionPhase:
+            raise TypeError(
+                f"phase must be a JobSubmissionPhase, not {_class_name(type(phase))}"
+            )
+        self.phase = phase
+        self.intent = intent
+        super().__init__(message)
+
+    def __reduce__(self) -> Tuple[Any, ...]:
+        return (type(self), (self.phase, str(self), self.intent), self.__dict__)

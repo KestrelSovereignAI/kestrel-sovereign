@@ -114,9 +114,11 @@ GOOGLE_CLIENT_SECRET = "kestrel-google-client-secret"
 KESTREL_SESSION_SECRET = "kestrel-session-secret"
 
 # Azure Container Apps Profile
-# The registry, Key Vault and user-assigned managed identity must already
-# exist; deploy never creates them and refuses by name while any is unset.
-# The region has no default.
+# The registry, Key Vault, user-assigned managed identity and Container Apps
+# environment must already exist; deploy never creates them and refuses by
+# name while any is unset. The region has no default. maintenance_image is
+# the digest-pinned image quiesce routes traffic to during a stop-the-world
+# release (see docs/deployment/README.md, "Azure release operations").
 # [profiles.azure-dev]
 # name = "Azure Container Apps Development"
 # provider = "azure"
@@ -125,6 +127,8 @@ KESTREL_SESSION_SECRET = "kestrel-session-secret"
 # registry = "<acr-name>.azurecr.io"
 # key_vault_url = "https://<vault>.vault.azure.net"
 # managed_identity = "/subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<name>"
+# managed_environment = "/subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.App/managedEnvironments/<name>"
+# maintenance_image = "<acr-name>.azurecr.io/<repo>@sha256:<digest>"
 # min_instances = 0          # Scale to zero when idle
 # max_instances = 10
 # memory = "2Gi"

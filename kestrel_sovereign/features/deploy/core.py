@@ -166,6 +166,8 @@ class DeployManagerCore:
                     registry=data.get("registry"),
                     key_vault_url=data.get("key_vault_url"),
                     managed_identity=data.get("managed_identity"),
+                    managed_environment=data.get("managed_environment"),
+                    maintenance_image=data.get("maintenance_image"),
                     deploy_lock=data.get("deploy_lock", {}),
                 )
 

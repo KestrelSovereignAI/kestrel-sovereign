@@ -521,8 +521,8 @@ require the feature-owned consent and evidence gates.
 
 ### Deploying to Cloud Run
 1. One-time: `uv run kestrel deploy secrets sync` (creates GCP Secret Manager entries from `.env`)
-2. Build: `uv run kestrel deploy build` (builds + pushes both images to GCR)
-3. Deploy: `uv run kestrel deploy dev` or `uv run kestrel deploy prod`
+2. Build: `uv run kestrel deploy build --tag <tag>` (builds + pushes both images to GCR; `latest` is refused)
+3. Deploy: `uv run kestrel deploy dev --tag <tag>` or `uv run kestrel deploy prod --tag <tag>`
 4. Or push a `v*` tag to trigger `.github/workflows/deploy.yml` automatically (which calls the same Python entry points)
 
 Profiles, secrets, and env vars are configured in `deploy_config.toml`. See `docs/deployment/README.md` for the operator runbook.
