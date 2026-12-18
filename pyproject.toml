@@ -286,6 +286,7 @@ Documentation = "https://github.com/KestrelSovereignAI/kestrel-sovereign/blob/ma
 Discussions = "https://github.com/KestrelSovereignAI/kestrel-sovereign/discussions"
 
 [project.optional-dependencies]
+claude-plan = ["claude-agent-sdk>=0.2.199,<1"]
 # Native inbound MCP publication without requiring the outbound feature package.
 mcp-server = ["mcp>=2.3.0"]
 # Installed native MCP seam tests remain separate from core-only boot tests.
