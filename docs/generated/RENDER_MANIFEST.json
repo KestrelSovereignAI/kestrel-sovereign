@@ -3965,6 +3965,7 @@
         "kestrel_sovereign/features/deploy/lock.py",
         "kestrel_sovereign/features/deploy/stop_the_world.py",
         "kestrel_sovereign/server.py",
+        "pyproject.toml",
         "server.py"
       ],
       "findings": [],

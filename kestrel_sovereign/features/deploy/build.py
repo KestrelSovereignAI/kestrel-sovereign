@@ -16,13 +16,17 @@ No credential enters a build: there is no BuildKit ``--secret``, no
 ``--ssh`` and no credential ``--build-arg``. Inputs a Dockerfile needs
 from private sources are staged on the trusted runner first, by declared
 pre-build hooks (``[[build.pre_build]]`` in ``deploy_config.toml``), and
-reach the build as the named context :data:`PREBUILD_CONTEXT`.
+reach the build as the named context :data:`PREBUILD_CONTEXT`. A hook's
+command may name the build context it stages for with the
+:data:`BUILD_CONTEXT_PLACEHOLDER` (#4412 L2b).
 
 Public surface
 --------------
 
 * :data:`DEFAULT_TARGETS` — the two canonical images.
 * :data:`PREBUILD_CONTEXT` — the named build context hooks stage into.
+* :data:`BUILD_CONTEXT_PLACEHOLDER` — the one placeholder a hook command
+  may hold.
 * :class:`BuildTarget`, :class:`BuildResult`, :class:`BuildError`.
 * :class:`PreBuildHook`, :func:`load_pre_build_hooks`.
 * :func:`build_target` — build (and optionally push) one target.
@@ -71,9 +75,16 @@ logger = logging.getLogger(__name__)
 #: ``COPY --from=kestrel-prebuild ...``.
 PREBUILD_CONTEXT = "kestrel-prebuild"
 
+#: The one placeholder a hook's ``command`` may hold. Every occurrence, in
+#: any element, is replaced by the absolute path of the build context (the
+#: project root ``docker build`` builds from). It is plain string
+#: replacement: no other ``{`` or ``}`` may appear in a command element.
+BUILD_CONTEXT_PLACEHOLDER = "{build_context}"
+
 _DEFAULT_PLATFORMS = ("linux/amd64", "linux/arm64")
 _HOOK_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _HOOK_KEYS = frozenset({"name", "images", "command", "outputs"})
+_BRACE_TOKEN = re.compile(r"\{[^{}]*\}")
 
 
 # ---------------------------------------------------------------------------
@@ -182,12 +193,31 @@ class PreBuildHook:
     ``outputs`` it declares (relative paths inside that directory) are
     passed on, as the named build context :data:`PREBUILD_CONTEXT`.
     Nothing else of the runner, its credentials included, reaches the build.
+
+    ``command`` is kept as declared; :meth:`argv` gives the argv that runs,
+    with :data:`BUILD_CONTEXT_PLACEHOLDER` replaced. The hook may read the
+    build context it names that way. It must not write there: the build
+    context is what ``docker build`` sends to the daemon, and the only path
+    from the hook into the build is meant to be its declared outputs. That
+    is a convention; nothing checks the build context around a hook yet
+    (#4553).
     """
 
     name: str
     images: Tuple[str, ...]
     command: Tuple[str, ...]
     outputs: Tuple[str, ...]
+
+    def argv(self, build_context: Path) -> List[str]:
+        """``command`` with every :data:`BUILD_CONTEXT_PLACEHOLDER` replaced.
+
+        ``build_context`` must be absolute: the hook runs in its own scratch
+        directory, where a relative path would name somewhere else.
+        """
+        if not build_context.is_absolute():
+            raise ValueError(f"build context {build_context} must be absolute")
+        value = str(build_context)
+        return [element.replace(BUILD_CONTEXT_PLACEHOLDER, value) for element in self.command]
 
 
 def _hook_error(index: int, message: str) -> DeployManagerError:
@@ -201,6 +231,29 @@ def _string_list(index: int, entry: Mapping[str, Any], key: str) -> Tuple[str, .
     if not all(isinstance(item, str) and item for item in value):
         raise _hook_error(index, f"{key} must hold non-empty strings only")
     return tuple(value)
+
+
+def _hook_command(index: int, entry: Mapping[str, Any]) -> Tuple[str, ...]:
+    """The declared ``command``, refusing any brace but the placeholder.
+
+    A mistyped placeholder would otherwise reach the hook as a literal
+    string, so every ``{`` or ``}`` outside :data:`BUILD_CONTEXT_PLACEHOLDER`
+    is refused by name. There is no escape for a literal brace.
+    """
+    command = _string_list(index, entry, "command")
+    for position, element in enumerate(command):
+        rest = element.replace(BUILD_CONTEXT_PLACEHOLDER, "")
+        if "{" not in rest and "}" not in rest:
+            continue
+        token = _BRACE_TOKEN.search(rest)
+        named = token.group(0) if token else ("{" if "{" in rest else "}")
+        raise _hook_error(
+            index,
+            f"command element {position + 1} holds {named!r}; "
+            f"{BUILD_CONTEXT_PLACEHOLDER} is the only placeholder and no other "
+            "brace is allowed",
+        )
+    return command
 
 
 def _output_path(index: int, output: str) -> PurePosixPath:
@@ -225,9 +278,11 @@ def load_pre_build_hooks(config: Optional[Mapping[str, Any]]) -> Tuple[PreBuildH
     """Read ``[[build.pre_build]]`` from a loaded ``deploy_config.toml``.
 
     Each entry has exactly ``name``, ``images`` (the image names it stages
-    for), ``command`` (argv, run without a shell) and ``outputs`` (relative
-    paths the command creates). An unknown key, a duplicate name, or two
-    hooks of one image declaring overlapping outputs is refused by name.
+    for), ``command`` (argv, run without a shell, that may hold
+    :data:`BUILD_CONTEXT_PLACEHOLDER`) and ``outputs`` (relative paths the
+    command creates). An unknown key, a duplicate name, a brace in
+    ``command`` other than the placeholder, or two hooks of one image
+    declaring overlapping outputs is refused by name.
     """
     build = (config or {}).get("build") or {}
     if not isinstance(build, Mapping):
@@ -249,7 +304,7 @@ def load_pre_build_hooks(config: Optional[Mapping[str, Any]]) -> Tuple[PreBuildH
         if any(hook.name == name for hook in hooks):
             raise _hook_error(index, f"name {name!r} is used by another hook")
         images = _string_list(index, entry, "images")
-        command = _string_list(index, entry, "command")
+        command = _hook_command(index, entry)
         outputs = _string_list(index, entry, "outputs")
         paths = [_output_path(index, output) for output in outputs]
         for image in images:
@@ -266,8 +321,13 @@ def load_pre_build_hooks(config: Optional[Mapping[str, Any]]) -> Tuple[PreBuildH
     return tuple(hooks)
 
 
+def _hook_failure(hook: PreBuildHook, argv: List[str], image_ref: str, message: str) -> BuildError:
+    """A failed hook, carrying the argv that ran so it can be reproduced."""
+    return BuildError(image_ref, argv, message, step=f"pre-build hook {hook.name!r}")
+
+
 def _refuse_symlinked_parents(
-    scratch: Path, hook: PreBuildHook, output: str, image_ref: str
+    scratch: Path, hook: PreBuildHook, argv: List[str], output: str, image_ref: str
 ) -> None:
     """Refuse an output reached through a parent that is not a real directory.
 
@@ -277,16 +337,18 @@ def _refuse_symlinked_parents(
     for parent in reversed(PurePosixPath(output).parents[:-1]):
         path = scratch / parent
         if os.path.lexists(path) and not stat.S_ISDIR(path.lstat().st_mode):
-            raise BuildError(
+            raise _hook_failure(
+                hook,
+                argv,
                 image_ref,
-                list(hook.command),
                 f"output {output!r} is reached through {parent}, "
                 "which is not a regular file or directory",
-                step=f"pre-build hook {hook.name!r}",
             )
 
 
-def _refuse_special_files(root: Path, hook: PreBuildHook, output: str, image_ref: str) -> None:
+def _refuse_special_files(
+    root: Path, hook: PreBuildHook, argv: List[str], output: str, image_ref: str
+) -> None:
     """Refuse a symlink or special file at, or anywhere under, an output."""
     found = [root]
     if stat.S_ISDIR(root.lstat().st_mode):
@@ -295,12 +357,12 @@ def _refuse_special_files(root: Path, hook: PreBuildHook, output: str, image_ref
     for path in found:
         mode = path.lstat().st_mode
         if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
-            raise BuildError(
+            raise _hook_failure(
+                hook,
+                argv,
                 image_ref,
-                list(hook.command),
                 f"output {output!r} contains {path.relative_to(root.parent)}, "
                 "which is not a regular file or directory",
-                step=f"pre-build hook {hook.name!r}",
             )
 
 
@@ -309,10 +371,15 @@ def _stage_pre_build(
     image_name: str,
     image_ref: str,
     *,
+    build_context: Path,
     workdir: Path,
     runner: Callable[..., Any],
 ) -> Optional[Path]:
     """Run ``image_name``'s hooks and collect their outputs under ``workdir``.
+
+    ``build_context`` (absolute) replaces :data:`BUILD_CONTEXT_PLACEHOLDER`
+    in each command. Each hook still runs in its own empty directory under
+    ``workdir``, and its outputs are read from there only.
 
     Returns the directory to pass as :data:`PREBUILD_CONTEXT`, or ``None``
     when no hook stages for this image.
@@ -323,27 +390,21 @@ def _stage_pre_build(
     context = workdir / "context"
     context.mkdir()
     for hook in selected:
+        argv = hook.argv(build_context)
         scratch = Path(tempfile.mkdtemp(prefix=f"{hook.name}-", dir=workdir))
         logger.info("Running pre-build hook %s for %s", hook.name, image_name)
-        completed = runner(list(hook.command), cwd=str(scratch))
+        logger.debug("Pre-build hook %s argv: %s", hook.name, argv)
+        completed = runner(argv, cwd=str(scratch))
         if completed.returncode != 0:
-            raise BuildError(
-                image_ref,
-                list(hook.command),
-                getattr(completed, "stderr", "") or "",
-                step=f"pre-build hook {hook.name!r}",
-            )
+            raise _hook_failure(hook, argv, image_ref, getattr(completed, "stderr", "") or "")
         for output in hook.outputs:
-            _refuse_symlinked_parents(scratch, hook, output, image_ref)
+            _refuse_symlinked_parents(scratch, hook, argv, output, image_ref)
             produced = scratch / output
             if not os.path.lexists(produced):
-                raise BuildError(
-                    image_ref,
-                    list(hook.command),
-                    f"it did not create its declared output {output!r}",
-                    step=f"pre-build hook {hook.name!r}",
+                raise _hook_failure(
+                    hook, argv, image_ref, f"it did not create its declared output {output!r}"
                 )
-            _refuse_special_files(produced, hook, output, image_ref)
+            _refuse_special_files(produced, hook, argv, output, image_ref)
             destination = context / output
             destination.parent.mkdir(parents=True, exist_ok=True)
             if produced.is_dir():
@@ -464,7 +525,9 @@ def build_target(
             ``docker build`` followed by ``docker push``.
         pre_build_hooks: Hooks from :func:`load_pre_build_hooks`; those
             naming this image run first.
-        project_root: The build context; defaults to ``Path.cwd()``.
+        project_root: The build context; defaults to ``Path.cwd()``. Its
+            absolute path replaces :data:`BUILD_CONTEXT_PLACEHOLDER` in
+            hook commands.
         runner: Injectable replacement for :func:`subprocess.run`.
 
     Raises:
@@ -508,7 +571,12 @@ def build_target(
     image: Optional[ImageDigestRef] = None
     with tempfile.TemporaryDirectory(prefix="kestrel-prebuild-") as workdir:
         prebuild = _stage_pre_build(
-            pre_build_hooks, target.image_name, image_ref, workdir=Path(workdir), runner=runner
+            pre_build_hooks,
+            target.image_name,
+            image_ref,
+            build_context=project_root.absolute(),
+            workdir=Path(workdir),
+            runner=runner,
         )
 
         def build_and_push(ref: str) -> None:
@@ -602,6 +670,7 @@ __all__ = [
     "BuildTarget",
     "BuildResult",
     "BuildError",
+    "BUILD_CONTEXT_PLACEHOLDER",
     "DEFAULT_TARGETS",
     "PREBUILD_CONTEXT",
     "PreBuildHook",

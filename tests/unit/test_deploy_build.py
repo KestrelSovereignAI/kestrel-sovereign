@@ -11,12 +11,17 @@ au-4412-1 C1/C3):
   ``--build-arg``); private inputs are staged by ``[[build.pre_build]]``
   hooks and reach the build as the ``kestrel-prebuild`` named context.
 
+#4412 L2b lets a hook command name the build context as ``{build_context}``;
+the hook still runs in an empty scratch directory and only its declared
+outputs, read from there, reach the build.
+
 Docker is replaced by the injectable ``runner``; the registry by a fake
 ``ImageRegistry`` whose ``push_image`` is core's real implementation.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import tomllib
 from pathlib import Path
@@ -481,6 +486,172 @@ def test_hook_for_an_image_whose_dockerfile_never_reads_it_is_refused(project):
 
 
 # ---------------------------------------------------------------------------
+# Pre-build hooks: naming the build context ({build_context}, #4412 L2b)
+# ---------------------------------------------------------------------------
+
+# The shape Frinz uses: the repository goes on PYTHONPATH and is named as an
+# argument, more than once in one element too; the output stays relative.
+CONTEXT_HOOK = PreBuildHook(
+    name="contract-wheel",
+    images=("kestrel-multi_agent",),
+    command=(
+        "env", "PYTHONPATH={build_context}", "prepare", "--repo-root", "{build_context}",
+        "--pair", "{build_context}:{build_context}/lock", "--output-dir", "wheels",
+    ),
+    outputs=("wheels",),
+)
+
+
+def _context_argv(root: Path) -> List[str]:
+    return [
+        "env", f"PYTHONPATH={root}", "prepare", "--repo-root", str(root),
+        "--pair", f"{root}:{root}/lock", "--output-dir", "wheels",
+    ]
+
+
+def _hook_calls(runner: Runner) -> List[Dict[str, Any]]:
+    return [call for call in runner.calls if call["cwd"] is not None]
+
+
+def test_build_context_placeholder_becomes_the_project_root(project):
+    runner = Runner(on_hook=_make_wheels)
+    build_target(MULTI, registry=FakeRegistry(), tag=TAG, project_root=project,
+                 runner=runner, pre_build_hooks=(CONTEXT_HOOK,))
+    (hook_call,) = _hook_calls(runner)
+    assert project.is_absolute()
+    assert hook_call["cmd"] == _context_argv(project)
+    # The declaration itself is left as written.
+    assert "{build_context}" in CONTEXT_HOOK.command[1]
+
+
+def test_relative_project_root_reaches_the_hook_as_an_absolute_path(project, monkeypatch):
+    """The hook runs in its scratch directory, so a relative path would name
+    the wrong place there."""
+    monkeypatch.chdir(project.parent)
+    runner = Runner(on_hook=_make_wheels)
+    build_target(MULTI, registry=FakeRegistry(), tag=TAG, project_root=Path(project.name),
+                 runner=runner, pre_build_hooks=(CONTEXT_HOOK,))
+    (hook_call,) = _hook_calls(runner)
+    named = Path(hook_call["cmd"][4])
+    assert named.is_absolute()
+    assert named.resolve() == project.resolve()
+
+
+def test_default_project_root_reaches_the_hook(project, monkeypatch):
+    monkeypatch.chdir(project)
+    runner = Runner(on_hook=_make_wheels)
+    build_target(MULTI, registry=FakeRegistry(), tag=TAG, project_root=None,
+                 runner=runner, pre_build_hooks=(CONTEXT_HOOK,))
+    (hook_call,) = _hook_calls(runner)
+    assert Path(hook_call["cmd"][4]).resolve() == project.resolve()
+
+
+def test_build_all_hands_its_project_root_to_the_hooks(project):
+    runner = Runner(on_hook=_make_wheels)
+    build_all(registry=FakeRegistry(), tag=TAG, project_root=project, runner=runner,
+              pre_build_hooks=(CONTEXT_HOOK,))
+    (hook_call,) = _hook_calls(runner)
+    assert hook_call["cmd"] == _context_argv(project)
+
+
+def test_naming_the_build_context_keeps_the_hook_in_an_empty_scratch_directory(project):
+    seen: Dict[str, Any] = {}
+
+    def on_hook(cwd: Path) -> None:
+        seen["cwd"] = cwd
+        seen["was_empty"] = list(cwd.iterdir()) == []
+        _make_wheels(cwd)
+
+    runner = Runner(on_hook=on_hook)
+    build_target(MULTI, registry=FakeRegistry(), tag=TAG, project_root=project,
+                 runner=runner, pre_build_hooks=(CONTEXT_HOOK,))
+    (hook_call,) = _hook_calls(runner)
+    assert seen["was_empty"] is True
+    assert seen["cwd"] != project and project not in seen["cwd"].parents
+    assert str(project) not in hook_call["cwd"]
+    # The runner's own environment: nothing is passed in its place.
+    assert hook_call["env"] is None
+
+
+def test_outputs_come_from_the_scratch_directory_not_the_build_context(project):
+    (project / "wheels").mkdir()
+    (project / "wheels" / "repo-copy.whl").write_text("already in the repository")
+    staged: List[str] = []
+
+    def on_hook(cwd: Path) -> None:
+        (cwd / "wheels").mkdir()
+        (cwd / "wheels" / "hook-output.whl").write_text("built by the hook")
+
+    def on_build(cmd: List[str]) -> None:
+        context = Path(cmd[cmd.index("--build-context") + 1].split("=", 1)[1])
+        staged.extend(sorted(str(p.relative_to(context)) for p in context.rglob("*")))
+
+    build_target(MULTI, registry=FakeRegistry(), tag=TAG, project_root=project,
+                 runner=Runner(on_hook=on_hook, on_build=on_build),
+                 pre_build_hooks=(CONTEXT_HOOK,))
+    assert staged == ["wheels", "wheels/hook-output.whl"]
+
+
+def test_output_written_into_the_build_context_is_not_an_output(project):
+    """A hook that writes its output into the repository it was named, rather
+    than its own directory, has not produced its declared output."""
+    runner = Runner(on_hook=lambda cwd: _make_wheels(project))
+    with pytest.raises(BuildError) as exc:
+        build_target(MULTI, registry=FakeRegistry(), tag=TAG, project_root=project,
+                     runner=runner, pre_build_hooks=(CONTEXT_HOOK,))
+    assert "did not create its declared output 'wheels'" in exc.value.stderr
+    # The error carries the argv that actually ran, so it can be reproduced.
+    assert exc.value.command == _context_argv(project)
+    assert [cmd[0] for cmd in runner.commands()] == ["env"]
+
+
+def test_failing_hook_reports_the_substituted_argv(project):
+    runner = Runner(fail=lambda cmd: cmd[0] == "env")
+    with pytest.raises(BuildError) as exc:
+        build_target(MULTI, registry=FakeRegistry(), tag=TAG, project_root=project,
+                     runner=runner, pre_build_hooks=(CONTEXT_HOOK,))
+    assert exc.value.step == "pre-build hook 'contract-wheel'"
+    assert exc.value.command == _context_argv(project)
+
+
+def test_rejected_output_reports_the_substituted_argv(project, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("outside")
+    runner = Runner(on_hook=lambda cwd: os.symlink(outside, cwd / "wheels"))
+    with pytest.raises(BuildError, match="not a regular file or directory") as exc:
+        build_target(MULTI, registry=FakeRegistry(), tag=TAG, project_root=project,
+                     runner=runner, pre_build_hooks=(CONTEXT_HOOK,))
+    assert exc.value.command == _context_argv(project)
+
+
+def test_rejected_output_parent_reports_the_substituted_argv(project, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("outside")
+    hook = PreBuildHook("nested", ("kestrel-multi_agent",), ("make", "{build_context}"),
+                        ("a/wheels",))
+    runner = Runner(on_hook=lambda cwd: os.symlink(outside, cwd / "a"))
+    with pytest.raises(BuildError, match="reached through a") as exc:
+        build_target(MULTI, registry=FakeRegistry(), tag=TAG, project_root=project,
+                     runner=runner, pre_build_hooks=(hook,))
+    assert exc.value.command == ["make", str(project)]
+
+
+def test_substituted_argv_is_logged_at_debug_and_the_environment_never(
+    project, monkeypatch, caplog
+):
+    monkeypatch.setenv("KESTREL_TEST_HOOK_CREDENTIAL", "hook-credential-value")
+    caplog.set_level(logging.DEBUG, logger="kestrel_sovereign.features.deploy.build")
+    build_target(MULTI, registry=FakeRegistry(), tag=TAG, project_root=project,
+                 runner=Runner(on_hook=_make_wheels), pre_build_hooks=(CONTEXT_HOOK,))
+    argv_records = [r for r in caplog.records if f"--repo-root', '{project}'" in r.getMessage()]
+    assert [r.levelno for r in argv_records] == [logging.DEBUG]
+    assert all("hook-credential-value" not in r.getMessage() for r in caplog.records)
+
+
+def test_hook_argv_refuses_a_relative_build_context():
+    with pytest.raises(ValueError, match="must be absolute"):
+        CONTEXT_HOOK.argv(Path("relative/root"))
+
+
+# ---------------------------------------------------------------------------
 # Pre-build hooks: declarations
 # ---------------------------------------------------------------------------
 
@@ -527,6 +698,38 @@ def test_no_hooks_declared(config):
 def test_invalid_hook_declaration_is_refused_by_entry(entry, message):
     with pytest.raises(DeployManagerError, match=r"\[\[build.pre_build\]\] entry 1: .*" + message.replace("[", r"\[")):
         _hooks(entry)
+
+
+def test_build_context_placeholder_loads_as_written():
+    command = ["env", "PYTHONPATH={build_context}", "run", "{build_context}:{build_context}"]
+    (hook,) = _hooks(_entry(command=command))
+    assert hook.command == tuple(command)
+
+
+@pytest.mark.parametrize(
+    "element, token",
+    [
+        ("{build_contxt}", "{build_contxt}"),
+        ("--root={BUILD_CONTEXT}", "{BUILD_CONTEXT}"),
+        ("{project_root}", "{project_root}"),
+        ("{}", "{}"),
+        ("{0}", "{0}"),
+        ("{build_context.name}", "{build_context.name}"),
+        ("{build_context!r}", "{build_context!r}"),
+        ("{build_context:>9}", "{build_context:>9}"),
+        ("{build_context}/{typo}", "{typo}"),
+        ("{{build_context}}", "{}"),
+        ("{build_context", "{"),
+        ("build_context}", "}"),
+    ],
+)
+def test_unknown_placeholder_is_refused_by_name(element, token):
+    with pytest.raises(DeployManagerError) as exc:
+        _hooks(_entry(command=["make", element]))
+    message = str(exc.value)
+    assert message.startswith("[[build.pre_build]] entry 1: command element 2 holds ")
+    assert repr(token) in message
+    assert "{build_context}" in message
 
 
 def test_duplicate_hook_name_is_refused():
@@ -576,6 +779,23 @@ def test_shipped_hooks_match_the_dockerfiles_that_read_them(config_name):
         if f"from={PREBUILD_CONTEXT}" in (REPO_ROOT / target.dockerfile).read_text()
     }
     assert staged == reads == {"kestrel-multi_agent"}
+
+
+def test_documented_build_context_example_loads_and_names_the_repository(tmp_path):
+    """The runbook's ``{build_context}`` example is a valid declaration."""
+    readme = (REPO_ROOT / "docs" / "deployment" / "README.md").read_text(encoding="utf-8")
+    blocks = [
+        block.split("```", 1)[0]
+        for block in readme.split("```toml\n")[1:]
+        if "{build_context}" in block.split("```", 1)[0]
+    ]
+    assert len(blocks) == 1, "expected one documented {build_context} hook"
+    (hook,) = load_pre_build_hooks(tomllib.loads(blocks[0]))
+    assert hook.outputs == ("private-wheels",)
+    argv = hook.argv(tmp_path)
+    assert f"PYTHONPATH={tmp_path}" in argv
+    assert argv[argv.index("--repo-root") + 1] == str(tmp_path)
+    assert argv[argv.index("--output-dir") + 1] == "private-wheels"
 
 
 def test_no_dockerfile_takes_a_build_secret():
