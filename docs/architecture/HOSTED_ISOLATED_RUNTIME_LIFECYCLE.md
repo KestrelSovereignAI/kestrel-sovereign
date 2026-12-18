@@ -87,7 +87,9 @@ The host supplies the route, and the sponsor supplies the payment credential.
 The public endpoint catalog must cover each attempt. Additional cache writes,
 excess cache-read rates and unpriced surcharges stop dispatch before a debit.
 Complete companion bootstrap before starting a sponsored conversation. Only
-registered, priced tools can request a sponsored approval prompt.
+registered, priced tools can request a sponsored approval prompt. Built-in
+and feature commands can pay wallets directly. Sponsored command handling
+admits only the command policy's existing pure reads.
 Core derives a dispatch grant from the claimed binding and revalidates the
 original message before every model or tool attempt. An enrollment-only
 replica can use `receipts_only=True` to keep the existing limit. For an

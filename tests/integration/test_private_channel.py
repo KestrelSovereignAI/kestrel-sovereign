@@ -511,6 +511,15 @@ async def test_private_claim_supplies_only_its_own_authority(channel):
             request = ApprovalRequest("test", "TaskFeature", "list_my_tasks", {}, datetime.now(UTC))
             assert not listener.offers(request)
             await listener.notify(request)
+            assert await ApprovalQueue().request_approval(
+                request.feature_name, request.tool_name, {}, timeout=0.1
+            ) == (False, "denied")
+            from kestrel_sovereign.command_handler import CommandHandler
+
+            handler = CommandHandler(None)
+            for text in ("!backup", " !BaCkUp remote", "!promote-backup", "!feature-add example"):
+                with pytest.raises(DispatchDenied, match="Command"):
+                    await handler.handle(text)
             import asyncio
             # The second connection is occupied just like another live worker.
             async with box.pool.acquire() as occupied:

@@ -370,7 +370,7 @@ class SponsorBudget:
         await self.lock(conn)
         row = await conn.fetchrow(
             """
-            SELECT ceiling,actual,claimed_at,dispatched FROM kestrel_sponsor_expenses
+            SELECT * FROM kestrel_sponsor_expenses
              WHERE campaign=$1 AND operation=$2 AND component=$3 FOR UPDATE
         """,
             self.campaign,
@@ -383,9 +383,12 @@ class SponsorBudget:
             if row["actual"] != actual:
                 raise BudgetConflict("Conflicting settlement")
             return False
-        if actual > self._authorized_maximum(
-            row, item, await self.provider_limit(conn)
-        ):
+        # A receipt can arrive on an older database before the first model
+        # host upgrades it. Delivery uses only its original claimed ceiling.
+        provider_limit = (
+            await self.provider_limit(conn) if item is Expense.MODEL else None
+        )
+        if actual > self._authorized_maximum(row, item, provider_limit):
             raise BudgetConflict("Expense exceeds its authorized upper bound")
         await conn.execute(
             """

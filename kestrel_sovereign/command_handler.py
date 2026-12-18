@@ -23,6 +23,7 @@ from kestrel_sovereign.command_policy import (
     SOVEREIGN_COMMANDS as CANONICAL_SOVEREIGN_COMMANDS,
 )
 from kestrel_sovereign.command_policy import (
+    TURN_QUEUE_BYPASS_COMMANDS,
     requires_sovereign_authority,
 )
 from kestrel_sovereign.bootstrap.soul_durability import inspect_soul_file
@@ -186,6 +187,14 @@ class CommandHandler:
             return None
 
         command = parts[0].lower()
+
+        # Both host and channel turns use this entry point. A built-in can
+        # pay a wallet directly (e.g. remote backup), outside the tool journal.
+        # Admit only the command policy's pure reads during sponsorship.
+        from kestrel_sovereign.services.sponsor_dispatch import DispatchDenied, current_dispatch
+
+        if current_dispatch() is not None and command not in TURN_QUEUE_BYPASS_COMMANDS:
+            raise DispatchDenied("Command has no sponsored spending bound")
 
         # Authority gate: sovereign-only commands require API key auth
         if requires_sovereign_authority(command):

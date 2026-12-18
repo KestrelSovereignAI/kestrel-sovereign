@@ -21,13 +21,19 @@ class _SponsoredHTTPTransport(httpx.AsyncHTTPTransport):
         self.guard = guard
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        from kestrel_sovereign.execution_custody import require_execution_work
+        from kestrel_sovereign.execution_custody import (
+            require_execution_work,
+            require_native_execution_admission,
+        )
 
         require_execution_work()
         await self.guard.verify_endpoints()
         require_execution_work()
         await self.guard.authorize(request)
-        require_execution_work()
+        # The native owner may have retired during the catalog or SQL waits.
+        await require_native_execution_admission()
+        if self.guard.dispatch.closed:
+            raise DispatchDenied("Sponsor turn closed")
         return await super().handle_async_request(request)
 
 

@@ -640,13 +640,28 @@ async def test_shared_provider_limit_cannot_reset_at_restart_or_change_of_turn(l
 async def test_pre_dispatch_schema_upgrades_on_old_host_restart(ledger):
     pool, budget, window = ledger
     async with pool.acquire() as conn, conn.transaction():
+        assert await budget.reserve(
+            conn, window, b"old", b"owner", CostCeiling(0, 5, 0)
+        )
+        assert await budget.claim(
+            conn,
+            window,
+            b"old",
+            b"owner",
+            Expense.DELIVERY,
+            5,
+            expires_at=window.ends_at,
+        )
+        await budget.record_pending(conn, b"old", Expense.DELIVERY, b"late")
         await conn.execute(
             "ALTER TABLE kestrel_sponsor_budgets DROP COLUMN provider_limit"
         )
         await conn.execute(
             "ALTER TABLE kestrel_sponsor_expenses DROP COLUMN dispatched"
         )
-        await budget.activate(conn, window)
+        assert await budget.confirm_delivery(conn, b"late")
+        assert not await budget.confirm_delivery(conn, b"late")
+        assert (await budget.activate(conn, window)).committed == 5
         assert await budget.reserve(
             conn, window, b"key", b"owner", CostCeiling(1, 0, 0)
         )

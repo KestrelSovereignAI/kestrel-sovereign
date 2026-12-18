@@ -201,10 +201,13 @@ def approval_listener(
             or request.audit_action != "tool_execution"
         ):
             return None
+        description = policy.describe(request)
+        if not description:
+            return None
         sponsor = work.inbox.sponsor_policy
         if sponsor is not None and sponsor.allowance([request.feature_name, request.tool_name]) is None:
             return None
-        return policy.describe(request)
+        return description
 
     async def notify(request: ApprovalRequest):
         description = describe(request)
