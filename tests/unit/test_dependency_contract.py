@@ -128,7 +128,8 @@ _JSDELIVR_NPM_SCRIPT = re.compile(
 # Version 0.58.0 supplies the private-channel and sponsor spending contracts.
 # Version 0.59.0 declares ObjectStore.versions_unique_per_write; the cloud
 # extra adds the object store backends the deploy lock uses (#4412 L4).
-SDK_RELEASE_CASCADE_SPECIFIERS = frozenset({(">=", "0.59.0"), ("<", "1")})
+# Version 0.60.0 adds InferenceTariff and FixedExposure for hosted sponsors.
+SDK_RELEASE_CASCADE_SPECIFIERS = frozenset({(">=", "0.60.0"), ("<", "1")})
 SDK_RELEASE_CASCADE_CONTRACTS = {
     "base": frozenset({"a2a", "httpx", "tracing"}),
     "observability": frozenset({"metrics"}),
@@ -520,7 +521,8 @@ def test_sdk_native_release_cascade_contract_is_declared():
         assert Version("0.56.0") not in specifier
         assert Version("0.57.0") not in specifier
         assert Version("0.58.0") not in specifier
-        assert Version("0.59.0") in specifier
+        assert Version("0.59.0") not in specifier
+        assert Version("0.60.0") in specifier
         assert Version("1.0.0") not in specifier
 
 

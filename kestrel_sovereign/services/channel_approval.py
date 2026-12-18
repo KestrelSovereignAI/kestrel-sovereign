@@ -86,26 +86,31 @@ class ApprovalPrompt:
 
     async def _check(self):
         work = self.work
-        box, conn, turn = work.inbox, work.conn, work.turn
+        box, conn = work.inbox, work.conn
         if (
             work.state != "generating"
             or self.request.status is not ApprovalStatus.PENDING
             or self.policy.describe(self.request) != self.description
-            or await box.resolve(conn, turn.event) != turn.route
+            or not await work.is_generating(conn)
         ):
             raise TurnRefused("Inactive approval")
-        await box.budget.lock(conn)
         view = await box.budget.snapshot(conn)
         if view.window != box.window or not view.permits(await conn.fetchval("SELECT clock_timestamp()"), 0):
             raise TurnRefused("Inactive sponsor")
 
     async def claim(self, item: Expense):
         box, conn, turn = self.work.inbox, self.work.conn, self.work.turn
-        self.work.require_dispatch_boundary()
         quote = CostCeiling(0, box.quote.delivery, box.quote.overhead)
         binding = turn.route.session.bytes
-        async with conn.transaction():
+        async with self.work.dispatch_transaction():
             await self._check()
+            if box.sponsor_policy is not None:
+                grant = box.sponsor_policy.allowance([self.request.feature_name, self.request.tool_name])
+                if grant is None or not await box.budget.can_dispatch(
+                    conn, box.window, self.work.operation, binding, grant.micros,
+                    expires_at=turn.route.expires_at,
+                ):
+                    raise TurnRefused("Approval action not funded")
             if item is not Expense.DELIVERY or not await box.budget.reserve(
                 conn, box.window, self.operation, binding, quote
             ):
@@ -138,13 +143,13 @@ class ApprovalPrompt:
             )
 
     async def unsent(self):
-        async with self.work.conn.transaction():
+        async with self.work.dispatch_transaction():
             await self.work.inbox.budget.reconcile(self.work.conn, self.operation, Expense.DELIVERY, 0)
 
     async def accepted(self, receipt: bytes):
         receipt = self.work.inbox.receipt_scope(receipt)
         box, conn = self.work.inbox, self.work.conn
-        async with conn.transaction():
+        async with self.work.dispatch_transaction():
             await box.budget.record_pending(conn, self.operation, Expense.DELIVERY, receipt)
             await box.match_receipt(conn, receipt)
             await conn.execute(
@@ -159,7 +164,7 @@ class ApprovalPrompt:
     async def wait(self, queue: ApprovalQueue):
         conn = self.work.conn
         while not self.request.resume_event.is_set():
-            async with conn.transaction():
+            async with self.work.dispatch_transaction():
                 await self._check()
                 row = await conn.fetchrow(
                     """
@@ -172,7 +177,7 @@ class ApprovalPrompt:
                     raise TurnRefused("Approval expired")
                 decision = row["approved"]
                 if decision is not None:
-                    await self.remove()
+                    await self._delete_choice()
             if decision is not None:
                 if self.policy.describe(self.request) != self.description:
                     raise TurnRefused("Action changed")
@@ -184,6 +189,10 @@ class ApprovalPrompt:
                 continue
 
     async def remove(self):
+        async with self.work.dispatch_transaction():
+            await self._delete_choice()
+
+    async def _delete_choice(self):
         await self.work.conn.execute("DELETE FROM kestrel_private_choices WHERE operation=$1", self.operation)
 
 
@@ -199,7 +208,13 @@ def approval_listener(
             or request.audit_action != "tool_execution"
         ):
             return None
-        return policy.describe(request)
+        description = policy.describe(request)
+        if not description:
+            return None
+        sponsor = work.inbox.sponsor_policy
+        if sponsor is not None and sponsor.allowance([request.feature_name, request.tool_name]) is None:
+            return None
+        return description
 
     async def notify(request: ApprovalRequest):
         description = describe(request)

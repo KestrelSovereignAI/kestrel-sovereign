@@ -416,6 +416,20 @@ class ApprovalQueue:
               (or a user-chosen approve scope returned with approved=False)
               as a user denial (#1542).
         """
+        from kestrel_sovereign.services.sponsor_dispatch import current_dispatch
+
+        sponsor = current_dispatch()
+        if (
+            sponsor is not None
+            and audit_action == "tool_execution"
+            and sponsor.policy.allowance([feature_name, tool_name]) is None
+        ):
+            if self._permission_store is not None:
+                await self._permission_store.log_decision(
+                    feature_name=feature_name, tool_name=tool_name, action=audit_action,
+                    decision="auto_denied", args_summary="Sponsor policy has no approved tool allowance",
+                )
+            return False, "denied"
         if native_action is not None:
             native_action = snapshot_action_context(native_action)
         if sovereign_once and timeout is None:

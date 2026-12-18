@@ -2000,6 +2000,12 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         401/403. No-op for transient or caller-side errors. Logs once per
         route so repeated failures don't flood the log.
         """
+        from ..services.sponsor_dispatch import current_dispatch
+
+        # A request-owned sponsor credential says nothing about the health
+        # of the owner credential on this cached agent.
+        if current_dispatch() is not None:
+            return
         name = provider.get("name") if isinstance(provider, dict) else None
         if not name or name in self._disabled_routes:
             return
@@ -2028,6 +2034,14 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         src = self._without_denied(
             providers if providers is not None else self.providers
         )
+        from ..services.sponsor_dispatch import current_dispatch
+
+        if current_dispatch() is not None:
+            # Owner-key failures do not describe the request-owned credential.
+            # The host's explicit route denials above remain authoritative.
+            from ..services.sponsor_dispatch import sponsor_routes
+
+            return sponsor_routes(src)
         if not self._disabled_routes:
             return src
         return [p for p in src if p.get("name") not in self._disabled_routes]
@@ -4552,6 +4566,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         # Detect exactly which optional billing fields the callback opts into
         # so we stay backward-compatible with the original signature.
         optional_names = {
+            "sponsor_id",
             "cost",
             "cache_creation_input_tokens",
             "cache_read_input_tokens",
@@ -5017,6 +5032,11 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             return error
 
         try:
+            from ..services.sponsor_dispatch import require_sponsor_adapter
+
+            require_sponsor_adapter(
+                route.get("adapter") if route else None, model, route=route, force_local_only=force_local_only
+            )
             await require_native_execution_admission(self)
             self._guard_dispatch(
                 provider_name, model, path=path, force_local_only=force_local_only
@@ -5308,12 +5328,17 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             logger.warning("Prometheus metrics failed for LLM call: %s", exc)
 
         # Trigger metering callback for billing (Phase 1: tracking only)
+        from ..services.sponsor_dispatch import current_dispatch
+
+        dispatch = current_dispatch()
+        accepted_optional = getattr(self, "_metering_callback_optional_kwargs", frozenset())
         metering_callback = getattr(self, "_metering_callback", None)
         billable_breakdown_available = (
             input_tokens is not None or output_tokens is not None
         )
         if (
             metering_callback
+            and (dispatch is None or "sponsor_id" in accepted_optional)
             and (success if meter_usage is None else meter_usage)
             and usage_available
             and billable_breakdown_available
@@ -5322,9 +5347,6 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             user_id = context.user_id
 
             if companion_id and user_id:
-                accepted_optional = getattr(
-                    self, "_metering_callback_optional_kwargs", frozenset()
-                )
                 billable_prompt_tokens = input_tokens or 0
                 cache_buckets = {
                     "cache_creation_input_tokens": cache_creation_input_tokens,
@@ -5342,6 +5364,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                     completion_tokens=output_tokens or 0,
                 )
                 optional_values = {
+                    "sponsor_id": dispatch.authority.window.sponsor if dispatch else None,
                     "cost": cost,
                     "cache_creation_input_tokens": cache_creation_input_tokens,
                     "cache_read_input_tokens": cache_read_input_tokens,
@@ -5508,6 +5531,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
              from kestrel.toml + cached discovery (covers the fresh
              quickstart case where the route default is still ``"auto"``).
         """
+        from ..services.sponsor_dispatch import require_sponsor_adapter
+
+        require_sponsor_adapter(provider.get("adapter"), route=provider)
         if target_model and target_model != "auto":
             return target_model
         route_model = provider.get("model")
@@ -5969,9 +5995,11 @@ No other text or formatting.
                 # never leak "auto" to the wire; the audit path must too, or an
                 # agent on the default model="auto" config fails every audit
                 # call (e.g. ollama 404 "model 'auto' not found").
+                from ..services.sponsor_dispatch import DispatchDenied
+
                 try:
                     effective_model = self._resolve_concrete_model(target_model, provider)
-                except ModelNotAvailableForRoute as exc:
+                except (ModelNotAvailableForRoute, DispatchDenied) as exc:
                     if is_execution_control_error(exc):
                         raise
                     errors[provider["name"]] = str(exc)
@@ -6346,8 +6374,14 @@ No other text or formatting.
         """Get a response using a specific model."""
         self._check_policy()
         invocation_context = self._resolve_invocation_context(invocation_context)
+        from ..services.sponsor_dispatch import DispatchDenied, current_dispatch, sponsor_routes
+
+        if dispatch := current_dispatch():
+            if model_id != dispatch.policy.model:
+                raise DispatchDenied("Unapproved sponsor model")
+            auto_pull = False
         provider_for_model = None
-        permitted = self._without_denied(self.providers)
+        permitted = sponsor_routes(self._without_denied(self.providers))
 
         def matches_model(provider: Dict[str, Any]) -> bool:
             if model_id in provider["model"]:
@@ -6431,6 +6465,7 @@ No other text or formatting.
                     provider_for_model["name"],
                     model_id,
                     path="get_response_with_model",
+                    route=provider_for_model,
                     invocation_context=invocation_context,
                     system_prompt=system_prompt,
                     user_prompt=user_prompt,

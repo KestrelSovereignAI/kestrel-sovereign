@@ -607,6 +607,12 @@ async def execute_tool_effect(
                 # Registration checks run AFTER awaited permission acquisition.
                 async with execution_lifetime() if execution_lifetime is not None else nullcontext():
                     require_execution_work(owner)
+                    from ..services.sponsor_dispatch import current_dispatch
+
+                    dispatch = current_dispatch()
+                    if dispatch is not None:
+                        await dispatch.tool(registration)
+                        require_execution_work(owner)
                     turn.require_confirmed()
                     validators = ([prepared.validate] if prepared is not None else [])
                     if validate_registration is not None:

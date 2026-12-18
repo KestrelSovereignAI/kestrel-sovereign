@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -25,6 +26,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationErro
 
 from ..signals.sources.channels import build_channel_message_registration
 from .sponsor_budget import SponsorBudget
+from .sponsor_dispatch import DispatchAuthority, SponsorPolicy, sponsored_dispatch
 
 
 class PrivateRoute(BaseModel):
@@ -57,7 +59,51 @@ Resolver = Callable[
 ]
 
 
-class PrivateInbox:
+class DeliveryEvidence:
+    """Settle receipts with or without a running outbound worker."""
+
+    def __init__(self, budget: SponsorBudget, account: str):
+        self.budget, self.account = budget, account
+
+    def receipt_scope(self, receipt: bytes) -> bytes:
+        if not receipt:
+            raise TurnRefused("Empty receipt")
+        prefix = json.dumps([self.budget.campaign, self.account]).encode()
+        return hashlib.sha256(prefix + receipt).digest()
+
+    async def delivered(self, conn, receipt: bytes) -> bool:
+        receipt = self.receipt_scope(receipt)
+        # Serialize with acceptance even when Meta's status beats the HTTP response.
+        await self.budget.lock(conn)
+        if await conn.fetchval(
+            "SELECT TRUE FROM kestrel_sponsor_expenses WHERE campaign=$1 AND receipt=$2 AND actual IS NOT NULL",
+            self.budget.campaign,
+            receipt,
+        ):
+            return False
+        await conn.execute(
+            "INSERT INTO kestrel_private_evidence(receipt) VALUES($1) ON CONFLICT DO NOTHING", receipt
+        )
+        return await self.match_receipt(conn, receipt)
+
+    async def match_receipt(self, conn, receipt: bytes) -> bool:
+        if not await conn.fetchval("SELECT TRUE FROM kestrel_private_evidence WHERE receipt=$1", receipt):
+            return False
+        confirmed = await self.budget.confirm_delivery(conn, receipt)
+        if confirmed:
+            await conn.execute(
+                """
+                UPDATE kestrel_private_inbox SET state='delivered',receipt=NULL WHERE receipt=$1 AND state='accepted' AND campaign=$2 AND account=$3
+            """,
+                receipt,
+                self.budget.campaign,
+                self.account,
+            )
+            await conn.execute("DELETE FROM kestrel_private_evidence WHERE receipt=$1", receipt)
+        return confirmed
+
+
+class PrivateInbox(DeliveryEvidence):
     """All admissions use the caller's transaction. The worker owns a pooled session lock.
 
     After a crash we resume queued work and saved replies. A committed effect claim
@@ -74,13 +120,16 @@ class PrivateInbox:
         window: SpendingWindow,
         resolve: Resolver,
         quote: CostCeiling,
+        sponsor_policy: SponsorPolicy | None = None,
     ):
         if len(key) != 32 or not account or not quote.model or not quote.delivery:
             raise ValueError("Require an account, independent 256-bit key, and both costs")
-        self.pool, self.account, self.cipher = pool, account, AESGCM(key)
-        self.budget, self.window, self.resolve = budget, window, resolve
+        super().__init__(budget, account)
+        self.pool, self.cipher = pool, AESGCM(key)
+        self.window, self.resolve = window, resolve
         self.evidence_retention = timedelta(days=build_channel_message_registration().retention_days)
         self.quote = quote
+        self.sponsor_policy = sponsor_policy
 
     @staticmethod
     async def install(conn: asyncpg.Connection) -> None:
@@ -253,58 +302,73 @@ class PrivateInbox:
                         candidate["session"],
                     )
                     if row is not None:
-                        yield ChannelWork(self, conn, row)
+                        work = ChannelWork(self, conn, row)
+                        try:
+                            yield work
+                        finally:
+                            await work.finish_dispatch()
                         return
                 finally:
                     await conn.execute("SELECT pg_advisory_unlock(hashtextextended($1,0))", session)
             yield None
-
-    def receipt_scope(self, receipt: bytes) -> bytes:
-        if not receipt:
-            raise TurnRefused("Empty receipt")
-        prefix = json.dumps([self.budget.campaign, self.account]).encode()
-        return hashlib.sha256(prefix + receipt).digest()
-
-    async def delivered(self, conn, receipt: bytes) -> bool:
-        receipt = self.receipt_scope(receipt)
-        # Serialize with acceptance even when Meta's status beats the HTTP response.
-        await self.budget.lock(conn)
-        if await conn.fetchval(
-            "SELECT TRUE FROM kestrel_sponsor_expenses WHERE campaign=$1 AND receipt=$2 AND actual IS NOT NULL",
-            self.budget.campaign,
-            receipt,
-        ):
-            return False
-        await conn.execute(
-            "INSERT INTO kestrel_private_evidence(receipt) VALUES($1) ON CONFLICT DO NOTHING", receipt
-        )
-        return await self.match_receipt(conn, receipt)
-
-    async def match_receipt(self, conn, receipt: bytes) -> bool:
-        if not await conn.fetchval("SELECT TRUE FROM kestrel_private_evidence WHERE receipt=$1", receipt):
-            return False
-        confirmed = await self.budget.confirm_delivery(conn, receipt)
-        if confirmed:
-            await conn.execute(
-                """
-                UPDATE kestrel_private_inbox SET state='delivered',receipt=NULL WHERE receipt=$1 AND state='accepted' AND campaign=$2 AND account=$3
-            """,
-                receipt,
-                self.budget.campaign,
-                self.account,
-            )
-            await conn.execute("DELETE FROM kestrel_private_evidence WHERE receipt=$1", receipt)
-        return confirmed
 
 
 class ChannelWork:
     def __init__(self, inbox: PrivateInbox, conn, row):
         self.inbox, self.conn, self.operation = inbox, conn, row["operation"]
         self.turn, self.state = inbox._open(row), row["state"]
+        self._dispatch_lock = asyncio.Lock()
+        self._dispatch_finished = False
+
+    async def finish_dispatch(self):
+        # Stop new borrowers before waiting for an in-flight transaction.
+        self._dispatch_finished = True
+        async with self._dispatch_lock:
+            pass
+
+    @asynccontextmanager
+    async def dispatch_connection(self):
+        async with self._dispatch_lock:
+            if self._dispatch_finished:
+                raise TurnRefused("Dispatch finished")
+            self.require_dispatch_boundary()
+            yield self.conn
+
+    @asynccontextmanager
+    async def dispatch_transaction(self):
+        async with self.dispatch_connection() as conn, conn.transaction():
+            yield conn
+
+    async def is_generating(self, conn) -> bool:
+        # Host binding, campaign, inbox. Same order as withdrawal.
+        box, turn = self.inbox, self.turn
+        if await box.resolve(conn, turn.event) != turn.route:
+            return False
+        await box.budget.lock(conn)
+        return bool(await conn.fetchval(
+            """SELECT TRUE FROM kestrel_private_inbox WHERE operation=$1
+                 AND campaign=$2 AND account=$3 AND session=$4
+                 AND state='generating' FOR SHARE""",
+            self.operation, box.budget.campaign, box.account, turn.route.session,
+        ))
 
     def require_dispatch_boundary(self):
         if self.conn.is_in_transaction():
             raise TurnRefused("A paid claim requires its own committed transaction")
+
+    async def dispatch_scope(self):
+        """Derive authority from this inbox's own accepted message and live binding."""
+        from contextlib import nullcontext
+
+        box, turn = self.inbox, self.turn
+        if box.sponsor_policy is None:
+            return nullcontext()
+
+        grant = DispatchAuthority(
+            box.pool, box.budget, box.window, self.operation, turn.route.session.bytes,
+            min(box.window.ends_at, turn.route.expires_at), self.is_generating, self.dispatch_connection,
+        )
+        return sponsored_dispatch(grant, box.sponsor_policy)
 
     async def unsent(self):
         """Only a definitive pre-send failure can release a dispatched claim."""
@@ -332,6 +396,7 @@ class ChannelWork:
         ))
 
     async def discard(self):
+        await self.finish_dispatch()
         async with self.conn.transaction():
             await self.inbox.budget.cancel_operation(self.conn, self.operation)
             await self.conn.execute(
@@ -362,6 +427,10 @@ class ChannelWork:
                 or (isinstance(turn.event, IncomingText) and turn.quote.model != box.quote.model)
             ):
                 raise TurnRefused("Expired or changed authority")
+            if model:
+                limit = await box.budget.provider_limit(conn)
+                if (limit is None) != (box.sponsor_policy is None) or limit == 0:
+                    raise TurnRefused("Sponsor policy and activated provider limit must match")
             items = [item]
             if previous == "queued" and turn.quote.overhead:
                 items.insert(0, Expense.OVERHEAD)
@@ -404,6 +473,7 @@ class ChannelWork:
     async def generated(self, text: str):
         if not text.strip() or self.state != "generating":
             raise TurnRefused("No generated response")
+        await self.finish_dispatch()
         self.prepare_reply(text)
         turn = self.turn.model_copy(update={"reply": text})
         async with self.conn.transaction():

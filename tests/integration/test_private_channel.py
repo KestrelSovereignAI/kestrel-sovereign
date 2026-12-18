@@ -7,6 +7,7 @@ from kestrel_sdk.channels.webhook import IncomingText, UnsupportedMedia
 from kestrel_sdk.spending import CostCeiling, Expense
 
 from kestrel_sovereign.services.private_channel import (
+    DeliveryEvidence,
     PrivateInbox,
     PrivateRoute,
     TurnRefused,
@@ -43,10 +44,11 @@ async def channel(ledger):
 
     key = os.urandom(32)
 
-    def restart():
+    def restart(policy=None):
         return PrivateInbox(
             pool=pool,
             account="channel",
+            sponsor_policy=policy,
             key=key,
             resolve=resolve,
             quote=CostCeiling(100, 20, 5),
@@ -245,7 +247,7 @@ async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channe
             await prompt.wait(queue)
             assert not await select("one", b"receipt", 0)
             async with work.conn.transaction():
-                assert await box.delivered(work.conn, b"receipt")
+                assert await DeliveryEvidence(box.budget, box.account).delivered(work.conn, b"receipt")
                 assert not await box.delivered(work.conn, b"receipt")
             assert (await box.budget.snapshot(work.conn)).committed == 30
 
@@ -479,3 +481,151 @@ async def test_locked_session_page_cannot_starve_another_owner(channel):
                 assert work.turn.event.peer == "three"
         finally:
             await conn.execute("SELECT pg_advisory_unlock_all()")
+
+@pytest.mark.parametrize("ledger", [100], indirect=True)
+async def test_private_claim_supplies_only_its_own_authority(channel, tmp_path):
+    from kestrel_sdk.spending import InferenceTariff
+    from kestrel_sovereign.services.sponsor_dispatch import (
+        DispatchDenied, SponsorPolicy, ToolAllowance, current_dispatch,
+    )
+
+    policy = SponsorPolicy(model="provider/model", provider_slug="provider", credential=os.urandom(32).hex(),
+                           provider_context_tokens=2, tariff=InferenceTariff(2,1,1,1,0),
+                           tools=(ToolAllowance(feature="Other", tool="expensive", micros=101),))
+    box = channel(policy)
+    assert await submit(box, b"s", "one")
+    async with box.next() as work:
+        await work.claim(Expense.MODEL)
+        with await work.dispatch_scope():
+            dispatch = current_dispatch()
+            assert dispatch.authority.operation == work.operation
+            from datetime import UTC, datetime, timedelta
+
+            from kestrel_sovereign.features.security.approval_queue import ApprovalQueue, ApprovalRequest
+            from kestrel_sovereign.services.channel_approval import ApprovalPolicy, approval_listener
+
+            async def forbidden_offer(prompt):
+                pytest.fail("unpriced tool must not trigger a billable approval")
+
+            offer = ApprovalPolicy(lambda req: req.tool_name, "Once", "Deny", timedelta(seconds=2), 0.1)
+            listener = approval_listener(ApprovalQueue(), work, forbidden_offer, offer)
+            request = ApprovalRequest("test", "TaskFeature", "list_my_tasks", {}, datetime.now(UTC))
+            assert not listener.offers(request)
+            await listener.notify(request)
+            from kestrel_sovereign.features.security.permissions import PermissionStore
+            from kestrel_sovereign.services.channel_approval import ApprovalPrompt
+
+            store = PermissionStore(str(tmp_path / "approval.db"))
+            await store.initialize()
+            assert await ApprovalQueue(permission_store=store).request_approval(
+                request.feature_name, request.tool_name, {}, timeout=0.1
+            ) == (False, "denied")
+            audit, = await store.get_audit_log()
+            assert audit["decision"] == "auto_denied" and audit["tool"] == request.tool_name
+            priced = ApprovalRequest("too-much", "Other", "expensive", {}, datetime.now(UTC))
+            prompt = ApprovalPrompt(work, offer, priced, priced.tool_name)
+            before = await box.budget.snapshot(work.conn)
+            with pytest.raises(TurnRefused, match="action not funded"):
+                await prompt.claim(Expense.DELIVERY)
+            assert await box.budget.snapshot(work.conn) == before
+            from kestrel_sovereign.command_handler import CommandHandler
+
+            handler = CommandHandler(None)
+            for text in ("!backup", " !BaCkUp remote", "!promote-backup", "!feature-add example"):
+                with pytest.raises(DispatchDenied, match="Command"):
+                    await handler.handle(text)
+            import asyncio
+            # The second connection is occupied just like another live worker.
+            async with box.pool.acquire() as occupied:
+                async with asyncio.timeout(3):
+                    await asyncio.gather(dispatch.authorize(40), dispatch.authorize(60))
+                with pytest.raises(DispatchDenied):
+                    await dispatch.authorize(1)
+                async with occupied.transaction():
+                    await box.forget(occupied, work.turn.route.session)
+            assert await work.conn.fetchval("SELECT TRUE FROM bindings WHERE peer='one'")
+            with pytest.raises(DispatchDenied):
+                await dispatch.authorize(0)
+        assert current_dispatch() is None
+        await work.discard()
+
+
+@pytest.mark.parametrize("ledger", [100], indirect=True)
+async def test_private_billing_never_reaches_an_owner_only_callback(channel, tmp_path):
+    from kestrel_sdk.spending import InferenceTariff
+    from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
+    from kestrel_sovereign.llm.service import LLMService
+    from kestrel_sovereign.services.sponsor_dispatch import SponsorPolicy
+
+    box = channel(SponsorPolicy(model="provider/model", provider_slug="provider", credential=os.urandom(32).hex(),
+        provider_context_tokens=2, tariff=InferenceTariff(2,1,1,1,0)))
+    assert await submit(box, b"m", "one")
+    llm = LLMService(agent_data_dir=tmp_path)
+    try:
+        async def charge(**usage):
+            await box.pool.execute("INSERT INTO billing VALUES ('owner')")
+
+        async def sponsored(*, sponsor_id, **usage):
+            await box.pool.execute("INSERT INTO billing VALUES ($1)", sponsor_id)
+
+        await box.pool.execute("CREATE TABLE billing (payer TEXT NOT NULL)")
+        async with box.next() as work:
+            await work.claim(Expense.MODEL)
+            with await work.dispatch_scope():
+                import httpx
+                import openai
+                from kestrel_sovereign.llm.retry import is_retryable_error
+                from kestrel_sovereign.services.sponsor_dispatch import DispatchDenied
+
+                rejected = DispatchDenied("Sponsor authorization unavailable")
+                assert not is_retryable_error(rejected)
+                request = httpx.Request("POST", "https://example.test")
+                wrapped = openai.APIConnectionError(request=request)
+                wrapped.__cause__ = rejected
+                assert not is_retryable_error(wrapped)
+                auth = openai.AuthenticationError("revoked", response=httpx.Response(401,request=request), body=None)
+                llm._maybe_disable_route({"name":"openrouter"}, auth)
+                assert "openrouter" not in llm._disabled_routes
+                from kestrel_sovereign.llm.openrouter_adapter import OpenRouterAdapter
+                llm._disabled_routes["openrouter:api"] = "owner auth failed"
+                route = {"name":"openrouter:api", "adapter":OpenRouterAdapter()}
+                assert llm._available_providers([{"name":"different:api"}, route]) == [route]
+                for callback in (charge, sponsored):
+                    llm.set_metering_callback(callback)
+                    await llm._log_llm_call(
+                        provider="openrouter", model=box.sponsor_policy.model,
+                        duration_ms=1, success=True, input_tokens=1, output_tokens=1,
+                        invocation_context=LLMInvocationContext(companion_id="one", user_id="one"),
+                    )
+            assert [r["payer"] for r in await work.conn.fetch("SELECT * FROM billing")] == [box.window.sponsor]
+            await work.discard()
+    finally:
+        await llm.close()
+
+@pytest.mark.parametrize("ledger", [100], indirect=True)
+async def test_missing_policy_refuses_before_claim_or_overhead(channel):
+    box = channel()
+    assert await submit(box,b"z","one")
+    async with box.next() as work:
+        with pytest.raises(TurnRefused, match="provider limit"):
+            await work.claim(Expense.MODEL)
+        assert not await work.conn.fetchval("SELECT count(*) FROM kestrel_sponsor_expenses WHERE claimed_at IS NOT NULL")
+        await work.discard()
+
+
+@pytest.mark.parametrize("finish", ["generated", "discard"])
+async def test_sponsor_finalization_drains_borrowed_channel_connection(channel, finish):
+    import asyncio
+
+    box = channel()
+    assert await submit(box, b"d", "one")
+    async with box.next() as work:
+        await work.claim(Expense.MODEL)
+        async with work.dispatch_connection() as conn:
+            task = asyncio.create_task(work.generated("Oi") if finish == "generated" else work.discard())
+            await conn.execute("SELECT 1")
+            assert not task.done()
+        await task
+        with pytest.raises(TurnRefused, match="finished"):
+            async with work.dispatch_connection():
+                pytest.fail("worker must have stopped lending the connection")

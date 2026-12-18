@@ -672,6 +672,10 @@ class ProviderEmbeddingService:
         written whether the call returns, raises or is cancelled, and never
         replaces the caller's outcome.
         """
+        from ..services.sponsor_dispatch import DispatchDenied, current_dispatch
+
+        if current_dispatch() is not None:
+            raise DispatchDenied("Embedding route has no sponsor spending bound")
         kwargs: dict[str, Any] = {"model": self.model, **self._embed_kwargs()}
         recorder = self._recorder
         if recorder is None:

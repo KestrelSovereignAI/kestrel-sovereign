@@ -401,6 +401,10 @@ class RemoteBackendMixin:
             )
             client = self._remote_client
             if lease is not None:
+                from ..services.sponsor_dispatch import DispatchDenied, current_dispatch
+
+                if current_dispatch() is not None:
+                    raise DispatchDenied("Remote leases have no sponsor spending bound")
                 if (
                     self._backend is not BackendType.REMOTE_GPU
                     or not self._remote_accepting

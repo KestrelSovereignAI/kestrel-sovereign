@@ -8136,6 +8136,12 @@ Expected Duration: {expected_duration}
         Returns:
             Reply and actual row receipts, or None to continue normal processing
         """
+        from .services.sponsor_dispatch import DispatchDenied, current_dispatch
+
+        # Discovery can directly invoke an avatar provider, outside tool
+        # registration. Finish setup before granting a sponsored turn.
+        if current_dispatch() is not None:
+            raise DispatchDenied("Complete companion setup before sponsored chat")
         state = await self.bootstrap_service.get_bootstrap_state()
 
         if state == BootstrapState.PENDING:
