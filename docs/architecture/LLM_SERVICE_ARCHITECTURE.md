@@ -286,8 +286,6 @@ There are **two paths** depending on whether the adapter ships in this repo or a
 
 The Claude CLI route discovers its Plan models from Claude Code. Vendor-level discovery prefers an available API route. Route-level model resolution keeps the API and Plan inventories distinct.
 
-This means `openai:plan` shows the same model list as `openai:api`, without alias tables.
-
 ### Discovery deadline
 
 Each route's discovery steps run under one per-route deadline,
