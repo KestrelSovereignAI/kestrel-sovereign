@@ -1,12 +1,15 @@
 import json
 
 import pytest
-
 from kestrel_sdk.llm import LLMProtocolError
 
-from kestrel_sovereign.llm.claude_cli_adapter import ClaudeCliAdapter, _prompt_content, _tool_specifications
-from kestrel_sovereign.llm.provider_registry import _ADAPTER_REGISTRY
+from kestrel_sovereign.llm.claude_cli_adapter import (
+    ClaudeCliAdapter,
+    _prompt_content,
+    _tool_specifications,
+)
 from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+from kestrel_sovereign.llm.provider_registry import _ADAPTER_REGISTRY
 
 
 def test_plan_registry_is_provider_specific():
@@ -55,3 +58,29 @@ def test_duplicate_cli_tools_fail_before_registration():
     tool = {"type": "function", "function": {"name": "mcp_list_servers"}}
     with pytest.raises(LLMProtocolError, match="duplicate tool"):
         _tool_specifications([tool, tool])
+
+
+def test_cli_plan_owns_its_model_catalog_alongside_codex():
+    from kestrel_sovereign.llm.anthropic_adapter import AnthropicAdapter
+    from kestrel_sovereign.llm.service import LLMService
+
+    cli = ClaudeCliAdapter()
+    service = object.__new__(LLMService)
+    service.providers = [
+        {"name": "anthropic:api", "vendor": "anthropic", "adapter": AnthropicAdapter()},
+        {"name": "anthropic:plan", "vendor": "anthropic", "adapter": cli},
+        {"name": "openai:plan", "vendor": "openai", "adapter": CodexAdapter()},
+    ]
+    assert list(dict(service._route_specific_catalog_adapters())) == ["anthropic:plan", "openai:plan"]
+
+
+def test_cli_environment_removes_ambient_credentials(monkeypatch):
+    from kestrel_sovereign.llm.claude_cli_adapter import _cli_environment
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "metered")
+    monkeypatch.setenv("KESTREL_API_KEY", "unrelated")
+    monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "parent-identity")
+    env = _cli_environment()
+    assert env["ANTHROPIC_API_KEY"] == env["KESTREL_API_KEY"] == ""
+    assert "HOME" not in env
+    assert "CLAUDE_CODE_ENTRYPOINT" not in env

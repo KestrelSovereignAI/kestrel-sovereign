@@ -807,26 +807,25 @@ class ModelDiscoveryMixin:
         self, vendor_models: list[ModelInfo], include_scoped_routes: bool,
     ) -> list[ModelInfo]:
         """Include the plan catalog in a plan-only service's local model list."""
-        if not include_scoped_routes or any(
-            route.get("vendor") == "openai" and route.get("name") != "openai:plan"
-            for route in getattr(self, "providers", ())
-        ):
+        if not include_scoped_routes:
             return vendor_models
-        plan_adapter = next((
-            adapter
-            for route, adapter in self._route_specific_catalog_adapters()
-            if route == "openai:plan"
-        ), None)
-        if plan_adapter is None:
-            return vendor_models
-        plan_models = plan_adapter.current_catalog_models()
-        if plan_models is None:
-            catalogs = getattr(self, "_route_catalogs", None) or {}
-            plan_models = catalogs.get("openai:plan", [])
-        return [
-            *[model for model in vendor_models if model.provider != "openai"],
-            *get_catalog_service().enrich_models(list(plan_models)),
-        ]
+        models = vendor_models
+        for route_key, adapter in self._route_specific_catalog_adapters():
+            vendor = route_key.partition(":")[0]
+            if any(
+                route.get("vendor") == vendor and route.get("name") != route_key
+                for route in getattr(self, "providers", ())
+            ):
+                continue
+            scoped = adapter.current_catalog_models()
+            if scoped is None:
+                catalogs = getattr(self, "_route_catalogs", None) or {}
+                scoped = catalogs.get(route_key, [])
+            models = [
+                *[model for model in models if model.provider != vendor],
+                *get_catalog_service().enrich_models(list(scoped)),
+            ]
+        return models
 
     @staticmethod
     def _amend_catalog_failures(
@@ -912,10 +911,8 @@ class ModelDiscoveryMixin:
         ``self._route_catalogs``, e.g. codex/``openai:plan``) OVERRIDES it, so
         an api-only model never leaks into a plan route's list (#2262).
 
-        Routes without a route-specific catalog (today: everything except
-        CodexAdapter — ``ClaudeMaxAdapter``'s ``list_models`` still raises
-        ``NotImplementedError``) inherit the vendor's discovered set, which is
-        the best available answer until that adapter discovers its own models.
+        ClaudeCliAdapter and CodexAdapter discover the Plan catalogs from
+        their authenticated clients. Other routes inherit the vendor catalog.
 
         The route catalog carries only MEMBERSHIP (which model ids the route
         serves); it is still enriched through the vendor-keyed ``llm.catalog``
@@ -1988,15 +1985,13 @@ class ModelDiscoveryMixin:
     def _route_specific_catalog_adapters(self):
         """Yield ``(route_key, adapter)`` for routes that expose their OWN catalog.
 
-        A route is "route-specific" when its adapter overrides ``list_models``
-        away from the base subscription contract (which raises
-        ``NotImplementedError``). Today only ``CodexAdapter`` (openai:plan)
-        qualifies; ``ClaudeMaxAdapter`` (anthropic:plan) still raises, so it
-        is correctly skipped and keeps inheriting the vendor catalog.
+        Subscription CLI adapters have account-specific inventories rather
+        than the vendor's API catalog.
         """
         if not hasattr(self, 'providers') or not isinstance(self.providers, list):
             return
         try:
+            from .claude_cli_adapter import ClaudeCliAdapter
             from .codex_adapter import CodexAdapter
         except Exception as execution_error:  # pragma: no cover - import-safety
             if is_execution_control_error(execution_error) or execution_cleanup_debts(execution_error):
@@ -2005,7 +2000,7 @@ class ModelDiscoveryMixin:
         for provider in self.providers:
             adapter = provider.get("adapter")
             route_key = provider.get("name")
-            if route_key and isinstance(adapter, CodexAdapter):
+            if route_key and isinstance(adapter, (ClaudeCliAdapter, CodexAdapter)):
                 yield route_key, adapter
 
     @execution_work_operation
