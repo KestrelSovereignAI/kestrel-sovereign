@@ -221,6 +221,15 @@ async def test_a_declared_file_that_was_not_pinned_is_refused_before_azure(frinz
     assert frinz.fake.calls == []
 
 
+async def test_a_profile_with_only_secret_files_and_no_vault_is_refused_before_azure(frinz):
+    """The preflight counts the files as secrets: the vault is required up front."""
+    frinz.profile = dataclasses.replace(frinz.profile, secrets={}, key_vault_url=None)
+    frinz.refs = {}
+    with pytest.raises(DeployManagerError, match="names secrets but sets no key_vault_url"):
+        await _create(frinz, {ROOT_PATH: ROOT_REF})
+    assert frinz.fake.calls == []
+
+
 async def test_a_file_named_by_a_string_not_a_pinned_ref_is_refused_before_azure(frinz):
     with pytest.raises(TypeError, match="must be a VersionedSecretRef"):
         await _create(frinz, {ROOT_PATH: f"{ROOT_SECRET}:{ROOT_VERSION}"})
