@@ -58,13 +58,25 @@ _HISTORY_GUIDANCE = (
     "A transcript tool result answers the earlier tool call with that ID. "
     "Continue from that result, as you would after a tool response inside your own session."
 )
+_TOOL_SELECTION_CORRECTION = (
+    "Your last response selected an unavailable tool. Kestrel dispatched no tools "
+    "from that response. Continue the original request using the earlier completed "
+    "tool results. Select only tools advertised on this turn, using their exact "
+    "advertised names. If the required tool is unavailable, explain what remains."
+)
 
 
-def _protocol_failure(reason: str) -> LLMProtocolError:
+class _UnadvertisedToolSelection(LLMProtocolError):
+    """Claude selected a tool not advertised for this attempt."""
+
+
+def _protocol_failure(
+    reason: str, error_type: type[LLMProtocolError] = LLMProtocolError,
+) -> LLMProtocolError:
     # Only pass adapter-owned messages. SDK error text can contain conversation
     # content. The generation boundary keeps user-facing errors generic.
     logger.warning("Claude Plan protocol failure: %s", reason)
-    return LLMProtocolError(reason)
+    return error_type(reason)
 
 
 def _cli_environment():
@@ -260,6 +272,32 @@ class ClaudeCliAdapter(AnthropicAdapter):
         return models
 
     async def _run(self, client, model, messages, tools, response_format, kwargs):
+        for correcting_selection in (False, True):
+            # Claude streams provisional text before we can certify the tool
+            # selection. Keep it with that attempt while forwarding progress.
+            # A rejected batch must not leave text or tool markers in the turn.
+            staged = []
+            try:
+                async with aclosing(self._run_attempt(
+                    client, model, messages, tools, response_format, kwargs,
+                    correcting_selection=correcting_selection,
+                )) as stream:
+                    async for item in stream:
+                        if not tools or isinstance(item, ThinkingDelta):
+                            yield item
+                        else:
+                            staged.append(item)
+            except _UnadvertisedToolSelection:
+                if not tools or correcting_selection:
+                    raise
+                continue
+            for item in staged:
+                yield item
+            return
+
+    async def _run_attempt(
+        self, client, model, messages, tools, response_format, kwargs, *, correcting_selection,
+    ):
         from claude_agent_sdk import (
             AssistantMessage,
             ResultMessage,
@@ -273,6 +311,9 @@ class ClaudeCliAdapter(AnthropicAdapter):
         definitions, names = _tool_specifications(tools)
         catalog = {_MCP_SERVER: create_sdk_mcp_server(_MCP_SERVER, tools=definitions)} if names else {}
         history, system = self._convert_messages_to_anthropic(messages, kwargs.get("system_prompt"))
+        system = f"{system}\n\n{_HISTORY_GUIDANCE}"
+        if correcting_selection:
+            system += f"\n\n{_TOOL_SELECTION_CORRECTION}"
         cancel_token = kwargs.get("cancel_token")
         env = _cli_environment()
         if kwargs.get("max_tokens") is not None:
@@ -287,7 +328,7 @@ class ClaudeCliAdapter(AnthropicAdapter):
         async with self._client(
             client, cancel_token,
             env=env, model=self._resolve_wire_model_id(model) if model != "auto" else None,
-            system_prompt=f"{system}\n\n{_HISTORY_GUIDANCE}",
+            system_prompt=system,
             max_turns=1, include_partial_messages=response_format is None,
             mcp_servers=catalog,
             allowed_tools=sorted(_MCP_PREFIX + name for name in names),
@@ -324,7 +365,10 @@ class ClaudeCliAdapter(AnthropicAdapter):
                                     continue
                                 name = block.name.removeprefix(_MCP_PREFIX)
                                 if not block.name.startswith(_MCP_PREFIX) or name not in names:
-                                    raise _protocol_failure("Claude Code selected a tool outside the approved palette")
+                                    raise _protocol_failure(
+                                        "Claude Code selected a tool outside the approved palette",
+                                        _UnadvertisedToolSelection,
+                                    )
                                 if not block.id or block.id in selected:
                                     raise _protocol_failure("Claude Code returned a missing or repeated tool call ID")
                                 try:
