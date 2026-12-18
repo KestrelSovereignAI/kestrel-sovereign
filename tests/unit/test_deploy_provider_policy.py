@@ -255,9 +255,14 @@ def _decision_read_failing_with(operation: ContractOperation, error: Exception) 
 
 class TestX4DecisionReads:
     def test_the_decision_reads_are_revisions_and_job_status(self):
-        # rv-4412-1 X4 names list_revisions and job status.
+        # rv-4412-1 X4 names list_revisions and job status; C4's recovery
+        # read-back (executions by release id) decides on resubmission.
         assert DECISION_READS == frozenset(
-            {ContractOperation.LIST_REVISIONS, ContractOperation.JOB_OUTCOME}
+            {
+                ContractOperation.LIST_REVISIONS,
+                ContractOperation.JOB_OUTCOME,
+                ContractOperation.FIND_JOB_EXECUTIONS,
+            }
         )
         assert not DECISION_READS & DEGRADABLE_LISTINGS
 
@@ -617,7 +622,6 @@ def _fail_cloud_run(provider: CloudRunProvider, call: str, error: Exception) -> 
 def _fail_azure(provider: AzureContainerProvider, call: str, error: Exception) -> None:
     client = provider._client
     if call == "deploy":
-        provider._get_or_create_environment = MagicMock(return_value="env-id")
         client.container_apps.get.return_value = SimpleNamespace()
         client.container_apps.begin_create_or_update.side_effect = error
     elif call == "teardown":
@@ -644,6 +648,10 @@ def _azure_profile() -> DeploymentProfile:
         managed_identity=(
             "/subscriptions/s/resourceGroups/g/providers/"
             "Microsoft.ManagedIdentity/userAssignedIdentities/kestrel-runtime"
+        ),
+        managed_environment=(
+            "/subscriptions/test-subscription/resourceGroups/g/providers/"
+            "Microsoft.App/managedEnvironments/kestrel-env"
         ),
     )
 
@@ -808,3 +816,157 @@ class TestBackendDelegation:
         assert raised.value is sentinel
         assert isinstance(raised.value.__cause__, ImportError)
         assert recorder.calls == [((sdk,), {})]
+
+
+# ---------------------------------------------------------------------------
+# X4 per backend: AzureContainerProvider (#4412 L3)
+# ---------------------------------------------------------------------------
+
+_X4_APP = "kestrel-dev"
+_X4_JOB = "kestrel-migrate"
+_X4_RELEASE = "rel-20261218-01"
+_X4_ENVIRONMENT = (
+    "/subscriptions/test-subscription/resourceGroups/env-rg/providers/"
+    "Microsoft.App/managedEnvironments/kestrel-env"
+)
+_X4_IDENTITY = (
+    "/subscriptions/test-subscription/resourceGroups/g/providers/"
+    "Microsoft.ManagedIdentity/userAssignedIdentities/kestrel-runtime"
+)
+
+
+def _azure_on_fake():
+    """An Azure provider over the stateful Container Apps fake: one app, one job."""
+    from tests.shared.fake_container_apps import FakeContainerApps, install
+
+    fake = FakeContainerApps()
+    fake.add_environment("env-rg", "kestrel-env")
+    fake.add_app(
+        _X4_APP,
+        environment=_X4_ENVIRONMENT,
+        identity=_X4_IDENTITY,
+        registry=_REGISTRY,
+        live_image=str(_IMAGE),
+    )
+    fake.add_job(_X4_JOB, environment=_X4_ENVIRONMENT, identity=_X4_IDENTITY, registry=_REGISTRY)
+    provider = AzureContainerProvider(
+        subscription_id="test-subscription", resource_group="test-resource-group"
+    )
+    install(provider, fake)
+    profile = DeploymentProfile(
+        provider=DeployProviderType.AZURE_CONTAINER_APPS,
+        service_name=_X4_APP,
+        region="westus3",
+        registry=_REGISTRY,
+        managed_identity=_X4_IDENTITY,
+        managed_environment=_X4_ENVIRONMENT,
+    )
+    return provider, fake, profile
+
+
+def _provider_errors(caplog) -> List[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if record.name == azure_container.logger.name and record.levelno == logging.ERROR
+    ]
+
+
+@needs_azure_sdk
+@pytest.mark.parametrize("where", ["list_revisions", "list_revisions:page"])
+async def test_x4_AzureContainerProvider_list_revisions(caplog, where):
+    from azure.core.exceptions import HttpResponseError
+
+    provider, fake, profile = _azure_on_fake()
+    [live] = await provider.list_revisions(profile)
+    assert live.traffic == 100
+
+    # Confirmed empty: the provider listed no revision.
+    fake.revisions[_X4_APP] = []
+    assert await provider.list_revisions(profile) == ()
+
+    # A failed listing, whole or part-way through its pages, raises.
+    fake.add_app(
+        _X4_APP, environment=_X4_ENVIRONMENT, identity=_X4_IDENTITY,
+        registry=_REGISTRY, live_image=str(_IMAGE), live_suffix="second",
+    )
+    fake.add_app(
+        _X4_APP, environment=_X4_ENVIRONMENT, identity=_X4_IDENTITY,
+        registry=_REGISTRY, live_image=str(_IMAGE), live_suffix="first",
+    )
+    fake.revisions[_X4_APP] *= 2
+    error = HttpResponseError("503 API unavailable")
+    fake.fail(f"container_apps_revisions.{where}", error)
+    with caplog.at_level(logging.ERROR, logger=azure_container.logger.name):
+        with pytest.raises(DeployManagerError) as raised:
+            await provider.list_revisions(profile)
+    assert str(raised.value).startswith(
+        f"list_revisions failed: could not list the revisions of {_X4_APP}: "
+    )
+    assert raised.value.__cause__.__cause__ is error
+    assert [r.getMessage() for r in _provider_errors(caplog)] == [str(raised.value)]
+
+
+@needs_azure_sdk
+async def test_x4_AzureContainerProvider_list_revisions_unreadable_answer_raises():
+    from azure.core.exceptions import DeserializationError
+
+    provider, fake, profile = _azure_on_fake()
+    fake.fail("container_apps_revisions.list_revisions", DeserializationError("bad json"))
+    with pytest.raises(DeployManagerError, match="^list_revisions failed: could not list"):
+        await provider.list_revisions(profile)
+
+
+@needs_azure_sdk
+async def test_x4_AzureContainerProvider_find_job_executions(caplog):
+    from azure.core.exceptions import HttpResponseError
+
+    provider, fake, _ = _azure_on_fake()
+    # Confirmed empty: the job exists and no listed execution is labelled.
+    assert await provider.find_job_executions(_X4_JOB, _X4_RELEASE) == ()
+    fake.add_execution(_X4_JOB, "kestrel-migrate-other", release_id="rel-20261217-09")
+    fake.add_execution(_X4_JOB, "kestrel-migrate-unlabelled", release_id=None)
+    assert await provider.find_job_executions(_X4_JOB, _X4_RELEASE) == ()
+
+    error = HttpResponseError("503 API unavailable")
+    fake.fail("jobs_executions.list", error)
+    with caplog.at_level(logging.ERROR, logger=azure_container.logger.name):
+        with pytest.raises(DeployManagerError) as raised:
+            await provider.find_job_executions(_X4_JOB, _X4_RELEASE)
+    assert str(raised.value).startswith(
+        f"find_job_executions failed: could not list the executions of job {_X4_JOB}: "
+    )
+    assert raised.value.__cause__.__cause__ is error
+    assert [r.getMessage() for r in _provider_errors(caplog)] == [str(raised.value)]
+
+    # A job Azure does not find is a failure, never an empty history.
+    with pytest.raises(DeployManagerError, match="^find_job_executions failed: could not list"):
+        await provider.find_job_executions("kestrel-absent", _X4_RELEASE)
+
+
+@needs_azure_sdk
+async def test_x4_AzureContainerProvider_job_outcome(caplog):
+    from azure.core.exceptions import HttpResponseError
+
+    from kestrel_sovereign.features.deploy.contract import JobExecutionId, JobOutcome
+
+    provider, fake, _ = _azure_on_fake()
+    fake.add_execution(_X4_JOB, "kestrel-migrate-00001", release_id=_X4_RELEASE)
+    execution = JobExecutionId(_X4_JOB, "kestrel-migrate-00001")
+    assert await provider.job_outcome(execution) is JobOutcome.SUCCEEDED
+
+    # Not found is UNKNOWN, which is not success; it never reads as done.
+    absent = JobExecutionId(_X4_JOB, "kestrel-migrate-00002")
+    outcome = await provider.job_outcome(absent)
+    assert outcome is JobOutcome.UNKNOWN and not outcome.succeeded and not outcome.is_terminal
+
+    error = HttpResponseError("503 API unavailable")
+    fake.fail("job_execution", error)
+    with caplog.at_level(logging.ERROR, logger=azure_container.logger.name):
+        with pytest.raises(DeployManagerError) as raised:
+            await provider.job_outcome(execution)
+    assert str(raised.value).startswith(
+        f"job_outcome failed: could not read job execution {execution}: "
+    )
+    assert raised.value.__cause__.__cause__ is error
+    assert [r.getMessage() for r in _provider_errors(caplog)] == [str(raised.value)]

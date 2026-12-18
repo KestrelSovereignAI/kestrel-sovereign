@@ -55,9 +55,14 @@ DEGRADABLE_LISTINGS: FrozenSet[ContractOperation] = frozenset(
 
 #: Reads a release strategy decides on (rv-4412-1 X4). Their failure always
 #: raises, so an empty result means confirmed empty: ``stop_the_world``
-#: treats an empty revision list as a first install.
+#: treats an empty revision list as a first install, and recovery reads an
+#: empty execution search as "no execution found", never as "not submitted".
 DECISION_READS: FrozenSet[ContractOperation] = frozenset(
-    {ContractOperation.LIST_REVISIONS, ContractOperation.JOB_OUTCOME}
+    {
+        ContractOperation.LIST_REVISIONS,
+        ContractOperation.JOB_OUTCOME,
+        ContractOperation.FIND_JOB_EXECUTIONS,
+    }
 )
 
 # How the failure of each original DeployProvider operation reads. These

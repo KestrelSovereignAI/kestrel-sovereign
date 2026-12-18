@@ -37,6 +37,10 @@ MANAGED_IDENTITY = (
     "/subscriptions/test-subscription/resourceGroups/test-resource-group/providers/"
     "Microsoft.ManagedIdentity/userAssignedIdentities/kestrel-runtime"
 )
+MANAGED_ENVIRONMENT = (
+    "/subscriptions/test-subscription/resourceGroups/test-resource-group/providers/"
+    "Microsoft.App/managedEnvironments/kestrel-env"
+)
 
 
 @pytest.fixture
@@ -47,6 +51,7 @@ def deployment_profile() -> DeploymentProfile:
         region="westus3",
         registry=REGISTRY,
         managed_identity=MANAGED_IDENTITY,
+        managed_environment=MANAGED_ENVIRONMENT,
     )
 
 
@@ -58,11 +63,9 @@ def provider_and_client() -> tuple[AzureContainerProvider, MagicMock]:
     )
     client = MagicMock()
     provider._client = client
-    # The identity exists: preflight reads it through this client.
+    # The identity exists: preflight reads it through this client; the
+    # environment exists: preflight reads it through ``client``.
     provider._get_identity_client = MagicMock()
-    provider._get_or_create_environment = MagicMock(
-        return_value="/subscriptions/test/environments/kestrel-env"
-    )
 
     result = MagicMock()
     result.configuration.ingress.fqdn = "kestrel-dev.example"

@@ -40,9 +40,10 @@ from kestrel_sovereign.features.deploy.providers import (
 
 DIGEST = "sha256:" + "0123456789abcdef" * 4
 KEY_VAULT_VERSION = "4387e9f3d6e14c459867679a90fd0f79"
-# What each backend declares after #4412 L2: the registry and secret store
-# it implements. Azure's Key Vault values are set provider-natively, so its
-# store resolves but does not sync.
+# What each backend declares after #4412 L3: the registry and secret store
+# it implements (L2) and, for Azure, the revision and job operations (L3).
+# Azure's Key Vault values are set provider-natively, so its store resolves
+# but does not sync.
 DECLARED = {
     CloudRunProvider: SERVICE_OPERATIONS
     | {
@@ -51,7 +52,20 @@ DECLARED = {
         ContractOperation.RESOLVE_SECRET,
     },
     AzureContainerProvider: SERVICE_OPERATIONS
-    | {ContractOperation.PUSH_IMAGE, ContractOperation.RESOLVE_SECRET},
+    | {
+        ContractOperation.PUSH_IMAGE,
+        ContractOperation.RESOLVE_SECRET,
+        ContractOperation.RUN_JOB,
+        ContractOperation.JOB_OUTCOME,
+        ContractOperation.FIND_JOB_EXECUTIONS,
+        ContractOperation.CREATE_REVISION,
+        ContractOperation.LIST_REVISIONS,
+        ContractOperation.REVISION_URL,
+        ContractOperation.PROMOTE,
+        ContractOperation.DEACTIVATE,
+        ContractOperation.ROLLBACK,
+        ContractOperation.QUIESCE,
+    },
 }
 STOP_THE_WORLD = frozenset(
     {
@@ -132,11 +146,8 @@ def test_a_declared_requirement_passes_silently():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("provider", "name"),
-    [(CloudRunProvider, "CloudRunProvider"), (AzureContainerProvider, "AzureContainerProvider")],
-)
-def test_a_missing_capability_is_refused_by_name(provider, name):
+def test_a_missing_capability_is_refused_by_name():
+    provider, name = CloudRunProvider, "CloudRunProvider"
     with pytest.raises(MissingCapabilityError) as refused:
         require_capabilities(provider, STOP_THE_WORLD, needed_by="stop_the_world")
 
@@ -159,6 +170,23 @@ def test_a_missing_capability_is_refused_by_name(provider, name):
         "revision_url, run_job"
     )
     assert isinstance(refused.value, DeployManagerError)
+
+
+def test_azure_declares_the_whole_stop_the_world_set():
+    assert require_capabilities(
+        AzureContainerProvider, STOP_THE_WORLD | {ContractOperation.ROLLBACK},
+        needed_by="stop_the_world",
+    ) is None
+
+
+def test_azure_still_refuses_secret_sync_by_name():
+    with pytest.raises(MissingCapabilityError) as refused:
+        require_capabilities(
+            AzureContainerProvider, {ContractOperation.SYNC_SECRETS}, needed_by="kestrel deploy"
+        )
+    assert str(refused.value) == (
+        "kestrel deploy refused: AzureContainerProvider does not declare sync_secrets"
+    )
 
 
 @pytest.mark.parametrize(
@@ -199,7 +227,7 @@ def test_the_check_runs_before_any_side_effect():
     backend = RecordingProvider(subscription_id="sub", resource_group="rg")
     calls.clear()
     with pytest.raises(MissingCapabilityError):
-        require_capabilities(backend, {ContractOperation.RUN_JOB}, needed_by="stop_the_world")
+        require_capabilities(backend, {ContractOperation.SYNC_SECRETS}, needed_by="kestrel deploy")
     assert calls == []
 
 
@@ -292,14 +320,16 @@ def test_a_metaclass_cannot_fake_the_class_dictionaries(metaclass):
 
 
 def test_adding_a_method_to_a_declared_backend_does_not_extend_its_declaration():
-    class AzureWithJobs(AzureContainerProvider):
-        async def run_job(self, *args: Any, **kwargs: Any) -> None:
+    class AzureWithSync(AzureContainerProvider):
+        async def sync_secrets(self, *args: Any, **kwargs: Any) -> None:
             return None
 
-    assert declared_capabilities(AzureWithJobs) == DECLARED[AzureContainerProvider]
+    assert declared_capabilities(AzureWithSync) == DECLARED[AzureContainerProvider]
     with pytest.raises(MissingCapabilityError) as refused:
-        require_capabilities(AzureWithJobs, {ContractOperation.RUN_JOB}, needed_by="stop_the_world")
-    assert refused.value.missing == (ContractOperation.RUN_JOB,)
+        require_capabilities(
+            AzureWithSync, {ContractOperation.SYNC_SECRETS}, needed_by="kestrel deploy"
+        )
+    assert refused.value.missing == (ContractOperation.SYNC_SECRETS,)
 
 
 def test_an_explicit_declaration_is_honoured():

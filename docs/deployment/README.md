@@ -112,9 +112,9 @@ still needs Secret Accessor on the same secrets.
 
 ### Azure Container Apps profiles
 
-An Azure profile names three resources that are provisioned outside
-Kestrel. Deploy never creates them, and refuses by name when one is unset
-or missing:
+An Azure profile names resources that are provisioned outside Kestrel.
+Deploy never creates them, and refuses by name when one is unset or
+missing:
 
 | Field | What it names |
 |---|---|
@@ -122,10 +122,8 @@ or missing:
 | `registry` | The Azure Container Registry login server (`<name>.azurecr.io`, public cloud). Images push and pull here. Any other host is refused, because the push and the read-back present an Entra ID token to it. |
 | `managed_identity` | The resource id of the user-assigned managed identity the app runs as. It pulls from the registry and reads the vault. |
 | `key_vault_url` | The Key Vault (`https://<vault>.vault.azure.net`) holding the profile's `[secrets]`. It is required when the profile names any. |
-
-Deploy still creates the Container Apps environment `kestrel-env` when it is
-missing. Removing that, so the environment becomes a checked precondition too,
-is #4412 L3.
+| `managed_environment` | The resource id of the Container Apps environment (`/subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.App/managedEnvironments/<name>`) the app and its jobs run in. It must be in the provider's subscription. Every deploy and release operation reads it first and refuses by name when it is missing or unreadable (#4412 L3, C2). |
+| `maintenance_image` | Only for a stop-the-world release: the digest-pinned image (`<registry>/<repo>@sha256:<digest>`) that quiesce routes traffic to. It should answer every request with 503. See "Azure release operations" below. |
 
 Build into the registry with `kestrel deploy build --tag <tag> --profile
 <azure-profile>`. The push authenticates with the Entra ID token of the
@@ -143,6 +141,145 @@ Secrets User on the vault. Kestrel does not yet check that the identity can
 read each reference before deploying. A missing grant surfaces when the
 revision starts. `kestrel deploy secrets sync` refuses an Azure profile:
 set vault values with Azure's own tools (`az keyvault secret set`).
+
+### Azure release operations
+
+`AzureContainerProvider` declares the operations a stop-the-world release
+uses (#4412 L3): `create_revision`, `list_revisions`, `revision_url`,
+`promote`, `deactivate`, `rollback`, `quiesce`, `run_job`, `job_outcome`
+and `find_job_executions`. Cloud Run declares none of them yet, so a
+release strategy that needs them refuses a Cloud Run profile by name
+before it changes anything. Each operation takes and returns exact
+identities: a `RevisionId`, a `JobExecutionId`, an `ImageDigestRef`.
+
+**What must exist first.** None of this is created or changed by Kestrel:
+
+- The environment named by `managed_environment`.
+- The container app, named by `service_name`, in that environment, with
+  ingress on and in **multiple-revision mode**. A release refuses an app
+  in single-revision mode and never switches it; switch it once with
+  `az containerapp revision set-mode --mode multiple`. The app runs as
+  `managed_identity` and pulls from `registry` as that identity. Some
+  revision must hold all of its traffic by explicit weight.
+- The migration job, a Container Apps job in the same environment. It is
+  manually triggered, runs one task (`parallelism` 1 and replica
+  completion count 1), never retries (`replicaRetryLimit` 0), and has one
+  container and no init container. It runs as `managed_identity` and pulls
+  from `registry` as that identity. Its `replicaTimeout` is set and no
+  longer than the release's job timeout. It references each pinned secret
+  version itself (see below).
+- `maintenance_image`, pushed to `registry`, for quiesce.
+
+`kestrel deploy <azure-profile>` replaces the whole app and would switch it
+to single-revision mode, so it refuses an app in multiple-revision mode.
+Once an app is released this way, release it only through the release
+operations.
+
+**Revisions.** `create_revision` creates `<app>--<suffix>` at 0% traffic.
+The update it sends writes the app's current traffic split back as
+explicit revision weights. It keeps the revision mode and the ingress, and
+the new revision is not in the split. It reads the revision back by its
+exact name, running the requested digest. A suffix that already names a
+revision is refused, so one suffix is one release; `hold-*` is reserved.
+Each pinned secret becomes an app secret named for its version
+(`<env-name>-<version>`, for example `database-url-4387e9f3...`). It
+references that Key Vault version as `managed_identity`, so an earlier
+revision keeps reading the version it was created with. When a revision
+adds secrets, an existing app secret that holds a value is refused: the
+update sends the app's whole secret list, and Azure never returns values. `revision_url` returns the revision's own FQDN,
+which answers at 0% traffic. `promote` sends 100% to one ready revision by
+explicit weight, never by `latestRevision`. `deactivate` refuses a revision
+that carries traffic. `rollback` sends 100% back to an exact earlier
+revision, reactivating it first if needed. It refuses one that no longer
+runs the recorded digest.
+
+Container Apps shows an update's requested configuration while the update
+runs (`provisioningState` `InProgress`), and still shows it after a failed
+update. So a configured split proves nothing on its own:
+
+- Nothing is written to an app whose last operation has not finished.
+  The release refuses by name and writes nothing, because a write sent
+  then would be refused or queued behind one whose outcome is unknown.
+- A write is done only when the app reads `Succeeded` and the split
+  reads back as requested twice: as configured, by explicit revision
+  weights, and as each revision's effective weight.
+
+A write whose outcome is unknown is read back and never re-issued. That
+covers a write that failed, lost its answer, or was still running after
+600 s. A write still running is named in the error as one that may yet
+apply.
+
+**Quiesce.** Container Apps sends 100% of an app's traffic to its active
+revisions while ingress is on, and will not deactivate a revision that
+carries traffic. So quiesce works in three steps:
+
+1. Ready a holding revision. This is
+   `<app>--hold-<first 12 hex of the digest>` of `maintenance_image`,
+   with 0 to 1 replicas. It is created at 0% if absent and reactivated if
+   inactive. Then quiesce waits until it reads ready: active, provisioned,
+   running and not unhealthy. One that never gets ready gets no traffic.
+2. Route all traffic to the holding revision.
+3. Deactivate every other active revision.
+4. Return once a listing reads back **drained**: every revision except the
+   holding one is inactive, reports zero replicas and carries no traffic,
+   and the holding revision is ready with 100%. A replica count Azure does
+   not report is not zero.
+
+Both waits share `drain_timeout`. A quiesce that fails after reading the
+split raises `QuiesceError`, which carries that split (`prior_traffic`) and
+the holding revision. Traffic may have moved before the failure. The record
+of a successful quiesce holds the same prior split, application revisions
+only. A `rollback` to a revision in it reverses the quiesce. The holding
+revision then stays active at 0% and scales to zero.
+
+Running quiesce again resumes where it stopped. A rerun finds the traffic
+already on the holding revision, so its record's `prior_traffic` is empty.
+The split to restore is in the first attempt's `QuiesceError`, or in the
+caller's own snapshot taken before quiescing.
+
+**First install.** Every container app has at least one revision, so
+`list_revisions` never reads empty on Azure. The infrastructure that
+creates the app can create it with only its holding revision. A listing
+with no application revision (every `Revision.holding` true) is then the
+first-install case.
+
+**Jobs.** `run_job` reads and checks the job, then records the submit
+intent (release id and job) through the caller's `SubmitIntentRecorder`.
+If recording raises, nothing is submitted. Then it starts the job once.
+The execution carries the release id as the environment variable
+`KESTREL_RELEASE_ID`. A start whose outcome is unknown is never retried:
+it raises `JobSubmitError` at `AT_OR_AFTER_SUBMIT`.
+`find_job_executions(job, release_id)` lists the job's executions and
+returns those carrying that release id. A listing it cannot read raises,
+so an empty result means that no listed execution carries the id. Azure
+keeps a bounded execution history, so an empty result never proves that
+nothing was submitted.
+
+The execution template replaces the job's container settings. The
+execution runs exactly the release image, the given command, the given
+environment, the pinned secrets and the release id.
+
+The job's secrets are **verified, never updated**. Every pinned version
+must already be a job secret referencing that exact Key Vault version as
+`managed_identity`. Updating the job would rewrite every secret it holds,
+and the read model carries no value to send back for a secret that holds
+one. After a rotation, reference the new version on the job
+(`az containerapp job secret set`) before releasing.
+
+`job_outcome` reads the execution by its exact id. Succeeded, Failed and
+Stopped (`CANCELLED`) are terminal, and Running and Processing are
+`RUNNING`. Anything else, including an execution Azure does not find, is
+`UNKNOWN`, which is not success. A read that fails raises.
+
+The job's `replicaTimeout` is the server-side limit: Container Apps stops
+the replica, and the execution reads Failed. The release's own wait on
+`job_outcome` is the caller's limit. `run_job` refuses a job whose
+`replicaTimeout` is unset or longer than the timeout it is given.
+
+**Grants not yet checked.** Kestrel does not check that `managed_identity`
+can read each Key Vault reference before it creates a revision or starts a
+job (#4506). A missing grant surfaces when the revision or the execution
+starts.
 
 The durable single-agent production profile explicitly selects
 `KESTREL_A2A_PEER_POLICY=isolated`: its signed native discovery card is published,
