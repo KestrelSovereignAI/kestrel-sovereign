@@ -196,9 +196,11 @@ class PreBuildHook:
 
     ``command`` is kept as declared; :meth:`argv` gives the argv that runs,
     with :data:`BUILD_CONTEXT_PLACEHOLDER` replaced. The hook may read the
-    build context it names that way. By convention it does not write there:
-    the build context is what ``docker build`` sends to the daemon, and the
-    only path from the hook into the build is its declared outputs.
+    build context it names that way. It must not write there: the build
+    context is what ``docker build`` sends to the daemon, and the only path
+    from the hook into the build is meant to be its declared outputs. That
+    is a convention; nothing checks the build context around a hook yet
+    (#4553).
     """
 
     name: str

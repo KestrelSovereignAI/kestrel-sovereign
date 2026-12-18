@@ -100,12 +100,20 @@ config loads. There is no escape for a literal brace.
 Naming the build context changes nothing else. The command still runs
 without a shell, with the machine's own environment, and its working
 directory is still a fresh empty scratch directory. Only its declared
-`outputs`, read from that scratch directory, reach the build. The hook
-may read the build context. By convention it never writes there, because
-the build context is what `docker build` sends to the daemon: a file
-written there skips the outputs check, and an output written there and
-not in the scratch directory is reported missing. Frinz builds its private
-catalog-contract wheel this way:
+`outputs`, read from that scratch directory, reach the build; an output
+written into the build context instead is reported missing. The hook may
+read the build context but must not write there. The build context is
+what `docker build` sends to the daemon, so a file written there would
+reach the build without passing the outputs check. This is a convention:
+nothing enforces it yet (#4553).
+
+This is the hook planned for Frinz's private catalog-contract wheel
+(#4412 item 4). It cannot run yet. Three pieces are missing: the
+`--repo-root` and `--output-dir` flags on Frinz's
+`scripts/private_catalog_contracts.py`, a Frinz Dockerfile that reads the
+wheel from `kestrel-prebuild`, and a way for `kestrel deploy build` to
+build the `frinz` image. Today it builds only `kestrel` and
+`kestrel-multi_agent`.
 
 ```toml
 [[build.pre_build]]

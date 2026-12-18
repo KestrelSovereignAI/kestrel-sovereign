@@ -19,9 +19,9 @@ health_check_path = "/health"
 # ``kestrel-prebuild`` named context. Dockerfile.multi_agent installs the
 # private kestrel-feature-github-app from the wheel this hook builds.
 # A command element may name the build context (the project root being
-# built) as ``{build_context}``; the hook may read it but should not write
-# there. Any other ``{`` or ``}`` in a command is refused. See
-# docs/deployment/README.md.
+# built) as ``{build_context}``; the hook may read it but must not write
+# there (a convention, not yet enforced: #4553). Any other ``{`` or ``}``
+# in a command is refused. See docs/deployment/README.md.
 [[build.pre_build]]
 name = "github-app-wheel"
 images = ["kestrel-multi_agent"]
