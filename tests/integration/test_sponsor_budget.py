@@ -388,9 +388,8 @@ async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger)
             await current_dispatch().tool(["Tasks", "list"])
         with pytest.raises(DispatchDenied):
             await current_dispatch().tool(["Other", "list"])
-        with pytest.raises(DispatchDenied):
-            with sponsored_dispatch(authority, policy):
-                pytest.fail("nested grants are forbidden")
+        with pytest.raises(DispatchDenied), sponsored_dispatch(authority, policy):
+            pytest.fail("nested grants are forbidden")
     assert current_dispatch() is None
     done.set()
     with pytest.raises(DispatchDenied):
@@ -404,7 +403,7 @@ async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger)
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("ledger", [1_000_000], indirect=True)
 async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
-    ledger, stream
+    ledger, stream, monkeypatch
 ):
     import json
     import secrets
@@ -459,7 +458,11 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
     grant = DispatchAuthority(
         pool, budget, window, b"operation", b"binding", window.ends_at, active
     )
-    async with openai.AsyncOpenAI(api_key=secrets.token_hex(24)) as owner:
+    assert grant.reference == replace(grant).reference
+    assert grant.reference != replace(grant, budget=SponsorBudget("other")).reference
+    async with openai.AsyncOpenAI(
+        api_key=secrets.token_hex(24), base_url="https://openrouter.ai/api/v1"
+    ) as owner:
         async with adapter._client_lifetime(owner) as original:
             assert original is owner
         with sponsored_dispatch(grant, policy):
@@ -492,6 +495,24 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
                 guard.options(
                     policy.model, {"extra_body": {"plugins": [{"id": "web"}]}}
                 )
+            for route in (
+                {"is_local": True},
+                {"base_url": "https://example.org/api/v1"},
+            ):
+                with pytest.raises(DispatchDenied):
+                    LLMService._resolve_concrete_model(
+                        None, policy.model, {"adapter": adapter, **route}
+                    )
+            async with openai.AsyncOpenAI(
+                api_key=owner.api_key, base_url="https://example.org/api/v1"
+            ) as gateway:
+                with pytest.raises(DispatchDenied):
+                    async with adapter._client_lifetime(gateway):
+                        pytest.fail("private endpoint replaced")
+                assert not gateway.is_closed()
+            monkeypatch.setenv(
+                "OPENAI_CUSTOM_HEADERS", f"Authorization: Bearer {owner.api_key}"
+            )
             async with adapter._client_lifetime(owner) as client:
                 assert (
                     client.api_key
@@ -499,9 +520,11 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
                     != owner.api_key
                 )
                 assert client.max_retries == 0 and not client._client.follow_redirects
+                wire_guard = client._client._transport.guard
+                assert wire_guard.dispatch is current_dispatch()
                 assert (
-                    client._client.event_hooks["request"][0].__self__.dispatch
-                    is current_dispatch()
+                    client.default_headers["Authorization"]
+                    == f"Bearer {client.api_key}"
                 )
                 opts = adapter._prepare_chat_completion_request(
                     {"max_completion_tokens": 900}, model=policy.model
@@ -516,15 +539,23 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
                 )
                 assert body["session_id"] == grant.reference
 
-                # Construct real HTTPX requests and run the actual pre-send hook offline.
-                async def check(**replace):
-                    req = client._client.build_request(
-                        "POST",
-                        str(client.base_url) + "chat/completions",
-                        json={**body, **replace},
+                # Exercise the transport's guard offline without sending requests.
+                async def check(*, headers=None, **replace):
+                    from openai._models import FinalRequestOptions
+
+                    req = client._build_request(
+                        FinalRequestOptions.construct(
+                            method="post",
+                            url="/chat/completions",
+                            json_data={**body, **replace},
+                            headers=headers or {},
+                        )
                     )
                     assert json.loads(req.content)["stream"] is stream
-                    await client._client.event_hooks["request"][0](req)
+                    await wire_guard.authorize(req)
+
+                with pytest.raises(DispatchDenied, match="authorization"):
+                    await check(headers={"Authorization": f"Bearer {owner.api_key}"})
 
                 for invalid in (
                     {"provider": {}},
@@ -555,6 +586,12 @@ async def test_shared_provider_limit_cannot_reset_at_restart_or_change_of_turn(l
             assert await budget.claim(
                 conn, window, key, key, Expense.MODEL, 90, expires_at=window.ends_at
             )
+    async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read"):
+        with pytest.raises(BudgetConflict, match="READ COMMITTED"):
+            await budget.authorize_dispatch(
+                conn, window, b"first", b"first", 70, expires_at=window.ends_at
+            )
+    async with pool.acquire() as conn, conn.transaction():
         assert await budget.authorize_dispatch(
             conn, window, b"first", b"first", 70, expires_at=window.ends_at
         )

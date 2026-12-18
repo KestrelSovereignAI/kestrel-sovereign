@@ -13,13 +13,30 @@ from kestrel_sovereign.services.sponsor_dispatch import (
 )
 
 
+class _SponsoredHTTPTransport(httpx.AsyncHTTPTransport):
+    """Run after all HTTP observers and native admission validators."""
+
+    def __init__(self, guard: "SponsorTransport"):
+        super().__init__(trust_env=False, retries=0)
+        self.guard = guard
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        from kestrel_sovereign.execution_custody import require_execution_work
+
+        require_execution_work()
+        await self.guard.authorize(request)
+        require_execution_work()
+        return await super().handle_async_request(request)
+
+
 class SponsorTransport:
-    """Bind an immutable policy to a single client. Every retry passes the hook."""
+    """Bind an immutable policy to a single client. Every attempt passes the transport."""
 
     def __init__(self, dispatch: SponsoredDispatch):
         self.dispatch = dispatch
 
-    def client(self, base_url: str) -> openai.AsyncOpenAI:
+    @staticmethod
+    def require_endpoint(base_url: str | httpx.URL) -> None:
         endpoint = httpx.URL(base_url)
         if (
             (
@@ -33,14 +50,19 @@ class SponsorTransport:
             or endpoint.fragment
         ):
             raise DispatchDenied("Unexpected sponsor endpoint")
+
+    def client(self, base_url: str | httpx.URL) -> openai.AsyncOpenAI:
+        self.require_endpoint(base_url)
+        key = self.dispatch.policy.credential.get_secret_value()
         return openai.AsyncOpenAI(
-            api_key=self.dispatch.policy.credential.get_secret_value(),
+            api_key=key,
+            default_headers={"Authorization": f"Bearer {key}"},
             base_url=base_url,
             max_retries=0,
             http_client=httpx.AsyncClient(
                 follow_redirects=False,
                 trust_env=False,
-                event_hooks={"request": [self.authorize]},
+                transport=_SponsoredHTTPTransport(self),
             ),
         )
 
@@ -89,6 +111,14 @@ class SponsorTransport:
             "https://openrouter.ai/api/v1/chat/completions"
         ):
             raise DispatchDenied("Unpriced sponsor endpoint")
+        key = self.dispatch.policy.credential.get_secret_value()
+        if (
+            request.headers.get_list("authorization") != [f"Bearer {key}"]
+            or request.headers.get_list("host") != ["openrouter.ai"]
+            or "x-api-key" in request.headers
+            or "proxy-authorization" in request.headers
+        ):
+            raise DispatchDenied("Unexpected sponsor authorization")
         body = json.loads(request.content, parse_float=Decimal)
         policy = self.dispatch.policy
         tariff = policy.tariff

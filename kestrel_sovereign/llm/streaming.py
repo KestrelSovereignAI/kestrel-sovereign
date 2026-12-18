@@ -1223,7 +1223,7 @@ class StreamingMixin:
 
         from ..services.sponsor_dispatch import require_sponsor_adapter
 
-        require_sponsor_adapter(adapter, model)
+        require_sponsor_adapter(adapter, model, route=route, force_local_only=force_local_only)
         self._guard_stream_dispatch(
             provider_name, model, path=path, force_local_only=force_local_only
         )

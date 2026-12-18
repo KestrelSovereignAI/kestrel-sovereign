@@ -1,6 +1,6 @@
 """One live dispatch scope for a claimed sponsor operation, inherited by child tasks."""
 
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -82,7 +82,8 @@ class DispatchAuthority:
     @property
     def reference(self) -> str:
         """Opaque, stable statement key. No participant or conversation identifiers."""
-        return sha256(b"sponsor-model-v1:" + self.operation).hexdigest()
+        campaign = sha256(self.budget.campaign.encode()).digest()
+        return sha256(b"sponsor-model-v2:" + campaign + self.operation).hexdigest()
 
 
 class SponsoredDispatch:
@@ -130,13 +131,24 @@ def current_dispatch() -> SponsoredDispatch | None:
     return _active.get()
 
 
-def require_sponsor_adapter(adapter: object, model: str | None = None) -> None:
+def require_sponsor_adapter(
+    adapter: object,
+    model: str | None = None,
+    *,
+    route: Mapping[str, object] | None = None,
+    force_local_only: bool | None = None,
+) -> None:
     """All adapter leaves, including explicit-model and streaming attempts."""
     dispatch = current_dispatch()
     if dispatch is None:
         return
     from ..llm.openrouter_adapter import OpenRouterAdapter
+    from ..llm.sponsor_transport import SponsorTransport
 
+    if force_local_only or (route and (route.get("is_local") or route.get("local"))):
+        raise DispatchDenied("A local route cannot dispatch to OpenRouter")
+    if route and (base_url := route.get("base_url")):
+        SponsorTransport.require_endpoint(str(base_url))
     if dispatch.closed or type(adapter) is not OpenRouterAdapter:
         raise DispatchDenied("Provider has no sponsor dispatch policy")
     if model is not None and model != dispatch.policy.model:

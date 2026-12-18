@@ -5034,7 +5034,9 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         try:
             from ..services.sponsor_dispatch import require_sponsor_adapter
 
-            require_sponsor_adapter(route.get("adapter") if route else None, model)
+            require_sponsor_adapter(
+                route.get("adapter") if route else None, model, route=route, force_local_only=force_local_only
+            )
             await require_native_execution_admission(self)
             self._guard_dispatch(
                 provider_name, model, path=path, force_local_only=force_local_only
@@ -5531,7 +5533,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         """
         from ..services.sponsor_dispatch import require_sponsor_adapter
 
-        require_sponsor_adapter(provider.get("adapter"))
+        require_sponsor_adapter(provider.get("adapter"), route=provider)
         if target_model and target_model != "auto":
             return target_model
         route_model = provider.get("model")

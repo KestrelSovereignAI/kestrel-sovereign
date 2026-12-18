@@ -77,7 +77,11 @@ For hosted sponsor chat, activate a nonrenewing provider limit within the
 fixed hold. This is the pooled ceiling for all external providers, including
 priced tool effects. Charge those to the same claim and reconcile their
 combined total. Do not use a model-only key limit as the pooled amount.
-Pass the same `SponsorPolicy` on every `PrivateInbox` replica.
+Pass the same `SponsorPolicy` on every `PrivateInbox` replica. Sponsor
+dispatch requires PostgreSQL READ COMMITTED so each attempt sees all prior
+debits after locking the campaign. The HTTP transport checks the selected
+public destination, credential and prices after native admission. Local
+routes and private gateways cannot be redirected to the public provider.
 Core derives a dispatch grant from the claimed binding and revalidates the
 original message before every model or tool attempt. An enrollment-only
 replica can use `receipts_only=True` to keep the existing limit. For an

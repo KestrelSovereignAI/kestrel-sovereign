@@ -235,7 +235,8 @@ class OpenRouterAdapter(OpenAIAdapter):
         dispatch = current_dispatch()
         if dispatch is not None:
             # A borrowed route client can carry the owner's BYOK credential.
-            client = SponsorTransport(dispatch).client(self.base_url)
+            endpoint = str(client.base_url) if client is not None else self.base_url
+            client = SponsorTransport(dispatch).client(endpoint)
         elif client is not None:
             yield client
             return

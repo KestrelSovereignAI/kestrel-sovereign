@@ -294,6 +294,10 @@ class SponsorBudget:
         Resolve the active binding and commit in this transaction before sending.
         """
         amount = validate_micros(required)
+        # The aggregate below needs a fresh snapshot *after* the campaign
+        # lock. A repeatable snapshot can miss another participant's debit.
+        if await conn.fetchval("SHOW transaction_isolation") != "read committed":
+            raise BudgetConflict("Sponsor dispatch requires READ COMMITTED")
         await self.lock(conn)
         view = await self.snapshot(conn)
         if view.window != window or view.paused:
