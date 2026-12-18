@@ -51,6 +51,20 @@ Subcommands
     ``scripts/cloudrun/build.sh`` (multi-arch buildx) and
     ``scripts/cloudrun/build_multi_agent.sh`` (single-arch fallback).
 
+``kestrel deploy release <profile> --tag TAG``
+    Release a profile that sets ``strategy = "stop_the_world"`` (#4412 L5):
+    under the profile's deploy lock, quiesce the app, run its migration job
+    once, and promote a new revision that passed a strict health gate.
+    Prints the release id, image digest, the phase it ended at and its
+    outcome; exits 0 only when the release succeeded.
+
+``kestrel deploy lock status <profile>``
+    Print the profile's deploy lock record and its latest release record.
+
+``kestrel deploy lock clear-hold <profile> --token N --note TEXT``
+    Clear a ``failed_hold`` at token ``N`` after an operator has looked,
+    acknowledging the release that left it.
+
 Each subcommand returns process exit code 0 if the operation reports
 ``success=True``, 1 otherwise. For ``kestrel deploy <profile>`` that
 means the new revision passed the post-deploy readiness gate; a revision
@@ -63,9 +77,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import json
 import logging
 import os
+import socket
 import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -108,7 +124,7 @@ def add_deploy_subcommands(subparsers: "argparse._SubParsersAction") -> None:
         default=None,
         help=(
             "Profile name (deploys it) OR one of: status, teardown, logs, "
-            "list, health, secrets, build"
+            "list, health, secrets, build, release, lock"
         ),
     )
     deploy_p.add_argument(
@@ -118,10 +134,17 @@ def add_deploy_subcommands(subparsers: "argparse._SubParsersAction") -> None:
         help=(
             "Profile name when ``target`` is a subcommand "
             "(e.g. ``kestrel deploy teardown dev``); subverb when "
-            "``target`` is ``secrets`` (currently only ``sync``). "
+            "``target`` is ``secrets`` (currently only ``sync``) or "
+            "``lock`` (``status`` or ``clear-hold``). "
             "Ignored when ``target`` is itself a profile name or "
             "``build``."
         ),
+    )
+    deploy_p.add_argument(
+        "lock_profile",
+        nargs="?",
+        default=None,
+        help="Profile name for ``kestrel deploy lock <status|clear-hold> <profile>``.",
     )
     deploy_p.add_argument(
         "--tag",
@@ -185,6 +208,28 @@ def add_deploy_subcommands(subparsers: "argparse._SubParsersAction") -> None:
         ),
     )
 
+    # ---- ``kestrel deploy lock clear-hold`` flags ------------------------
+    deploy_p.add_argument(
+        "--token",
+        dest="lock_token",
+        type=int,
+        default=None,
+        help=(
+            "[lock clear-hold] The fencing token of the failed_hold to clear, as "
+            "`kestrel deploy lock status <profile>` reports it."
+        ),
+    )
+    deploy_p.add_argument(
+        "--note",
+        dest="lock_note",
+        type=str,
+        default=None,
+        help=(
+            "[lock clear-hold] What the operator checked (and restored, if "
+            "anything); recorded on the lock and the release it acknowledges."
+        ),
+    )
+
     # ---- ``kestrel deploy build`` flags ---------------------------------
     # These flags share the same parser (rather than nested subparsers)
     # for the same ergonomic reason as the secrets flags above. They
@@ -239,7 +284,11 @@ def add_deploy_subcommands(subparsers: "argparse._SubParsersAction") -> None:
 
 # Subcommand keywords. Anything else in the ``target`` slot is treated as
 # a profile name and triggers a deploy.
-_SUBCOMMANDS = {"status", "teardown", "logs", "list", "health", "secrets", "build"}
+_SUBCOMMANDS = {
+    "status", "teardown", "logs", "list", "health", "secrets", "build", "release", "lock",
+}
+#: ``kestrel deploy lock <verb>`` verbs.
+_LOCK_VERBS = ("status", "clear-hold")
 
 
 def _print_kv(result: Dict[str, Any], skip: Optional[set] = None) -> None:
@@ -1147,6 +1196,120 @@ def _render_build_result(result) -> str:
 
 
 # ---------------------------------------------------------------------------
+# stop_the_world releases and their lock (#4412 L5)
+# ---------------------------------------------------------------------------
+
+def _operator_identity() -> Optional[str]:
+    """``user@host`` for the lock record, or None (printed) if it cannot be read."""
+    try:
+        user = getpass.getuser()
+    except (OSError, KeyError) as e:
+        print(f"error: cannot tell which operator is running this: {e}", file=sys.stderr)
+        return None
+    return f"{user}@{socket.gethostname()}"
+
+
+def _cmd_deploy_release(args) -> int:
+    """``kestrel deploy release <profile> --tag TAG``."""
+    profile_name = _resolve_profile_name(args, subcommand="release")
+    if profile_name is None:
+        return 1
+    if not args.tag:
+        print(
+            f"error: `kestrel deploy release {profile_name}` requires --tag: the concrete "
+            "tag the image was built with (e.g. --tag v1.2.3)",
+            file=sys.stderr,
+        )
+        return 1
+    holder = _operator_identity()
+    if holder is None:
+        return 1
+    manager = _build_manager()
+    if manager is None:
+        return 1
+    result = asyncio.run(manager.release_profile(profile_name, args.tag, holder=holder))
+    if args.json:
+        print(json.dumps(result.to_dict(), indent=2, default=str))
+    else:
+        _print_release_outcome(result.to_dict())
+    return 0 if result.succeeded else 1
+
+
+def _print_release_outcome(result: Dict[str, Any]) -> None:
+    """The release id, digest, phase and outcome first; then everything else."""
+    out = sys.stdout if result["success"] else sys.stderr
+    verdict = "succeeded" if result["success"] else "did NOT succeed"
+    print(
+        f"release {result['release_id']} of {result['profile']} {verdict}: "
+        f"outcome {result['outcome']} at phase {result['phase']}",
+        file=out,
+    )
+    print(f"  image: {result['image']}", file=out)
+    failure = result.get("failure")
+    if failure:
+        print(f"  error at {failure['phase']}: {failure['error']}", file=out)
+    for key in ("lock_error", "record_error"):
+        if result.get(key):
+            print(f"  {key}: {result[key]}", file=out)
+    if result["outcome"] == "failed_hold":
+        print(
+            "  the deploy lock is in failed_hold: no release can run until an operator "
+            "checks the database against the restore point and runs "
+            f"`kestrel deploy lock clear-hold {result['profile']} --token "
+            f"{result.get('lock_token')} --note ...`",
+            file=out,
+        )
+    _print_kv(result)
+
+
+def _cmd_deploy_lock(args) -> int:
+    """``kestrel deploy lock status|clear-hold <profile>``."""
+    verb = args.profile
+    if verb not in _LOCK_VERBS:
+        print(
+            "error: `kestrel deploy lock` takes one of: "
+            f"{', '.join(_LOCK_VERBS)} (e.g. `kestrel deploy lock status prod`)",
+            file=sys.stderr,
+        )
+        return 1
+    profile_name = args.lock_profile
+    if not profile_name:
+        print(f"error: `kestrel deploy lock {verb}` requires a profile name", file=sys.stderr)
+        return 1
+    if verb == "status":
+        manager = _build_manager()
+        if manager is None:
+            return 1
+        result = asyncio.run(manager.deploy_lock_status(profile_name))
+    else:
+        if args.lock_token is None or not args.lock_note:
+            print(
+                f"error: `kestrel deploy lock clear-hold {profile_name}` requires --token "
+                "(from `kestrel deploy lock status`) and --note (what was checked)",
+                file=sys.stderr,
+            )
+            return 1
+        operator = _operator_identity()
+        if operator is None:
+            return 1
+        manager = _build_manager()
+        if manager is None:
+            return 1
+        result = asyncio.run(
+            manager.clear_deploy_hold(
+                profile_name, token=args.lock_token, operator=operator, note=args.lock_note
+            )
+        )
+    if args.json:
+        print(json.dumps(result, indent=2, default=str))
+    elif result.get("success"):
+        _print_kv(result)
+    else:
+        print(f"error: {result.get('error')}", file=sys.stderr)
+    return 0 if result.get("success") else 1
+
+
+# ---------------------------------------------------------------------------
 # Top-level dispatcher
 # ---------------------------------------------------------------------------
 
@@ -1170,7 +1333,10 @@ def cmd_deploy(args) -> int:
             "       kestrel deploy health <profile>\n"
             "       kestrel deploy secrets sync [--profile NAME] [--env-file PATH] [--dry-run]\n"
             "       kestrel deploy build --tag TAG [--profile NAME | --target NAME] "
-            "[--no-push] [--no-multi-arch] [--platforms LIST]",
+            "[--no-push] [--no-multi-arch] [--platforms LIST]\n"
+            "       kestrel deploy release <profile> --tag TAG\n"
+            "       kestrel deploy lock status <profile>\n"
+            "       kestrel deploy lock clear-hold <profile> --token N --note TEXT",
             file=sys.stderr,
         )
         return 1
@@ -1189,6 +1355,10 @@ def cmd_deploy(args) -> int:
         return _cmd_deploy_secrets(args)
     if target == "build":
         return _cmd_deploy_build(args)
+    if target == "release":
+        return _cmd_deploy_release(args)
+    if target == "lock":
+        return _cmd_deploy_lock(args)
 
     # Anything else: treat as a profile name to deploy.
     return _cmd_deploy_profile(args, target)

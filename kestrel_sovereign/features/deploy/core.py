@@ -14,12 +14,13 @@ delegate to the same code path.
 """
 
 import asyncio
+import dataclasses
 import logging
 import os
 import re
 from datetime import datetime, timezone
 from time import monotonic
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from kestrel_sovereign.config import load_config
 
@@ -40,8 +41,22 @@ from .models import (
     ReadinessCheck,
     ReadinessStatus,
 )
+from .lock import (
+    DEFAULT_LOCK_TIMING,
+    DeployLock,
+    DeployLockError,
+    DeployLockTarget,
+    LockState,
+    LockTiming,
+    check_clear_inputs,
+    check_holder,
+    clear_failed_hold,
+    read_deploy_lock,
+)
+from .lock_store import DeployLockLocation, open_deploy_lock_target
 from .providers.azure_container import AzureContainerProvider
 from .providers._health import (
+    Probe,
     build_health_url,
     classify_health_failure,
     probe_http_health,
@@ -49,7 +64,16 @@ from .providers._health import (
 from .providers.base import DeployProvider
 from .providers.cloudrun import CloudRunProvider
 from .persistence import validate_cloudrun_persistence
+from .release_config import ReleaseSettings, refuse_release_strategy_deploy
+from .release_ledger import ReleaseLedger, ReleasePhase, describe_record, operator_clear_value
 from .secrets import secret_ref_text
+from .stop_the_world import (
+    ReleaseResult,
+    StopTheWorldRelease,
+    new_release_id,
+    require_stop_the_world,
+    utc_now,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +194,8 @@ class DeployManagerCore:
                     maintenance_image=data.get("maintenance_image"),
                     deploy_lock=data.get("deploy_lock", {}),
                     probes=data.get("probes", {}),
+                    strategy=data.get("strategy"),
+                    release=data.get("release", {}),
                 )
 
                 logger.debug(f"Loaded profile '{key}': {provider.value} -> {data['service_name']}")
@@ -551,8 +577,8 @@ class DeployManagerCore:
         The release that calls ``create_revision`` must pass the result as
         ``secret_file_refs`` and record it beside the ``[secrets]`` refs,
         so the versions it records are the versions it mounts. The backend
-        resolves nothing itself (#4412 L3b). Nothing calls this yet: the
-        release strategies that do are later #4412 layers.
+        resolves nothing itself (#4412 L3b). :meth:`release_profile` calls
+        it before the release lock (#4412 L5).
         """
         return self._pin_profile_secrets(
             provider, profile_name, profile, "secret_files", profile.secret_files
@@ -614,6 +640,7 @@ class DeployManagerCore:
         control_plane = ControlPlaneStatus.NOT_STARTED
         try:
             profile = self.get_profile(profile_name)
+            refuse_release_strategy_deploy(profile_name, profile)
 
             # Validate that every ``${VAR}`` placeholder in the profile's
             # env_vars / secrets actually resolved against runtime env.
@@ -923,3 +950,189 @@ class DeployManagerCore:
 
         except DeployManagerError as e:
             return {"success": False, "error": str(e)}
+
+    # ------------------------------------------------------------------
+    # stop_the_world releases (#4412 L5): `kestrel deploy release` and
+    # `kestrel deploy lock status|clear-hold`. The lock and the release
+    # records live in the store the profile's ``deploy_lock`` names.
+    # ------------------------------------------------------------------
+
+    async def _open_release_target(
+        self, location: DeployLockLocation, timing: LockTiming
+    ) -> DeployLockTarget:
+        """The store holding the profile's deploy lock and release records."""
+        return await open_deploy_lock_target(location, timing=timing)
+
+    async def release_profile(
+        self,
+        profile_name: str,
+        tag: str,
+        *,
+        holder: str,
+        timing: LockTiming = DEFAULT_LOCK_TIMING,
+        probe: Probe = probe_http_health,
+        clock: Callable[[], datetime] = utc_now,
+    ) -> ReleaseResult:
+        """Release ``tag`` to ``profile_name`` by its ``stop_the_world`` strategy.
+
+        What the release needs before its lock is checked here, in order,
+        and each refusal is a result naming its phase, never an exception:
+        the profile's release settings and lock location (``config``); the
+        backend's declared capabilities, before any provider call
+        (``capability_check``); the digest the registry reports for ``tag``
+        and each ``[secrets]`` and ``[secret_files]`` entry pinned to one
+        version (``resolve``);
+        the lock's store (``lock``). The rest is
+        :class:`~.stop_the_world.StopTheWorldRelease`. ``holder`` names the
+        operator and host in the lock record.
+        """
+        release_id = new_release_id(clock())
+        phase = ReleasePhase.CONFIG
+        try:
+            holder = check_holder(holder)
+        except (TypeError, ValueError) as error:
+            return ReleaseResult.refused(release_id, profile_name, phase, f"lock {error}")
+        try:
+            profile = self.get_profile(profile_name)
+            settings = ReleaseSettings.from_profile(profile_name, profile)
+            location = DeployLockLocation.from_profile(profile_name, profile)
+            self._validate_no_unresolved_placeholders(profile_name, profile)
+            tag = require_release_tag(tag)
+
+            phase = ReleasePhase.CAPABILITY_CHECK
+            provider = self.get_provider(profile_name)
+            require_stop_the_world(provider, profile_name, profile)
+
+            phase = ReleasePhase.RESOLVE
+            image: ImageDigestRef = await asyncio.to_thread(
+                provider.image_digest, profile, self.image_name_for(profile_name), tag
+            )
+            # Both maps are pinned before the lock. The new revision gets
+            # both; the migrate job gets only the env-var secrets, since it
+            # mounts no files.
+            secret_refs = await asyncio.to_thread(
+                self._resolve_secret_refs, provider, profile_name, profile
+            )
+            secret_file_refs = await asyncio.to_thread(
+                self._resolve_secret_file_refs, provider, profile_name, profile
+            )
+
+            phase = ReleasePhase.LOCK
+            target = await self._open_release_target(location, timing)
+            release = StopTheWorldRelease(
+                backend=provider,
+                profile_name=profile_name,
+                profile=profile,
+                settings=settings,
+                image=image,
+                secret_refs=secret_refs,
+                secret_file_refs=secret_file_refs,
+                lock=DeployLock(target, holder=holder, timing=timing),
+                ledger=ReleaseLedger(target, timing=timing),
+                release_id=release_id,
+                probe=probe,
+                clock=clock,
+            )
+        except DeployManagerError as error:
+            logger.error("Release of %s refused at %s: %s", profile_name, phase.value, error)
+            return ReleaseResult.refused(release_id, profile_name, phase, str(error))
+        logger.info("Release %s of %s: %s", release_id, profile_name, image)
+        return await release.run()
+
+    async def _open_profile_lock(
+        self, profile_name: str, timing: LockTiming
+    ) -> DeployLockTarget:
+        profile = self.get_profile(profile_name)
+        location = DeployLockLocation.from_profile(profile_name, profile)
+        return await self._open_release_target(location, timing)
+
+    async def deploy_lock_status(
+        self, profile_name: str, *, timing: LockTiming = DEFAULT_LOCK_TIMING
+    ) -> Dict[str, Any]:
+        """The profile's deploy lock record and its latest release record, as stored.
+
+        ``success`` says the reads completed, not that the lock is free.
+        ``requires_operator`` is true when the latest release recorded a
+        submit intent and neither succeeded nor was cleared: the next
+        release would refuse.
+        """
+        try:
+            target = await self._open_profile_lock(profile_name, timing)
+            record = await read_deploy_lock(target, timing=timing)
+            ledger = ReleaseLedger(target, timing=timing)
+            last, entry = await ledger.latest()
+        except DeployManagerError as error:
+            return {"success": False, "action": "lock_status", "error": str(error)}
+        return {
+            "success": True,
+            "action": "lock_status",
+            "profile": profile_name,
+            "where": target.where,
+            "lock": None if record is None else record.to_dict(),
+            "latest_release": None if entry is None else entry.record.to_dict(),
+            "latest_release_where": None if last is None else ledger.where(last.release_id),
+            "requires_operator": entry is not None and entry.record.requires_operator,
+        }
+
+    async def clear_deploy_hold(
+        self,
+        profile_name: str,
+        *,
+        token: int,
+        operator: str,
+        note: str,
+        timing: LockTiming = DEFAULT_LOCK_TIMING,
+        clock: Callable[[], datetime] = utc_now,
+    ) -> Dict[str, Any]:
+        """Clear the profile's ``failed_hold`` at ``token``, after an operator has looked.
+
+        If the latest release recorded a submit intent with no confirmed
+        outcome, the clear is written into that release's record first, so
+        the next release's recovery check lets it through; then the lock is
+        released (:func:`~.lock.clear_failed_hold`). Run again after a clear
+        that could not be confirmed: a record already cleared is left as it is.
+        """
+        try:
+            operator, note = check_clear_inputs(operator=operator, note=note, token=token)
+        except (TypeError, ValueError) as error:
+            return {"success": False, "action": "clear_hold", "error": str(error)}
+        try:
+            target = await self._open_profile_lock(profile_name, timing)
+            record = await read_deploy_lock(target, timing=timing)
+            if record is None or record.state is not LockState.FAILED_HOLD or record.token != token:
+                state = "absent" if record is None else (
+                    f"{record.state.value} at token {record.token}"
+                )
+                raise DeployLockError(
+                    f"the deploy lock at {target.where} is not in failed_hold at token {token}: "
+                    f"{state}; read it with `kestrel deploy lock status {profile_name}`"
+                )
+            ledger = ReleaseLedger(target, timing=timing)
+            _last, entry = await ledger.latest()
+            acknowledged: Optional[str] = None
+            if entry is not None and entry.record.requires_operator:
+                acknowledged = describe_record(entry.record)
+                now = clock()
+                await ledger.update(
+                    entry,
+                    dataclasses.replace(
+                        entry.record,
+                        updated_at=now,
+                        operator_clear=operator_clear_value(
+                            operator=operator, note=note, token=token, at=now
+                        ),
+                    ),
+                )
+            cleared = await clear_failed_hold(
+                target, token=token, operator=operator, note=note, timing=timing, wall_clock=clock
+            )
+        except DeployManagerError as error:
+            return {"success": False, "action": "clear_hold", "error": str(error)}
+        return {
+            "success": True,
+            "action": "clear_hold",
+            "profile": profile_name,
+            "where": target.where,
+            "lock": cleared.to_dict(),
+            "acknowledged_release": acknowledged,
+        }

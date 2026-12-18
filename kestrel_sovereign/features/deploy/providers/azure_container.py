@@ -75,6 +75,7 @@ from ..contract import (
     SubmitIntent,
     SubmitIntentRecorder,
     VersionedSecretRef,
+    drain_shortfalls,
     require_image_digest,
     require_revision_suffix,
     require_secret_refs,
@@ -564,6 +565,7 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             ContractOperation.PUSH_IMAGE,
             ContractOperation.RESOLVE_SECRET,
             ContractOperation.RUN_JOB,
+            ContractOperation.CHECK_JOB,
             ContractOperation.JOB_OUTCOME,
             ContractOperation.FIND_JOB_EXECUTIONS,
             ContractOperation.CREATE_REVISION,
@@ -1974,12 +1976,12 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             quiesced = await asyncio.to_thread(self._hold_and_deactivate, service, holding)
             await self._poll(
                 lambda: self._revisions(service),
-                lambda revisions: not self._undrained(holding, revisions),
+                lambda revisions: not drain_shortfalls(holding, revisions),
                 timeout=remaining(),
                 interval=poll_interval,
                 unconfirmed=lambda revisions: (
                     f"container app {service} did not read back drained within "
-                    f"{drain_timeout}: {'; '.join(self._undrained(holding, revisions))}"
+                    f"{drain_timeout}: {'; '.join(drain_shortfalls(holding, revisions))}"
                 ),
             )
         except DeployManagerError as e:
@@ -1988,27 +1990,6 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
                 raise failure from e
             raise QuiesceError(str(failure), holding=holding, prior_traffic=prior) from e
         return QuiesceRecord(holding=holding, quiesced=quiesced, prior_traffic=prior)
-
-    @staticmethod
-    def _undrained(holding: RevisionId, revisions: Sequence[Revision]) -> List[str]:
-        """Why the app is not drained yet; empty when it is."""
-        reasons = []
-        for revision in revisions:
-            if revision.id == holding:
-                if revision.traffic != 100 or not revision.ready:
-                    reasons.append(
-                        f"{revision.id} carries {revision.traffic}% (not 100%) "
-                        f"ready={revision.ready}"
-                    )
-                continue
-            if revision.active or revision.replicas != 0 or revision.traffic:
-                reasons.append(
-                    f"{revision.id} active={revision.active} replicas={revision.replicas} "
-                    f"traffic={revision.traffic}%"
-                )
-        if not any(revision.id == holding for revision in revisions):
-            reasons.append(f"{holding} is not listed")
-        return reasons
 
     def _quiesce_plan(
         self, profile: DeploymentProfile
@@ -2116,6 +2097,39 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             ) from e
         await intents.record_submit_intent(intent)
         return await asyncio.to_thread(self._submit_job_execution, intent, execution)
+
+    async def check_job(
+        self,
+        image: ImageDigestRef,
+        job: str,
+        command: Sequence[str],
+        env: Mapping[str, str],
+        secret_refs: Mapping[str, VersionedSecretRef],
+        timeout: timedelta,
+        *,
+        profile: DeploymentProfile,
+        release_id: str,
+    ) -> None:
+        """Make every check :meth:`run_job` makes before its intent, and nothing else.
+
+        The same read of the job and the same refusals, with no intent
+        recorded and nothing submitted (#4412 L5). A release calls this
+        before it quiesces the app, so a job that would refuse at submit
+        time refuses while the app still serves. ``run_job`` checks again:
+        the job can change in between.
+
+        Raises:
+            DeployManagerError: the job, the image, the secrets or the
+                timeout would be refused by ``run_job``.
+        """
+        try:
+            SubmitIntent(release_id, job)
+            await asyncio.to_thread(
+                self._plan_job_execution,
+                profile, image, job, command, env, secret_refs, timeout, release_id,
+            )
+        except (DeployManagerError, TypeError) as e:
+            raise operation_error(ContractOperation.CHECK_JOB, e, logger) from e
 
     def _plan_job_execution(
         self,

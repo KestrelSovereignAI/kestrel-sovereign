@@ -11,9 +11,11 @@ touches a cloud, a registry or a secret store.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from kestrel_sovereign.features.deploy.contract import (
     ContractOperation,
@@ -22,6 +24,7 @@ from kestrel_sovereign.features.deploy.contract import (
     JobOutcome,
     JobSubmissionPhase,
     JobSubmitError,
+    QuiesceError,
     QuiesceRecord,
     Revision,
     RevisionId,
@@ -126,6 +129,7 @@ class FakeRevisionBackend(FakeReleaseBackend):
     contract_operations = FakeReleaseBackend.contract_operations | frozenset(
         {
             ContractOperation.RUN_JOB,
+            ContractOperation.CHECK_JOB,
             ContractOperation.JOB_OUTCOME,
             ContractOperation.FIND_JOB_EXECUTIONS,
             ContractOperation.CREATE_REVISION,
@@ -145,7 +149,19 @@ class FakeRevisionBackend(FakeReleaseBackend):
         self.jobs: Dict[str, timedelta] = {}
         self.executions: Dict[str, List[_FakeExecution]] = {}
         self.starts: List[str] = []
-        self._failing: Dict[str, Exception] = {}
+        self.job_checks: List[str] = []
+        self.calls: List[str] = []
+        self.created_with: List[Dict[str, Any]] = []
+        #: What a new execution reads until a test changes it.
+        self.new_execution_status: Optional[JobOutcome] = JobOutcome.RUNNING
+        self._outcome_script: List[Optional[JobOutcome]] = []
+        #: Everything run_job and check_job were asked to run, in order.
+        self.job_runs: List[Dict[str, Any]] = []
+        #: ``operation`` -> a callable run (and awaited, if it returns an
+        #: awaitable) as each call of it starts, before any injected failure.
+        self.before: Dict[str, Callable[[], Union[None, Awaitable[None]]]] = {}
+        self._failing: Dict[str, Tuple[Exception, int]] = {}
+        self._hanging: set = set()
 
     # -- controls ------------------------------------------------------------
 
@@ -157,12 +173,50 @@ class FakeRevisionBackend(FakeReleaseBackend):
     def add_job(self, job: str, replica_timeout: timedelta) -> None:
         self.jobs[job] = replica_timeout
 
-    def fail(self, operation: str, error: Exception) -> None:
-        """Fail the next ``operation``: a read's name, or ``submit``."""
-        self._failing[operation] = error
+    def fail(self, operation: str, error: Exception, *, after: int = 0) -> None:
+        """Fail the next ``operation``, or the one after ``after`` calls that succeed.
+
+        ``operation`` is an operation's name (the call fails before it
+        changes anything), ``<name>:after`` (the change is made and then the
+        call fails, so its outcome is unknown to the caller), ``plan_job``
+        (run_job's own checks), ``submit`` or ``quiesce:partial`` (traffic
+        moves to the holding revision, then quiesce raises QuiesceError).
+        """
+        self._failing[operation] = (error, after)
+
+    def script_outcomes(self, *outcomes: Optional[JobOutcome]) -> None:
+        """Each later ``job_outcome`` read first moves its execution to the next of these."""
+        self._outcome_script.extend(outcomes)
+
+    def hang(self, operation: str) -> None:
+        """Make the next ``operation`` call wait until it is cancelled."""
+        self._hanging.add(operation)
+
+    async def _gate(self, operation: str) -> None:
+        self.calls.append(operation)
+        hook = self.before.get(operation)
+        if hook is not None:
+            outcome = hook()
+            if inspect.isawaitable(outcome):
+                await outcome
+        if operation in self._hanging:
+            self._hanging.discard(operation)
+            await asyncio.Event().wait()
+        self._maybe_fail(operation)
+
+    def _take_failure(self, operation: str) -> Optional[Exception]:
+        found = self._failing.get(operation)
+        if found is None:
+            return None
+        error, after = found
+        if after:
+            self._failing[operation] = (error, after - 1)
+            return None
+        del self._failing[operation]
+        return error
 
     def _maybe_fail(self, operation: str) -> None:
-        error = self._failing.pop(operation, None)
+        error = self._take_failure(operation)
         if error is not None:
             raise DeployManagerError(f"{operation} failed: {error}") from error
 
@@ -180,8 +234,17 @@ class FakeRevisionBackend(FakeReleaseBackend):
 
     # -- revisions -----------------------------------------------------------
 
+    def seed_holding_only(self) -> RevisionId:
+        """A first install: the app exists with only its holding revision at 100%."""
+        holding = RevisionId(self.service, f"{self.service}-hold")
+        maintenance = ImageDigestRef(f"{self.registry}/maintenance", FAKE_DIGEST)
+        self.revisions[holding.name] = _FakeRevision(
+            image=maintenance, traffic=100, holding=True
+        )
+        return holding
+
     async def list_revisions(self, profile: Any) -> Tuple[Revision, ...]:
-        self._maybe_fail("list_revisions")
+        await self._gate("list_revisions")
         return tuple(
             Revision(
                 id=RevisionId(self.service, name),
@@ -205,6 +268,7 @@ class FakeRevisionBackend(FakeReleaseBackend):
         env_vars: Optional[Mapping[str, str]] = None,
         secret_file_refs: Optional[Mapping[str, VersionedSecretRef]] = None,
     ) -> RevisionId:
+        await self._gate("create_revision")
         image = require_image_digest(image)
         require_declared_secret_refs(profile, secret_refs, self.secret_store_kind)
         require_declared_secret_refs(
@@ -217,20 +281,32 @@ class FakeRevisionBackend(FakeReleaseBackend):
         if sum(r.traffic for r in self.revisions.values()) != 100:
             raise DeployManagerError("no revision holds all traffic; nothing is created")
         self.revisions[revision.name] = _FakeRevision(image=image)
+        self.created_with.append(
+            {
+                "secret_refs": dict(secret_refs),
+                "secret_file_refs": None if secret_file_refs is None else dict(secret_file_refs),
+                "env_vars": env_vars,
+            }
+        )
+        self._maybe_fail("create_revision:after")
         return revision
 
     async def revision_url(self, revision: RevisionId) -> str:
+        await self._gate("revision_url")
         if not self._revision(revision).active:
             raise DeployManagerError(f"revision {revision} is not active")
         return f"https://{revision.name}.fake.example"
 
     async def promote(self, revision: RevisionId) -> None:
+        await self._gate("promote")
         found = self._revision(revision)
         if found.holding or not (found.active and found.ready):
             raise DeployManagerError(f"revision {revision} is not ready")
         self._route_all(revision.name)
+        self._maybe_fail("promote:after")
 
     async def deactivate(self, revision: RevisionId) -> None:
+        await self._gate("deactivate")
         found = self._revision(revision)
         if found.traffic:
             raise DeployManagerError(f"revision {revision} carries traffic")
@@ -245,6 +321,7 @@ class FakeRevisionBackend(FakeReleaseBackend):
         activation_timeout: timedelta,
         poll_interval: timedelta,
     ) -> None:
+        await self._gate("rollback")
         found = self._revision(revision)
         if found.holding or found.image != require_image_digest(image):
             raise DeployManagerError(f"revision {revision} does not run {image}")
@@ -255,6 +332,7 @@ class FakeRevisionBackend(FakeReleaseBackend):
     async def quiesce(
         self, profile: Any, *, drain_timeout: timedelta, poll_interval: timedelta
     ) -> QuiesceRecord:
+        await self._gate("quiesce")
         holding = RevisionId(self.service, f"{self.service}-hold")
         prior = tuple(
             (RevisionId(self.service, name), r.traffic)
@@ -266,6 +344,11 @@ class FakeRevisionBackend(FakeReleaseBackend):
             holding.name, _FakeRevision(image=maintenance, holding=True)
         ).active = True
         self._route_all(holding.name)
+        partial = self._take_failure("quiesce:partial")
+        if partial is not None:
+            raise QuiesceError(
+                f"quiesce failed part-way: {partial}", holding=holding, prior_traffic=prior
+            ) from partial
         quiesced = []
         for name, revision in self.revisions.items():
             if name != holding.name and revision.active:
@@ -289,26 +372,68 @@ class FakeRevisionBackend(FakeReleaseBackend):
         release_id: str,
         intents: SubmitIntentRecorder,
     ) -> JobExecutionId:
+        self.job_runs.append(
+            {"call": "run_job", "job": job, "command": list(command), "env": dict(env),
+             "secret_refs": dict(secret_refs), "timeout": timeout, "release_id": release_id}
+        )
+        await self._gate("run_job")
         try:
             intent = SubmitIntent(release_id, job)
-            require_image_digest(image)
-            require_secret_refs(secret_refs, self.secret_store_kind)
-            if job not in self.jobs:
-                raise DeployManagerError(f"job {job} does not exist")
-            if self.jobs[job] > timeout:
-                raise DeployManagerError(f"job {job} may outlive the release's timeout")
+            self._maybe_fail("plan_job")
+            self._check_job(image, job, secret_refs, timeout)
         except (DeployManagerError, TypeError) as e:
             raise JobSubmitError(JobSubmissionPhase.NOT_SUBMITTED, str(e)) from e
         await intents.record_submit_intent(intent)
         self.starts.append(job)
         execution = JobExecutionId(job, f"{job}-{len(self.starts)}")
-        self.executions.setdefault(job, []).append(_FakeExecution(execution, release_id))
-        error = self._failing.pop("submit", None)
+        self.executions.setdefault(job, []).append(
+            _FakeExecution(execution, release_id, self.new_execution_status)
+        )
+        error = self._take_failure("submit")
         if error is not None:
             raise JobSubmitError(
                 JobSubmissionPhase.AT_OR_AFTER_SUBMIT, f"submit unconfirmed: {error}", intent
             ) from error
         return execution
+
+    def _check_job(
+        self,
+        image: ImageDigestRef,
+        job: str,
+        secret_refs: Mapping[str, VersionedSecretRef],
+        timeout: timedelta,
+    ) -> None:
+        """What run_job and check_job both refuse; reads only."""
+        require_image_digest(image)
+        require_secret_refs(secret_refs, self.secret_store_kind)
+        if job not in self.jobs:
+            raise DeployManagerError(f"job {job} does not exist")
+        if self.jobs[job] > timeout:
+            raise DeployManagerError(f"job {job} may outlive the release's timeout")
+
+    async def check_job(
+        self,
+        image: ImageDigestRef,
+        job: str,
+        command: Sequence[str],
+        env: Mapping[str, str],
+        secret_refs: Mapping[str, VersionedSecretRef],
+        timeout: timedelta,
+        *,
+        profile: Any,
+        release_id: str,
+    ) -> None:
+        self.job_checks.append(job)
+        self.job_runs.append(
+            {"call": "check_job", "job": job, "command": list(command), "env": dict(env),
+             "secret_refs": dict(secret_refs), "timeout": timeout, "release_id": release_id}
+        )
+        await self._gate("check_job")
+        try:
+            SubmitIntent(release_id, job)
+            self._check_job(image, job, secret_refs, timeout)
+        except TypeError as e:
+            raise DeployManagerError(f"check_job failed: {e}") from e
 
     def _execution(self, execution: JobExecutionId) -> Optional[_FakeExecution]:
         for found in self.executions.get(execution.job, []):
@@ -325,12 +450,14 @@ class FakeRevisionBackend(FakeReleaseBackend):
         ]
 
     async def job_outcome(self, execution: JobExecutionId) -> JobOutcome:
-        self._maybe_fail("job_outcome")
+        await self._gate("job_outcome")
         found = self._execution(execution)
+        if found is not None and self._outcome_script:
+            found.status = self._outcome_script.pop(0)
         if found is None or found.status is None:
             return JobOutcome.UNKNOWN
         return found.status
 
     async def find_job_executions(self, job: str, release_id: str) -> Tuple[JobExecutionId, ...]:
-        self._maybe_fail("find_job_executions")
+        await self._gate("find_job_executions")
         return tuple(e.id for e in self.executions.get(job, []) if e.release_id == release_id)

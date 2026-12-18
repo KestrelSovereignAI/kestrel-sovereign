@@ -31,7 +31,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, FrozenSet, Iterable, Mapping, Optional, Protocol, Tuple
+from typing import Any, FrozenSet, Iterable, List, Mapping, Optional, Protocol, Sequence, Tuple
 
 from .models import DeployManagerError
 
@@ -67,6 +67,11 @@ class ContractOperation(Enum):
     RUN_JOB = "run_job"
     JOB_OUTCOME = "job_outcome"
     FIND_JOB_EXECUTIONS = "find_job_executions"
+    # The read-only half of RUN_JOB: every check run_job makes before it
+    # records an intent, with nothing recorded or submitted. A release
+    # calls it before it quiesces, so a misconfigured job refuses while
+    # the app still serves (#4412 L5).
+    CHECK_JOB = "check_job"
     # Revision operations.
     CREATE_REVISION = "create_revision"
     LIST_REVISIONS = "list_revisions"
@@ -696,6 +701,33 @@ def _rebuild_quiesce_error(
     return QuiesceError(message, holding=holding, prior_traffic=prior_traffic)
 
 
+def drain_shortfalls(holding: RevisionId, revisions: Sequence[Revision]) -> List[str]:
+    """Why a service is not drained onto ``holding``; empty when it is.
+
+    Drained is the outcome ``quiesce`` is defined by (rv-4412-1 item 4):
+    ``holding`` is listed, ready and carries 100% of the traffic, and every
+    other revision is inactive, reports zero replicas and carries none. A
+    replica count the backend did not report (``None``) is not zero.
+    """
+    reasons = []
+    for revision in revisions:
+        if revision.id == holding:
+            if revision.traffic != 100 or not revision.ready:
+                reasons.append(
+                    f"{revision.id} carries {revision.traffic}% (not 100%) "
+                    f"ready={revision.ready}"
+                )
+            continue
+        if revision.active or revision.replicas != 0 or revision.traffic:
+            reasons.append(
+                f"{revision.id} active={revision.active} replicas={revision.replicas} "
+                f"traffic={revision.traffic}%"
+            )
+    if not any(revision.id == holding for revision in revisions):
+        reasons.append(f"{holding} is not listed")
+    return reasons
+
+
 class JobOutcome(Enum):
     """The outcome of one job execution, read back by its exact id.
 
@@ -767,9 +799,20 @@ class SubmitIntent:
 
     def __post_init__(self) -> None:
         require_release_id(self.release_id)
-        job = _text("job name", self.job)
-        if _PARENT_NAME.fullmatch(job) is None:
-            raise InexactIdentityError(f"job name {job!r} is not a valid name")
+        require_job_name(self.job)
+
+
+def require_job_name(job: object) -> str:
+    """Return ``job`` if it can name a job: lowercase, starting with a letter.
+
+    Raises:
+        InexactIdentityError: the name is outside that grammar.
+        TypeError: ``job`` is not a ``str``.
+    """
+    text = _text("job name", job)
+    if _PARENT_NAME.fullmatch(text) is None:
+        raise InexactIdentityError(f"job name {text!r} is not a valid name")
+    return text
 
 
 class SubmitIntentRecorder(Protocol):

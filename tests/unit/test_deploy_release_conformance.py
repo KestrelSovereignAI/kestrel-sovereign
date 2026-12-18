@@ -34,7 +34,6 @@ from typing import List, Optional
 import pytest
 
 from kestrel_sovereign.features.deploy.contract import (
-    ContractOperation,
     ImageDigestRef,
     JobExecutionId,
     JobOutcome,
@@ -54,23 +53,11 @@ from kestrel_sovereign.features.deploy.models import (
     DeployProviderType,
 )
 from kestrel_sovereign.features.deploy.providers import CloudRunProvider
+from kestrel_sovereign.features.deploy.stop_the_world import STOP_THE_WORLD_OPERATIONS
 from tests.shared.fake_release_backend import FakeRevisionBackend
 
-#: What stop_the_world (L5) and its recovery will require of a backend.
-RELEASE_OPERATIONS = frozenset(
-    {
-        ContractOperation.RUN_JOB,
-        ContractOperation.JOB_OUTCOME,
-        ContractOperation.FIND_JOB_EXECUTIONS,
-        ContractOperation.CREATE_REVISION,
-        ContractOperation.LIST_REVISIONS,
-        ContractOperation.REVISION_URL,
-        ContractOperation.PROMOTE,
-        ContractOperation.DEACTIVATE,
-        ContractOperation.ROLLBACK,
-        ContractOperation.QUIESCE,
-    }
-)
+#: What stop_the_world (L5) and its recovery require of a backend.
+RELEASE_OPERATIONS = STOP_THE_WORLD_OPERATIONS
 SERVICE = "frinz-api"
 JOB = "frinz-migrate"
 RELEASE = "rel-20261218-01"
@@ -491,6 +478,46 @@ async def test_a_job_that_may_outlive_the_release_timeout_is_refused(harness):
     with pytest.raises(JobSubmitError) as refused:
         await _run(harness, timeout=timedelta(minutes=5))
     assert refused.value.phase is JobSubmissionPhase.NOT_SUBMITTED
+    assert harness.starts() == 0
+
+
+async def _check(harness, *, timeout=TIMEOUT, release: str = RELEASE) -> None:
+    await harness.backend.check_job(
+        harness.new_image,
+        JOB,
+        ["python", "-m", "frinz.migrate"],
+        {"MIGRATE_MODE": "upgrade"},
+        harness.refs,
+        timeout,
+        profile=harness.profile,
+        release_id=release,
+    )
+
+
+async def test_check_job_accepts_what_run_job_would_and_submits_nothing(harness):
+    await _check(harness)
+    assert harness.starts() == 0
+    assert await harness.backend.find_job_executions(JOB, RELEASE) == ()
+
+
+async def test_check_job_refuses_a_missing_job_with_nothing_submitted(harness):
+    harness.remove_job()
+    with pytest.raises(DeployManagerError) as refused:
+        await _check(harness)
+    assert not isinstance(refused.value, JobSubmitError)
+    assert JOB in str(refused.value)
+    assert harness.starts() == 0
+
+
+async def test_check_job_refuses_a_job_that_may_outlive_the_release_timeout(harness):
+    with pytest.raises(DeployManagerError):
+        await _check(harness, timeout=timedelta(minutes=5))
+    assert harness.starts() == 0
+
+
+async def test_check_job_refuses_an_inexact_release_id(harness):
+    with pytest.raises(DeployManagerError):
+        await _check(harness, release="Not A Release")
     assert harness.starts() == 0
 
 

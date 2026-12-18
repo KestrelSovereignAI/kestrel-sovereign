@@ -165,6 +165,10 @@ RECORD_CONTENT_TYPE = "application/json"
 _NONCE_BYTES = 16
 _MAX_LABEL = 256
 _MAX_REASON = 1024
+#: The longest ``reason`` a ``failed_hold`` records.
+MAX_LOCK_REASON = _MAX_REASON
+#: The longest ``note`` an operator's clear records.
+MAX_CLEAR_NOTE = _MAX_REASON // 2
 
 
 @dataclass(frozen=True)
@@ -343,8 +347,9 @@ class LockRecord:
         if self.reason is not None:
             _label("reason", self.reason, _MAX_REASON)
 
-    def to_bytes(self) -> bytes:
-        document = {
+    def to_dict(self) -> dict[str, Any]:
+        """The record as stored, a JSON object."""
+        return {
             "schema": RECORD_SCHEMA,
             "state": self.state.value,
             "holder": self.holder,
@@ -357,7 +362,9 @@ class LockRecord:
             "expires_at": self.expires_at.isoformat(timespec="microseconds"),
             "reason": self.reason,
         }
-        return json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    def to_bytes(self) -> bytes:
+        return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     @classmethod
     def from_bytes(cls, data: bytes, *, where: str) -> "LockRecord":
@@ -484,6 +491,152 @@ class DeployLockTarget:
 
 
 @dataclass(frozen=True)
+class StoredObject:
+    """One object's bytes, with the version they were read at."""
+
+    version: str
+    raw: bytes
+
+
+@dataclass(frozen=True)
+class ConditionalWrite:
+    """A conditional write's outcome: landed with ``version``, or did not.
+
+    When it did not land, ``failure`` says why and ``observed`` is what the
+    read-back found (``None`` if the object is absent).
+    """
+
+    version: Optional[str]
+    failure: Optional[BaseException] = None
+    observed: Optional[StoredObject] = None
+
+
+class StoreObjectIO:
+    """Reads and conditionally writes one object in a deploy lock's store.
+
+    The one implementation of a timed store call, a consistent read and a
+    conditional write read back when its outcome is unknown (X3). The lock
+    record uses it, and so do the release records kept beside it
+    (:mod:`.release_ledger`). ``noun`` names the object in errors,
+    ``uncertain`` is the error raised for a call whose outcome is unknown,
+    and ``unconfirmed`` says what a write that cannot be read back leaves.
+    """
+
+    def __init__(
+        self,
+        target: DeployLockTarget,
+        timing: LockTiming,
+        *,
+        noun: str,
+        uncertain: type[DeployManagerError],
+        unconfirmed: str,
+    ) -> None:
+        self.target = target
+        self._noun = noun
+        self._uncertain_error = uncertain
+        self._unconfirmed = unconfirmed
+        self._timeout = timing.store_call_timeout.total_seconds()
+        self._uncertain: tuple[type[BaseException], ...] = (
+            ObjectStoreError,
+            OSError,
+            *target.transport_errors,
+        )
+
+    @property
+    def describe(self) -> str:
+        """``<noun> at <where>``, as errors name the object."""
+        return f"{self._noun} at {self.target.where}"
+
+    async def call(self, operation: str, function: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(function, *args, **kwargs), self._timeout
+            )
+        except (ConditionalWriteRefusedError, ObjectNotFoundError):
+            raise
+        except self._uncertain as error:
+            raise self._uncertain_error(
+                f"{operation} on {self.describe} failed with "
+                f"{type(error).__name__}; its outcome is unknown"
+            ) from error
+
+    async def read_object(self) -> Optional[StoredObject]:
+        """Return the bytes and their version, or ``None`` if the store says it is absent.
+
+        The version is read before and after the bytes; the pair is returned
+        only when both agree, so the bytes are the version's own.
+        """
+        store, key = self.target.store, self.target.key
+        for _ in range(READ_ATTEMPTS):
+            before = await self.call("head", store.head, key)
+            if before is None:
+                return None
+            try:
+                raw = await self.call("load", store.load, key)
+            except ObjectNotFoundError:
+                continue
+            after = await self.call("head", store.head, key)
+            if after is not None and after.version == before.version:
+                return StoredObject(before.version, raw)
+        raise self._uncertain_error(
+            f"{self.describe} changed during each of {READ_ATTEMPTS} reads; its state "
+            "is unknown"
+        )
+
+    async def write_object(self, data: bytes, *, expected_version: Optional[str]) -> ConditionalWrite:
+        """Store ``data`` if the object is absent or at ``expected_version``.
+
+        A write that did not report success is read back and compared with
+        the bytes it carried (X3); it is never re-issued.
+
+        Raises:
+            ``uncertain``: the write's outcome is unknown and the read-back
+                failed too.
+        """
+        store, key = self.target.store, self.target.key
+        failure: BaseException
+        try:
+            if expected_version is None:
+                stat = await self.call(
+                    "save_if_absent",
+                    store.save_if_absent,
+                    key,
+                    data,
+                    content_type=RECORD_CONTENT_TYPE,
+                )
+            else:
+                stat = await self.call(
+                    "write_if_version_matches",
+                    store.write_if_version_matches,
+                    key,
+                    data,
+                    expected_version=expected_version,
+                    content_type=RECORD_CONTENT_TYPE,
+                )
+            return ConditionalWrite(stat.version)
+        except ConditionalWriteRefusedError as refused:
+            failure = refused
+        except self._uncertain_error as uncertain:
+            failure = uncertain
+        try:
+            observed = await self.read_object()
+        except self._uncertain_error as read_failure:
+            raise self._uncertain_error(
+                f"a write to {self.describe} did not confirm ({type(failure).__name__}) "
+                f"and reading it back failed too; {self._unconfirmed}"
+            ) from read_failure
+        if observed is not None and observed.raw == data:
+            logger.warning(
+                "Write to %s reported %s, but the read-back found its own bytes stored: "
+                "it landed",
+                self.describe,
+                type(failure).__name__,
+            )
+            return ConditionalWrite(observed.version)
+        return ConditionalWrite(None, failure, observed)
+
+
+@dataclass(frozen=True)
 class _Observed:
     version: str
     raw: bytes
@@ -504,105 +657,38 @@ class _RecordIO:
 
     def __init__(self, target: DeployLockTarget, timing: LockTiming) -> None:
         self.target = target
-        self._timeout = timing.store_call_timeout.total_seconds()
-        self._uncertain: tuple[type[BaseException], ...] = (
-            ObjectStoreError,
-            OSError,
-            *target.transport_errors,
+        self._io = StoreObjectIO(
+            target,
+            timing,
+            noun="the deploy lock",
+            uncertain=DeployLockUncertainError,
+            unconfirmed="the lock is not held",
         )
 
     async def call(self, operation: str, function: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
-        try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(function, *args, **kwargs), self._timeout
-            )
-        except (ConditionalWriteRefusedError, ObjectNotFoundError):
-            raise
-        except self._uncertain as error:
-            raise DeployLockUncertainError(
-                f"{operation} on the deploy lock at {self.target.where} failed with "
-                f"{type(error).__name__}; its outcome is unknown"
-            ) from error
+        return await self._io.call(operation, function, *args, **kwargs)
+
+    def _parse(self, found: StoredObject) -> _Observed:
+        return _Observed(
+            found.version, found.raw, LockRecord.from_bytes(found.raw, where=self.target.where)
+        )
 
     async def read(self) -> Optional[_Observed]:
-        """Return the record and its version, or ``None`` if the store says it is absent.
-
-        The version is read before and after the bytes; the pair is returned
-        only when both agree, so the bytes are the version's own.
-        """
-        store, key = self.target.store, self.target.key
-        for _ in range(READ_ATTEMPTS):
-            before = await self.call("head", store.head, key)
-            if before is None:
-                return None
-            try:
-                raw = await self.call("load", store.load, key)
-            except ObjectNotFoundError:
-                continue
-            after = await self.call("head", store.head, key)
-            if after is not None and after.version == before.version:
-                return _Observed(
-                    before.version, raw, LockRecord.from_bytes(raw, where=self.target.where)
-                )
-        raise DeployLockUncertainError(
-            f"the deploy lock at {self.target.where} changed during each of "
-            f"{READ_ATTEMPTS} reads; its state is unknown"
-        )
+        """Return the record and its version, or ``None`` if the store says it is absent."""
+        found = await self._io.read_object()
+        return None if found is None else self._parse(found)
 
     async def write(self, record: LockRecord, *, expected_version: Optional[str]) -> _WriteResult:
         """Store ``record`` if the object is absent or at ``expected_version``.
-
-        A write that did not report success is read back and compared with
-        the bytes it carried (X3); it is never re-issued.
 
         Raises:
             DeployLockUncertainError: the write's outcome is unknown and the
                 read-back failed too.
             DeployLockCorruptError: the read-back found a record it cannot parse.
         """
-        store, key = self.target.store, self.target.key
-        data = record.to_bytes()
-        failure: BaseException
-        try:
-            if expected_version is None:
-                stat = await self.call(
-                    "save_if_absent",
-                    store.save_if_absent,
-                    key,
-                    data,
-                    content_type=RECORD_CONTENT_TYPE,
-                )
-            else:
-                stat = await self.call(
-                    "write_if_version_matches",
-                    store.write_if_version_matches,
-                    key,
-                    data,
-                    expected_version=expected_version,
-                    content_type=RECORD_CONTENT_TYPE,
-                )
-            return _WriteResult(stat.version)
-        except ConditionalWriteRefusedError as refused:
-            failure = refused
-        except DeployLockUncertainError as uncertain:
-            failure = uncertain
-        try:
-            observed = await self.read()
-        except DeployLockUncertainError as read_failure:
-            raise DeployLockUncertainError(
-                f"a write to the deploy lock at {self.target.where} did not confirm "
-                f"({type(failure).__name__}) and reading it back failed too; the lock "
-                "is not held"
-            ) from read_failure
-        if observed is not None and observed.raw == data:
-            logger.warning(
-                "Deploy lock write at %s reported %s, but the read-back found its own "
-                "bytes stored: it landed",
-                self.target.where,
-                type(failure).__name__,
-            )
-            return _WriteResult(observed.version)
-        return _WriteResult(None, failure, observed)
+        written = await self._io.write_object(record.to_bytes(), expected_version=expected_version)
+        observed = None if written.observed is None else self._parse(written.observed)
+        return _WriteResult(written.version, written.failure, observed)
 
 
 # ---------------------------------------------------------------------------
@@ -673,6 +759,11 @@ class DeployLock:
     @property
     def target(self) -> DeployLockTarget:
         return self._target
+
+    @property
+    def timing(self) -> LockTiming:
+        """The lease's numbers; a strategy bounds each mutating call by ``max_mutating_call``."""
+        return self._timing
 
     @property
     def record(self) -> Optional[LockRecord]:
@@ -1120,6 +1211,31 @@ async def read_deploy_lock(
     return None if observed is None else observed.record
 
 
+def check_holder(holder: object) -> str:
+    """Refuse a lock holder name the lock record could not store.
+
+    Raises:
+        TypeError: not a string.
+        ValueError: empty, too long, padded with spaces or not printable.
+    """
+    return _label("holder", holder)
+
+
+def check_clear_inputs(*, operator: object, note: object, token: object) -> tuple[str, str]:
+    """Refuse a clear's operator, note or token before anything is read or written.
+
+    Raises:
+        TypeError: a value of the wrong type.
+        ValueError: an operator or note that is empty, too long, padded
+            with spaces or not printable.
+    """
+    operator = _label("operator", operator)
+    note = _label("note", note, MAX_CLEAR_NOTE)
+    if type(token) is not int:
+        raise TypeError("token must be an int")
+    return operator, note
+
+
 async def clear_failed_hold(
     target: DeployLockTarget,
     *,
@@ -1140,10 +1256,7 @@ async def clear_failed_hold(
         DeployLockContendedError: the record changed during the clear.
         DeployLockUncertainError: the outcome could not be confirmed.
     """
-    operator = _label("operator", operator)
-    note = _label("note", note, _MAX_REASON // 2)
-    if type(token) is not int:
-        raise TypeError("token must be an int")
+    operator, note = check_clear_inputs(operator=operator, note=note, token=token)
     io = _RecordIO(target, timing)
     observed = await io.read()
     if observed is None or observed.record.state is not LockState.FAILED_HOLD:
@@ -1189,12 +1302,15 @@ async def clear_failed_hold(
 
 
 __all__ = [
+    "ConditionalWrite",
     "DEFAULT_LOCK_TIMING",
     "LOCK_RENEWAL_INTERVAL",
     "LOCK_SKEW_MARGIN",
     "LOCK_STORE_CALL_TIMEOUT",
     "LOCK_TTL",
+    "MAX_CLEAR_NOTE",
     "MAX_CLOCK_SKEW",
+    "MAX_LOCK_REASON",
     "MAX_MUTATING_CALL",
     "DeployLock",
     "DeployLockContendedError",
@@ -1210,6 +1326,10 @@ __all__ = [
     "LockRecord",
     "LockState",
     "LockTiming",
+    "StoreObjectIO",
+    "StoredObject",
+    "check_clear_inputs",
+    "check_holder",
     "clear_failed_hold",
     "read_deploy_lock",
 ]
