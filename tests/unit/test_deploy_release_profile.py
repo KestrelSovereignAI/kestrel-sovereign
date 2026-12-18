@@ -128,6 +128,22 @@ async def test_a_release_resolves_exact_identities_then_runs_under_the_lock(monk
     assert result.release_id.startswith("rel-")
 
 
+@pytest.mark.parametrize("mode, image", [("agent", "frinz"), ("multi_agent", "frinz-multi_agent")])
+async def test_a_release_reads_back_the_image_its_profile_build_produces(monkeypatch, mode, image):
+    """One source (#4412 L2c): the digest a release reads back is the image
+    ``kestrel deploy build --profile`` builds for that profile."""
+    config = _config(dockerfile="Dockerfile", deployment_mode=mode)
+    config["manager"]["image_name"] = "frinz"
+    s = Setup(monkeypatch, config)
+    result = await s.release()
+
+    assert result.succeeded, result.to_dict()
+    target = s.manager.build_target_for("prod")
+    assert target.image_name == image
+    assert s.backend.digest_reads == [(target.image_name, "v2.0.0")]
+    assert result.image == f"{s.backend.registry}/{image}@{FAKE_DIGEST}"
+
+
 async def test_secret_files_are_pinned_before_the_lock_and_mounted_on_the_revision(monkeypatch):
     s = Setup(monkeypatch, _config(secret_files={"/run/secrets/cert.pem": "frinz-cert:4"}))
     result = await s.release()

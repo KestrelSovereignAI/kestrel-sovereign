@@ -183,8 +183,9 @@ def add_deploy_subcommands(subparsers: "argparse._SubParsersAction") -> None:
         help=(
             "[secrets sync] Limit secrets sync to one profile's "
             "[profiles.<name>.secrets] section. Default: all Cloud Run "
-            "profiles, deduped. [build] Build the image this profile "
-            "deploys and push it to the profile's backend registry."
+            "profiles, deduped. [build] Build the one image this profile "
+            "deploys, from its `dockerfile`, under the name its release "
+            "reads back, and push it to the profile's backend registry."
         ),
     )
     deploy_p.add_argument(
@@ -989,8 +990,11 @@ def _cmd_deploy_build(args) -> int:
     Without ``--profile`` the images push to the Cloud Run registry of the
     project ``GCP_PROJECT_ID`` or ``[manager].gcp_project_id`` names (the
     CI path). ``--profile NAME`` builds the one image that profile deploys
-    and pushes it to that profile's backend registry (``registry`` in the
-    profile; an Azure profile must set it).
+    (:meth:`DeployManager.build_target_for`: named by ``image_name_for``,
+    the name its release reads back, from the profile's ``dockerfile``) and
+    pushes it to that profile's backend registry (``registry`` in the
+    profile; an Azure profile must set it). Only the hooks naming that
+    image run.
 
     No credential is passed into a build. ``[[build.pre_build]]`` hooks in
     ``deploy_config.toml`` stage private inputs on this machine first.
@@ -1047,16 +1051,11 @@ def _cmd_deploy_build(args) -> int:
             manager = DeployManager(config)
             profile = manager.get_profile(profile_name)
             registry = manager.get_provider(profile_name)
-            image_name = manager.image_name_for(profile_name)
+            # The image this profile deploys, named as its release reads it
+            # back, built from the profile's own Dockerfile (#4412 L2c).
+            targets = [manager.build_target_for(profile_name)]
         except DeployManagerError as e:
             return refuse(str(e))
-        targets = [t for t in DEFAULT_TARGETS if t.image_name == image_name]
-        if not targets:
-            available = ", ".join(t.image_name for t in DEFAULT_TARGETS)
-            return refuse(
-                f"profile '{profile_name}' deploys image {image_name!r}, which no "
-                f"build target produces (available: {available})"
-            )
     else:
         # The unscoped build pushes to the Cloud Run registry of one
         # project: env wins outright, else ``[manager].gcp_project_id``.
