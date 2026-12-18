@@ -66,6 +66,37 @@ class TestEffectiveFeatureDenials:
         features = {"guardianv3": {"enabled": False, "shadow_enabled": False}, **override}
         assert _unverified_feature_denials(features, ("guardianv3",))
 
+    def test_guardian_v2_disabled_in_desktop_config(self):
+        # config/read from the desktop 0.179 app-server, including the
+        # removed alias omitted from the active feature inventory.
+        features = {
+            "guardianv2": {"enabled": False, "thread_context": False},
+            "guardianv2.thread_context": False,
+            "guardianv2_decisions_comparison": False,
+            "guardianv3": {"enabled": False, "shadow_enabled": False},
+            "guardianv3.shadow_enabled": False,
+        }
+        required = ("guardianv2", "guardianv2_decisions_comparison",
+                    "guardianv3", "guardianv3.shadow_enabled")
+        assert _unverified_feature_denials(features, required) == []
+
+    @pytest.mark.parametrize("parent,alias", [
+        ({"enabled": True, "thread_context": False}, False),
+        ({"enabled": False, "thread_context": True}, False),
+        ({"enabled": False, "thread_context": False}, True),
+        ({"enabled": False, "thread_context": False}, None),
+        ({"enabled": False, "thread_context": False}, 0),
+        ({"enabled": 0, "thread_context": False}, False),
+        ({"enabled": False, "thread_context": False, "future": False}, False),
+        ({"enabled": False, "thread_context": 0}, False),
+        ({"enabled": False}, False),
+    ])
+    def test_guardian_v2_ambiguous_config_still_fails_closed(self, parent, alias):
+        features = {"guardianv2": parent}
+        if alias is not None:
+            features["guardianv2.thread_context"] = alias
+        assert "guardianv2" in _unverified_feature_denials(features, ("guardianv2",))
+
     def test_unknown_feature_cannot_inherit_another_features_schema(self):
         features = {
             "future_tool": {"enabled": False, "shadow_enabled": False},

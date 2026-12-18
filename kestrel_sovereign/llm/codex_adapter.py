@@ -156,10 +156,17 @@ class _CodexTurnSettings:
     cwd: str
 
 
+# Exact structured flags reported by the supported desktop app-server builds.
+_CODEX_STRUCTURED_DENIAL_MEMBERS = {
+    "guardianv2": "thread_context",
+    "guardianv3": "shadow_enabled",
+}
+
+
 def _unverified_feature_denials(
     features: dict[str, Any], required: tuple[str, ...],
 ) -> list[str]:
-    """Verify the effective config, including Codex 0.177's structured flag."""
+    """Verify scalar and reviewed structured denials in the effective config."""
     unverified = []
     # The CLI inventory omits legacy aliases. In 0.177.1, for example,
     # connectors=true can enable apps even with apps=false. Check both
@@ -172,13 +179,14 @@ def _unverified_feature_denials(
         # config/read exposes both a typed parent and the literal dotted
         # flag. Require both representations to agree. Do not generalize
         # this schema to future tools or accept other falsey JSON values.
+        member = _CODEX_STRUCTURED_DENIAL_MEMBERS.get(name)
         if (
-            name == "guardianv3"
+            member is not None
             and isinstance(value, dict)
-            and value.keys() == {"enabled", "shadow_enabled"}
+            and value.keys() == {"enabled", member}
             and value["enabled"] is False
-            and value["shadow_enabled"] is False
-            and features.get("guardianv3.shadow_enabled") is False
+            and value[member] is False
+            and features.get(f"{name}.{member}") is False
         ):
             continue
         unverified.append(name)
