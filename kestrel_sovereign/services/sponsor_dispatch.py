@@ -1,0 +1,117 @@
+"""One live dispatch scope for a claimed sponsor operation, inherited by child tasks."""
+
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import datetime
+from hashlib import sha256
+
+import asyncpg
+from kestrel_sdk.spending import InferenceTariff, SpendingWindow, validate_micros
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+
+from .sponsor_budget import SponsorBudget
+
+
+class DispatchDenied(RuntimeError):
+    """No current authority to make this provider or tool call."""
+
+
+class ToolAllowance(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+    feature: str = Field(min_length=1)
+    tool: str = Field(min_length=1)
+    micros: int = Field(ge=0)
+
+
+class SponsorPolicy(BaseModel):
+    """Verified limits for a sponsor-controlled OpenRouter account and reviewed tools."""
+
+    model_config = ConfigDict(
+        frozen=True, extra="forbid", hide_input_in_errors=True, strict=True
+    )
+    model: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    credential: SecretStr = Field(min_length=16)
+    tariff: InferenceTariff
+    tools: tuple[ToolAllowance, ...] = ()
+
+    @model_validator(mode="after")
+    def check_limits(self):
+        if (
+            self.model == "openrouter/auto"
+            or not self.credential.get_secret_value().strip()
+        ):
+            raise ValueError("Require a concrete model and sponsor credential")
+        if len({(rule.feature, rule.tool) for rule in self.tools}) != len(self.tools):
+            raise ValueError("Duplicate sponsored tool")
+        for rule in self.tools:
+            validate_micros(rule.micros)
+        return self
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchAuthority:
+    pool: asyncpg.Pool
+    budget: SponsorBudget
+    window: SpendingWindow
+    operation: bytes
+    binding: bytes
+    expires_at: datetime
+    revalidate: Callable[[asyncpg.Connection], Awaitable[bool]]
+
+    @property
+    def reference(self) -> str:
+        """Opaque, stable statement key. No participant or conversation identifiers."""
+        return sha256(b"sponsor-model-v1:" + self.operation).hexdigest()
+
+
+class SponsoredDispatch:
+    def __init__(self, authority: DispatchAuthority, policy: SponsorPolicy):
+        self.authority = authority
+        self.policy = policy
+        self.closed = False
+
+    async def authorize(self, amount: int) -> None:
+        a = self.authority
+        if self.closed:
+            raise DispatchDenied("Sponsor turn closed")
+        async with a.pool.acquire() as conn, conn.transaction():
+            if not await a.revalidate(conn) or not await a.budget.authorize_dispatch(
+                conn, a.window, a.operation, a.binding, amount, expires_at=a.expires_at
+            ):
+                raise DispatchDenied("Sponsor authorization unavailable")
+        # An inherited context can outlive the parent while waiting for SQL.
+        if self.closed:
+            raise DispatchDenied("Sponsor turn closed")
+
+    async def tool(self, registration: object) -> None:
+        for rule in self.policy.tools:
+            if registration == [rule.feature, rule.tool]:
+                await self.authorize(rule.micros)
+                return
+        raise DispatchDenied("Tool has no approved spending bound")
+
+
+_active: ContextVar[SponsoredDispatch | None] = ContextVar(
+    "sponsored_dispatch", default=None
+)
+
+
+def current_dispatch() -> SponsoredDispatch | None:
+    return _active.get()
+
+
+@contextmanager
+def sponsored_dispatch(
+    authority: DispatchAuthority, policy: SponsorPolicy
+) -> Iterator[None]:
+    if current_dispatch() is not None:
+        raise DispatchDenied("Nested sponsor authorities")
+    dispatch = SponsoredDispatch(authority, policy)
+    token = _active.set(dispatch)
+    try:
+        yield
+    finally:
+        dispatch.closed = True
+        _active.reset(token)

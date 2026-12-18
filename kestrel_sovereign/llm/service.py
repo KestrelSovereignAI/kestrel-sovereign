@@ -5508,6 +5508,13 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
              from kestrel.toml + cached discovery (covers the fresh
              quickstart case where the route default is still ``"auto"``).
         """
+        from ..services.sponsor_dispatch import DispatchDenied, current_dispatch
+
+        if current_dispatch() is not None:
+            from .openrouter_adapter import OpenRouterAdapter
+
+            if type(provider.get("adapter")) is not OpenRouterAdapter:
+                raise DispatchDenied("Provider has no sponsor dispatch policy")
         if target_model and target_model != "auto":
             return target_model
         route_model = provider.get("model")

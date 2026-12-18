@@ -57,7 +57,51 @@ Resolver = Callable[
 ]
 
 
-class PrivateInbox:
+class DeliveryEvidence:
+    """Settle receipts with or without a running outbound worker."""
+
+    def __init__(self, budget: SponsorBudget, account: str):
+        self.budget, self.account = budget, account
+
+    def receipt_scope(self, receipt: bytes) -> bytes:
+        if not receipt:
+            raise TurnRefused("Empty receipt")
+        prefix = json.dumps([self.budget.campaign, self.account]).encode()
+        return hashlib.sha256(prefix + receipt).digest()
+
+    async def delivered(self, conn, receipt: bytes) -> bool:
+        receipt = self.receipt_scope(receipt)
+        # Serialize with acceptance even when Meta's status beats the HTTP response.
+        await self.budget.lock(conn)
+        if await conn.fetchval(
+            "SELECT TRUE FROM kestrel_sponsor_expenses WHERE campaign=$1 AND receipt=$2 AND actual IS NOT NULL",
+            self.budget.campaign,
+            receipt,
+        ):
+            return False
+        await conn.execute(
+            "INSERT INTO kestrel_private_evidence(receipt) VALUES($1) ON CONFLICT DO NOTHING", receipt
+        )
+        return await self.match_receipt(conn, receipt)
+
+    async def match_receipt(self, conn, receipt: bytes) -> bool:
+        if not await conn.fetchval("SELECT TRUE FROM kestrel_private_evidence WHERE receipt=$1", receipt):
+            return False
+        confirmed = await self.budget.confirm_delivery(conn, receipt)
+        if confirmed:
+            await conn.execute(
+                """
+                UPDATE kestrel_private_inbox SET state='delivered',receipt=NULL WHERE receipt=$1 AND state='accepted' AND campaign=$2 AND account=$3
+            """,
+                receipt,
+                self.budget.campaign,
+                self.account,
+            )
+            await conn.execute("DELETE FROM kestrel_private_evidence WHERE receipt=$1", receipt)
+        return confirmed
+
+
+class PrivateInbox(DeliveryEvidence):
     """All admissions use the caller's transaction. The worker owns a pooled session lock.
 
     After a crash we resume queued work and saved replies. A committed effect claim
@@ -77,8 +121,9 @@ class PrivateInbox:
     ):
         if len(key) != 32 or not account or not quote.model or not quote.delivery:
             raise ValueError("Require an account, independent 256-bit key, and both costs")
-        self.pool, self.account, self.cipher = pool, account, AESGCM(key)
-        self.budget, self.window, self.resolve = budget, window, resolve
+        super().__init__(budget, account)
+        self.pool, self.cipher = pool, AESGCM(key)
+        self.window, self.resolve = window, resolve
         self.evidence_retention = timedelta(days=build_channel_message_registration().retention_days)
         self.quote = quote
 
@@ -258,43 +303,6 @@ class PrivateInbox:
                 finally:
                     await conn.execute("SELECT pg_advisory_unlock(hashtextextended($1,0))", session)
             yield None
-
-    def receipt_scope(self, receipt: bytes) -> bytes:
-        if not receipt:
-            raise TurnRefused("Empty receipt")
-        prefix = json.dumps([self.budget.campaign, self.account]).encode()
-        return hashlib.sha256(prefix + receipt).digest()
-
-    async def delivered(self, conn, receipt: bytes) -> bool:
-        receipt = self.receipt_scope(receipt)
-        # Serialize with acceptance even when Meta's status beats the HTTP response.
-        await self.budget.lock(conn)
-        if await conn.fetchval(
-            "SELECT TRUE FROM kestrel_sponsor_expenses WHERE campaign=$1 AND receipt=$2 AND actual IS NOT NULL",
-            self.budget.campaign,
-            receipt,
-        ):
-            return False
-        await conn.execute(
-            "INSERT INTO kestrel_private_evidence(receipt) VALUES($1) ON CONFLICT DO NOTHING", receipt
-        )
-        return await self.match_receipt(conn, receipt)
-
-    async def match_receipt(self, conn, receipt: bytes) -> bool:
-        if not await conn.fetchval("SELECT TRUE FROM kestrel_private_evidence WHERE receipt=$1", receipt):
-            return False
-        confirmed = await self.budget.confirm_delivery(conn, receipt)
-        if confirmed:
-            await conn.execute(
-                """
-                UPDATE kestrel_private_inbox SET state='delivered',receipt=NULL WHERE receipt=$1 AND state='accepted' AND campaign=$2 AND account=$3
-            """,
-                receipt,
-                self.budget.campaign,
-                self.account,
-            )
-            await conn.execute("DELETE FROM kestrel_private_evidence WHERE receipt=$1", receipt)
-        return confirmed
 
 
 class ChannelWork:

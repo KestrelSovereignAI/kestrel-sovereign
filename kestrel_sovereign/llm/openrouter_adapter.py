@@ -218,13 +218,29 @@ class OpenRouterAdapter(OpenAIAdapter):
             max_retries=0,
         )
 
+    def _prepare_chat_completion_request(self, request_kwargs, *, model, options=None):
+        from ..services.sponsor_dispatch import current_dispatch
+        from .sponsor_transport import SponsorTransport
+
+        result = super()._prepare_chat_completion_request(request_kwargs, model=model, options=options)
+        dispatch = current_dispatch()
+        return SponsorTransport(dispatch).options(model, result) if dispatch else result
+
     @asynccontextmanager
     async def _client_lifetime(self, client):
         """A supplied route is borrowed; an implicit SDK is request-owned."""
-        if client is not None:
+        from ..services.sponsor_dispatch import current_dispatch
+        from .sponsor_transport import SponsorTransport
+
+        dispatch = current_dispatch()
+        if dispatch is not None:
+            # A borrowed route client can carry the owner's BYOK credential.
+            client = SponsorTransport(dispatch).client(self.base_url)
+        elif client is not None:
             yield client
             return
-        client = self._get_client()
+        else:
+            client = self._get_client()
         try:
             yield client
         finally:

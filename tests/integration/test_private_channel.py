@@ -7,6 +7,7 @@ from kestrel_sdk.channels.webhook import IncomingText, UnsupportedMedia
 from kestrel_sdk.spending import CostCeiling, Expense
 
 from kestrel_sovereign.services.private_channel import (
+    DeliveryEvidence,
     PrivateInbox,
     PrivateRoute,
     TurnRefused,
@@ -245,7 +246,7 @@ async def test_single_use_prompt_is_bound_to_owner_receipt_and_live_queue(channe
             await prompt.wait(queue)
             assert not await select("one", b"receipt", 0)
             async with work.conn.transaction():
-                assert await box.delivered(work.conn, b"receipt")
+                assert await DeliveryEvidence(box.budget, box.account).delivered(work.conn, b"receipt")
                 assert not await box.delivered(work.conn, b"receipt")
             assert (await box.budget.snapshot(work.conn)).committed == 30
 

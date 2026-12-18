@@ -484,6 +484,10 @@ class DecisionServiceMixin:
         ``DecisionResult.thresholds`` is always keyed by question id.
         """
 
+        from ..services.sponsor_dispatch import DispatchDenied, current_dispatch
+
+        if current_dispatch() is not None:
+            raise DispatchDenied("Decision route has no sponsor spending bound")
         require_execution_work(self)
         if not isinstance(caller, str) or not caller:
             raise ValueError("decide() requires a non-empty caller id")
