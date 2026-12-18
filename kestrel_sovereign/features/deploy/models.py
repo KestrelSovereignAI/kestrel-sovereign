@@ -63,8 +63,9 @@ class ReadinessCheck:
     attempts: int = 0
     last_status_code: Optional[int] = None
     # A fixed category (``http_status``, ``auth_rejected``,
-    # ``agent_not_initialized``, ``probe_timeout``, ``unreachable``,
-    # ``deadline_exceeded``, ``not_probed``, ``no_service_url``) and a
+    # ``agent_not_initialized``, ``body_mismatch``, ``probe_timeout``,
+    # ``unreachable``, ``deadline_exceeded``, ``not_probed``,
+    # ``no_service_url``) and a
     # sanitized one-line description. Raw exception text is never carried.
     failure: Optional[str] = None
     detail: Optional[str] = None
@@ -167,6 +168,12 @@ class DeploymentProfile:
     # ``[profiles.<name>.deploy_lock]`` table, read by
     # ``lock_store.DeployLockLocation.from_profile``. Nothing defaults.
     deploy_lock: Dict[str, Any] = field(default_factory=dict)
+    # How the profile releases (#4412 L5). ``None`` deploys with
+    # ``kestrel deploy <profile>``; ``"stop_the_world"`` releases only with
+    # ``kestrel deploy release <profile>``, as the ``[profiles.<name>.release]``
+    # table says, read by ``release_config.ReleaseSettings.from_profile``.
+    strategy: Optional[str] = None
+    release: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def is_scale_to_zero(self) -> bool:

@@ -56,6 +56,7 @@ DECLARED = {
         ContractOperation.PUSH_IMAGE,
         ContractOperation.RESOLVE_SECRET,
         ContractOperation.RUN_JOB,
+        ContractOperation.CHECK_JOB,
         ContractOperation.JOB_OUTCOME,
         ContractOperation.FIND_JOB_EXECUTIONS,
         ContractOperation.CREATE_REVISION,

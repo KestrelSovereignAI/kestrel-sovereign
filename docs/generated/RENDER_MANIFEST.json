@@ -3963,6 +3963,7 @@
         "AGENTS.md",
         "deploy_config.toml",
         "kestrel_sovereign/features/deploy/lock.py",
+        "kestrel_sovereign/features/deploy/stop_the_world.py",
         "kestrel_sovereign/server.py",
         "server.py"
       ],
