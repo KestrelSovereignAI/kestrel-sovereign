@@ -58,6 +58,7 @@ This is deliberately minimal. We avoid reaching out to Ollama / OpenAI
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import os
@@ -65,9 +66,11 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -126,6 +129,46 @@ class DoctorReport:
         return not self.fail
 
 
+class _PostgresBudget:
+    """PostgreSQL probe time spent by one ``diagnose`` run (#4530).
+
+    Each probe already has its own deadline, but a Hold check alone runs
+    some thirty of them, so a slow database could hold doctor for minutes.
+    The whole run may spend at most ``_POSTGRES_BUDGET_PROBES`` probe
+    deadlines (60 s at the default 5 s setting); a probe that would start
+    after that fails as a timeout instead.
+    """
+
+    def __init__(self) -> None:
+        self.spent = 0.0
+
+    @staticmethod
+    def cap(probe_timeout: int) -> int:
+        return _POSTGRES_BUDGET_PROBES * (
+            probe_timeout + _POSTGRES_PROBE_GRACE_SECONDS
+        )
+
+
+_POSTGRES_BUDGET: ContextVar[_PostgresBudget | None] = ContextVar(
+    "kestrel_doctor_postgres_budget", default=None
+)
+
+
+def _bounded_postgres_time(function):
+    """Give one call of ``function`` its own PostgreSQL time budget."""
+
+    @functools.wraps(function)
+    def bounded(*args, **kwargs):
+        token = _POSTGRES_BUDGET.set(_PostgresBudget())
+        try:
+            return function(*args, **kwargs)
+        finally:
+            _POSTGRES_BUDGET.reset(token)
+
+    return bounded
+
+
+@_bounded_postgres_time
 def diagnose(project_dir: Path) -> DoctorReport:
     """Run all v1 readiness checks and return a structured report."""
     report = DoctorReport()
@@ -1048,6 +1091,11 @@ def _read_postgres_hold_protocol_rows(
     )
 
 
+def _bounded_hold_read_sql(sql: str) -> str:
+    """Read one row past the limit, so a larger table is seen, not truncated."""
+    return f"{sql} LIMIT {_POSTGRES_HOLD_ROW_LIMIT + 1}"
+
+
 def _read_postgres_hold_primary_state(
     dsn: str,
     *,
@@ -1150,10 +1198,10 @@ def _read_postgres_hold_primary_state(
     def read_table(table: str, sql: str) -> tuple:
         if table not in tables:
             return ()
-        return tuple(
+        rows = tuple(
             _fetch_postgres_rows_isolated(
                 dsn,
-                sql,
+                _bounded_hold_read_sql(sql),
                 postgres_home=source.postgres_home,
                 postgres_env=source.postgres_env,
                 postgres_cwd=source.postgres_cwd,
@@ -1161,6 +1209,12 @@ def _read_postgres_hold_primary_state(
                 expected_cluster_identity=cluster_identity,
             )
         )
+        if len(rows) > _POSTGRES_HOLD_ROW_LIMIT:
+            raise ValueError(
+                f"{table} holds more than {_POSTGRES_HOLD_ROW_LIMIT} rows, "
+                "more than doctor reads; it was not verified"
+            )
+        return rows
 
     # Migrations first: the receipt projection follows the recorded anchor
     # format exactly as the runtime snapshot reads it, so a migrated
@@ -1948,6 +2002,11 @@ def _resolve_governance_source(
 _CONNECT_TIMEOUT_SECONDS = 5
 _POSTGRES_PROBE_GRACE_SECONDS = 5
 _POSTGRES_TIMEOUT_ENV = "KESTREL_DOCTOR_POSTGRES_TIMEOUT_SECONDS"
+#: Probe deadlines one ``diagnose`` run may spend in total (#4530).
+_POSTGRES_BUDGET_PROBES = 6
+#: Rows doctor reads from any one Hold table. More is reported as not
+#: verified rather than read without bound (#4530).
+_POSTGRES_HOLD_ROW_LIMIT = 100_000
 _MAX_POSTGRES_TIMEOUT_SECONDS = 3600
 
 
@@ -2202,6 +2261,7 @@ _SQLSTATE_INSUFFICIENT_PRIVILEGE = "42501"
 #: The server went away under an open connection: a reachability failure,
 #: not something the query did (#4531).
 _SQLSTATE_CONNECTION_LOST = frozenset({"57P01", "57P02", "57P03"})
+_SQLSTATE_QUERY_CANCELED = "57014"
 _SQLSTATE_TEXT = re.compile(r"[0-9A-Z]{5}")
 
 
@@ -2221,6 +2281,10 @@ def _postgres_probe_failure_kind(exc: BaseException) -> str:
         sqlstate = _postgres_probe_sqlstate(exc) or ""
         if sqlstate.startswith("08") or sqlstate in _SQLSTATE_CONNECTION_LOST:
             return "connection"
+        if sqlstate == _SQLSTATE_QUERY_CANCELED:
+            # Doctor's own statement_timeout fired (#4530): its deadline,
+            # not evidence the runtime cannot read this database.
+            return "diagnostic_timeout"
         return "runtime_database"
     if isinstance(exc, _PostgresProbeTimeoutError):
         return "diagnostic_timeout"
@@ -2274,6 +2338,7 @@ def _postgres_fetch_rows_in_process(
     *,
     connect=None,
     expected_cluster_identity: str | None = None,
+    statement_timeout_ms: int | None = None,
 ) -> list:
     """Exercise the asyncpg worker seam in-process for focused tests."""
     from kestrel_sovereign._doctor_postgres_probe import (
@@ -2290,6 +2355,7 @@ def _postgres_fetch_rows_in_process(
             params,
             connect=connect,
             expected_cluster_identity=expected_cluster_identity,
+            statement_timeout_ms=statement_timeout_ms,
         )
     except ProbeConnectionError as exc:
         raise _PostgresProbeConnectionError(str(exc)) from exc
@@ -2387,9 +2453,34 @@ def _fetch_postgres_rows_isolated(
     dsn_identity: tuple | None = None,
     expected_cluster_identity: str | None = None,
 ) -> list:
-    """Run asyncpg under the spawned agent's executable, environment, and cwd."""
+    """Run asyncpg under the spawned agent's executable, environment, and cwd.
+
+    The query runs under a server-side ``statement_timeout`` no longer than
+    the probe deadline, and within what is left of the run's budget (#4530).
+    """
+    budget = _POSTGRES_BUDGET.get()
+    probe_timeout = _doctor_postgres_timeout_seconds(postgres_env or {})
+    wait_seconds = float(_postgres_probe_timeout_seconds(postgres_env or {}))
+    statement_seconds = float(probe_timeout)
+    if budget is not None:
+        remaining = budget.cap(probe_timeout) - budget.spent
+        if remaining < 1:
+            raise _PostgresProbeTimeoutError(
+                "doctor's PostgreSQL time budget of "
+                f"{budget.cap(probe_timeout)} s for this run is spent, so "
+                "this probe was not started"
+            )
+        wait_seconds = min(wait_seconds, remaining)
+        statement_seconds = min(
+            statement_seconds, remaining - _POSTGRES_PROBE_GRACE_SECONDS
+        )
     try:
-        request = {"dsn": dsn, "sql": sql, "params": params}
+        request = {
+            "dsn": dsn,
+            "sql": sql,
+            "params": params,
+            "statement_timeout_ms": max(500, int(statement_seconds * 1000)),
+        }
         if expected_cluster_identity is not None:
             request["expected_cluster_identity"] = expected_cluster_identity
         payload = json.dumps(request)
@@ -2411,6 +2502,35 @@ def _fetch_postgres_rows_isolated(
         "-m",
         "kestrel_sovereign._doctor_postgres_probe",
     ]
+    started = time.monotonic()
+    try:
+        return _run_postgres_probe(
+            command,
+            payload,
+            dsn,
+            child_env=child_env,
+            postgres_cwd=postgres_cwd,
+            postgres_home=postgres_home,
+            dsn_identity=dsn_identity,
+            wait_seconds=wait_seconds,
+        )
+    finally:
+        if budget is not None:
+            budget.spent += time.monotonic() - started
+
+
+def _run_postgres_probe(
+    command: list[str],
+    payload: str,
+    dsn: str,
+    *,
+    child_env: dict[str, str],
+    postgres_cwd: str,
+    postgres_home: str | None,
+    dsn_identity: tuple | None,
+    wait_seconds: float,
+) -> list:
+    """Start one probe worker, wait at most ``wait_seconds``, parse its answer."""
     try:
         process = subprocess.Popen(
             command,
@@ -2429,10 +2549,7 @@ def _fetch_postgres_rows_isolated(
         ) from exc
 
     try:
-        stdout, stderr = process.communicate(
-            payload,
-            timeout=_postgres_probe_timeout_seconds(child_env),
-        )
+        stdout, stderr = process.communicate(payload, timeout=wait_seconds)
     except subprocess.TimeoutExpired as exc:
         process.kill()
         _stdout, stderr = process.communicate()

@@ -2228,6 +2228,8 @@ def test_isolated_asyncpg_probe_uses_exact_runtime_context(tmp_path, monkeypatch
         "dsn": dsn,
         "sql": "SELECT $1::int",
         "params": [1],
+        # #4530: the server cancels the query at the probe deadline.
+        "statement_timeout_ms": 7000,
     }
     assert captured["timeout"] == 12
 
@@ -2245,9 +2247,23 @@ import os
 import sys
 
 
+class _Transaction:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return False
+
+
 class Connection:
     def __init__(self, dsn):
         self.dsn = dsn
+
+    def transaction(self):
+        return _Transaction()
+
+    async def fetchval(self, sql, *params):
+        return None
 
     async def fetch(self, sql, *params):
         return [[
@@ -2675,7 +2691,21 @@ if os.environ["KESTREL_TEST_PROBE_FAILURE"] == "diagnostic":
     raise RuntimeError("diagnostic sentinel")
 
 
+class _Transaction:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return False
+
+
 class Connection:
+    def transaction(self):
+        return _Transaction()
+
+    async def fetchval(self, sql, *params):
+        return None
+
     async def fetch(self, sql, *params):
         if os.environ["KESTREL_TEST_PROBE_FAILURE"] == "query":
             raise RuntimeError("query sentinel")
@@ -3564,7 +3594,9 @@ def test_postgres_hold_snapshot_records_duplicate_unindexed_repair_key(
         if sql.startswith("SELECT 1 FROM hold_schema_migrations"):
             duplicate_probe_seen = True
             return [(1,)]
-        if sql == doctor._POSTGRES_HOLD_MIGRATIONS_SQL:
+        if sql == doctor._bounded_hold_read_sql(
+            doctor._POSTGRES_HOLD_MIGRATIONS_SQL
+        ):
             return [(_WITNESS_BACKFILL,), (_WITNESS_BACKFILL,)]
         raise AssertionError(f"unexpected query: {sql}")
 
@@ -3608,7 +3640,7 @@ def test_postgres_doctor_preserves_unique_index_column_arity(
             return [("hold_latches", "scope,target_id,target_id")]
         if sql.startswith("SELECT 1 FROM hold_latches"):
             return []
-        if sql == doctor._POSTGRES_HOLD_LATCHES_SQL:
+        if sql == doctor._bounded_hold_read_sql(doctor._POSTGRES_HOLD_LATCHES_SQL):
             return []
         raise AssertionError(f"unexpected query: {sql}")
 
@@ -3930,6 +3962,8 @@ def test_postgres_doctor_rejects_missing_hold_content_witness(
         if sql == doctor._POSTGRES_HOLD_SCHEMA_SQL:
             return [(table,) for table in sorted(_HOLD_SCHEMA_TABLES)]
         return {
+            doctor._bounded_hold_read_sql(unbounded): rows
+            for unbounded, rows in {
             doctor._POSTGRES_HOLD_LATCHES_SQL: [latch],
             _HistoryAnchorFormat.V1.receipt_history_sql: [receipt],
             doctor._POSTGRES_HOLD_RECEIPT_COUNTS_SQL: [
@@ -3942,6 +3976,7 @@ def test_postgres_doctor_rejects_missing_hold_content_witness(
             doctor._POSTGRES_HOLD_MIGRATIONS_SQL: [
                 ("hold_state_witness_ledgers_v1",)
             ],
+            }.items()
         }[sql]
 
     monkeypatch.setattr(doctor, "_fetch_postgres_rows_isolated", _primary_rows)
@@ -3973,7 +4008,10 @@ def test_postgres_doctor_rejects_missing_hold_content_witness(
 
     assert not report.ready
     assert any("content witness" in item for item in report.fail), report.fail
-    assert doctor._POSTGRES_HOLD_CONTENT_WITNESSES_SQL in queried
+    assert (
+        doctor._bounded_hold_read_sql(doctor._POSTGRES_HOLD_CONTENT_WITNESSES_SQL)
+        in queried
+    )
 
 
 def test_postgres_doctor_rejects_custody_roles_changed_during_snapshot(
@@ -5359,3 +5397,311 @@ def test_doctor_reports_an_unparseable_semantic_manifest_instead_of_crashing(
     assert len(report.fail) == 1, report.fail
     assert "semantic registry is unusable" in report.fail[0]
     assert "not valid TOML" in report.fail[0]
+
+
+# --- #4530: bounded PostgreSQL probes -------------------------------------
+
+
+class _RecordingTransaction:
+    def __init__(self, calls):
+        self.calls = calls
+
+    async def __aenter__(self):
+        self.calls.append(("begin",))
+        return self
+
+    async def __aexit__(self, *_exc):
+        self.calls.append(("end",))
+        return False
+
+
+def test_asyncpg_worker_sets_a_local_statement_timeout_before_any_query():
+    """The server cancels the identity check and the query at the deadline."""
+
+    from kestrel_sovereign.doctor import _postgres_fetch_rows_in_process
+
+    calls = []
+
+    class _Connection:
+        def transaction(self):
+            return _RecordingTransaction(calls)
+
+        async def fetchval(self, sql, *params):
+            if "set_config" in sql:
+                calls.append(("timeout", sql, params))
+                return params[0]
+            calls.append(("identity",))
+            return "cluster-a"
+
+        async def fetch(self, sql, *params):
+            calls.append(("query",))
+            return [(1,)]
+
+        async def close(self):
+            calls.append(("close",))
+
+    async def connect(_dsn):
+        return _Connection()
+
+    rows = _postgres_fetch_rows_in_process(
+        "postgresql://runtime/database",
+        "SELECT 1",
+        (),
+        connect=connect,
+        expected_cluster_identity="cluster-a",
+        statement_timeout_ms=2500,
+    )
+
+    assert rows == [[1]]
+    assert [call[0] for call in calls] == [
+        "begin",
+        "timeout",
+        "identity",
+        "query",
+        "end",
+        "close",
+    ]
+    _kind, sql, params = calls[1]
+    # SET LOCAL semantics: is_local=true, so nothing outlives the transaction.
+    assert "set_config('statement_timeout', $1, true)" in sql
+    assert params == ("2500",)
+
+
+@pytest.mark.parametrize("value", [0, -1, True, "5000", 1.5])
+def test_asyncpg_worker_refuses_a_malformed_statement_timeout(value):
+    from kestrel_sovereign._doctor_postgres_probe import (
+        ProbeError,
+        _statement_timeout_ms,
+    )
+
+    with pytest.raises(ProbeError):
+        _statement_timeout_ms({"statement_timeout_ms": value})
+
+
+def test_a_cancelled_statement_is_doctors_timeout_not_a_database_fault():
+    """57014 is doctor's own deadline firing: no integrity or grant claim."""
+
+    from kestrel_sovereign.doctor import (
+        _edge_probe_left_governance_unexamined,
+        _postgres_probe_failure_kind,
+        _postgres_unreadable,
+        _PostgresProbeQueryError,
+    )
+
+    error = _PostgresProbeQueryError(
+        "canceling statement due to statement timeout", sqlstate="57014"
+    )
+
+    assert _postgres_probe_failure_kind(error) == "diagnostic_timeout"
+    assert _edge_probe_left_governance_unexamined(
+        _postgres_unreadable(error, reason="edge read cancelled")
+    )
+
+
+class _ClockedProcess:
+    """A worker on a wedged database: it uses its whole wait every time."""
+
+    returncode = None
+
+    def __init__(self, clock, waits):
+        self.clock = clock
+        self.waits = waits
+
+    def communicate(self, payload=None, timeout=None):
+        import subprocess
+
+        if payload is None:
+            return "", ""
+        self.waits.append((timeout, json.loads(payload)["statement_timeout_ms"]))
+        self.clock[0] += timeout
+        raise subprocess.TimeoutExpired("probe", timeout)
+
+    def kill(self):
+        pass
+
+
+def test_a_run_spends_at_most_its_postgres_budget(tmp_path, monkeypatch):
+    """Probes stop starting once the run's budget is used, however many ask."""
+
+    import subprocess
+
+    from kestrel_sovereign import doctor
+
+    clock = [1000.0]
+    waits: list[tuple[float, int]] = []
+    started = []
+
+    def popen(*_args, **_kwargs):
+        started.append(1)
+        return _ClockedProcess(clock, waits)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(doctor.time, "monotonic", lambda: clock[0])
+
+    @doctor._bounded_postgres_time
+    def thirty_probes():
+        outcomes = []
+        for _ in range(30):
+            try:
+                doctor._fetch_postgres_rows_isolated(
+                    "postgresql://wedged/database",
+                    "SELECT 1",
+                    postgres_env={},
+                    postgres_cwd=str(tmp_path),
+                )
+            except doctor._PostgresProbeTimeoutError as exc:
+                outcomes.append(str(exc))
+        return outcomes
+
+    outcomes = thirty_probes()
+
+    cap = doctor._PostgresBudget.cap(5)
+    assert cap == 60
+    assert clock[0] - 1000.0 <= cap
+    assert len(started) == 6
+    assert len(outcomes) == 30
+    assert all("budget of 60 s" in item for item in outcomes[6:])
+    # Every started probe asked the server to cancel before doctor gives up.
+    assert all(statement_ms <= wait * 1000 for wait, statement_ms in waits)
+    assert doctor._POSTGRES_BUDGET.get() is None
+
+
+def test_the_last_probe_gets_only_what_is_left_of_the_budget(tmp_path, monkeypatch):
+    import subprocess
+
+    from kestrel_sovereign import doctor
+
+    clock = [0.0]
+    waits: list[tuple[float, int]] = []
+    monkeypatch.setattr(
+        subprocess, "Popen", lambda *_a, **_k: _ClockedProcess(clock, waits)
+    )
+    monkeypatch.setattr(doctor.time, "monotonic", lambda: clock[0])
+    budget = doctor._PostgresBudget()
+    budget.spent = 52.0
+    token = doctor._POSTGRES_BUDGET.set(budget)
+    try:
+        with pytest.raises(doctor._PostgresProbeTimeoutError):
+            doctor._fetch_postgres_rows_isolated(
+                "postgresql://wedged/database",
+                "SELECT 1",
+                postgres_env={},
+                postgres_cwd=str(tmp_path),
+            )
+    finally:
+        doctor._POSTGRES_BUDGET.reset(token)
+
+    assert waits == [(8.0, 3000)]
+    assert budget.spent == 60.0
+
+
+def test_diagnose_runs_under_a_postgres_budget(tmp_path, monkeypatch):
+    from kestrel_sovereign import doctor
+
+    seen = []
+    monkeypatch.setattr(
+        doctor,
+        "_check_postgres_hold_readiness",
+        lambda *_args: seen.append(doctor._POSTGRES_BUDGET.get()),
+    )
+
+    diagnose(tmp_path)
+
+    assert len(seen) == 1
+    assert isinstance(seen[0], doctor._PostgresBudget)
+    assert doctor._POSTGRES_BUDGET.get() is None
+
+
+def test_hold_table_reads_are_bounded(tmp_path, monkeypatch):
+    """A Hold table is read with LIMIT, and one past the limit is refused."""
+
+    from kestrel_sovereign import doctor
+
+    monkeypatch.setattr(doctor, "_POSTGRES_HOLD_ROW_LIMIT", 2)
+    latch_rows = [("agent", "a"), ("agent", "b"), ("agent", "c")]
+    queried = []
+
+    def fetch(_dsn, sql, _params=(), **_kwargs):
+        queried.append(sql)
+        if sql == doctor._POSTGRES_HOLD_SCHEMA_SQL:
+            return [("hold_latches",)]
+        if sql in (
+            doctor._POSTGRES_HOLD_NAMED_SCHEMA_OBJECTS_SQL,
+            doctor._POSTGRES_HOLD_UNIQUE_KEYS_SQL,
+        ):
+            return []
+        if sql.startswith("SELECT 1 FROM hold_latches"):
+            return []
+        if sql.startswith(doctor._POSTGRES_HOLD_LATCHES_SQL):
+            return latch_rows
+        raise AssertionError(f"unexpected query: {sql}")
+
+    monkeypatch.setattr(doctor, "_fetch_postgres_rows_isolated", fetch)
+
+    with pytest.raises(ValueError, match="hold_latches holds more than 2 rows"):
+        doctor._read_postgres_hold_primary_state(
+            "postgresql://primary.example/kestrel",
+            cluster_identity="primary-cluster",
+            env={},
+            project_dir=tmp_path,
+        )
+    assert f"{doctor._POSTGRES_HOLD_LATCHES_SQL} LIMIT 3" in queried
+
+    del latch_rows[2]
+    snapshot = doctor._read_postgres_hold_primary_state(
+        "postgresql://primary.example/kestrel",
+        cluster_identity="primary-cluster",
+        env={},
+        project_dir=tmp_path,
+    )
+    assert snapshot.latch_rows == (("agent", "a"), ("agent", "b"))
+
+
+@pytest.mark.parametrize("backend", ["postgres"])
+def test_a_probe_query_is_cancelled_on_the_server_at_its_deadline(
+    tmp_path, backend
+):
+    """#4530 against real PostgreSQL: no orphaned query after the deadline."""
+
+    import asyncio
+    import time as _time
+
+    from kestrel_sovereign import doctor
+    from tests.utils.postgres_schema import postgres_test_url
+
+    url = postgres_test_url()
+    if not url:
+        pytest.skip("TEST_POSTGRES_URL is required for the PostgreSQL case")
+    marker = f"kestrel-4530-{os.getpid()}-{_time.monotonic_ns()}"
+    environment = dict(os.environ)
+    environment["KESTREL_DOCTOR_POSTGRES_TIMEOUT_SECONDS"] = "1"
+
+    started = _time.monotonic()
+    with pytest.raises(doctor._PostgresProbeQueryError) as raised:
+        doctor._fetch_postgres_rows_isolated(
+            url,
+            f"SELECT pg_sleep(30), '{marker}'",
+            postgres_env=environment,
+            postgres_cwd=str(tmp_path),
+        )
+    elapsed = _time.monotonic() - started
+
+    assert raised.value.sqlstate == "57014"
+    assert doctor._postgres_probe_failure_kind(raised.value) == "diagnostic_timeout"
+    assert elapsed < 6
+
+    async def still_running() -> int:
+        import asyncpg
+
+        connection = await asyncpg.connect(url)
+        try:
+            return await connection.fetchval(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE state = 'active' AND query LIKE $1 "
+                "AND pid <> pg_backend_pid()",
+                f"%{marker}%",
+            )
+        finally:
+            await connection.close()
+
+    assert asyncio.run(still_running()) == 0

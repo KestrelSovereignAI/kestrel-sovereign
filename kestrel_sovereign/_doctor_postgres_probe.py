@@ -62,6 +62,35 @@ def _emit_phase(*, connected: bool) -> None:
     sys.stderr.flush()
 
 
+_SET_STATEMENT_TIMEOUT_SQL = (
+    "SELECT pg_catalog.set_config('statement_timeout', $1, true)"
+)
+
+
+async def _query(
+    connection,
+    sql: str,
+    params: tuple | list,
+    *,
+    expected_cluster_identity: str | None,
+):
+    if expected_cluster_identity is not None:
+        actual_cluster_identity = await connection.fetchval(
+            "SELECT system_identifier::text "
+            "FROM pg_catalog.pg_control_system()"
+        )
+        if (
+            not isinstance(actual_cluster_identity, str)
+            or not actual_cluster_identity.strip()
+            or actual_cluster_identity != expected_cluster_identity
+        ):
+            raise ProbeQueryError(
+                "diagnostic query connection is not on the expected "
+                "PostgreSQL cluster"
+            )
+    return await connection.fetch(sql, *params)
+
+
 async def _fetch_rows(
     dsn: str,
     sql: str,
@@ -69,6 +98,7 @@ async def _fetch_rows(
     *,
     connect=None,
     expected_cluster_identity: str | None = None,
+    statement_timeout_ms: int | None = None,
 ) -> list:
     if connect is None:
         try:
@@ -87,21 +117,27 @@ async def _fetch_rows(
 
     _emit_phase(connected=True)
     try:
-        if expected_cluster_identity is not None:
-            actual_cluster_identity = await connection.fetchval(
-                "SELECT system_identifier::text "
-                "FROM pg_catalog.pg_control_system()"
+        if statement_timeout_ms is None:
+            records = await _query(
+                connection,
+                sql,
+                params,
+                expected_cluster_identity=expected_cluster_identity,
             )
-            if (
-                not isinstance(actual_cluster_identity, str)
-                or not actual_cluster_identity.strip()
-                or actual_cluster_identity != expected_cluster_identity
-            ):
-                raise ProbeQueryError(
-                    "diagnostic query connection is not on the expected "
-                    "PostgreSQL cluster"
+        else:
+            # The server enforces the deadline itself (#4530): a worker the
+            # parent kills cannot leave its query running. SET LOCAL scope,
+            # so nothing outlives this transaction, even through a pooler.
+            async with connection.transaction():
+                await connection.fetchval(
+                    _SET_STATEMENT_TIMEOUT_SQL, str(statement_timeout_ms)
                 )
-        records = await connection.fetch(sql, *params)
+                records = await _query(
+                    connection,
+                    sql,
+                    params,
+                    expected_cluster_identity=expected_cluster_identity,
+                )
     except ProbeQueryError:
         with contextlib.suppress(Exception):
             await connection.close()
@@ -133,6 +169,7 @@ def fetch_rows_in_process(
     *,
     connect=None,
     expected_cluster_identity: str | None = None,
+    statement_timeout_ms: int | None = None,
 ) -> list:
     """Connect and query through asyncpg in the current process."""
     return asyncio.run(
@@ -142,8 +179,18 @@ def fetch_rows_in_process(
             params,
             connect=connect,
             expected_cluster_identity=expected_cluster_identity,
+            statement_timeout_ms=statement_timeout_ms,
         )
     )
+
+
+def _statement_timeout_ms(request: dict) -> int | None:
+    value = request.get("statement_timeout_ms")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ProbeError("statement_timeout_ms must be a positive integer")
+    return value
 
 
 def main() -> None:
@@ -155,6 +202,7 @@ def main() -> None:
             request["sql"],
             request.get("params", []),
             expected_cluster_identity=request.get("expected_cluster_identity"),
+            statement_timeout_ms=_statement_timeout_ms(request),
         )
         output = json.dumps({"ok": True, "rows": rows})
     except ProbeConnectionError as exc:
