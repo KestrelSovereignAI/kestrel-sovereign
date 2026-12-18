@@ -48,6 +48,15 @@ def _manager(config, monkeypatch, backend=None):
     manager = DeployManager(config=config)
     backend = backend or FakeReleaseBackend()
     monkeypatch.setattr(manager, "_get_provider", lambda *a, **kw: backend)
+    # Every session the deploy creates, even one a failure later removes.
+    manager.sessions_created = []
+    add_session = manager.add_session
+
+    async def recording_add_session(session):
+        manager.sessions_created.append(session.service_name)
+        await add_session(session)
+
+    monkeypatch.setattr(manager, "add_session", recording_add_session)
 
     async def ready(*_args, **_kwargs):
         return ReadinessCheck(status=ReadinessStatus.READY, gate="stubbed")
@@ -65,6 +74,7 @@ async def test_deploy_pins_the_digest_and_every_secret(monkeypatch):
     result = await manager.deploy_profile("rel", tag="v2.0.0")
 
     assert result["success"] is True, result
+    assert manager.sessions_created == ["kestrel-rel"]
     assert backend.digest_reads == [("kestrel", "v2.0.0")]
     assert backend.resolved == ["kestrel-openai-key", "kestrel-stripe:4"]
     (call,) = backend.deploy_calls
@@ -91,7 +101,7 @@ async def test_secret_substitution_is_refused_without_echoing_it(monkeypatch):
     assert "sk-live-should-not-appear" not in result["error"]
     assert "LEAKED_VALUE" not in result["error"]
     assert backend.resolved == [] and backend.deploy_calls == []
-    assert await manager.get_session("kestrel-rel") is None
+    assert manager.sessions_created == []
 
 
 async def test_non_string_secret_entry_is_refused(monkeypatch):
@@ -130,7 +140,8 @@ async def test_digest_failure_leaves_no_session(monkeypatch):
     assert result["success"] is False
     assert "has no manifest for kestrel:v2.0.0" in result["error"]
     assert backend.resolved == [] and backend.deploy_calls == []
-    assert await manager.get_session("kestrel-rel") is None
+    # Refused before a session exists, not created and then cleaned up.
+    assert manager.sessions_created == []
 
 
 async def test_secret_failure_leaves_no_session(monkeypatch):
@@ -145,7 +156,7 @@ async def test_secret_failure_leaves_no_session(monkeypatch):
     assert result["success"] is False
     assert "secrets.K: Secret Manager has no current version" in result["error"]
     assert backend.deploy_calls == []
-    assert await manager.get_session("kestrel-rel") is None
+    assert manager.sessions_created == []
 
 
 @pytest.mark.parametrize(
