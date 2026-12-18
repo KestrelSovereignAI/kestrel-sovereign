@@ -82,6 +82,10 @@ class SponsorBudget:
         if receipts_only:
             if provider_limit is not None:
                 raise BudgetConflict("A receipts-only host cannot approve a provider")
+            if not await conn.fetchval(
+                "SELECT to_regclass('kestrel_sponsor_budgets') IS NOT NULL"
+            ):
+                raise BudgetConflict("No spending window has been authorized")
             view = await self.snapshot(conn)
             if view.window != window:
                 raise BudgetConflict("Receipts belong to another spending window")

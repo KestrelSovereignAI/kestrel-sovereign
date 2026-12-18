@@ -663,9 +663,10 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
                     async def hold_until_expired():
                         nonlocal passed_debit
                         passed_debit = True
-                        await asyncio.sleep(
-                            max(0, (until - datetime.now(UTC)).total_seconds())
-                        )
+                        while (
+                            remaining := (until - datetime.now(UTC)).total_seconds()
+                        ) > 0:
+                            await asyncio.sleep(remaining)
 
                     with (
                         bind_native_execution_admission(hold_until_expired),
@@ -797,6 +798,17 @@ async def test_reconstructed_grant_cannot_extend_original_claim(ledger):
     async with pool.acquire() as conn, conn.transaction():
         assert not await SponsorBudget(budget.campaign).authorize_dispatch(
             conn, window, b"expiry", b"owner", 1, expires_at=window.ends_at
+        )
+
+
+async def test_receipts_before_first_install_cannot_create_a_ledger(ledger):
+    pool, budget, window = ledger
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL search_path = pg_catalog")
+        with pytest.raises(BudgetConflict, match="No spending window"):
+            await budget.activate(conn, window, receipts_only=True)
+        assert await conn.fetchval(
+            "SELECT to_regclass('kestrel_sponsor_budgets') IS NULL"
         )
 
 

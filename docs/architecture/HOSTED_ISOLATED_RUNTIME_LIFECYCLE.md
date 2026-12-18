@@ -84,8 +84,16 @@ public destination, credential and prices after native admission. Local
 routes and private gateways cannot be redirected to the public provider.
 Configure a working public OpenRouter route for the host before sponsorship.
 The host supplies the route, and the sponsor supplies the payment credential.
-The public endpoint catalog must cover each attempt. Additional cache writes,
+Set `provider_slug` to the approved OpenRouter routing prefix. Each request
+restricts selection to that prefix and disables fallbacks. A prefix can
+include regional or service variants. Require the external provider limit
+to cover all eligible variants and any tariff changes between checks.
+Check the public endpoint catalog on every attempt. Additional cache writes,
 excess cache-read rates and unpriced surcharges stop dispatch before a debit.
+Core commits each debit in its own transaction. The final transport check
+honors the earliest deadline returned by `authorize_dispatch`, even when
+the last native admission check takes extra time. Expiry after debit
+keeps the amount reserved until reconciliation.
 Complete companion bootstrap before starting a sponsored conversation. Only
 registered, priced tools can request a sponsored approval prompt. Built-in
 and feature commands can pay wallets directly. Sponsored command handling
