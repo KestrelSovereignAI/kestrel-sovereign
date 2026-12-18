@@ -30,9 +30,6 @@ DEFAULT_TERMINATE_GRACE_SECONDS = 2.0
 DEFAULT_REAP_TIMEOUT_SECONDS = 5.0
 _DRAIN_CHUNK_BYTES = 65_536
 _GROUP_POLL_SECONDS = 0.05
-_PROC_ROOT = "/proc"
-# ``/proc/<pid>/stat`` states of a process that can never run again.
-_DEAD_PROCESS_STATES = frozenset({b"Z", b"X"})
 _T = TypeVar("_T")
 
 
@@ -59,59 +56,39 @@ def _signal_process_tree(
             proc.send_signal(process_signal)
 
 
-def _group_is_only_zombies(process_group_id: int) -> bool:
-    """Whether ``/proc`` shows the group's members are all zombies.
+def _reap_exited_group_members(proc: asyncio.subprocess.Process) -> None:
+    """Reap members of the private group that exited as children of Kestrel.
 
-    ``killpg(pgid, 0)`` succeeds while any member exists, zombies included.
-    When the parent of an orphaned descendant never reaps it (Kestrel running
-    as PID 1 without an init, or as a child subreaper), a SIGKILLed group stays
-    visible to that probe forever even though nothing in it can run.
+    A descendant orphaned by the subprocess's exit is re-parented to the
+    nearest child subreaper or, failing that, to PID 1. When Kestrel is either
+    (``exec uvicorn`` in a container with no init), the orphan becomes Kestrel's
+    child. Nothing else will ever wait on it, so once it exits its zombie keeps
+    the group visible to ``killpg(pgid, 0)`` forever and holds a PID (#4514).
 
-    Returns ``True`` only when at least one member is visible and every visible
-    member is in state ``Z`` or ``X``. Without a readable ``/proc`` (macOS, BSD,
-    restricted mounts) or with no visible member, it returns ``False`` so the
-    caller keeps the conservative ``killpg`` answer.
+    ``waitpid(-pgid, WNOHANG)`` collects only exited children whose process
+    group is this one, so live members, unrelated children, and processes
+    owned by other parents are untouched. It runs only after asyncio has
+    reaped the root (``returncode`` set): until then the root is still a
+    child in this group and reaping it here would steal its exit status.
     """
 
-    saw_member = False
-    try:
-        entries = os.scandir(_PROC_ROOT)
-    except OSError:
-        return False
-    with entries:
-        for entry in entries:
-            if not entry.name.isdigit():
-                continue
-            try:
-                with open(os.path.join(entry.path, "stat"), "rb") as stat_file:
-                    stat = stat_file.read()
-            except OSError:
-                # The process exited between listing and reading.
-                continue
-            # ``comm`` (field 2) may contain spaces and parentheses, so split
-            # on the last ``)``; ``state`` and ``pgrp`` follow it.
-            _, separator, rest = stat.rpartition(b")")
-            fields = rest.split()
-            if not separator or len(fields) < 3:
-                continue
-            try:
-                member_group = int(fields[2])
-            except ValueError:
-                continue
-            if member_group != process_group_id:
-                continue
-            saw_member = True
-            if fields[0] not in _DEAD_PROCESS_STATES:
-                return False
-    return saw_member
+    if proc.returncode is None:
+        return
+    while True:
+        try:
+            reaped_pid, _ = os.waitpid(-proc.pid, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if reaped_pid == 0:
+            return
 
 
 def _process_tree_alive(proc: asyncio.subprocess.Process) -> bool:
     """Whether the retained private group still has a live member.
 
-    A group whose remaining members are all zombies counts as dead: they can
-    no longer run, and when Kestrel is PID 1 nothing will ever reap orphaned
-    zombies, so waiting on them cannot succeed (#4514).
+    Exited members that are Kestrel's own children are reaped first (see
+    ``_reap_exited_group_members``); otherwise their zombies would keep the
+    group alive to the probe indefinitely (#4514).
 
     Windows limitation: there is no process-group probe analogous to POSIX
     ``killpg(pid, 0)``, so liveness degrades to the root's return code. A
@@ -124,13 +101,14 @@ def _process_tree_alive(proc: asyncio.subprocess.Process) -> bool:
 
     if is_windows():
         return proc.returncode is None
+    _reap_exited_group_members(proc)
     try:
         os.killpg(proc.pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
-    return not _group_is_only_zombies(proc.pid)
+    return True
 
 
 async def _force_kill_windows_tree(

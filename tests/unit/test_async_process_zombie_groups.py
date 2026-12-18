@@ -1,14 +1,20 @@
-"""A process group left holding only zombies is dead, not alive (#4514).
+"""Exited members of a private process group are reaped, not counted (#4514).
 
 When Kestrel runs as PID 1 with no init (``exec uvicorn`` in the Cloud Run and
-multi-agent images), orphaned grandchildren are re-parented to Kestrel and
-nothing reaps them. ``killpg(pgid, 0)`` keeps succeeding on those zombies, so
-detached cleanup used to raise ``SubprocessCleanupError`` every time.
+multi-agent images), a grandchild orphaned by its subprocess parent is
+re-parented to Kestrel. Nothing reaped it, so its zombie kept
+``killpg(pgid, 0)`` succeeding and detached cleanup raised
+``SubprocessCleanupError`` every time.
+
+These tests build that state with real processes: members spawned straight
+into a group as children of the test process stand in for adopted orphans.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
+import signal
 import subprocess
 import sys
 import textwrap
@@ -19,69 +25,90 @@ import pytest
 
 from kestrel_sovereign import _async_process
 
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
-GROUP = 4242
 
-
-def _write_stat(proc_root: Path, pid: int, comm: str, state: str, pgrp: int) -> None:
-    (proc_root / str(pid)).mkdir()
-    (proc_root / str(pid) / "stat").write_text(
-        f"{pid} ({comm}) {state} 1 {pgrp} {pgrp} 0 -1 4194560 0 0 0 0\n"
-    )
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32", reason="POSIX process groups only"
+)
 
 
 @pytest.fixture
-def fake_group(monkeypatch, tmp_path):
-    """A POSIX group that ``killpg`` reports as existing, with a fake ``/proc``."""
+def spawned():
+    """Spawn children into a chosen process group; reap any the test leaves."""
 
-    proc_root = tmp_path / "proc"
-    proc_root.mkdir()
-    (proc_root / "self").mkdir()  # non-numeric entries are skipped
-    monkeypatch.setattr(_async_process, "_PROC_ROOT", str(proc_root))
-    monkeypatch.setattr(_async_process, "is_windows", lambda: False)
-    monkeypatch.setattr(_async_process.os, "killpg", lambda pgid, sig: None)
-    return proc_root, SimpleNamespace(pid=GROUP, returncode=0)
+    pids: list[int] = []
+
+    def spawn(argv: list[str], process_group: int) -> int:
+        pid = os.posix_spawnp(argv[0], argv, os.environ, setpgroup=process_group)
+        pids.append(pid)
+        return pid
+
+    yield spawn
+    for pid in pids:
+        if _unreaped(pid):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+            with contextlib.suppress(ChildProcessError):
+                os.waitpid(pid, 0)
 
 
-def test_group_of_only_zombies_is_not_alive(fake_group):
-    proc_root, proc = fake_group
-    _write_stat(proc_root, GROUP + 1, "sleep", "Z", GROUP)
-    _write_stat(proc_root, GROUP + 2, "weird ) name (", "Z", GROUP)
-    _write_stat(proc_root, 7, "uvicorn", "S", 7)
+def _wait_until_exited(pid: int) -> None:
+    """Block until ``pid`` exits, leaving it an unreaped zombie."""
+
+    os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+
+
+def _unreaped(pid: int) -> bool:
+    """Whether ``pid`` is still a child of this process that nobody reaped."""
+
+    try:
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return False
+    return True
+
+
+def test_group_left_with_only_an_exited_child_is_dead_and_reaped(spawned):
+    leader = spawned(["sleep", "30"], 0)
+    member = spawned(["true"], leader)
+    _wait_until_exited(member)
+    os.kill(leader, signal.SIGKILL)
+    os.waitpid(leader, 0)  # what asyncio does for the root
+
+    proc = SimpleNamespace(pid=leader, returncode=-signal.SIGKILL)
 
     assert _async_process._process_tree_alive(proc) is False
+    assert not _unreaped(member)
 
 
-def test_group_with_one_running_member_is_alive(fake_group):
-    proc_root, proc = fake_group
-    _write_stat(proc_root, GROUP + 1, "sleep", "Z", GROUP)
-    _write_stat(proc_root, GROUP + 2, "worker", "S", GROUP)
+def test_unreaped_root_is_left_for_asyncio(spawned):
+    """The root's exit status belongs to asyncio: never reap it first."""
 
-    assert _async_process._process_tree_alive(proc) is True
+    root = spawned(["true"], 0)
+    _wait_until_exited(root)
 
-
-def test_group_with_no_visible_member_keeps_killpg_answer(fake_group):
-    """Hidden ``/proc`` entries must not turn an unseen live member into dead."""
-
-    proc_root, proc = fake_group
-    _write_stat(proc_root, 7, "uvicorn", "S", 7)
+    proc = SimpleNamespace(pid=root, returncode=None)
 
     assert _async_process._process_tree_alive(proc) is True
+    assert _unreaped(root)
 
 
-def test_unreadable_proc_keeps_killpg_answer(fake_group, monkeypatch, tmp_path):
-    _, proc = fake_group
-    monkeypatch.setattr(_async_process, "_PROC_ROOT", str(tmp_path / "missing"))
+def test_live_member_keeps_group_alive(spawned):
+    leader = spawned(["sleep", "30"], 0)
+    member = spawned(["sleep", "30"], leader)
+    os.kill(leader, signal.SIGKILL)
+    os.waitpid(leader, 0)
+
+    proc = SimpleNamespace(pid=leader, returncode=-signal.SIGKILL)
 
     assert _async_process._process_tree_alive(proc) is True
+    assert _unreaped(member)
 
 
 _ORPHAN_REAPER_PROGRAM = textwrap.dedent(
     """
     import asyncio
     import ctypes
-    import os
     import sys
 
     from kestrel_sovereign._async_process import (
@@ -96,7 +123,7 @@ _ORPHAN_REAPER_PROGRAM = textwrap.dedent(
 
     async def main():
         # The child forks a grandchild and exits. Like PID 1, this process
-        # inherits the orphan and, like uvicorn, never reaps it.
+        # adopts the orphan, and like uvicorn it never waits on it.
         proc = await start_async_process(
             ["/bin/sh", "-c", "sleep 30 & exit 0"],
         )
@@ -109,9 +136,11 @@ _ORPHAN_REAPER_PROGRAM = textwrap.dedent(
 )
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs /proc and prctl")
-def test_orphaned_grandchild_zombie_does_not_fail_cleanup_under_reaper():
-    """The issue's scenario: Kestrel adopts an orphan it never reaps."""
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="needs PR_SET_CHILD_SUBREAPER"
+)
+def test_orphaned_grandchild_does_not_fail_cleanup_under_reaper():
+    """The issue's scenario: Kestrel adopts an orphan it never waits on."""
 
     result = subprocess.run(
         [sys.executable, "-c", _ORPHAN_REAPER_PROGRAM],
@@ -120,6 +149,7 @@ def test_orphaned_grandchild_zombie_does_not_fail_cleanup_under_reaper():
         capture_output=True,
         text=True,
         timeout=30,
+        check=False,
     )
 
     assert result.returncode == 0, result.stderr[-2000:]
