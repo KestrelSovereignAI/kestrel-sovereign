@@ -419,6 +419,37 @@ async def test_nothing_is_written_while_an_earlier_update_runs(seeded, operation
     assert _writes(seeded) == []
 
 
+async def test_a_rollback_to_an_inactive_revision_activates_nothing_while_an_update_runs(
+    seeded,
+):
+    await seeded.provider.quiesce(seeded.profile, **WAIT)
+    seeded.fake.updates_outlast_the_wait = True
+    with pytest.raises(DeployManagerError, match="may yet apply"):
+        await _create(seeded)
+    seeded.fake.updates_outlast_the_wait = False
+    seeded.fake.calls.clear()
+
+    with pytest.raises(DeployManagerError, match="provisioningState=InProgress: an earlier"):
+        await seeded.provider.rollback(seeded.live, seeded.live_image, **ACTIVATE)
+    assert _writes(seeded) == []
+    assert seeded.fake._revision("frinz-api", seeded.live.name).active is False
+
+
+async def test_a_create_whose_update_still_runs_is_not_done(seeded):
+    """The revision is there at 0%, but the update creating it has not finished."""
+    apps = seeded.fake.container_apps
+    update = apps.begin_update
+
+    def created_but_running(**kwargs: Any) -> Any:
+        poller = update(**kwargs)
+        seeded.app().provisioning_state = "InProgress"
+        return poller
+
+    apps.begin_update = created_but_running
+    with pytest.raises(DeployManagerError, match="provisioningState=InProgress after creating"):
+        await _create(seeded)
+
+
 async def test_a_rollback_during_a_quiesce_write_that_may_apply_is_refused(seeded):
     """The review's regime (a) case: the rollback must not report success.
 
