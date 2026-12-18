@@ -1659,6 +1659,11 @@ class PostgresBackend(DatabaseBackend):
         ``TIMESTAMPTZ`` use :class:`TimestamptzParameter` explicitly; preserve
         an aware value there (normalizing to UTC) so its absolute instant does
         not become process-local wall time before asyncpg sees it.
+
+        An aware datetime bound to a naive column is converted to UTC before
+        its offset is dropped (#4533). Naive stored timestamps mean UTC
+        everywhere they are read (``parse_stored_timestamp``), so dropping a
+        ``+02:00`` offset as-is would store the instant two hours late.
         """
         adapted: list[Any] = []
         for param in params:
@@ -1669,6 +1674,8 @@ class PostgresBackend(DatabaseBackend):
                 else:
                     adapted.append(value)
             elif isinstance(param, datetime) and param.tzinfo is not None:
+                if param.utcoffset() is not None:
+                    param = param.astimezone(timezone.utc)
                 adapted.append(param.replace(tzinfo=None))
             else:
                 adapted.append(param)

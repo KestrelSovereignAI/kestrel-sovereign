@@ -8651,12 +8651,13 @@ async def test_postgres_durable_owner_and_recovery_binds_preserve_aware_utc_inst
     assert expected in bound_instants
     assert all("::TIMESTAMPTZ" in query for query, _params in captured[1:])
 
-    # The generic Postgres path retains its legacy naive TIMESTAMP behavior.
+    # The generic Postgres path still binds naive values for legacy TIMESTAMP
+    # columns, as the UTC wall time of an aware one (#4533).
     naive = datetime(2026, 8, 10, 12)
     legacy_aware = datetime(2026, 8, 10, 7, tzinfo=timezone(timedelta(hours=-5)))
     assert PostgresBackend._strip_tz((naive, legacy_aware)) == (
         naive,
-        legacy_aware.replace(tzinfo=None),
+        datetime(2026, 8, 10, 12),
     )
 
     class _SQLiteBackend:
