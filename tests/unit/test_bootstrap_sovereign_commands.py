@@ -11,6 +11,7 @@ from kestrel_sovereign.command_handler import CommandHandler
 from kestrel_sovereign.command_policy import (
     AGENT_IDENTITY_REVISION_COMMANDS,
     AGENT_RUNTIME_MUTATION_COMMANDS,
+    GENESIS_AUDIT_BYPASS_COMMANDS,
     HOST_ADMIN_COMMANDS,
     RECOVERY_COMMAND_POLICY,
     RECOVERY_COMMANDS,
@@ -206,6 +207,20 @@ async def test_one_shot_legacy_policy_cannot_split_routing_from_authorization(*,
     )
     assert next(one_shot_sovereign_commands) == "!reanchor-constitution"
     agent._handle_bootstrap.assert_not_awaited()
+
+
+def test_every_safe_mode_command_bypasses_locked_turn_admission():
+    """#4462: no Safe Mode command can reach locked turn admission.
+
+    Locked admission reports a latched restriction with
+    ``safe_mode_cognition_block``, which returns ``None`` for a Safe Mode
+    command, and fails closed when nothing is latched. Every such command
+    returns from the genesis gate before the lock, so inside it ``None``
+    means "nothing latched". A Safe Mode command outside the bypass set
+    would need a behaviour chosen for it there; this guards that drift.
+    """
+    assert SAFE_MODE_COMMANDS <= GENESIS_AUDIT_BYPASS_COMMANDS
+    assert SAFE_MODE_COMMANDS - GENESIS_AUDIT_BYPASS_COMMANDS == frozenset()
 
 
 def test_recovery_policy_is_complete_immutable_and_authority_derived():

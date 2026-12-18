@@ -1916,6 +1916,8 @@ class AsyncConversationStore:
         rendered_content: Optional[str],
         model: Optional[str],
         provider: Optional[str],
+        *,
+        embed: bool = True,
     ) -> _PreparedConversationWrite:
         """Do provider/lexical prework before any semantic lifecycle fence.
 
@@ -1923,6 +1925,10 @@ class AsyncConversationStore:
         intentionally separate so semantic recall can fence only the brief
         canonical-liveness check plus INSERT, rather than a network embedding
         request or token-index write.
+
+        ``embed=False`` skips the provider embedding entirely: the row is
+        written with a NULL ``embedding_vec`` and ``embedding_profile_id``,
+        the state :meth:`_maybe_embed` leaves after a failed request (#4462).
         """
         meta = dict(metadata) if metadata else {}
 
@@ -1953,7 +1959,7 @@ class AsyncConversationStore:
 
         # Compute the embedding from plaintext before the final INSERT so it
         # can still be co-written without an autoincrement-id round trip.
-        embedding_vec_val = await self._maybe_embed(content)
+        embedding_vec_val = await self._maybe_embed(content) if embed else None
         profile_id: Optional[str] = None
         embedding_service: Optional[Any] = None
         embedding_drop: Optional[DroppedConversationEmbedding] = None

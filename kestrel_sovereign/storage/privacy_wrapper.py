@@ -3502,7 +3502,9 @@ class PrivacyEnforcingStorage:
                                session_id: Optional[str] = None,
                                rendered_content: Optional[str] = None,
                                model: Optional[str] = None,
-                               provider: Optional[str] = None) -> int | None:
+                               provider: Optional[str] = None,
+                               *,
+                               embed: bool = True) -> int | None:
         """
         Add a conversation entry, returning its canonical row ID when persisted.
 
@@ -3518,6 +3520,8 @@ class PrivacyEnforcingStorage:
             rendered_content: Write-once transport bytes for byte-stable
                 cache replay (#1402); anonymized identically to ``content``
                 so the redacted bytes match what was actually sent.
+            embed: When False, a persisted row is written without requesting
+                a provider embedding; it stores no vector (#4462).
         """
         if self._privacy_config.is_ephemeral():
             raise PrivacyViolationError(
@@ -3563,6 +3567,7 @@ class PrivacyEnforcingStorage:
                 rendered_content=processed_rendered,
                 model=model,
                 provider=provider,
+                embed=embed,
             )
     
     async def resolve_session_id(self, provided: Optional[str]) -> Optional[str]:

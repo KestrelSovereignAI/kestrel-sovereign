@@ -573,7 +573,9 @@ class AsyncStorage:
                                session_id: Optional[str] = None,
                                rendered_content: Optional[str] = None,
                                model: Optional[str] = None,
-                               provider: Optional[str] = None) -> int:
+                               provider: Optional[str] = None,
+                               *,
+                               embed: bool = True) -> int:
         """Add a conversation message and return its canonical row ID.
 
         A caller-owned transaction still owns the final commit. The receipt
@@ -589,6 +591,8 @@ class AsyncStorage:
                 cache replay (#1402); see AsyncConversationStore.add_conversation.
             model: Concrete model that produced this message.
             provider: Resolved provider route that produced this message.
+            embed: When False, no provider embedding is requested and the
+                row stores no vector (#4462).
         """
         if not self._initialized:
             await self.initialize()
@@ -607,6 +611,7 @@ class AsyncStorage:
             rendered_content,
             model,
             provider,
+            embed=embed,
         )
         # Token-first lexical work happens before the canonical fence.  Keep
         # its exact handle even if the prepared object later clears it: an

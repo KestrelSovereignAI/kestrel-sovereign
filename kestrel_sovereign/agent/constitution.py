@@ -46,6 +46,27 @@ class ConstitutionIntegrityAttestationError(RuntimeError):
     """The final native integrity proof refused an otherwise positive audit."""
 
 
+class _DueAuditOutcome(Enum):
+    """How one due full integrity audit ended (#4462).
+
+    The periodic path ignores it. Locked turn admission admits only on
+    ``RECORDED`` and refuses on every other outcome.
+    """
+
+    #: The verifier passed and the success was durably recorded.
+    RECORDED = "recorded"
+    #: The verifier found an integrity failure; Safe Mode entry was attempted.
+    FAILED = "failed"
+    #: The verifier passed, but the success could not be durably recorded.
+    NOT_RECORDED = "not_recorded"
+    #: The durable due marker for a future-dated audit time was not written,
+    #: so the verifier was not run.
+    MARKER_FAILED = "marker_failed"
+    #: A concurrent refusal invalidated this transition; nothing more was
+    #: recorded, and that refusal owns the cause.
+    TRANSITION_LOST = "transition_lost"
+
+
 class SafeModeCause(str, Enum):
     """Why cognition is restricted.
 
@@ -1318,58 +1339,90 @@ class ConstitutionMixin:
             return
         now = ConstitutionMixin._constitution_now(self)
         self._interaction_count += 1
-        if self._last_audit_time > now:
-            if not await ConstitutionMixin._begin_explicit_constitution_audit(
-                self, reason="future_deadline_verification"
-            ):
-                return
-        elif not await ConstitutionMixin._persist_constitution_runtime_state(
+        # A future-dated audit time is always due. The shared audit routine
+        # writes its durable due marker in place of this ordinary persist.
+        if self._last_audit_time <= now and not await ConstitutionMixin._persist_constitution_runtime_state(
             self, now=now
         ):
             return
-
-        hours_since_audit = (now - self._last_audit_time).total_seconds() / 3600
 
         if (
             self._interaction_count >= self.AUDIT_INTERVAL
             or ConstitutionMixin._constitution_time_audit_due(now, self._last_audit_time)
         ):
-            logging.info(
-                f"Constitution audit triggered: "
-                f"interactions={self._interaction_count}, hours={hours_since_audit:.1f}"
+            await ConstitutionMixin._run_due_constitution_audit_locked(
+                self, audited_at=self._last_audit_time, now=now, source="periodic"
             )
-            is_valid, message = await self._verify_constitution_integrity()
-            if not ConstitutionMixin._constitution_transition_is_current(self):
-                return
 
+    async def _run_due_constitution_audit_locked(
+        self, *, audited_at: datetime, now: datetime, source: str
+    ) -> _DueAuditOutcome:
+        """Run one due full integrity audit under the held state guard (#4462).
+
+        Shared by the periodic path and locked turn admission. The caller has
+        already decided the audit is due from ``audited_at``, the last-audit
+        time it read; this does not decide again and does not count a turn.
+        ``source`` is recorded as the success event's reason.
+        """
+        if audited_at > now:
+            # A future-dated time cannot authorize anything. Persist the due
+            # marker first, so a failed verifier or Safe Mode write still
+            # forces another full audit on the next restart.
+            if not await ConstitutionMixin._begin_explicit_constitution_audit(
+                self, reason="future_deadline_verification"
+            ):
+                return _DueAuditOutcome.MARKER_FAILED
+        logging.info(
+            "Constitution audit triggered (%s): interactions=%s, hours=%.1f",
+            source,
+            self._interaction_count,
+            (now - audited_at).total_seconds() / 3600,
+        )
+        is_valid, message = await self._verify_constitution_integrity()
+        if not ConstitutionMixin._constitution_transition_is_current(self):
             if not is_valid:
-                # Constitution integrity failure - enter safe mode
-                await self.enter_safe_mode(f"Constitution audit failed: {message}")
+                # The refusal that invalidated this transition owns the cause,
+                # so this finding is not latched. It must not vanish unseen.
+                logging.critical(
+                    "Constitution audit failed after a concurrent restriction "
+                    "invalidated its transition; the finding was not latched: %s",
+                    message,
+                )
+            return _DueAuditOutcome.TRANSITION_LOST
+
+        if not is_valid:
+            # Constitution integrity failure - enter safe mode
+            outcome = _DueAuditOutcome.FAILED
+            await self.enter_safe_mode(f"Constitution audit failed: {message}")
+        else:
+            logging.info(f"Constitution audit passed: {message}")
+            recorded = await ConstitutionMixin._record_successful_constitution_audit_locked(
+                self, source=source, audited_at=now
+            )
+            if recorded:
+                outcome = _DueAuditOutcome.RECORDED
             else:
-                logging.info(f"Constitution audit passed: {message}")
-                recorded = await ConstitutionMixin._record_successful_constitution_audit_locked(
-                    self, source="periodic", audited_at=now
-                )
-                if not recorded:
-                    message = vars(self).get("_constitution_audit_commit_error") or "Constitution audit completion was not durably published"
-                    is_valid = False
+                outcome = _DueAuditOutcome.NOT_RECORDED
+                message = vars(self).get("_constitution_audit_commit_error") or "Constitution audit completion was not durably published"
+                is_valid = False
 
-            # Notify audit anchor feature if available
-            if not ConstitutionMixin._constitution_transition_is_current(self):
-                return
-            try:
-                for feature in getattr(self, 'features', {}).values():
-                    if type(feature).__name__ == 'AuditAnchorFeature':
-                        await feature.on_audit_complete({"is_valid": is_valid, "message": message})
-                        break
-            except Exception as e:
-                from kestrel_sovereign.execution_custody import (
-                    is_execution_control_error,
-                )
+        # Notify audit anchor feature if available
+        if not ConstitutionMixin._constitution_transition_is_current(self):
+            return _DueAuditOutcome.TRANSITION_LOST
+        try:
+            for feature in getattr(self, 'features', {}).values():
+                if type(feature).__name__ == 'AuditAnchorFeature':
+                    await feature.on_audit_complete({"is_valid": is_valid, "message": message})
+                    break
+        except Exception as e:
+            from kestrel_sovereign.execution_custody import (
+                is_execution_control_error,
+            )
 
-                if is_execution_control_error(e):
-                    raise
-                logging.warning(f"Audit anchor notification failed: {e}")
+            if is_execution_control_error(e):
+                raise
+            logging.warning(f"Audit anchor notification failed: {e}")
+        return outcome
 
     async def _verify_constitution_integrity(self) -> Tuple[bool, str]:
         """
@@ -1894,9 +1947,8 @@ class ConstitutionMixin:
             self._feature_lifecycle_repair_verified = False
 
         # Boot-time integrity enforcement must not depend on a provider. A
-        # consent reflection invokes an LLM (and model discovery), and the
-        # conversation event below requests a provider embedding. Replaying
-        # either on every cold restore both incurs cost and delays the safety
+        # consent reflection invokes an LLM (and model discovery). Replaying
+        # it on every cold restore both incurs cost and delays the safety
         # latch. The durable constitution-state event is the startup audit
         # record; retain the conversational notification only for a first
         # transition after the agent is ready.
@@ -1952,6 +2004,10 @@ class ConstitutionMixin:
         privacy_agent = getattr(self, "privacy_agent", None)
         if notify_conversation and privacy_agent is not None:
             try:
+                # Written under the state guard, and at turn admission under
+                # CONVERSATION as well. Depending on the route, a provider
+                # embedding can wait for tens of minutes or without bound, so
+                # the notice is stored without one (#4462).
                 await privacy_agent.add_conversation(
                     role="system",
                     content=f"SAFE MODE ACTIVATED: {reason}",
@@ -1960,6 +2016,7 @@ class ConstitutionMixin:
                         "reason": reason,
                         "timestamp": self._get_timestamp(),
                     },
+                    embed=False,
                 )
             except Exception as exc:  # noqa: BLE001 - boundary is already durable
                 from kestrel_sovereign.execution_custody import (
@@ -3714,28 +3771,70 @@ class ConstitutionMixin:
                     if store is None:
                         raise RuntimeError("Native constitutional runtime custody is unavailable at turn admission")
                     state, digest, receipt = await ConstitutionMixin._locked_turn_governance(self, store)
-                    if state is None or not state.generation:
-                        raise RuntimeError("Native constitutional runtime lifetime is missing at turn admission")
-                    if state.safe_mode:
-                        self._safe_mode = True
-                        self._safe_mode_reason = state.safe_mode_reason
-                        self._safe_mode_cause = state.safe_mode_cause or SafeModeCause.UNRECORDED.value
-                        return safe_mode_cognition_block(self, user_input)
-                    if (
-                        (state.revision, state.generation)
-                        != (self._constitution_state_revision, self._constitution_state_generation)
-                        or state.bootstrap_pending
-                        or state.last_successful_audit_at is None
-                        or state.interaction_count >= self.AUDIT_INTERVAL
-                        or ConstitutionMixin._constitution_time_audit_due(self._constitution_now(), state.last_successful_audit_at)
-                    ):
-                        raise RuntimeError("Native constitutional runtime custody changed or requires an integrity audit")
-                    from kestrel_sovereign.constitution.genesis_audit import (
-                        GENESIS_AUDIT_PASSED,
-                        validate_completed_genesis_audit,
+                    now = self._constitution_now()
+                    restricted, block, audit_due = ConstitutionMixin._locked_turn_admission_checks(
+                        self, state, digest, receipt, now=now, user_input=user_input,
                     )
-                    if not isinstance(receipt, Mapping) or validate_completed_genesis_audit(receipt, digest) != GENESIS_AUDIT_PASSED:
-                        raise RuntimeError("Native governing receipt changed at turn admission")
+                    if restricted:
+                        return block
+                    if audit_due:
+                        # The audit fell due after this turn's pre-lock check,
+                        # typically while it waited for CONVERSATION (#4462).
+                        # "Audit due" is not "state unavailable": run the
+                        # audit here, under the guard admission already holds,
+                        # and admit or refuse on its actual result.
+                        if (
+                            self._safe_mode is True
+                            or getattr(self, "_constitution_audit_pending", False) is True
+                        ):
+                            # A refusal latched only in memory leaves the
+                            # durable row clean. Blocked turns never consume
+                            # or reset the audit deadline, as in _maybe_audit.
+                            return ConstitutionMixin._locked_admission_refusal(
+                                self, user_input, "Constitutional cognition is already restricted in memory at turn admission",
+                            )
+                        outcome = await ConstitutionMixin._run_due_constitution_audit_locked(
+                            self,
+                            audited_at=state.last_successful_audit_at,
+                            now=now,
+                            source="turn_admission",
+                        )
+                        if outcome is _DueAuditOutcome.MARKER_FAILED:
+                            return ConstitutionMixin._locked_admission_refusal(
+                                self, user_input, "Durable audit marker was not written at turn admission",
+                            )
+                        if outcome is _DueAuditOutcome.FAILED:
+                            return ConstitutionMixin._locked_admission_refusal(
+                                self, user_input, "Integrity audit failed at turn admission",
+                            )
+                        if outcome is _DueAuditOutcome.NOT_RECORDED:
+                            return ConstitutionMixin._locked_admission_refusal(
+                                self, user_input, "Integrity audit success was not recorded at turn admission",
+                            )
+                        if outcome is not _DueAuditOutcome.RECORDED:
+                            return ConstitutionMixin._locked_admission_refusal(
+                                self, user_input, "Turn admission audit lost its transition to a concurrent refusal",
+                            )
+                        # A refusal latched in memory only cannot be seen by a
+                        # second durable read, so check before and after it.
+                        if not ConstitutionMixin._constitution_transition_is_current(self):
+                            return ConstitutionMixin._locked_admission_refusal(
+                                self, user_input, "Turn admission audit lost its transition after recording",
+                            )
+                        state, digest, receipt = await ConstitutionMixin._locked_turn_governance(self, store)
+                        if not ConstitutionMixin._constitution_transition_is_current(self):
+                            return ConstitutionMixin._locked_admission_refusal(
+                                self, user_input, "Turn admission lost its transition during the post-audit read",
+                            )
+                        restricted, block, still_due = ConstitutionMixin._locked_turn_admission_checks(
+                            self, state, digest, receipt,
+                            now=self._constitution_now(), user_input=user_input,
+                        )
+                        if restricted:
+                            return block
+                        if still_due:
+                            # One audit per admission: no loop, no retry.
+                            raise RuntimeError("Native constitutional runtime still requires an integrity audit after a recorded audit")
                     _CONSTITUTION_ADMISSION.set((self, binding.turn_id, digest, deepcopy(receipt)))
             except Exception as exc:  # Admission uncertainty must never authorize cognition.
                 from kestrel_sovereign.execution_custody import (
@@ -3747,6 +3846,55 @@ class ConstitutionMixin:
                 self._mark_constitution_state_unavailable(exc)
                 return safe_mode_cognition_block(self, user_input)
         return None
+
+    def _locked_turn_admission_checks(
+        self, state, digest, receipt, *, now: datetime, user_input: str
+    ) -> tuple[bool, str | None, bool]:
+        """Locked admission's checks on one runtime/governance snapshot (#4462).
+
+        Returns ``(restricted, block, audit_due)``. ``restricted`` means the
+        row records Safe Mode and admission returns ``block`` as it always
+        has. Otherwise every fail-closed check passed and ``audit_due`` says
+        whether the snapshot requires a full integrity audit. The order is
+        binding: admission never audits a row this process does not own, nor
+        for a turn its receipt would refuse anyway.
+        """
+        if state is None or not state.generation:
+            raise RuntimeError("Native constitutional runtime lifetime is missing at turn admission")
+        if state.safe_mode:
+            self._safe_mode = True
+            self._safe_mode_reason = state.safe_mode_reason
+            self._safe_mode_cause = state.safe_mode_cause or SafeModeCause.UNRECORDED.value
+            return True, safe_mode_cognition_block(self, user_input), False
+        if (state.revision, state.generation) != (
+            self._constitution_state_revision, self._constitution_state_generation,
+        ):
+            raise RuntimeError("Native constitutional runtime custody changed at turn admission")
+        if state.bootstrap_pending or state.last_successful_audit_at is None:
+            raise RuntimeError("Native constitutional runtime has no completed integrity audit at turn admission")
+        from kestrel_sovereign.constitution.genesis_audit import (
+            GENESIS_AUDIT_PASSED,
+            validate_completed_genesis_audit,
+        )
+        if not isinstance(receipt, Mapping) or validate_completed_genesis_audit(receipt, digest) != GENESIS_AUDIT_PASSED:
+            raise RuntimeError("Native governing receipt changed at turn admission")
+        return False, None, (
+            state.interaction_count >= self.AUDIT_INTERVAL
+            or ConstitutionMixin._constitution_time_audit_due(now, state.last_successful_audit_at)
+        )
+
+    def _locked_admission_refusal(self, user_input: str, detail: str) -> str:
+        """Report the latched restriction, or fail closed when none is (#4462).
+
+        Every refusal at locked admission that is not a raise returns the
+        block for whatever restriction is latched. A refusal with nothing
+        latched must still not admit the turn: raise ``detail`` so the
+        admission ``except`` branch records it and restricts cognition.
+        """
+        block = safe_mode_cognition_block(self, user_input)
+        if block is None:
+            raise RuntimeError(detail)
+        return block
 
     async def require_cognition_admission(self):
         """Read-only canonical admission for external realtime cognition.

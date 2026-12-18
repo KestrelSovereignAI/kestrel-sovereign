@@ -283,7 +283,9 @@ class PrivacyAgent:
                                session_id: Optional[str] = None,
                                rendered_content: Optional[str] = None,
                                model: Optional[str] = None,
-                               provider: Optional[str] = None) -> int | None:
+                               provider: Optional[str] = None,
+                               *,
+                               embed: bool = True) -> int | None:
         """
         Adds a conversation entry according to the current privacy config.
         Persistent writes return their canonical row ID; volatile writes return None.
@@ -300,6 +302,8 @@ class PrivacyAgent:
                 when redaction is in force.
             model: Resolved model id that produced an assistant turn (#1906).
             provider: Resolved provider/route for an assistant turn (#1906).
+            embed: When False, a persisted row is written without requesting
+                a provider embedding; it stores no vector (#4462).
         """
         config = self._privacy_config
 
@@ -350,6 +354,7 @@ class PrivacyAgent:
             role, final_content, metadata, session_id,
             rendered_content=final_rendered,
             model=model, provider=provider,
+            embed=embed,
         )
 
     async def get_conversation_history(self, limit: int = 100, session_id: str = None) -> List[Dict]:
