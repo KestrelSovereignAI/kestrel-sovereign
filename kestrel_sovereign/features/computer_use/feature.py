@@ -26,7 +26,10 @@ Every call — allowed, denied at any stage, or errored during execution —
 produces exactly one row in the JSONL audit log. The audit row's
 ``allowed_by`` field accumulates the gates that passed; on a denial it
 ends with ``denied:<gate>``. Reading those rows back is the canonical way
-to reconstruct what happened.
+to reconstruct what happened. ``shell`` refuses a command it cannot
+tokenize, an empty one, or an invalid ``timeout`` or ``capture_output``
+before any gate runs; those rows end ``denied:parse_error``,
+``denied:empty_command`` or ``denied:invalid_argument``.
 """
 
 from __future__ import annotations
@@ -284,6 +287,13 @@ class _PreApprovalRefusal(Exception):
 
 
 _PreApprovalHook = Callable[[Path, Dict[str, Any]], Awaitable[Dict[str, Any]]]
+
+
+def _with_audit_failure(reason: str, unaudited: Optional[str]) -> str:
+    """``reason``, saying so when its refusal's audit row was not written."""
+    if unaudited is None:
+        return reason
+    return f"{reason}; the refusal was not audited: {unaudited}"
 
 
 class ComputerUseFeature(Feature):
@@ -803,39 +813,40 @@ class ComputerUseFeature(Feature):
                 "computer_use: %s gate raised %s; refusing the call",
                 tool_name, type(exc).__name__, exc_info=True,
             )
-            unaudited = await self._audit_gate_error(
-                tool_name, payload, allowed_by, error
+            unaudited = await self._audit_refusal(
+                tool_name, payload, allowed_by + ["denied:gate_error"], error
             )
             if is_tool_execution_terminal_error(exc):
                 raise
-            reason = f"gate_error:{error}"
-            if unaudited is not None:
-                reason = f"{reason}; the refusal was not audited: {unaudited}"
-            return _GateOutcome(False, allowed_by, reason)
+            return _GateOutcome(
+                False, allowed_by, _with_audit_failure(f"gate_error:{error}", unaudited)
+            )
 
-    async def _audit_gate_error(
+    async def _audit_refusal(
         self,
         tool_name: str,
         payload: Dict[str, Any],
-        allowed_by: List[str],
+        chain: List[str],
         error: str,
     ) -> Optional[str]:
-        """Audit a gate error as ``denied:gate_error``; describe a failed write.
+        """Audit a refusal recorded with ``error``; describe a failed write.
 
-        The refusal stands whether or not its row could be written, so an
-        audit failure is returned for the caller to report rather than
-        raised over the error it was recording.
+        ``chain`` ends with the refusal's ``denied:<label>``. The refusal
+        stands whether or not its row could be written, so an audit failure
+        is returned for the caller to report rather than raised over the
+        error it was recording.
         """
         try:
-            await self._audit_denied(
-                tool_name, payload, allowed_by + ["denied:gate_error"], error=error
-            )
+            await self._audit_denied(tool_name, payload, chain, error=error)
         except Exception as audit_exc:  # noqa: BLE001 - reported in the refusal
             if is_tool_execution_terminal_error(audit_exc):
                 raise
             logger.error(
-                "computer_use: could not audit the %s gate error: %s",
-                tool_name, audit_exc, exc_info=True,
+                "computer_use: could not audit the %s %s: %s",
+                tool_name,
+                chain[-1].removeprefix("denied:").replace("_", " "),
+                audit_exc,
+                exc_info=True,
             )
             return f"{type(audit_exc).__name__}: {audit_exc}"
         return None
@@ -1198,6 +1209,45 @@ class ComputerUseFeature(Feature):
                 agent_did=getattr(self.agent, "did", "anonymous"),
             )
         )
+
+    def _shell_audit_args(
+        self,
+        *,
+        command: Any,
+        argv: Optional[List[str]],
+        timeout: Any,
+        capture_output: Any,
+    ) -> Dict[str, Any]:
+        """The audit ``args`` of a ``shell`` call, as far as it was parsed.
+
+        ``argv`` is ``None`` when ``command`` could not be tokenized, and
+        then the row records ``command`` as given. ``binary`` is the first
+        word, so an empty ``argv`` records none.
+        """
+        args: Dict[str, Any] = {"command": command} if argv is None else {"argv": argv}
+        if argv:
+            args["binary"] = Path(argv[0]).name
+        args["backend"] = self._backend.name if self._backend else "uninitialized"
+        args["timeout"] = timeout
+        args["capture_output"] = capture_output
+        return args
+
+    async def _refuse_shell_call(
+        self,
+        label: str,
+        error: str,
+        *,
+        args: Dict[str, Any],
+        reason: Optional[str] = None,
+    ) -> ToolResult:
+        """Refuse a ``shell`` call before its gates, with its one audit row.
+
+        The row ends ``denied:<label>`` and records ``error``. The caller is
+        told ``reason``, which defaults to ``error``, and whether the row
+        could not be written.
+        """
+        unaudited = await self._audit_refusal("shell", args, [f"denied:{label}"], error)
+        return ToolResult.failed(error=_with_audit_failure(reason or error, unaudited))
 
     async def _audit_run(
         self,
@@ -1678,24 +1728,48 @@ class ComputerUseFeature(Feature):
             audit and for follow-up steps that read stdout/stderr); ERROR for
             empty-command, gate denial, or any backend exception.
         """
-        argv = split_command(command)
+        # Each refusal before ``_run_gates`` writes its own audit row (#4495).
+        # ``timeout`` and ``capture_output`` are read when a refusal is made,
+        # so the row records each argument as received until it is validated.
+        def refuse(
+            label: str, error: str, *, parsed: Optional[List[str]], reason: Optional[str] = None,
+        ) -> Awaitable[ToolResult]:
+            return self._refuse_shell_call(
+                label,
+                error,
+                reason=reason,
+                args=self._shell_audit_args(
+                    command=command, argv=parsed, timeout=timeout, capture_output=capture_output,
+                ),
+            )
+
+        try:
+            argv = split_command(command)
+        except ValueError as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            return await refuse("parse_error", error, parsed=None, reason=f"parse_error:{error}")
         if not argv:
-            return ToolResult.failed(error="empty command")
+            return await refuse("empty_command", "empty command", parsed=argv)
 
         # The LLM may pass ``timeout`` as a string (e.g. "60"); the backend
         # does numeric comparisons on it (asyncio.wait_for's ``<= 0`` check),
         # so coerce to int at the boundary and reject non-numeric / non-positive
         # values rather than letting a TypeError surface deep in the exec path.
         try:
-            timeout = int(timeout)
+            parsed_timeout = int(timeout)
         except (TypeError, ValueError):
-            return ToolResult.failed(
-                error=f"timeout must be an integer number of seconds, got {timeout!r}"
+            return await refuse(
+                "invalid_argument",
+                f"timeout must be an integer number of seconds, got {timeout!r}",
+                parsed=argv,
             )
-        if timeout <= 0:
-            return ToolResult.failed(
-                error=f"timeout must be a positive number of seconds, got {timeout}"
+        if parsed_timeout <= 0:
+            return await refuse(
+                "invalid_argument",
+                f"timeout must be a positive number of seconds, got {parsed_timeout}",
+                parsed=argv,
             )
+        timeout = parsed_timeout
 
         # Same boundary discipline as ``timeout``: the LLM may send the
         # string "true". An unrecognised value is rejected rather than read
@@ -1708,8 +1782,10 @@ class ComputerUseFeature(Feature):
             elif lowered in ("false", "0", "no", "off", ""):
                 capture_output = False
             else:
-                return ToolResult.failed(
-                    error=f"capture_output must be a boolean, got {capture_output!r}"
+                return await refuse(
+                    "invalid_argument",
+                    f"capture_output must be a boolean, got {capture_output!r}",
+                    parsed=argv,
                 )
         capture_output = bool(capture_output)
 
@@ -1723,13 +1799,9 @@ class ComputerUseFeature(Feature):
         outcome = await self._run_gates(
             tool_name="shell",
             capability=capability,
-            base_payload={
-                "argv": argv,
-                "binary": Path(argv[0]).name,
-                "backend": self._backend.name if self._backend else "uninitialized",
-                "timeout": timeout,
-                "capture_output": capture_output,
-            },
+            base_payload=self._shell_audit_args(
+                command=command, argv=argv, timeout=timeout, capture_output=capture_output,
+            ),
             cwd_arg=cwd,
             # Pass the RAW command (not the pre-tokenized argv) so
             # ``BinaryPolicy.evaluate`` can apply its compound-command
