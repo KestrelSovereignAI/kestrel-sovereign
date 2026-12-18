@@ -451,7 +451,7 @@ Runtime security policy can still deny a discovered tool at call time; static ge
 
 | Tool | Command | Category | Params | Token cost | State |
 |---|---|---|---|---:|---|
-| `deploy_agent` | `!deploy` | `system` | `action`, `profile`, `tag` | 289 | `enabled` |
+| `deploy_agent` | `!deploy` | `system` | `action`, `profile`, `tag` | 294 | `enabled` |
 
 ### `health` (HealthFeature)
 
@@ -1116,7 +1116,7 @@ Runtime security policy can still deny a discovered tool at call time; static ge
 | `!delivery queue` | `delivery` | `[limit]` | List pending messages in the delivery queue |
 | `!delivery retry` | `delivery` | `<message_id>` | Manually retry a failed or dead-lettered message by its entry ID |
 | `!delivery status` | `delivery` |  | Show delivery queue status with counts of pending, failed, delivered, and dead letter messages |
-| `!deploy` | `deploy` | `[action] [profile] [tag]` | Deploy or manage Kestrel agent on cloud platforms (usage: !deploy <action> [...]). Actions: status, deploy, teardown, logs, list, health (synonyms accepted: start=deploy; stop/delete=teardown; log=logs; ls=list; check=health). profile= is REQUIRED for the deploy, teardown, logs and health actions. tag= must be a CONCRETE image tag (e.g. v0.15.1) for Cloud Run — the 'latest' default is REJECTED by Cloud Run, so always pass an explicit tag when deploying. |
+| `!deploy` | `deploy` | `[action] [profile] [tag]` | Deploy or manage Kestrel agent on cloud platforms (usage: !deploy <action> [...]). Actions: status, deploy, teardown, logs, list, health (synonyms accepted: start=deploy; stop/delete=teardown; log=logs; ls=list; check=health). profile= is REQUIRED for the deploy, teardown, logs and health actions. tag= is REQUIRED for deploy: the CONCRETE tag the image was built with (e.g. v0.15.1); 'latest' and 'current' are refused on every platform, and the image is deployed by the digest its registry reports for that tag. |
 | `!health` | `health` |  | Run a manual liveness check and show results |
 | `!health-history` | `health` | `[limit]` | Show recent liveness-check history and uptime |
 | `!health-interval` | `health` | `[seconds]` | Change the liveness-check interval |
