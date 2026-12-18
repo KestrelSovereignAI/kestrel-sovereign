@@ -220,6 +220,14 @@ def _secret_read_as_another_identity(seeded: SeededRelease) -> None:
     ]
 
 
+def _no_configuration(seeded: SeededRelease) -> None:
+    seeded.job_resource().configuration = None
+
+
+def _no_template(seeded: SeededRelease) -> None:
+    seeded.job_resource().template = None
+
+
 def _missing(seeded: SeededRelease) -> None:
     del seeded.fake.jobs[seeded.job]
 
@@ -228,6 +236,8 @@ def _missing(seeded: SeededRelease) -> None:
     ("change", "message"),
     [
         (_missing, "does not exist .* never created"),
+        (_no_configuration, "reports no configuration"),
+        (_no_template, "reports no template"),
         (_other_environment, "is not in managed_environment"),
         (_shape(trigger_type="Schedule"), "triggered by Schedule, not manually"),
         (_shape(trigger_type=None), "triggered by None, not manually"),

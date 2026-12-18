@@ -33,6 +33,7 @@ from azure.mgmt.appcontainers.models import Secret, TrafficWeight  # noqa: E402
 from kestrel_sovereign.features.deploy.contract import (  # noqa: E402
     ImageDigestRef,
     InexactIdentityError,
+    QuiesceError,
     RevisionId,
 )
 from kestrel_sovereign.features.deploy.models import DeployManagerError  # noqa: E402
@@ -72,6 +73,15 @@ def _writes(seeded: SeededRelease) -> List[str]:
 
 
 def _traffic(seeded: SeededRelease) -> Dict[str, int]:
+    """Where requests go: each revision's effective weight, not the configured split."""
+    return {
+        revision.name: revision.traffic_weight
+        for revision in seeded.fake._revisions_of("frinz-api")
+        if revision.traffic_weight
+    }
+
+
+def _configured(seeded: SeededRelease) -> Dict[str, int]:
     return {
         entry.revision_name: entry.weight
         for entry in seeded.app().configuration.ingress.traffic
@@ -314,20 +324,133 @@ async def test_promote_sends_one_explicit_weight_and_nothing_else(seeded):
     assert _traffic(seeded) == {created.name: 100}
 
 
-async def test_promote_refuses_a_split_that_reads_back_otherwise(seeded):
+async def test_a_promote_still_running_is_not_success_though_it_shows_requested(seeded):
+    """ARM shows the requested split while the update runs; that is not applied."""
     created = await _create(seeded)
     seeded.fake.updates_outlast_the_wait = True
-    with pytest.raises(DeployManagerError, match="after routing it all to .* may yet apply"):
+    with pytest.raises(
+        DeployManagerError,
+        match="provisioningState=InProgress after routing it all to .* may yet apply",
+    ):
         await seeded.provider.promote(created)
+    assert _configured(seeded) == {created.name: 100}
     assert _traffic(seeded) == {seeded.live.name: 100}
+
+
+async def test_a_promote_that_failed_after_acceptance_is_not_success(seeded):
+    """After a failed update ARM still shows the split it was asked for."""
+    created = await _create(seeded)
+    seeded.fake.updates_fail_after_accepting = True
+    with pytest.raises(DeployManagerError, match="provisioningState=Failed after routing"):
+        await seeded.provider.promote(created)
+    assert _configured(seeded) == {created.name: 100}
+    assert _traffic(seeded) == {seeded.live.name: 100}
+
+
+async def test_a_split_that_took_effect_while_the_update_still_runs_is_not_done(seeded):
+    """Effective weights alone are not enough: the update may still fail or revert."""
+    created = await _create(seeded)
+    apps = seeded.fake.container_apps
+    update = apps.begin_update
+
+    def applied_but_running(**kwargs: Any) -> Any:
+        poller = update(**kwargs)
+        seeded.app().provisioning_state = "InProgress"
+        return poller
+
+    apps.begin_update = applied_but_running
+    with pytest.raises(DeployManagerError, match="provisioningState=InProgress after routing"):
+        await seeded.provider.promote(created)
+    assert _traffic(seeded) == {created.name: 100}
+
+
+async def test_a_split_that_applied_but_differs_from_the_request_is_refused(seeded):
+    """Configured and effective both confirm: here the effective split differs."""
+    created = await _create(seeded)
+    apps = seeded.fake.container_apps
+    update = apps.begin_update
+
+    def applied_elsewhere(**kwargs: Any) -> Any:
+        poller = update(**kwargs)
+        seeded.fake._revision("frinz-api", created.name).traffic_weight = 0
+        seeded.fake._revision("frinz-api", seeded.live.name).traffic_weight = 100
+        return poller
+
+    apps.begin_update = applied_elsewhere
+    with pytest.raises(DeployManagerError, match="reads \\{'frinz-api--live': 100\\}"):
+        await seeded.provider.promote(created)
 
 
 async def test_a_split_following_latest_revision_is_refused_on_read_back(seeded):
     created = await _create(seeded)
-    seeded.fake.updates_outlast_the_wait = True
-    seeded.app().configuration.ingress.traffic = [TrafficWeight(latest_revision=True, weight=100)]
+    apps = seeded.fake.container_apps
+    update = apps.begin_update
+
+    def follows_latest(**kwargs: Any) -> Any:
+        poller = update(**kwargs)
+        app = seeded.app()
+        app.configuration.ingress.traffic = [TrafficWeight(latest_revision=True, weight=100)]
+        seeded.fake._route(app)
+        return poller
+
+    apps.begin_update = follows_latest
     with pytest.raises(DeployManagerError, match="routes traffic by latestRevision"):
         await seeded.provider.promote(created)
+
+
+@pytest.mark.parametrize("operation", ["create", "promote", "deactivate", "rollback", "quiesce"])
+async def test_nothing_is_written_while_an_earlier_update_runs(seeded, operation):
+    created = await _create(seeded)
+    seeded.fake.updates_outlast_the_wait = True
+    with pytest.raises(DeployManagerError):
+        await seeded.provider.promote(created)
+    seeded.fake.updates_outlast_the_wait = False
+    seeded.fake.calls.clear()
+
+    act = {
+        "create": lambda: _create(seeded, suffix="rel-2"),
+        "promote": lambda: seeded.provider.promote(created),
+        "deactivate": lambda: seeded.provider.deactivate(created),
+        "rollback": lambda: seeded.provider.rollback(seeded.live, seeded.live_image, **ACTIVATE),
+        "quiesce": lambda: seeded.provider.quiesce(seeded.profile, **WAIT),
+    }[operation]
+    with pytest.raises(DeployManagerError, match="provisioningState=InProgress: an earlier"):
+        await act()
+    assert _writes(seeded) == []
+
+
+async def test_a_rollback_during_a_quiesce_write_that_may_apply_is_refused(seeded):
+    """The review's regime (a) case: the rollback must not report success.
+
+    The quiesce's route to the holding revision outlasts its wait. A
+    rollback then refuses while that write runs, rather than reading the
+    old split back as restored; once the write lands, the rollback works.
+    """
+    apps = seeded.fake.container_apps
+    update = apps.begin_update
+    writes = {"n": 0}
+
+    def the_route_outlasts_its_wait(**kwargs: Any) -> Any:
+        writes["n"] += 1
+        seeded.fake.updates_outlast_the_wait = writes["n"] == 2
+        try:
+            return update(**kwargs)
+        finally:
+            seeded.fake.updates_outlast_the_wait = False
+
+    apps.begin_update = the_route_outlasts_its_wait
+    with pytest.raises(QuiesceError, match="may yet apply") as failed:
+        await seeded.provider.quiesce(seeded.profile, **WAIT)
+    apps.begin_update = update
+    assert failed.value.prior_traffic == ((seeded.live, 100),)
+
+    with pytest.raises(DeployManagerError, match="has not finished and may yet apply"):
+        await seeded.provider.rollback(seeded.live, seeded.live_image, **ACTIVATE)
+
+    seeded.fake.finish_pending_updates()
+    assert _traffic(seeded) == {HOLDING: 100}
+    await seeded.provider.rollback(seeded.live, seeded.live_image, **ACTIVATE)
+    assert _traffic(seeded) == {seeded.live.name: 100}
 
 
 async def test_the_holding_revision_is_never_promoted(seeded):
@@ -482,6 +605,95 @@ async def test_a_holding_revision_running_other_bytes_is_refused(seeded):
     with pytest.raises(DeployManagerError, match="not maintenance_image"):
         await seeded.provider.quiesce(seeded.profile, **WAIT)
     assert _writes(seeded) == []
+
+
+async def test_quiesce_moves_no_traffic_to_a_holding_revision_that_is_not_ready(seeded):
+    seeded.fake.new_revision_state = ("Failed", "Failed", "Unhealthy")
+    with pytest.raises(
+        QuiesceError, match="did not read back ready .* no traffic was moved"
+    ) as failed:
+        await seeded.provider.quiesce(
+            seeded.profile,
+            drain_timeout=timedelta(milliseconds=50),
+            poll_interval=timedelta(milliseconds=5),
+        )
+    assert failed.value.prior_traffic == ((seeded.live, 100),)
+    assert _traffic(seeded) == {seeded.live.name: 100}
+    assert seeded.fake._revision("frinz-api", seeded.live.name).active is True
+
+
+async def test_a_holding_revision_that_fails_after_taking_traffic_is_not_drained(seeded):
+    apps = seeded.fake.container_apps
+    update = apps.begin_update
+
+    def holding_fails_once_routed(**kwargs: Any) -> Any:
+        poller = update(**kwargs)
+        if _traffic(seeded) == {HOLDING: 100}:
+            seeded.fake._revision("frinz-api", HOLDING).health_state = "Unhealthy"
+        return poller
+
+    apps.begin_update = holding_fails_once_routed
+    with pytest.raises(QuiesceError, match=f"{HOLDING} carries 100% .* ready=False"):
+        await seeded.provider.quiesce(
+            seeded.profile,
+            drain_timeout=timedelta(milliseconds=50),
+            poll_interval=timedelta(milliseconds=5),
+        )
+
+
+async def test_quiesce_waits_for_the_holding_revision_to_be_ready(seeded):
+    seeded.fake.new_revision_state = ("Provisioning", "Processing", "None")
+    revisions = seeded.fake.container_apps_revisions
+    get = revisions.get_revision
+    reads = {"n": 0}
+
+    def ready_on_the_third_read(**kwargs: Any) -> Any:
+        if kwargs["revision_name"] == HOLDING:
+            reads["n"] += 1
+            if reads["n"] == 3:
+                holding = seeded.fake._revision("frinz-api", HOLDING)
+                holding.provisioning_state = "Provisioned"
+                holding.running_state = "Running"
+                holding.health_state = "Healthy"
+        return get(**kwargs)
+
+    revisions.get_revision = ready_on_the_third_read
+    await seeded.provider.quiesce(seeded.profile, **WAIT)
+    assert reads["n"] >= 3
+    assert _traffic(seeded) == {HOLDING: 100}
+
+
+async def test_a_quiesce_that_fails_after_moving_traffic_carries_the_prior_split():
+    seeded = SeededRelease(drain_reads=2)
+    with pytest.raises(QuiesceError, match="did not read back drained") as failed:
+        await seeded.provider.quiesce(
+            seeded.profile, drain_timeout=timedelta(microseconds=1), poll_interval=timedelta(0)
+        )
+    assert failed.value.holding == RevisionId("frinz-api", HOLDING)
+    assert failed.value.prior_traffic == ((seeded.live, 100),)
+    assert _traffic(seeded) == {HOLDING: 100}
+
+    # Resumed: the traffic is held already, so there is no application split
+    # left to record; the first attempt's error carries it.
+    record = await seeded.provider.quiesce(seeded.profile, **WAIT)
+    assert (record.prior_traffic, record.quiesced) == ((), ())
+    (prior, _), = failed.value.prior_traffic
+    await seeded.provider.rollback(prior, seeded.live_image, **ACTIVATE)
+    assert _traffic(seeded) == {seeded.live.name: 100}
+
+
+def test_a_quiesce_error_survives_pickling():
+    import pickle
+
+    error = QuiesceError(
+        "quiesce failed: x",
+        holding=RevisionId("frinz-api", HOLDING),
+        prior_traffic=((RevisionId("frinz-api", "frinz-api--live"), 100),),
+    )
+    copied = pickle.loads(pickle.dumps(error))
+    assert (str(copied), copied.holding, copied.prior_traffic) == (
+        str(error), error.holding, error.prior_traffic
+    )
 
 
 async def test_quiesce_waits_until_the_replicas_have_drained():

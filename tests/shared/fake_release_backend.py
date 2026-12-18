@@ -255,7 +255,7 @@ class FakeRevisionBackend(FakeReleaseBackend):
         prior = tuple(
             (RevisionId(self.service, name), r.traffic)
             for name, r in self.revisions.items()
-            if r.traffic
+            if r.traffic and not r.holding
         )
         maintenance = ImageDigestRef(f"{self.registry}/maintenance", FAKE_DIGEST)
         self.revisions.setdefault(

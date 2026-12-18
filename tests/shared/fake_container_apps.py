@@ -101,9 +101,21 @@ class _ContainerApps(_Operations):
     ) -> _Poller:
         self._enter("begin_update", container_app_name=container_app_name,
                     body=container_app_envelope.serialize())
-        if self._owner.updates_outlast_the_wait:
-            self._owner.pending_updates.append((container_app_name, container_app_envelope))
+        owner = self._owner
+        app = owner._app(container_app_name)
+        if (app.provisioning_state or "").casefold() == "inprogress":
+            raise HttpResponseError(
+                f"(409) another operation is in progress on container app {container_app_name}"
+            )
+        if owner.updates_outlast_the_wait:
+            owner._show_requested(app, container_app_envelope)
+            app.provisioning_state = "InProgress"
+            owner.pending_updates.append((container_app_name, container_app_envelope))
             return _Poller(None, running=True)
+        if owner.updates_fail_after_accepting:
+            owner._show_requested(app, container_app_envelope)
+            app.provisioning_state = "Failed"
+            return _Poller(None, HttpResponseError("the update operation failed"))
         self._owner._apply_update(container_app_name, container_app_envelope)
         after = self._owner._take_failure("container_apps.begin_update:after")
         return _Poller(copy.deepcopy(self._owner._app(container_app_name)), after)
@@ -228,9 +240,13 @@ class FakeContainerApps:
         #: Listings a deactivated revision keeps reporting replicas for.
         self.drain_reads = drain_reads
         self.answer_start_without_name = False
-        #: An update still running when its wait ends; it applies on
-        #: :meth:`finish_pending_updates`.
+        #: An update still running when its wait ends: the app reads
+        #: ``InProgress`` and shows the requested configuration (not its
+        #: effect) until :meth:`finish_pending_updates` applies it.
         self.updates_outlast_the_wait = False
+        #: An update accepted and then failed: the app reads ``Failed`` and
+        #: shows the requested configuration, which never took effect.
+        self.updates_fail_after_accepting = False
         self.pending_updates: List[Tuple[str, Any]] = []
         self.list_executions_without_template = False
         #: Provisioning state a new revision starts in.
@@ -314,6 +330,16 @@ class FakeContainerApps:
         self._revisions_of(app.name).append(revision)
         return revision
 
+    @staticmethod
+    def _show_requested(app: ContainerApp, envelope: ContainerApp) -> None:
+        """Show an update's configuration on the app, as ARM does while it runs."""
+        sent = envelope.configuration
+        if sent is not None:
+            for field in ("active_revisions_mode", "ingress", "secrets", "registries"):
+                value = getattr(sent, field)
+                if value is not None:
+                    setattr(app.configuration, field, copy.deepcopy(value))
+
     def _apply_update(self, name: str, envelope: ContainerApp) -> None:
         """A JSON merge patch of what the SDK serializes, then the template.
 
@@ -321,12 +347,8 @@ class FakeContainerApps:
         """
         app = self._app(name)
         before = copy.deepcopy(app)
-        sent = envelope.configuration
-        if sent is not None:
-            for field in ("active_revisions_mode", "ingress", "secrets", "registries"):
-                value = getattr(sent, field)
-                if value is not None:
-                    setattr(app.configuration, field, copy.deepcopy(value))
+        self._show_requested(app, envelope)
+        app.provisioning_state = "Succeeded"
         created = None
         if envelope.template is not None:
             created = self._new_revision(app, envelope.template)
@@ -368,6 +390,7 @@ class FakeContainerApps:
         """Apply the updates that outlasted their wait, in order."""
         pending, self.pending_updates = self.pending_updates, []
         for name, envelope in pending:
+            self._app(name).provisioning_state = "Succeeded"
             self._apply_update(name, envelope)
 
     def add_environment(self, resource_group: str, name: str) -> None:
@@ -417,6 +440,8 @@ class FakeContainerApps:
             template=template,
         )
         app.name = name
+        # Read-only in the SDK model: the constructor drops it.
+        app.provisioning_state = "Succeeded"
         self.apps[name] = app
         self.revisions[name] = []
         live = self._new_revision(app, template)

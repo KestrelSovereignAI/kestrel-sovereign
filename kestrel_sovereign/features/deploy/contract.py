@@ -653,13 +653,47 @@ class QuiesceRecord:
 
     ``holding`` serves the service's traffic while it is quiesced.
     ``quiesced`` lists the revisions it deactivated. ``prior_traffic`` is
-    the traffic split before it ran, by exact revision id: reversing a
-    quiesce is a ``rollback`` to one of those revisions.
+    the application revisions' traffic split before it ran, by exact
+    revision id: reversing a quiesce is a ``rollback`` to one of those
+    revisions. A holding revision is never in it, so it is empty when the
+    traffic was already held, as when a quiesce that failed part-way is run
+    again: the split to restore is then the ``QuiesceError.prior_traffic``
+    of the attempt that moved it, or the caller's own snapshot.
     """
 
     holding: RevisionId
     quiesced: Tuple[RevisionId, ...]
     prior_traffic: Tuple[Tuple[RevisionId, int], ...]
+
+
+class QuiesceError(DeployManagerError):
+    """``quiesce`` failed after it read the traffic split it was to move.
+
+    Traffic may have moved to ``holding`` and revisions may have been
+    deactivated before the failure. ``prior_traffic`` is the application
+    revisions' split as it read before changing anything, which is what a
+    ``rollback`` restores.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        holding: RevisionId,
+        prior_traffic: Tuple[Tuple[RevisionId, int], ...],
+    ) -> None:
+        self.holding = holding
+        self.prior_traffic = prior_traffic
+        super().__init__(message)
+
+    def __reduce__(self) -> Tuple[Any, ...]:
+        return (_rebuild_quiesce_error, (str(self), self.holding, self.prior_traffic), self.__dict__)
+
+
+def _rebuild_quiesce_error(
+    message: str, holding: RevisionId, prior_traffic: Tuple[Tuple[RevisionId, int], ...]
+) -> QuiesceError:
+    return QuiesceError(message, holding=holding, prior_traffic=prior_traffic)
 
 
 class JobOutcome(Enum):

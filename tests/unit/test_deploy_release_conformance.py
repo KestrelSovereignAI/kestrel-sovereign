@@ -376,6 +376,13 @@ async def test_quiesce_is_reversed_by_a_rollback_to_the_prior_revision(harness):
     assert (live.active, live.traffic) == (True, 100)
 
 
+async def test_quiesce_again_has_no_application_split_to_restore(harness):
+    """A holding revision is never in the prior split, so a rerun records none."""
+    await harness.backend.quiesce(harness.profile, **WAIT)
+    again = await harness.backend.quiesce(harness.profile, **WAIT)
+    assert (again.prior_traffic, again.quiesced) == ((), ())
+
+
 async def test_a_rollback_to_a_revision_running_other_bytes_is_refused(harness):
     await harness.backend.quiesce(harness.profile, **WAIT)
     with pytest.raises(DeployManagerError):

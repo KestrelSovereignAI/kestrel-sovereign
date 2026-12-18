@@ -53,6 +53,7 @@ from ..contract import (
     JobOutcome,
     JobSubmissionPhase,
     JobSubmitError,
+    QuiesceError,
     QuiesceRecord,
     Revision,
     RevisionId,
@@ -128,6 +129,12 @@ RELEASE_ID_ENV = "KESTREL_RELEASE_ID"
 _PROVISIONED = "provisioned"
 _READY_RUNNING_STATES = frozenset({"running", "processing"})
 _UNHEALTHY = "unhealthy"
+#: App provisioning states in which its last operation has finished, one way
+#: or another. Container Apps shows an update's requested configuration while
+#: it is ``InProgress`` (and after it ``Failed``), so a release writes only to
+#: a settled app, and a write is done only once the app reads ``Succeeded``.
+_APP_SETTLED = frozenset({"succeeded", "failed", "canceled"})
+_APP_SUCCEEDED = "succeeded"
 #: Execution states read as an outcome; every other state is UNKNOWN (X3).
 #: Container Apps reports no separate timeout state: a replica killed at
 #: ``replicaTimeout`` reads ``Failed``. ``Stopped`` is a stopped execution.
@@ -1091,6 +1098,48 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             )
         return app
 
+    def _settled_app(self, service: str) -> Any:
+        """The release app, refused while an earlier operation on it is running.
+
+        A write sent then would be refused (409) or queued behind one whose
+        outcome is unknown, and either read-back would describe the other
+        write.
+        """
+        app = self._release_app(service)
+        state = app.provisioning_state or ""
+        if state.casefold() not in _APP_SETTLED:
+            raise DeployManagerError(
+                f"container app {service} reads provisioningState={state or 'unreported'}: "
+                "an earlier operation has not finished and may yet apply, so nothing is "
+                "written until it has"
+            )
+        return app
+
+    def _require_traffic(self, service: str, wanted: Mapping[str, int],
+                         write_error: Optional[BaseException], after: str) -> None:
+        """Done means applied: the app reads Succeeded, and the split is ``wanted``.
+
+        The app's configured split shows a requested update before it has
+        applied, so the split is confirmed twice: as configured (explicit
+        revision weights only) and as each revision's effective weight.
+        """
+        note = f": {write_error}" if write_error else ""
+        app = self._release_app(service)
+        state = app.provisioning_state or ""
+        if state.casefold() != _APP_SUCCEEDED:
+            raise DeployManagerError(
+                f"container app {service} reads provisioningState={state or 'unreported'} "
+                f"after {after}, so its traffic is not confirmed{note}"
+            ) from write_error
+        configured = self._configured_split(app)
+        effective = {r.id.name: r.traffic for r in self._revisions(service) if r.traffic}
+        if configured != dict(wanted) or effective != dict(wanted):
+            raise DeployManagerError(
+                f"traffic of container app {service} reads {effective or 'nothing'} "
+                f"(configured {configured or 'nothing'}) after {after}, not "
+                f"{dict(wanted)}{note}"
+            ) from write_error
+
     def _read_revisions(self, service: str) -> List[Any]:
         """Every revision of ``service``; a failed or partial listing raises (X4)."""
         azure_error, _ = self._azure_errors()
@@ -1311,13 +1360,15 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
                 f"revision {revision} exists but does not run {image}; it was not "
                 "created by this release"
             )
-        split = self._configured_split(self._release_app(revision.service))
-        if found.traffic_weight or split != dict(weights):
+        if found.traffic_weight:
             raise DeployManagerError(
-                f"revision {revision} was created, but the traffic reads {split} with "
-                f"{found.traffic_weight or 0}% on it, not {dict(weights)} with 0%; a new "
-                "revision must start at 0%"
+                f"revision {revision} was created with {found.traffic_weight}% of the "
+                "traffic; a new revision must start at 0%"
             )
+        self._require_traffic(
+            revision.service, weights, write_error,
+            f"creating {revision.name}; a new revision must start at 0%",
+        )
         return revision
 
     def _route_all_traffic(self, revision: RevisionId) -> None:
@@ -1325,13 +1376,14 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
 
         Every other revision leaves the split. The write carries only the
         revision mode and ingress, so secrets and registries are untouched.
-        Done means the listing reads back 100% on ``revision`` and nothing
-        anywhere else.
+        It is sent only to a settled app, and done means the app reads
+        Succeeded with 100% on ``revision`` and nothing anywhere else, both
+        as configured and as each revision's effective weight.
         """
         from azure.mgmt.appcontainers.models import Configuration, ContainerApp, TrafficWeight
 
         azure_error, _ = self._azure_errors()
-        app = self._release_app(revision.service)
+        app = self._settled_app(revision.service)
         ingress = app.configuration.ingress
         ingress.traffic = [TrafficWeight(revision_name=revision.name, weight=100)]
         write_error: Optional[BaseException] = None
@@ -1351,13 +1403,10 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             )
         except (*azure_error, _WriteStillRunning) as e:
             write_error = e
-        split = self._configured_split(self._release_app(revision.service))
-        if split != {revision.name: 100}:
-            raise DeployManagerError(
-                f"traffic of container app {revision.service} reads {split or 'nothing'} "
-                f"after routing it all to {revision.name}"
-                + (f": {write_error}" if write_error else "")
-            ) from write_error
+        self._require_traffic(
+            revision.service, {revision.name: 100}, write_error,
+            f"routing it all to {revision.name}",
+        )
 
     def _set_active(self, revision: RevisionId, active: bool) -> Any:
         """Activate or deactivate ``revision``; done means it reads back so."""
@@ -1480,7 +1529,7 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
 
         identity = self.preflight(profile, image, refs)
         service = profile.service_name
-        app = self._release_app(service)
+        app = self._settled_app(service)
         self._require_app_bindings(app, profile, identity, image)
         revisions = self._revisions(service)
         if any(r.id == revision for r in revisions):
@@ -1583,7 +1632,7 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             raise operation_error(ContractOperation.DEACTIVATE, e, logger) from e
 
     def _deactivate(self, revision: RevisionId) -> None:
-        self._release_app(revision.service)
+        self._settled_app(revision.service)
         found = self._require_revision(revision)
         if found.traffic_weight:
             raise DeployManagerError(
@@ -1635,7 +1684,7 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             raise DeployManagerError(
                 f"revision {revision} is the holding revision; it is never rolled back to"
             )
-        self._release_app(revision.service)
+        self._settled_app(revision.service)
         found = self._require_revision(revision)
         running = _pinned_image(found.template)
         if running != image:
@@ -1657,30 +1706,60 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
 
         Container Apps routes 100% of an app's traffic to its active
         revisions while ingress is on, and will not deactivate a revision
-        that carries traffic. So quiesce first routes all traffic to the
-        holding revision (``hold-<digest>`` of the profile's
-        ``maintenance_image``, created at 0% if absent, reactivated if
-        inactive), then deactivates every other active revision. It returns
-        only once drained reads back within ``drain_timeout``: every revision
-        but the holding one inactive with zero replicas and no traffic.
-        Running it again resumes where it stopped. ``rollback`` to a revision
-        in the record's ``prior_traffic`` reverses it.
+        that carries traffic. So quiesce first readies the holding revision
+        (``hold-<digest>`` of the profile's ``maintenance_image``, created at
+        0% if absent, reactivated if inactive) and waits until it reads
+        ready; then routes all traffic to it and deactivates every other
+        active revision. It returns only once drained reads back: every
+        revision but the holding one inactive with zero replicas and no
+        traffic, and the holding one ready with 100%. Both waits share
+        ``drain_timeout``.
+
+        A failure after the split was read raises :class:`QuiesceError`
+        carrying that split. Running quiesce again resumes where it stopped;
+        a ``rollback`` to a revision in the prior split reverses it.
         """
         self._require_wait(drain_timeout, poll_interval)
+        service = profile.service_name
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + drain_timeout.total_seconds()
+
+        def remaining() -> timedelta:
+            return timedelta(seconds=max(deadline - loop.time(), 0.0))
+
+        holding: Optional[RevisionId] = None
+        prior: Optional[Tuple[Tuple[RevisionId, int], ...]] = None
         try:
-            holding, prior, quiesced = await asyncio.to_thread(self._begin_quiesce, profile)
+            holding, prior = await asyncio.to_thread(self._quiesce_plan, profile)
+            await asyncio.to_thread(self._prepare_holding, profile, holding)
             await self._poll(
-                lambda: self._revisions(profile.service_name),
+                lambda: self._require_revision(holding),
+                _is_ready,
+                timeout=remaining(),
+                interval=poll_interval,
+                unconfirmed=lambda found: (
+                    f"holding revision {holding} did not read back ready within "
+                    f"{drain_timeout} (active={found.active}, provisioning="
+                    f"{found.provisioning_state}, running={found.running_state}, "
+                    f"health={found.health_state}); no traffic was moved"
+                ),
+            )
+            quiesced = await asyncio.to_thread(self._hold_and_deactivate, service, holding)
+            await self._poll(
+                lambda: self._revisions(service),
                 lambda revisions: not self._undrained(holding, revisions),
-                timeout=drain_timeout,
+                timeout=remaining(),
                 interval=poll_interval,
                 unconfirmed=lambda revisions: (
-                    f"container app {profile.service_name} did not read back drained within "
+                    f"container app {service} did not read back drained within "
                     f"{drain_timeout}: {'; '.join(self._undrained(holding, revisions))}"
                 ),
             )
         except DeployManagerError as e:
-            raise operation_error(ContractOperation.QUIESCE, e, logger) from e
+            failure = operation_error(ContractOperation.QUIESCE, e, logger)
+            if holding is None or prior is None:
+                raise failure from e
+            raise QuiesceError(str(failure), holding=holding, prior_traffic=prior) from e
         return QuiesceRecord(holding=holding, quiesced=quiesced, prior_traffic=prior)
 
     @staticmethod
@@ -1689,8 +1768,11 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         reasons = []
         for revision in revisions:
             if revision.id == holding:
-                if revision.traffic != 100:
-                    reasons.append(f"{revision.id} carries {revision.traffic}%, not 100%")
+                if revision.traffic != 100 or not revision.ready:
+                    reasons.append(
+                        f"{revision.id} carries {revision.traffic}% (not 100%) "
+                        f"ready={revision.ready}"
+                    )
                 continue
             if revision.active or revision.replicas != 0 or revision.traffic:
                 reasons.append(
@@ -1701,19 +1783,28 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             reasons.append(f"{holding} is not listed")
         return reasons
 
-    def _begin_quiesce(
+    def _quiesce_plan(
         self, profile: DeploymentProfile
-    ) -> Tuple[RevisionId, Tuple[Tuple[RevisionId, int], ...], Tuple[RevisionId, ...]]:
+    ) -> Tuple[RevisionId, Tuple[Tuple[RevisionId, int], ...]]:
+        """Read only: the holding revision's id and the application split to restore."""
+        service = profile.service_name
+        maintenance = require_maintenance_image(profile)
+        identity = self.preflight(profile, maintenance, {})
+        app = self._settled_app(service)
+        self._require_app_bindings(app, profile, identity, maintenance)
+        revisions = self._revisions(service)
+        holding = RevisionId(service, _revision_name(service, _holding_suffix(maintenance)))
+        prior = tuple((r.id, r.traffic) for r in revisions if r.traffic and not r.holding)
+        return holding, prior
+
+    def _prepare_holding(self, profile: DeploymentProfile, holding: RevisionId) -> None:
+        """Create the holding revision at 0% if absent; reactivate it if inactive."""
         from azure.mgmt.appcontainers.models import Container, ContainerResources, Scale
 
         service = profile.service_name
         maintenance = require_maintenance_image(profile)
-        identity = self.preflight(profile, maintenance, {})
-        app = self._release_app(service)
-        self._require_app_bindings(app, profile, identity, maintenance)
+        app = self._settled_app(service)
         revisions = self._revisions(service)
-        holding = RevisionId(service, _revision_name(service, _holding_suffix(maintenance)))
-        prior = tuple((r.id, r.traffic) for r in revisions if r.traffic)
         listed = {r.id: r for r in revisions}
         if holding not in listed:
             container = Container(
@@ -1733,13 +1824,16 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
             )
         elif not listed[holding].active:
             self._set_active(holding, True)
+
+    def _hold_and_deactivate(self, service: str, holding: RevisionId) -> Tuple[RevisionId, ...]:
+        """All traffic to the ready holding revision, then every other revision off."""
         self._route_all_traffic(holding)
         quiesced = []
         for revision in self._revisions(service):
             if revision.id != holding and revision.active:
                 self._set_active(revision.id, False)
                 quiesced.append(revision.id)
-        return holding, prior, tuple(quiesced)
+        return tuple(quiesced)
 
     # ------------------------------------------------------------------
     # Jobs (#4412 L3, rv-4412-1 item 3, au-4412-1 C4)
@@ -1852,6 +1946,11 @@ class AzureContainerProvider(DeployProvider, ImageRegistry, SecretStore):
         if not _same_resource(found.environment_id, environment):
             raise DeployManagerError(f"{where} is not in managed_environment {environment}")
         configuration = found.configuration
+        if configuration is None or found.template is None:
+            raise DeployManagerError(
+                f"{where} reports no {'configuration' if configuration is None else 'template'}; "
+                "it cannot be checked, so it is not started"
+            )
         if (configuration.trigger_type or "").casefold() != "manual":
             raise DeployManagerError(
                 f"{where} is triggered by {configuration.trigger_type}, not manually"

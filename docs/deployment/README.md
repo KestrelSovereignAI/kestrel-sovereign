@@ -193,29 +193,55 @@ that carries traffic. `rollback` sends 100% back to an exact earlier
 revision, reactivating it first if needed. It refuses one that no longer
 runs the recorded digest.
 
+Container Apps shows an update's requested configuration while the update
+runs (`provisioningState` `InProgress`), and still shows it after a failed
+update. So a configured split proves nothing on its own:
+
+- Nothing is written to an app whose last operation has not finished.
+  The release refuses by name and writes nothing, because a write sent
+  then would be refused or queued behind one whose outcome is unknown.
+- A write is done only when the app reads `Succeeded` and the split
+  reads back as requested twice: as configured, by explicit revision
+  weights, and as each revision's effective weight.
+
 A write whose outcome is unknown is read back and never re-issued. That
 covers a write that failed, lost its answer, or was still running after
-600 s. The read-back decides the result. A write still running is named in
-the error as one that may yet apply.
+600 s. A write still running is named in the error as one that may yet
+apply.
 
 **Quiesce.** Container Apps sends 100% of an app's traffic to its active
 revisions while ingress is on, and will not deactivate a revision that
 carries traffic. So quiesce works in three steps:
 
-1. Route all traffic to a holding revision. This is
+1. Ready a holding revision. This is
    `<app>--hold-<first 12 hex of the digest>` of `maintenance_image`,
    with 0 to 1 replicas. It is created at 0% if absent and reactivated if
-   inactive.
-2. Deactivate every other active revision.
-3. Return once a listing reads back **drained**: every revision except the
+   inactive. Then quiesce waits until it reads ready: active, provisioned,
+   running and not unhealthy. One that never gets ready gets no traffic.
+2. Route all traffic to the holding revision.
+3. Deactivate every other active revision.
+4. Return once a listing reads back **drained**: every revision except the
    holding one is inactive, reports zero replicas and carries no traffic,
-   and the holding revision carries 100%. A replica count Azure does not
-   report is not zero. If the app is not drained within `drain_timeout`,
-   quiesce fails and names what still runs.
+   and the holding revision is ready with 100%. A replica count Azure does
+   not report is not zero.
 
-Its record holds the prior traffic split. A `rollback` to that revision
-reverses the quiesce. The holding revision then stays active at 0% and
-scales to zero.
+Both waits share `drain_timeout`. A quiesce that fails after reading the
+split raises `QuiesceError`, which carries that split (`prior_traffic`) and
+the holding revision. Traffic may have moved before the failure. The record
+of a successful quiesce holds the same prior split, application revisions
+only. A `rollback` to a revision in it reverses the quiesce. The holding
+revision then stays active at 0% and scales to zero.
+
+Running quiesce again resumes where it stopped. A rerun finds the traffic
+already on the holding revision, so its record's `prior_traffic` is empty.
+The split to restore is in the first attempt's `QuiesceError`, or in the
+caller's own snapshot taken before quiescing.
+
+**First install.** Every container app has at least one revision, so
+`list_revisions` never reads empty on Azure. The infrastructure that
+creates the app can create it with only its holding revision. A listing
+with no application revision (every `Revision.holding` true) is then the
+first-install case.
 
 **Jobs.** `run_job` reads and checks the job, then records the submit
 intent (release id and job) through the caller's `SubmitIntentRecorder`.
