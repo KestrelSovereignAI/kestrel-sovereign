@@ -1070,6 +1070,14 @@ class DeployLock:
                     "Deploy lock at %s: a cancellation waits until the lease is ended",
                     self._target.where,
                 )
+        if ending.cancelled() and not completed and self._phase in (_Phase.HELD, _Phase.LOST):
+            # Cancelled itself (the event loop shutting down, say) before
+            # failed_hold was recorded: that, not the cancellation, is what
+            # the caller must hear.
+            raise DeployLockUncertainError(
+                f"ending the deploy lock at {self._target.where} was cancelled before "
+                "failed_hold was recorded; read the record before another release"
+            )
         if cancelled is None:
             ending.result()
             return

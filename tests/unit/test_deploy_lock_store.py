@@ -13,6 +13,7 @@ import pytest
 from azure.core.exceptions import AzureError, ResourceNotFoundError, ServiceRequestError
 from google.api_core.exceptions import Forbidden, GoogleAPIError, NotFound
 from google.auth.exceptions import GoogleAuthError
+from google.cloud.storage.exceptions import DataCorruption, InvalidResponse
 from kestrel_sdk.objectstore.azure_blob import AzureBlobObjectStore
 from kestrel_sdk.objectstore.gcs import GCSObjectStore
 
@@ -246,7 +247,7 @@ async def test_gcs_opens_the_sdk_backend_after_confirming_the_bucket():
 
     assert type(target.store) is GCSObjectStore
     assert target.versions_unique_per_write is True
-    assert target.transport_errors == (GoogleAPIError, GoogleAuthError)
+    assert target.transport_errors == (GoogleAPIError, GoogleAuthError, DataCorruption, InvalidResponse)
     assert client.listings == [("kestrel-deploy-locks", {"prefix": "kestrel/prod", "max_results": 1})]
 
 
@@ -255,7 +256,10 @@ async def test_a_missing_gcs_bucket_is_refused_by_name_and_not_created():
         await open_deploy_lock_target(gcs_location(), client=StubGCSClient(NotFound("no bucket")))
 
 
-@pytest.mark.parametrize("error", [Forbidden("denied"), OSError("unreachable")])
+@pytest.mark.parametrize(
+    "error",
+    [Forbidden("denied"), OSError("unreachable"), InvalidResponse(None, "malformed listing")],
+)
 async def test_a_gcs_bucket_that_cannot_be_confirmed_is_uncertain_not_missing(error):
     with pytest.raises(DeployLockUncertainError, match="could not confirm"):
         await open_deploy_lock_target(gcs_location(), client=StubGCSClient(error))

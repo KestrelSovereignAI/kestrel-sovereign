@@ -1290,6 +1290,26 @@ async def test_hold_raises_an_unrecorded_failed_hold_over_a_cancellation(store):
     assert store.record().state is LockState.HELD
 
 
+async def test_hold_raises_a_lock_error_when_ending_the_lease_is_itself_cancelled(store):
+    """Review P2: loop teardown cancelling the cleanup must not read as a plain cancel."""
+    lock = fast_lock(store)
+    loop = asyncio.get_running_loop()
+
+    def tear_down() -> None:
+        store.before.pop("write_if_version_matches")
+        for task in asyncio.all_tasks(loop):
+            if task.get_name().startswith("deploy-lock-end:"):
+                loop.call_soon_threadsafe(task.cancel)
+
+    with pytest.raises(DeployLockUncertainError, match="cancelled before failed_hold"):
+        async with lock.hold("rel-1"):
+            store.inject("write_if_version_matches", FakeTransportError("503"))
+            store.before["write_if_version_matches"] = tear_down
+            raise RuntimeError("migration failed")
+
+    assert store.record().state is LockState.HELD
+
+
 async def test_hold_keeps_a_release_the_body_made_before_raising(store):
     lock = fast_lock(store)
 

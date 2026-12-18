@@ -195,10 +195,15 @@ def _open_gcs(location: DeployLockLocation, client: Any) -> DeployLockTarget:
     store = GCSObjectStore(location.bucket, client=client)
     import google.api_core.exceptions as api_errors
     import google.auth.exceptions as auth_errors
+    import google.cloud.storage.exceptions as storage_errors
 
     transport: tuple[type[BaseException], ...] = (
         api_errors.GoogleAPIError,
         auth_errors.GoogleAuthError,
+        # A download that failed its checksum or got a malformed response:
+        # plain Exception subclasses, but transport failures all the same.
+        storage_errors.DataCorruption,
+        storage_errors.InvalidResponse,
     )
     # GCS reads cannot tell a missing bucket from a missing object, so a
     # missing bucket would read as an absent lock. A listing can tell.
