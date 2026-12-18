@@ -80,7 +80,7 @@ def test_group_left_with_only_exited_children_is_dead_and_reaped(spawned):
 
     proc = SimpleNamespace(pid=leader, returncode=-signal.SIGKILL)
 
-    assert _async_process._process_tree_alive(proc) is False
+    assert _async_process._owned_tree_alive(proc) is False
     assert not any(_unreaped(member) for member in members)
 
 
@@ -92,7 +92,7 @@ def test_unreaped_root_is_left_for_asyncio(spawned):
 
     proc = SimpleNamespace(pid=root, returncode=None)
 
-    assert _async_process._process_tree_alive(proc) is True
+    assert _async_process._owned_tree_alive(proc) is True
     assert _unreaped(root)
 
 
@@ -104,7 +104,7 @@ def test_live_member_keeps_group_alive(spawned):
 
     proc = SimpleNamespace(pid=leader, returncode=-signal.SIGKILL)
 
-    assert _async_process._process_tree_alive(proc) is True
+    assert _async_process._owned_tree_alive(proc) is True
     assert _unreaped(member)
 
 

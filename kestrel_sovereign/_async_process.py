@@ -86,10 +86,6 @@ def _reap_exited_group_members(proc: asyncio.subprocess.Process) -> None:
 def _process_tree_alive(proc: asyncio.subprocess.Process) -> bool:
     """Whether the retained private group still has a live member.
 
-    Exited members that are Kestrel's own children are reaped first (see
-    ``_reap_exited_group_members``); otherwise their zombies would keep the
-    group alive to the probe indefinitely (#4514).
-
     Windows limitation: there is no process-group probe analogous to POSIX
     ``killpg(pid, 0)``, so liveness degrades to the root's return code. A
     descendant that outlives a normally-exited root is invisible here and to
@@ -101,7 +97,6 @@ def _process_tree_alive(proc: asyncio.subprocess.Process) -> bool:
 
     if is_windows():
         return proc.returncode is None
-    _reap_exited_group_members(proc)
     try:
         os.killpg(proc.pid, 0)
     except ProcessLookupError:
@@ -109,6 +104,19 @@ def _process_tree_alive(proc: asyncio.subprocess.Process) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def _owned_tree_alive(proc: asyncio.subprocess.Process) -> bool:
+    """Whether a private group this cleanup owns still has a live member.
+
+    Reaps the group's exited members that are Kestrel's own children first
+    (see ``_reap_exited_group_members``); otherwise their zombies would keep
+    the group alive to ``_process_tree_alive`` indefinitely (#4514).
+    """
+
+    if not is_windows():
+        _reap_exited_group_members(proc)
+    return _process_tree_alive(proc)
 
 
 async def _force_kill_windows_tree(
@@ -152,7 +160,7 @@ async def _wait_for_completion_and_tree_exit(
 
     deadline = time.monotonic() + max(timeout, 0.0)
     while True:
-        if completion.done() and not _process_tree_alive(proc):
+        if completion.done() and not _owned_tree_alive(proc):
             return True
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -181,7 +189,7 @@ async def _terminate_and_await(
 ) -> _T:
     """Terminate a private tree and settle its caller-owned completion task."""
 
-    if completion.done() and not _process_tree_alive(proc):
+    if completion.done() and not _owned_tree_alive(proc):
         return completion.result()
 
     if is_windows():
@@ -209,7 +217,7 @@ async def _terminate_and_await(
             f"subprocess {proc.pid} did not reap within {reap_timeout:.3g}s"
         ) from error
 
-    if not is_windows() and _process_tree_alive(proc):
+    if not is_windows() and _owned_tree_alive(proc):
         await _cancel_task(completion)
         raise SubprocessCleanupError(
             f"subprocess {proc.pid} reaped but its descendant process group "
