@@ -626,11 +626,44 @@ async def test_a_tag_in_place_of_a_digest_is_refused(deploying):
     client.container_apps.begin_create_or_update.assert_not_called()
 
 
-async def test_secret_files_are_refused_on_azure(deploying):
+async def test_deploy_writes_the_declared_probes_through_the_shared_builder(deploying):
+    provider, client = deploying
+    profile = _profile(probes={"liveness": {"path": "/live", "period_seconds": 30}})
+
+    await provider.deploy(IMAGE, "kestrel-az", profile)
+
+    [container] = _sent_app(client).template.containers
+    [probe] = container.probes
+    assert (probe.type, probe.http_get.path, probe.http_get.port, probe.http_get.scheme) == (
+        "Liveness", "/live", 8080, "HTTP",
+    )
+    assert probe.period_seconds == 30
+    # Undeclared timings are not sent: the platform's defaults apply.
+    assert probe.initial_delay_seconds is None and probe.failure_threshold is None
+
+
+async def test_deploy_without_probes_sends_none(deploying):
+    provider, client = deploying
+    await provider.deploy(IMAGE, "kestrel-az", _profile())
+    [container] = _sent_app(client).template.containers
+    assert container.probes is None
+
+
+async def test_deploy_refuses_a_probe_timing_outside_the_range_before_azure(deploying):
+    provider, client = deploying
+    profile = _profile(probes={"startup": {"path": "/live", "failure_threshold": 241}})
+    with pytest.raises(DeployManagerError, match=r"failure_threshold = 241 is outside 1-240"):
+        await provider.deploy(IMAGE, "kestrel-az", profile)
+    client.container_apps.get.assert_not_called()
+    client.container_apps.begin_create_or_update.assert_not_called()
+
+
+async def test_deploy_refuses_secret_files_which_only_create_revision_mounts(deploying):
     provider, client = deploying
     profile = replace(_profile(), secret_files={"/x": "y"})
-    with pytest.raises(DeployManagerError, match="secret_files is supported only on Cloud Run"):
+    with pytest.raises(DeployManagerError, match=r"mounted only by the release operations \(create_revision\)"):
         await provider.deploy(IMAGE, "kestrel-az", profile)
+    client.container_apps.begin_create_or_update.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

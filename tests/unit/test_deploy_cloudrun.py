@@ -31,9 +31,11 @@ from kestrel_sovereign.features.deploy.models import (
 from kestrel_sovereign.features.deploy.providers.cloudrun import (
     CloudRunProvider,
     _apply_managed_template,
-    _secret_file_volume_name,
 )
-from kestrel_sovereign.features.deploy.secrets import parse_secret_reference
+from kestrel_sovereign.features.deploy.secrets import (
+    parse_secret_reference,
+    secret_file_volume_name,
+)
 from tests.shared.environment_guard import unset_environment
 from tests.shared.failure_log_records import failure_records
 
@@ -212,7 +214,7 @@ def test_manual_secret_file_adoption_refuses_drift_atomically(manual_secret_file
         )
     elif drift == "managed-name-collision":
         service.template.volumes.append(Volume(
-            name=_secret_file_volume_name(mount.mount_path), secret=source,
+            name=secret_file_volume_name(mount.mount_path), secret=source,
         ))
     before = Service.serialize(service)
     with pytest.raises(DeployManagerError, match="adoption|overlaps another volume"):
@@ -508,6 +510,35 @@ class TestCloudRunProviderDeploy:
                 image=IMAGE,
                 service_name="kestrel-dev",
                 profile=unsafe, secrets=_refs(unsafe),
+            )
+
+    @pytest.mark.asyncio
+    async def test_declared_probes_are_refused_by_name_before_any_call(
+        self, mock_services_client, deployment_profile
+    ):
+        """Cloud Run keeps the service's own probes, so a declared one is never ignored (#4535)."""
+        declared = replace(
+            deployment_profile,
+            probes={"startup": {"path": "/live"}, "liveness": {"path": "/live"}},
+        )
+        provider = CloudRunProvider(project_id="test-project")
+
+        with pytest.raises(
+            DeployManagerError, match=r"declares probes \(startup, liveness\).*\(#4535\)"
+        ):
+            await provider.deploy(
+                image=IMAGE, service_name="kestrel-dev", profile=declared, secrets=_refs(declared),
+            )
+        mock_services_client.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_malformed_probes_table_is_refused_by_name(self, deployment_profile):
+        provider = CloudRunProvider(project_id="test-project")
+        malformed = replace(deployment_profile, probes={"health": {"path": "/live"}})
+
+        with pytest.raises(DeployManagerError, match=r"\[probes\] has unknown keys health"):
+            await provider.deploy(
+                image=IMAGE, service_name="kestrel-dev", profile=malformed, secrets=_refs(malformed),
             )
 
     @pytest.mark.asyncio

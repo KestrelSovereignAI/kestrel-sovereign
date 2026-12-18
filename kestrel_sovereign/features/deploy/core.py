@@ -169,6 +169,7 @@ class DeployManagerCore:
                     managed_environment=data.get("managed_environment"),
                     maintenance_image=data.get("maintenance_image"),
                     deploy_lock=data.get("deploy_lock", {}),
+                    probes=data.get("probes", {}),
                 )
 
                 logger.debug(f"Loaded profile '{key}': {provider.value} -> {data['service_name']}")
@@ -195,7 +196,7 @@ class DeployManagerCore:
         # Load the raw (pre-expansion) profile config so we can
         # distinguish "this value was a ${VAR} substitution" from
         # "this value was literally empty in the TOML".
-        raw_profile = (self.config.get("profiles", {}) or {}).get(profile_name, {}) or {}
+        raw_profile = self._raw_profile(profile_name)
         raw_env = raw_profile.get("env_vars", {}) or {}
 
         unresolved = []
@@ -242,6 +243,10 @@ class DeployManagerCore:
                 f"Export them with non-empty values before running "
                 f"`kestrel deploy {profile_name}`. Affected: {details}"
             )
+
+    def _raw_profile(self, profile_name: str) -> Dict[str, Any]:
+        """The profile's table as configured, before ``${VAR}`` expansion."""
+        return (self.config.get("profiles", {}) or {}).get(profile_name, {}) or {}
 
     @staticmethod
     def _expand_env_vars(env_dict: Dict[str, str]) -> Dict[str, str]:
@@ -534,24 +539,57 @@ class DeployManagerCore:
         self, provider: DeployProvider, profile_name: str, profile: DeploymentProfile
     ) -> Dict[str, VersionedSecretRef]:
         """Pin every ``[secrets]`` entry to one version in the backend's store."""
+        return self._pin_profile_secrets(provider, profile_name, profile, "secrets", profile.secrets)
+
+    def _resolve_secret_file_refs(
+        self, provider: DeployProvider, profile_name: str, profile: DeploymentProfile
+    ) -> Dict[str, VersionedSecretRef]:
+        """Pin every ``[secret_files]`` entry (absolute path -> secret) to one version.
+
+        Each entry is resolved like a ``[secrets]`` entry: ``<name>`` pins
+        the store's current version now, ``<name>:<version>`` names one.
+        A release passes the result to ``create_revision`` as
+        ``secret_file_refs`` and records it beside the ``[secrets]`` refs,
+        so the versions it records are the versions it mounts. The backend
+        resolves nothing itself (#4412 L3b).
+        """
+        return self._pin_profile_secrets(
+            provider, profile_name, profile, "secret_files", profile.secret_files
+        )
+
+    def _pin_profile_secrets(
+        self,
+        provider: DeployProvider,
+        profile_name: str,
+        profile: DeploymentProfile,
+        field: str,
+        entries: Dict[str, Any],
+    ) -> Dict[str, VersionedSecretRef]:
+        """Pin each entry of the profile's ``field`` table (``entries``) through the store.
+
+        ``secret_files`` entries are ``${VAR}``-expanded when the config
+        loads, so a substitution is detected in the configured table too.
+        """
+        raw_entries = self._raw_profile(profile_name).get(field, {}) or {}
         refs: Dict[str, VersionedSecretRef] = {}
-        for key, reference in profile.secrets.items():
+        for key, reference in entries.items():
             if not isinstance(reference, str):
                 raise DeployManagerError(
-                    f"profile '{profile_name}' secrets.{key} must be a string naming a secret"
+                    f"profile '{profile_name}' {field}.{key} must be a string naming a secret"
                 )
-            if "$" in reference:
+            configured = raw_entries.get(key, reference)
+            if "$" in reference or (isinstance(configured, str) and "$" in configured):
                 # The message never repeats the entry: it may hold a value.
                 raise DeployManagerError(
-                    f"profile '{profile_name}' secrets.{key} uses ${{...}} substitution; "
-                    "a [secrets] entry names a secret in the backend's store and is never "
+                    f"profile '{profile_name}' {field}.{key} uses ${{...}} substitution; "
+                    f"a [{field}] entry names a secret in the backend's store and is never "
                     "a value. Store the value with the backend (Secret Manager: "
                     "`kestrel deploy secrets sync`) and name it here"
                 )
             try:
                 refs[key] = provider.resolve_secret(profile, reference)
             except DeployManagerError as e:
-                raise DeployManagerError(f"profile '{profile_name}' secrets.{key}: {e}") from e
+                raise DeployManagerError(f"profile '{profile_name}' {field}.{key}: {e}") from e
         return refs
 
     async def deploy_profile(self, profile_name: str, tag: str) -> Dict[str, Any]:

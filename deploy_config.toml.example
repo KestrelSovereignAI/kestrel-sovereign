@@ -148,3 +148,25 @@ KESTREL_SESSION_SECRET = "kestrel-session-secret"
 # OPENAI_API_KEY = "kestrel-openai-key"
 # KESTREL_API_KEY = "kestrel-api-key"
 # KESTREL_DATA_KEY = "kestrel-data-key"
+#
+# # Files a release mounts read-only (absolute path -> Key Vault secret name,
+# # pinned like [secrets]). Only the release operations mount them;
+# # `kestrel deploy` refuses an Azure profile that sets them.
+# [profiles.azure-dev.secret_files]
+# "/var/run/kestrel-governance/root.did.json" = "kestrel-sovereign-root"
+#
+# # Health probes (provider-neutral; Cloud Run refuses them until #4535). A
+# # kind left out keeps the platform's default probe; a timing left out keeps
+# # the platform's default for that field. port defaults to the profile's.
+# [profiles.azure-dev.probes.startup]
+# path = "/live"
+# period_seconds = 10
+# timeout_seconds = 5
+# failure_threshold = 60
+#
+# [profiles.azure-dev.probes.liveness]
+# path = "/live"
+# initial_delay_seconds = 45
+# period_seconds = 30
+# timeout_seconds = 5
+# failure_threshold = 3

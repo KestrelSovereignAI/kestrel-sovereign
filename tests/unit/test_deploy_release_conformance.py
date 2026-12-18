@@ -8,6 +8,9 @@ conforms when, through the contract alone:
 
 * a revision is created at 0% traffic, named by its exact id, and a suffix
   is never reused (item 4, X2);
+* a revision mounts the profile's secret files only as the pinned refs the
+  caller passes, and a declared file it was not given creates nothing
+  (#4412 L3b);
 * a revision listing that fails raises, and never reads as empty (X4);
 * promote and rollback route all traffic to one exact revision;
 * quiesce returns only once no application revision is active, holds a
@@ -24,6 +27,7 @@ strategy needing them is refused by name.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import timedelta
 from typing import List, Optional
 
@@ -298,6 +302,47 @@ async def test_a_revision_suffix_is_never_reused(harness):
     with pytest.raises(DeployManagerError):
         await _create(harness)
     assert len(await harness.backend.list_revisions(harness.profile)) == 2
+
+
+#: A secret file a profile declares, and the secret it names.
+SECRET_FILE = "/var/run/app-governance/root.did.json"
+
+
+def _pinned_like_the_profile(harness, name: str) -> VersionedSecretRef:
+    """A pinned ref to ``name`` in the harness backend's own store."""
+    [ref] = harness.refs.values()
+    return VersionedSecretRef(ref.store, name, ref.version)
+
+
+async def test_a_revision_mounts_the_secret_files_it_is_given_pinned(harness):
+    harness.profile = replace(harness.profile, secret_files={SECRET_FILE: "app-root"})
+
+    created = await harness.backend.create_revision(
+        harness.new_image, harness.profile, harness.refs, revision_suffix="rel-1",
+        secret_file_refs={SECRET_FILE: _pinned_like_the_profile(harness, "app-root")},
+    )
+
+    found = _by_id(await harness.backend.list_revisions(harness.profile))[created]
+    assert (found.image, found.traffic) == (harness.new_image, 0)
+
+
+async def test_a_declared_secret_file_not_given_pinned_creates_nothing(harness):
+    harness.profile = replace(harness.profile, secret_files={SECRET_FILE: "app-root"})
+    before = await harness.backend.list_revisions(harness.profile)
+
+    with pytest.raises(DeployManagerError, match=f"declared secret_files {SECRET_FILE}"):
+        await _create(harness)
+
+    assert await harness.backend.list_revisions(harness.profile) == before
+
+
+async def test_a_secret_file_named_by_a_string_is_refused(harness):
+    harness.profile = replace(harness.profile, secret_files={SECRET_FILE: "app-root"})
+    with pytest.raises(TypeError, match="must be a VersionedSecretRef"):
+        await harness.backend.create_revision(
+            harness.new_image, harness.profile, harness.refs, revision_suffix="rel-1",
+            secret_file_refs={SECRET_FILE: "app-root"},
+        )
 
 
 @pytest.mark.parametrize("failure", ["fail_revision_listing", "fail_revision_listing_midway"])

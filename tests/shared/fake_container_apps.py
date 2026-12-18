@@ -8,8 +8,11 @@ the provider has to live with, as Microsoft documents them:
 * an update is a JSON merge patch: an object field the request leaves out
   is kept, a list is replaced whole, and every field the SDK serializes is
   applied (a ``Configuration()`` built from scratch says ``Single``);
-* a template in an update creates the revision ``<app>--<revisionSuffix>``;
-  a suffix already used is rejected;
+* a template in an update is merged into the app's template the same way
+  (so a template that leaves ``volumes`` out keeps the previous ones) and
+  creates the revision ``<app>--<revisionSuffix>``; a suffix already used
+  is rejected, and so is a volume mount that names no volume of the
+  template, or a Secret volume naming a secret the app does not have;
 * the explicit traffic weights of an app with ingress must total 100 and
   name active revisions; ``latestRevision`` follows the newest revision;
 * a revision that carries traffic cannot be deactivated, and a deactivated
@@ -54,6 +57,21 @@ from azure.mgmt.appcontainers.models import (
 )
 
 ENVIRONMENT_DOMAIN = "wonderfulsky-1234.westus3.azurecontainerapps.io"
+#: The volume type that projects app secrets into files.
+SECRET_VOLUME = "Secret"
+
+
+def _merge_patch(target: Any, patch: Any) -> Any:
+    """RFC 7386: ``patch`` applied to ``target``, both as the SDK serializes them."""
+    if not isinstance(patch, dict):
+        return copy.deepcopy(patch)
+    merged = dict(target) if isinstance(target, dict) else {}
+    for key, value in patch.items():
+        if value is None:
+            merged.pop(key, None)
+        else:
+            merged[key] = _merge_patch(merged.get(key), value)
+    return merged
 
 
 class _Poller:
@@ -350,17 +368,45 @@ class FakeContainerApps:
         self._show_requested(app, envelope)
         app.provisioning_state = "Succeeded"
         created = None
-        if envelope.template is not None:
-            created = self._new_revision(app, envelope.template)
-            app.template = copy.deepcopy(envelope.template)
-            app.latest_revision_name = created.name
         try:
+            if envelope.template is not None:
+                template = Template.deserialize(
+                    _merge_patch(
+                        app.template.serialize() if app.template is not None else {},
+                        envelope.template.serialize(),
+                    )
+                )
+                self._check_template(app, template)
+                created = self._new_revision(app, template)
+                app.template = template
+                app.latest_revision_name = created.name
             self._route(app)
         except HttpResponseError:
             if created is not None:
                 self._revisions_of(name).remove(created)
             self.apps[name] = before
             raise
+
+    @staticmethod
+    def _check_template(app: ContainerApp, template: Template) -> None:
+        """Reject what Container Apps rejects: a mount or secret volume naming nothing."""
+        volumes = {volume.name: volume for volume in template.volumes or []}
+        secrets = {secret.name for secret in app.configuration.secrets or []}
+        for container in template.containers or []:
+            for mount in container.volume_mounts or []:
+                if mount.volume_name not in volumes:
+                    raise HttpResponseError(
+                        f"volume mount {mount.volume_name} names no volume of the template"
+                    )
+        for volume in volumes.values():
+            if volume.storage_type != SECRET_VOLUME:
+                continue
+            for item in volume.secrets or []:
+                if item.secret_ref not in secrets:
+                    raise HttpResponseError(
+                        f"volume {volume.name} names secret {item.secret_ref}, which the "
+                        "app does not have"
+                    )
 
     def _route(self, app: ContainerApp) -> None:
         """Apply the app's traffic to its revisions, as Container Apps validates it."""

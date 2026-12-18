@@ -5,7 +5,6 @@ Implements deployment to Google Cloud Run using the google-cloud-run SDK.
 """
 
 import asyncio
-import hashlib
 import logging
 import os
 import re
@@ -23,11 +22,13 @@ from ..contract import (
 )
 from ..models import DeployManagerError, DeploymentProfile
 from ..persistence import validate_cloudrun_persistence
+from ..probes import declared_probes
 from ..registry import ImageRegistry, RegistryCredentials, Runner
 from ..secrets import (
     SecretStore,
     SecretSyncResult,
     resolve_secret_manager_version,
+    secret_file_volume_name,
     secret_ref_text,
     sync_secret,
 )
@@ -135,6 +136,24 @@ def _apply_managed_template(service: Any, container: Any, profile: DeploymentPro
     service.template.max_instance_request_concurrency = profile.concurrency
 
 
+def _refuse_declared_probes(profile: DeploymentProfile) -> None:
+    """Refuse a profile that declares probes: Cloud Run keeps the service's own.
+
+    ``_apply_managed_template`` preserves the existing container's probes and
+    writes none from the profile, so a declared probe would be silently
+    ignored. Writing them is the Cloud Run follow-up, #4535.
+    """
+    probes = declared_probes(profile)
+    if probes:
+        kinds = ", ".join(probe.kind.value for probe in probes)
+        raise DeployManagerError(
+            f"profile for service {profile.service_name!r} declares probes ({kinds}); "
+            "Cloud Run does not write declared probes yet and keeps the existing "
+            "service's probes (#4535). Remove [probes] from this profile, or set the "
+            "probes on the Cloud Run service itself"
+        )
+
+
 def _manual_secret_mount(mounts, volumes, path: PurePosixPath, volume_name: str, secret: str, version: str):
     """Accept only the single manual mount explicitly named by the profile."""
     directory = str(path.parent)
@@ -168,7 +187,7 @@ def _plan_secret_files(
     owned = {
         (mount.name, mount.mount_path) for mount in existing_mounts
         if (mount.name in original_volumes and original_volumes[mount.name].secret.secret
-            and mount.name == _secret_file_volume_name(mount.mount_path))
+            and mount.name == secret_file_volume_name(mount.mount_path))
     }
     mounts = [mount for mount in existing_mounts if (mount.name, mount.mount_path) not in owned]
     referenced = {mount.name for mount in mounts}
@@ -193,7 +212,7 @@ def _plan_secret_files(
         ):
             raise DeployManagerError("Cloud Run secret files require an absolute file path and a pinned version")
         directory = str(path.parent)
-        name = _secret_file_volume_name(directory)
+        name = secret_file_volume_name(directory)
         previous = original_volumes[name].secret if name in owned_names else SecretVolumeSource()
         if filename in adoptions:
             manual = _manual_secret_mount(mounts, volumes, path, adoptions[filename], secret, version)
@@ -221,10 +240,6 @@ def _plan_secret_files(
         volumes[name] = volume
         mounts.append(VolumeMount(name=name, mount_path=directory))
     return list(volumes.values()), mounts
-
-
-def _secret_file_volume_name(directory: str) -> str:
-    return "kestrel-secret-file-" + hashlib.sha256(directory.encode()).hexdigest()[:16]
 
 
 class CloudRunProvider(DeployProvider, ImageRegistry, SecretStore):
@@ -448,8 +463,11 @@ class CloudRunProvider(DeployProvider, ImageRegistry, SecretStore):
         Programmatizes scripts/cloudrun/deploy_dev.sh and deploy_prod.sh.
         ``image`` is digest-pinned and ``secrets`` holds pinned Secret
         Manager references for every ``profile.secrets`` entry; the
-        profile's own ``[secrets]`` strings are never sent.
+        profile's own ``[secrets]`` strings are never sent. A profile that
+        declares ``probes`` is refused before anything is read or sent:
+        the update keeps the existing service's probes (#4535).
         """
+        _refuse_declared_probes(profile)
         image = require_image_digest(image)
         refs = require_declared_secret_refs(profile, secrets, self.secret_store_kind)
         try:

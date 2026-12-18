@@ -260,16 +260,23 @@ class TestDeployResults:
             image=IMAGE, service_name=SERVICE, profile=deployment_profile
         ) == {"service_url": None, "revision": "kestrel-dev--rev-1", "status": "active"}
 
-    @pytest.mark.parametrize("field", ["secret_files", "secret_file_adoptions"])
-    async def test_secret_file_refusal(self, deployment_profile, provider_and_client, field):
+    @pytest.mark.parametrize(
+        "field, message",
+        [
+            ("secret_files", "secret_files on Azure are mounted only by the release operations"),
+            ("secret_file_adoptions", "secret_file_adoptions is supported only on Cloud Run"),
+        ],
+    )
+    async def test_secret_file_refusal(self, deployment_profile, provider_and_client, field, message):
         provider, client = provider_and_client
-        profile = replace(deployment_profile, **{field: {"/secrets/key": "secret:1"}})
+        profile = replace(deployment_profile, **{field: {"/secrets/app/key": "secret:1"}})
 
         with pytest.raises(DeployManagerError) as raised:
             await provider.deploy(image=IMAGE, service_name=SERVICE, profile=profile)
 
         assert type(raised.value) is DeployManagerError
-        assert str(raised.value) == f"{field} is supported only on Cloud Run"
+        assert str(raised.value).startswith(message)
+        client.container_apps.get.assert_not_called()
         client.container_apps.begin_create_or_update.assert_not_called()
 
     async def test_sdk_call_failure(self, deployment_profile, provider_and_client, caplog):

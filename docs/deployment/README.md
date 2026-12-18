@@ -173,7 +173,9 @@ identities: a `RevisionId`, a `JobExecutionId`, an `ImageDigestRef`.
 `kestrel deploy <azure-profile>` replaces the whole app and would switch it
 to single-revision mode, so it refuses an app in multiple-revision mode.
 Once an app is released this way, release it only through the release
-operations.
+operations. It writes the profile's declared `probes`, and refuses
+`secret_files`: only `create_revision` mounts secret files, because it
+mounts the versions a release pins and records.
 
 **Revisions.** `create_revision` creates `<app>--<suffix>` at 0% traffic.
 The update it sends writes the app's current traffic split back as
@@ -192,6 +194,99 @@ explicit weight, never by `latestRevision`. `deactivate` refuses a revision
 that carries traffic. `rollback` sends 100% back to an exact earlier
 revision, reactivating it first if needed. It refuses one that no longer
 runs the recorded digest.
+
+**Secret files.** `secret_files` maps an absolute file path to a secret in
+the profile's Key Vault, written like a `[secrets]` entry: `<name>` pins
+the newest enabled version when the release is made, and
+`<name>:<version id>` pins that one. `create_revision` mounts each file
+read-only at its path:
+
+- The file's version becomes an app secret named for it
+  (`<secret name>-<version>`). That app secret references exactly that
+  Key Vault version as `managed_identity`, never the unversioned URI, so
+  a release keeps the bytes it recorded (X2). An earlier revision keeps
+  reading the version it mounted. A file and an env var that pin the same
+  version share one app secret.
+- Each directory is one `Secret` volume, `kestrel-secret-file-<hash of the
+  directory>`, mounted at that directory. It lists exactly the files
+  declared in it, each at its file name. Two files in the same directory
+  share the volume. The mount replaces whatever the image has at that
+  directory.
+- A path must be absolute and normalised (no `.`, `..`, `//` or trailing
+  `/`), name a file below a directory other than `/`, and hold no `:`.
+  A directory inside another declared directory is refused. Each refusal
+  names the path.
+- `secret_file_adoptions` adopts a manual Cloud Run volume, so an Azure
+  profile that sets it is refused by name.
+
+The backend resolves nothing. The release pins each `[secret_files]`
+entry through the profile's store, as it pins `[secrets]`
+(`DeployManagerCore._resolve_secret_file_refs`), and passes the result to
+`create_revision` as `secret_file_refs` (path -> `VersionedSecretRef`),
+beside `secret_refs` (env var -> `VersionedSecretRef`). It records both,
+so the versions it records are the versions the revision reads. A
+declared file with no pinned ref is refused before Azure is called. A
+`${VAR}` in a `[secret_files]` entry is refused, as in `[secrets]`: an
+entry names a secret, never a value.
+
+**Probes.** `[profiles.<name>.probes]` declares the app container's health
+probes. It is provider-neutral. Its subtables are `startup`, `liveness`
+and `readiness`, and each one declares an HTTP GET probe:
+
+| Key | Meaning |
+|---|---|
+| `path` | Required. The request path, starting with `/`. |
+| `port` | The container port. It defaults to the profile's `port`. |
+| `initial_delay_seconds`, `period_seconds`, `timeout_seconds`, `failure_threshold` | Whole numbers. Each one left out is not sent. |
+
+**Unset means undeclared.** A kind that is left out declares no probe, so
+Container Apps adds its own default probe of that kind (a TCP probe on the
+ingress port). A timing that is left out takes the platform's default for
+that one field. Kestrel adds no defaults of its own apart from `port`. A
+key the table does not take is refused by name, as in `deploy_lock`.
+
+`create_revision` writes the declared probes on the new revision's
+container as HTTP GET probes (scheme `HTTP`), with the timings as declared.
+Before Azure is called, each timing must be in the range Container Apps
+accepts: `initial_delay_seconds` 1-60, `period_seconds` 1-240,
+`timeout_seconds` 1-240, `failure_threshold` 1-240. For
+`failure_threshold`, the REST spec's text says 1-10, but the platform's
+own default probes use 240 (startup) and 48 (readiness), and Microsoft
+reports both accepted (microsoft/azure-container-apps#1100). So Kestrel
+bounds it at 240. A lower limit that Container Apps enforces for one probe
+type refuses the write (`ContainerAppProbeFailureThresholdOutOfRange`),
+and `create_revision` reads the revision back as not created, with
+Azure's error. Cloud Run refuses a profile that declares `probes`, until
+#4535: it keeps the service's own probes (see below).
+
+The holding revision quiesce creates mounts no file and declares no probe.
+The update that creates it sends an empty volume list, because the update
+is a merge patch and would otherwise keep the previous revision's volumes.
+
+A Frinz-shaped profile, with its sovereign trust root read from Key Vault
+as a file and up to 10 minutes for startup:
+
+```toml
+[profiles.frinz-prod.env_vars]
+KESTREL_SOVEREIGN_TRUST_ROOT_PATH = "/var/run/frinz-governance/sovereign-root.did.json"
+
+[profiles.frinz-prod.secret_files]
+# A Key Vault secret name in key_vault_url, pinned when the release is made.
+"/var/run/frinz-governance/sovereign-root.did.json" = "frinz-sovereign-root"
+
+[profiles.frinz-prod.probes.startup]
+path = "/live"
+period_seconds = 10
+timeout_seconds = 5
+failure_threshold = 60
+
+[profiles.frinz-prod.probes.liveness]
+path = "/live"
+initial_delay_seconds = 45
+period_seconds = 30
+timeout_seconds = 5
+failure_threshold = 3
+```
 
 Container Apps shows an update's requested configuration while the update
 runs (`provisioningState` `InProgress`), and still shows it after a failed
@@ -316,7 +411,10 @@ identity before deliberately changing the serving allocation.
 
 Preservation includes the existing container's volume mounts, startup/liveness/
 readiness probes, command/arguments, name, ingress protocol and unmanaged resource limits
-and flags. A database volume definition without its `/cloudsql` container mount
+and flags. A Cloud Run deploy keeps the service's own probes and writes none
+from the profile, so a profile that declares `[probes]` is refused by name
+before anything is read or sent, rather than ignored. Writing declared probes
+on Cloud Run is the follow-up, #4535. A database volume definition without its `/cloudsql` container mount
 does not provide a usable socket. The profile changes only its managed image,
 environment, ingress port, CPU/memory limits and template scaling/timeouts.
 An existing multi-container service or conflicting explicit probe port is
