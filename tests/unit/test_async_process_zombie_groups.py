@@ -27,8 +27,10 @@ from kestrel_sovereign import _async_process
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+# ``os.waitid`` observes an exited child without reaping it. It is missing on
+# Windows and, before Python 3.13, on macOS.
 pytestmark = pytest.mark.skipif(
-    sys.platform == "win32", reason="POSIX process groups only"
+    not hasattr(os, "waitid"), reason="needs POSIX process groups and os.waitid"
 )
 
 
@@ -110,7 +112,9 @@ _ORPHAN_REAPER_PROGRAM = textwrap.dedent(
     """
     import asyncio
     import ctypes
+    import os
     import sys
+    import time
 
     from kestrel_sovereign._async_process import (
         start_async_process,
@@ -122,14 +126,31 @@ _ORPHAN_REAPER_PROGRAM = textwrap.dedent(
     if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
         sys.exit(f"prctl failed: errno {ctypes.get_errno()}")
 
+    def parent_of(pid):
+        with open(f"/proc/{pid}/stat", "rb") as stat_file:
+            return int(stat_file.read().rpartition(b")")[2].split()[1])
+
     async def main():
         # The child forks a grandchild and exits. Like PID 1, this process
         # adopts the orphan, and like uvicorn it never waits on it.
         proc = await start_async_process(
-            ["/bin/sh", "-c", "sleep 30 & exit 0"],
+            ["/bin/sh", "-c", "sleep 30 & echo $!"],
+            stdout=asyncio.subprocess.PIPE,
         )
-        await asyncio.sleep(0.3)
+        orphan = int(await proc.stdout.readline())
+        deadline = time.monotonic() + 10
+        while parent_of(orphan) != os.getpid():
+            if time.monotonic() > deadline:
+                sys.exit(f"orphan {orphan} was never adopted")
+            await asyncio.sleep(0.05)
+
         await terminate_process_tree(proc, terminate_grace=0.2, reap_timeout=0.5)
+
+        try:
+            os.waitpid(orphan, os.WNOHANG)
+        except ChildProcessError:
+            return
+        sys.exit(f"adopted orphan {orphan} was left unreaped")
 
     asyncio.run(main())
     print("cleanup-ok")
