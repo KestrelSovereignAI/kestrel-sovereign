@@ -1328,3 +1328,56 @@ async def test_an_azure_migration_that_fails_leaves_failed_hold_on_the_holding_r
     assert holding.startswith(f"{azure.seeded.service}--hold-")
     lock = await read_deploy_lock(azure.target, timing=AZURE_TIMING)
     assert lock.state is LockState.FAILED_HOLD
+
+
+# ---------------------------------------------------------------------------
+# Defence in depth
+# ---------------------------------------------------------------------------
+
+
+async def test_not_submitted_after_the_intent_was_recorded_is_still_at_or_after_submit():
+    """A backend that recorded the intent cannot then claim nothing was submitted (C4)."""
+    from kestrel_sovereign.features.deploy.contract import (
+        JobSubmissionPhase,
+        JobSubmitError,
+        SubmitIntent,
+    )
+
+    class RecordsThenRefuses(FakeRevisionBackend):
+        async def run_job(self, image, job, command, env, secret_refs, timeout, *, profile, release_id, intents):
+            self.calls.append("run_job")
+            await intents.record_submit_intent(SubmitIntent(release_id, job))
+            raise JobSubmitError(JobSubmissionPhase.NOT_SUBMITTED, "changed its mind")
+
+    h = Harness()
+    backend = RecordsThenRefuses(SERVICE)
+    backend.seed_live("live", LIVE)
+    backend.add_job(JOB, timedelta(milliseconds=400))
+    h.backend = backend
+    result = await h.run()
+
+    await _assert_failed_hold(h, result, ReleasePhase.MIGRATE_SUBMIT)
+    assert result.submitted and "rollback" not in backend.calls
+
+
+async def test_an_unconfirmed_failed_hold_is_retried_and_never_released(monkeypatch):
+    from kestrel_sovereign.features.deploy.lock import DeployLockUncertainError
+
+    h = Harness()
+    h.backend.new_execution_status = JobOutcome.FAILED
+    fail_hold = DeployLock.fail_hold
+    attempts: list[str] = []
+
+    async def flaky(self, reason):
+        attempts.append(reason)
+        if len(attempts) == 1:
+            raise DeployLockUncertainError("store down")
+        return await fail_hold(self, reason)
+
+    monkeypatch.setattr(DeployLock, "fail_hold", flaky)
+    result = await h.run()
+
+    assert len(attempts) == 2
+    assert result.outcome is ReleaseOutcome.FAILED_HOLD and result.lock_error is None
+    assert (await h.lock_record()).state is LockState.FAILED_HOLD
+    assert "failed_hold was confirmed on a later attempt" in result.notes
