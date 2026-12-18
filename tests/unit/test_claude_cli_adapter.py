@@ -6,6 +6,8 @@ from kestrel_sdk.llm import LLMProtocolError
 
 from kestrel_sovereign.llm.adapter import LLMResponse, ToolCallStarted
 from kestrel_sovereign.llm.claude_cli_adapter import (
+    _HISTORY_GUIDANCE,
+    _TOOL_SELECTION_CORRECTION,
     ClaudeCliAdapter,
     _prompt_content,
     _tool_specifications,
@@ -136,6 +138,8 @@ for line in sys.stdin:
                 "content": incoming["message"]["content"],
                 "tools": [arg for arg in sys.argv if arg.startswith("--allowedTools=")],
                 "model": [arg for arg in sys.argv if arg.startswith("--model=")],
+                "system": next(arg.removeprefix("--system-prompt=") for arg in sys.argv
+                               if arg.startswith("--system-prompt=")),
             }) + "\n")
         approved = {"type": "tool_use", "id": "repair-id" if repair else "discarded-id",
                     "name": "mcp__kestrel__mcp_list_servers", "input": {}}
@@ -173,6 +177,7 @@ async def test_cli_recovers_one_unadvertised_selection(tmp_path, second_rejected
     async def collect():
         async for event in adapter_stream(adapter.get_streaming_response_with_tools(
             str(cli), "claude-opus-5-5", [
+                {"role": "system", "content": "Use the agent's original instructions."},
                 {"role": "user", "content": "Check the feature status and list MCP servers."},
                 {"role": "assistant", "tool_calls": [{
                     "type": "function", "id": "previous-id",
@@ -202,6 +207,10 @@ async def test_cli_recovers_one_unadvertised_selection(tmp_path, second_rejected
     assert [attempt.pop("repair") for attempt in attempts] == (
         [False] if bad_stop else [False, True]
     )
+    prompts = [attempt.pop("system") for attempt in attempts]
+    assert prompts[0] == f"Use the agent's original instructions.\n\n{_HISTORY_GUIDANCE}"
+    if not bad_stop:
+        assert prompts[1] == f"{prompts[0]}\n\n{_TOOL_SELECTION_CORRECTION}"
     original = attempts[0]
     assert original["tools"] == ["--allowedTools=mcp__kestrel__mcp_list_servers"]
     assert original["model"] == ["--model=claude-opus-5-5"]
