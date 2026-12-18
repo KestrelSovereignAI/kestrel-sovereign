@@ -40,7 +40,19 @@ from kestrel_sovereign.features.deploy.providers import (
 
 DIGEST = "sha256:" + "0123456789abcdef" * 4
 KEY_VAULT_VERSION = "4387e9f3d6e14c459867679a90fd0f79"
-RELEASE_ONLY = frozenset(ContractOperation) - SERVICE_OPERATIONS
+# What each backend declares after #4412 L2: the registry and secret store
+# it implements. Azure's Key Vault values are set provider-natively, so its
+# store resolves but does not sync.
+DECLARED = {
+    CloudRunProvider: SERVICE_OPERATIONS
+    | {
+        ContractOperation.PUSH_IMAGE,
+        ContractOperation.SYNC_SECRETS,
+        ContractOperation.RESOLVE_SECRET,
+    },
+    AzureContainerProvider: SERVICE_OPERATIONS
+    | {ContractOperation.PUSH_IMAGE, ContractOperation.RESOLVE_SECRET},
+}
 STOP_THE_WORLD = frozenset(
     {
         ContractOperation.DEPLOY,
@@ -90,18 +102,19 @@ def test_service_operations_are_the_original_provider_surface():
 
 @pytest.mark.parametrize("provider", [CloudRunProvider, AzureContainerProvider])
 def test_cloud_run_and_azure_declare_exactly_what_they_implement(provider):
-    assert declared_capabilities(provider) == SERVICE_OPERATIONS
-    for operation in SERVICE_OPERATIONS:
+    assert declared_capabilities(provider) == DECLARED[provider]
+    for operation in DECLARED[provider]:
         method = getattr(provider, operation.value)
         assert callable(method)
         assert not getattr(method, "__isabstractmethod__", False)
     # And nothing it leaves undeclared exists on it to be declared.
-    assert [op.value for op in RELEASE_ONLY if hasattr(provider, op.value)] == []
+    undeclared = frozenset(ContractOperation) - DECLARED[provider]
+    assert [op.value for op in undeclared if hasattr(provider, op.value)] == []
 
 
 def test_a_provider_instance_carries_its_class_declaration():
     provider = AzureContainerProvider(subscription_id="sub", resource_group="rg")
-    assert declared_capabilities(provider) == SERVICE_OPERATIONS
+    assert declared_capabilities(provider) == DECLARED[AzureContainerProvider]
 
 
 def test_the_base_provider_declares_nothing():
@@ -148,8 +161,16 @@ def test_a_missing_capability_is_refused_by_name(provider, name):
     assert isinstance(refused.value, DeployManagerError)
 
 
-@pytest.mark.parametrize("operation", sorted(RELEASE_ONLY, key=lambda op: op.value))
-@pytest.mark.parametrize("provider", [CloudRunProvider, AzureContainerProvider])
+@pytest.mark.parametrize(
+    ("provider", "operation"),
+    [
+        (provider, operation)
+        for provider in (CloudRunProvider, AzureContainerProvider)
+        for operation in sorted(
+            frozenset(ContractOperation) - DECLARED[provider], key=lambda op: op.value
+        )
+    ],
+)
 def test_each_undeclared_release_operation_is_refused_by_its_own_name(provider, operation):
     with pytest.raises(MissingCapabilityError) as refused:
         require_capabilities(provider, {operation}, needed_by="a strategy")
@@ -275,7 +296,7 @@ def test_adding_a_method_to_a_declared_backend_does_not_extend_its_declaration()
         async def run_job(self, *args: Any, **kwargs: Any) -> None:
             return None
 
-    assert declared_capabilities(AzureWithJobs) == SERVICE_OPERATIONS
+    assert declared_capabilities(AzureWithJobs) == DECLARED[AzureContainerProvider]
     with pytest.raises(MissingCapabilityError) as refused:
         require_capabilities(AzureWithJobs, {ContractOperation.RUN_JOB}, needed_by="stop_the_world")
     assert refused.value.missing == (ContractOperation.RUN_JOB,)

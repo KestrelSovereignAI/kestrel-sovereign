@@ -18,6 +18,7 @@ from kestrel_sovereign.cli_deploy import (
     cmd_deploy,
 )
 from kestrel_sovereign.features.deploy.models import DeployManagerError
+from tests.shared.fake_release_backend import FakeReleaseBackend
 
 
 # ---------------------------------------------------------------------------
@@ -41,7 +42,8 @@ def test_argparse_help_prints_subcommands():
     args = parser.parse_args(["deploy"])
     assert args.command == "deploy"
     assert args.target is None
-    assert args.tag == "latest"
+    # No default tag: a default would be a moving alias (#4412 C1).
+    assert args.tag is None
     assert args.lines == 100
 
     # ``kestrel deploy dev`` — profile-as-target.
@@ -218,16 +220,14 @@ def _real_manager_with_probe(probe_result: dict):
             },
         }
     )
-    provider = MagicMock()
-    provider.deploy = AsyncMock(
-        return_value={
-            "service_url": "https://kestrel-dev-xyz.run.app",
-            "revision": "kestrel-dev-00042-rev",
-            "status": "active",
-            "operation": "update",
-            "warnings": [],
-        }
-    )
+    provider = FakeReleaseBackend()
+    provider.deploy_result = lambda service_name: {
+        "service_url": "https://kestrel-dev-xyz.run.app",
+        "revision": "kestrel-dev-00042-rev",
+        "status": "active",
+        "operation": "update",
+        "warnings": [],
+    }
     manager._get_provider = lambda *a, **kw: provider
     manager.health_check_timeout = 0.1
     probe = patch(

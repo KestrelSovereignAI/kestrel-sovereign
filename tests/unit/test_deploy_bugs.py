@@ -24,6 +24,7 @@ from kestrel_sovereign.features.deploy.models import (
 from kestrel_sovereign.features.deploy.providers.cloudrun import CloudRunProvider
 from kestrel_sovereign.features.deploy.providers._health import CLOUD_RUN_REVISION_HEADER
 from tests.shared.environment_guard import unset_environment
+from tests.shared.fake_release_backend import FakeReleaseBackend
 
 
 # ---------------------------------------------------------------------------
@@ -344,20 +345,21 @@ _SERVICE_URL = "https://kestrel-dev-abc.run.app"
 _SECRET_IN_ERROR = "token=sk-live-SECRET-should-not-leak"
 
 
-class _FakeProvider:
+class _FakeProvider(FakeReleaseBackend):
     """Stands in for Cloud Run: the control plane always creates a revision."""
 
     def __init__(
         self, operation: str, *, service_url: str | None = _SERVICE_URL,
         serves_created_revision: bool | None = None,
     ):
+        super().__init__()
         self.operation = operation
         self.service_url = service_url
         self.serves_created_revision = serves_created_revision
         self.deploy_calls = 0
         self.teardown_calls = 0
 
-    async def deploy(self, *, image, service_name, profile):
+    async def deploy(self, *, image, service_name, profile, secrets=None):
         self.deploy_calls += 1
         return {
             "service_url": self.service_url,

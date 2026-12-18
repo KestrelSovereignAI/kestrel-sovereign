@@ -18,6 +18,8 @@ from kestrel_sovereign.cli_deploy import (
     add_deploy_subcommands,
     cmd_deploy,
 )
+from kestrel_sovereign.features.deploy.contract import SecretStoreKind, VersionedSecretRef
+from kestrel_sovereign.features.deploy.providers.cloudrun import CloudRunProvider
 from kestrel_sovereign.features.deploy.secrets import (
     ACTION_CREATED,
     ACTION_DRY_RUN_CREATE,
@@ -40,7 +42,7 @@ def _make_args(**overrides):
     base = {
         "target": None,
         "profile": None,
-        "tag": "latest",
+        "tag": None,
         "lines": 100,
         "json": False,
         "secrets_profile": None,
@@ -148,7 +150,7 @@ def test_cmd_deploy_secrets_sync_no_project_id(fake_project_root, monkeypatch, c
         'gcp_project_id = "your-gcp-project-id"\n'
         '\n'
         '[profiles.dev.secrets]\n'
-        'OPENAI_API_KEY = "kestrel-openai-key:latest"\n'
+        'OPENAI_API_KEY = "kestrel-openai-key"\n'
     )
 
     rc = cmd_deploy(_make_args(target="secrets", profile="sync"))
@@ -174,8 +176,8 @@ def _write_minimal_deploy_config(project_root: Path) -> None:
         'gcp_project_id = "test-project"\n'
         '\n'
         '[profiles.dev.secrets]\n'
-        'OPENAI_API_KEY = "kestrel-openai-key:latest"\n'
-        'KESTREL_API_KEY = "kestrel-api-key:latest"\n'
+        'OPENAI_API_KEY = "kestrel-openai-key"\n'
+        'KESTREL_API_KEY = "kestrel-api-key"\n'
     )
 
 
@@ -225,10 +227,11 @@ def test_cmd_deploy_secrets_sync_uses_env_var_project_id(fake_project_root, monk
         rc = cmd_deploy(_make_args(target="secrets", profile="sync"))
 
     assert rc == 0
-    # Third positional in the call is project_id.
-    call_args = mock_sync.call_args
-    project_id_arg = call_args.args[2] if len(call_args.args) >= 3 else call_args.kwargs.get("project_id")
-    assert project_id_arg == "env-project"
+    # Third positional in the call is the store: Cloud Run's Secret
+    # Manager in the resolved project.
+    store = mock_sync.call_args.args[2]
+    assert isinstance(store, CloudRunProvider)
+    assert store.project_id == "env-project"
 
 
 def test_cmd_deploy_secrets_sync_rejects_env_placeholder_project_id(
@@ -267,7 +270,7 @@ def test_cmd_deploy_secrets_sync_uses_profile_level_project_id(
         'gcp_project_id = "dev-real-project"\n'
         '\n'
         '[profiles.dev.secrets]\n'
-        'OPENAI_API_KEY = "kestrel-openai-key:latest"\n'
+        'OPENAI_API_KEY = "kestrel-openai-key"\n'
     )
 
     with patch(
@@ -279,10 +282,7 @@ def test_cmd_deploy_secrets_sync_uses_profile_level_project_id(
         ))
 
     assert rc == 0
-    project_id_arg = mock_sync.call_args.args[2] if len(
-        mock_sync.call_args.args
-    ) >= 3 else mock_sync.call_args.kwargs.get("project_id")
-    assert project_id_arg == "dev-real-project"
+    assert mock_sync.call_args.args[2].project_id == "dev-real-project"
 
 
 def test_cmd_deploy_secrets_sync_default_scan_ignores_profile_without_syncable_secrets(
@@ -302,7 +302,7 @@ def test_cmd_deploy_secrets_sync_default_scan_ignores_profile_without_syncable_s
         'provider = "cloudrun"\n'
         'gcp_project_id = "dev-real-project"\n'
         '[profiles.dev.secrets]\n'
-        'KEY1 = "kestrel-key-a:latest"\n'
+        'KEY1 = "kestrel-key-a"\n'
         '\n'
         '[profiles.dataonly]\n'
         # Cloud Run, no override, but no [secrets] section either —
@@ -318,10 +318,7 @@ def test_cmd_deploy_secrets_sync_default_scan_ignores_profile_without_syncable_s
         rc = cmd_deploy(_make_args(target="secrets", profile="sync"))
 
     assert rc == 0
-    project_id_arg = mock_sync.call_args.args[2] if len(
-        mock_sync.call_args.args
-    ) >= 3 else mock_sync.call_args.kwargs.get("project_id")
-    assert project_id_arg == "dev-real-project"
+    assert mock_sync.call_args.args[2].project_id == "dev-real-project"
 
 
 def test_cmd_deploy_secrets_sync_one_profile_unconfigured_in_default_scan_errors(
@@ -341,13 +338,13 @@ def test_cmd_deploy_secrets_sync_one_profile_unconfigured_in_default_scan_errors
         'provider = "cloudrun"\n'
         'gcp_project_id = "dev-real-project"\n'
         '[profiles.dev.secrets]\n'
-        'KEY1 = "kestrel-key-a:latest"\n'
+        'KEY1 = "kestrel-key-a"\n'
         '\n'
         '[profiles.prod]\n'
         'provider = "cloudrun"\n'
         # No gcp_project_id override — would fall back to the placeholder.
         '[profiles.prod.secrets]\n'
-        'KEY2 = "kestrel-key-b:latest"\n'
+        'KEY2 = "kestrel-key-b"\n'
     )
 
     rc = cmd_deploy(_make_args(target="secrets", profile="sync"))
@@ -373,13 +370,13 @@ def test_cmd_deploy_secrets_sync_disagreeing_profile_projects_errors(
         'provider = "cloudrun"\n'
         'gcp_project_id = "alpha-project"\n'
         '[profiles.dev.secrets]\n'
-        'KEY1 = "kestrel-key-a:latest"\n'
+        'KEY1 = "kestrel-key-a"\n'
         '\n'
         '[profiles.prod]\n'
         'provider = "cloudrun"\n'
         'gcp_project_id = "beta-project"\n'
         '[profiles.prod.secrets]\n'
-        'KEY2 = "kestrel-key-b:latest"\n'
+        'KEY2 = "kestrel-key-b"\n'
     )
 
     rc = cmd_deploy(_make_args(target="secrets", profile="sync"))
@@ -472,8 +469,10 @@ def test_cmd_deploy_secrets_sync_json_output(fake_project_root, monkeypatch, cap
     monkeypatch.setenv("GCP_PROJECT_ID", "test-project")
     _write_minimal_deploy_config(fake_project_root)
 
+    added = VersionedSecretRef(SecretStoreKind.SECRET_MANAGER, "kestrel-openai-key", "7")
     fake_results = [
-        SecretSyncResult("kestrel-openai-key", "OPENAI_API_KEY", ACTION_CREATED),
+        SecretSyncResult("kestrel-openai-key", "OPENAI_API_KEY", ACTION_CREATED, ref=added),
+        SecretSyncResult("kestrel-api-key", "KESTREL_API_KEY", ACTION_SKIPPED, "not set"),
     ]
     with patch(
         "kestrel_sovereign.features.deploy.secrets.sync_all_secrets",
@@ -490,10 +489,54 @@ def test_cmd_deploy_secrets_sync_json_output(fake_project_root, monkeypatch, cap
     parsed = _json.loads(captured.out)
     assert parsed["success"] is True
     assert parsed["project_id"] == "test-project"
-    assert len(parsed["results"]) == 1
+    assert len(parsed["results"]) == 2
     assert parsed["results"][0]["secret_name"] == "kestrel-openai-key"
     assert parsed["results"][0]["env_var"] == "OPENAI_API_KEY"
     assert parsed["results"][0]["action"] == "created"
+    # The sync reports the exact version it added, ready to record.
+    assert parsed["results"][0]["ref"] == "kestrel-openai-key:7"
+    assert parsed["results"][1]["ref"] is None
+
+
+def test_cmd_deploy_secrets_sync_pretty_output_names_the_pinned_version(
+    fake_project_root, monkeypatch, capsys
+):
+    monkeypatch.setenv("GCP_PROJECT_ID", "test-project")
+    _write_minimal_deploy_config(fake_project_root)
+    added = VersionedSecretRef(SecretStoreKind.SECRET_MANAGER, "kestrel-openai-key", "7")
+
+    with patch(
+        "kestrel_sovereign.features.deploy.secrets.sync_all_secrets",
+        return_value=[SecretSyncResult("kestrel-openai-key", "OPENAI_API_KEY", ACTION_CREATED, ref=added)],
+    ):
+        rc = cmd_deploy(_make_args(target="secrets", profile="sync"))
+
+    assert rc == 0
+    assert "kestrel-openai-key <- OPENAI_API_KEY  -> kestrel-openai-key:7" in capsys.readouterr().out
+
+
+def test_cmd_deploy_secrets_sync_refuses_an_azure_profile_by_capability(
+    fake_project_root, monkeypatch, capsys
+):
+    """Azure's store resolves Key Vault refs but does not sync (it does not
+    declare SYNC_SECRETS), so the sync refuses before any project lookup
+    or store is built."""
+    monkeypatch.setenv("GCP_PROJECT_ID", "test-project")
+    (fake_project_root / "deploy_config.toml").write_text(
+        '[profiles.azure-dev]\n'
+        'provider = "azure"\n'
+        '[profiles.azure-dev.secrets]\n'
+        'OPENAI_API_KEY = "kestrel-openai-key"\n'
+    )
+
+    with patch("kestrel_sovereign.features.deploy.secrets.sync_all_secrets") as mock_sync:
+        rc = cmd_deploy(_make_args(target="secrets", profile="sync", secrets_profile="azure-dev"))
+
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "kestrel deploy secrets sync --profile azure-dev" in err
+    assert "AzureContainerProvider does not declare sync_secrets" in err
+    mock_sync.assert_not_called()
 
 
 def test_cmd_deploy_secrets_sync_missing_env_file(fake_project_root, monkeypatch, capsys):

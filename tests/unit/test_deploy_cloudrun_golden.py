@@ -5,6 +5,14 @@ and the shared result/exception policy (#4476, L1(c)) must keep every test
 here passing. A later PR that changes one of these values must say so and
 justify it.
 
+#4412 L2 changed the deploy call's inputs, on purpose: ``image`` is an
+``ImageDigestRef`` (a tag is refused at the type boundary, X2) and
+``secrets`` carries one pinned ``VersionedSecretRef`` per ``[secrets]``
+entry (refs only, never values; rv-4412-1 item 2). The container image is
+the digest reference, each secret selector names one numeric version, and
+a string reference or an undeclared secret is refused before any client
+call. Every result, warning and error message below is unchanged.
+
 Each test pins a full result: the complete dict, list or string returned,
 or the exception type and its complete message. Key-presence checks are not
 enough, because an added, dropped or renamed key is exactly the change a
@@ -57,6 +65,11 @@ from google.cloud.run_v2.types import (
 )
 from google.iam.v1 import iam_policy_pb2, policy_pb2
 
+from kestrel_sovereign.features.deploy.contract import (
+    ImageDigestRef,
+    SecretStoreKind,
+    VersionedSecretRef,
+)
 from kestrel_sovereign.features.deploy.models import (
     DeploymentProfile,
     DeployManagerError,
@@ -71,7 +84,14 @@ SERVICE = "kestrel-dev"
 PARENT = f"projects/{PROJECT}/locations/{REGION}"
 SERVICE_PATH = f"{PARENT}/services/{SERVICE}"
 EVERY_LOCATION = f"projects/{PROJECT}/locations/-"
-IMAGE = "gcr.io/test-project/kestrel:v1.2.3"
+IMAGE = ImageDigestRef("gcr.io/test-project/kestrel", "sha256:" + "a" * 64)
+IMAGE_TEXT = f"gcr.io/test-project/kestrel@sha256:{'a' * 64}"
+REFS = {
+    "OPENAI_API_KEY": VersionedSecretRef(
+        SecretStoreKind.SECRET_MANAGER, "kestrel-openai-key", "5"
+    ),
+    "KESTREL_API_KEY": VersionedSecretRef(SecretStoreKind.SECRET_MANAGER, "kestrel-api-key", "3"),
+}
 SERVICE_URL = "https://kestrel-dev-abc123-uc.a.run.app"
 READY_REVISION = f"{SERVICE_PATH}/revisions/kestrel-dev-00001-abc"
 CREATED_REVISION = f"{SERVICE_PATH}/revisions/kestrel-dev-00002-xyz"
@@ -208,7 +228,7 @@ def _profile(**overrides) -> DeploymentProfile:
                 "KESTREL_DEPLOYMENT_PERSISTENCE": "ephemeral_demo",
             },
             secrets={
-                "OPENAI_API_KEY": "kestrel-openai-key:latest",
+                "OPENAI_API_KEY": "kestrel-openai-key",
                 "KESTREL_API_KEY": "kestrel-api-key:3",
             },
         ),
@@ -229,7 +249,7 @@ PROFILE_ENV = [
     EnvVar(name="KESTREL_ENV", value="development"),
     EnvVar(name="KESTREL_DB_BACKEND", value="sqlite"),
     EnvVar(name="KESTREL_DEPLOYMENT_PERSISTENCE", value="ephemeral_demo"),
-    _secret_env("OPENAI_API_KEY", "kestrel-openai-key", "latest"),
+    _secret_env("OPENAI_API_KEY", "kestrel-openai-key", "5"),
     _secret_env("KESTREL_API_KEY", "kestrel-api-key", "3"),
 ]
 
@@ -239,7 +259,7 @@ def _managed_template(env, **template) -> RevisionTemplate:
     return RevisionTemplate(
         containers=[
             Container(
-                image=IMAGE,
+                image=IMAGE_TEXT,
                 ports=[ContainerPort(container_port=8080)],
                 env=env,
                 resources=ResourceRequirements(limits={"memory": "2Gi", "cpu": "2"}),
@@ -326,7 +346,9 @@ class TestDeploy:
         services.create_service.return_value = operation
         services.get_iam_policy.return_value = policy_pb2.Policy()
 
-        result = await provider.deploy(image=IMAGE, service_name=SERVICE, profile=_profile())
+        result = await provider.deploy(
+            image=IMAGE, service_name=SERVICE, profile=_profile(), secrets=REFS
+        )
 
         assert result == {
             "service_url": SERVICE_URL,
@@ -395,7 +417,9 @@ class TestDeploy:
         services.update_service.return_value = operation
         services.get_iam_policy.return_value = policy_pb2.Policy(bindings=[_invoker_binding()])
 
-        result = await provider.deploy(image=IMAGE, service_name=SERVICE, profile=_profile())
+        result = await provider.deploy(
+            image=IMAGE, service_name=SERVICE, profile=_profile(), secrets=REFS
+        )
 
         assert result == {
             "service_url": SERVICE_URL,
@@ -412,7 +436,7 @@ class TestDeploy:
                     containers=[
                         Container(
                             name="ingress",
-                            image=IMAGE,
+                            image=IMAGE_TEXT,
                             ports=[ContainerPort(name="http1", container_port=8080)],
                             env=PROFILE_ENV,
                             resources=ResourceRequirements(
@@ -432,24 +456,21 @@ class TestDeploy:
         operation.result.assert_called_once_with(timeout=600)
         services.set_iam_policy.assert_not_called()
 
-    async def test_call_overrides_merge_over_the_profile_and_secret_refs_split_on_colons(
+    async def test_call_overrides_merge_over_the_profile_and_refs_mount_pinned_versions(
         self, provider, services
     ):
-        """Overrides keep the profile's key order; a ref splits at its first and last ``:``."""
+        """Env overrides keep the profile's key order; each ref mounts its exact version."""
         services.get_service.side_effect = NotFound("service absent")
         services.create_service.return_value = _operation(_deployed())
         services.get_iam_policy.return_value = policy_pb2.Policy(bindings=[_invoker_binding()])
+        extra = VersionedSecretRef(SecretStoreKind.SECRET_MANAGER, "bare-secret", "2")
 
         await provider.deploy(
             image=IMAGE,
             service_name=SERVICE,
             profile=_profile(),
             env_vars={"KESTREL_ENV": "staging", "EXTRA_FLAG": "1"},
-            secrets={
-                "KESTREL_API_KEY": "kestrel-api-key:4",
-                "BARE_REF": "bare-secret",
-                "MANY_COLONS": "first:middle:7",
-            },
+            secrets={**REFS, "BARE_REF": extra},
         )
 
         sent = services.create_service.call_args.kwargs["service"]
@@ -458,11 +479,59 @@ class TestDeploy:
             EnvVar(name="KESTREL_DB_BACKEND", value="sqlite"),
             EnvVar(name="KESTREL_DEPLOYMENT_PERSISTENCE", value="ephemeral_demo"),
             EnvVar(name="EXTRA_FLAG", value="1"),
-            _secret_env("OPENAI_API_KEY", "kestrel-openai-key", "latest"),
-            _secret_env("KESTREL_API_KEY", "kestrel-api-key", "4"),
-            _secret_env("BARE_REF", "bare-secret", "bare-secret"),
-            _secret_env("MANY_COLONS", "first", "7"),
+            _secret_env("OPENAI_API_KEY", "kestrel-openai-key", "5"),
+            _secret_env("KESTREL_API_KEY", "kestrel-api-key", "3"),
+            _secret_env("BARE_REF", "bare-secret", "2"),
         ]
+
+    @pytest.mark.parametrize(
+        ("image", "secrets", "error", "message"),
+        [
+            pytest.param(
+                IMAGE_TEXT,
+                REFS,
+                TypeError,
+                "image must be an ImageDigestRef (repository@sha256:<64 lowercase hex>), not str",
+                id="image-string",
+            ),
+            pytest.param(
+                IMAGE,
+                {**REFS, "OPENAI_API_KEY": "kestrel-openai-key:5"},
+                TypeError,
+                "secret 'OPENAI_API_KEY' must be a VersionedSecretRef, not str; "
+                "a deploy takes references, never values",
+                id="secret-string",
+            ),
+            pytest.param(
+                IMAGE,
+                {"KESTREL_API_KEY": REFS["KESTREL_API_KEY"]},
+                DeployManagerError,
+                "no pinned reference was passed for declared secrets OPENAI_API_KEY; "
+                "resolve them through the backend's secret store before deploying",
+                id="declared-secret-missing",
+            ),
+            pytest.param(
+                IMAGE,
+                None,
+                DeployManagerError,
+                "no pinned reference was passed for declared secrets KESTREL_API_KEY, "
+                "OPENAI_API_KEY; resolve them through the backend's secret store before "
+                "deploying",
+                id="no-refs",
+            ),
+        ],
+    )
+    async def test_non_refs_are_refused_before_any_client_call(
+        self, provider, services_client_class, image, secrets, error, message
+    ):
+        with pytest.raises(error) as raised:
+            await provider.deploy(
+                image=image, service_name=SERVICE, profile=_profile(), secrets=secrets
+            )
+
+        assert type(raised.value) is error
+        assert str(raised.value) == message
+        services_client_class.assert_not_called()
 
     @pytest.mark.parametrize(
         ("latest_created", "traffic", "revision", "serves_created"),
@@ -532,7 +601,9 @@ class TestDeploy:
             }
         )
 
-        result = await provider.deploy(image=IMAGE, service_name=SERVICE, profile=profile)
+        result = await provider.deploy(
+            image=IMAGE, service_name=SERVICE, profile=profile, secrets=REFS
+        )
 
         assert result == {
             "service_url": SERVICE_URL,
@@ -558,7 +629,9 @@ class TestDeploy:
             bindings=[admin, private_invoker], etag=b"policy-etag"
         )
 
-        result = await provider.deploy(image=IMAGE, service_name=SERVICE, profile=_profile())
+        result = await provider.deploy(
+            image=IMAGE, service_name=SERVICE, profile=_profile(), secrets=REFS
+        )
 
         assert result["warnings"] == []
         services.set_iam_policy.assert_called_once_with(
@@ -596,7 +669,9 @@ class TestDeploy:
         services.get_iam_policy.return_value = policy_pb2.Policy()
         getattr(services, failing_call).side_effect = error
 
-        result = await provider.deploy(image=IMAGE, service_name=SERVICE, profile=_profile())
+        result = await provider.deploy(
+            image=IMAGE, service_name=SERVICE, profile=_profile(), secrets=REFS
+        )
 
         assert result == {
             "service_url": SERVICE_URL,
@@ -613,7 +688,9 @@ class TestDeploy:
         services.create_service.return_value = _operation(_deployed())
         monkeypatch.setitem(sys.modules, "google.iam.v1", None)
 
-        result = await provider.deploy(image=IMAGE, service_name=SERVICE, profile=_profile())
+        result = await provider.deploy(
+            image=IMAGE, service_name=SERVICE, profile=_profile(), secrets=REFS
+        )
 
         assert result == {
             "service_url": SERVICE_URL,
@@ -629,7 +706,9 @@ class TestDeploy:
         self, provider, services_client_class, run_sdk_not_importable
     ):
         with pytest.raises(DeployManagerError) as raised:
-            await provider.deploy(image=IMAGE, service_name=SERVICE, profile=_profile())
+            await provider.deploy(
+                image=IMAGE, service_name=SERVICE, profile=_profile(), secrets=REFS
+            )
 
         assert type(raised.value) is DeployManagerError
         assert str(raised.value) == "Missing dependency: No module named 'google.cloud.run_v2'"
@@ -639,7 +718,9 @@ class TestDeploy:
         services_client_class.side_effect = DefaultCredentialsError(NO_CREDENTIALS)
 
         with pytest.raises(DeployManagerError) as raised:
-            await provider.deploy(image=IMAGE, service_name=SERVICE, profile=_profile())
+            await provider.deploy(
+                image=IMAGE, service_name=SERVICE, profile=_profile(), secrets=REFS
+            )
 
         assert type(raised.value) is DeployManagerError
         assert str(raised.value) == f"Deployment failed: {NO_CREDENTIALS}"
@@ -712,7 +793,9 @@ class TestDeploy:
             getattr(services, failing_call).side_effect = error
 
         with pytest.raises(DeployManagerError) as raised:
-            await provider.deploy(image=IMAGE, service_name=SERVICE, profile=_profile())
+            await provider.deploy(
+                image=IMAGE, service_name=SERVICE, profile=_profile(), secrets=REFS
+            )
 
         assert type(raised.value) is DeployManagerError
         assert str(raised.value) == message
@@ -727,6 +810,7 @@ class TestDeploy:
                 image=IMAGE,
                 service_name=SERVICE,
                 profile=_profile(persistence_mode="unspecified"),
+                secrets=REFS,
             )
 
         assert type(raised.value) is DeployManagerError

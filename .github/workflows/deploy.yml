@@ -149,14 +149,15 @@ jobs:
 
       # Single source of truth for image build: ``kestrel deploy build``
       # walks DEFAULT_TARGETS (kestrel + kestrel-multi_agent), runs
-      # ``docker buildx build --push`` for each with the same multi-arch
-      # platform list the bash script used, and tags both ``:<tag>`` and
-      # ``:latest``. GITHUB_TOKEN is consumed via BuildKit secrets so
-      # Dockerfiles installing private deps work.
+      # ``docker buildx build --push`` for each under the one ``:<tag>``
+      # (no ``:latest``), and reads back the digest the registry reports.
+      # No credential is passed into the build (#4412 L2): the private
+      # github-app dependency is built into a wheel on this runner by the
+      # ``[[build.pre_build]]`` hook in deploy_config.toml, using the git
+      # credential configured above, and reaches the build as files.
       - name: Build and push Cloud Run images
         env:
           GCP_PROJECT_ID: ${{ env.PROJECT_ID }}
-          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
         run: uv run kestrel deploy build --tag ${{ steps.tag.outputs.tag }}
 
   deploy-dev:
@@ -203,11 +204,12 @@ jobs:
       # in the TOML, expanded by DeployManagerCore._expand_env_vars from
       # this step's environment.
       #
-      # ``--tag`` is REQUIRED — the manager rejects ``:latest`` (#1441).
+      # ``--tag`` is REQUIRED — the manager refuses ``latest`` (#1441).
       # ``needs.build.outputs.tag`` resolves to ``v<semver>`` on release
-      # pushes and ``dev-<7sha>`` on workflow_dispatch, so each deploy
-      # produces a unique image string and Cloud Run reliably rolls a
-      # new revision.
+      # pushes and ``dev-<7sha>`` on workflow_dispatch. The deploy pins
+      # the digest the registry reports for that tag, and each [secrets]
+      # entry to one Secret Manager version (#4412 L2), so the deploy
+      # identity needs registry read and secretmanager.versions.get.
       - name: Deploy to Cloud Run (dev)
         env:
           GCP_PROJECT_ID: ${{ env.PROJECT_ID }}

@@ -17,9 +17,10 @@ human-readable output.
 Subcommands
 -----------
 
-``kestrel deploy <profile>``
-    Deploy a profile. Optional ``--tag`` overrides the image tag
-    (default ``latest``).
+``kestrel deploy <profile> --tag TAG``
+    Deploy a profile. ``--tag`` is required: the concrete tag the image
+    was built with (``latest``/``current`` are refused). The image is
+    deployed by the digest its registry reports for that tag.
 
 ``kestrel deploy status``
     Show every active deployment session in this manager instance.
@@ -38,16 +39,17 @@ Subcommands
     Health-check the deployed service for a profile.
 
 ``kestrel deploy secrets sync``
-    Push values from ``.env`` into GCP Secret Manager for every
-    ``[profiles.*.secrets]`` entry in ``deploy_config.toml``. Replaces
-    ``scripts/cloudrun/setup_secrets.sh`` for Windows-friendly operators.
-    See ``kestrel deploy secrets sync --help``.
+    Add a GCP Secret Manager version from ``.env`` for every Cloud Run
+    ``[profiles.*.secrets]`` entry in ``deploy_config.toml``, and report the
+    pinned version each sync added. Replaces
+    ``scripts/cloudrun/setup_secrets.sh``. Azure Key Vault values are set
+    with Azure's own tools; this command refuses an Azure profile.
 
-``kestrel deploy build``
-    Build (and push) the cloudrun docker images. Replaces
+``kestrel deploy build --tag TAG``
+    Build the docker images and push each to its backend registry,
+    reporting the digest the registry reads back. Replaces
     ``scripts/cloudrun/build.sh`` (multi-arch buildx) and
     ``scripts/cloudrun/build_multi_agent.sh`` (single-arch fallback).
-    See ``kestrel deploy build --help``.
 
 Each subcommand returns process exit code 0 if the operation reports
 ``success=True``, 1 otherwise. For ``kestrel deploy <profile>`` that
@@ -69,6 +71,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from kestrel_sovereign.features.deploy.manager import DeployManager
+from kestrel_sovereign.features.deploy.secrets import secret_ref_text
 from kestrel_sovereign.features.deploy.models import (
     DeployManagerError,
     DeployProviderType,
@@ -123,15 +126,12 @@ def add_deploy_subcommands(subparsers: "argparse._SubParsersAction") -> None:
     deploy_p.add_argument(
         "--tag",
         type=str,
-        default="latest",
+        default=None,
         help=(
-            "Image tag to deploy. Required for Cloud Run profiles — "
-            "``latest`` is rejected because Cloud Run Admin v2 "
-            "``update_service`` compares image strings, so deploying "
-            "``:latest`` silently no-ops when the underlying digest "
-            "changes (#1441). Pass a concrete tag such as ``v0.15.1`` "
-            "or ``dev-abc1234``. Azure profiles still accept "
-            "``latest`` (default behavior unchanged)."
+            "Image tag to build or deploy; required. A concrete tag such "
+            "as ``v0.15.1`` or ``dev-abc1234``: ``latest`` and ``current`` "
+            "are refused for every provider (#1441, #4412). A deploy "
+            "pins the digest the registry reports for the tag."
         ),
     )
     deploy_p.add_argument(
@@ -159,8 +159,9 @@ def add_deploy_subcommands(subparsers: "argparse._SubParsersAction") -> None:
         default=None,
         help=(
             "[secrets sync] Limit secrets sync to one profile's "
-            "[profiles.<name>.secrets] section. Default: all profiles, "
-            "deduped."
+            "[profiles.<name>.secrets] section. Default: all Cloud Run "
+            "profiles, deduped. [build] Build the image this profile "
+            "deploys and push it to the profile's backend registry."
         ),
     )
     deploy_p.add_argument(
@@ -205,7 +206,7 @@ def add_deploy_subcommands(subparsers: "argparse._SubParsersAction") -> None:
         action="store_true",
         help=(
             "[build] Skip the docker push step — produces local-only "
-            "images. Default: push to gcr.io after building."
+            "images. Default: push to the backend registry after building."
         ),
     )
     deploy_p.add_argument(
@@ -374,6 +375,14 @@ def _cmd_deploy_profile(args, profile_name: str) -> int:
                 file=sys.stderr,
             )
             return 1
+
+    if not args.tag:
+        print(
+            f"error: `kestrel deploy {profile_name}` requires --tag: the concrete tag "
+            "the image was built with (e.g. --tag v1.2.3 or --tag dev-abc1234)",
+            file=sys.stderr,
+        )
+        return 1
 
     try:
         result = asyncio.run(manager.deploy_profile(profile_name, args.tag))
@@ -551,6 +560,8 @@ def _render_secret_result(result) -> str:
     """``"created   kestrel-openai-key <- OPENAI_API_KEY"``."""
     action = result.action.ljust(_SECRETS_ACTION_PADDING)
     line = f"{action} {result.secret_name} <- {result.env_var or '(unknown)'}"
+    if result.ref is not None:
+        line += f"  -> {secret_ref_text(result.ref)}"
     if result.detail:
         line += f"  ({result.detail})"
     return line
@@ -665,15 +676,12 @@ def _resolve_project_id(
 
     # Default scan: only Cloud Run profiles that *actually contribute* a
     # Secret Manager ref need a project ID. A profile with no [secrets]
-    # section, or only ``${...}`` placeholders, won't drive any sync work
-    # and shouldn't be able to fail the preflight (codex review on PR
-    # #1057 v7 → v8). Inline the eligibility check so this stays in sync
-    # with derive_secret_mapping's filter.
-    from kestrel_sovereign.features.deploy.secrets import _is_secret_manager_ref
-
+    # section won't drive any sync work and shouldn't be able to fail the
+    # preflight (codex review on PR #1057 v7 → v8). Every entry of a Cloud
+    # Run [secrets] section is a reference (derive_secret_mapping refuses
+    # anything else), so any entry counts.
     def _has_syncable_secret(prof_data: Optional[Dict[str, Any]]) -> bool:
-        secrets = (prof_data or {}).get("secrets", {}) or {}
-        return any(_is_secret_manager_ref(v) for v in secrets.values())
+        return bool((prof_data or {}).get("secrets"))
 
     cloudrun_profiles = [
         (name, data) for name, data in profiles.items()
@@ -775,6 +783,14 @@ def _cmd_deploy_secrets_sync(args) -> int:
         ACTION_UPDATED,
         sync_all_secrets,
     )
+    from kestrel_sovereign.features.deploy.contract import (
+        ContractOperation,
+        require_capabilities,
+    )
+    from kestrel_sovereign.features.deploy.providers.azure_container import (
+        AzureContainerProvider,
+    )
+    from kestrel_sovereign.features.deploy.providers.cloudrun import CloudRunProvider
 
     config = _load_deploy_config_for_secrets()
     if config is None:
@@ -784,8 +800,34 @@ def _cmd_deploy_secrets_sync(args) -> int:
     # the second positional ``profile`` is the subverb name (``sync``).
     profile = args.secrets_profile
 
+    # The sync runs through a backend that declares SYNC_SECRETS (X1). An
+    # Azure profile's store does not: Key Vault values are set with Azure's
+    # own tools, and this command never writes one.
+    profile_data = ((config.get("profiles") or {}).get(profile) or {}) if profile else {}
+    if str(profile_data.get("provider", "cloudrun")).lower() in {
+        "azure",
+        "azure_container_apps",
+    }:
+        try:
+            require_capabilities(
+                AzureContainerProvider,
+                {ContractOperation.SYNC_SECRETS},
+                needed_by=f"kestrel deploy secrets sync --profile {profile}",
+            )
+        except DeployManagerError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+
     project_id = _resolve_project_id(config=config, profile=profile)
     if project_id is None:
+        return 1
+    try:
+        store = CloudRunProvider(project_id=project_id)
+        require_capabilities(
+            store, {ContractOperation.SYNC_SECRETS}, needed_by="kestrel deploy secrets sync"
+        )
+    except DeployManagerError as e:
+        print(f"error: {e}", file=sys.stderr)
         return 1
 
     # Default ``.env`` resolves to CWD (same convention as
@@ -798,7 +840,7 @@ def _cmd_deploy_secrets_sync(args) -> int:
         results = sync_all_secrets(
             config,
             env_path,
-            project_id,
+            store,
             profile=profile,
             dry_run=args.dry_run,
         )
@@ -833,6 +875,7 @@ def _cmd_deploy_secrets_sync(args) -> int:
                     "env_var": r.env_var,
                     "action": r.action,
                     "detail": r.detail,
+                    "ref": secret_ref_text(r.ref) if r.ref is not None else None,
                 }
                 for r in results
             ],
@@ -883,162 +926,164 @@ def _cmd_deploy_secrets_sync(args) -> int:
 # ---------------------------------------------------------------------------
 
 def _cmd_deploy_build(args) -> int:
-    """Run the cloudrun image build — port of ``scripts/cloudrun/build.sh``.
+    """Build the canonical images and push each to its backend registry.
 
-    Builds (and, by default, pushes) the canonical
-    :data:`DEFAULT_TARGETS`. ``--target NAME`` narrows to one image;
-    ``--no-push`` keeps the build local; ``--no-multi-arch`` falls back
-    to plain ``docker build`` (mirroring ``build_multi_agent.sh``);
+    Builds (and, by default, pushes) :data:`DEFAULT_TARGETS`. ``--target
+    NAME`` narrows to one image; ``--no-push`` keeps the build local;
+    ``--no-multi-arch`` falls back to plain ``docker build``;
     ``--platforms`` overrides the buildx platform list.
 
-    Project-ID resolution reuses ``_resolve_project_id`` (CWD
-    ``deploy_config.toml`` → ``[manager].gcp_project_id``); the build
-    isn't profile-scoped, so we call with ``profile=None``. A missing
-    or placeholder project ID prints a friendly error and returns 1.
+    ``--tag`` is required and concrete (``latest``/``current`` refused).
+    A pushed image is reported with the digest its registry reads back
+    for that tag; ``kestrel deploy <profile> --tag`` deploys that digest.
 
-    GitHub token resolution: env first, then ``gh auth token``. Missing
-    token is a warning, not an error — Dockerfiles without private
-    repo deps build fine without it.
+    Without ``--profile`` the images push to the Cloud Run registry of the
+    project ``GCP_PROJECT_ID`` or ``[manager].gcp_project_id`` names (the
+    CI path). ``--profile NAME`` builds the one image that profile deploys
+    and pushes it to that profile's backend registry (``registry`` in the
+    profile; an Azure profile must set it).
+
+    No credential is passed into a build. ``[[build.pre_build]]`` hooks in
+    ``deploy_config.toml`` stage private inputs on this machine first.
     """
-    # Lazy import — keeps existing test_cli_deploy.py tests independent
-    # of the build module surface (same idiom as secrets sync above).
     from kestrel_sovereign.features.deploy.build import (
         DEFAULT_TARGETS,
         BuildError,
         build_all,
-        resolve_github_token,
+        load_pre_build_hooks,
     )
+    from kestrel_sovereign.features.deploy.contract import (
+        ContractOperation,
+        require_capabilities,
+        require_release_tag,
+    )
+    from kestrel_sovereign.features.deploy.providers.cloudrun import CloudRunProvider
 
-    # Project ID: env wins outright (matches build.sh exactly — the
-    # bash script uses ``${GCP_PROJECT_ID:?...}``, never reads any
-    # config). Fall back to deploy_config.toml so operators don't have
-    # to export the var if it's already in their config. The build is
-    # project-wide. Use a build-specific resolver: env wins, else
-    # ``[manager].gcp_project_id``. We deliberately do NOT reuse the
-    # secrets-sync resolver — it deliberately rejects deploy configs
-    # whose Cloud Run profiles target different GCP projects, which is
-    # correct for syncing Secret Manager entries (each profile would
-    # need its own sync run) but wrong for the build (we push one
-    # image to one registry regardless of how many run targets the
-    # operator deploys to). Codex review on PR #1060 caught the
-    # cross-purpose reuse.
-    env_project = os.getenv("GCP_PROJECT_ID")
-    if env_project and _is_real_project_id(env_project):
-        project_id: Optional[str] = env_project
-    elif env_project:
-        # Env var set to the example placeholder — a misconfiguration
-        # the operator probably wants surfaced before docker runs and
-        # tries to push to ``gcr.io/your-gcp-project-id/...``. Codex
-        # review on PR #1060.
-        print(
-            f"error: GCP_PROJECT_ID is set to the example placeholder "
-            f"'{env_project}'. Set it to your real GCP project ID.",
-            file=sys.stderr,
-        )
+    def refuse(message: str) -> int:
+        if args.json:
+            print(json.dumps({"success": False, "error": message}, indent=2))
+        else:
+            print(f"error: {message}", file=sys.stderr)
         return 1
-    else:
-        config = _load_deploy_config_for_secrets()
-        if config is None:
-            # _load_deploy_config_for_secrets already printed the error.
-            return 1
-        manager_section = config.get("manager", {}) or {}
-        manager_value = manager_section.get("gcp_project_id")
-        if not _is_real_project_id(manager_value):
-            print(
-                "error: GCP project ID not set. Either export "
-                "GCP_PROJECT_ID or set [manager].gcp_project_id in "
-                "deploy_config.toml.",
-                file=sys.stderr,
-            )
-            return 1
-        project_id = manager_value
 
-    # Filter targets by --target name if given.
+    config = _load_deploy_config_for_secrets()
+    if config is None:
+        # _load_deploy_config_for_secrets already printed the error.
+        return 1
+
+    # The tag comes from ``--tag`` or, as with the retired build.sh, the
+    # positional slot (``kestrel deploy build v1.2.3``). It is required:
+    # there is no default tag, because a default would be a moving alias.
+    tag = args.tag or getattr(args, "profile", None)
+    if not tag:
+        return refuse(
+            "kestrel deploy build requires --tag (e.g. --tag v1.2.3 or --tag dev-abc1234)"
+        )
+    try:
+        tag = require_release_tag(tag)
+        hooks = load_pre_build_hooks(config)
+    except DeployManagerError as e:
+        return refuse(str(e))
+
+    profile_name = args.secrets_profile
+    profile = None
     targets = list(DEFAULT_TARGETS)
-    if args.build_target:
-        matching = [t for t in targets if t.image_name == args.build_target]
-        if not matching:
-            available = ", ".join(t.image_name for t in DEFAULT_TARGETS)
-            print(
-                f"error: unknown build target '{args.build_target}'. "
-                f"Available: {available}.",
-                file=sys.stderr,
+    if profile_name:
+        if args.build_target:
+            return refuse(
+                "--profile builds the one image that profile deploys; "
+                "drop --target, or drop --profile to choose an image"
             )
-            return 1
-        targets = matching
+        try:
+            manager = DeployManager(config)
+            profile = manager.get_profile(profile_name)
+            registry = manager.get_provider(profile_name)
+            image_name = manager.image_name_for(profile_name)
+        except DeployManagerError as e:
+            return refuse(str(e))
+        targets = [t for t in DEFAULT_TARGETS if t.image_name == image_name]
+        if not targets:
+            available = ", ".join(t.image_name for t in DEFAULT_TARGETS)
+            return refuse(
+                f"profile '{profile_name}' deploys image {image_name!r}, which no "
+                f"build target produces (available: {available})"
+            )
+    else:
+        # The unscoped build pushes to the Cloud Run registry of one
+        # project: env wins outright, else ``[manager].gcp_project_id``.
+        # Deliberately NOT the secrets-sync resolver, which refuses configs
+        # whose Cloud Run profiles target different projects: right for
+        # syncing secrets, wrong for one build (codex review on PR #1060).
+        env_project = os.getenv("GCP_PROJECT_ID")
+        if env_project and not _is_real_project_id(env_project):
+            return refuse(
+                f"GCP_PROJECT_ID is set to the example placeholder '{env_project}'. "
+                "Set it to your real GCP project ID."
+            )
+        project_id = env_project or (config.get("manager", {}) or {}).get("gcp_project_id")
+        if not _is_real_project_id(project_id):
+            return refuse(
+                "GCP project ID not set. Either export GCP_PROJECT_ID or set "
+                "[manager].gcp_project_id in deploy_config.toml, or build for a "
+                "profile with --profile NAME."
+            )
+        try:
+            registry = CloudRunProvider(project_id=project_id)
+        except DeployManagerError as e:
+            return refuse(str(e))
+        if args.build_target:
+            matching = [t for t in targets if t.image_name == args.build_target]
+            if not matching:
+                available = ", ".join(t.image_name for t in DEFAULT_TARGETS)
+                return refuse(
+                    f"unknown build target '{args.build_target}'. Available: {available}."
+                )
+            targets = matching
 
     push = not args.no_push
     multi_arch = not args.no_multi_arch
-    # The bash script accepted the tag as a positional arg
-    # (``./scripts/cloudrun/build.sh v1.2.3``). The CLI's existing
-    # second positional ``profile`` slot — used as a profile name for
-    # ``kestrel deploy <profile>`` and as a subverb for
-    # ``kestrel deploy secrets sync`` — also receives that value when
-    # ``target == "build"``. Honor it as the tag so users typing the
-    # same shape they used in bash don't silently push ``:latest``.
-    # Codex review on PR #1060 caught the silent fallback. ``--tag``
-    # still wins if both are present (explicit beats positional).
-    if args.tag and args.tag != "latest":
-        tag = args.tag
-    elif getattr(args, "profile", None):
-        tag = args.profile
-    else:
-        tag = args.tag  # default "latest"
+    if push:
+        try:
+            require_capabilities(
+                registry, {ContractOperation.PUSH_IMAGE}, needed_by="kestrel deploy build"
+            )
+        except DeployManagerError as e:
+            return refuse(str(e))
 
-    # Platforms: comma-split if provided. Defaults differ between push
-    # and no-push: ``--push`` defaults to multi-arch (matches build.sh);
-    # ``--no-push`` defaults to single-arch (linux/amd64) because
-    # buildx ``--load`` doesn't support multi-arch and silently failing
-    # the user's "local-only" workflow is a worse default than picking
-    # a sensible single platform. Codex review on PR #1060 caught the
-    # original "default rejects --no-push by default" footgun.
+    # Platforms: comma-split if provided. ``--push`` defaults to
+    # multi-arch; ``--no-push`` defaults to single-arch (linux/amd64)
+    # because buildx ``--load`` doesn't support multi-arch (codex review
+    # on PR #1060).
     if args.build_platforms:
         platforms = tuple(
             p.strip() for p in args.build_platforms.split(",") if p.strip()
         )
         if not platforms:
-            print(
-                "error: --platforms must be a non-empty comma-separated list "
-                "(e.g. linux/amd64,linux/arm64).",
-                file=sys.stderr,
+            return refuse(
+                "--platforms must be a non-empty comma-separated list "
+                "(e.g. linux/amd64,linux/arm64)."
             )
-            return 1
     elif push or not multi_arch:
         platforms = ("linux/amd64", "linux/arm64")
     else:
-        # --no-push (with multi-arch buildx) → must be single-platform.
         platforms = ("linux/amd64",)
 
-    github_token = resolve_github_token()
-    if github_token is None:
-        # Match the bash script wording verbatim — operators who recognize
-        # this from setup_secrets.sh / build.sh shouldn't have to wonder
-        # if it means something different here.
-        print(
-            "WARNING: No GITHUB_TOKEN found. Build may fail if private "
-            "repos are dependencies.",
-            file=sys.stderr,
-        )
-
-    # Pre-build banner so the operator sees what's about to happen
-    # before docker buildx prints its own (long) progress lines.
-    if not args.json:
-        for tgt in targets:
-            ref_base = f"gcr.io/{project_id}/{tgt.image_name}"
-            tags = f"{{{tag},latest}}" if tag != "latest" else "{latest}"
-            print(
-                f"building {tgt.image_name}: {tgt.dockerfile} -> {ref_base}:{tags}"
-            )
-
     try:
+        if not args.json:
+            # Pre-build banner so the operator sees what's about to happen
+            # before docker buildx prints its own (long) progress lines.
+            for tgt in targets:
+                repository = registry.image_repository(profile, tgt.image_name)
+                print(f"building {tgt.image_name}: {tgt.dockerfile} -> {repository}:{tag}")
         results = build_all(
-            project_id=project_id,
+            registry=registry,
             tag=tag,
+            profile=profile,
             targets=targets,
             platforms=platforms,
             push=push,
             multi_arch=multi_arch,
-            github_token=github_token,
+            pre_build_hooks=hooks,
         )
     except BuildError as e:
         # ``build_all`` attaches partial successes; render them so the
@@ -1046,77 +1091,59 @@ def _cmd_deploy_build(args) -> int:
         if args.json:
             payload = {
                 "success": False,
-                "project_id": project_id,
                 "tag": tag,
                 "error": {
+                    "step": e.step,
                     "image_ref": e.image_ref,
                     "command": e.command,
                     "stderr": e.stderr,
                 },
-                "results": [
-                    {
-                        "image_name": r.target.image_name,
-                        "image_refs": r.image_refs,
-                        "pushed": r.pushed,
-                        "duration_seconds": r.duration_seconds,
-                    }
-                    for r in e.partial_results
-                ],
+                "results": [_build_result_json(r) for r in e.partial_results],
             }
             print(json.dumps(payload, indent=2))
         else:
             for r in e.partial_results:
-                duration = (
-                    f"{r.duration_seconds:.1f}s"
-                    if r.duration_seconds is not None else "?s"
-                )
-                state = "pushed" if r.pushed else "local only"
-                print(f"built {r.target.image_name} in {duration} ({state})")
-            print(
-                f"error: docker build failed for {e.image_ref}",
-                file=sys.stderr,
-            )
+                print(_render_build_result(r))
+            print(f"error: {e.step} failed for {e.image_ref}", file=sys.stderr)
             if e.stderr:
                 print(e.stderr, file=sys.stderr)
         return 1
-    except Exception as e:  # noqa: BLE001 — surface as friendly error
-        # Anything else — docker not installed, etc. The
-        # ``_default_runner`` raises FileNotFoundError when docker
-        # isn't on PATH; we don't want a traceback at the CLI boundary.
-        if args.json:
-            print(json.dumps({"success": False, "error": str(e)}, indent=2))
-        else:
-            print(f"error: build failed: {e}", file=sys.stderr)
-        return 1
+    except (DeployManagerError, ValueError, OSError) as e:
+        # A refused tag, registry, Dockerfile or hook declaration; the
+        # single-platform ``--load`` rule; docker not on PATH.
+        return refuse(f"build failed: {e}")
 
     if args.json:
         payload = {
             "success": True,
-            "project_id": project_id,
             "tag": tag,
-            "results": [
-                {
-                    "image_name": r.target.image_name,
-                    "image_refs": r.image_refs,
-                    "pushed": r.pushed,
-                    "duration_seconds": r.duration_seconds,
-                }
-                for r in results
-            ],
+            "results": [_build_result_json(r) for r in results],
         }
         print(json.dumps(payload, indent=2))
         return 0
 
-    # Pretty per-target line + summary footer.
-    errors = 0  # by construction zero here, but symmetric with secrets
     for r in results:
-        duration = (
-            f"{r.duration_seconds:.1f}s" if r.duration_seconds is not None else "?s"
-        )
-        state = "pushed" if r.pushed else "local only"
-        print(f"built {r.target.image_name} in {duration} ({state})")
-    print(f"{len(results)} built, {errors} errors")
+        print(_render_build_result(r))
+    print(f"{len(results)} built, 0 errors")
     return 0
+
+
+def _build_result_json(result) -> Dict[str, Any]:
+    return {
+        "image_name": result.target.image_name,
+        "image_refs": result.image_refs,
+        "image": str(result.image) if result.image is not None else None,
+        "pushed": result.pushed,
+        "duration_seconds": result.duration_seconds,
+    }
+
+
+def _render_build_result(result) -> str:
+    duration = (
+        f"{result.duration_seconds:.1f}s" if result.duration_seconds is not None else "?s"
+    )
+    state = f"pushed as {result.image}" if result.image is not None else "local only"
+    return f"built {result.target.image_name} in {duration} ({state})"
 
 
 # ---------------------------------------------------------------------------
@@ -1135,14 +1162,15 @@ def cmd_deploy(args) -> int:
 
     if target is None:
         print(
-            "Usage: kestrel deploy <profile> [--tag TAG]\n"
+            "Usage: kestrel deploy <profile> --tag TAG\n"
             "       kestrel deploy status\n"
             "       kestrel deploy teardown <profile>\n"
             "       kestrel deploy logs <profile> [--lines N]\n"
             "       kestrel deploy list\n"
             "       kestrel deploy health <profile>\n"
             "       kestrel deploy secrets sync [--profile NAME] [--env-file PATH] [--dry-run]\n"
-            "       kestrel deploy build [--tag TAG] [--target NAME] [--no-push] [--no-multi-arch] [--platforms LIST]",
+            "       kestrel deploy build --tag TAG [--profile NAME | --target NAME] "
+            "[--no-push] [--no-multi-arch] [--platforms LIST]",
             file=sys.stderr,
         )
         return 1

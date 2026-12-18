@@ -535,6 +535,15 @@ wheels = [
 ]
 
 [[package]]
+name = "azure-common"
+version = "1.1.28"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/3e/71/f6f71a276e2e69264a97ad39ef850dca0a04fce67b12570730cb38d0ccac/azure-common-1.1.28.zip", hash = "sha256:4ac0cd3214e36b6a1b6a442686722a5d8cc449603aa833f3f0f40bda836704a3", size = 20914, upload-time = "2022-02-03T19:39:44.373Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/62/55/7f118b9c1b23ec15ca05d15a578d8207aa1706bc6f7c87218efffbbf875d/azure_common-1.1.28-py2.py3-none-any.whl", hash = "sha256:5c12d3dcf4ec20599ca6b0d3e09e86e146353d443e7fcc050c9a19c1f9df20ad", size = 14462, upload-time = "2022-02-03T19:39:42.417Z" },
+]
+
+[[package]]
 name = "azure-core"
 version = "1.38.2"
 source = { registry = "https://pypi.org/simple" }
@@ -564,6 +573,20 @@ wheels = [
 ]
 
 [[package]]
+name = "azure-keyvault-secrets"
+version = "4.12.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "azure-core" },
+    { name = "isodate" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/39/24/ef81175436814f088cb1b9c4252f580f1c29e8ae1ca7d01cce7f9f6c3b7a/azure_keyvault_secrets-4.12.0.tar.gz", hash = "sha256:435ea0abb5280baaad9553da7a19e73e1b581048783b852210352bfcb0316aff", size = 142105, upload-time = "2026-10-28T00:53:16.932Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2f/32/48509a0e574485003e7dc22aaebcb985555c69bdf730761427077cd6b854/azure_keyvault_secrets-4.12.0-py3-none-any.whl", hash = "sha256:ec5ff84ee0a045094e62d38e9b962769003e60fe7396d8dcf1ac4c78e7d010c6", size = 111784, upload-time = "2026-10-28T00:53:18.371Z" },
+]
+
+[[package]]
 name = "azure-mgmt-appcontainers"
 version = "4.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -587,6 +610,36 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/3e/99/fa9e7551313d8c7099c89ebf3b03cd31beb12e1b498d575aa19bb59a5d04/azure_mgmt_core-1.6.0.tar.gz", hash = "sha256:b26232af857b021e61d813d9f4ae530465255cb10b3dde945ad3743f7a58e79c", size = 30818, upload-time = "2025-07-03T02:02:24.093Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/a0/26/c79f962fd3172b577b6f38685724de58b6b4337a51d3aad316a43a4558c6/azure_mgmt_core-1.6.0-py3-none-any.whl", hash = "sha256:0460d11e85c408b71c727ee1981f74432bc641bb25dfcf1bb4e90a49e776dbc4", size = 29310, upload-time = "2025-07-03T02:02:25.203Z" },
+]
+
+[[package]]
+name = "azure-mgmt-msi"
+version = "7.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "azure-common" },
+    { name = "azure-mgmt-core" },
+    { name = "isodate" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/f8/83/f2e8eeca619905ffc48205664ad10e7cdfc168be522a06d04bea54e41556/azure_mgmt_msi-7.1.0.tar.gz", hash = "sha256:1a01a089f1f66cb0d4b2886603d5ba415f360eff0be6f685737ecdd59c78225b", size = 177406, upload-time = "2025-07-21T06:26:50.414Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e5/38/6c7fee6d6b543c8c2eddb00f4c9584c07ada660b54760bf0a155de41e5b3/azure_mgmt_msi-7.1.0-py3-none-any.whl", hash = "sha256:4810d5559e71bd3c4e3e8bce311753fbe993d2bda23805bb81d3ca66786ad4da", size = 252909, upload-time = "2025-07-21T06:26:51.525Z" },
+]
+
+[[package]]
+name = "azure-storage-blob"
+version = "12.31.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "azure-core" },
+    { name = "cryptography" },
+    { name = "isodate" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/6f/18/eb2ade6eede419d33493016ec3243ca9860f67d0bc71aa0461cda2cad0c4/azure_storage_blob-12.31.1.tar.gz", hash = "sha256:0d6e5b860a1357efc602db04cfa7c9950ac86126edcf7db89320cde281555fe5", size = 672417, upload-time = "2026-10-29T23:34:05.69Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1a/93/b9f0dc477827887aef64012946bdba65e9aad67084ad38044661a72fe47d/azure_storage_blob-12.31.1-py3-none-any.whl", hash = "sha256:9e012d5f4ab658b7cb8a4581329d7a7aa2bf5f39b4d63baeefaae7f9e90fe6f0", size = 455904, upload-time = "2026-10-29T23:34:07.459Z" },
 ]
 
 [[package]]
@@ -3211,10 +3264,12 @@ dependencies = [
 all-features = [
     { name = "accelerate" },
     { name = "azure-identity" },
+    { name = "azure-keyvault-secrets" },
     { name = "azure-mgmt-appcontainers" },
+    { name = "azure-mgmt-msi" },
     { name = "diffusers" },
     { name = "google-cloud-run" },
-    { name = "kestrel-sovereign-sdk", extra = ["metrics"] },
+    { name = "kestrel-sovereign-sdk", extra = ["azure", "gcs", "metrics"] },
     { name = "numpy" },
     { name = "ollama" },
     { name = "opentelemetry-api" },
@@ -3240,8 +3295,11 @@ claude-plan = [
 ]
 cloud = [
     { name = "azure-identity" },
+    { name = "azure-keyvault-secrets" },
     { name = "azure-mgmt-appcontainers" },
+    { name = "azure-mgmt-msi" },
     { name = "google-cloud-run" },
+    { name = "kestrel-sovereign-sdk", extra = ["azure", "gcs"] },
 ]
 delivery = [
     { name = "resend" },
@@ -3252,10 +3310,12 @@ full = [
     { name = "accelerate" },
     { name = "asgi-lifespan" },
     { name = "azure-identity" },
+    { name = "azure-keyvault-secrets" },
     { name = "azure-mgmt-appcontainers" },
+    { name = "azure-mgmt-msi" },
     { name = "diffusers" },
     { name = "google-cloud-run" },
-    { name = "kestrel-sovereign-sdk", extra = ["metrics"] },
+    { name = "kestrel-sovereign-sdk", extra = ["azure", "gcs", "metrics"] },
     { name = "markdown-it-py" },
     { name = "mcp" },
     { name = "numpy" },
@@ -3371,7 +3431,9 @@ requires-dist = [
     { name = "asyncpg", specifier = ">=0.32.0" },
     { name = "authlib", specifier = ">=1.9.5" },
     { name = "azure-identity", marker = "extra == 'cloud'", specifier = ">=1.15.0" },
+    { name = "azure-keyvault-secrets", marker = "extra == 'cloud'", specifier = ">=4.8.0" },
     { name = "azure-mgmt-appcontainers", marker = "extra == 'cloud'", specifier = ">=3.0.0" },
+    { name = "azure-mgmt-msi", marker = "extra == 'cloud'", specifier = ">=7.0.0" },
     { name = "beautifulsoup4", specifier = "==4.14.3" },
     { name = "cbor2", specifier = ">=5.9.0" },
     { name = "charset-normalizer", specifier = "==3.4.7" },
@@ -3408,6 +3470,7 @@ requires-dist = [
     { name = "kestrel-sovereign", extras = ["test"], marker = "extra == 'full'" },
     { name = "kestrel-sovereign", extras = ["wallet"], marker = "extra == 'all-features'" },
     { name = "kestrel-sovereign-sdk", extras = ["a2a", "httpx", "tracing"], specifier = ">=0.60.0,<1" },
+    { name = "kestrel-sovereign-sdk", extras = ["azure", "gcs"], marker = "extra == 'cloud'", specifier = ">=0.60.0,<1" },
     { name = "kestrel-sovereign-sdk", extras = ["metrics"], marker = "extra == 'observability'" },
     { name = "markdown-it-py", marker = "extra == 'test'", specifier = ">=4.2,<5" },
     { name = "mcp", marker = "extra == 'mcp-server'", specifier = ">=2.3.0" },
@@ -3534,8 +3597,14 @@ a2a = [
     { name = "sse-starlette" },
     { name = "starlette" },
 ]
+azure = [
+    { name = "azure-storage-blob" },
+]
 crypto = [
     { name = "cryptography" },
+]
+gcs = [
+    { name = "google-cloud-storage" },
 ]
 httpx = [
     { name = "certifi" },

@@ -21,6 +21,7 @@ from azure.core.exceptions import (
     ResourceNotFoundError,
 )
 
+from kestrel_sovereign.features.deploy.contract import ImageDigestRef
 from kestrel_sovereign.features.deploy.models import (
     DeploymentProfile,
     DeployManagerError,
@@ -31,13 +32,21 @@ from kestrel_sovereign.features.deploy.providers.azure_container import (
 )
 from tests.shared.failure_log_records import failure_records
 
+REGISTRY = "kestrelacr.azurecr.io"
+MANAGED_IDENTITY = (
+    "/subscriptions/test-subscription/resourceGroups/test-resource-group/providers/"
+    "Microsoft.ManagedIdentity/userAssignedIdentities/kestrel-runtime"
+)
+
 
 @pytest.fixture
 def deployment_profile() -> DeploymentProfile:
     return DeploymentProfile(
         provider=DeployProviderType.AZURE_CONTAINER_APPS,
         service_name="kestrel-dev",
-        region="eastus2",
+        region="westus3",
+        registry=REGISTRY,
+        managed_identity=MANAGED_IDENTITY,
     )
 
 
@@ -49,6 +58,8 @@ def provider_and_client() -> tuple[AzureContainerProvider, MagicMock]:
     )
     client = MagicMock()
     provider._client = client
+    # The identity exists: preflight reads it through this client.
+    provider._get_identity_client = MagicMock()
     provider._get_or_create_environment = MagicMock(
         return_value="/subscriptions/test/environments/kestrel-env"
     )
@@ -75,7 +86,7 @@ async def test_deploy_logs_create_only_for_resource_not_found(
         logger="kestrel_sovereign.features.deploy.providers.azure_container",
     ):
         result = await provider.deploy(
-            image="registry.example/kestrel:tag",
+            image=IMAGE,
             service_name="kestrel-dev",
             profile=deployment_profile,
         )
@@ -102,7 +113,7 @@ async def test_deploy_logs_update_when_resource_exists(
         logger="kestrel_sovereign.features.deploy.providers.azure_container",
     ):
         result = await provider.deploy(
-            image="registry.example/kestrel:tag",
+            image=IMAGE,
             service_name="kestrel-dev",
             profile=deployment_profile,
         )
@@ -122,7 +133,7 @@ async def test_deploy_does_not_misclassify_lookup_failure_as_absent(
 
     with pytest.raises(DeployManagerError, match="GET forbidden"):
         await provider.deploy(
-            image="registry.example/kestrel:tag",
+            image=IMAGE,
             service_name="kestrel-dev",
             profile=deployment_profile,
         )
@@ -139,7 +150,7 @@ async def test_deploy_lookup_preserves_caller_cancellation(
 
     with pytest.raises(asyncio.CancelledError):
         await provider.deploy(
-            image="registry.example/kestrel:tag",
+            image=IMAGE,
             service_name="kestrel-dev",
             profile=deployment_profile,
         )
@@ -158,7 +169,7 @@ async def test_deploy_lookup_preserves_caller_cancellation(
 
 SERVICE = "kestrel-dev"
 RESOURCE_GROUP = "test-resource-group"
-IMAGE = "registry.example/kestrel:tag"
+IMAGE = ImageDigestRef(f"{REGISTRY}/kestrel", "sha256:" + "c" * 64)
 FQDN = "kestrel-dev.example"
 MISSING_MGMT_SDK = (
     "azure-mgmt-appcontainers not installed. Run: pip install azure-mgmt-appcontainers"

@@ -6,15 +6,42 @@ Defines the interface that all deployment providers must implement.
 
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, ClassVar, Dict, FrozenSet, List, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, FrozenSet, List, Mapping, Optional
 
-from ..contract import ContractOperation
+from ..contract import (
+    ContractOperation,
+    ImageDigestRef,
+    SecretStoreKind,
+    VersionedSecretRef,
+    require_secret_refs,
+)
+from ..models import DeployManagerError
 from ._health import probe_http_health
 
 if TYPE_CHECKING:
     from ..models import DeploymentProfile
 
 logger = logging.getLogger(__name__)
+
+
+def require_declared_secret_refs(
+    profile: "DeploymentProfile", refs: object, store: SecretStoreKind
+) -> Mapping[str, VersionedSecretRef]:
+    """The pinned refs a deploy sends: one for every ``profile.secrets`` entry.
+
+    ``refs`` must hold :class:`VersionedSecretRef` values of ``store`` only
+    (see :func:`~..contract.require_secret_refs`), and must cover every
+    secret the profile declares: a declared secret is never dropped, and
+    the profile's own strings are never sent in its place.
+    """
+    checked = require_secret_refs({} if refs is None else refs, store)
+    missing = sorted(set(profile.secrets) - set(checked))
+    if missing:
+        raise DeployManagerError(
+            f"no pinned reference was passed for declared secrets {', '.join(missing)}; "
+            "resolve them through the backend's secret store before deploying"
+        )
+    return checked
 
 
 class DeployProvider(ABC):
@@ -35,21 +62,23 @@ class DeployProvider(ABC):
     @abstractmethod
     async def deploy(
         self,
-        image: str,
+        image: ImageDigestRef,
         service_name: str,
         profile: "DeploymentProfile",
         env_vars: Optional[Dict[str, str]] = None,
-        secrets: Optional[Dict[str, str]] = None,
+        secrets: Optional[Mapping[str, VersionedSecretRef]] = None,
     ) -> Dict[str, Any]:
         """
         Deploy an agent to the cloud platform.
 
         Args:
-            image: Container image to deploy (e.g., gcr.io/project/image:tag)
+            image: The image, pinned by digest (#4412 X2); a tag is refused.
             service_name: Name of the service to create/update
             profile: Deployment profile with configuration
             env_vars: Environment variables to set
-            secrets: Secrets to mount (name -> secret reference)
+            secrets: Env var -> pinned secret reference, covering every
+                ``profile.secrets`` entry. References only: a deploy never
+                takes a secret value (rv-4412-1 item 2).
 
         Returns:
             Deployment info dict with keys: service_url, revision, status

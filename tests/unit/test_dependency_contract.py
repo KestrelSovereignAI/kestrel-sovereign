@@ -125,11 +125,15 @@ _JSDELIVR_NPM_SCRIPT = re.compile(
 # consumer. Host feature acceptance remains a release prerequisite in README.md.
 # Version 0.55.0 adds the captured native-action and hook identity contracts.
 # Version 0.56.0 adds the shared ``!command`` prefix resolver (#4308).
-# Version 0.60.0 supplies the per-attempt sponsor tariff contract.
+# Version 0.58.0 supplies the private-channel and sponsor spending contracts.
+# Version 0.59.0 declares ObjectStore.versions_unique_per_write; the cloud
+# extra adds the object store backends the deploy lock uses (#4412 L4).
+# Version 0.60.0 adds InferenceTariff and FixedExposure for hosted sponsors.
 SDK_RELEASE_CASCADE_SPECIFIERS = frozenset({(">=", "0.60.0"), ("<", "1")})
 SDK_RELEASE_CASCADE_CONTRACTS = {
     "base": frozenset({"a2a", "httpx", "tracing"}),
     "observability": frozenset({"metrics"}),
+    "cloud": frozenset({"azure", "gcs"}),
 }
 
 def _pyproject() -> dict:
@@ -476,7 +480,15 @@ def test_sdk_native_release_cascade_contract_is_declared():
         extras=SDK_RELEASE_CASCADE_CONTRACTS["observability"],
         specifiers=frozenset(),
     )
-    for specifier in (base.specifier, base.specifier & observability.specifier):
+    cloud = _sdk_contract_requirement(
+        pyproject["project"]["optional-dependencies"]["cloud"],
+        extras=SDK_RELEASE_CASCADE_CONTRACTS["cloud"],
+    )
+    for specifier in (
+        base.specifier,
+        base.specifier & observability.specifier,
+        base.specifier & cloud.specifier,
+    ):
         assert Version("0.38.2") not in specifier
         assert Version("0.39.0") not in specifier
         assert Version("0.39.1") not in specifier
@@ -536,6 +548,11 @@ def test_sdk_native_release_cascade_contract_is_locked():
             SDK_RELEASE_CASCADE_CONTRACTS["observability"],
             "extra == 'observability'",
             frozenset(),
+        ),
+        (
+            SDK_RELEASE_CASCADE_CONTRACTS["cloud"],
+            "extra == 'cloud'",
+            SDK_RELEASE_CASCADE_SPECIFIERS,
         ),
     }
 

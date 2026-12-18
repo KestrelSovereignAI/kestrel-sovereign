@@ -13,6 +13,21 @@ build_strategy = "prebuilt"      # prebuilt | local | cloudbuild
 health_check_timeout_seconds = 120
 health_check_path = "/health"
 
+# Pre-build hooks: no credential is passed into a docker build. A hook runs
+# on the machine running ``kestrel deploy build`` in an empty working
+# directory; only its declared outputs reach the build, as the
+# ``kestrel-prebuild`` named context. Dockerfile.multi_agent installs the
+# private kestrel-feature-github-app from the wheel this hook builds.
+[[build.pre_build]]
+name = "github-app-wheel"
+images = ["kestrel-multi_agent"]
+command = [
+    "uv", "tool", "run", "--from", "pip", "pip", "wheel", "--no-deps",
+    "--wheel-dir", "wheels",
+    "git+https://github.com/KestrelSovereignAI/kestrel-feature-github-app.git",
+]
+outputs = ["wheels"]
+
 # Development Profile - Cloud Run (multi-agent host, always warm)
 #
 # ``deployment_mode = "multi_agent"`` makes ``kestrel deploy dev`` push the
@@ -47,17 +62,19 @@ KESTREL_REQUIRE_OAUTH = "true"
 KESTREL_ALLOWED_EMAILS = "${KESTREL_ALLOWED_EMAILS}"
 
 [profiles.dev.secrets]
-# Secrets are mounted from GCP Secret Manager.
-# Format: secret-name:version. Run ``kestrel deploy secrets sync`` to
-# populate them from .env once the secret refs are configured below.
-OPENAI_API_KEY = "kestrel-openai-key:latest"
-ANTHROPIC_API_KEY = "kestrel-anthropic-key:latest"
-KESTREL_API_KEY = "kestrel-api-key:latest"
-KESTREL_DATA_KEY = "kestrel-data-key:latest"
-GOOGLE_CLIENT_ID = "kestrel-google-client-id:latest"
-GOOGLE_CLIENT_SECRET = "kestrel-google-client-secret:latest"
-KESTREL_SESSION_SECRET = "kestrel-session-secret:latest"
-GITHUB_TOKEN = "github-read-kestrel:latest"
+# Secrets are mounted from GCP Secret Manager, each pinned to one version.
+# Format: "secret-name" pins the version current when the release is made
+# (redeploy to pick up a rotation); "secret-name:N" pins version N.
+# ":latest" is refused. Run ``kestrel deploy secrets sync`` to add versions
+# from .env once the secret names are configured below.
+OPENAI_API_KEY = "kestrel-openai-key"
+ANTHROPIC_API_KEY = "kestrel-anthropic-key"
+KESTREL_API_KEY = "kestrel-api-key"
+KESTREL_DATA_KEY = "kestrel-data-key"
+GOOGLE_CLIENT_ID = "kestrel-google-client-id"
+GOOGLE_CLIENT_SECRET = "kestrel-google-client-secret"
+KESTREL_SESSION_SECRET = "kestrel-session-secret"
+GITHUB_TOKEN = "github-read-kestrel"
 
 # Production Profile - Cloud Run (single-agent image, always warm)
 #
@@ -89,20 +106,25 @@ KESTREL_REQUIRE_OAUTH = "true"
 KESTREL_ALLOWED_EMAILS = "${KESTREL_ALLOWED_EMAILS}"
 
 [profiles.prod.secrets]
-OPENAI_API_KEY = "kestrel-openai-key:latest"
-KESTREL_API_KEY = "kestrel-api-key:latest"
-KESTREL_DATA_KEY = "kestrel-data-key:latest"
-GOOGLE_CLIENT_ID = "kestrel-google-client-id:latest"
-GOOGLE_CLIENT_SECRET = "kestrel-google-client-secret:latest"
-KESTREL_SESSION_SECRET = "kestrel-session-secret:latest"
+OPENAI_API_KEY = "kestrel-openai-key"
+KESTREL_API_KEY = "kestrel-api-key"
+KESTREL_DATA_KEY = "kestrel-data-key"
+GOOGLE_CLIENT_ID = "kestrel-google-client-id"
+GOOGLE_CLIENT_SECRET = "kestrel-google-client-secret"
+KESTREL_SESSION_SECRET = "kestrel-session-secret"
 
-# Azure Container Apps Profile (Coming Soon)
-# Uncomment and configure when Azure provider is fully implemented
+# Azure Container Apps Profile
+# The registry, Key Vault and user-assigned managed identity must already
+# exist; deploy never creates them and refuses by name while any is unset.
+# The region has no default.
 # [profiles.azure-dev]
 # name = "Azure Container Apps Development"
 # provider = "azure"
 # service_name = "kestrel-dev"
-# region = "eastus2"
+# region = "<azure-region>"
+# registry = "<acr-name>.azurecr.io"
+# key_vault_url = "https://<vault>.vault.azure.net"
+# managed_identity = "/subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<name>"
 # min_instances = 0          # Scale to zero when idle
 # max_instances = 10
 # memory = "2Gi"
@@ -117,7 +139,8 @@ KESTREL_SESSION_SECRET = "kestrel-session-secret:latest"
 # KESTREL_DB_PATH = "/app/agent_data"
 #
 # [profiles.azure-dev.secrets]
-# # Secrets are mounted from Azure Key Vault
-# OPENAI_API_KEY = "${AZURE_OPENAI_KEY}"
-# KESTREL_API_KEY = "${AZURE_KESTREL_KEY}"
-# KESTREL_DATA_KEY = "${AZURE_DATA_KEY}"
+# # Key Vault secret names in key_vault_url, never values; each is pinned to
+# # its current version at release time ("name:<version id>" pins one).
+# OPENAI_API_KEY = "kestrel-openai-key"
+# KESTREL_API_KEY = "kestrel-api-key"
+# KESTREL_DATA_KEY = "kestrel-data-key"
