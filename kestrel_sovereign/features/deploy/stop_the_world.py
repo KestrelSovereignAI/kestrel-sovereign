@@ -980,9 +980,11 @@ class StopTheWorldRelease:
         """Regime (b): retire the new revision, keep the app held, ``failed_hold``."""
         if self._create_attempted:
             if stop.uncertain:
+                # The call that outlasted its bound is the one the stop names:
+                # create_revision, or promote after the revision was made.
                 self._notes.append(
-                    "create_revision outlasted its bound and may still apply; its revision "
-                    "was not deactivated"
+                    f"{stop.phase.value} outlasted its bound and may still apply; the new "
+                    "revision was not deactivated"
                 )
             else:
                 await self._retire_new_revision()

@@ -846,7 +846,19 @@ async def test_a_create_that_outlasts_its_bound_is_not_retired():
 
     await _assert_failed_hold(h, result, ReleasePhase.CREATE_REVISION)
     assert h.backend.calls[-1] == "create_revision"
-    assert any("outlasted its bound" in note for note in result.notes)
+    assert any("create_revision outlasted its bound" in note for note in result.notes)
+
+
+async def test_a_promote_that_outlasts_its_bound_is_named_and_not_retired():
+    h = Harness()
+    h.backend.hang("promote")
+    result = await h.run()
+
+    record = await _assert_failed_hold(h, result, ReleasePhase.PROMOTE)
+    assert h.backend.calls[-1] == "promote"
+    assert h.backend.revisions[NEW_NAME].active
+    assert any("promote outlasted its bound" in note for note in record.notes)
+    assert not any("create_revision outlasted" in note for note in record.notes)
 
 
 @pytest.mark.parametrize(
