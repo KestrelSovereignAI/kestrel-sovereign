@@ -1,28 +1,31 @@
-"""The unit gates must retain the cloud SDK used by deployment regressions."""
+"""The unit gates must install and retain the providers used by regressions."""
 
 import ast
 import shlex
+from itertools import pairwise
 from pathlib import Path
 
 import yaml
 
 
-def test_unit_install_and_pytest_keep_the_same_frozen_cloud_extra():
+def test_unit_jobs_use_the_same_locked_provider_dependencies():
     workflow = yaml.safe_load(
         (Path(__file__).resolve().parents[2] / '.github/workflows/ci.yml').read_text())
-    steps = workflow['jobs']['unit-tests']['steps']
-    for name, prefix in [('Install dependencies', ['uv', 'sync']),
-                         ('Validate cloud provider test dependencies', ['uv', 'run']),
-                         ('Run unit tests', ['uv', 'run'])]:
-        command = shlex.split(next(step['run'] for step in steps if step.get('name') == name))
-        assert command[:2] == prefix
-        assert '--frozen' in command
-        assert '--extra' in command and command[command.index('--extra') + 1] == 'cloud'
-        if name == 'Run unit tests':
-            assert command.index('--extra') < command.index('pytest')
-        if name == 'Validate cloud provider test dependencies':
-            assert command.index('--extra') < command.index('python')
-            code = ast.parse(command[command.index('-c') + 1])
-            imports = {alias.name for node in ast.walk(code) if isinstance(node, ast.Import)
-                       for alias in node.names}
-            assert {'google.cloud.run_v2', 'azure.mgmt.appcontainers'} <= imports
+    steps = {
+        step['name']: shlex.split(step['run'])
+        for step in workflow['jobs']['unit-tests']['steps']
+        if 'name' in step and 'run' in step
+    }
+    install = steps['Install dependencies']
+    assert install[:2] == ['uv', 'sync']
+    assert '--frozen' in install
+    assert {value for flag, value in pairwise(install) if flag == '--extra'} >= {
+        'cloud', 'claude-plan',
+    }
+    assert steps['Run unit tests'][:4] == ['uv', 'run', '--no-sync', 'pytest']
+    validate = steps['Validate provider test dependencies']
+    assert validate[:5] == ['uv', 'run', '--no-sync', 'python', '-c']
+    code = ast.parse(validate[5])
+    imports = {alias.name for node in ast.walk(code) if isinstance(node, ast.Import)
+               for alias in node.names}
+    assert {'claude_agent_sdk', 'google.cloud.run_v2', 'azure.mgmt.appcontainers'} <= imports
