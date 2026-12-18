@@ -382,6 +382,21 @@ def test_multi_agent_profile_dockerfile_wins_over_the_mode_default(project):
     assert _targets(build_all) == [("frinz-multi_agent", Path("deploy/Dockerfile.host"))]
 
 
+def test_profile_dockerfile_wins_even_for_a_default_target_name(project):
+    """A profile naming ``kestrel`` with its own Dockerfile builds that
+    Dockerfile, not ``DEFAULT_TARGETS``' one for the same name."""
+    _write_config(
+        project,
+        '[manager]\ngcp_project_id = "manager-project"\n'
+        '[profiles.dev]\nprovider = "cloudrun"\ngcp_project_id = "dev-project"\n'
+        'service_name = "kestrel-dev"\nregion = "us-central1"\n'
+        'dockerfile = "docker/Dockerfile.custom"\n',
+    )
+    rc, build_all = _run(_make_args(secrets_profile="dev"))
+    assert rc == 0
+    assert _targets(build_all) == [("kestrel", Path("docker/Dockerfile.custom"))]
+
+
 def test_profile_build_target_is_the_image_its_release_reads_back(project):
     """One source: the target is named by ``image_name_for``, the name a
     release reads the digest of."""
