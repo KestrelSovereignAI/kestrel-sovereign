@@ -29,6 +29,7 @@ from .async_conversation_store import (
     _tokenize_for_search,
 )
 from .session_grouping import timestamp_predicate, timestamp_query_param
+from .timestamps import timestamp_column_value
 from kestrel_sovereign.security.input_guardrails import extract_raw_user_content
 from kestrel_sovereign.execution_custody import (
     current_execution_custody,
@@ -2151,19 +2152,17 @@ class MemoryConsolidator:
         )
 
         if last_message and last_message[0]:
-            try:
-                if isinstance(last_message[0], str):
-                    last_time = datetime.fromisoformat(
-                        last_message[0].replace("Z", "+00:00")
-                    )
-                else:
-                    last_time = last_message[0]
+            # SQLite returns canonical ``YYYY-MM-DD HH:MM:SS`` text and
+            # PostgreSQL a native ``timestamp``; both are naive UTC. Read them
+            # through the shared decoder and make the instant explicit, so the
+            # subtraction below can never mix naive and aware values.
+            last_time = timestamp_column_value(last_message[0])
+            if last_time.tzinfo is None:
+                last_time = last_time.replace(tzinfo=timezone.utc)
 
-                gap = datetime.now(timezone.utc) - last_time
-                if gap.total_seconds() > self.SESSION_GAP_MINUTES * 60:
-                    return True
-            except (ValueError, TypeError):
-                pass
+            gap = datetime.now(timezone.utc) - last_time
+            if gap.total_seconds() > self.SESSION_GAP_MINUTES * 60:
+                return True
 
         return False
 
