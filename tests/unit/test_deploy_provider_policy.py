@@ -17,7 +17,7 @@ import logging
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 from unittest.mock import MagicMock
 
 import pytest
@@ -26,6 +26,8 @@ import kestrel_sovereign.features.deploy.providers as providers_package
 from kestrel_sovereign.features.deploy.contract import (
     SERVICE_OPERATIONS,
     ContractOperation,
+    ImageDigestRef,
+    VersionedSecretRef,
     declared_capabilities,
 )
 from kestrel_sovereign.features.deploy.models import (
@@ -466,14 +468,16 @@ class _OriginalInterfaceProvider(DeployProvider):
 # The DeployProvider signatures third-party backends were written against.
 # A narrower return annotation (a TypedDict, say) would make a type checker
 # reject their ``-> Dict[str, Any]`` overrides, so the annotations are pinned
-# too.
+# too. ``deploy``'s inputs changed on purpose in #4412 L2: the image is a
+# digest ref and secrets are pinned refs, never a tag or a value (X2,
+# rv-4412-1 item 2). No core path calls an entry-point backend's deploy.
 def deploy(
     self,
-    image: str,
+    image: ImageDigestRef,
     service_name: str,
     profile: "DeploymentProfile",
     env_vars: Optional[Dict[str, str]] = None,
-    secrets: Optional[Dict[str, str]] = None,
+    secrets: Optional[Mapping[str, VersionedSecretRef]] = None,
 ) -> Dict[str, Any]: ...
 def get_status(self, service_name: str) -> Dict[str, Any]: ...
 def teardown(self, service_name: str) -> Dict[str, Any]: ...
@@ -550,6 +554,8 @@ def azure() -> AzureContainerProvider:
         subscription_id="test-subscription", resource_group="test-resource-group"
     )
     provider._client = MagicMock()
+    # The profile's managed identity exists (deploy's preflight reads it).
+    provider._get_identity_client = MagicMock()
     return provider
 
 
@@ -625,17 +631,26 @@ def _fail_azure(provider: AzureContainerProvider, call: str, error: Exception) -
         client.container_apps.get.side_effect = error
 
 
+_REGISTRY = "kestrelacr.azurecr.io"
+_IMAGE = ImageDigestRef(f"{_REGISTRY}/kestrel", "sha256:" + "d" * 64)
+
+
 def _azure_profile() -> DeploymentProfile:
     return DeploymentProfile(
         provider=DeployProviderType.AZURE_CONTAINER_APPS,
         service_name="kestrel-dev",
-        region="eastus2",
+        region="westus3",
+        registry=_REGISTRY,
+        managed_identity=(
+            "/subscriptions/s/resourceGroups/g/providers/"
+            "Microsoft.ManagedIdentity/userAssignedIdentities/kestrel-runtime"
+        ),
     )
 
 
 async def _invoke(provider: DeployProvider, method: str, profile: Optional[DeploymentProfile]):
     if method == "deploy":
-        return await provider.deploy("image@sha256:x", "kestrel-dev", profile)
+        return await provider.deploy(_IMAGE, "kestrel-dev", profile)
     if method == "list_deployments":
         return await provider.list_deployments()
     return await getattr(provider, method)("kestrel-dev")
@@ -675,7 +690,7 @@ class TestBackendDelegation:
 
         with pytest.raises(DeployManagerError) as raised:
             await cloud_run.deploy(
-                "image@sha256:x",
+                ImageDigestRef("gcr.io/test-project/kestrel", "sha256:" + "d" * 64),
                 "kestrel-dev",
                 DeploymentProfile(
                     provider=DeployProviderType.CLOUD_RUN,

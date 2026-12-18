@@ -368,6 +368,8 @@ cloud = [
     "google-cloud-run>=0.15.0",
     "azure-mgmt-appcontainers>=3.0.0",
     "azure-identity>=1.15.0",
+    "azure-keyvault-secrets>=4.8.0",
+    "azure-mgmt-msi>=7.0.0",
 ]
 # Feature: Wallet (web3, Stripe, CBOR for CAR files)
 wallet = [

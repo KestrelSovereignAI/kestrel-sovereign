@@ -30,21 +30,19 @@ RUN sh docker/install_constitution_verifier.sh
 # Make entrypoint executable
 RUN chmod +x /app/docker/multi_agent_entrypoint.sh
 
-# Create the virtual environment and install
-# Uses Docker secret for GitHub token to access private repos (kestrel-talon)
-RUN --mount=type=secret,id=github_token \
-    uv venv /app/.venv && \
-    GIT_AUTH="$(cat /run/secrets/github_token 2>/dev/null || true)" && \
-    if [ -n "$GIT_AUTH" ]; then \
-        git config --global url."https://${GIT_AUTH}@github.com/".insteadOf "https://github.com/"; \
-    fi && \
-    uv pip install --python /app/.venv/bin/python '.[mcp-integration]' && \
-    uv pip install --python /app/.venv/bin/python \
-        "kestrel-feature-github-app @ git+https://github.com/KestrelSovereignAI/kestrel-feature-github-app.git" && \
-    (uv pip uninstall --python /app/.venv/bin/python ollama || true) && \
-    if [ -n "$GIT_AUTH" ]; then \
-        git config --global --unset-all url."https://${GIT_AUTH}@github.com/".insteadOf; \
-    fi
+# Create the virtual environment and install.
+# No credential reaches this build (#4412 L2). The one private dependency,
+# kestrel-feature-github-app, is built into a wheel on the trusted runner by
+# the `github-app-wheel` pre-build hook in deploy_config.toml and arrives as
+# the read-only `kestrel-prebuild` build context (`kestrel deploy build`
+# passes it). Heredoc + `set -e` makes any install failure fail the image.
+RUN --mount=type=bind,from=kestrel-prebuild,source=wheels,target=/tmp/kestrel-prebuild-wheels <<'EOF'
+set -e
+uv venv /app/.venv
+uv pip install --python /app/.venv/bin/python '.[mcp-integration]'
+uv pip install --python /app/.venv/bin/python /tmp/kestrel-prebuild-wheels/kestrel_feature_github_app-*.whl
+uv pip uninstall --python /app/.venv/bin/python ollama || true
+EOF
 
 # Cloud LLM config — LLMService reads [llm] from /app/kestrel.toml directly.
 COPY docker/kestrel.cloudrun.toml /app/kestrel.toml

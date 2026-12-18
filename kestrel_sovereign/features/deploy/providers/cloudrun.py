@@ -8,14 +8,30 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 from dataclasses import replace
 from pathlib import PurePosixPath
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
-from ..contract import SERVICE_OPERATIONS, ContractOperation
+from ..contract import (
+    SERVICE_OPERATIONS,
+    ContractOperation,
+    ImageDigestRef,
+    SecretStoreKind,
+    VersionedSecretRef,
+    require_image_digest,
+)
 from ..models import DeployManagerError, DeploymentProfile
 from ..persistence import validate_cloudrun_persistence
-from .base import DeployProvider
+from ..registry import ImageRegistry, RegistryCredentials, Runner
+from ..secrets import (
+    SecretStore,
+    SecretSyncResult,
+    resolve_secret_manager_version,
+    secret_ref_text,
+    sync_secret,
+)
+from .base import DeployProvider, require_declared_secret_refs
 from .policy import (
     failed_listing,
     failed_log_fetch,
@@ -25,6 +41,31 @@ from .policy import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: The OAuth scope a registry access token is minted with.
+_CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
+#: The basic-auth user Google registries accept an access token under.
+_ACCESS_TOKEN_USER = "oauth2accesstoken"
+#: The registry hosts a project-wide Google access token may be sent to:
+#: Container Registry (``gcr.io`` and its regional hosts) and Artifact
+#: Registry (``<location>-docker.pkg.dev``).
+_GOOGLE_REGISTRY_HOST = re.compile(r"(?:[a-z]+\.)?gcr\.io|[a-z0-9]+(?:-[a-z0-9]+)*-docker\.pkg\.dev")
+
+
+def require_google_registry(repository: str) -> str:
+    """Return ``repository`` if it lives in a Google registry, else refuse.
+
+    The read-back presents an access token scoped to the deployer's whole
+    project, so a repository on any other host is refused before one is
+    minted.
+    """
+    host = repository.split("/", 1)[0]
+    if _GOOGLE_REGISTRY_HOST.fullmatch(host) is None:
+        raise DeployManagerError(
+            f"registry host {host!r} is not a Google registry (gcr.io, <region>.gcr.io "
+            "or <location>-docker.pkg.dev); a Cloud Run profile's registry must be one"
+        )
+    return repository
 
 
 def _is_seeded_demo(profile: DeploymentProfile) -> bool:
@@ -186,7 +227,7 @@ def _secret_file_volume_name(directory: str) -> str:
     return "kestrel-secret-file-" + hashlib.sha256(directory.encode()).hexdigest()[:16]
 
 
-class CloudRunProvider(DeployProvider):
+class CloudRunProvider(DeployProvider, ImageRegistry, SecretStore):
     """
     Provider that deploys to Google Cloud Run.
 
@@ -196,11 +237,22 @@ class CloudRunProvider(DeployProvider):
     2. GCP_SERVICE_ACCOUNT_KEY env var (inline JSON)
     3. Project-local credentials/kestrel-agent-admin.json
     4. Application Default Credentials (fallback)
+
+    Its registry is ``profile.registry`` or ``gcr.io/<project>``, and its
+    secret store is Secret Manager in the same project.
     """
 
-    # Only the original service surface: no image push, secret refs, jobs or
-    # revision operations, so a strategy that needs any of them refuses by name.
-    contract_operations = SERVICE_OPERATIONS
+    # The service surface, the image registry and the secret store. Jobs and
+    # revision operations are the tracked Cloud Run follow-up (rv-4412-1
+    # item 7), so a strategy that needs them refuses by name.
+    contract_operations = SERVICE_OPERATIONS | frozenset(
+        {
+            ContractOperation.PUSH_IMAGE,
+            ContractOperation.SYNC_SECRETS,
+            ContractOperation.RESOLVE_SECRET,
+        }
+    )
+    secret_store_kind = SecretStoreKind.SECRET_MANAGER
 
     def __init__(self, project_id: Optional[str] = None):
         """
@@ -217,6 +269,7 @@ class CloudRunProvider(DeployProvider):
 
         self._services_client = None
         self._logging_client = None
+        self._secret_client = None
         self._temp_cred_file = None
         self._setup_auth()
 
@@ -299,29 +352,115 @@ class CloudRunProvider(DeployProvider):
                 raise missing_sdk("google-cloud-logging") from e
         return self._logging_client
 
+    def _get_secret_client(self):
+        """Lazy-load the Secret Manager client."""
+        if self._secret_client is None:
+            try:
+                from google.cloud import secretmanager
+
+                self._secret_client = secretmanager.SecretManagerServiceClient()
+            except ImportError as e:
+                raise missing_sdk("google-cloud-secret-manager") from e
+        return self._secret_client
+
+    # ------------------------------------------------------------------
+    # ImageRegistry: Container Registry / Artifact Registry
+    # ------------------------------------------------------------------
+
+    def image_repository(self, profile: Optional[DeploymentProfile], image_name: str) -> str:
+        """``<profile.registry or gcr.io/<project>>/<image_name>``."""
+        base = profile.registry if profile is not None and profile.registry else None
+        return require_google_registry(f"{base or f'gcr.io/{self.project_id}'}/{image_name}")
+
+    def registry_credentials(
+        self, profile: Optional[DeploymentProfile], repository: str
+    ) -> RegistryCredentials:
+        """An access token from the provider's credential chain (``_gcp_auth``).
+
+        Minted only for a repository in a Google registry.
+        """
+        require_google_registry(repository)
+        try:
+            import google.auth
+            import google.auth.transport.requests
+            from google.auth.exceptions import GoogleAuthError
+        except ImportError as e:
+            raise missing_sdk("google-auth") from e
+
+        try:
+            credentials, _ = google.auth.default(scopes=[_CLOUD_PLATFORM_SCOPE])
+            credentials.refresh(google.auth.transport.requests.Request())
+        except GoogleAuthError as e:
+            raise DeployManagerError(
+                f"no Google credentials to read {repository} from its registry: {e}"
+            ) from e
+        return RegistryCredentials(_ACCESS_TOKEN_USER, credentials.token)
+
+    def authenticate_push(
+        self, profile: Optional[DeploymentProfile], repository: str, runner: Runner
+    ) -> None:
+        """Pushes authenticate through docker's gcloud credential helper.
+
+        ``gcloud auth configure-docker`` (the deploy workflow's step, and
+        the documented operator setup) installs it for the Google registry
+        hosts. A ``docker login`` here would ask that helper to store a
+        password, which it does not support, so this backend adds nothing.
+        """
+        logger.debug(
+            "Pushing to %s through docker's gcloud credential helper", repository
+        )
+
+    # ------------------------------------------------------------------
+    # SecretStore: Secret Manager in this project
+    # ------------------------------------------------------------------
+
+    def resolve_secret(self, profile: DeploymentProfile, reference: str) -> VersionedSecretRef:
+        """Pin a ``[secrets]`` entry to an enabled Secret Manager version."""
+        return resolve_secret_manager_version(
+            self._get_secret_client(), self.project_id, reference
+        )
+
+    def sync_secrets(
+        self,
+        profile: Optional[DeploymentProfile],
+        values: Mapping[str, str],
+        *,
+        dry_run: bool = False,
+    ) -> List[SecretSyncResult]:
+        """Add one Secret Manager version per entry of ``values``."""
+        client = self._get_secret_client()
+        return [
+            sync_secret(client, self.project_id, name, value, dry_run=dry_run)
+            for name, value in values.items()
+        ]
+
     async def deploy(
         self,
-        image: str,
+        image: ImageDigestRef,
         service_name: str,
         profile: DeploymentProfile,
         env_vars: Optional[Dict[str, str]] = None,
-        secrets: Optional[Dict[str, str]] = None,
+        secrets: Optional[Mapping[str, VersionedSecretRef]] = None,
     ) -> Dict[str, Any]:
         """
         Deploy to Cloud Run.
 
         Programmatizes scripts/cloudrun/deploy_dev.sh and deploy_prod.sh.
+        ``image`` is digest-pinned and ``secrets`` holds pinned Secret
+        Manager references for every ``profile.secrets`` entry; the
+        profile's own ``[secrets]`` strings are never sent.
         """
+        image = require_image_digest(image)
+        refs = require_declared_secret_refs(profile, secrets, self.secret_store_kind)
         try:
             # Validate the effective values, including direct-call overrides.
             # Otherwise a caller could validate a durable profile and then
             # replace its PostgreSQL/persistence env with local SQLite here.
             all_env_vars = {**profile.env_vars, **(env_vars or {})}
-            all_secrets = {**profile.secrets, **(secrets or {})}
             effective_profile = replace(
                 profile,
                 env_vars=all_env_vars,
-                secrets=all_secrets,
+                secrets={key: secret_ref_text(ref) for key, ref in refs.items()},
             )
             validate_cloudrun_persistence(effective_profile)
 
@@ -358,16 +497,15 @@ class CloudRunProvider(DeployProvider):
             for key, value in all_env_vars.items():
                 env_list.append(EnvVar(name=key, value=value))
 
-            # Build secret references (mounted as environment variables from Secret Manager)
-            for key, secret_ref in all_secrets.items():
-                # secret_ref format: "secret-name:version" (e.g., "kestrel-openai-key:latest")
+            # Secret Manager references, each pinned to one version (X2).
+            for key, ref in refs.items():
                 env_list.append(
                     EnvVar(
                         name=key,
                         value_source=EnvVarSource(
                             secret_key_ref=SecretKeySelector(
-                                secret=secret_ref.split(":")[0],
-                                version=secret_ref.split(":")[-1],
+                                secret=ref.name,
+                                version=ref.version,
                             )
                         ),
                     )
@@ -375,7 +513,7 @@ class CloudRunProvider(DeployProvider):
 
             # Build container spec
             container = Container(
-                image=image,
+                image=str(image),
                 ports=[ContainerPort(container_port=profile.port)],
                 env=env_list,
                 resources=ResourceRequirements(

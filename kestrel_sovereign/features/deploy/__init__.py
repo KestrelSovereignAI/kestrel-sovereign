@@ -17,6 +17,9 @@ from .contract import (
     VersionedSecretRef,
     declared_capabilities,
     require_capabilities,
+    require_image_digest,
+    require_release_tag,
+    require_secret_refs,
 )
 from .core import DeployManagerCore
 from .feature import DeployFeature
@@ -31,6 +34,8 @@ from .models import (
     ReadinessCheck,
     ReadinessStatus,
 )
+from .registry import ImageRegistry, RegistryCredentials, RegistryError
+from .secrets import SecretStore, parse_secret_reference
 
 __all__ = [
     "SERVICE_OPERATIONS",
@@ -45,6 +50,14 @@ __all__ = [
     "VersionedSecretRef",
     "declared_capabilities",
     "require_capabilities",
+    "require_image_digest",
+    "require_release_tag",
+    "require_secret_refs",
+    "ImageRegistry",
+    "RegistryCredentials",
+    "RegistryError",
+    "SecretStore",
+    "parse_secret_reference",
     "ControlPlaneStatus",
     "DeployStatus",
     "DeployProviderType",

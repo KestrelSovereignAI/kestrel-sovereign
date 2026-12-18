@@ -28,18 +28,121 @@ the CLI is a thin wrapper over `DeployManager` and the build/secrets ports.
 
 | Command | Purpose |
 |---|---|
-| `uv run kestrel deploy build` | Build + push single-agent and multi_agent images to GCR |
-| `uv run kestrel deploy build --target kestrel-multi_agent` | Build + push the multi_agent image only |
-| `uv run kestrel deploy dev` | Deploy `[profiles.dev]` (multi-agent host) to `kestrel-dev` |
-| `uv run kestrel deploy prod` | Deploy `[profiles.prod]` to `kestrel-prod` |
-| `uv run kestrel deploy multi-agent-dev` | Deploy the standalone multi_agent profile |
-| `uv run kestrel deploy secrets sync` | One-time / on-rotate: push `.env` values into GCP Secret Manager |
+| `uv run kestrel deploy build --tag <tag>` | Build + push single-agent and multi_agent images to GCR, and print the digest each pushed |
+| `uv run kestrel deploy build --tag <tag> --target kestrel-multi_agent` | Build + push the multi_agent image only |
+| `uv run kestrel deploy build --tag <tag> --profile <profile>` | Build + push the one image a profile deploys, to that profile's registry (the Azure path) |
+| `uv run kestrel deploy dev --tag <tag>` | Deploy `[profiles.dev]` (multi-agent host) to `kestrel-dev` |
+| `uv run kestrel deploy prod --tag <tag>` | Deploy `[profiles.prod]` to `kestrel-prod` |
+| `uv run kestrel deploy multi-agent-dev --tag <tag>` | Deploy the standalone multi_agent profile |
+| `uv run kestrel deploy secrets sync` | One-time / on-rotate: push `.env` values into GCP Secret Manager, and print the version each one pinned |
 | `uv run kestrel deploy status` | List active deployments |
 | `uv run kestrel deploy logs <profile>` | Tail Cloud Run logs |
 | `uv run kestrel deploy teardown <profile>` | Delete a deployed service |
 | `uv run kestrel deploy health <profile>` | Probe the service's `/health` endpoint |
 
 Run `uv run kestrel deploy --help` for the full flag set.
+
+## Release contract: tags, digests and pinned secrets
+
+A release names exact objects (#4412 L2). This holds for every backend.
+
+**Tags.** `--tag` is required for both `build` and a profile deploy, and
+it must be concrete (`v1.2.3`, `dev-abc1234`). `latest`, `current` and an
+empty tag are refused, because each names whatever was pushed last. A
+build pushes one tag only; there is no `:latest` co-tag.
+
+**Digests.** After the push, the build asks the registry for the digest it
+holds for that tag, over the registry's HTTP API. The digest is never
+computed locally or parsed from build output. A multi-platform build must
+read back an image index. A deploy repeats that read and sends the backend
+`<repository>@sha256:...`, so the revision runs exactly the bytes the tag
+named at deploy time. The deploy result reports it as `image`.
+
+**No credential in a build.** A build gets no BuildKit `--secret`, no
+`--ssh` and no credential `--build-arg`. A Dockerfile that needs a private
+input reads it from the `kestrel-prebuild` named build context. A
+`[[build.pre_build]]` hook in `deploy_config.toml` stages that context
+before the build:
+
+```toml
+[[build.pre_build]]
+name = "github-app-wheel"            # lowercase letters, digits, hyphens
+images = ["kestrel-multi_agent"]     # the images it stages for
+command = ["uv", "tool", "run", "--from", "pip", "pip", "wheel", "--no-deps",
+           "--wheel-dir", "wheels",
+           "git+https://github.com/KestrelSovereignAI/kestrel-feature-github-app.git"]
+outputs = ["wheels"]                 # relative paths the command creates
+```
+
+Each hook runs without a shell, in a fresh empty directory, on the machine
+running the build. It uses that machine's own credentials; here, the git
+credential that can read the private repository. Only the declared
+`outputs` are copied into the context, and a symlink or special file in
+them is refused. The build refuses two mismatches by name: a Dockerfile
+that reads `kestrel-prebuild` with no hook staging for its image, and a
+hook for an image whose Dockerfile never reads it. `Dockerfile.multi_agent`
+installs the `kestrel-feature-github-app` wheel this way. The
+`--no-multi-arch` path runs `docker build` with `DOCKER_BUILDKIT=1`,
+because named contexts need BuildKit.
+
+**Secrets.** A `[profiles.<name>.secrets]` entry names a secret in the
+backend's own store. It never holds a value. It takes two forms:
+
+- `ENV = "<name>"` pins the version that is current when the release is made.
+- `ENV = "<name>:<version>"` pins that exact version.
+
+The deploy resolves every entry to one version and refuses any version that
+is disabled or missing. It sends only those pinned references to the
+backend, and reports them as `secret_refs` (`ENV: name:version`).
+`${VAR}` substitution and `:latest`/`:current` are refused by name; the
+refusal never repeats the entry. A running revision keeps the version it
+was deployed with, so after a rotation, redeploy to pick up the new
+version.
+
+A Cloud Run profile's optional `registry` must be a Google registry:
+`gcr.io`, `<region>.gcr.io`, or `<location>-docker.pkg.dev/<project>/<repo>`.
+The read-back presents a project-wide access token, so any other host is
+refused before one is minted.
+
+**What the deploying identity needs.** On Cloud Run it needs read access to
+the image repository, so it can read the manifest digest, and
+`secretmanager.versions.get` on every referenced secret. That permission
+reads version metadata only, never a payload. The runtime service account
+still needs Secret Accessor on the same secrets.
+
+### Azure Container Apps profiles
+
+An Azure profile names three resources that are provisioned outside
+Kestrel. Deploy never creates them, and refuses by name when one is unset
+or missing:
+
+| Field | What it names |
+|---|---|
+| `region` | The Azure region. There is no default region. |
+| `registry` | The Azure Container Registry login server (`<name>.azurecr.io`, public cloud). Images push and pull here. Any other host is refused, because the push and the read-back present an Entra ID token to it. |
+| `managed_identity` | The resource id of the user-assigned managed identity the app runs as. It pulls from the registry and reads the vault. |
+| `key_vault_url` | The Key Vault (`https://<vault>.vault.azure.net`) holding the profile's `[secrets]`. It is required when the profile names any. |
+
+Deploy still creates the Container Apps environment `kestrel-env` when it is
+missing. Removing that, so the environment becomes a checked precondition too,
+is #4412 L3.
+
+Build into the registry with `kestrel deploy build --tag <tag> --profile
+<azure-profile>`. The push authenticates with the Entra ID token of the
+signed-in Azure credential (`az login`, workload or managed identity),
+exchanged for an ACR token. That token reaches `docker login` on stdin. No
+registry password or admin key is read from the environment.
+
+Secrets reach the app as Key Vault references, never as values. Each
+`[secrets]` entry becomes an app secret whose `keyVaultUrl` is the pinned
+version's URI, read by `managed_identity`. A bare name pins the newest
+enabled version. Resolving it lists version metadata only, and needs
+permission to read secret metadata in the vault (for example, Key Vault
+Reader). The managed identity needs AcrPull on the registry and Key Vault
+Secrets User on the vault. Kestrel does not yet check that the identity can
+read each reference before deploying. A missing grant surfaces when the
+revision starts. `kestrel deploy secrets sync` refuses an Azure profile:
+set vault values with Azure's own tools (`az keyvault secret set`).
 
 The durable single-agent production profile explicitly selects
 `KESTREL_A2A_PEER_POLICY=isolated`: its signed native discovery card is published,
@@ -127,7 +230,7 @@ Required:
 
 - `GCP_PROJECT_ID` — e.g. `kestel-469222` (also reads `[manager].gcp_project_id` in `deploy_config.toml`)
 - `KESTREL_ALLOWED_EMAILS` — comma-separated list of authorized Google accounts; expanded into `[profiles.*.env_vars]` via `${KESTREL_ALLOWED_EMAILS}` placeholders.
-- `GITHUB_TOKEN` (build only) — env-first, falls back to `gh auth token`. Needed for Dockerfiles that install private deps.
+- A git credential that can read `kestrel-feature-github-app` (build only, for the `github-app-wheel` pre-build hook): for example `gh auth setup-git`, or the `insteadOf` rewrite `deploy.yml` configures. It stays on the build machine and never enters the image.
 
 Production also requires `KESTREL_PROD_EXPECTED_DID`. It is the exact active
 signing DID provisioned during the custody ceremony below; the deploy manager
@@ -691,11 +794,13 @@ doctrine drift and needs its own preview and ratification.
 # 1. Load env
 set -a && source .env && set +a
 
-# 2. Build + push images (takes ~5 min, multi-arch via docker buildx)
-uv run kestrel deploy build
+# 2. Build + push images (takes ~5 min, multi-arch via docker buildx).
+#    Prints the digest the registry reports for each image.
+TAG="dev-$(git rev-parse --short HEAD)"
+uv run kestrel deploy build --tag "$TAG"
 
-# 3. Deploy to dev
-uv run kestrel deploy dev
+# 3. Deploy that tag's digest to dev
+uv run kestrel deploy dev --tag "$TAG"
 ```
 
 Dev service URL (stable): `https://kestrel-dev-7jpbsywhdq-uc.a.run.app`
@@ -749,7 +854,7 @@ The normal `kestrel deploy secrets sync` command manages env-var secrets.
 
 | Workflow | Trigger | Purpose |
 |---|---|---|
-| [`deploy.yml`](../../.github/workflows/deploy.yml) | `v*` tag push (via `Publish to PyPI`) or manual | Calls `uv run kestrel deploy build` then `kestrel deploy dev` / `prod` |
+| [`deploy.yml`](../../.github/workflows/deploy.yml) | `v*` tag push (via `Publish to PyPI`) or manual | Calls `uv run kestrel deploy build --tag <tag>` then `kestrel deploy dev` / `prod --tag <tag>` |
 | [`ci.yml`](../../.github/workflows/ci.yml) | Every PR/push | Unit + integration tests |
 | [`clean-install.yml`](../../.github/workflows/clean-install.yml) | Scheduled | Verify `pip install` works from clean venv |
 | [`weekly-analysis.yml`](../../.github/workflows/weekly-analysis.yml) | Weekly cron | Codebase analysis reports |
@@ -763,7 +868,10 @@ ready for rollout, remove the variable before publishing the next release.
 
 Stored in GCP Secret Manager. `kestrel deploy secrets sync` reads `.env` and
 creates / updates secret versions per the `[profiles.*.secrets]` map in
-`deploy_config.toml`. The deploy command mounts them as env vars on Cloud Run.
+`deploy_config.toml`, and reports the version number each one added
+(`-> name:version`, `ref` in `--json`). The deploy command mounts them as env
+vars on Cloud Run, each pinned to one version number (see
+[Release contract](#release-contract-tags-digests-and-pinned-secrets)).
 Names in `[secret_sync].operator_managed` are provisioned separately and
 excluded from both all-profile and single-profile sync.
 
@@ -786,10 +894,12 @@ excluded from both all-profile and single-profile sync.
 | `github-app-private-key` | Kestrel GitHub App PEM |
 | `github-app-webhook-secret` | Webhook HMAC secret |
 
-Rotate by adding a new secret value to `.env` and re-running:
+Rotate by adding a new secret value to `.env` and re-running the sync, then
+redeploy: a running revision keeps the version it was deployed with.
 
 ```bash
 uv run kestrel deploy secrets sync
+uv run kestrel deploy dev --tag "$TAG"
 ```
 
 Or directly via `gcloud`:
@@ -810,8 +920,9 @@ build time.
 
 ```bash
 set -a && source .env && set +a
-uv run kestrel deploy build
-uv run kestrel deploy dev
+TAG="dev-$(git rev-parse --short HEAD)"
+uv run kestrel deploy build --tag "$TAG"
+uv run kestrel deploy dev --tag "$TAG"
 ```
 
 The agent uses `min-instances=1` to stay warm (LLM calls exceed GitHub's 10s webhook timeout, so responses are async — instance must persist after returning 200).

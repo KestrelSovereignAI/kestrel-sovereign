@@ -432,28 +432,35 @@ class TestDeployFeature:
             assert "Unknown action" in result.error
             assert "available_actions" in result.data
 
-    def test_build_image_reference(self, sample_config):
-        """Test image reference building.
+    def test_image_name_for(self, sample_config):
+        """A profile names its image; the registry, not the manager, names the repository.
 
-        ``_build_image_reference`` was removed from DeployFeature in
-        sub-PR 1.1 of the bash-to-Python port (#1050). Both the agent
-        tool and the ``kestrel deploy`` CLI now call
-        :meth:`DeployManagerCore.build_image_reference` directly. This
-        test exercises the manager method end-to-end.
+        ``build_image_reference`` (``gcr.io/<project>/<image>:<tag>``, with
+        a ``latest`` default) was removed in #4412 L2: a deploy now pins the
+        digest the backend registry reports, and no tag has a default.
         """
-        # Clear GCP_PROJECT_ID env var so the config value
-        # ("test-project") wins; otherwise the developer's real GCP
-        # project leaks into the assertion.
         with patch.dict(os.environ, {}, clear=True):
             manager = DeployManagerCore(config=sample_config)
 
-            # Default tag
-            ref = manager.build_image_reference("dev", "latest")
-            assert ref == "gcr.io/test-project/kestrel:latest"
+            assert manager.image_name_for("dev") == "kestrel"
+            assert not hasattr(manager, "build_image_reference")
+            with pytest.raises(DeployManagerError, match="Unknown profile"):
+                manager.image_name_for("missing")
 
-            # Custom tag
-            ref = manager.build_image_reference("dev", "v1.2.3")
-            assert ref == "gcr.io/test-project/kestrel:v1.2.3"
+    async def test_deploy_without_a_tag_is_refused_before_the_manager(self):
+        with patch("kestrel_sovereign.features.deploy.feature.DeployManager") as mock_mgr:
+            mock_instance = MagicMock()
+            mock_instance.profiles = {"dev": MagicMock()}
+            mock_instance.deploy_profile = AsyncMock()
+            mock_mgr.return_value = mock_instance
+            feature = DeployFeature(agent=MagicMock())
+            await feature.initialize()
+
+            result = await feature._deploy(profile_name="dev")
+
+            assert result["success"] is False
+            assert result["error"].startswith("Tag required")
+            feature.manager.deploy_profile.assert_not_called()
 
 
 class TestDeployAgentDocs:
@@ -473,11 +480,12 @@ class TestDeployAgentDocs:
     def _param(self, name):
         return next(p for p in self._schema["parameters"] if p.name == name)
 
-    def test_description_surfaces_cloudrun_tag_rule(self):
+    def test_description_surfaces_the_tag_rule(self):
         desc = self._schema["description"].lower()
         assert "latest" in desc
-        assert "cloud run" in desc
-        assert "reject" in desc
+        assert "every platform" in desc
+        assert "refused" in desc
+        assert "digest" in desc
         # Concrete-tag guidance must be present so the agent knows what to pass.
         assert "v0.15.1" in self._schema["description"]
 
@@ -493,11 +501,11 @@ class TestDeployAgentDocs:
         assert "profile" in desc
         assert "required" in desc
 
-    def test_tag_param_doc_carries_cloudrun_rule(self):
+    def test_tag_param_doc_carries_the_tag_rule(self):
         tag_desc = self._param("tag").description.lower()
         assert "concrete" in tag_desc
-        assert "reject" in tag_desc
-        assert "cloud run" in tag_desc
+        assert "required" in tag_desc
+        assert "refused on every platform" in tag_desc
 
     def test_profile_param_doc_lists_required_actions(self):
         profile_desc = self._param("profile").description.lower()
