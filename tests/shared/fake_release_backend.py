@@ -203,9 +203,13 @@ class FakeRevisionBackend(FakeReleaseBackend):
         *,
         revision_suffix: str,
         env_vars: Optional[Mapping[str, str]] = None,
+        secret_file_refs: Optional[Mapping[str, VersionedSecretRef]] = None,
     ) -> RevisionId:
         image = require_image_digest(image)
         require_declared_secret_refs(profile, secret_refs, self.secret_store_kind)
+        require_declared_secret_refs(
+            profile, secret_file_refs, self.secret_store_kind, field="secret_files"
+        )
         suffix = require_revision_suffix(revision_suffix)
         revision = RevisionId(self.service, f"{self.service}-{suffix}")
         if revision.name in self.revisions:

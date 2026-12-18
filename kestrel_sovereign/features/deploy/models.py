@@ -152,9 +152,17 @@ class DeploymentProfile:
     # Provider-specific fields
     gcp_project_id: Optional[str] = None
     azure_resource_group: Optional[str] = None
+    #: Absolute file path -> a secret in the profile's store, mounted
+    #: read-only as that one file. Cloud Run takes ``<name>:<version>``; an
+    #: Azure release pins ``<name>`` or ``<name>:<version>`` like ``secrets``
+    #: (#4412 L3b).
     secret_files: Dict[str, str] = field(default_factory=dict)
     # Absolute secret-file path to the existing Cloud Run volume explicitly adopted there.
     secret_file_adoptions: Dict[str, str] = field(default_factory=dict)
+    # The container's health probes (#4412 L3b): the ``[profiles.<name>.probes]``
+    # table, read by ``probes.declared_probes``. An undeclared kind keeps the
+    # platform's default probe. Nothing defaults.
+    probes: Dict[str, Any] = field(default_factory=dict)
     # Where this environment's release lock lives (#4412 L4): the
     # ``[profiles.<name>.deploy_lock]`` table, read by
     # ``lock_store.DeployLockLocation.from_profile``. Nothing defaults.
