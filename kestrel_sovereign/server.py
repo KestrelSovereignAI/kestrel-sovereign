@@ -82,7 +82,9 @@ from kestrel_sovereign.rate_limit import limiter
 from kestrel_sovereign.router_inclusion import atomic_router_inclusion
 from kestrel_sovereign.security.bootstrap_access import (
     forwarding_header_names,
+    is_bootstrap_authority_allowed,
     is_bootstrap_host_allowed,
+    is_bootstrap_origin_allowed,
 )
 from kestrel_sovereign.security.sovereign_key import mark_ephemeral_sovereign_key
 from kestrel_sovereign.stop.invocation import (
@@ -5460,6 +5462,23 @@ async def get_bootstrap_key(request: Request):
             "Auth key request from %s carries forwarding headers %s; refused",
             client_host,
             ", ".join(forwarding_headers),
+        )
+        raise HTTPException(status_code=403, detail="API key bootstrap only accessible from localhost")
+    # A site whose name resolves to loopback reaches this route from loopback
+    # with no forwarding headers. Its requests still carry its own name, so
+    # the request must also name this host.
+    if not is_bootstrap_authority_allowed(request.headers.getlist("host")):
+        logger.warning(
+            "Auth key request from %s names host %r; refused",
+            client_host,
+            request.headers.getlist("host"),
+        )
+        raise HTTPException(status_code=403, detail="API key bootstrap only accessible from localhost")
+    if not is_bootstrap_origin_allowed(request.headers.getlist("origin")):
+        logger.warning(
+            "Auth key request from %s carries origin %r; refused",
+            client_host,
+            request.headers.getlist("origin"),
         )
         raise HTTPException(status_code=403, detail="API key bootstrap only accessible from localhost")
 
