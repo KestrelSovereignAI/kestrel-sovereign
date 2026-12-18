@@ -2200,6 +2200,30 @@ class AsyncDatabase:
                 "once the underlying cause is fixed.", e, exc_info=True,
             )
 
+        # #4532: a saved item's identity (agent, type, content hash, schema,
+        # source type and reference) becomes unique. After every saved_items
+        # column migration above, so a quarantined row is copied with all of
+        # them, its vector already in ``embedding_vec``. Extra rows concurrent
+        # saves created move to ``saved_items_duplicates`` first, never
+        # deleted outright. ``save_item`` inserts with ``ON CONFLICT DO
+        # NOTHING`` against this index. Not in CORE_SCHEMA: on a database
+        # that already holds duplicates the index can only be built after
+        # they have moved. Non-fatal: until it exists, saves behave as they
+        # did before, and an aborted move (rows whose content differs under
+        # one content hash) is reported here on every boot until resolved.
+        try:
+            from .sqla.migrations import migrate_saved_items_identity_unique
+            await migrate_saved_items_identity_unique(self)
+        except Exception as e:
+            if is_execution_control_error(e):
+                raise
+            logger.error(
+                "saved_items identity migration (#4532) did not complete: %s. "
+                "Nothing was moved and saved items have no uniqueness "
+                "constraint yet; concurrent saves of the same item can each "
+                "add a row until the next boot retries.", e, exc_info=True,
+            )
+
         # #2339 — keyed blind-token index for exact recall over encrypted
         # conversation rows. Missing coverage remains on the full-scan fallback,
         # so migration failure degrades performance rather than correctness.

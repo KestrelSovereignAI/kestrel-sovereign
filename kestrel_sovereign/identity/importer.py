@@ -829,9 +829,34 @@ class IdentityImporter:
 
     async def _import_saved_items(self, agent_id: str, items: List[Dict[str, Any]]):
         """Import saved items."""
+        from kestrel_sovereign.storage.saved_item_identity import identity_where
+
         count = 0
+        skipped = 0
         for index, item in enumerate(items):
             new_id = namespace_imported_record(agent_id, item["id"])
+            if item.get("content_hash") is not None:
+                # A saved item's identity is unique (#4532). When the agent
+                # already holds this item under another id (its own copy, in
+                # a merge import, or an earlier item of this package), that
+                # row is kept and the packaged copy is skipped: the packaged
+                # copy carries no vector, so replacing the agent's row would
+                # drop the item out of semantic search and change its id.
+                where, params = identity_where({
+                    "agent_id": agent_id,
+                    "item_type": item["item_type"],
+                    "content_hash": item.get("content_hash"),
+                    "schema_id": item.get("schema_id"),
+                    "source_type": item.get("source_type"),
+                    "source_ref": item.get("source_ref"),
+                })
+                held = await self.db.fetchone(
+                    f"SELECT id FROM saved_items WHERE {where} AND id <> ?",
+                    (*params, new_id),
+                )
+                if held is not None:
+                    skipped += 1
+                    continue
             await self.db.execute(
                 """INSERT OR REPLACE INTO saved_items
                    (id, agent_id, item_type, name, summary, content, content_hash,
@@ -865,7 +890,10 @@ class IdentityImporter:
             count += 1
 
         self.stats["saved_items_imported"] = count
-        logger.info(f"Imported {count} saved items")
+        self.stats["saved_items_already_held"] = skipped
+        logger.info(
+            f"Imported {count} saved items; {skipped} already held under another id"
+        )
 
     async def _import_temporal_patterns(self, agent_id: str, patterns: List[Dict[str, Any]]):
         """Import temporal patterns."""

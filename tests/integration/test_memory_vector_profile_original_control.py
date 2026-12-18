@@ -119,12 +119,14 @@ async def test_actual_profile_callback_keeps_original_native_lease_control(
         failure = error
     assert profiles and all(profiles) and originals
     if door == "saved-write":
+        # The profile id is read before the item's transaction opens, and a
+        # save that fails leaves no row (#4532).
         assert (
             await saved.db.fetchval(
                 "SELECT COUNT(*) FROM saved_items WHERE name=?",
                 ("profile write fixture",),
             )
-            == 1
+            == 0
         )
     assert failure is not None and all(
         error in tuple(_explicit_control_chain(failure)) for error in originals
@@ -193,7 +195,16 @@ async def test_actual_saved_profile_registry_keeps_original_native_control(
     except BaseException as error:
         failure = error
     assert writes and originals and requests
-    assert await saved.db.fetchval("SELECT COUNT(*) FROM embedding_profiles") == 1
+    # The registry row was written inside the save's transaction, which the
+    # control failure then rolled back with the item itself (#4532).
+    assert await saved.db.fetchval("SELECT COUNT(*) FROM embedding_profiles") == 0
+    assert (
+        await saved.db.fetchval(
+            "SELECT COUNT(*) FROM saved_items WHERE name=?",
+            ("registry write fixture",),
+        )
+        == 0
+    )
     assert failure is not None and originals[0] in tuple(
         _explicit_control_chain(failure)
     ), f"native registry control became successful save {result!r}"

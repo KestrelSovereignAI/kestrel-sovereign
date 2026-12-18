@@ -17,10 +17,11 @@ import logging
 import struct
 import time
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from kestrel_sovereign._async_ownership import run_blocking_operation
 from kestrel_sovereign.execution_custody import (
@@ -344,6 +345,22 @@ def _compute_content_hash(content: str) -> str:
     return hashlib.sha256(content.encode('utf-8')).hexdigest()
 
 
+class DuplicateSavedItemError(ValueError):
+    """``save_item(deduplicate=False)`` met an item with the same identity.
+
+    The identity (agent, type, content hash, schema, source type and
+    reference) is unique in the database (#4532), so a second row cannot be
+    created; pass ``deduplicate=True`` to update the existing item instead.
+    """
+
+    def __init__(self, item_id: Optional[str]):
+        self.item_id = item_id
+        super().__init__(
+            "A saved item with the same content, type, schema and source "
+            f"already exists ({item_id or 'id unknown'})."
+        )
+
+
 class SavedItemsStore:
     """
     Store for saved items with embedding-based semantic search.
@@ -466,7 +483,10 @@ class SavedItemsStore:
             tags: Optional tags for filtering
             metadata: Additional metadata
             compute_embedding: Whether to generate embedding
-            deduplicate: Whether to check for existing content
+            deduplicate: Whether an existing item with the same identity is
+                updated instead. The identity is unique in the database
+                (#4532), so with ``False`` such a save raises
+                ``DuplicateSavedItemError`` rather than adding a second row.
             pin_to_ipfs: Whether to pin content to IPFS
             validate_schema: Whether to validate structured items against schema
 
@@ -475,6 +495,7 @@ class SavedItemsStore:
 
         Raises:
             ValueError: If schema validation fails (when validate_schema=True)
+            DuplicateSavedItemError: ``deduplicate=False`` and the item exists
         """
         content_hash = _compute_content_hash(content)
         now = datetime.now(timezone.utc)
@@ -533,52 +554,15 @@ class SavedItemsStore:
         if pin_to_ipfs:
             ipfs_cid = await self._pin_to_ipfs(content, content_hash)
 
-        # Insert into database. The vector goes to ``embedding_vec``
-        # only, through ``_write_embedding_vec`` below; the legacy
-        # ``embedding`` column is no longer written (#3411).
-        await self.db.execute(
-            """INSERT INTO saved_items
-               (id, agent_id, item_type, name, summary, content, content_hash,
-                ipfs_cid, source_type, source_ref, schema_id, tags, metadata,
-                created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                item_id,
-                self.agent_id,
-                item_type,
-                name,
-                summary,
-                content,
-                content_hash,
-                ipfs_cid,
-                source_type,
-                source_ref,
-                schema_id,
-                json.dumps(tags or []),
-                json.dumps(metadata or {}),
-                # Backend-aware timestamp binding (caught by codex
-                # review on the vector-lift validation script):
-                # - asyncpg requires a real ``datetime`` for
-                #   TIMESTAMP columns; binding a string raises
-                #   ``invalid input for query argument``.
-                # - sqlite3's stdlib adapter encodes a ``datetime``
-                #   as ``YYYY-MM-DD HH:MM:SS...`` (SPACE separator),
-                #   but existing ``saved_items`` rows in SQLite were
-                #   written with ``.isoformat()`` (``T`` separator).
-                #   ``list_items`` orders this TEXT column
-                #   lexicographically; mixing the two encodings
-                #   sorts rows incorrectly (space < T, so newer
-                #   rows would precede older same-day rows).
-                # Preserve the existing SQLite shape while giving
-                # Postgres what it actually needs.
-                *_now_for_backend(self.db, now),
-            )
-        )
+        # Everything that needs no transaction happens before it: the
+        # embedding and the IPFS pin above (network calls), the profile id,
+        # and the ``embedding_vec`` DDL.
+        profile_id: Optional[str] = None
+        embedding_service = None
         if embedding is not None:
             # #1477 — derive the active profile id so kNN can filter
             # out rows from a different semantic coordinate space.
             embedding_service = self._get_embedding_service()
-            profile_id: Optional[str] = None
             if embedding_service is not None and hasattr(
                 embedding_service, "current_profile_id"
             ):
@@ -594,21 +578,112 @@ class SavedItemsStore:
             await ensure_embedding_vec_column(
                 self.db, "saved_items", len(embedding),
             )
-            await self._write_embedding_vec(item_id, embedding, profile_id)
-            if profile_id is not None and embedding_service is not None:
-                from .sqla.embedding_profile import upsert_embedding_profile
-                try:
-                    await upsert_embedding_profile(
-                        self.db, embedding_service, profile_id,
+
+        # The row, its vector and the profile registry entry commit
+        # together (#4532): a failure part way through, a cancellation
+        # included, leaves no row behind. ``commit()`` is a no-op on
+        # AsyncDatabase, so it never made these one unit.
+        #
+        # The identity is unique in the database (``saved_item_identity``),
+        # so ``ON CONFLICT DO NOTHING`` is what stops a concurrent save of
+        # the same item from adding a second row: the check above only
+        # saves the work of embedding and pinning in the common case.
+        #
+        # The vector goes to ``embedding_vec`` only, through
+        # ``_write_embedding_vec`` below; the legacy ``embedding`` column
+        # is no longer written (#3411).
+        async def insert_once() -> int:
+            """INSERT the row, its vector and its profile entry as one unit."""
+            async with self.db.transaction():
+                inserted = await self.db.execute(
+                    """INSERT INTO saved_items
+                   (id, agent_id, item_type, name, summary, content, content_hash,
+                    ipfs_cid, source_type, source_ref, schema_id, tags, metadata,
+                    created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT DO NOTHING""",
+                    (
+                        item_id,
+                        self.agent_id,
+                        item_type,
+                        name,
+                        summary,
+                        content,
+                        content_hash,
+                        ipfs_cid,
+                        source_type,
+                        source_ref,
+                        schema_id,
+                        json.dumps(tags or []),
+                        json.dumps(metadata or {}),
+                        # Backend-aware timestamp binding (caught by codex
+                        # review on the vector-lift validation script):
+                        # - asyncpg requires a real ``datetime`` for
+                        #   TIMESTAMP columns; binding a string raises
+                        #   ``invalid input for query argument``.
+                        # - sqlite3's stdlib adapter encodes a ``datetime``
+                        #   as ``YYYY-MM-DD HH:MM:SS...`` (SPACE separator),
+                        #   but existing ``saved_items`` rows in SQLite were
+                        #   written with ``.isoformat()`` (``T`` separator).
+                        #   ``list_items`` orders this TEXT column
+                        #   lexicographically; mixing the two encodings
+                        #   sorts rows incorrectly (space < T, so newer
+                        #   rows would precede older same-day rows).
+                        # Preserve the existing SQLite shape while giving
+                        # Postgres what it actually needs.
+                        *_now_for_backend(self.db, now),
                     )
-                except Exception as exc:  # pragma: no cover - defensive
-                    if is_execution_control_error(exc):
-                        raise
-                    logger.debug(
-                        "embedding_profiles registry upsert failed for "
-                        "saved_item %s: %s", item_id, exc,
-                    )
-        await self.db.commit()
+                )
+                if inserted and embedding is not None:
+                    await self._write_embedding_vec(item_id, embedding, profile_id)
+                    if profile_id is not None and embedding_service is not None:
+                        from .sqla.embedding_profile import upsert_embedding_profile
+                        try:
+                            # Runs in a savepoint of its own, so a failure
+                            # here cannot poison this transaction.
+                            await upsert_embedding_profile(
+                                self.db, embedding_service, profile_id,
+                            )
+                        except Exception as exc:  # pragma: no cover - defensive
+                            if is_execution_control_error(exc):
+                                raise
+                            logger.debug(
+                                "embedding_profiles registry upsert failed for "
+                                "saved_item %s: %s", item_id, exc,
+                            )
+            return inserted
+
+        # A conflict means another save of the same item committed between
+        # the check above and the INSERT. If that row is gone again by the
+        # time it is looked up (deleted in between), the INSERT is tried
+        # once more rather than reporting an item that no longer exists.
+        for _attempt in range(2):
+            if await insert_once():
+                break
+            existing = await self._find_duplicate(
+                content_hash=content_hash,
+                item_type=item_type,
+                schema_id=schema_id,
+                source_type=source_type,
+                source_ref=source_ref,
+            )
+            if existing is None:
+                continue
+            if not deduplicate:
+                raise DuplicateSavedItemError(existing.id)
+            logger.info(f"Found existing item with same content: {existing.id}")
+            updated = await self.update_item(
+                item_id=existing.id,
+                name=name,
+                summary=summary,
+                tags=tags,
+                metadata=metadata
+            )
+            if updated is not None:
+                return updated
+        else:
+            raise DuplicateSavedItemError(None)
+
         if embedding is not None:
             # Report the vector readers will see, not the one computed
             # here: after a failed ``embedding_vec`` write the item is not
@@ -766,6 +841,82 @@ class SavedItemsStore:
 
         return await self.get_by_id(item_id)
 
+    async def restore_duplicate(self, duplicate_id: str) -> SavedItem:
+        """Make a quarantined duplicate the live item again (#4532, rv-4532b).
+
+        The identity migration moves the extra rows of an item to
+        ``saved_items_duplicates`` and keeps the oldest live. A plain
+        re-insert of a quarantined row would hit the identity index while
+        that live row exists, so this is a swap in one transaction: the live
+        row of the same identity (if any) moves to quarantine, naming the
+        restored row as the one kept, then the quarantined row is copied back
+        verbatim and leaves quarantine. With no live row holding the
+        identity, it is the plain re-insert. Either way no integrity error
+        reaches the caller, and nothing is deleted.
+
+        Raises ``LookupError`` when this agent has no quarantined row with
+        that id.
+        """
+        from .saved_item_identity import IDENTITY_COLUMNS, identity_where
+        from .saved_item_quarantine import (
+            QUARANTINE_TABLE,
+            copy_into_quarantine,
+            ensure_quarantine_tables,
+            now_text,
+        )
+
+        missing = LookupError(f"no quarantined saved item {duplicate_id}")
+        if not await self.db.table_exists(QUARANTINE_TABLE):
+            raise missing
+        if await self.db.fetchone(
+            f"SELECT 1 FROM {QUARANTINE_TABLE} WHERE id = ? AND agent_id = ?",
+            (duplicate_id, self.agent_id),
+        ) is None:
+            raise missing
+        async with self.db.transaction():
+            copied_columns = await ensure_quarantine_tables(self.db)
+            identity = await self.db.fetchone(
+                f"SELECT {', '.join(IDENTITY_COLUMNS)} FROM {QUARANTINE_TABLE} "
+                "WHERE id = ? AND agent_id = ?",
+                (duplicate_id, self.agent_id),
+            )
+            if identity is None:  # restored by someone else meanwhile
+                raise missing
+            where, params = identity_where(dict(zip(IDENTITY_COLUMNS, identity)))
+            live = await self.db.fetchall(
+                f"SELECT id FROM saved_items WHERE {where}", params,
+            )
+            moved_at = now_text()
+            for (live_id,) in live or []:
+                await copy_into_quarantine(
+                    self.db, copied_columns, live_id,
+                    kept_id=duplicate_id,
+                    moved_by="restore_duplicate",
+                    moved_at=moved_at,
+                )
+                await self.db.execute(
+                    "DELETE FROM saved_items WHERE id = ?", (live_id,),
+                )
+            names = ", ".join(copied_columns)
+            restored = await self.db.execute(
+                f"INSERT INTO saved_items ({names}) "
+                f"SELECT {names} FROM {QUARANTINE_TABLE} "
+                "WHERE id = ? AND agent_id = ?",
+                (duplicate_id, self.agent_id),
+            )
+            if restored != 1:
+                raise RuntimeError(
+                    f"restoring saved item {duplicate_id} copied {restored} rows"
+                )
+            await self.db.execute(
+                f"DELETE FROM {QUARANTINE_TABLE} WHERE id = ? AND agent_id = ?",
+                (duplicate_id, self.agent_id),
+            )
+        item = await self.get_by_id(duplicate_id)
+        if item is None:  # pragma: no cover - the transaction committed it
+            raise LookupError(f"restored saved item {duplicate_id} is not readable")
+        return item
+
     async def _item_columns(self) -> str:
         """SELECT list for ``SavedItem.from_row`` on this database."""
         column = await stored_embedding_column(self.db, "saved_items")
@@ -856,6 +1007,22 @@ class SavedItemsStore:
             )
         return [SavedItem.from_row(row) for row in rows]
 
+    @asynccontextmanager
+    async def _tolerated_failure_scope(self) -> AsyncIterator[None]:
+        """Scope for a statement whose failure ``_write_embedding_vec`` swallows.
+
+        A failed statement aborts a PostgreSQL transaction, so inside
+        ``save_item``'s transaction (#4532) each such statement runs in a
+        savepoint of its own (a nested ``transaction()`` is one there) and a
+        failure rolls back only that statement. SQLite keeps its transaction
+        after a failed statement, so it needs none.
+        """
+        if getattr(self.db, "backend_type", None) == "postgres":
+            async with self.db.transaction():
+                yield
+        else:
+            yield
+
     async def _write_embedding_vec(
         self,
         item_id: str,
@@ -893,17 +1060,19 @@ class SavedItemsStore:
         try:
             if backend_type == "postgres":
                 vec_text = "[" + ",".join(repr(float(v)) for v in embedding) + "]"
-                await self.db.execute(
-                    "UPDATE saved_items SET embedding_vec = ?::vector, "
-                    "embedding_profile_id = ? WHERE id = ?",
-                    (vec_text, profile_id, item_id),
-                )
+                async with self._tolerated_failure_scope():
+                    await self.db.execute(
+                        "UPDATE saved_items SET embedding_vec = ?::vector, "
+                        "embedding_profile_id = ? WHERE id = ?",
+                        (vec_text, profile_id, item_id),
+                    )
             else:
-                await self.db.execute(
-                    "UPDATE saved_items SET embedding_vec = ?, "
-                    "embedding_profile_id = ? WHERE id = ?",
-                    (_serialize_embedding(embedding), profile_id, item_id),
-                )
+                async with self._tolerated_failure_scope():
+                    await self.db.execute(
+                        "UPDATE saved_items SET embedding_vec = ?, "
+                        "embedding_profile_id = ? WHERE id = ?",
+                        (_serialize_embedding(embedding), profile_id, item_id),
+                    )
             return
         except Exception as e:
             if is_execution_control_error(e):
@@ -925,16 +1094,18 @@ class SavedItemsStore:
                 vec_text = "[" + ",".join(
                     repr(float(v)) for v in embedding
                 ) + "]"
-                await self.db.execute(
-                    "UPDATE saved_items SET embedding_vec = ?::vector "
-                    "WHERE id = ?",
-                    (vec_text, item_id),
-                )
+                async with self._tolerated_failure_scope():
+                    await self.db.execute(
+                        "UPDATE saved_items SET embedding_vec = ?::vector "
+                        "WHERE id = ?",
+                        (vec_text, item_id),
+                    )
             else:
-                await self.db.execute(
-                    "UPDATE saved_items SET embedding_vec = ? WHERE id = ?",
-                    (_serialize_embedding(embedding), item_id),
-                )
+                async with self._tolerated_failure_scope():
+                    await self.db.execute(
+                        "UPDATE saved_items SET embedding_vec = ? WHERE id = ?",
+                        (_serialize_embedding(embedding), item_id),
+                    )
         except Exception as e2:
             if is_execution_control_error(e2):
                 raise
@@ -948,11 +1119,12 @@ class SavedItemsStore:
         # row when only the Phase-2 column is missing.
         if profile_id is not None:
             try:
-                await self.db.execute(
-                    "UPDATE saved_items SET embedding_profile_id = ? "
-                    "WHERE id = ?",
-                    (profile_id, item_id),
-                )
+                async with self._tolerated_failure_scope():
+                    await self.db.execute(
+                        "UPDATE saved_items SET embedding_profile_id = ? "
+                        "WHERE id = ?",
+                        (profile_id, item_id),
+                    )
             except Exception as e3:
                 if is_execution_control_error(e3):
                     raise
