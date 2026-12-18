@@ -27,6 +27,10 @@ from kestrel_sovereign._async_process import (
 
 DEFAULT_CAPTURE_LIMIT_BYTES = 1_048_576
 _READ_CHUNK_BYTES = 65_536
+_EXIT_POLL_SECONDS = 0.02
+# How long the pipes get to reach EOF after the command itself exited, before
+# whatever still holds them is swept with the rest of the process group.
+_PIPE_GRACE_SECONDS = 0.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +110,31 @@ async def _collect_process(
         await asyncio.gather(*owned, return_exceptions=True)
 
 
+async def _await_exit(
+    proc: asyncio.subprocess.Process,
+    completion: asyncio.Task[tuple[int, bytes, bool, bytes, bool]],
+    timeout: float,
+) -> bool:
+    """Wait for the command itself to exit; False if ``timeout`` passes first.
+
+    Pipe EOF is not that signal. A background child that inherited the pipes
+    keeps them open after the command has exited, and waiting for EOF turned
+    ``sh -c 'daemon & exit 0'`` into a timeout (#4529). ``returncode`` is set
+    when the process exits, independent of its pipes.
+    """
+
+    deadline = time.monotonic() + max(timeout, 0.0)
+    while not completion.done() and proc.returncode is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        await asyncio.wait(
+            {completion},
+            timeout=min(_EXIT_POLL_SECONDS, remaining),
+        )
+    return True
+
+
 async def run_bounded_subprocess(
     cmd: Sequence[str],
     *,
@@ -182,7 +211,12 @@ async def run_bounded_subprocess(
     )
     remaining = max(deadline - time.monotonic(), 0.0)
     try:
-        done, _pending = await asyncio.wait({completion}, timeout=remaining)
+        exited = await _await_exit(proc, completion, remaining)
+        if exited and not completion.done():
+            # The command exited but something still holds its pipes. Give
+            # output already in flight a moment to land; the cleanup below
+            # then sweeps the holder with the rest of the group.
+            await asyncio.wait({completion}, timeout=_PIPE_GRACE_SECONDS)
     except asyncio.CancelledError as cancellation:
         cleanup = asyncio.create_task(
             _terminate_and_await(
@@ -199,9 +233,10 @@ async def run_bounded_subprocess(
 
     # Both branches settle through the same tree cleanup: on timeout it kills
     # the still-running command, and on normal completion it sweeps any
-    # detached descendant that survived the root exit (a child that closed or
-    # redirected the inherited pipes would otherwise outlive this call).
-    timed_out = not done
+    # detached descendant that survived the root exit (a child that kept,
+    # closed or redirected the inherited pipes would otherwise outlive this
+    # call). Only the command's own exit decides ``timed_out``.
+    timed_out = not exited
     phase = "timed-out" if timed_out else "completed"
     cleanup = asyncio.create_task(
         _terminate_and_await(
