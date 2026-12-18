@@ -60,7 +60,8 @@ class SponsorBudget:
             ALTER TABLE kestrel_sponsor_budgets ADD COLUMN IF NOT EXISTS
                 provider_limit BIGINT CHECK (provider_limit BETWEEN 0 AND fixed_hold_micros);
             ALTER TABLE kestrel_sponsor_expenses ADD COLUMN IF NOT EXISTS
-                dispatched BIGINT NOT NULL DEFAULT 0 CHECK (dispatched BETWEEN 0 AND ceiling);
+                dispatched BIGINT NOT NULL DEFAULT 0 CHECK (dispatched BETWEEN 0 AND ceiling),
+                ADD COLUMN IF NOT EXISTS dispatch_until TIMESTAMPTZ;
         """)
 
     @staticmethod
@@ -81,10 +82,11 @@ class SponsorBudget:
         # Old embedding hosts ran install once. Upgrade those ledgers before
         # even a read-only replica tries to resume their original window.
         if not await conn.fetchval("""
-            SELECT count(*)=2 FROM pg_attribute
+            SELECT count(*)=3 FROM pg_attribute
              WHERE (attrelid,attname) IN (
                  (to_regclass('kestrel_sponsor_budgets'), 'provider_limit'),
-                 (to_regclass('kestrel_sponsor_expenses'), 'dispatched')
+                 (to_regclass('kestrel_sponsor_expenses'), 'dispatched'),
+                 (to_regclass('kestrel_sponsor_expenses'), 'dispatch_until')
              ) AND NOT attisdropped
         """):
             await self.install(conn)
@@ -121,14 +123,19 @@ class SponsorBudget:
         return view
 
     async def provider_limit(self, conn: asyncpg.Connection) -> int | None:
+        # Previous ledgers support settlement and audit without a DDL
+        # privilege. Only activation can create a paid dispatch allowance.
         return await conn.fetchval(
-            "SELECT provider_limit FROM kestrel_sponsor_budgets WHERE campaign=$1",
+            """SELECT (to_jsonb(b)->>'provider_limit')::bigint
+                 FROM kestrel_sponsor_budgets b WHERE campaign=$1""",
             self.campaign,
         )
 
     async def snapshot(self, conn: asyncpg.Connection) -> BudgetSnapshot:
         row = await conn.fetchrow(
-            "SELECT * FROM kestrel_sponsor_budgets WHERE campaign=$1", self.campaign
+            """SELECT sponsor,starts_at,ends_at,limit_micros,fixed_hold_micros,committed,held,paused
+                 FROM kestrel_sponsor_budgets WHERE campaign=$1""",
+            self.campaign,
         )
         if row is None:
             raise BudgetConflict("No spending window has been authorized")
@@ -261,7 +268,7 @@ class SponsorBudget:
         now = await conn.fetchval("SELECT clock_timestamp()")
         if view.window != window or not view.permits(now, 0) or now >= expires_at:
             return False
-        return bool(
+        claimed = bool(
             await conn.fetchval(
                 """
             UPDATE kestrel_sponsor_expenses SET claimed_at=clock_timestamp()
@@ -276,6 +283,21 @@ class SponsorBudget:
                 required,
             )
         )
+
+        if (
+            claimed
+            and item is Expense.MODEL
+            and await self.provider_limit(conn) is not None
+        ):
+            await conn.execute(
+                """UPDATE kestrel_sponsor_expenses SET dispatch_until=$4
+                     WHERE campaign=$1 AND operation=$2 AND component=$3""",
+                self.campaign,
+                operation,
+                item.value,
+                min(expires_at, window.ends_at),
+            )
+        return claimed
 
     async def authorize_dispatch(
         self,
@@ -293,6 +315,40 @@ class SponsorBudget:
         This partitions a hold, so it does not count against the campaign twice.
         Resolve the active binding and commit in this transaction before sending.
         """
+        if not await self.can_dispatch(
+            conn,
+            window,
+            operation,
+            binding,
+            required,
+            expires_at=expires_at,
+        ):
+            return False
+        return bool(
+            await conn.fetchval(
+                """UPDATE kestrel_sponsor_expenses SET dispatched=dispatched+$4
+                 WHERE campaign=$1 AND operation=$2 AND component=$3
+                   AND clock_timestamp() < LEAST(dispatch_until, $5::timestamptz)
+                RETURNING TRUE""",
+                self.campaign,
+                operation,
+                Expense.MODEL.value,
+                required,
+                expires_at,
+            )
+        )
+
+    async def can_dispatch(
+        self,
+        conn: asyncpg.Connection,
+        window: SpendingWindow,
+        operation: bytes,
+        binding: bytes,
+        required: int,
+        *,
+        expires_at: datetime,
+    ) -> bool:
+        """Check under the campaign lock. Only authorize_dispatch consumes the allowance."""
         amount = validate_micros(required)
         # The aggregate below needs a fresh snapshot *after* the campaign
         # lock. A repeatable snapshot can miss another participant's debit.
@@ -300,7 +356,7 @@ class SponsorBudget:
             raise BudgetConflict("Sponsor dispatch requires READ COMMITTED")
         await self.lock(conn)
         view = await self.snapshot(conn)
-        if view.window != window or view.paused:
+        if view.window != window or view.paused or not await self.provider_limit(conn):
             return False
         # The campaign lock serializes this sum with claims, settlement and pause.
         # A confirmed actual can release the difference. Unknown calls retain
@@ -320,12 +376,13 @@ class SponsorBudget:
         return bool(
             await conn.fetchval(
                 """
-            UPDATE kestrel_sponsor_expenses SET dispatched=dispatched+$5
+            SELECT TRUE FROM kestrel_sponsor_expenses
              WHERE campaign=$1 AND operation=$2 AND binding=$3 AND component=$4
                AND claimed_at IS NOT NULL AND actual IS NULL
                AND dispatched <= ceiling-$5
                AND clock_timestamp() >= $6 AND clock_timestamp() < $7
-            RETURNING TRUE
+               AND clock_timestamp() < dispatch_until
+             FOR UPDATE
             """,
                 self.campaign,
                 operation,
@@ -370,7 +427,8 @@ class SponsorBudget:
         await self.lock(conn)
         row = await conn.fetchrow(
             """
-            SELECT * FROM kestrel_sponsor_expenses
+            SELECT ceiling,actual,claimed_at,(to_jsonb(e)->>'dispatched')::bigint AS dispatched
+              FROM kestrel_sponsor_expenses e
              WHERE campaign=$1 AND operation=$2 AND component=$3 FOR UPDATE
         """,
             self.campaign,
@@ -453,8 +511,9 @@ class SponsorBudget:
         view = await self.snapshot(conn)
         rows = await conn.fetch(
             """
-            SELECT operation,component,ceiling,actual,claimed_at,dispatched
-            FROM kestrel_sponsor_expenses WHERE campaign=$1
+            SELECT operation,component,ceiling,actual,claimed_at,
+                   (to_jsonb(e)->>'dispatched')::bigint AS dispatched
+              FROM kestrel_sponsor_expenses e WHERE campaign=$1
         """,
             self.campaign,
         )

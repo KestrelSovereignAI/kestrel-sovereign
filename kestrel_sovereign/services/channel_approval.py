@@ -104,6 +104,13 @@ class ApprovalPrompt:
         binding = turn.route.session.bytes
         async with self.work.dispatch_transaction():
             await self._check()
+            if box.sponsor_policy is not None:
+                grant = box.sponsor_policy.allowance([self.request.feature_name, self.request.tool_name])
+                if grant is None or not await box.budget.can_dispatch(
+                    conn, box.window, self.work.operation, binding, grant.micros,
+                    expires_at=turn.route.expires_at,
+                ):
+                    raise TurnRefused("Approval action not funded")
             if item is not Expense.DELIVERY or not await box.budget.reserve(
                 conn, box.window, self.operation, binding, quote
             ):

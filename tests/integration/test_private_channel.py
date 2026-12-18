@@ -483,14 +483,15 @@ async def test_locked_session_page_cannot_starve_another_owner(channel):
             await conn.execute("SELECT pg_advisory_unlock_all()")
 
 @pytest.mark.parametrize("ledger", [100], indirect=True)
-async def test_private_claim_supplies_only_its_own_authority(channel):
+async def test_private_claim_supplies_only_its_own_authority(channel, tmp_path):
     from kestrel_sdk.spending import InferenceTariff
     from kestrel_sovereign.services.sponsor_dispatch import (
-        DispatchDenied, SponsorPolicy, current_dispatch,
+        DispatchDenied, SponsorPolicy, ToolAllowance, current_dispatch,
     )
 
     policy = SponsorPolicy(model="provider/model", credential=os.urandom(32).hex(),
-                           provider_context_tokens=2, tariff=InferenceTariff(2,1,1,1,0))
+                           provider_context_tokens=2, tariff=InferenceTariff(2,1,1,1,0),
+                           tools=(ToolAllowance(feature="Other", tool="expensive", micros=101),))
     box = channel(policy)
     assert await submit(box, b"s", "one")
     async with box.next() as work:
@@ -511,9 +512,22 @@ async def test_private_claim_supplies_only_its_own_authority(channel):
             request = ApprovalRequest("test", "TaskFeature", "list_my_tasks", {}, datetime.now(UTC))
             assert not listener.offers(request)
             await listener.notify(request)
-            assert await ApprovalQueue().request_approval(
+            from kestrel_sovereign.features.security.permissions import PermissionStore
+            from kestrel_sovereign.services.channel_approval import ApprovalPrompt
+
+            store = PermissionStore(str(tmp_path / "approval.db"))
+            await store.initialize()
+            assert await ApprovalQueue(permission_store=store).request_approval(
                 request.feature_name, request.tool_name, {}, timeout=0.1
             ) == (False, "denied")
+            audit, = await store.get_audit_log()
+            assert audit["decision"] == "auto_denied" and audit["tool"] == request.tool_name
+            priced = ApprovalRequest("too-much", "Other", "expensive", {}, datetime.now(UTC))
+            prompt = ApprovalPrompt(work, offer, priced, priced.tool_name)
+            before = await box.budget.snapshot(work.conn)
+            with pytest.raises(TurnRefused, match="action not funded"):
+                await prompt.claim(Expense.DELIVERY)
+            assert await box.budget.snapshot(work.conn) == before
             from kestrel_sovereign.command_handler import CommandHandler
 
             handler = CommandHandler(None)

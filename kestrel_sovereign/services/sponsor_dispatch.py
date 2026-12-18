@@ -78,12 +78,17 @@ class DispatchAuthority:
     async def transaction(self):
         # A channel worker already holds a session advisory lock. Never wait
         # for another pool slot while a second worker could own the last one.
-        if self.checkout is not None:
-            async with self.checkout() as conn:
+        source = self.checkout() if self.checkout is not None else self.pool.acquire()
+        committed = False
+        async with source as conn:
+            if conn.is_in_transaction():
+                raise DispatchDenied("Dispatch requires a top-level commit")
+            async with conn.transaction(isolation="read_committed"):
                 yield conn
-        else:
-            async with self.pool.acquire() as conn, conn.transaction():
-                yield conn
+            committed = True
+        # A host's checkout manager may have suppressed a denial or SQL error.
+        if not committed:
+            raise DispatchDenied("Sponsor debit did not commit")
 
     @property
     def reference(self) -> str:

@@ -381,6 +381,33 @@ async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger)
         await done.wait()
         await current_dispatch().authorize(1)
 
+    from contextlib import asynccontextmanager, suppress
+
+    @asynccontextmanager
+    async def nested():
+        async with pool.acquire() as conn, conn.transaction():
+            yield conn
+
+    with sponsored_dispatch(replace(authority, checkout=nested), policy):
+        with pytest.raises(DispatchDenied, match="top-level"):
+            await current_dispatch().authorize(1)
+
+    @asynccontextmanager
+    async def suppressing():
+        async with pool.acquire() as conn:
+            with suppress(DispatchDenied):
+                yield conn
+
+    with sponsored_dispatch(replace(authority, checkout=suppressing), policy):
+        with pytest.raises(DispatchDenied, match="did not commit"):
+            await current_dispatch().authorize(51)
+    assert (
+        await pool.fetchval(
+            "SELECT dispatched FROM kestrel_sponsor_expenses WHERE operation=$1",
+            b"bound",
+        )
+        == 0
+    )
     with sponsored_dispatch(authority, policy):
         from kestrel_sovereign.kestrel_agent import KestrelAgent
 
@@ -659,7 +686,28 @@ async def test_pre_dispatch_schema_upgrades_on_old_host_restart(ledger):
         await conn.execute(
             "ALTER TABLE kestrel_sponsor_expenses DROP COLUMN dispatched"
         )
+        await conn.execute(
+            "ALTER TABLE kestrel_sponsor_expenses DROP COLUMN dispatch_until"
+        )
+        assert await budget.reserve(
+            conn, window, b"legacy", b"owner", CostCeiling(10, 0, 0)
+        )
+        assert await budget.claim(
+            conn,
+            window,
+            b"legacy",
+            b"owner",
+            Expense.MODEL,
+            10,
+            expires_at=window.ends_at,
+        )
+        assert await budget.reconcile(conn, b"legacy", Expense.MODEL, 0)
         assert await budget.confirm_delivery(conn, b"late")
+        assert await budget.audit_statement(
+            conn,
+            fixed_micros=0,
+            charges={(b"legacy", Expense.MODEL): 0, (b"old", Expense.DELIVERY): 5},
+        )
         assert not await budget.confirm_delivery(conn, b"late")
         assert (await budget.activate(conn, window)).committed == 5
         assert await budget.reserve(
@@ -669,6 +717,30 @@ async def test_pre_dispatch_schema_upgrades_on_old_host_restart(ledger):
             conn, window, b"key", b"owner", 1, expires_at=window.ends_at
         )
         assert (await budget.activate(conn, window, receipts_only=True)).held == 1
+
+
+@pytest.mark.parametrize("ledger", [10], indirect=True)
+async def test_reconstructed_grant_cannot_extend_original_claim(ledger):
+    pool, budget, window = ledger
+    async with pool.acquire() as conn, conn.transaction():
+        assert await budget.reserve(
+            conn, window, b"expiry", b"owner", CostCeiling(10, 0, 0)
+        )
+        until = window.ends_at - timedelta(hours=1)
+        assert await budget.claim(
+            conn, window, b"expiry", b"owner", Expense.MODEL, 10, expires_at=until
+        )
+        assert (
+            await conn.fetchval("SELECT dispatch_until FROM kestrel_sponsor_expenses")
+            == until
+        )
+        await conn.execute(
+            "UPDATE kestrel_sponsor_expenses SET dispatch_until=clock_timestamp()"
+        )
+    async with pool.acquire() as conn, conn.transaction():
+        assert not await SponsorBudget(budget.campaign).authorize_dispatch(
+            conn, window, b"expiry", b"owner", 1, expires_at=window.ends_at
+        )
 
 
 async def test_legacy_claim_cannot_acquire_paid_authority(ledger):

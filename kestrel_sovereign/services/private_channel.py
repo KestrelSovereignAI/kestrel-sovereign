@@ -316,11 +316,15 @@ class ChannelWork:
         self._dispatch_lock = asyncio.Lock()
 
     @asynccontextmanager
-    async def dispatch_transaction(self):
+    async def dispatch_connection(self):
         async with self._dispatch_lock:
             self.require_dispatch_boundary()
-            async with self.conn.transaction():
-                yield self.conn
+            yield self.conn
+
+    @asynccontextmanager
+    async def dispatch_transaction(self):
+        async with self.dispatch_connection() as conn, conn.transaction():
+            yield conn
 
     async def is_generating(self, conn) -> bool:
         # Host binding, campaign, inbox. Same order as withdrawal.
@@ -349,7 +353,7 @@ class ChannelWork:
 
         grant = DispatchAuthority(
             box.pool, box.budget, box.window, self.operation, turn.route.session.bytes,
-            min(box.window.ends_at, turn.route.expires_at), self.is_generating, self.dispatch_transaction,
+            min(box.window.ends_at, turn.route.expires_at), self.is_generating, self.dispatch_connection,
         )
         return sponsored_dispatch(grant, box.sponsor_policy)
 
