@@ -1797,6 +1797,7 @@
         "run_tests.py",
         "scripts/ci/clean_install_local.py",
         "scripts/ci/kite_journey.py",
+        "scripts/release/check_plan_routes.py",
         "server.py",
         "tests/e2e/playwright.config.cjs",
         "tests/shared/postgres_worker_isolation.py",
