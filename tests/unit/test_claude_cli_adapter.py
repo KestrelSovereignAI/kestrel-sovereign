@@ -1,15 +1,23 @@
 import json
+import sys
 
 import pytest
 from kestrel_sdk.llm import LLMProtocolError
 
+from kestrel_sovereign.llm.adapter import LLMResponse, ThinkingDelta, ToolCallStarted
 from kestrel_sovereign.llm.claude_cli_adapter import (
+    _HISTORY_GUIDANCE,
+    _TOOL_SELECTION_CORRECTION,
     ClaudeCliAdapter,
     _prompt_content,
     _tool_specifications,
 )
 from kestrel_sovereign.llm.codex_adapter import CodexAdapter
-from kestrel_sovereign.llm.completion_protocol import GenerationProtocolError, adapter_call
+from kestrel_sovereign.llm.completion_protocol import (
+    GenerationProtocolError,
+    adapter_call,
+    adapter_stream,
+)
 from kestrel_sovereign.llm.provider_registry import _ADAPTER_REGISTRY
 
 
@@ -98,3 +106,135 @@ async def test_generation_failure_logs_adapter_reason_without_tool_payload(caplo
     assert "Claude Plan received duplicate tool names" in caplog.text
     assert "private tool payload" not in caplog.text
     assert "duplicate tool names" not in str(failure.value)
+
+
+# The real Claude SDK connects to this stream-json wire replay over stdio. It
+# exercises parsing, attempt shutdown and the recovery prompt without a login.
+_WIRE_REPLAY = r"""
+import json
+from pathlib import Path
+import sys
+import time
+
+if "--version" in sys.argv:
+    print("2.1.352 (Claude Code)")
+    sys.exit(0)
+
+def emit(**message):
+    print(json.dumps(message), flush=True)
+
+for line in sys.stdin:
+    incoming = json.loads(line)
+    if incoming["type"] == "control_request":
+        emit(type="control_response", response={
+            "subtype": "success", "request_id": incoming["request_id"],
+            "response": {"claude_code_version": "2.1.352",
+                         "account": {"apiProvider": "firstParty", "subscriptionType": "max"}},
+        })
+    elif incoming["type"] == "user":
+        repair = any("Your last response selected an unavailable tool" in arg for arg in sys.argv)
+        tools = [arg for arg in sys.argv if arg.startswith("--allowedTools=")]
+        with Path(__file__).with_suffix(".attempts").open("a") as attempts:
+            attempts.write(json.dumps({
+                "repair": repair,
+                "content": incoming["message"]["content"],
+                "tools": tools,
+                "model": [arg for arg in sys.argv if arg.startswith("--model=")],
+                "system": next(arg.removeprefix("--system-prompt=") for arg in sys.argv
+                               if arg.startswith("--system-prompt=")),
+            }) + "\n")
+        approved = {"type": "tool_use", "id": "repair-id" if repair else "discarded-id",
+                    "name": "mcp__kestrel__mcp_list_servers", "input": {}}
+        unapproved = {"type": "tool_use", "id": "unavailable-id", "name": "Bash", "input": {}}
+        if tools:
+            text = "Replacement" if repair else "Speculative"
+            emit(type="stream_event", uuid="stream-id", session_id="fixture", event={
+                "type": "content_block_delta", "delta": {"type": "text_delta", "text": text},
+            })
+        if not repair and Path(__file__).with_suffix(".progress").exists():
+            emit(type="stream_event", uuid="thinking-id", session_id="fixture", event={
+                "type": "content_block_delta",
+                "delta": {"type": "thinking_delta", "thinking": "Picking an allowed tool"},
+            })
+            deadline = time.monotonic() + 5
+            acknowledgement = Path(__file__).with_suffix(".progress-ack")
+            while not acknowledgement.exists():
+                if time.monotonic() >= deadline:
+                    sys.exit("Thinking event did not arrive while the attempt was in progress")
+                time.sleep(0.01)
+        strict_boundary = Path(__file__).with_suffix(".bad-stop").exists()
+        blocks = [approved] if tools else []
+        if not strict_boundary and (not repair or Path(__file__).with_suffix(".reject").exists()):
+            blocks.append(unapproved)
+        emit(type="assistant", message={"model": "claude-opus-5-5", "content": blocks})
+        emit(type="result", subtype="success" if strict_boundary else "error_max_turns",
+             duration_ms=1, duration_api_ms=1, is_error=not strict_boundary, num_turns=1,
+             session_id="fixture", stop_reason="end_turn" if strict_boundary else "tool_use")
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["recover", "reject", "bad-stop", "no-tools"])
+async def test_cli_recovers_one_unadvertised_selection(tmp_path, case):
+    pytest.importorskip("claude_agent_sdk")
+    cli = tmp_path / "claude-fixture"
+    cli.write_text(f"#!{sys.executable}\n" + _WIRE_REPLAY)
+    cli.chmod(0o700)
+    if case in ("reject", "bad-stop"):
+        cli.with_suffix(f".{case}").touch()
+    if case == "recover":
+        cli.with_suffix(".progress").touch()
+
+    adapter = ClaudeCliAdapter()
+    events = []
+
+    async def collect():
+        async for event in adapter_stream(adapter.get_streaming_response_with_tools(
+            str(cli), "claude-opus-5-5", [
+                {"role": "system", "content": "Use the agent's original instructions."},
+                {"role": "user", "content": "Check the feature status and list MCP servers."},
+                {"role": "assistant", "tool_calls": [{
+                    "type": "function", "id": "previous-id",
+                    "function": {"name": "feature_status", "arguments": "{}"},
+                }]},
+                {"role": "tool", "tool_call_id": "previous-id", "content": "Previous tool receipt"},
+            ],
+            tools=(
+                None if case == "no-tools"
+                else [{"type": "function", "function": {"name": "mcp_list_servers"}}]
+            ),
+        )):
+            if isinstance(event, ThinkingDelta):
+                cli.with_suffix(".progress-ack").touch()
+            else:
+                events.append(event)
+
+    if case != "recover":
+        with pytest.raises(GenerationProtocolError, match="invalid generation protocol"):
+            await collect()
+        assert events == []
+    else:
+        await collect()
+        text, started, response = events
+        assert text == "Replacement"
+        assert isinstance(started, ToolCallStarted)
+        assert (started.id, started.name) == ("repair-id", "mcp_list_servers")
+        assert isinstance(response, LLMResponse)
+        call, = response.tool_calls
+        assert (call.id, call.name) == ("repair-id", "mcp_list_servers")
+
+    attempts = [json.loads(line) for line in cli.with_suffix(".attempts").read_text().splitlines()]
+    expected = [False, True] if case in ("recover", "reject") else [False]
+    assert [attempt.pop("repair") for attempt in attempts] == expected
+    prompts = [attempt.pop("system") for attempt in attempts]
+    assert prompts[0] == f"Use the agent's original instructions.\n\n{_HISTORY_GUIDANCE}"
+    if expected[-1]:
+        assert prompts[1] == f"{prompts[0]}\n\n{_TOOL_SELECTION_CORRECTION}"
+    original = attempts[0]
+    assert original["tools"] == (
+        [] if case == "no-tools" else ["--allowedTools=mcp__kestrel__mcp_list_servers"]
+    )
+    assert original["model"] == ["--model=claude-opus-5-5"]
+    transcript = json.dumps(original["content"])
+    assert "previous-id" in transcript and "Previous tool receipt" in transcript
+    assert all(attempt == original for attempt in attempts)
