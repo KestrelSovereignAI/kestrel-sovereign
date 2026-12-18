@@ -128,6 +128,38 @@ async def test_a_release_resolves_exact_identities_then_runs_under_the_lock(monk
     assert result.release_id.startswith("rel-")
 
 
+async def test_secret_files_are_pinned_before_the_lock_and_mounted_on_the_revision(monkeypatch):
+    s = Setup(monkeypatch, _config(secret_files={"/run/secrets/cert.pem": "frinz-cert:4"}))
+    result = await s.release()
+
+    assert result.succeeded, result.to_dict()
+    assert s.backend.resolved == ["db-url", "frinz-cert:4"]
+    (created,) = s.backend.created_with
+    assert created["secret_file_refs"]["/run/secrets/cert.pem"].version == "4"
+    assert all(set(run["secret_refs"]) == {"DATABASE_URL"} for run in s.backend.job_runs)
+    _last, entry = await ReleaseLedger(s.target, timing=TIMING).latest()
+    assert set(entry.record.secret_file_refs) == {"/run/secrets/cert.pem"}
+
+
+async def test_a_secret_file_that_cannot_be_pinned_is_refused_at_resolve(monkeypatch):
+    from kestrel_sovereign.features.deploy.models import DeployManagerError
+
+    s = Setup(monkeypatch, _config(secret_files={"/run/secrets/cert.pem": "frinz-cert"}))
+    resolve = s.backend.resolve_secret
+
+    def no_cert(profile, reference):
+        if reference == "frinz-cert":
+            raise DeployManagerError("secret frinz-cert does not exist")
+        return resolve(profile, reference)
+
+    monkeypatch.setattr(s.backend, "resolve_secret", no_cert)
+    result = await s.release()
+
+    assert result.phase is ReleasePhase.RESOLVE
+    assert "secret_files./run/secrets/cert.pem" in result.failure.message
+    assert s.opened == [] and s.backend.calls == []
+
+
 def _drop_release_field(field: str):
     table = {k: v for k, v in RELEASE_TABLE.items() if k != field}
     return _config(release=table)

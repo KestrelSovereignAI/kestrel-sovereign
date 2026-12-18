@@ -281,7 +281,13 @@ class FakeRevisionBackend(FakeReleaseBackend):
         if sum(r.traffic for r in self.revisions.values()) != 100:
             raise DeployManagerError("no revision holds all traffic; nothing is created")
         self.revisions[revision.name] = _FakeRevision(image=image)
-        self.created_with.append({"secret_refs": dict(secret_refs), "env_vars": env_vars})
+        self.created_with.append(
+            {
+                "secret_refs": dict(secret_refs),
+                "secret_file_refs": None if secret_file_refs is None else dict(secret_file_refs),
+                "env_vars": env_vars,
+            }
+        )
         self._maybe_fail("create_revision:after")
         return revision
 

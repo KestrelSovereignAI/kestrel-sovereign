@@ -577,8 +577,8 @@ class DeployManagerCore:
         The release that calls ``create_revision`` must pass the result as
         ``secret_file_refs`` and record it beside the ``[secrets]`` refs,
         so the versions it records are the versions it mounts. The backend
-        resolves nothing itself (#4412 L3b). Nothing calls this yet: the
-        release strategies that do are later #4412 layers.
+        resolves nothing itself (#4412 L3b). :meth:`release_profile` calls
+        it before the release lock (#4412 L5).
         """
         return self._pin_profile_secrets(
             provider, profile_name, profile, "secret_files", profile.secret_files
@@ -980,7 +980,8 @@ class DeployManagerCore:
         the profile's release settings and lock location (``config``); the
         backend's declared capabilities, before any provider call
         (``capability_check``); the digest the registry reports for ``tag``
-        and each ``[secrets]`` entry pinned to one version (``resolve``);
+        and each ``[secrets]`` and ``[secret_files]`` entry pinned to one
+        version (``resolve``);
         the lock's store (``lock``). The rest is
         :class:`~.stop_the_world.StopTheWorldRelease`. ``holder`` names the
         operator and host in the lock record.
@@ -1006,9 +1007,14 @@ class DeployManagerCore:
             image: ImageDigestRef = await asyncio.to_thread(
                 provider.image_digest, profile, self.image_name_for(profile_name), tag
             )
-            # Only the env-var secrets: the migrate job mounts no files.
+            # Both maps are pinned before the lock. The new revision gets
+            # both; the migrate job gets only the env-var secrets, since it
+            # mounts no files.
             secret_refs = await asyncio.to_thread(
                 self._resolve_secret_refs, provider, profile_name, profile
+            )
+            secret_file_refs = await asyncio.to_thread(
+                self._resolve_secret_file_refs, provider, profile_name, profile
             )
 
             phase = ReleasePhase.LOCK
@@ -1020,6 +1026,7 @@ class DeployManagerCore:
                 settings=settings,
                 image=image,
                 secret_refs=secret_refs,
+                secret_file_refs=secret_file_refs,
                 lock=DeployLock(target, holder=holder, timing=timing),
                 ledger=ReleaseLedger(target, timing=timing),
                 release_id=release_id,

@@ -196,6 +196,9 @@ class ReleaseRecord:
     token: int
     image: str
     secret_refs: Mapping[str, str]
+    #: ``[secret_files]`` refs by mount path, mounted on the new revision
+    #: only; the migration job gets ``secret_refs`` alone.
+    secret_file_refs: Mapping[str, str]
     migrate_job: str
     revision_suffix: str
     started_at: datetime

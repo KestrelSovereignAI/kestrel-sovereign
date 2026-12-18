@@ -71,6 +71,7 @@ def _record(release_id: str = RELEASE, **changes) -> ReleaseRecord:
         token=3,
         image="gcr.io/p/app@sha256:" + "2" * 64,
         secret_refs={"DATABASE_URL": "secret"},
+        secret_file_refs={"/run/secrets/cert.pem": "cert"},
         migrate_job="frinz-migrate",
         revision_suffix=release_id,
         started_at=START,

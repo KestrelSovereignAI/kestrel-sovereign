@@ -72,6 +72,8 @@ REGISTRY = "gcr.io/test-project"
 LIVE = ImageDigestRef(f"{REGISTRY}/app", "sha256:" + "1" * 64)
 NEW = ImageDigestRef(f"{REGISTRY}/app", "sha256:" + "2" * 64)
 REFS = {"DATABASE_URL": VersionedSecretRef(SecretStoreKind.SECRET_MANAGER, "db-url", "3")}
+CERT_PATH = "/run/secrets/frinz/cert.pem"
+FILE_REFS = {CERT_PATH: VersionedSecretRef(SecretStoreKind.SECRET_MANAGER, "frinz-cert", "2")}
 DATABASE = (
     "/subscriptions/sub-1/resourceGroups/data-rg/providers/"
     "Microsoft.DBforPostgreSQL/flexibleServers/frinz"
@@ -145,6 +147,7 @@ class Harness:
         table: Optional[dict[str, Any]] = None,
         store: Any = None,
         timing: LockTiming = TIMING,
+        secret_files: bool = False,
     ) -> None:
         self.backend = FakeRevisionBackend(SERVICE)
         self.backend.add_job(JOB, timedelta(milliseconds=400))
@@ -164,9 +167,11 @@ class Harness:
             service_name=SERVICE,
             region="westus3",
             secrets={"DATABASE_URL": "db-url"},
+            secret_files={CERT_PATH: "frinz-cert"} if secret_files else {},
             strategy="stop_the_world",
             release=self.table,
         )
+        self.file_refs = dict(FILE_REFS) if secret_files else {}
         self.lock: Optional[DeployLock] = None
 
     def release(self, *, release_id: str = RELEASE_ID, backend: Any = None) -> StopTheWorldRelease:
@@ -178,6 +183,7 @@ class Harness:
             settings=ReleaseSettings.from_profile(PROFILE, self.profile),
             image=NEW,
             secret_refs=REFS,
+            secret_file_refs=self.file_refs,
             lock=self.lock,
             ledger=self.ledger(),
             release_id=release_id,
@@ -379,8 +385,27 @@ async def test_the_job_and_the_revision_get_the_release_digest_and_pinned_secret
         assert call["secret_refs"] == REFS
         assert call["timeout"] == timedelta(seconds=0.5)
         assert call["release_id"] == RELEASE_ID
-    assert h.backend.created_with == [{"secret_refs": REFS, "env_vars": None}]
+    assert h.backend.created_with == [{"secret_refs": REFS, "secret_file_refs": {}, "env_vars": None}]
     assert h.backend.revisions[NEW_NAME].image == NEW
+
+
+async def test_secret_files_reach_the_revision_and_the_record_but_never_the_job():
+    h = Harness(secret_files=True)
+    result = await h.run()
+
+    assert result.succeeded, result.to_dict()
+    (created,) = h.backend.created_with
+    assert created["secret_refs"] == REFS and created["secret_file_refs"] == FILE_REFS
+    for call in h.backend.job_runs:
+        assert call["secret_refs"] == REFS
+    record = await h.record()
+    assert record.secret_file_refs == {CERT_PATH: secret_ref_text(FILE_REFS[CERT_PATH])}
+    assert record.secret_refs == {"DATABASE_URL": secret_ref_text(REFS["DATABASE_URL"])}
+
+
+async def test_a_profile_with_secret_files_needs_the_secret_store_declared():
+    profile = Harness(secret_files=True).profile
+    assert ContractOperation.RESOLVE_SECRET in required_operations(replace(profile, secrets={}))
 
 
 async def test_the_gate_probes_only_the_new_revision_for_exactly_the_required_body():
@@ -1008,6 +1033,7 @@ def _prior(release_id: str, **changes: Any) -> ReleaseRecord:
         token=1,
         image=str(LIVE),
         secret_refs={},
+        secret_file_refs={},
         migrate_job=JOB,
         revision_suffix=release_id,
         started_at=at,
@@ -1278,6 +1304,7 @@ class AzureRelease:
             settings=ReleaseSettings.from_profile(PROFILE, self.profile),
             image=self.seeded.new_image,
             secret_refs=self.seeded.refs,
+            secret_file_refs={},
             lock=DeployLock(self.target, holder="operator@host", timing=AZURE_TIMING),
             ledger=ReleaseLedger(self.target, timing=AZURE_TIMING),
             release_id=RELEASE_ID,

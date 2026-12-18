@@ -1191,9 +1191,11 @@ name before anything is read from the backend.
 | `drain_timeout_seconds` | yes | How long quiesce, the drain read-back and a rollback may wait. Must be shorter than `MAX_MUTATING_CALL` (600 s). |
 | `poll_interval_seconds` | yes | Between drain reads, job outcome reads and gate attempts. |
 
-The job gets only the `[secrets]` refs, as environment variables; a
-migration job mounts no files. The new revision gets the image digest and
-the same pinned refs.
+Every `[secrets]` and `[secret_files]` entry is pinned to one version
+before the lock, and both maps are recorded. The new revision gets the
+image digest, the `[secrets]` refs and the `[secret_files]` mounts. The
+migration job gets only the `[secrets]` refs, as environment variables: it
+mounts no files.
 
 ### What a release does
 
@@ -1201,7 +1203,7 @@ the same pinned refs.
    calls, before any provider call. Cloud Run declares none of the revision
    and job operations, so it is refused here by name.
 2. **Exact identities**: the digest the registry reports for `--tag`, and
-   each `[secrets]` entry pinned to one version.
+   each `[secrets]` and `[secret_files]` entry pinned to one version.
 3. **Lock**: the profile's `deploy_lock`, renewed in the background. Before
    every mutating provider call the release asserts it still holds the lock,
    and every provider call is bounded by `MAX_MUTATING_CALL`.
@@ -1265,7 +1267,7 @@ Beside the lock, in the same bucket or container:
 - `<key>.releases/<release id>`: that release's record, written by
   conditional writes and confirmed before the release goes on.
 
-A record holds the image digest, the pinned secret refs, the snapshot of
+A record holds the image digest, the pinned secret and secret-file refs, the snapshot of
 every revision before anything changed, the restore point, `drained_at`,
 `submit_intent_at`, the execution id and its outcome, the new revision, the
 gate's result, every mutating call with the fencing token it ran under,

@@ -10,7 +10,7 @@ it declares (X1). The order:
    none of the revision or job operations, so it refuses here, by name.
 2. **Exact identities** (the caller, :meth:`.core.DeployManagerCore.release_profile`):
    the image is the digest the registry reports for the tag, and each
-   secret one pinned version (X2).
+   ``[secrets]`` and ``[secret_files]`` entry one pinned version (X2).
 3. **Lock.** The environment's deploy lock (L4), renewed in the background.
    :meth:`~.lock.DeployLock.assert_held` is called immediately before every
    mutating provider call, and each call is bounded by the lock's
@@ -145,10 +145,10 @@ def required_operations(profile: DeploymentProfile) -> FrozenSet[ContractOperati
     """Everything a ``stop_the_world`` release of ``profile`` needs declared.
 
     The strategy's own calls, the registry read that pins the image, and
-    secret resolution when the profile names secrets.
+    secret resolution when the profile names secrets or secret files.
     """
     needed = set(STOP_THE_WORLD_OPERATIONS) | {ContractOperation.PUSH_IMAGE}
-    if profile.secrets:
+    if profile.secrets or profile.secret_files:
         needed.add(ContractOperation.RESOLVE_SECRET)
     return frozenset(needed)
 
@@ -403,8 +403,11 @@ def _snapshot_value(revisions: Sequence[Revision]) -> tuple[dict[str, Any], ...]
 class StopTheWorldRelease:
     """One ``stop_the_world`` release of one profile. Run it once.
 
-    ``backend`` is the profile's provider; ``image`` and ``secret_refs`` are
-    the exact identities the caller resolved before the lock. ``lock`` is a
+    ``backend`` is the profile's provider; ``image``, ``secret_refs`` (each
+    ``[secrets]`` entry, by env var) and ``secret_file_refs`` (each
+    ``[secret_files]`` entry, by mount path) are the exact identities the
+    caller resolved before the lock. The migration job gets ``secret_refs``
+    only: it mounts no files. The new revision gets both. ``lock`` is a
     :class:`~.lock.DeployLock` not yet acquired, and ``ledger`` the release
     records over the same store. ``probe`` and ``clock`` are seams for
     tests; production uses the shared HTTP probe and the UTC wall clock.
@@ -419,6 +422,7 @@ class StopTheWorldRelease:
         settings: ReleaseSettings,
         image: ImageDigestRef,
         secret_refs: Mapping[str, VersionedSecretRef],
+        secret_file_refs: Mapping[str, VersionedSecretRef],
         lock: DeployLock,
         ledger: ReleaseLedger,
         release_id: str,
@@ -435,6 +439,7 @@ class StopTheWorldRelease:
         self._settings = settings
         self._image = image
         self._secret_refs = dict(secret_refs)
+        self._secret_file_refs = dict(secret_file_refs)
         self._lock = lock
         self._ledger = ledger
         self._release_id = release_id
@@ -570,6 +575,9 @@ class StopTheWorldRelease:
             token=self._lock.record.token,
             image=str(self._image),
             secret_refs={key: secret_ref_text(ref) for key, ref in self._secret_refs.items()},
+            secret_file_refs={
+                path: secret_ref_text(ref) for path, ref in self._secret_file_refs.items()
+            },
             migrate_job=self._settings.migrate_job,
             revision_suffix=self._suffix,
             started_at=now,
@@ -809,7 +817,11 @@ class StopTheWorldRelease:
             ReleasePhase.CREATE_REVISION,
             "create_revision",
             lambda: self._backend.create_revision(
-                self._image, self._profile, self._secret_refs, revision_suffix=self._suffix
+                self._image,
+                self._profile,
+                self._secret_refs,
+                revision_suffix=self._suffix,
+                secret_file_refs=self._secret_file_refs,
             ),
         )
         self._result.revision = created.name
