@@ -10,16 +10,19 @@ Features:
 - Optional IPFS pinning for decentralized storage
 - Structured item schema validation
 """
+import functools
 import hashlib
 import json
 import logging
 import struct
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
+from kestrel_sovereign._async_ownership import run_blocking_operation
 from kestrel_sovereign.execution_custody import (
     current_execution_custody,
     is_execution_control_error,
@@ -358,6 +361,11 @@ class SavedItemsStore:
     - Structured item schema validation
     """
 
+    #: How long a failed IPFS probe is trusted before the next save probes
+    #: again. Long enough that a burst of saves against a down node skips the
+    #: probe; short enough that a node that comes back is picked up.
+    IPFS_UNAVAILABLE_RETRY_SECONDS = 60.0
+
     def __init__(
         self,
         db: AsyncDatabase,
@@ -368,23 +376,41 @@ class SavedItemsStore:
         self.db = db
         self.agent_id = agent_id
         self._filecoin_adapter = filecoin_adapter
+        self._ipfs_unavailable_since: Optional[float] = None
         self._llm_service = llm_service
 
     def _get_filecoin_adapter(self) -> Optional["FilecoinAdapter"]:
-        """Get or lazy-load the FilecoinAdapter for IPFS operations."""
+        """Get or lazy-load the FilecoinAdapter for IPFS operations.
+
+        Blocking: constructing the adapter probes the IPFS API over HTTP.
+        Async callers run this through ``run_blocking_operation`` (#4525). A
+        failed probe is remembered for ``IPFS_UNAVAILABLE_RETRY_SECONDS`` so
+        a stream of saves against a down node does not pay for a probe each.
+        """
         if self._filecoin_adapter is not None:
             return self._filecoin_adapter
+
+        unavailable_since = self._ipfs_unavailable_since
+        if (
+            unavailable_since is not None
+            and time.monotonic() - unavailable_since
+            < self.IPFS_UNAVAILABLE_RETRY_SECONDS
+        ):
+            return None
 
         # Try to create one if not provided
         try:
             from kestrel_sovereign.filecoin_adapter import FilecoinAdapter
-            self._filecoin_adapter = FilecoinAdapter()
-            if not self._filecoin_adapter.ipfs_is_available():
+            adapter = FilecoinAdapter()
+            if adapter.ipfs_is_available():
+                self._filecoin_adapter = adapter
+                self._ipfs_unavailable_since = None
+            else:
                 logger.info("IPFS not available, items will be stored locally only")
-                self._filecoin_adapter = None
+                self._ipfs_unavailable_since = time.monotonic()
         except Exception as e:
             logger.warning(f"FilecoinAdapter not available: {e}")
-            self._filecoin_adapter = None
+            self._ipfs_unavailable_since = time.monotonic()
 
         return self._filecoin_adapter
 
@@ -619,7 +645,13 @@ class SavedItemsStore:
         Returns:
             IPFS CID if successful, None otherwise
         """
-        adapter = self._get_filecoin_adapter()
+        # Both steps are blocking HTTP: the lazy adapter probes
+        # ``/api/v0/version`` (2 s timeout) and ``store_content`` posts to
+        # ``/api/v0/add`` (30 s timeout). Run them off the event loop so a
+        # slow or hung IPFS node cannot stall the agent (#4525). Each finishes
+        # before a cancellation propagates, as ``SovereignAdapter`` does for
+        # the same ``store_content`` call.
+        adapter = await run_blocking_operation(self._get_filecoin_adapter)
         if not adapter:
             logger.info("IPFS not available, skipping pinning")
             return None
@@ -627,12 +659,13 @@ class SavedItemsStore:
         try:
             from kestrel_sovereign.storage.providers.base import StorageTier
 
-            result = adapter.store_content(
+            result = await run_blocking_operation(functools.partial(
+                adapter.store_content,
                 content=content.encode('utf-8'),
                 storage_tier=StorageTier.IPFS,
                 encrypt=False,
                 metadata={"type": "saved_item", "content_hash": content_hash}
-            )
+            ))
 
             if result.cid:
                 logger.info(f"Pinned to IPFS: {result.cid}")
@@ -642,6 +675,8 @@ class SavedItemsStore:
                 return None
 
         except Exception as e:
+            if is_execution_control_error(e):
+                raise
             logger.warning(f"Failed to pin to IPFS: {e}")
             return None
 
