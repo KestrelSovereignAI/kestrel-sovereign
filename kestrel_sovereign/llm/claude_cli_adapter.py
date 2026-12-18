@@ -6,6 +6,7 @@ tool loop, including the feature subagent path, approvals and effect journal.
 """
 
 import json
+import logging
 import os
 import re
 from contextlib import aclosing, asynccontextmanager
@@ -14,6 +15,7 @@ from pathlib import Path
 from shutil import which
 from tempfile import TemporaryDirectory
 from time import monotonic
+from typing import get_args
 
 from kestrel_sdk.llm import (
     LLMProtocolError,
@@ -35,6 +37,8 @@ from .cancellation import anext_or_cancelled, await_or_cancelled, raise_if_cance
 from .completion_protocol import decode_tool_arguments
 from .output_ceiling import attach_stop_reason
 
+logger = logging.getLogger(__name__)
+
 _MCP_SERVER = "kestrel"
 _MCP_PREFIX = f"mcp__{_MCP_SERVER}__"
 _MINIMUM_CLI_VERSION = (2, 1, 248)  # First version supporting verbatim SDK prompts.
@@ -54,6 +58,13 @@ _HISTORY_GUIDANCE = (
     "A transcript tool result answers the earlier tool call with that ID. "
     "Continue from that result, as you would after a tool response inside your own session."
 )
+
+
+def _protocol_failure(reason: str) -> LLMProtocolError:
+    # Only pass adapter-owned messages. SDK error text can contain conversation
+    # content. The generation boundary keeps user-facing errors generic.
+    logger.warning("Claude Plan protocol failure: %s", reason)
+    return LLMProtocolError(reason)
 
 
 def _cli_environment():
@@ -90,13 +101,13 @@ def _tool_specifications(tools):
         function = schema.get("function", {})
         name = function.get("name")
         if schema.get("type") != "function" or not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
-            raise LLMProtocolError("Claude Plan received an invalid tool definition")
+            raise _protocol_failure("Claude Plan received an invalid tool definition")
         if name in names:
-            raise LLMProtocolError("Claude Plan received duplicate tool names")
+            raise _protocol_failure("Claude Plan received duplicate tool names")
         names.add(name)
         parameters = function.get("parameters") or {"type": "object", "properties": {}}
         if parameters.get("type") != "object":
-            raise LLMProtocolError("Claude Plan expects a JSON object tool schema")
+            raise _protocol_failure("Claude Plan expects a JSON object tool schema")
         # Python SDK distinguishes a full schema from its shorthand by the
         # presence of properties. An empty object schema is valid JSON Schema.
         parameters = {"properties": {}, **parameters}
@@ -222,13 +233,13 @@ class ClaudeCliAdapter(AnthropicAdapter):
             async with ClaudeSDKClient(sdk_options) as client:
                 info = await client.get_server_info()
                 if info is None:
-                    raise LLMProtocolError("Claude Code did not report its session information")
+                    raise _protocol_failure("Claude Code did not report its session information")
                 version = re.match(r"^(\d+)\.(\d+)\.(\d+)", info.get("claude_code_version", ""))
                 if version is None or tuple(map(int, version.groups())) < _MINIMUM_CLI_VERSION:
-                    raise LLMProtocolError("Claude Code 2.1.248 or later is required for verbatim prompts")
+                    raise _protocol_failure("Claude Code 2.1.248 or later is required for verbatim prompts")
                 account = info.get("account") or {}
                 if account.get("apiProvider") != "firstParty" or not account.get("subscriptionType"):
-                    raise LLMProtocolError("Claude Plan requires an existing Claude Code subscription login")
+                    raise _protocol_failure("Claude Plan requires an existing Claude Code subscription login")
                 raise_if_cancelled(cancel_token)
                 yield client, info
 
@@ -242,7 +253,7 @@ class ClaudeCliAdapter(AnthropicAdapter):
                         "id": model_id, "display_name": entry.get("displayName") or model_id,
                     })
         if not records:
-            raise LLMProtocolError("Claude Code reported no available Plan models")
+            raise _protocol_failure("Claude Code reported no available Plan models")
         models = list(records.values())
         self._catalog = monotonic(), tuple(models)
         self.model_catalog_failure = None
@@ -257,6 +268,7 @@ class ClaudeCliAdapter(AnthropicAdapter):
             ToolUseBlock,
             create_sdk_mcp_server,
         )
+        from claude_agent_sdk.types import AssistantMessageError
 
         definitions, names = _tool_specifications(tools)
         catalog = {_MCP_SERVER: create_sdk_mcp_server(_MCP_SERVER, tools=definitions)} if names else {}
@@ -271,7 +283,7 @@ class ClaudeCliAdapter(AnthropicAdapter):
         result = None
         returned_model = None
         if response_format is not None and names:
-            raise LLMProtocolError("Claude Plan structured requests must use a separate tool turn")
+            raise _protocol_failure("Claude Plan structured requests must use a separate tool turn")
         async with self._client(
             client, cancel_token,
             env=env, model=self._resolve_wire_model_id(model) if model != "auto" else None,
@@ -298,8 +310,11 @@ class ClaudeCliAdapter(AnthropicAdapter):
                         elif delta.get("type") == "thinking_delta" and delta.get("thinking"):
                             yield ThinkingDelta(delta["thinking"], provider="anthropic")
                     elif isinstance(message, AssistantMessage):
-                        if message.error or message.parent_tool_use_id:
-                            raise LLMProtocolError("Claude Code returned an unsuccessful or nested response")
+                        if message.error:
+                            error_kind = message.error if message.error in get_args(AssistantMessageError) else "unknown"
+                            raise _protocol_failure(f"Claude Code reported an assistant error ({error_kind})")
+                        if message.parent_tool_use_id:
+                            raise _protocol_failure("Claude Code returned an unexpected nested response")
                         returned_model = message.model
                         for block in message.content:
                             if isinstance(block, TextBlock):
@@ -309,24 +324,29 @@ class ClaudeCliAdapter(AnthropicAdapter):
                                     continue
                                 name = block.name.removeprefix(_MCP_PREFIX)
                                 if not block.name.startswith(_MCP_PREFIX) or name not in names:
-                                    raise LLMProtocolError("Claude Code selected a tool outside the approved palette")
+                                    raise _protocol_failure("Claude Code selected a tool outside the approved palette")
                                 if not block.id or block.id in selected:
-                                    raise LLMProtocolError("Claude Code returned a missing or repeated tool call ID")
-                                arguments = decode_tool_arguments(block.input)
+                                    raise _protocol_failure("Claude Code returned a missing or repeated tool call ID")
+                                try:
+                                    arguments = decode_tool_arguments(block.input)
+                                except LLMProtocolError as error:
+                                    raise _protocol_failure("Claude Code sent invalid tool arguments") from error
                                 yield ToolCallStarted(len(selected), block.id, name)
                                 selected[block.id] = ToolCall(id=block.id, name=name, arguments=arguments)
                     elif isinstance(message, ResultMessage):
                         result = message
 
         if result is None:
-            raise LLMProtocolError("Claude Code ended without a terminal response")
+            raise _protocol_failure("Claude Code ended without a terminal response")
         if result.permission_denials:
-            raise LLMProtocolError("Claude Code denied a tool selection")
+            raise _protocol_failure("Claude Code denied a tool selection")
         if selected:
-            if result.subtype != "error_max_turns" or result.stop_reason != "tool_use":
-                raise LLMProtocolError("Claude Code did not end at the selected tool boundary")
+            if result.subtype != "error_max_turns":
+                raise _protocol_failure("Claude Code did not report the one-turn limit after tool selection")
+            if result.stop_reason != "tool_use":
+                raise _protocol_failure("Claude Code did not report a tool_use stop after tool selection")
         elif result.is_error:
-            raise LLMProtocolError("Claude Code could not complete the requested Plan turn")
+            raise _protocol_failure("Claude Code could not complete the requested Plan turn")
 
         content = "".join(text_blocks)
         if response_format is not None:
@@ -348,7 +368,7 @@ class ClaudeCliAdapter(AnthropicAdapter):
             async for item in stream:
                 if isinstance(item, LLMResponse):
                     return item
-        raise LLMProtocolError("Claude Plan produced no response")
+        raise _protocol_failure("Claude Plan produced no response")
 
     async def get_streaming_response(self, client, model, messages, tools=None, response_format=None, **kwargs):
         async with aclosing(self._plain_stream(
