@@ -2034,6 +2034,14 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         src = self._without_denied(
             providers if providers is not None else self.providers
         )
+        from ..services.sponsor_dispatch import current_dispatch
+
+        if current_dispatch() is not None:
+            # Owner-key failures do not describe the request-owned credential.
+            # The host's explicit route denials above remain authoritative.
+            from .openrouter_adapter import OpenRouterAdapter
+
+            return [p for p in src if type(p.get("adapter")) is OpenRouterAdapter]
         if not self._disabled_routes:
             return src
         return [p for p in src if p.get("name") not in self._disabled_routes]
@@ -5985,9 +5993,11 @@ No other text or formatting.
                 # never leak "auto" to the wire; the audit path must too, or an
                 # agent on the default model="auto" config fails every audit
                 # call (e.g. ollama 404 "model 'auto' not found").
+                from ..services.sponsor_dispatch import DispatchDenied
+
                 try:
                     effective_model = self._resolve_concrete_model(target_model, provider)
-                except ModelNotAvailableForRoute as exc:
+                except (ModelNotAvailableForRoute, DispatchDenied) as exc:
                     if is_execution_control_error(exc):
                         raise
                     errors[provider["name"]] = str(exc)

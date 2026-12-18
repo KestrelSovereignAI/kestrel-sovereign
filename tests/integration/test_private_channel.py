@@ -482,6 +482,7 @@ async def test_locked_session_page_cannot_starve_another_owner(channel):
         finally:
             await conn.execute("SELECT pg_advisory_unlock_all()")
 
+@pytest.mark.parametrize("ledger", [100], indirect=True)
 async def test_private_claim_supplies_only_its_own_authority(channel):
     from kestrel_sdk.spending import InferenceTariff
     from kestrel_sovereign.services.sponsor_dispatch import (
@@ -513,6 +514,7 @@ async def test_private_claim_supplies_only_its_own_authority(channel):
         await work.discard()
 
 
+@pytest.mark.parametrize("ledger", [100], indirect=True)
 async def test_private_billing_never_reaches_an_owner_only_callback(channel, tmp_path):
     from kestrel_sdk.spending import InferenceTariff
     from kestrel_sovereign.llm.invocation_context import LLMInvocationContext
@@ -548,6 +550,10 @@ async def test_private_billing_never_reaches_an_owner_only_callback(channel, tmp
                 auth = openai.AuthenticationError("revoked", response=httpx.Response(401,request=request), body=None)
                 llm._maybe_disable_route({"name":"openrouter"}, auth)
                 assert "openrouter" not in llm._disabled_routes
+                from kestrel_sovereign.llm.openrouter_adapter import OpenRouterAdapter
+                llm._disabled_routes["openrouter:api"] = "owner auth failed"
+                route = {"name":"openrouter:api", "adapter":OpenRouterAdapter()}
+                assert llm._available_providers([{"name":"different:api"}, route]) == [route]
                 for callback in (charge, sponsored):
                     llm.set_metering_callback(callback)
                     await llm._log_llm_call(
@@ -559,3 +565,13 @@ async def test_private_billing_never_reaches_an_owner_only_callback(channel, tmp
             await work.discard()
     finally:
         await llm.close()
+
+@pytest.mark.parametrize("ledger", [100], indirect=True)
+async def test_missing_policy_refuses_before_claim_or_overhead(channel):
+    box = channel()
+    assert await submit(box,b"z","one")
+    async with box.next() as work:
+        with pytest.raises(TurnRefused, match="provider limit"):
+            await work.claim(Expense.MODEL)
+        assert not await work.conn.fetchval("SELECT count(*) FROM kestrel_sponsor_expenses WHERE claimed_at IS NOT NULL")
+        await work.discard()

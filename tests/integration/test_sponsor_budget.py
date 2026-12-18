@@ -16,11 +16,14 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
 
 
 @pytest.fixture
-async def ledger(native_pg):
+async def ledger(native_pg, request):
     _, _, schema = native_pg
     start = datetime.now(UTC) - timedelta(days=1)
     budget = SponsorBudget("campaign")
-    window = SpendingWindow("sponsor", start, start + timedelta(days=30), 120_000_000)
+    limit = getattr(request, "param", None)
+    window = SpendingWindow(
+        "sponsor", start, start + timedelta(days=30), 120_000_000, limit or 0
+    )
     async with asyncpg.create_pool(
         os.environ["TEST_POSTGRES_URL"],
         min_size=2,
@@ -29,7 +32,7 @@ async def ledger(native_pg):
     ) as pool:
         async with pool.acquire() as conn, conn.transaction():
             await budget.install(conn)
-            await budget.activate(conn, window)
+            await budget.activate(conn, window, provider_limit=limit)
         yield pool, budget, window
 
 
@@ -278,6 +281,7 @@ async def test_ten_people_fixed_hold_concurrent_statements_and_nonrenewal(
         )
 
 
+@pytest.mark.parametrize("ledger", [1_000_000], indirect=True)
 async def test_attempts_partition_one_claim_across_workers_retries_and_restart(ledger):
     pool, budget, window = ledger
     expires = window.ends_at
@@ -306,7 +310,7 @@ async def test_attempts_partition_one_claim_across_workers_retries_and_restart(l
     assert await attempt(1)
     assert not await attempt(1)
     async with pool.acquire() as conn, conn.transaction():
-        assert (await budget.snapshot(conn)).held == 151
+        assert (await budget.snapshot(conn)).held == window.fixed_hold_micros + 151
         await budget.reconcile(conn, op, Expense.MODEL, 12)
     assert not await attempt(0)
     async with pool.acquire() as conn, conn.transaction():
@@ -322,6 +326,7 @@ async def test_attempts_partition_one_claim_across_workers_retries_and_restart(l
         )
 
 
+@pytest.mark.parametrize("ledger", [1_000_000], indirect=True)
 async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger):
     from kestrel_sdk.spending import InferenceTariff
 
@@ -397,6 +402,7 @@ async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger)
 
 
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("ledger", [1_000_000], indirect=True)
 async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
     ledger, stream
 ):
@@ -581,3 +587,36 @@ async def test_pre_dispatch_schema_upgrades_on_old_host_restart(ledger):
             conn, window, b"key", b"owner", 1, expires_at=window.ends_at
         )
         assert (await budget.activate(conn, window, receipts_only=True)).held == 1
+
+
+async def test_legacy_claim_cannot_acquire_paid_authority(ledger):
+    pool, budget, window = ledger
+    async with pool.acquire() as conn, conn.transaction():
+        with pytest.raises(BudgetConflict, match="No spending window"):
+            await SponsorBudget("unused").activate(conn, window, receipts_only=True)
+        assert await budget.reserve(conn, window, b"op", b"id", CostCeiling(100, 0, 0))
+        assert await budget.claim(
+            conn, window, b"op", b"id", Expense.MODEL, 100, expires_at=window.ends_at
+        )
+        assert not await budget.authorize_dispatch(
+            conn, window, b"op", b"id", 1, expires_at=window.ends_at
+        )
+
+
+@pytest.mark.parametrize("ledger", [90], indirect=True)
+async def test_statement_cannot_exceed_authorized_attempts(ledger):
+    pool, budget, window = ledger
+    async with pool.acquire() as conn, conn.transaction():
+        assert await budget.reserve(conn, window, b"op", b"id", CostCeiling(100, 0, 0))
+        assert await budget.claim(
+            conn, window, b"op", b"id", Expense.MODEL, 100, expires_at=window.ends_at
+        )
+        assert await budget.authorize_dispatch(
+            conn, window, b"op", b"id", 50, expires_at=window.ends_at
+        )
+        with pytest.raises(BudgetConflict):
+            await budget.reconcile(conn, b"op", Expense.MODEL, 51)
+        assert not await budget.audit_statement(
+            conn, fixed_micros=0, charges={(b"op", Expense.MODEL): 51}
+        )
+        assert (await budget.snapshot(conn)).paused

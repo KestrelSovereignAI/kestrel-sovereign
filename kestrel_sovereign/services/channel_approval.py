@@ -170,7 +170,7 @@ class ApprovalPrompt:
                     raise TurnRefused("Approval expired")
                 decision = row["approved"]
                 if decision is not None:
-                    await self.remove()
+                    await self._delete_choice()
             if decision is not None:
                 if self.policy.describe(self.request) != self.description:
                     raise TurnRefused("Action changed")
@@ -182,6 +182,10 @@ class ApprovalPrompt:
                 continue
 
     async def remove(self):
+        async with self.work.dispatch_transaction():
+            await self._delete_choice()
+
+    async def _delete_choice(self):
         await self.work.conn.execute("DELETE FROM kestrel_private_choices WHERE operation=$1", self.operation)
 
 

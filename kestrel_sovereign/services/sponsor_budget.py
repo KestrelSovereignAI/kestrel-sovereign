@@ -91,7 +91,10 @@ class SponsorBudget:
         if receipts_only:
             if provider_limit is not None:
                 raise BudgetConflict("A receipts-only host cannot approve a provider")
-            provider_limit = await self.provider_limit(conn)
+            view = await self.snapshot(conn)
+            if view.window != window:
+                raise BudgetConflict("Receipts belong to another spending window")
+            return view
         if (
             provider_limit is not None
             and validate_micros(provider_limit) > window.fixed_hold_micros
@@ -300,7 +303,7 @@ class SponsorBudget:
         # their full attempted amount across all participants and restarts.
         if not await conn.fetchval(
             """
-            SELECT provider_limit IS NULL OR provider_limit >= $3::bigint + (
+            SELECT provider_limit IS NOT NULL AND provider_limit > 0 AND provider_limit >= $3::bigint + (
                 SELECT COALESCE(SUM(COALESCE(actual, dispatched)),0)
                   FROM kestrel_sponsor_expenses WHERE campaign=$1 AND component=$2
             ) FROM kestrel_sponsor_budgets WHERE campaign=$1
@@ -349,6 +352,12 @@ class SponsorBudget:
         ):
             raise BudgetConflict("Provider reference conflicts with the claim")
 
+    @staticmethod
+    def _authorized_maximum(row, item: Expense, provider_limit: int | None) -> int:
+        if item is Expense.MODEL and provider_limit is not None:
+            return min(provider_limit, row["dispatched"])
+        return row["ceiling"]
+
     async def reconcile(
         self, conn: asyncpg.Connection, operation: bytes, item: Expense, actual: int
     ) -> bool:
@@ -357,7 +366,7 @@ class SponsorBudget:
         await self.lock(conn)
         row = await conn.fetchrow(
             """
-            SELECT ceiling,actual,claimed_at FROM kestrel_sponsor_expenses
+            SELECT ceiling,actual,claimed_at,dispatched FROM kestrel_sponsor_expenses
              WHERE campaign=$1 AND operation=$2 AND component=$3 FOR UPDATE
         """,
             self.campaign,
@@ -370,7 +379,9 @@ class SponsorBudget:
             if row["actual"] != actual:
                 raise BudgetConflict("Conflicting settlement")
             return False
-        if actual > row["ceiling"]:
+        if actual > self._authorized_maximum(
+            row, item, await self.provider_limit(conn)
+        ):
             raise BudgetConflict("Expense exceeds its authorized upper bound")
         await conn.execute(
             """
@@ -435,11 +446,12 @@ class SponsorBudget:
         view = await self.snapshot(conn)
         rows = await conn.fetch(
             """
-            SELECT operation,component,ceiling,actual,claimed_at
+            SELECT operation,component,ceiling,actual,claimed_at,dispatched
             FROM kestrel_sponsor_expenses WHERE campaign=$1
         """,
             self.campaign,
         )
+        provider_limit = await self.provider_limit(conn)
         covered = {}
         held = view.window.fixed_hold_micros
         committed = 0
@@ -450,15 +462,25 @@ class SponsorBudget:
             else:
                 committed += settled
             if row["claimed_at"] is not None:
-                covered[(row["operation"], Expense(row["component"]))] = (
+                item = Expense(row["component"])
+                covered[(row["operation"], item)] = (
                     settled,
-                    row["ceiling"],
+                    self._authorized_maximum(row, item, provider_limit),
                 )
         verified = (
             held == view.held
             and committed == view.committed
             and fixed_micros <= view.window.fixed_hold_micros
             and covered.keys() == charges.keys()
+            and (
+                provider_limit is None
+                or sum(
+                    amount
+                    for (_, part), amount in charges.items()
+                    if part is Expense.MODEL
+                )
+                <= provider_limit
+            )
             and all(
                 charges[key] <= ceiling if actual is None else charges[key] == actual
                 for key, (actual, ceiling) in covered.items()

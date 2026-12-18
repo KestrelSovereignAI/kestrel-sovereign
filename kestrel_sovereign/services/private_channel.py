@@ -345,8 +345,6 @@ class ChannelWork:
 
         box, turn = self.inbox, self.turn
         if box.sponsor_policy is None:
-            if await box.budget.provider_limit(self.conn) is not None:
-                raise TurnRefused("Sponsor provider policy unavailable")
             return nullcontext()
 
         grant = DispatchAuthority(
@@ -411,6 +409,10 @@ class ChannelWork:
                 or (isinstance(turn.event, IncomingText) and turn.quote.model != box.quote.model)
             ):
                 raise TurnRefused("Expired or changed authority")
+            if model:
+                limit = await box.budget.provider_limit(conn)
+                if (limit is None) != (box.sponsor_policy is None) or limit == 0:
+                    raise TurnRefused("Sponsor policy and activated provider limit must match")
             items = [item]
             if previous == "queued" and turn.quote.overhead:
                 items.insert(0, Expense.OVERHEAD)
