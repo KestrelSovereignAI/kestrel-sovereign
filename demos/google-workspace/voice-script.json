@@ -1,0 +1,9 @@
+{
+  "start": "Let’s connect Google Drive to Kestrel so your agent can find your files. The same process works for Gmail, Docs, Slides, and Sheets.",
+  "google-setup": "If the Google client is already configured for your Console, skip to step two. Otherwise, in Google’s Personal mode setup, choose a web application, enable AI agent use, and add your Console’s exact callback URL.",
+  "host-config": "Register the Google client ID on your Kestrel host. Store the client secret in a private file and point the host setting to that file. Restart the Console host so the configuration takes effect. You can add more connectors while it is running.",
+  "drive-preset": "In Kestrel, open Advanced and select MCP connectors. Under Quick setup, find Google Drive and click Use connector.",
+  "authorize-drive": "Check that Drive asks for read-only access. Choose Authorize connector, then continue with the Google account you used to set up the client.",
+  "connected": "Back in Kestrel, choose Connect if prompted. Once Drive shows Connected, your agent can use it within the permissions you approved.",
+  "try-a-read": "Open Chat with the same agent and ask it to find a Drive file by name. Watch Give Your Agent Its First Job to see the file search through to the result."
+}
