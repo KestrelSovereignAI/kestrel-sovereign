@@ -362,7 +362,7 @@ async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger)
         pool, budget, window, b"bound", b"owner", window.ends_at, active
     )
     policy = SponsorPolicy(
-        model="provider/model",
+        model="deepseek/flash",
         provider_slug="provider",
         provider_context_tokens=2,
         credential="unit-test-sponsor-only",
@@ -412,7 +412,14 @@ async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger)
     with sponsored_dispatch(authority, policy):
         from kestrel_sovereign.kestrel_agent import KestrelAgent
 
-        assert await KestrelAgent.check_solvency(None) == policy.model
+        from kestrel_sovereign.llm.provider_policy import call_override_selection
+
+        override = await KestrelAgent.check_solvency(None)
+        assert call_override_selection(override, {"deepseek", "openrouter"}) == {
+            "vendor": "openrouter",
+            "route": "api",
+            "model": policy.model,
+        }
         with pytest.raises(DispatchDenied, match="Complete companion setup"):
             await KestrelAgent._handle_bootstrap(None, "start")
         task = asyncio.create_task(later())
