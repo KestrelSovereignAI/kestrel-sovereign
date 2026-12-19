@@ -44,7 +44,9 @@ class _LighthouseGateway:
 def _feature(receipts, privacy_mode=PrivacyMode.NORMAL):
     storage = SimpleNamespace(
         get_nodes_by_type=AsyncMock(return_value=receipts),
-        restore_from_backup_blob=AsyncMock(return_value={"messages_restored": 1}),
+        restore_from_backup_blob=AsyncMock(
+            return_value={"messages_restored": 1, "messages_already_present": 0}
+        ),
         privacy_mode=privacy_mode,
     )
     agent = SimpleNamespace(storage=storage, features={}, agent_id="did:test:me", did="did:test:me")

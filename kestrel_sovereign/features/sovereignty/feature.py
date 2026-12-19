@@ -910,10 +910,15 @@ class SovereigntyFeature(Feature):
 
             # Restore from backup blob
             stats = await self.agent.storage.restore_from_backup_blob(content)
-            messages_restored = stats.get("messages_restored", 0)
+            messages_restored = stats["messages_restored"]
+            # Said alongside, so a repeat import, which restores nothing
+            # because every row is already here, does not read like a
+            # restore that found nothing to restore (#4524).
+            already_present = stats["messages_already_present"]
 
             return ToolResult.ok(
-                f"✅ Restored {messages_restored} conversation messages "
+                f"✅ Restored {messages_restored} conversation messages, and "
+                f"skipped {already_present} already in this agent's history "
                 f"(conversation history only — other agent state is not "
                 f"restored yet).",
                 data={

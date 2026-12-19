@@ -130,7 +130,9 @@ async def test_restore_coerces_text_timestamps_for_postgres(
 
     target = await _storage(tmp_path, name="tgt.db")
     bound = []
-    real_execute = target.db.execute_commit
+    # Hooked at the backend, which the restore reaches inside or outside a
+    # transaction.
+    real_execute = target.db.backend.execute
 
     async def _spy(query, params=()):
         if "INSERT INTO conversation_history" in query and "created_at" in query:
@@ -141,7 +143,7 @@ async def test_restore_coerces_text_timestamps_for_postgres(
         # Force the Postgres coercion branch on an otherwise-SQLite target.
         monkeypatch.setattr(type(target), "backend_type",
                             property(lambda self: "postgres"))
-        monkeypatch.setattr(target.db, "execute_commit", _spy)
+        monkeypatch.setattr(target.db.backend, "execute", _spy)
         await target.restore_from_backup_blob(blob)
     finally:
         await target.close()
