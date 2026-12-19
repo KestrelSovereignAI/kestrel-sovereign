@@ -4,9 +4,12 @@ Unit tests for Google OAuth authentication endpoints and middleware.
 Tests the OAuth flow, email allowlist, and session-based auth.
 """
 
+import json
 import os
+from unittest.mock import AsyncMock, patch
+from urllib.parse import parse_qs, urlsplit
+
 import pytest
-from unittest.mock import patch, MagicMock, AsyncMock
 from fastapi.testclient import TestClient
 
 
@@ -52,7 +55,7 @@ def client(app):
 class TestOAuthEndpoints:
     """Test OAuth login/callback/logout/me endpoints."""
 
-    def test_login_redirects_to_google(self, client):
+    def test_login_redirects_to_google(self, client, app, monkeypatch):
         """Test /auth/login redirects to Google OAuth."""
         from fastapi.responses import RedirectResponse
 
@@ -62,14 +65,11 @@ class TestOAuthEndpoints:
             status_code=302
         )
 
-        with patch("kestrel_sovereign.endpoints.auth_oauth.oauth") as mock_oauth:
-            mock_oauth._clients = {"google": MagicMock()}
-            mock_oauth.google.authorize_redirect = AsyncMock(return_value=mock_redirect)
-
-            resp = client.get("/auth/login", follow_redirects=False)
-            assert resp.status_code in (302, 303)
-            location = resp.headers.get("location", "")
-            assert "accounts.google.com" in location
+        google = app.state.sign_in_providers["google"]["client"]
+        monkeypatch.setattr(google, "authorize_redirect", AsyncMock(return_value=mock_redirect))
+        resp = client.get("/auth/login", follow_redirects=False)
+        assert resp.status_code in (302, 303)
+        assert "accounts.google.com" in resp.headers.get("location", "")
 
     def test_logout_clears_session(self, client):
         """Test /auth/logout clears session and redirects."""
@@ -185,11 +185,7 @@ class TestOAuthDisabled:
         """Test /auth/login returns 503 when Google OAuth is not configured."""
         from starlette.middleware.sessions import SessionMiddleware
         from fastapi import FastAPI
-        from kestrel_sovereign.endpoints.auth_oauth import router as auth_router, oauth, register_oauth
-
-        # Clear any previously registered client
-        if "google" in oauth._clients:
-            del oauth._clients["google"]
+        from kestrel_sovereign.endpoints.auth_oauth import router as auth_router, register_oauth
 
         env = {"KESTREL_API_KEY": "test-key", "KESTREL_SESSION_SECRET": "test-secret"}
         with patch.dict(os.environ, env, clear=True):
@@ -272,3 +268,106 @@ class TestJwtAlgorithmConfusion:
 
         with patch.dict(os.environ, {"JWT_SECRET_KEY": "shhh-secret"}, clear=True):
             assert _verify_jwt(forged) is None
+
+
+def test_provider_picker_and_microsoft_redirect(app, client, monkeypatch):
+    from kestrel_sovereign.endpoints.auth_oauth import register_oauth
+
+    issuer = "https://login.microsoftonline.com/example-tenant/v2.0"
+    monkeypatch.setenv("OIDC_PROVIDERS", "microsoft")
+    monkeypatch.setenv("OIDC_MICROSOFT_METADATA_URL", issuer + "/.well-known/openid-configuration")
+    monkeypatch.setenv("OIDC_MICROSOFT_CLIENT_ID", "microsoft-test-client")
+    monkeypatch.setenv("OIDC_MICROSOFT_CLIENT_SECRET", "microsoft-test-secret")
+    monkeypatch.setenv("OIDC_MICROSOFT_SUBJECT_EMAILS", '{"user-id":"allowed@gmail.com"}')
+    register_oauth(app)
+    microsoft = app.state.sign_in_providers["microsoft"]["client"]
+    microsoft.server_metadata.update({
+        "_loaded_at": 1,
+        "issuer": issuer,
+        "authorization_endpoint": "https://login.microsoftonline.com/example-tenant/oauth2/v2.0/authorize",
+    })
+
+    picker = client.get("/auth/login")
+    assert "Sign in with Google" in picker.text
+    assert "Sign in with Microsoft" in picker.text
+    start = client.get("/auth/login?provider=microsoft", follow_redirects=False)
+    assert start.status_code == 302
+    url = urlsplit(start.headers["location"])
+    assert url.netloc == "login.microsoftonline.com"
+    params = parse_qs(url.query)
+    assert params["redirect_uri"] == ["http://testserver/auth/callback/microsoft"]
+    assert params["code_challenge_method"] == ["S256"]
+    assert params["nonce"]
+    assert client.get("/auth/callback/microsoft?code=unused&state=unknown").status_code == 400
+
+
+def test_broker_routes_social_sign_in_on_the_same_issuer(app, client, monkeypatch):
+    from kestrel_sovereign.endpoints.auth_oauth import register_oauth
+
+    issuer = "https://cognito-idp.example.test/pool"
+    routes = {"facebook": "Facebook", "amazon": "LoginWithAmazon", "apple": "SignInWithApple"}
+    monkeypatch.setenv("OIDC_PROVIDERS", " ".join(routes))
+    for provider, upstream in routes.items():
+        prefix = f"OIDC_{provider.upper()}_"
+        monkeypatch.setenv(f"{prefix}METADATA_URL", f"{issuer}/.well-known/openid-configuration")
+        monkeypatch.setenv(f"{prefix}CLIENT_ID", "broker-client")
+        monkeypatch.setenv(f"{prefix}CLIENT_SECRET", "broker-secret")
+        monkeypatch.setenv(f"{prefix}SUBJECT_EMAILS", '{"broker-subject":"allowed@gmail.com"}')
+        monkeypatch.setenv(f"{prefix}AUTHORIZATION_PARAMS", json.dumps({"identity_provider": upstream}))
+    monkeypatch.setenv("OIDC_AMAZON_TOKEN_AUTH_METHOD", "client_secret_post")
+
+    register_oauth(app)
+    picker = client.get("/auth/login")
+    for provider, upstream in routes.items():
+        assert f"Sign in with {provider.title()}" in picker.text
+        configured_client = app.state.sign_in_providers[provider]["client"]
+        configured_client.server_metadata.update({
+            "_loaded_at": 1,
+            "issuer": issuer,
+            "authorization_endpoint": "https://broker.example.test/oauth2/authorize",
+        })
+        actual_auth_method = configured_client.client_kwargs["token_endpoint_auth_method"]
+        expected_auth_method = "client_secret_post" if provider == "amazon" else "client_secret_basic"
+        assert actual_auth_method == expected_auth_method
+
+        start = client.get(f"/auth/login?provider={provider}", follow_redirects=False)
+        assert start.status_code == 302
+        url = urlsplit(start.headers["location"])
+        assert url.netloc == "broker.example.test"
+        params = parse_qs(url.query)
+        assert params["identity_provider"] == [upstream]
+        assert params["redirect_uri"] == [f"http://testserver/auth/callback/{provider}"]
+        assert params["response_type"] == ["code"]
+        assert params["code_challenge_method"] == ["S256"]
+        assert params["state"]
+        assert params["nonce"]
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        "[]",
+        "{",
+        '{"identity_provider":true}',
+        '{"identity_provider":" "}',
+        '{" ":"Facebook"}',
+        '{"state":"configured-state"}',
+        '{"redirect_uri":"https://unrelated.example.test/callback"}',
+        '{"CLIENT_SECRET":"browser-visible-secret"}',
+        '{"authorization_endpoint":"https://unrelated.example.test/authorize"}',
+    ],
+)
+def test_broker_rejects_invalid_authorization_params(app, monkeypatch, params):
+    from kestrel_sovereign.endpoints.auth_oauth import register_oauth
+
+    monkeypatch.setenv("OIDC_GOOGLE_AUTHORIZATION_PARAMS", params)
+    with pytest.raises(ValueError, match="OIDC_GOOGLE_AUTHORIZATION_PARAMS"):
+        register_oauth(app)
+
+
+def test_broker_rejects_unsupported_token_auth_method(app, monkeypatch):
+    from kestrel_sovereign.endpoints.auth_oauth import register_oauth
+
+    monkeypatch.setenv("OIDC_GOOGLE_TOKEN_AUTH_METHOD", "none")
+    with pytest.raises(ValueError, match="OIDC_GOOGLE_TOKEN_AUTH_METHOD"):
+        register_oauth(app)

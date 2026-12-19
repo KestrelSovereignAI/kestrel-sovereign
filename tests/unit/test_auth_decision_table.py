@@ -76,19 +76,17 @@ def test_root_html_is_public_when_oauth_not_required():
         _restore_app(app, original)
 
 
-def test_root_html_redirects_when_oauth_required():
-    from kestrel_sovereign.endpoints.auth_oauth import oauth
+def test_root_html_redirects_when_oauth_required(monkeypatch):
 
     app, original = _prepare_app()
     try:
         with patch.dict("os.environ", {"KESTREL_API_KEY": "test-key", "KESTREL_REQUIRE_OAUTH": "true"}):
-            oauth._clients["google"] = MagicMock()
+            monkeypatch.setattr(app.state, "sign_in_providers", {"microsoft": MagicMock()})
             with TestClient(app) as client:
                 response = client.get("/", headers={"accept": "text/html"}, follow_redirects=False)
         assert response.status_code == 302
         assert response.headers["location"] == "/auth/login"
     finally:
-        oauth._clients.pop("google", None)
         _restore_app(app, original)
 
 

@@ -1,0 +1,31 @@
+# Configure Kestrel sign-in providers
+
+The Kestrel sign-in page lists the configured OpenID Connect providers. The existing Google environment variables still enable Google.
+
+To add Microsoft, register a **Web** application in Entra and add the redirect URI `https://<kestrel-host>/auth/callback/microsoft`. Supply the Microsoft settings in [.env.example](../../.env.example) through the deployment environment and store the client secret in your secret manager. Use your directory's tenant ID for work or school accounts. For an app registered for personal Microsoft accounts, use `consumers` in the metadata URL.
+
+Add each Microsoft user's Entra object ID and Kestrel email to `OIDC_MICROSOFT_SUBJECT_EMAILS`. In a directory, use the **Object ID** on the user's Entra record. Include the same email in `KESTREL_ALLOWED_EMAILS` if the allowlist is restricted. Kestrel applies the same allowlist to every signed-in operator.
+
+To add another provider, append its lowercase ID to the space-separated `OIDC_PROVIDERS` value. Set the corresponding `OIDC_<ID>_METADATA_URL`, `CLIENT_ID`, `CLIENT_SECRET`, and `SUBJECT_EMAILS` settings. The subject claim defaults to `sub` and the label defaults to the title-cased ID. You can override them with `OIDC_<ID>_SUBJECT_CLAIM` and `OIDC_<ID>_LABEL`. Configure a fixed HTTPS OpenID Connect issuer that supports authorization code with S256 PKCE.
+
+You can expose work or school and personal Microsoft sign-in together with two provider IDs, fixed issuers, and distinct button labels. Microsoft’s `common` and `organizations` discovery endpoints use a tenant-dependent issuer. For a single sign-in option covering multiple issuers, configure a broker that issues tokens from a fixed issuer.
+
+## Facebook, Amazon, Apple, and other brokered sign-ins
+
+You can configure separate sign-in options that share one broker. Enable the upstream providers in the broker, register each option’s Kestrel callback URL, and use the broker’s metadata, client credentials, and subject IDs. Set `OIDC_<ID>_AUTHORIZATION_PARAMS` to a JSON object with string keys and values when the broker needs a routing hint. The Kestrel client owns the protocol parameters, and authorization hints are visible in the browser URL. Keep secrets in `OIDC_<ID>_CLIENT_SECRET`.
+
+For Amazon Cognito, enable Facebook, Login with Amazon, or Sign in with Apple on the user pool app client. Use the Cognito user pool’s OpenID discovery URL for each Kestrel option. Authorize the `openid`, `email`, and `profile` scopes on the client. The following hints route to the respective upstream sign-in pages. [Cognito social identity provider setup](https://docs.aws.amazon.com/cognito/latest/developerguide/tutorial-create-user-pool-social-idp.html) · [Cognito authorization request parameters](https://docs.aws.amazon.com/cognito/latest/developerguide/authorization-endpoint.html)
+
+| Kestrel provider ID | Authorization parameters | Kestrel callback path |
+| --- | --- | --- |
+| `facebook` | `{"identity_provider":"Facebook"}` | `/auth/callback/facebook` |
+| `amazon` | `{"identity_provider":"LoginWithAmazon"}` | `/auth/callback/amazon` |
+| `apple` | `{"identity_provider":"SignInWithApple"}` | `/auth/callback/apple` |
+
+For a brokered GitHub sign-in, configure a GitHub identity provider with the `github` alias in Keycloak, enable the browser flow’s Identity Provider Redirector, and set `OIDC_GITHUB_AUTHORIZATION_PARAMS={"kc_idp_hint":"github"}`. Use the same setting with the appropriate alias for other Keycloak providers, such as LinkedIn. [Keycloak identity brokering](https://www.keycloak.org/docs/latest/server_admin/#_client_suggested_idp)
+
+The token endpoint uses `client_secret_basic` by default. Set `OIDC_<ID>_TOKEN_AUTH_METHOD=client_secret_post` when the configured issuer expects credentials in the token request body.
+
+## WhatsApp sign-in
+
+Use a broker that verifies the user through WhatsApp before issuing an OpenID Connect identity token. For example, configure a Descope Confidential Federated OIDC Application with a hosted WhatsApp nOTP browser flow. Register the callback `https://<kestrel-host>/auth/callback/whatsapp`, append `whatsapp` to `OIDC_PROVIDERS`, set `OIDC_WHATSAPP_LABEL=WhatsApp`, and use the application’s discovery URL, credentials, and subject IDs. As with other configured providers, map each authorized broker subject to its Kestrel email in `OIDC_WHATSAPP_SUBJECT_EMAILS`. [Descope Federated OIDC applications](https://docs.descope.com/identity-federation/applications/oidc-apps) · [Descope WhatsApp nOTP](https://docs.descope.com/auth-methods/notp)

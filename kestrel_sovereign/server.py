@@ -743,7 +743,7 @@ def _oauth_required(environ: Mapping[str, str] | None = None) -> bool:
     """Return whether OAuth is the required auth mode.
 
     Set KESTREL_REQUIRE_OAUTH=true in Cloud Run deploy scripts to force
-    Google sign-in. When false (default, local dev), API key bootstrap
+    browser sign-in. When false (default, local dev), API key bootstrap
     is available and the frontend won't redirect to OAuth.
 
     This is the single source of truth for auth mode.
@@ -4866,7 +4866,7 @@ from kestrel_sovereign.endpoints import (
     task_inbox_router,
     ui_router,
 )
-from kestrel_sovereign.endpoints.auth_oauth import oauth, register_oauth
+from kestrel_sovereign.endpoints.auth_oauth import register_oauth
 from kestrel_sovereign.endpoints.auth_oauth import router as auth_oauth_router
 from kestrel_sovereign.endpoints.rasa_shim import router as rasa_shim_router
 
@@ -5049,7 +5049,9 @@ async def auth_middleware(request: Request, call_next):
         return await call_next(request)
     if request.url.path in public_paths or is_mcp_oauth_issuer_callback(request.url.path):
         return await call_next(request)
-    if request.url.path in auth_paths:
+    if request.url.path in auth_paths or re.fullmatch(
+        r"/auth/callback/[a-z][a-z0-9_]{0,31}", request.url.path
+    ):
         if transport_only_process:
             return api_error_response(
                 status_code=404,
@@ -5238,7 +5240,7 @@ async def auth_middleware(request: Request, call_next):
         if caller is None and request.url.path == "/" and SERVE_UI:
             accept = request.headers.get("accept", "")
             if "text/html" in accept:
-                if _oauth_required() and "google" in oauth._clients:
+                if _oauth_required() and request.app.state.sign_in_providers:
                     return RedirectResponse(url="/auth/login", status_code=302)
                 unauthenticated_root_dispatch = True
 
