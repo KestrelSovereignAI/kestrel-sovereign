@@ -6,6 +6,7 @@ Tests the OAuth flow, email allowlist, and session-based auth.
 
 import json
 import os
+import time
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -14,8 +15,11 @@ from fastapi.testclient import TestClient
 
 
 @pytest.fixture
-def oauth_env():
+def oauth_env(monkeypatch):
     """Set OAuth environment variables for testing."""
+    for name in tuple(os.environ):
+        if name.startswith("OIDC_") or name in {"KESTREL_OAUTH_REDIRECT_URI", "KESTREL_REQUIRE_OAUTH"}:
+            monkeypatch.delenv(name)
     env = {
         "GOOGLE_CLIENT_ID": "test-client-id.apps.googleusercontent.com",
         "GOOGLE_CLIENT_SECRET": "test-client-secret",
@@ -305,7 +309,10 @@ def test_broker_routes_social_sign_in_on_the_same_issuer(app, client, monkeypatc
     from kestrel_sovereign.endpoints.auth_oauth import register_oauth
 
     issuer = "https://cognito-idp.example.test/pool"
-    routes = {"facebook": "Facebook", "amazon": "LoginWithAmazon", "apple": "SignInWithApple"}
+    routes = {
+        "facebook": "Facebook", "amazon": "LoginWithAmazon", "apple": "SignInWithApple",
+        "github": "GitHub", "whatsapp": "WhatsApp",
+    }
     monkeypatch.setenv("OIDC_PROVIDERS", " ".join(routes))
     for provider, upstream in routes.items():
         prefix = f"OIDC_{provider.upper()}_"
@@ -341,6 +348,89 @@ def test_broker_routes_social_sign_in_on_the_same_issuer(app, client, monkeypatc
         assert params["code_challenge_method"] == ["S256"]
         assert params["state"]
         assert params["nonce"]
+        assert len(start.headers["set-cookie"]) < 4096
+
+
+@pytest.mark.parametrize(
+    ("provider", "claims", "status"),
+    [
+        ("microsoft", {"oid": "operator-id", "email": "other@example.com"}, 302),
+        ("microsoft", {"oid": "unknown", "email": "allowed@gmail.com"}, 403),
+        ("microsoft", {"oid": "denied-id"}, 403),
+        ("google", {"email": "allowed@gmail.com", "email_verified": True}, 302),
+    ],
+)
+def test_sign_in_callback_applies_subject_and_email_policy(app, client, monkeypatch, provider, claims, status):
+    import httpx2
+    from authlib.integrations.httpx_client import AsyncOAuth2Client
+    from joserfc import jwt
+    from joserfc.jwk import RSAKey
+
+    from kestrel_sovereign.endpoints.auth_oauth import register_oauth
+
+    issuer = "https://issuer.example.test"
+    if provider == "microsoft":
+        settings = {
+            "OIDC_PROVIDERS": "microsoft",
+            "OIDC_MICROSOFT_METADATA_URL": issuer + "/.well-known/openid-configuration",
+            "OIDC_MICROSOFT_CLIENT_ID": "microsoft-test-client",
+            "OIDC_MICROSOFT_CLIENT_SECRET": "microsoft-test-secret",
+            "OIDC_MICROSOFT_SUBJECT_CLAIM": "oid",
+            "OIDC_MICROSOFT_SUBJECT_EMAILS": json.dumps(
+                {"operator-id": "allowed@gmail.com", "denied-id": "denied@example.com"}
+            ),
+        }
+        for name, value in settings.items():
+            monkeypatch.setenv(name, value)
+        register_oauth(app)
+
+    configured = app.state.sign_in_providers[provider]["client"]
+    signing_key = RSAKey.generate_key(parameters={"kid": "provider-test"})
+    configured.server_metadata.update({
+        "_loaded_at": 1,
+        "issuer": issuer,
+        "authorization_endpoint": issuer + "/authorize",
+        "token_endpoint": issuer + "/token",
+        "jwks": {"keys": [signing_key.as_dict()]},
+    })
+    start = client.get(f"/auth/login?provider={provider}", follow_redirects=False)
+    query = parse_qs(urlsplit(start.headers["location"]).query)
+    now = int(time.time())
+    id_token = jwt.encode(
+        {"alg": "RS256", "kid": "provider-test"},
+        {"iss": issuer, "aud": configured.client_id, "sub": "test-subject", "iat": now,
+         "exp": now + 120, "nonce": query["nonce"][0], **claims},
+        signing_key,
+    )
+
+    def issue_token(request):
+        assert request.url.path == "/token"
+        return httpx2.Response(200, json={"id_token": id_token, "access_token": "provider-token",
+                                        "token_type": "Bearer"})
+
+    class TestTokenClient(AsyncOAuth2Client):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, transport=httpx2.MockTransport(issue_token), **kwargs)
+
+    monkeypatch.setattr(configured, "client_cls", TestTokenClient)
+    callback = urlsplit(query["redirect_uri"][0]).path
+    result = client.get(callback, params={"state": query["state"][0], "code": "test-code"},
+                        follow_redirects=False)
+    assert result.status_code == status
+    profile = client.get("/auth/me")
+    if status == 302:
+        assert profile.json()["email"] == "allowed@gmail.com"
+        assert profile.json()["auth_method"] == "oauth"
+    else:
+        assert profile.status_code == 401
+
+
+def test_discovery_transport_timeout_returns_502(app, client, monkeypatch):
+    import httpx2
+
+    google = app.state.sign_in_providers["google"]["client"]
+    monkeypatch.setattr(google, "load_server_metadata", AsyncMock(side_effect=httpx2.ConnectTimeout("timeout")))
+    assert client.get("/auth/login").status_code == 502
 
 
 @pytest.mark.parametrize(

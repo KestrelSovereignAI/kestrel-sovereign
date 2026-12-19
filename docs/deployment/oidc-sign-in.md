@@ -1,3 +1,20 @@
+---
+type: Runbook
+title: Configure Kestrel sign-in providers
+description: Configure direct and brokered OpenID Connect sign-in.
+resource: /docs/deployment/oidc-sign-in.md
+tags:
+- docs
+- deployment
+- authentication
+timestamp: '2026-12-19T00:00:00Z'
+status: active
+owner: documentation
+canonical: false
+generated: false
+privacy: public
+---
+
 # Configure Kestrel sign-in providers
 
 The Kestrel sign-in page lists the configured OpenID Connect providers. The existing Google environment variables still enable Google.

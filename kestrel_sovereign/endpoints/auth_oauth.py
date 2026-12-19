@@ -21,6 +21,7 @@ from html import escape
 from urllib.parse import urlencode, urlsplit
 
 import httpx
+import httpx2
 from authlib.common.errors import AuthlibBaseError
 from authlib.integrations.starlette_client import OAuth
 from fastapi import APIRouter, Request
@@ -215,13 +216,22 @@ async def login(request: Request, provider: str | None = None):
     config = providers.get(provider)
     if config is None:
         return HTMLResponse("<h2>Sign-in provider unavailable</h2>", status_code=404)
+    state = secrets.token_urlsafe(32)
     try:
-        return await config["client"].authorize_redirect(
-            request, _callback_uri(request, provider, config)
+        redirect = await config["client"].authorize_redirect(
+            request, _callback_uri(request, provider, config), state=state
         )
-    except (AuthlibBaseError, httpx.HTTPError, ValueError):
+    except (AuthlibBaseError, httpx.HTTPError, httpx2.HTTPError, ValueError):
         logger.warning("Unable to start OIDC sign-in for %s", provider)
         return HTMLResponse("<h2>Could not start sign-in</h2>", status_code=502)
+
+    previous = request.session.get("oidc_attempt")
+    if previous and previous["provider"] != provider:
+        prior_config = providers.get(previous["provider"])
+        if prior_config:
+            await prior_config["client"].framework.clear_state_data(request.session, previous["state"])
+    request.session["oidc_attempt"] = {"provider": provider, "state": state}
+    return redirect
 
 
 @router.get("/callback")
@@ -242,7 +252,7 @@ async def provider_callback(request: Request, provider: str):
         if not isinstance(issuer, str) or urlsplit(issuer).scheme != "https" or "{" in issuer:
             raise ValueError("A fixed HTTPS OIDC issuer is required")
         token = await client.authorize_access_token(request)
-    except (AuthlibBaseError, JoseError, httpx.HTTPError, ValueError):
+    except (AuthlibBaseError, JoseError, httpx.HTTPError, httpx2.HTTPError, ValueError):
         logger.warning("OIDC sign-in failed for %s", provider)
         return HTMLResponse("<h2>Could not complete sign-in</h2>", status_code=400)
 
@@ -257,6 +267,7 @@ async def provider_callback(request: Request, provider: str):
             status_code=403,
         )
 
+    request.session.pop("oidc_attempt", None)
     request.session["user_email"] = email.lower()
     request.session["user_name"] = userinfo.get("name", "")
     request.session["user_picture"] = userinfo.get("picture", "")
