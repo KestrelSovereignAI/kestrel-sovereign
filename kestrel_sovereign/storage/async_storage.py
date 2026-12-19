@@ -3012,6 +3012,9 @@ class AsyncStorage:
           and ``created_at``) is not written again, so restoring the same blob
           twice leaves the same rows as restoring it once. Rows repeated
           inside one backup are kept, as many times as the backup holds them.
+        * Restores into one agent run one at a time, so two that overlap
+          (an import retried while the first still runs) write the backup
+          once, on PostgreSQL as on SQLite.
 
         The tar is read and its database extracted off the event loop.
 
@@ -3235,9 +3238,20 @@ class AsyncStorage:
         # them (#4524). It used to be one autocommitted INSERT per row: a
         # failure left a partial history, and a second attempt then wrote the
         # rows that had landed a second time.
-        async with self.db.transaction(immediate=True):
-            # Read inside the transaction so a concurrent writer cannot slip a
-            # row between this count and the writes that rely on it.
+        #
+        # And one restore into this agent at a time, so a second restore
+        # reads the history only after the first has committed. A transaction
+        # alone serializes them on SQLite, whose transactions all take the
+        # writer slot at BEGIN, but not on PostgreSQL: at READ COMMITTED two
+        # overlapping restores of one backup both read the history before
+        # either wrote, and both wrote every row. ``migration_lock`` takes a
+        # transaction-scoped advisory lock keyed on its name there, and
+        # BEGINs IMMEDIATE on SQLite. The name is the advisory key, so its
+        # ``restore_from_backup:`` prefix keeps it apart from every other
+        # lock's name.
+        async with self.db.migration_lock(f"restore_from_backup:{self.agent_id}"):
+            # Read under the lock: no other restore into this agent can read
+            # the same history before these writes commit.
             present = Counter(
                 _identity(role, content, created_at)
                 for role, content, created_at in await self.db.fetchall(
