@@ -1596,6 +1596,14 @@ async def migrate_saved_items_identity_unique(db: "AsyncDatabase") -> int:
         # Re-check under the lock: a concurrent initializer may have finished.
         if await db._index_exists(SAVED_ITEMS_IDENTITY_INDEX, "saved_items"):
             return 0
+        if backend_type == "postgres":
+            # Another process (an agent already running against this database)
+            # could otherwise update a duplicate between its copy and its
+            # removal, and the quarantine would hold the older version. Reads
+            # continue; writes wait until this transaction ends, as they would
+            # for the CREATE UNIQUE INDEX below. SQLite's BEGIN IMMEDIATE under
+            # migration_lock already excludes other writers.
+            await db.execute("LOCK TABLE saved_items IN SHARE ROW EXCLUSIVE MODE", ())
         copied_columns = await ensure_quarantine_tables(db)
         # GROUP BY puts NULLs in one group and keeps NULL apart from '',
         # which is exactly the index's notion of "the same identity".

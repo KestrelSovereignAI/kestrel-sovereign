@@ -830,18 +830,58 @@ class IdentityImporter:
     async def _import_saved_items(self, agent_id: str, items: List[Dict[str, Any]]):
         """Import saved items."""
         from kestrel_sovereign.storage.saved_item_identity import identity_where
+        from kestrel_sovereign.storage.saved_item_quarantine import (
+            QUARANTINE_TABLE,
+            ensure_quarantine_tables,
+            now_text,
+        )
 
+        columns = (
+            "id, agent_id, item_type, name, summary, content, content_hash, "
+            "ipfs_cid, source_type, source_ref, schema_id, tags, metadata, "
+            "created_at, updated_at"
+        )
+        placeholders = ", ".join("?" * 15)
         count = 0
-        skipped = 0
+        held_count = 0
+        quarantine_ready = False
+        moved_at = now_text()
         for index, item in enumerate(items):
             new_id = namespace_imported_record(agent_id, item["id"])
+            values = (
+                new_id,
+                agent_id,
+                item["item_type"],
+                item["name"],
+                item.get("summary"),
+                item["content"],
+                item.get("content_hash"),
+                item.get("ipfs_cid"),
+                item.get("source_type"),
+                item.get("source_ref"),
+                item.get("schema_id"),
+                json.dumps(item.get("tags", [])),
+                json.dumps(item.get("metadata", {})),
+                self._timestamp_param(
+                    item.get("created_at"),
+                    f"saved_items[{index}].created_at",
+                ),
+                self._timestamp_param(
+                    item.get("updated_at"),
+                    f"saved_items[{index}].updated_at",
+                ),
+            )
             if item.get("content_hash") is not None:
                 # A saved item's identity is unique (#4532). When the agent
                 # already holds this item under another id (its own copy, in
                 # a merge import, or an earlier item of this package), that
-                # row is kept and the packaged copy is skipped: the packaged
-                # copy carries no vector, so replacing the agent's row would
-                # drop the item out of semantic search and change its id.
+                # row stays live: the packaged copy carries no vector, so
+                # replacing the agent's row would drop the item out of
+                # semantic search and change its id. The packaged copy goes
+                # to quarantine in this import's transaction, as the identity
+                # migration does with its duplicates, so nothing in the
+                # package is dropped (ruling rv-4532b) and
+                # ``SavedItemsStore.restore_duplicate`` can bring it back.
                 where, params = identity_where({
                     "agent_id": agent_id,
                     "item_type": item["item_type"],
@@ -851,48 +891,44 @@ class IdentityImporter:
                     "source_ref": item.get("source_ref"),
                 })
                 held = await self.db.fetchone(
-                    f"SELECT id FROM saved_items WHERE {where} AND id <> ?",
+                    f"SELECT id, content FROM saved_items WHERE {where} AND id <> ?",
                     (*params, new_id),
                 )
                 if held is not None:
-                    skipped += 1
+                    if not quarantine_ready:
+                        await ensure_quarantine_tables(self.db)
+                        quarantine_ready = True
+                    if held[1] != item["content"]:
+                        logger.warning(
+                            "Imported saved item %s has the content hash of "
+                            "saved item %s but different content; it was "
+                            "quarantined, not imported",
+                            new_id,
+                            held[0],
+                        )
+                    # A repeat import of the same package finds its copy
+                    # already quarantined and leaves it as it is.
+                    await self.db.execute(
+                        f"INSERT INTO {QUARANTINE_TABLE} "
+                        f"({columns}, kept_id, moved_at, moved_by) "
+                        f"VALUES ({placeholders}, ?, ?, ?) "
+                        "ON CONFLICT (id) DO NOTHING",
+                        (*values, held[0], moved_at, "import"),
+                    )
+                    held_count += 1
                     continue
             await self.db.execute(
-                """INSERT OR REPLACE INTO saved_items
-                   (id, agent_id, item_type, name, summary, content, content_hash,
-                    ipfs_cid, source_type, source_ref, schema_id, tags, metadata,
-                    created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    new_id,
-                    agent_id,
-                    item["item_type"],
-                    item["name"],
-                    item.get("summary"),
-                    item["content"],
-                    item.get("content_hash"),
-                    item.get("ipfs_cid"),
-                    item.get("source_type"),
-                    item.get("source_ref"),
-                    item.get("schema_id"),
-                    json.dumps(item.get("tags", [])),
-                    json.dumps(item.get("metadata", {})),
-                    self._timestamp_param(
-                        item.get("created_at"),
-                        f"saved_items[{index}].created_at",
-                    ),
-                    self._timestamp_param(
-                        item.get("updated_at"),
-                        f"saved_items[{index}].updated_at",
-                    ),
-                )
+                f"INSERT OR REPLACE INTO saved_items ({columns}) "
+                f"VALUES ({placeholders})",
+                values,
             )
             count += 1
 
         self.stats["saved_items_imported"] = count
-        self.stats["saved_items_already_held"] = skipped
+        self.stats["saved_items_already_held"] = held_count
         logger.info(
-            f"Imported {count} saved items; {skipped} already held under another id"
+            f"Imported {count} saved items; {held_count} already held under "
+            f"another id are kept in {QUARANTINE_TABLE}"
         )
 
     async def _import_temporal_patterns(self, agent_id: str, patterns: List[Dict[str, Any]]):

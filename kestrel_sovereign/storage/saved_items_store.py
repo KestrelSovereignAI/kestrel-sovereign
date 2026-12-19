@@ -494,9 +494,17 @@ class SavedItemsStore:
             The saved item
 
         Raises:
+            TypeError: ``source_ref`` is neither a ``str`` nor ``None``
             ValueError: If schema validation fails (when validate_schema=True)
             DuplicateSavedItemError: ``deduplicate=False`` and the item exists
         """
+        if source_ref is not None and not isinstance(source_ref, str):
+            # The identity index sees the stored text while the duplicate
+            # lookup compares the value passed, so a non-str reference would
+            # conflict with its own row and never find it (#4532).
+            raise TypeError(
+                f"source_ref must be a str or None, not {type(source_ref).__name__}"
+            )
         content_hash = _compute_content_hash(content)
         now = datetime.now(timezone.utc)
 
@@ -854,15 +862,25 @@ class SavedItemsStore:
         identity, it is the plain re-insert. Either way no integrity error
         reaches the caller, and nothing is deleted.
 
-        Raises ``LookupError`` when this agent has no quarantined row with
-        that id.
+        Raises, before anything changes:
+
+        - ``LookupError`` when this agent has no quarantined row with that id;
+        - ``ValueError`` when a live saved item already has that id, or when
+          the quarantined row holds data in a column ``saved_items`` no longer
+          has (such as the retired legacy ``embedding``), which a restore
+          would drop.
+
+        A failure inside the swap itself rolls it back and arrives as the
+        database's ``TransactionError``.
         """
         from .saved_item_identity import IDENTITY_COLUMNS, identity_where
         from .saved_item_quarantine import (
+            QUARANTINE_COLUMNS,
             QUARANTINE_TABLE,
             copy_into_quarantine,
             ensure_quarantine_tables,
             now_text,
+            saved_items_columns,
         )
 
         missing = LookupError(f"no quarantined saved item {duplicate_id}")
@@ -873,6 +891,35 @@ class SavedItemsStore:
             (duplicate_id, self.agent_id),
         ) is None:
             raise missing
+        if await self.db.fetchone(
+            "SELECT 1 FROM saved_items WHERE id = ?", (duplicate_id,),
+        ) is not None:
+            raise ValueError(
+                f"a live saved item already has id {duplicate_id}; "
+                "the quarantined row was left where it is"
+            )
+        live_columns = {name for name, _ in await saved_items_columns(self.db)}
+        retired = [
+            name
+            for name, _ in await saved_items_columns(self.db, QUARANTINE_TABLE)
+            if name not in live_columns and name not in QUARANTINE_COLUMNS
+        ]
+        if retired:
+            held = await self.db.fetchone(
+                f"SELECT {', '.join(retired)} FROM {QUARANTINE_TABLE} "
+                "WHERE id = ? AND agent_id = ?",
+                (duplicate_id, self.agent_id),
+            )
+            dropped = [
+                name for name, value in zip(retired, held or ()) if value is not None
+            ]
+            if dropped:
+                raise ValueError(
+                    f"quarantined saved item {duplicate_id} holds data in "
+                    f"{', '.join(dropped)}, which saved_items no longer has; "
+                    "restoring it would drop that data, so it was left in "
+                    "quarantine"
+                )
         async with self.db.transaction():
             copied_columns = await ensure_quarantine_tables(self.db)
             identity = await self.db.fetchone(

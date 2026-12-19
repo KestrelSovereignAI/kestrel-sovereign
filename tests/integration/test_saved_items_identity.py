@@ -488,6 +488,101 @@ async def test_another_agent_cannot_restore_a_duplicate(backend, tmp_path):
             await SavedItemsStore(db, agent_id=AGENT + ":other").restore_duplicate(quarantined)
 
 
+async def _state(db):
+    return (
+        await db.fetchall("SELECT id, name FROM saved_items ORDER BY id", ()),
+        await db.fetchall(f"SELECT id, kept_id FROM {QUARANTINE_TABLE} ORDER BY id", ()),
+    )
+
+
+async def test_a_restore_refuses_a_row_whose_id_is_already_live(backend, tmp_path):
+    async with _database(backend, tmp_path) as db:
+        _, quarantined = await _quarantine_one(db)
+        # A different item that happens to hold the quarantined row's id.
+        await db.execute(
+            "INSERT INTO saved_items (id, agent_id, item_type, name, content, content_hash) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (quarantined, AGENT, "stash", "squatter", "other", "h2"),
+        )
+        before = await _state(db)
+
+        with pytest.raises(ValueError, match="already has id"):
+            await SavedItemsStore(db, agent_id=AGENT).restore_duplicate(quarantined)
+
+        assert await _state(db) == before
+
+
+async def test_a_restore_refuses_to_drop_data_in_a_retired_column(backend, tmp_path):
+    """A column saved_items has since dropped (the legacy ``embedding``) can
+    still hold a quarantined row's data; restoring would lose it."""
+    async with _database(backend, tmp_path) as db:
+        live, quarantined = await _quarantine_one(db)
+        await db.execute(f"ALTER TABLE {QUARANTINE_TABLE} ADD COLUMN retired_bytes TEXT")
+        store = SavedItemsStore(db, agent_id=AGENT)
+        await db.execute(
+            f"UPDATE {QUARANTINE_TABLE} SET retired_bytes = ? WHERE id = ?",
+            ("legacy", quarantined),
+        )
+        before = await _state(db)
+
+        with pytest.raises(ValueError, match="retired_bytes"):
+            await store.restore_duplicate(quarantined)
+        assert await _state(db) == before
+
+        # With nothing in the retired column the restore goes ahead.
+        await db.execute(
+            f"UPDATE {QUARANTINE_TABLE} SET retired_bytes = NULL WHERE id = ?",
+            (quarantined,),
+        )
+        await store.restore_duplicate(quarantined)
+        assert [row[0] for row in await _rows(db)] == [quarantined]
+        assert [row[0] for row in (await _state(db))[1]] == [live]
+
+
+async def test_a_non_string_source_ref_is_refused(backend, tmp_path):
+    async with _database(backend, tmp_path) as db:
+        store = SavedItemsStore(db, agent_id=AGENT)
+        with pytest.raises(TypeError, match="source_ref"):
+            await store.save_item(
+                item_type="stash", name="n", content="body",
+                source_type="web", source_ref=123, compute_embedding=False,
+            )
+        assert await _rows(db) == []
+
+
+async def test_the_move_keeps_an_update_committed_while_it_waited(backend, tmp_path):
+    """A writer holding an update to a duplicate when the migration starts:
+    the quarantine must hold the updated row, not the version read before the
+    writer committed."""
+    async with _database(backend, tmp_path, core_schema=False) as db:
+        await db.execute(_TABLE)
+        await _seed(db, [
+            ("old", AGENT, "stash", "h1", None, None, None, 0),
+            ("new", AGENT, "stash", "h1", None, None, None, 5),
+        ])
+        updated, release = asyncio.Event(), asyncio.Event()
+
+        async def writer():
+            async with db.transaction():
+                await db.execute(
+                    "UPDATE saved_items SET name = ? WHERE id = ?", ("renamed", "new"),
+                )
+                updated.set()
+                await release.wait()
+
+        writing = asyncio.create_task(writer())
+        await asyncio.wait_for(updated.wait(), 5)
+        migrating = asyncio.create_task(migrate_saved_items_identity_unique(db))
+        await asyncio.sleep(0.5)
+        release.set()
+        await writing
+        assert await asyncio.wait_for(migrating, 10) == 1
+
+        assert await db.fetchall(
+            f"SELECT id, name, kept_id FROM {QUARANTINE_TABLE}", (),
+        ) == [("new", "renamed", "old")]
+
+
 async def test_a_new_database_gets_the_identity_index(backend, tmp_path):
     async with _database(backend, tmp_path) as db:
         assert await db._index_exists(SAVED_ITEMS_IDENTITY_INDEX, "saved_items")
@@ -521,6 +616,46 @@ async def test_a_merge_import_keeps_the_agents_own_copy_of_an_item(backend, tmp_
         assert importer.stats == {"saved_items_imported": 0, "saved_items_already_held": 2}
         if vector_stored:
             assert (await store.get_by_id(local.id)).embedding is not None
+        # The packaged copies are kept, not dropped (rv-4532b).
+        assert await db.fetchall(
+            f"SELECT name, kept_id, moved_by FROM {QUARANTINE_TABLE} ORDER BY id", (),
+        ) == [("imported", local.id, "import"), ("imported", local.id, "import")]
+
+
+async def test_a_package_holding_one_item_twice_quarantines_the_second(backend, tmp_path):
+    """Into an agent without the item (as after replace mode clears it): the
+    first copy goes live, the second to quarantine, even when its content
+    differs under the same hash. A repeat import adds nothing."""
+    from kestrel_sovereign.identity.importer import IdentityImporter
+
+    async with _database(backend, tmp_path) as db:
+        importer = IdentityImporter.__new__(IdentityImporter)
+        importer.db = db
+        importer.stats = {}
+        first = {
+            "id": "pkg-1", "item_type": "stash", "name": "first",
+            "content": "body", "content_hash": "h1",
+        }
+        package = [first, dict(first, id="pkg-2", name="second", content="other body")]
+
+        await importer._import_saved_items(AGENT, package)
+
+        (live_id, live_name), = await _rows(db)
+        assert live_name == "first"
+        assert await db.fetchall(
+            f"SELECT name, content, kept_id, moved_by FROM {QUARANTINE_TABLE}", (),
+        ) == [("second", "other body", live_id, "import")]
+        assert importer.stats == {"saved_items_imported": 1, "saved_items_already_held": 1}
+
+        importer.stats = {}
+        await importer._import_saved_items(AGENT, package)
+        assert await db.fetchval(f"SELECT COUNT(*) FROM {QUARANTINE_TABLE}", ()) == 1
+        assert [name for _, name in await _rows(db)] == ["first"]
+
+        # And it can be brought back.
+        quarantined_id = await db.fetchval(f"SELECT id FROM {QUARANTINE_TABLE}", ())
+        restored = await SavedItemsStore(db, agent_id=AGENT).restore_duplicate(quarantined_id)
+        assert restored.content == "other body"
 
 
 async def test_an_imported_item_the_agent_lacks_is_added(backend, tmp_path):
