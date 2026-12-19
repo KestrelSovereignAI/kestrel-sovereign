@@ -9,6 +9,7 @@ Provides:
 Auth priority: OAuth session → JWT Bearer → API key header
 """
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -28,6 +29,7 @@ from authlib.integrations.starlette_client.apps import StarletteOAuth2App
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from joserfc.errors import JoseError
+from joserfc.jwk import KeySet
 from pydantic import BaseModel, EmailStr
 
 from kestrel_sovereign.api_errors import api_error_response
@@ -124,28 +126,60 @@ def _authorization_params(setting: str) -> dict[str, str]:
     return params
 
 
+def _require_https_url(value: object, field: str, *, allow_query: bool = True) -> None:
+    message = f"{field} must be a valid HTTPS URL"
+    if not isinstance(value, str) or any(char.isspace() or char in "{}#" for char in value):
+        raise ValueError(message)
+    try:
+        url = urlsplit(value)
+        port = url.port
+    except ValueError as exc:
+        raise ValueError(message) from exc
+    if (
+        url.scheme != "https"
+        or not url.hostname
+        or url.username is not None
+        or port == 0
+        or (not allow_query and "?" in value)
+    ):
+        raise ValueError(message)
+
+
 class _OIDCBrowserClient(StarletteOAuth2App):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._discovery_lock = asyncio.Lock()
+
     async def load_server_metadata(self):
+        # Authlib caches before validating. Serialize fetch and validation so
+        # concurrent discovery responses cannot merge into each other.
+        async with self._discovery_lock:
+            try:
+                metadata = await super().load_server_metadata()
+                for field in ("issuer", "authorization_endpoint", "token_endpoint", "jwks_uri"):
+                    _require_https_url(
+                        metadata.get(field), f"OIDC discovery {field}", allow_query=field != "issuer"
+                    )
+            except TypeError as exc:
+                # Authlib stamps the decoded discovery document as a mapping.
+                self.server_metadata.clear()
+                raise ValueError("OIDC discovery must return a JSON object") from exc
+            except ValueError:
+                self.server_metadata.clear()
+                raise
+            return metadata
+
+    async def fetch_jwk_set(self, force=False):
+        jwks = await super().fetch_jwk_set(force)
         try:
-            metadata = await super().load_server_metadata()
-        except TypeError as exc:
-            # Authlib stamps the decoded discovery document before returning it.
-            raise ValueError("OIDC discovery must return a JSON object") from exc
-        for field in ("issuer", "authorization_endpoint", "token_endpoint", "jwks_uri"):
-            value = metadata.get(field)
-            if not isinstance(value, str) or any(c.isspace() or c in "{}" for c in value):
-                raise ValueError(f"OIDC discovery requires a valid {field}")
-            url = urlsplit(value)
-            if (
-                url.scheme != "https"
-                or not url.hostname
-                or url.username is not None
-                or url.port == 0
-                or "#" in value
-                or (field == "issuer" and "?" in value)
-            ):
-                raise ValueError(f"OIDC discovery requires a valid HTTPS {field}")
-        return metadata
+            keys = jwks.get("keys") if isinstance(jwks, dict) else None
+            if not isinstance(keys, list) or not keys or any(not isinstance(key, dict) for key in keys):
+                raise ValueError("OIDC signing keys must be a nonempty JWK Set")
+            KeySet.import_key_set(jwks)
+        except (JoseError, KeyError, TypeError, ValueError) as exc:
+            self.server_metadata.pop("jwks", None)
+            raise ValueError("OIDC provider returned an invalid JWK Set") from exc
+        return jwks
 
     async def save_authorize_data(self, request, **kwargs):
         # Authlib's callback needs the redirect URI, PKCE verifier, and nonce.
@@ -180,8 +214,8 @@ def register_oauth(app: FastAPI) -> None:
             metadata_url = os.environ[f"{prefix}METADATA_URL"]
             client_id = os.environ[f"{prefix}CLIENT_ID"].strip()
             secret = os.environ[f"{prefix}CLIENT_SECRET"].strip()
-        metadata = urlsplit(metadata_url)
-        if metadata.scheme != "https" or not metadata.hostname or not client_id or not secret:
+        _require_https_url(metadata_url, f"{prefix}METADATA_URL")
+        if not client_id or not secret:
             raise ValueError(f"Incomplete OIDC configuration for {provider}")
 
         subjects = json.loads(os.getenv(f"{prefix}SUBJECT_EMAILS", "{}"))

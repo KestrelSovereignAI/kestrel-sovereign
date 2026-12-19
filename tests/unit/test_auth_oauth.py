@@ -465,21 +465,105 @@ def test_discovery_transport_timeout_returns_502(app, client, monkeypatch):
 def test_invalid_discovery_cannot_start_an_oidc_attempt(app, client, monkeypatch, field, value):
     import httpx2
 
+    valid_document = _discovery_document("https://issuer.example.test")
     if field is None:
         discovery = value
     else:
-        discovery = _discovery_document("https://issuer.example.test")
+        discovery = dict(valid_document)
         if value is None:
             del discovery[field]
         else:
             discovery[field] = value
     google = app.state.sign_in_providers["google"]["client"]
-    _set_provider_transport(monkeypatch, google, lambda request: httpx2.Response(200, json=discovery))
+    discovery_replies = iter((discovery, valid_document))
+    _set_provider_transport(
+        monkeypatch, google, lambda request: httpx2.Response(200, json=next(discovery_replies))
+    )
 
     response = client.get("/auth/login", follow_redirects=False)
     assert response.status_code == 502
     assert "location" not in response.headers
     assert "set-cookie" not in response.headers
+    recovered = client.get("/auth/login", follow_redirects=False)
+    assert recovered.status_code == 302
+    assert urlsplit(recovered.headers["location"]).netloc == "issuer.example.test"
+
+
+@pytest.mark.parametrize(
+    "invalid_jwks",
+    [
+        pytest.param({}, id="missing-keys"),
+        pytest.param([], id="wrong-document-type"),
+        pytest.param({"keys": []}, id="no-keys"),
+        pytest.param({"keys": [{}]}, id="missing-key-type"),
+    ],
+)
+def test_callback_recovers_after_malformed_provider_keys(app, client, monkeypatch, invalid_jwks):
+    import httpx2
+    from joserfc import jwt
+    from joserfc.jwk import RSAKey
+
+    issuer = "https://issuer.example.test"
+    google = app.state.sign_in_providers["google"]["client"]
+    google.server_metadata.update(_discovery_document(issuer), _loaded_at=1)
+    signing_key = RSAKey.generate_key(parameters={"kid": "provider-test"})
+    jwks_replies = iter((invalid_jwks, {"keys": [signing_key.as_dict()]}))
+    nonce = None
+
+    def provider_response(request):
+        if request.url.path == "/jwks":
+            return httpx2.Response(200, json=next(jwks_replies))
+        assert request.url.path == "/token"
+        now = int(time.time())
+        id_token = jwt.encode(
+            {"alg": "RS256", "kid": "provider-test"},
+            {
+                "iss": issuer,
+                "aud": google.client_id,
+                "sub": "test-subject",
+                "email": "allowed@gmail.com",
+                "email_verified": True,
+                "iat": now,
+                "exp": now + 120,
+                "nonce": nonce,
+            },
+            signing_key,
+        )
+        return httpx2.Response(200, json={"id_token": id_token, "token_type": "Bearer"})
+
+    _set_provider_transport(monkeypatch, google, provider_response)
+    for expected_status in (400, 302):
+        start = client.get("/auth/login", follow_redirects=False)
+        assert start.status_code == 302
+        query = parse_qs(urlsplit(start.headers["location"]).query)
+        nonce = query["nonce"][0]
+        response = client.get(
+            "/auth/callback",
+            params={"state": query["state"][0], "code": "test-code"},
+            follow_redirects=False,
+        )
+        assert response.status_code == expected_status
+        if expected_status == 400:
+            assert "jwks" not in google.server_metadata
+            assert client.get("/auth/me").status_code == 401
+
+    assert client.get("/auth/me").json()["email"] == "allowed@gmail.com"
+
+
+@pytest.mark.parametrize("port", ["wrong", "-1", "0", "65536"])
+def test_registration_rejects_invalid_discovery_url_port(app, monkeypatch, port):
+    from kestrel_sovereign.endpoints.auth_oauth import register_oauth
+
+    monkeypatch.setenv("OIDC_PROVIDERS", "example")
+    monkeypatch.setenv(
+        "OIDC_EXAMPLE_METADATA_URL", f"https://issuer.example.test:{port}/.well-known/openid-configuration"
+    )
+    monkeypatch.setenv("OIDC_EXAMPLE_CLIENT_ID", "test-client")
+    monkeypatch.setenv("OIDC_EXAMPLE_CLIENT_SECRET", "test-secret")
+    monkeypatch.setenv("OIDC_EXAMPLE_SUBJECT_EMAILS", '{"subject":"operator@example.test"}')
+
+    with pytest.raises(ValueError, match="OIDC_EXAMPLE_METADATA_URL"):
+        register_oauth(app)
 
 
 @pytest.mark.parametrize(

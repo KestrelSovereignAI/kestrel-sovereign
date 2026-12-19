@@ -633,6 +633,11 @@ def test_build_smoke_env_inherits_no_kestrel_setting_or_credential(tmp_path):
         "KESTREL_HOME": "/srv/live",
         "KESTREL_DATABASE_URL": "postgresql://primary/live",
         "KESTREL_SOVEREIGN_TRUST_ROOT_PATH": "/srv/live/trust-root.json",
+        "OIDC_PROVIDERS": "microsoft",
+        "OIDC_MICROSOFT_METADATA_URL": "https://issuer.example.test/.well-known/openid-configuration",
+        "OIDC_MICROSOFT_CLIENT_ID": "configured-client",
+        "OIDC_MICROSOFT_CLIENT_SECRET": "configured-secret",
+        "OIDC_MICROSOFT_SUBJECT_EMAILS": '{"subject":"operator@example.test"}',
         "ANTHROPIC_API_KEY": "sk-ant-prod",
         "OPENROUTER_API_KEY": "sk-or-prod",
         "ANTHROPIC_AUTH_TOKEN": "oauth-prod",
@@ -657,6 +662,7 @@ def test_build_smoke_env_inherits_no_kestrel_setting_or_credential(tmp_path):
         "KESTREL_SOVEREIGN_TRUST_ROOT_PATH",
     ):
         assert name not in env, name
+    assert not any(name.startswith("OIDC_") for name in env)
     # Every KESTREL_* setting is the instance's own.
     assert {k: v for k, v in env.items() if k.startswith("KESTREL_")} == {
         "KESTREL_HOME": str(home),
