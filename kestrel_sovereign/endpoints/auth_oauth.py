@@ -26,6 +26,7 @@ import httpx2
 from authlib.common.errors import AuthlibBaseError
 from authlib.integrations.starlette_client import OAuth
 from authlib.integrations.starlette_client.apps import StarletteOAuth2App
+from authlib.oidc.core import UserInfo
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from joserfc.errors import JoseError
@@ -133,7 +134,9 @@ def _require_https_url(value: object, field: str, *, allow_query: bool = True) -
     try:
         url = urlsplit(value)
         port = url.port
-    except ValueError as exc:
+        # Validate with the same parser Authlib's HTTP transport uses.
+        httpx2.URL(value)
+    except (httpx2.InvalidURL, ValueError) as exc:
         raise ValueError(message) from exc
     if (
         url.scheme != "https"
@@ -180,6 +183,19 @@ class _OIDCBrowserClient(StarletteOAuth2App):
             self.server_metadata.pop("jwks", None)
             raise ValueError("OIDC provider returned an invalid JWK Set") from exc
         return jwks
+
+    async def fetch_access_token(self, redirect_uri=None, **kwargs):
+        try:
+            token = await super().fetch_access_token(redirect_uri=redirect_uri, **kwargs)
+        except (OverflowError, TypeError) as exc:
+            # Authlib converts provider token expiry fields into integer timestamps.
+            raise ValueError("OIDC provider returned invalid token data") from exc
+        id_token = token.get("id_token")
+        if not isinstance(id_token, str) or not id_token.strip():
+            raise ValueError("OIDC token response must include an ID token")
+        if isinstance(token.get("expires_in"), (dict, list)):
+            raise ValueError("OIDC token response has an invalid expiry")
+        return token
 
     async def save_authorize_data(self, request, **kwargs):
         # Authlib's callback needs the redirect URI, PKCE verifier, and nonce.
@@ -230,6 +246,9 @@ def register_oauth(app: FastAPI) -> None:
         token_auth_method = os.getenv(f"{prefix}TOKEN_AUTH_METHOD", "client_secret_basic")
         if token_auth_method not in {"client_secret_basic", "client_secret_post"}:
             raise ValueError(f"{prefix}TOKEN_AUTH_METHOD must be client_secret_basic or client_secret_post")
+        scopes = os.getenv(f"{prefix}SCOPES", "openid email profile").split()
+        if "openid" not in scopes:
+            raise ValueError(f"{prefix}SCOPES must include openid")
         client = oauth.register(
             name=provider,
             client_cls=_OIDCBrowserClient,
@@ -238,7 +257,7 @@ def register_oauth(app: FastAPI) -> None:
             server_metadata_url=metadata_url,
             authorize_params=_authorization_params(f"{prefix}AUTHORIZATION_PARAMS"),
             client_kwargs={
-                "scope": "openid email profile",
+                "scope": " ".join(scopes),
                 "code_challenge_method": "S256",
                 "token_endpoint_auth_method": token_auth_method,
             },
@@ -319,11 +338,13 @@ async def provider_callback(request: Request, provider: str):
     client = config["client"]
     try:
         token = await client.authorize_access_token(request)
+        userinfo = token.get("userinfo")
+        if not isinstance(userinfo, UserInfo):
+            raise ValueError("OIDC sign-in did not return validated ID token claims")
     except (AuthlibBaseError, JoseError, httpx.HTTPError, httpx2.HTTPError, ValueError):
         logger.warning("OIDC sign-in failed for %s", provider)
         return HTMLResponse("<h2>Could not complete sign-in</h2>", status_code=400)
 
-    userinfo = token.get("userinfo") or {}
     subject = userinfo.get(config["subject_claim"])
     email = config["subjects"].get(subject) if isinstance(subject, str) else None
     if email is None and config["verified_email"] and userinfo.get("email_verified") is True:

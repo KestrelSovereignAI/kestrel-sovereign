@@ -86,6 +86,8 @@ class TestOAuthEndpoints:
         resp = client.get("/auth/login", follow_redirects=False)
         assert resp.status_code in (302, 303)
         assert "accounts.google.com" in resp.headers.get("location", "")
+        params = parse_qs(urlsplit(resp.headers["location"]).query)
+        assert params["scope"] == ["openid email profile"]
 
     def test_logout_clears_session(self, client):
         """Test /auth/logout clears session and redirects."""
@@ -295,9 +297,10 @@ def test_provider_picker_and_microsoft_redirect(app, client, monkeypatch):
     monkeypatch.setenv("OIDC_MICROSOFT_CLIENT_ID", "microsoft-test-client")
     monkeypatch.setenv("OIDC_MICROSOFT_CLIENT_SECRET", "microsoft-test-secret")
     monkeypatch.setenv("OIDC_MICROSOFT_SUBJECT_EMAILS", '{"user-id":"allowed@gmail.com"}')
+    monkeypatch.setenv("OIDC_MICROSOFT_SCOPES", "openid")
     register_oauth(app)
     microsoft = app.state.sign_in_providers["microsoft"]["client"]
-    microsoft.server_metadata.update(_discovery_document(issuer), _loaded_at=1)
+    microsoft.server_metadata.update(_discovery_document(issuer), _loaded_at=1, scopes_supported=["openid"])
 
     picker = client.get("/auth/login")
     assert "Sign in with Google" in picker.text
@@ -307,6 +310,7 @@ def test_provider_picker_and_microsoft_redirect(app, client, monkeypatch):
     url = urlsplit(start.headers["location"])
     assert url.netloc == "login.microsoftonline.com"
     params = parse_qs(url.query)
+    assert params["scope"] == ["openid"]
     assert params["redirect_uri"] == ["http://testserver/auth/callback/microsoft"]
     assert params["code_challenge_method"] == ["S256"]
     assert params["nonce"]
@@ -455,6 +459,7 @@ def test_discovery_transport_timeout_returns_502(app, client, monkeypatch):
         ("authorization_endpoint", "http://issuer.example.test/authorize"),
         ("token_endpoint", None),
         ("token_endpoint", "/token"),
+        ("token_endpoint", "https://999.999.999.999/token"),
         ("jwks_uri", None),
         ("jwks_uri", 7),
         ("jwks_uri", "https://issuer.example.test:wrong/jwks"),
@@ -564,6 +569,74 @@ def test_registration_rejects_invalid_discovery_url_port(app, monkeypatch, port)
 
     with pytest.raises(ValueError, match="OIDC_EXAMPLE_METADATA_URL"):
         register_oauth(app)
+
+
+@pytest.mark.parametrize("scopes", ["", "email profile", "OpenID"])
+def test_configured_scopes_must_include_openid(app, monkeypatch, scopes):
+    from kestrel_sovereign.endpoints.auth_oauth import register_oauth
+
+    monkeypatch.setenv("OIDC_GOOGLE_SCOPES", scopes)
+    with pytest.raises(ValueError, match="OIDC_GOOGLE_SCOPES must include openid"):
+        register_oauth(app)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param({"access_token": "provider-token"}, id="missing-id-token"),
+        pytest.param(
+            {"access_token": "provider-token", "userinfo": {"email": "allowed@gmail.com", "email_verified": True}},
+            id="raw-user-info",
+        ),
+        pytest.param({"id_token": None}, id="null-id-token"),
+        pytest.param({"id_token": []}, id="invalid-id-token-type"),
+        pytest.param({"id_token": "token", "expires_in": [60]}, id="invalid-expiry-type"),
+        pytest.param({"id_token": "token", "expires_in": []}, id="empty-list-expiry"),
+    ],
+)
+def test_callback_rejects_incomplete_or_malformed_provider_token_response(app, client, monkeypatch, response):
+    import httpx2
+
+    google = app.state.sign_in_providers["google"]["client"]
+    google.server_metadata.update(_discovery_document("https://issuer.example.test"), _loaded_at=1)
+
+    def provider_response(request):
+        assert request.url.path == "/token"
+        return httpx2.Response(200, json=response)
+
+    _set_provider_transport(monkeypatch, google, provider_response)
+    start = client.get("/auth/login", follow_redirects=False)
+    query = parse_qs(urlsplit(start.headers["location"]).query)
+    callback = client.get("/auth/callback", params={"state": query["state"][0], "code": "test-code"})
+    assert callback.status_code == 400
+    assert client.get("/auth/me").status_code == 401
+
+
+def test_callback_requires_authlib_parsed_claims_even_when_id_token_field_is_present(app, client, monkeypatch):
+    import httpx2
+
+    google = app.state.sign_in_providers["google"]["client"]
+    google.server_metadata.update(_discovery_document("https://issuer.example.test"), _loaded_at=1)
+    save_authorize_data = google.save_authorize_data
+
+    async def save_preexisting_session_data(request, **kwargs):
+        kwargs.pop("nonce")
+        await save_authorize_data(request, **kwargs)
+
+    def provider_response(request):
+        assert request.url.path == "/token"
+        return httpx2.Response(200, json={
+            "id_token": "unparsed-token",
+            "userinfo": {"email": "allowed@gmail.com", "email_verified": True},
+        })
+
+    monkeypatch.setattr(google, "save_authorize_data", save_preexisting_session_data)
+    _set_provider_transport(monkeypatch, google, provider_response)
+    start = client.get("/auth/login", follow_redirects=False)
+    query = parse_qs(urlsplit(start.headers["location"]).query)
+    callback = client.get("/auth/callback", params={"state": query["state"][0], "code": "test-code"})
+    assert callback.status_code == 400
+    assert client.get("/auth/me").status_code == 401
 
 
 @pytest.mark.parametrize(
