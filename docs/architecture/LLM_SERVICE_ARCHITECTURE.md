@@ -526,7 +526,8 @@ Current execution truth as of 2026-05-31:
   rather than silently using an unrelated embedding service.
 - RAG and saved-item vector search consume embeddings through storage/vector
   backends once embeddings are written.
-- An Ollama route may set `embedding_keep_alive` (`"24h"`, seconds, or `-1`),
+- An Ollama route may set `embedding_keep_alive` (a duration string such as
+  `"24h"`, seconds as a number, or the number `-1` to keep it loaded),
   sent as Ollama's `keep_alive` on every embedding request. Every turn embeds
   its query, so on a host where other workloads share the Ollama server, the
   default five-minute keep-alive lets the embedding model be evicted between
