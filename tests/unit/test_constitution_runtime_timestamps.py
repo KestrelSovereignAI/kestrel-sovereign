@@ -80,6 +80,8 @@ def test_optional_and_legacy_naive_runtime_parameters_keep_utc_contract(backend_
         assert parameter == "2026-10-09T13:57:00+00:00"
 
 
-def test_generic_legacy_timestamp_binding_is_not_changed():
+def test_generic_legacy_timestamp_binding_stays_naive_utc():
+    # A plain datetime still binds naive (legacy TIMESTAMP columns); its
+    # offset is applied first, so the stored wall time is UTC (#4533).
     aware = datetime(2026, 10, 9, 8, 57, tzinfo=timezone(timedelta(hours=-5)))
-    assert PostgresBackend._strip_tz((aware,)) == (aware.replace(tzinfo=None),)
+    assert PostgresBackend._strip_tz((aware,)) == (datetime(2026, 10, 9, 13, 57),)
