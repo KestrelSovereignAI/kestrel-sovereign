@@ -24,6 +24,7 @@ import httpx
 import httpx2
 from authlib.common.errors import AuthlibBaseError
 from authlib.integrations.starlette_client import OAuth
+from authlib.integrations.starlette_client.apps import StarletteOAuth2App
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from joserfc.errors import JoseError
@@ -123,6 +124,36 @@ def _authorization_params(setting: str) -> dict[str, str]:
     return params
 
 
+class _OIDCBrowserClient(StarletteOAuth2App):
+    async def load_server_metadata(self):
+        try:
+            metadata = await super().load_server_metadata()
+        except TypeError as exc:
+            # Authlib stamps the decoded discovery document before returning it.
+            raise ValueError("OIDC discovery must return a JSON object") from exc
+        for field in ("issuer", "authorization_endpoint", "token_endpoint", "jwks_uri"):
+            value = metadata.get(field)
+            if not isinstance(value, str) or any(c.isspace() or c in "{}" for c in value):
+                raise ValueError(f"OIDC discovery requires a valid {field}")
+            url = urlsplit(value)
+            if (
+                url.scheme != "https"
+                or not url.hostname
+                or url.username is not None
+                or url.port == 0
+                or "#" in value
+                or (field == "issuer" and "?" in value)
+            ):
+                raise ValueError(f"OIDC discovery requires a valid HTTPS {field}")
+        return metadata
+
+    async def save_authorize_data(self, request, **kwargs):
+        # Authlib's callback needs the redirect URI, PKCE verifier, and nonce.
+        # The authorization URL can contain much larger broker routing parameters.
+        fields = ("state", "redirect_uri", "code_verifier", "nonce")
+        await super().save_authorize_data(request, **{name: kwargs[name] for name in fields if name in kwargs})
+
+
 def register_oauth(app):
     """Load the configured OIDC clients and authorization policy for this app."""
     providers = {}
@@ -162,6 +193,7 @@ def register_oauth(app):
             raise ValueError(f"{prefix}TOKEN_AUTH_METHOD must be client_secret_basic or client_secret_post")
         client = oauth.register(
             name=provider,
+            client_cls=_OIDCBrowserClient,
             client_id=client_id,
             client_secret=secret,
             server_metadata_url=metadata_url,
@@ -247,10 +279,6 @@ async def provider_callback(request: Request, provider: str):
         return HTMLResponse("<h2>Sign-in provider unavailable</h2>", status_code=404)
     client = config["client"]
     try:
-        metadata = await client.load_server_metadata()
-        issuer = metadata.get("issuer")
-        if not isinstance(issuer, str) or urlsplit(issuer).scheme != "https" or "{" in issuer:
-            raise ValueError("A fixed HTTPS OIDC issuer is required")
         token = await client.authorize_access_token(request)
     except (AuthlibBaseError, JoseError, httpx.HTTPError, httpx2.HTTPError, ValueError):
         logger.warning("OIDC sign-in failed for %s", provider)

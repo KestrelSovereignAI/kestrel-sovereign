@@ -56,21 +56,33 @@ def client(app):
     return TestClient(app)
 
 
+def _discovery_document(issuer):
+    return {
+        "issuer": issuer,
+        "authorization_endpoint": issuer + "/authorize",
+        "token_endpoint": issuer + "/token",
+        "jwks_uri": issuer + "/jwks",
+    }
+
+
+def _set_provider_transport(monkeypatch, provider_client, handler):
+    import httpx2
+    from authlib.integrations.httpx_client import AsyncOAuth2Client
+
+    class ProviderHTTPClient(AsyncOAuth2Client):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, transport=httpx2.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(provider_client, "client_cls", ProviderHTTPClient)
+
+
 class TestOAuthEndpoints:
     """Test OAuth login/callback/logout/me endpoints."""
 
-    def test_login_redirects_to_google(self, client, app, monkeypatch):
+    def test_login_redirects_to_google(self, client, app):
         """Test /auth/login redirects to Google OAuth."""
-        from fastapi.responses import RedirectResponse
-
-        # Mock the OAuth redirect to avoid real network calls
-        mock_redirect = RedirectResponse(
-            url="https://accounts.google.com/o/oauth2/auth?client_id=test&redirect_uri=http://testserver/auth/callback",
-            status_code=302
-        )
-
         google = app.state.sign_in_providers["google"]["client"]
-        monkeypatch.setattr(google, "authorize_redirect", AsyncMock(return_value=mock_redirect))
+        google.server_metadata.update(_discovery_document("https://accounts.google.com"), _loaded_at=1)
         resp = client.get("/auth/login", follow_redirects=False)
         assert resp.status_code in (302, 303)
         assert "accounts.google.com" in resp.headers.get("location", "")
@@ -285,11 +297,7 @@ def test_provider_picker_and_microsoft_redirect(app, client, monkeypatch):
     monkeypatch.setenv("OIDC_MICROSOFT_SUBJECT_EMAILS", '{"user-id":"allowed@gmail.com"}')
     register_oauth(app)
     microsoft = app.state.sign_in_providers["microsoft"]["client"]
-    microsoft.server_metadata.update({
-        "_loaded_at": 1,
-        "issuer": issuer,
-        "authorization_endpoint": "https://login.microsoftonline.com/example-tenant/oauth2/v2.0/authorize",
-    })
+    microsoft.server_metadata.update(_discovery_document(issuer), _loaded_at=1)
 
     picker = client.get("/auth/login")
     assert "Sign in with Google" in picker.text
@@ -328,11 +336,11 @@ def test_broker_routes_social_sign_in_on_the_same_issuer(app, client, monkeypatc
     for provider, upstream in routes.items():
         assert f"Sign in with {provider.title()}" in picker.text
         configured_client = app.state.sign_in_providers[provider]["client"]
-        configured_client.server_metadata.update({
-            "_loaded_at": 1,
-            "issuer": issuer,
-            "authorization_endpoint": "https://broker.example.test/oauth2/authorize",
-        })
+        configured_client.server_metadata.update(
+            _discovery_document(issuer),
+            _loaded_at=1,
+            authorization_endpoint="https://broker.example.test/oauth2/authorize",
+        )
         actual_auth_method = configured_client.client_kwargs["token_endpoint_auth_method"]
         expected_auth_method = "client_secret_post" if provider == "amazon" else "client_secret_basic"
         assert actual_auth_method == expected_auth_method
@@ -362,13 +370,14 @@ def test_broker_routes_social_sign_in_on_the_same_issuer(app, client, monkeypatc
 )
 def test_sign_in_callback_applies_subject_and_email_policy(app, client, monkeypatch, provider, claims, status):
     import httpx2
-    from authlib.integrations.httpx_client import AsyncOAuth2Client
+    from authlib.oauth2.rfc7636 import create_s256_code_challenge
     from joserfc import jwt
     from joserfc.jwk import RSAKey
 
     from kestrel_sovereign.endpoints.auth_oauth import register_oauth
 
     issuer = "https://issuer.example.test"
+    broker_context = "r" * 5000 if provider == "microsoft" and status == 302 else None
     if provider == "microsoft":
         settings = {
             "OIDC_PROVIDERS": "microsoft",
@@ -382,19 +391,22 @@ def test_sign_in_callback_applies_subject_and_email_policy(app, client, monkeypa
         }
         for name, value in settings.items():
             monkeypatch.setenv(name, value)
+        if broker_context:
+            monkeypatch.setenv(
+                "OIDC_MICROSOFT_AUTHORIZATION_PARAMS", json.dumps({"login_hint": broker_context})
+            )
         register_oauth(app)
 
     configured = app.state.sign_in_providers[provider]["client"]
     signing_key = RSAKey.generate_key(parameters={"kid": "provider-test"})
-    configured.server_metadata.update({
-        "_loaded_at": 1,
-        "issuer": issuer,
-        "authorization_endpoint": issuer + "/authorize",
-        "token_endpoint": issuer + "/token",
-        "jwks": {"keys": [signing_key.as_dict()]},
-    })
+    configured.server_metadata.update(
+        _discovery_document(issuer), _loaded_at=1, jwks={"keys": [signing_key.as_dict()]}
+    )
     start = client.get(f"/auth/login?provider={provider}", follow_redirects=False)
     query = parse_qs(urlsplit(start.headers["location"]).query)
+    if broker_context:
+        assert query["login_hint"] == [broker_context]
+        assert len(start.headers["set-cookie"]) < 4096
     now = int(time.time())
     id_token = jwt.encode(
         {"alg": "RS256", "kid": "provider-test"},
@@ -405,14 +417,13 @@ def test_sign_in_callback_applies_subject_and_email_policy(app, client, monkeypa
 
     def issue_token(request):
         assert request.url.path == "/token"
+        body = parse_qs(request.content.decode())
+        assert body["redirect_uri"] == query["redirect_uri"]
+        assert create_s256_code_challenge(body["code_verifier"][0]) == query["code_challenge"][0]
         return httpx2.Response(200, json={"id_token": id_token, "access_token": "provider-token",
                                         "token_type": "Bearer"})
 
-    class TestTokenClient(AsyncOAuth2Client):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, transport=httpx2.MockTransport(issue_token), **kwargs)
-
-    monkeypatch.setattr(configured, "client_cls", TestTokenClient)
+    _set_provider_transport(monkeypatch, configured, issue_token)
     callback = urlsplit(query["redirect_uri"][0]).path
     result = client.get(callback, params={"state": query["state"][0], "code": "test-code"},
                         follow_redirects=False)
@@ -431,6 +442,44 @@ def test_discovery_transport_timeout_returns_502(app, client, monkeypatch):
     google = app.state.sign_in_providers["google"]["client"]
     monkeypatch.setattr(google, "load_server_metadata", AsyncMock(side_effect=httpx2.ConnectTimeout("timeout")))
     assert client.get("/auth/login").status_code == 502
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("issuer", None),
+        ("issuer", "https://issuer.example.test/{tenantid}"),
+        ("issuer", "https://issuer.example.test?tenant=example"),
+        ("issuer", "https://issuer.example.test?"),
+        ("authorization_endpoint", None),
+        ("authorization_endpoint", "http://issuer.example.test/authorize"),
+        ("token_endpoint", None),
+        ("token_endpoint", "/token"),
+        ("jwks_uri", None),
+        ("jwks_uri", 7),
+        ("jwks_uri", "https://issuer.example.test:wrong/jwks"),
+        ("jwks_uri", "https://issuer.example.test/jwks#"),
+        (None, ["discovery must be an object"]),
+    ],
+)
+def test_invalid_discovery_cannot_start_an_oidc_attempt(app, client, monkeypatch, field, value):
+    import httpx2
+
+    if field is None:
+        discovery = value
+    else:
+        discovery = _discovery_document("https://issuer.example.test")
+        if value is None:
+            del discovery[field]
+        else:
+            discovery[field] = value
+    google = app.state.sign_in_providers["google"]["client"]
+    _set_provider_transport(monkeypatch, google, lambda request: httpx2.Response(200, json=discovery))
+
+    response = client.get("/auth/login", follow_redirects=False)
+    assert response.status_code == 502
+    assert "location" not in response.headers
+    assert "set-cookie" not in response.headers
 
 
 @pytest.mark.parametrize(
