@@ -938,3 +938,31 @@ async def test_a_revision_that_may_scale_to_zero_is_promoted_from_zero(seeded):
     revision.replicas = 0
     await seeded.provider.promote(created)
     assert _traffic(seeded) == {created.name: 100}
+
+
+async def test_a_revision_running_at_its_maximum_is_ready_and_promoted(seeded):
+    """``minReplicas == maxReplicas`` (Frinz prod runs 1/1) reads
+    ``RunningAtMaxScale``, which is running: a release that refused it stopped
+    at promote after a passing health gate (rel-20261219-004433-1408bc)."""
+    profile = dataclasses.replace(seeded.profile, min_instances=1, max_instances=1)
+    created = await seeded.provider.create_revision(
+        seeded.new_image, profile, seeded.refs, revision_suffix="rel-1"
+    )
+    revision = seeded.fake._revision(seeded.service, created.name)
+    assert (revision.running_state, revision.replicas) == ("RunningAtMaxScale", 1)
+    listed = {r.id: r for r in await seeded.provider.list_revisions(profile)}
+    assert listed[created].ready is True
+    await seeded.provider.promote(created)
+    assert _traffic(seeded) == {created.name: 100}
+
+
+async def test_a_holding_revision_woken_to_its_maximum_reads_ready_and_drained(seeded):
+    """A request scales the 0-1 holding revision to one replica, its maximum:
+    Container Apps then reports ``RunningAtMaxScale``, still drained onto it."""
+    _hold_only(seeded)
+    holding = seeded.fake._revision(seeded.service, HOLDING)
+    holding.running_state = "RunningAtMaxScale"
+    holding.replicas = 1
+    (listed,) = await seeded.provider.list_revisions(seeded.profile)
+    assert (listed.holding, listed.ready, listed.replicas) == (True, True, 1)
+    assert drain_shortfalls(listed.id, [listed]) == []
