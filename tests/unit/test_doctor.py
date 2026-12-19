@@ -6016,6 +6016,24 @@ def test_hold_table_reads_are_bounded(tmp_path, monkeypatch):
     assert snapshot.latch_rows == (("agent", "a"), ("agent", "b"))
 
 
+def _environment_running_this_checkout() -> dict[str, str]:
+    """The test process environment, with this checkout first on PYTHONPATH.
+
+    The probe worker is a child process started from another directory, so
+    without this it imports whichever copy of the worker the interpreter has
+    installed, which need not be the code under test.
+    """
+    environment = dict(os.environ)
+    from kestrel_sovereign import doctor
+
+    checkout = str(Path(doctor.__file__).parents[1])
+    inherited = environment.get("PYTHONPATH")
+    environment["PYTHONPATH"] = (
+        os.pathsep.join((checkout, inherited)) if inherited else checkout
+    )
+    return environment
+
+
 @pytest.mark.parametrize("backend", ["postgres"])
 def test_a_probe_query_is_cancelled_on_the_server_at_its_deadline(
     tmp_path, backend
@@ -6032,7 +6050,7 @@ def test_a_probe_query_is_cancelled_on_the_server_at_its_deadline(
     if not url:
         pytest.skip("TEST_POSTGRES_URL is required for the PostgreSQL case")
     marker = f"kestrel-4530-{os.getpid()}-{_time.monotonic_ns()}"
-    environment = dict(os.environ)
+    environment = _environment_running_this_checkout()
     environment["KESTREL_DOCTOR_POSTGRES_TIMEOUT_SECONDS"] = "1"
 
     started = _time.monotonic()
@@ -6153,7 +6171,7 @@ def test_a_role_without_set_config_reads_its_cluster_identity(tmp_path, backend)
         identity = doctor._read_postgres_cluster_identity(
             role_url,
             label="primary",
-            env=dict(os.environ),
+            env=_environment_running_this_checkout(),
             project_dir=tmp_path,
             report=report,
         )
