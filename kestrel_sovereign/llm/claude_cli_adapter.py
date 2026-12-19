@@ -74,12 +74,14 @@ def _protocol_failure(
     reason: str, error_type: type[LLMProtocolError] = LLMProtocolError,
 ) -> LLMProtocolError:
     # Only pass adapter-owned messages. SDK error text can contain conversation
-    # content. The generation boundary keeps user-facing errors generic.
+    # content. The one model-chosen string allowed in is a rejected tool name,
+    # and only in the advertised-name shape (_describe_unadvertised_selection).
+    # The generation boundary keeps user-facing errors generic.
     logger.warning("Claude Plan protocol failure: %s", reason)
     return error_type(reason)
 
 
-_LOGGABLE_TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,96}")
+_LOGGABLE_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,96}", re.ASCII)
 
 
 def _describe_unadvertised_selection(selected: str, names) -> str:

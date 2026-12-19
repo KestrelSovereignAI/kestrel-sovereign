@@ -181,9 +181,20 @@ for line in sys.stdin:
     ("mcp__github__create_issue", "tool from another MCP server: mcp__github__create_issue; 2 advertised"),
     ("say hello to Jason", "Claude Code built-in or unknown tool: <18-character name>; 2 advertised"),
     ("x" * 97, "Claude Code built-in or unknown tool: <97-character name>; 2 advertised"),
+    ("evil.com:443", "Claude Code built-in or unknown tool: <12-character name>; 2 advertised"),
+    ("Jasonさん", "Claude Code built-in or unknown tool: <7-character name>; 2 advertised"),
 ])
 def test_unadvertised_selection_is_described_for_diagnostics(selected, expected):
     assert _describe_unadvertised_selection(selected, {"feature_status", "mcp_list_servers"}) == expected
+
+
+def test_an_unprefixed_mcp_feature_tool_is_named_as_an_advertised_tool():
+    # kestrel-feature-mcp mounts tools as mcp__<server>__<tool>; dropping the
+    # Kestrel prefix from one of those is the realistic production mistake.
+    advertised = {"mcp__github__create_issue", "feature_status"}
+    assert _describe_unadvertised_selection("mcp__github__create_issue", advertised) == (
+        "advertised tool without the mcp__kestrel__ prefix: mcp__github__create_issue; 2 advertised"
+    )
 
 
 @pytest.mark.asyncio
