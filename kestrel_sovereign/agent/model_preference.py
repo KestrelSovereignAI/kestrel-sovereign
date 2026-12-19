@@ -413,9 +413,9 @@ class ModelPreferenceMixin:
         """
         from ..services.sponsor_dispatch import current_dispatch
 
-        if dispatch := current_dispatch():
+        if current_dispatch() is not None:
             # The owner wallet has no role in the sponsor's payment decision.
-            return dispatch.policy.model
+            return self.llm_service.sponsored_model_override()
         wallet = getattr(self, "wallet", None)
         if wallet is None:
             logging.debug("Solvency check skipped: wallet feature is not available.")

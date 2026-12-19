@@ -53,6 +53,19 @@ class TestBackCompat:
 
 
 class TestMandatoryFloor:
+    def test_floor_can_use_rounding_slack(self, monkeypatch):
+        from kestrel_sovereign.agent.token_counter import _discovered_context_limits
+
+        model = "estimated-floor-fixture"
+        floor = 4_001
+        monkeypatch.setitem(_discovered_context_limits, model, 4_096)
+        budget = create_budget(
+            model, elastic=True, mandatory_system_tokens=floor, estimated_payload_floor=floor,
+        )
+        assert budget.total_budget == floor
+        assert budget.system == floor
+        assert sum(allocation.budget for allocation in budget.allocations.values()) == floor
+
     def test_zero_floor_keeps_adaptive_allocations(self):
         elastic = create_budget("gpt-4", elastic=True, mandatory_system_tokens=0)
         adaptive = create_budget("gpt-4", adaptive=True)

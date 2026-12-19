@@ -44,9 +44,12 @@ from .context_stages import (
     microcompact_tool_results,
     EPHEMERAL_NOTICE,
 )
-from .token_counter import TokenCounter, get_token_counter
+from .token_counter import _MODEL_FOR_BUDGET, TokenCounter, get_token_counter
 from .token_budget import TokenBudget, create_budget, DegradedModeError
-from .system_prompt_assembler import MandatorySystemPromptBudgetError
+from .system_prompt_assembler import (
+    MandatorySystemPromptBudgetError,
+    PromptPreamble,
+)
 from .conversation_manager import ConversationManager
 from .salvage import (
     SalvageReason,
@@ -65,6 +68,7 @@ if TYPE_CHECKING:
     from kestrel_sovereign.storage.memory_consolidator import MemoryConsolidator
     from kestrel_sovereign.storage.memory_retriever import MemoryRetriever
     from kestrel_sovereign.llm.service import LLMService
+    from kestrel_sovereign.llm.streaming import PromptAttempt
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +99,14 @@ def get_current_injection_tracking() -> Optional[
     means concurrent dispatches do not see each other's tracking.
     """
     return _INJECTION_TRACKING_VAR.get()
+
+
+def record_serving_prompt_clauses(injected: list[str], dropped: list[str]) -> None:
+    """Publish delivered clause evidence through the turn's shared audit lists."""
+    tracking = get_current_injection_tracking()
+    if tracking is not None and tracking[0] is not None and tracking[1] is not None:
+        tracking[0][:] = injected
+        tracking[1][:] = dropped
 
 
 def reset_injection_tracking() -> None:
@@ -213,11 +225,7 @@ class ContextResult:
     semantic_recall_dependencies: Tuple[Tuple[str, str], ...] = ()
     budget_model: Optional[str] = None
     budgeted_plan_model: Optional[str] = None
-
-
-_MODEL_FOR_BUDGET: ContextVar[Optional[str]] = ContextVar(
-    "kestrel_model_for_budget", default=None,
-)
+    prompt_preamble: Optional[PromptPreamble] = None
 
 
 class ContextManager:
@@ -449,40 +457,73 @@ class ContextManager:
         session_id: Optional[str] = None,
         prepare_turn_model: bool = False,
         model_override: Optional[str] = None,
+        prepare_attempts: bool = False,
+        streaming: bool = False,
+        force_local_only: bool = False,
     ) -> ContextResult:
         """Plan, commit, and render the production context for one turn."""
 
         budget_model = budgeted_plan_model = None
-        if prepare_turn_model:
+        plan = None
+
+        async def build(
+            attempt: Optional["PromptAttempt"], effective_tools: Optional[List[Dict[str, Any]]],
+        ) -> ContextBuildPlan:
+            token = _MODEL_FOR_BUDGET.set(budget_model)
+            try:
+                return await self.build_context_plan(
+                    query=query,
+                    constitution=constitution,
+                    include_briefing=include_briefing,
+                    include_memories=include_memories,
+                    include_rag=include_rag,
+                    privacy_mode=privacy_mode,
+                    emotional_context=emotional_context,
+                    conversation_history=conversation_history,
+                    reflection_guidance=reflection_guidance,
+                    system_prompt_addendum=system_prompt_addendum,
+                    system_prompt_budget_bytes=system_prompt_budget_bytes,
+                    anchored_doctrine=anchored_doctrine,
+                    tools=effective_tools,
+                    mode=ContextBuildMode.LIVE,
+                    session_id=session_id,
+                    model_attempt=attempt,
+                    capture_preamble=prepare_attempts,
+                )
+            finally:
+                _MODEL_FOR_BUDGET.reset(token)
+
+        async def plan_for_route(
+            attempt: "PromptAttempt", effective_tools: Optional[List[Dict[str, Any]]],
+        ) -> bool:
+            nonlocal plan, budget_model
+            budget_model = attempt.budget_model
+            plan = await build(attempt, effective_tools)
+            # Only a pre-retrieval budget refusal can try another route here.
+            return not plan.retryable_route_budget
+
+        if prepare_attempts:
+            prepare = getattr(self._llm_service, "plan_turn_context_for_attempt", None)
+            if inspect.iscoroutinefunction(prepare):
+                await prepare(
+                    model_override, force_local_only=force_local_only, streaming=streaming,
+                    tools=tools, plan=plan_for_route,
+                )
+        elif prepare_turn_model:
             prepare = getattr(self._llm_service, "prepare_turn_context_model", None)
             if inspect.iscoroutinefunction(prepare):
                 budget_model, budgeted_plan_model = await prepare(model_override)
 
+        if plan is None:
+            plan = await build(None, tools)
         token = _MODEL_FOR_BUDGET.set(budget_model)
         try:
-            plan = await self.build_context_plan(
-                query=query,
-                constitution=constitution,
-                include_briefing=include_briefing,
-                include_memories=include_memories,
-                include_rag=include_rag,
-                privacy_mode=privacy_mode,
-                emotional_context=emotional_context,
-                conversation_history=conversation_history,
-                reflection_guidance=reflection_guidance,
-                system_prompt_addendum=system_prompt_addendum,
-                system_prompt_budget_bytes=system_prompt_budget_bytes,
-                anchored_doctrine=anchored_doctrine,
-                tools=tools,
-                mode=ContextBuildMode.LIVE,
-                session_id=session_id,
-            )
             result = await self._commit_and_render_plan(plan)
-            result.budget_model = budget_model
-            result.budgeted_plan_model = budgeted_plan_model
-            return result
         finally:
             _MODEL_FOR_BUDGET.reset(token)
+        result.budget_model = budget_model
+        result.budgeted_plan_model = budgeted_plan_model
+        return result
 
     async def build_context_plan(
         self,
@@ -504,6 +545,8 @@ class ContextManager:
         measure_expensive_sections: bool = True,
         message_count_override: Optional[int] = None,
         session_id: Optional[str] = None,
+        model_attempt: Optional["PromptAttempt"] = None,
+        capture_preamble: bool = False,
     ) -> ContextBuildPlan:
         """
         Build the canonical read-only plan for an LLM request.
@@ -560,7 +603,13 @@ class ContextManager:
         # operator facts. Returning this exact object in ContextResult keeps
         # those two views on the same per-turn snapshot.
         state_of_mind, prompt_adaptation = (
-            self._resolve_state_of_mind_snapshot()
+            self._resolve_state_of_mind_snapshot(model_attempt.vendor, model_attempt.model)
+            if model_attempt else self._resolve_state_of_mind_snapshot()
+        )
+        window_is_estimated = (
+            model_attempt is not None and (
+                model_attempt.provisional_model or get_token_counter(self.model).resolved_context_limit() is None
+            )
         )
 
         # Handle EPHEMERAL mode - no retrieval
@@ -576,6 +625,8 @@ class ContextManager:
                 prompt_adaptation=prompt_adaptation,
                 mode=mode,
                 tools=tools,
+                capture_preamble=capture_preamble,
+                window_is_estimated=window_is_estimated,
             )
 
         # Use provided history or fetch from storage
@@ -585,6 +636,9 @@ class ContextManager:
             history = deepcopy(
                 await self.conversation_manager.get_conversation_history()
             )
+        from kestrel_sovereign.agent.operator_signals import strip_replayed_governance_notices
+
+        history = strip_replayed_governance_notices(history)
         message_count = (
             len(history)
             if message_count_override is None
@@ -614,6 +668,7 @@ class ContextManager:
                 message_count,
                 elastic=True,
                 mandatory_system_tokens=mandatory_floor,
+                estimated_payload_floor=mandatory_floor + tools_tokens if window_is_estimated else 0,
             )
             if mandatory_floor + tools_tokens > candidate.total_budget:
                 raise DegradedModeError(
@@ -680,6 +735,7 @@ class ContextManager:
                 mandatory_system_tokens=mandatory_system_tokens,
                 state_of_mind=state_of_mind,
                 mode=mode,
+                retryable_route_budget=True,
             )
 
         tool_aware_system_budget = budget.allocations["system"].budget
@@ -695,6 +751,7 @@ class ContextManager:
                 assembly.injected_clauses,
                 assembly.dropped_clauses,
                 system_subsections,
+                assembly.prompt_preamble,
             ) = self._assemble_system_prompt(
                 constitution=constitution,
                 include_briefing=include_briefing,
@@ -705,6 +762,7 @@ class ContextManager:
                 anchored_doctrine=anchored_doctrine,
                 requires_tracking=requires_tracking,
                 legacy_render=legacy_system_render,
+                capture_preamble=capture_preamble,
             )
         except MandatorySystemPromptBudgetError as exc:
             reason = str(exc)
@@ -722,6 +780,7 @@ class ContextManager:
                 mandatory_system_tokens=mandatory_system_tokens,
                 state_of_mind=state_of_mind,
                 mode=mode,
+                retryable_route_budget=exc.budget_bytes is None or exc.actual_bytes <= exc.budget_bytes,
             )
         self._record_system_usage(assembly, budget)
 
@@ -1069,11 +1128,14 @@ class ContextManager:
 
         # 5. Format conversation history with the remaining (elastic) budget,
         # lumpy-anchored for a cache-stable prefix, then reconciled to fit.
-        self._apply_history(assembly, budget, history)
-        rendered_payload_tokens = self._final_prune_to_payload_budget(
-            assembly, budget, extra_tokens=tools_tokens
+        durable_salvage_enabled = is_durable_salvage_enabled()
+        defer_history_budget = window_is_estimated and not durable_salvage_enabled
+        self._apply_history(assembly, budget, history, defer_budget=defer_history_budget)
+        rendered_payload_tokens = (
+            self._final_prune_to_payload_budget(assembly, budget, extra_tokens=tools_tokens)
+            if not defer_history_budget else 0
         )
-        if rendered_payload_tokens > budget.total_budget:
+        if rendered_payload_tokens > budget.total_budget and not window_is_estimated:
             reason = (
                 "rendered non-history context does not fit the model payload "
                 f"budget ({rendered_payload_tokens} > {budget.total_budget} tokens)"
@@ -1118,7 +1180,6 @@ class ContextManager:
             },
         )
 
-        durable_salvage_enabled = is_durable_salvage_enabled()
         pruned_span = None
         salvage_requirement = None
         if len(assembly.formatted_history) < len(history):
@@ -1259,12 +1320,17 @@ class ContextManager:
                 return degraded
 
         # Publish only after every fail-closed side effect has committed.
-        _INJECTION_TRACKING_VAR.set(
-            (
-                plan.assembly.injected_clauses,
-                plan.assembly.dropped_clauses,
-            )
-        )
+        injected = plan.assembly.injected_clauses
+        dropped = plan.assembly.dropped_clauses
+        if plan.assembly.prompt_preamble is not None:
+            # The serving attempt updates these shared lists after delivery,
+            # including when planning used the legacy assembly.
+            _INJECTION_TRACKING_VAR.set((list(injected or ()), list(dropped or ())))
+        else:
+            _INJECTION_TRACKING_VAR.set((
+                None if injected is None else list(injected),
+                None if dropped is None else list(dropped),
+            ))
         return self._render_context_plan(plan)
 
     async def _commit_salvage_requirement(
@@ -1352,6 +1418,7 @@ class ContextManager:
             degraded_mode=plan.degraded_mode,
             mandatory_system_tokens=plan.mandatory_system_tokens,
             state_of_mind=plan.state_of_mind,
+            prompt_preamble=assembly.prompt_preamble,
             semantic_recall_dependencies=ContextManager._semantic_recall_dependencies(
                 plan
             ),
@@ -1476,11 +1543,13 @@ class ContextManager:
         anchored_doctrine: Optional["OrderedDict[str, str]"],
         requires_tracking: bool,
         legacy_render: Optional[Tuple[str, List[Tuple[str, str]]]],
+        capture_preamble: bool,
     ) -> Tuple[
         str,
         Optional[List[str]],
         Optional[List[str]],
         List[Tuple[str, str]],
+        Optional[PromptPreamble],
     ]:
         """Assemble the stable system prefix and optional injection tracking.
 
@@ -1491,8 +1560,8 @@ class ContextManager:
         bounded by the system allocation's exact token ceiling, with the
         addendum measured as a required non-droppable suffix.
 
-        Returns ``(system_prompt, injected_clauses, dropped_clauses,
-        subsections)``; the clause lists are ``None`` for the legacy path.
+        Returns the rendered prompt, clause tracking, ordered subsections,
+        and the captured clauses for provider attempts.
         """
         injected_clauses: Optional[List[str]] = None
         dropped_clauses: Optional[List[str]] = None
@@ -1506,6 +1575,7 @@ class ContextManager:
                 injected_clauses,
                 dropped_clauses,
                 subsections,
+                PromptPreamble.from_sections(system_prompt, subsections) if capture_preamble else None,
             )
 
         tracking_result = self.context_builder.build_system_prompt_with_tracking(
@@ -1522,12 +1592,20 @@ class ContextManager:
         injected_clauses = list(tracking_result.injected_clauses)
         dropped_clauses = list(tracking_result.dropped_clauses)
         subsections = list(tracking_result.subsections)
+        preamble = tracking_result.preamble if capture_preamble else None
         if system_prompt_addendum:
             system_prompt = f"{system_prompt}\n\n{system_prompt_addendum}"
             subsections.append(
                 ("system_prompt_addendum", system_prompt_addendum)
             )
-        return system_prompt, injected_clauses, dropped_clauses, subsections
+            if preamble is not None:
+                preamble = preamble.append_section(
+                    "system_prompt_addendum", system_prompt_addendum, mandatory=True,
+                )
+        return (
+            system_prompt, injected_clauses, dropped_clauses, subsections,
+            preamble,
+        )
 
     def _measure_system_subsections(
         self, subsections: List[Tuple[str, str]]
@@ -1638,6 +1716,10 @@ class ContextManager:
             )
             return False
         assembly.system_prompt = f"{assembly.system_prompt}\n\n{guidance_text}"
+        if assembly.prompt_preamble is not None:
+            assembly.prompt_preamble = assembly.prompt_preamble.append_section(
+                "reflection_guidance", guidance_text, mandatory=False,
+            )
         logger.info(
             f"Injected {len(reflection_guidance)} reflection guidance items into prompt"
         )
@@ -1719,6 +1801,10 @@ class ContextManager:
             assembly.system_prompt = (
                 f"{assembly.system_prompt}\n\n{result.append_text}"
             )
+            if assembly.prompt_preamble is not None:
+                assembly.prompt_preamble = assembly.prompt_preamble.append_section(
+                    "episodes", result.append_text, mandatory=False,
+                )
             assembly.episode_count = result.items
             result.committed = True
             logger.debug(f"Added {assembly.episode_count} episodes to context")
@@ -1868,6 +1954,7 @@ class ContextManager:
         assembly: ContextAssembly,
         budget: TokenBudget,
         history: List[Dict],
+        *, defer_budget: bool = False,
     ) -> None:
         """Anchor, format, and budget-reconcile the conversation history.
 
@@ -1880,6 +1967,15 @@ class ContextManager:
         wrap-overhead overshoot (codex round 2 P1) and applies the lumpy prune
         safety net.
         """
+        if defer_budget:
+            # The per-message caps still apply. Keep the bounded replay for
+            # the serving attempt, which may report a much larger window.
+            formatted = self.context_builder.format_conversation_history(history=history)
+            assembly.formatted_history = formatted
+            allocation = budget.allocations["history"]
+            allocation.used = self.counter.count_messages(formatted)
+            allocation.items = len(formatted)
+            return
         if hasattr(budget, "effective_budget"):
             history_max_tokens = budget.effective_budget("history")
         else:
@@ -2026,6 +2122,7 @@ class ContextManager:
         mandatory_system_tokens: int,
         state_of_mind: Any,
         mode: ContextBuildMode,
+        retryable_route_budget: bool = False,
     ) -> ContextBuildPlan:
         """Describe a mandatory-floor failure without issuing any writes."""
 
@@ -2046,18 +2143,26 @@ class ContextManager:
             state_of_mind=state_of_mind,
             degraded_mode=True,
             degraded_reason=reason,
+            retryable_route_budget=retryable_route_budget,
         )
 
-    def _resolve_state_of_mind_snapshot(self) -> Tuple[Any, Any]:
+    def _resolve_state_of_mind_snapshot(
+        self, vendor: Optional[str] = None, model: Optional[str] = None,
+    ) -> Tuple[Any, Any]:
         """Resolve the state and prompt adaptation exactly once per build."""
         if not self.llm_service or not hasattr(
             self.llm_service, "get_state_of_mind"
         ):
             return None, None
         try:
-            state_of_mind = self.llm_service.get_state_of_mind()
+            state_of_mind = (
+                self.llm_service.get_state_of_mind(vendor, model)
+                if vendor and model else self.llm_service.get_state_of_mind()
+            )
             return state_of_mind, state_of_mind.prompt_adaptation
         except Exception as exc:  # noqa: BLE001
+            if vendor or is_execution_control_error(exc):
+                raise
             logger.warning(
                 "Failed to get constitutional state of mind: %s", exc
             )
@@ -2075,6 +2180,8 @@ class ContextManager:
         prompt_adaptation: Any = None,
         mode: ContextBuildMode = ContextBuildMode.DRY_RUN,
         tools: Optional[List[Dict[str, Any]]] = None,
+        capture_preamble: bool = False,
+        window_is_estimated: bool = False,
     ) -> ContextBuildPlan:
         """
         Build the read-only minimal plan for EPHEMERAL privacy mode.
@@ -2108,14 +2215,24 @@ class ContextManager:
             anchored_doctrine=anchored_doctrine,
         )
         system_prompt = ""
+        preamble_boundary = None
         if not use_tracking:
-            system_prompt = self.context_builder.build_system_prompt(
+            builder = (
+                self.context_builder.build_system_prompt_with_subsections
+                if capture_preamble else self.context_builder.build_system_prompt
+            )
+            rendered = builder(
                 constitution=constitution,
                 include_briefing=include_briefing,
                 prompt_adaptation=prompt_adaptation,
                 state_of_mind=None,
                 system_prompt_addendum=system_prompt_addendum,
             )
+            if capture_preamble:
+                system_prompt, subsections = rendered
+                preamble_boundary = PromptPreamble.from_sections(system_prompt, subsections)
+            else:
+                system_prompt = rendered
             system_prompt = f"{system_prompt}\n\n{ephemeral_notice}"
             # Preserve byte-identical legacy prompt/cache behavior when it fits.
             # If optional bootstrap or briefing text overflows the real
@@ -2130,6 +2247,9 @@ class ContextManager:
             required_suffix=required_suffix,
             tracked_prompt=use_tracking,
         )
+        if window_is_estimated:
+            system_token_budget = max(system_token_budget, mandatory_system_tokens)
+            total_budget = system_token_budget + tools_tokens
         if mandatory_system_tokens + tools_tokens > total_budget:
             reason = (
                 "mandatory governance floor and tool schemas do not fit "
@@ -2148,6 +2268,7 @@ class ContextManager:
                 mandatory_system_tokens=mandatory_system_tokens,
                 state_of_mind=state_of_mind,
                 mode=mode,
+                retryable_route_budget=True,
             )
 
         ephemeral_tracking = None
@@ -2181,8 +2302,11 @@ class ContextManager:
                     mandatory_system_tokens=mandatory_system_tokens,
                     state_of_mind=state_of_mind,
                     mode=mode,
+                    retryable_route_budget=exc.budget_bytes is None or exc.actual_bytes <= exc.budget_bytes,
                 )
             system_prompt = ephemeral_tracking.prompt
+            if capture_preamble:
+                preamble_boundary = ephemeral_tracking.preamble
             injected_clauses_for_audit = list(ephemeral_tracking.injected_clauses)
             dropped_clauses_for_audit = list(ephemeral_tracking.dropped_clauses)
             if required_suffix:
@@ -2194,7 +2318,7 @@ class ContextManager:
 
         tokens = self.counter.count(system_prompt)
 
-        if tokens + tools_tokens > total_budget:
+        if tokens + tools_tokens > total_budget and not window_is_estimated:
             reason = (
                 "rendered EPHEMERAL system prompt and tool schemas do not fit "
                 f"the model payload budget ({tokens} + {tools_tokens} > "
@@ -2212,10 +2336,12 @@ class ContextManager:
                 mandatory_system_tokens=mandatory_system_tokens,
                 state_of_mind=state_of_mind,
                 mode=mode,
+                retryable_route_budget=True,
             )
 
         assembly = ContextAssembly(
             system_prompt=system_prompt,
+            prompt_preamble=preamble_boundary,
             warnings=["EPHEMERAL mode: no history available"],
             injected_clauses=injected_clauses_for_audit,
             dropped_clauses=dropped_clauses_for_audit,

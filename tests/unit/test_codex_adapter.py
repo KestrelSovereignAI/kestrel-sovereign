@@ -1026,6 +1026,101 @@ class TestTemporaryImageRetirement:
 
 class TestAdapterTextPath:
     @pytest.mark.asyncio
+    async def test_context_budget_counts_history_only_when_codex_sends_it(self, monkeypatch):
+        from kestrel_sovereign.agent.context_manager import ContextResult
+        from kestrel_sovereign.agent.streaming import TurnPrompt
+        from kestrel_sovereign.agent.system_prompt_assembler import PromptPreamble
+        from kestrel_sovereign.agent.token_counter import _discovered_context_limits
+        from kestrel_sovereign.kestrel_agent import KestrelAgent
+        from kestrel_sovereign.llm.error_handling import LLMError
+        from kestrel_sovereign.llm.streaming import PromptAttempt
+
+        adapter = _adapter_with(_TEXT_TURN)
+        route, model = "openai:plan", "gpt-5.5"
+        codex = await adapter.prepare_prompt_turn(model)
+        attempt = PromptAttempt(route, "openai", model, codex)
+        monkeypatch.setitem(_discovered_context_limits, attempt.budget_model, 8_000)
+        monkeypatch.setenv("KESTREL_CONTEXT_C_DURABLE_SALVAGE", "1")
+        agent = SimpleNamespace(_cached_features_prompt="")
+        agent._assemble_post_build_system_prompt = KestrelAgent._assemble_post_build_system_prompt.__get__(agent)
+        instructions = "Governing instructions"
+        initial = {"role": "system", "content": instructions}
+        earlier = {"role": "user", "content": "Earlier context " * 8_000}
+        current = {"role": "user", "content": "Short follow-up."}
+        preamble = PromptPreamble.from_sections(instructions, [("constitution", instructions)])
+        provider = {"name": route, "adapter": adapter}
+
+        async def echo(_name, _arguments):
+            return {"content": "fixture"}
+
+        async def send(session_id, history, *, extension_prefix="", tools=None):
+            context = ContextResult(instructions, history, 0, {}, budget_model=attempt.budget_model)
+            turn = TurnPrompt(agent, context, preamble, extension_prefix, session_id, frozenset(map(id, history)))
+            prepared = await turn.prepare(attempt, provider, [initial, *history, current], tools)
+            return await adapter.get_response(
+                "ignored", model, prepared.messages, tools=tools, tool_executor=echo if tools else None,
+                session_id=session_id, codex_prompt_turn=codex,
+            )
+
+        assert (await send("warm", [])).content == "Hello"
+        assert (await send("warm", [earlier])).content == "Hello"
+        with pytest.raises(LLMError, match="exceeds its payload budget"):
+            await send("cold", [earlier])
+        starts = [params for method, params in adapter._client.requests if method == "turn/start"]
+        assert len(starts) == 2
+        assert starts[1]["input"] == [{"type": "text", "text": current["content"]}]
+
+        agent._cached_features_prompt = " optional feature" * 2000
+        replay = {"role": "user", "content": "Earlier context " * 2200}
+        assert (await send("cold-with-optional", [replay])).content == "Hello"
+        opened = [params for method, params in adapter._client.requests if method == "thread/start"]
+        assert "optional feature" not in opened[-1]["developerInstructions"]
+
+        agent._cached_features_prompt = " optional feature" * 500
+        extension = "stable extension " * 1900
+        assert (await send("warm-with-optional", [], extension_prefix=extension)).content == "Hello"
+        opened = [params for method, params in adapter._client.requests if method == "thread/start"]
+        assert "optional feature" in opened[-1]["developerInstructions"]
+        assert (await send("warm-with-optional", [replay], extension_prefix=extension)).content == "Hello"
+        assert sum(method == "thread/start" for method, _ in adapter._client.requests) == len(opened)
+
+        tools = [{"type": "function", "function": {
+            "name": f"echo{index}", "description": "Echo", "parameters": {"type": "object", "properties": {}},
+        }} for index in range(64)]
+        extension = "stable extension " * 1600
+        assert (await send("warm-with-tools", [], extension_prefix=extension, tools=tools)).content == "Hello"
+        opened = [params for method, params in adapter._client.requests if method == "thread/start"]
+        assert opened[-1]["dynamicTools"] == adapter.prompt_budget_tools(tools)
+        assert "optional feature" in opened[-1]["developerInstructions"]
+        current["content"] += " more" * 129
+        replay = {"role": "user", "content": "Earlier context " * 1000}
+        reply = await send("warm-with-tools", [replay], extension_prefix=extension, tools=tools)
+        assert reply.content == "Hello"
+        assert sum(method == "thread/start" for method, _ in adapter._client.requests) == len(opened)
+
+    @pytest.mark.asyncio
+    async def test_budget_refusal_retires_an_unseeded_codex_thread(self, monkeypatch):
+        from kestrel_sovereign.agent.token_counter import _discovered_context_limits
+
+        adapter = _adapter_with(_TEXT_TURN)
+        model = "gpt-5.5"
+        codex = await adapter.prepare_prompt_turn(model)
+        monkeypatch.setitem(_discovered_context_limits, f"openai:plan/{model}", 8_000)
+        messages = [
+            {"role": "user", "content": "Earlier context " * 8_000},
+            {"role": "assistant", "content": "Initial response"},
+            {"role": "user", "content": "Short follow-up."},
+        ]
+        for _ in range(2):
+            with pytest.raises(CodexAppServerError, match="exceeds its payload budget"):
+                await adapter.get_response(
+                    "ignored", model, messages, session_id="unseeded", codex_prompt_turn=codex,
+                )
+            assert "unseeded" not in adapter._session_threads
+        assert sum(method == "thread/start" for method, _ in adapter._client.requests) == 2
+        assert not any(method == "turn/start" for method, _ in adapter._client.requests)
+
+    @pytest.mark.asyncio
     async def test_retired_attempt_cannot_evict_replacement_thread(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
@@ -1321,6 +1416,26 @@ class TestAdapterTextPath:
         with patch.object(a, "_codex_serveable_slugs", return_value={"gpt-5.4"}):
             assert a._model_supports_inline_system("gpt-9.9") is False
             assert a._model_supports_inline_system("gpt-5.4") is True
+
+    @pytest.mark.asyncio
+    async def test_prompt_preparation_updates_the_catalog_used_for_inline_notices(self):
+        adapter = _adapter_with(_TEXT_TURN)
+        available_model = "gpt-5.4"
+        request = adapter._client.request
+
+        async def request_with_current_model(method, params=None, *, timeout=120):
+            if method == "model/list":
+                return {"data": [{"model": available_model, "inputModalities": ["text", "image"]}]}
+            return await request(method, params, timeout=timeout)
+
+        adapter._client.request = request_with_current_model
+        await adapter._refresh_codex_models(adapter._client)
+        assert not adapter._model_supports_inline_system("gpt-5.5")
+
+        available_model = "gpt-5.5"
+        prepared = await adapter.prepare_prompt_turn(available_model)
+        assert adapter._catalog_supports_eager_images(prepared.catalog, available_model)
+        assert adapter._model_supports_inline_system(available_model)
 
     @pytest.mark.asyncio
     async def test_auto_model_delivers_inline_with_live_default(self):
@@ -4249,3 +4364,53 @@ class TestContextStatusRouteGating:
 
         assert _codex_thread_occupancy(_Bare(), "s") is None
         assert _codex_thread_occupancy(self._agent("codex"), None) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm_thread", [False, True])
+@pytest.mark.parametrize("repair", [False, True], ids=["continuation", "repair"])
+async def test_codex_sends_current_turn_results_even_when_reusing_a_thread(warm_thread, repair):
+    from kestrel_sovereign.agent.orchestrator_engine import OrchestratorEngineMixin
+
+    adapter = _adapter_with(_TEXT_TURN)
+    rows = [
+        {"role": "system", "content": "Governing instructions"},
+        {"role": "user", "content": "Earlier request"},
+        {"role": "assistant", "content": "Prior thread answer"},
+        {"role": "user", "content": "Check the record"},
+        {"role": "assistant", "content": "I looked up the record", "tool_calls": [{
+            "id": "checked-record", "function": {"name": "read", "arguments": '{"record": 1}'},
+        }]},
+        {"role": "tool", "tool_call_id": "checked-record", "content": "The record is present"},
+        {"role": "system", "content": "Governance notice"},
+    ]
+    if warm_thread:
+        await adapter.get_response(
+            client="ignored", model="gpt-5.5", messages=[rows[0], rows[1], rows[-1]],
+            session_id="handoff", keep_trailing_system=True,
+        )
+    if repair:
+        rows = OrchestratorEngineMixin._append_missing_tool_call_repair(
+            rows[:-1], "I will continue",
+        ) + rows[-1:]
+    response = await adapter.get_response(
+        client="ignored", model="gpt-5.5", messages=rows,
+        session_id="handoff", keep_trailing_system=True,
+    )
+    assert response.content == "Hello"
+    assert not getattr(response, "executed_tool_calls", ())
+
+    requests = adapter._client.requests
+    assert sum(method == "thread/start" for method, _ in requests) == 1
+    turns = [params for method, params in requests if method == "turn/start"]
+    assert len(turns) == (2 if warm_thread else 1)
+    turn = turns[-1]
+    assert turn["collaborationMode"]["settings"]["developer_instructions"] == "Governance notice"
+    assert "Governance notice" not in str(turn["input"])
+    assert "Check the record" in str(turn["input"])
+    assert ("Prior thread answer" in str(turn["input"])) is not warm_thread
+    if repair:
+        assert "I will continue" in str(turn["input"])
+        assert "I will continue" not in turn["collaborationMode"]["settings"]["developer_instructions"]
+    for prior in ("I looked up the record", "The record is present", "checked-record"):
+        assert prior in str(turn["input"])

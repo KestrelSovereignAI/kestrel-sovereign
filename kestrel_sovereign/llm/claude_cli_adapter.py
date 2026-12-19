@@ -207,13 +207,21 @@ async def _user_message(content):
 class ClaudeCliAdapter(AnthropicAdapter):
     """Subscription inference with CLI-owned login and Core-owned tool effects."""
 
-    def __init__(self, *, cli_path=None, route=None):
+    _VERSIONED_MODEL_ID = re.compile(r"claude-(?:[a-z]+-\d+(?:-\d+)*|\d+(?:-\d+)*-[a-z]+(?:-\d{8})?)")
+
+    def __init__(self, *, cli_path=None, route=None, selection_hints=()):
         super().__init__(route=route)
         self._cli_path = cli_path
+        self._selection_hints = tuple(selection_hints)
         self._catalog = None
+        self._catalog_invalidated = False
+        self._model_aliases = {}
+        self._unresolved_selectors = set()
         self.model_catalog_failure = None
 
     def current_catalog_models(self, *, max_age=None):
+        if self._catalog_invalidated:
+            return []
         if self._catalog is None:
             return None
         discovered_at, models = self._catalog
@@ -222,7 +230,9 @@ class ClaudeCliAdapter(AnthropicAdapter):
         return list(models)
 
     def invalidate_model_catalog(self):
-        self._catalog = monotonic(), ()
+        # A discovery failure invalidates membership. A previously verified
+        # ID can still be sent as an explicit pin by an admitted Plan attempt.
+        self._catalog_invalidated = True
 
     def provider_capabilities(self):
         return ProviderCapabilities(
@@ -281,19 +291,72 @@ class ClaudeCliAdapter(AnthropicAdapter):
                 raise_if_cancelled(cancel_token)
                 yield client, info
 
+    def current_auto_model(self, *, allow_stale=False):
+        from .model_selection import _match_model_selection_hint, _rank_cached_candidates
+
+        if allow_stale and self._catalog is not None:
+            available = list(self._catalog[1])
+        elif self._catalog_invalidated:
+            return None
+        else:
+            available = self.current_catalog_models() or []
+        hinted = _match_model_selection_hint(available, self._selection_hints)
+        if hinted:
+            return hinted.id
+        default = self._model_aliases.get("default")
+        if default is not None:
+            return default
+        # Some CLI catalogs advertise concrete models without marking a default.
+        return _rank_cached_candidates(available)[0].id if available else None
+
+    def resolve_catalog_model(self, model, *, allow_stale=False):
+        """Return the concrete ID reported for a Claude Code selector."""
+        if self._catalog_invalidated and not allow_stale:
+            return None
+        if model == "auto":
+            return self.current_auto_model(allow_stale=allow_stale)
+        return self._model_aliases.get(model)
+
+    def is_unresolved_catalog_selector(self, model):
+        return model in self._unresolved_selectors
+
+    def is_concrete_model_selector(self, model):
+        return (
+            model.startswith("claude-") and not model.endswith("-latest")
+            and not self.is_unresolved_catalog_selector(model)
+            and self.resolve_catalog_model(model, allow_stale=True) in (None, model)
+        )
+
     async def list_models(self, client=None):
         async with self._client(client, env=_cli_environment()) as (_, info):
             records = {}
+            aliases = {}
             for entry in info.get("models", []):
-                model_id = entry.get("resolvedModel") or entry.get("value")
-                if isinstance(model_id, str) and model_id.startswith("claude-"):
+                selector = entry.get("value")
+                if not isinstance(selector, str):
+                    continue
+                targets = aliases.setdefault(selector, set())
+                model_id = entry.get("resolvedModel")
+                if not model_id and self._VERSIONED_MODEL_ID.fullmatch(selector):
+                    model_id = selector
+                if (isinstance(model_id, str) and model_id.startswith("claude-")
+                        and not model_id.endswith("-latest")):
+                    targets.add(model_id)
                     records[model_id] = anthropic_model_info({
                         "id": model_id, "display_name": entry.get("displayName") or model_id,
                     })
+        unresolved = {selector for selector, models in aliases.items() if len(models) != 1}
         if not records:
+            self._unresolved_selectors.update(unresolved)
+            self.invalidate_model_catalog()
             raise _protocol_failure("Claude Code reported no available Plan models")
         models = list(records.values())
         self._catalog = monotonic(), tuple(models)
+        self._catalog_invalidated = False
+        self._model_aliases = {
+            selector: next(iter(models)) for selector, models in aliases.items() if len(models) == 1
+        }
+        self._unresolved_selectors = unresolved
         self.model_catalog_failure = None
         return models
 
@@ -336,10 +399,9 @@ class ClaudeCliAdapter(AnthropicAdapter):
 
         definitions, names = _tool_specifications(tools)
         catalog = {_MCP_SERVER: create_sdk_mcp_server(_MCP_SERVER, tools=definitions)} if names else {}
-        history, system = self._convert_messages_to_anthropic(messages, kwargs.get("system_prompt"))
-        system = f"{system}\n\n{_HISTORY_GUIDANCE}"
-        if correcting_selection:
-            system += f"\n\n{_TOOL_SELECTION_CORRECTION}"
+        prompt, system = self._format_turn_prompt(
+            messages, kwargs.get("system_prompt"), correcting_selection=correcting_selection,
+        )
         cancel_token = kwargs.get("cancel_token")
         env = _cli_environment()
         if kwargs.get("max_tokens") is not None:
@@ -351,9 +413,16 @@ class ClaudeCliAdapter(AnthropicAdapter):
         returned_model = None
         if response_format is not None and names:
             raise _protocol_failure("Claude Plan structured requests must use a separate tool turn")
+        wire_model = self._resolve_wire_model_id(model)
+        if wire_model in ("auto", "default"):
+            wire_model = None
+            if model == "auto":
+                if self._selection_hints and self._catalog is None:
+                    await self.list_models(client)
+                wire_model = self.current_auto_model(allow_stale=True)
         async with self._client(
             client, cancel_token,
-            env=env, model=self._resolve_wire_model_id(model) if model != "auto" else None,
+            env=env, model=wire_model,
             system_prompt=system,
             max_turns=1, include_partial_messages=response_format is None,
             mcp_servers=catalog,
@@ -362,7 +431,7 @@ class ClaudeCliAdapter(AnthropicAdapter):
                            if response_format is not None else None),
         ) as (sdk, _):
             await require_native_execution_admission(self)
-            await await_or_cancelled(sdk.query(_user_message(_prompt_content(history))), cancel_token)
+            await await_or_cancelled(sdk.query(_user_message(prompt)), cancel_token)
             async with aclosing(sdk.receive_response()) as stream:
                 while True:
                     try:
@@ -440,6 +509,19 @@ class ClaudeCliAdapter(AnthropicAdapter):
                 if isinstance(item, LLMResponse):
                     return item
         raise _protocol_failure("Claude Plan produced no response")
+
+    def _format_turn_prompt(self, messages, system_prompt=None, *, correcting_selection):
+        history, system = self._convert_messages_to_anthropic(messages, system_prompt)
+        system = f"{system}\n\n{_HISTORY_GUIDANCE}"
+        if correcting_selection:
+            system += f"\n\n{_TOOL_SELECTION_CORRECTION}"
+        return _prompt_content(history), system
+
+    def prompt_budget_messages(self, model, messages, *, keep_trailing_system, tools):
+        # A tool-selection retry can append the correction before invoking Claude.
+        prompt, system = self._format_turn_prompt(messages, correcting_selection=bool(tools))
+        return [{"role": "system", "content": system},
+                {"role": "user", "content": prompt}]
 
     async def get_streaming_response(self, client, model, messages, tools=None, response_format=None, **kwargs):
         async with aclosing(self._plain_stream(

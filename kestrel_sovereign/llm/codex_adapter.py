@@ -83,7 +83,7 @@ from kestrel_sovereign.execution_custody import (
 )
 
 from .completion_protocol import decode_tool_arguments
-from .adapter import LLMAdapter, LLMResponse, ThinkingDelta, ToolCall
+from .adapter import LLMAdapter, LLMResponse, OperatorInstruction, RepairInstruction, ThinkingDelta, ToolCall
 from .call_progress import report_call_progress
 from .cancellation import CancelToken, await_or_cancelled, raise_if_cancelled
 from .codex_app_server import (
@@ -154,6 +154,28 @@ class _CodexTurnSettings:
     configured_reasoning_effort: Optional[str]
     reasoning_effort: Optional[str]
     cwd: str
+
+
+@dataclass(frozen=True)
+class CodexPromptTurn:
+    """The catalog and effective settings used to render one outbound turn."""
+
+    catalog: _CodexModelCatalog
+    settings: _CodexTurnSettings
+    recovered_runtime_change: bool = False
+    refresh_after_runtime_change: Optional[
+        Callable[[CodexAppServerRuntimeChanged], Awaitable[CodexRetriedPromptTurn]]
+    ] = None
+
+
+@dataclass(frozen=True)
+class CodexRetriedPromptTurn:
+    prompt_turn: CodexPromptTurn
+    model: str
+    messages: list[dict[str, Any]]
+    keep_trailing_system: bool
+    eager_images: Optional[list[Union[str, bytes]]]
+    eager_image_message_end: int
 
 
 # Exact structured flags reported by the supported desktop app-server builds.
@@ -462,13 +484,15 @@ def _build_turn_input(
 ) -> CodexTurnInput:
     """Text to send for this turn.
 
-    Existing thread: only the latest user message (server holds history).
-    Fresh thread with prior history: seed a compact transcript so context
-    isn't lost, then the latest user message.
+    Include the latest user message and any completed exchanges after it.
+    Another route may have produced those exchanges after this thread last
+    ran. Only a fresh thread needs the transcript from before the user message.
     """
     last_user_idx = None
     for i in range(len(input_messages) - 1, -1, -1):
-        if input_messages[i].get("role") == "user":
+        if input_messages[i].get("role") == "user" and not isinstance(
+            input_messages[i], (OperatorInstruction, RepairInstruction),
+        ):
             last_user_idx = i
             break
     latest = (
@@ -477,38 +501,45 @@ def _build_turn_input(
     )
     latest_text = _msg_text(latest)
     latest_has_images = _content_has_image_parts(latest)
-    if not fresh_thread or last_user_idx in (None, 0):
-        return (
-            _content_to_codex_input_parts(latest)
-            if latest_has_images
-            else latest_text
-        )
+    if last_user_idx is None:
+        return _content_to_codex_input_parts(latest) if latest_has_images else latest_text
+
+    prior_messages = input_messages[:last_user_idx] if fresh_thread else []
     lines = []
-    for m in input_messages[:last_user_idx]:
-        role = m.get("role", "user")
-        txt = _msg_text(m.get("content"))
-        if m.get("role") == "assistant" and m.get("tool_calls"):
+    for message in prior_messages:
+        role = message.get("role", "user")
+        text = _msg_text(message.get("content"))
+        if role == "assistant" and message.get("tool_calls"):
             calls = ", ".join(
-                tc.get("function", {}).get("name", "?") for tc in m["tool_calls"]
+                call.get("function", {}).get("name", "?") for call in message["tool_calls"]
             )
-            txt = (txt + f" [called tools: {calls}]").strip()
-        if txt:
-            lines.append(f"{role}: {txt}")
-    if not lines:
-        return (
-            _content_to_codex_input_parts(latest)
-            if latest_has_images
-            else latest_text
-        )
-    prefix = (
-        "Conversation so far (for context):\n"
-        + "\n".join(lines)
-        + "\n\nCurrent message:\n"
-    )
-    if latest_has_images:
-        parts = _content_to_codex_input_parts(latest)
-        return [{"type": "text", "text": prefix}, *parts]
-    return prefix + latest_text
+            text = (text + f" [called tools: {calls}]").strip()
+        if text:
+            lines.append(f"{role}: {text}")
+
+    before = "\n".join(lines)
+    continuation = input_messages[last_user_idx + 1:]
+    operator_notice = ""
+    if continuation and isinstance(continuation[0], OperatorInstruction):
+        operator_notice = "\n\n" + continuation[0]["content"]
+        continuation = continuation[1:]
+    repair = ""
+    if continuation and isinstance(continuation[-1], RepairInstruction):
+        repair = "\n\n" + continuation[-1]["content"]
+        continuation = continuation[:-1]
+    prefix = f"Conversation so far (for context):\n{before}\n\nCurrent message:\n" if before else ""
+    suffix = operator_notice + (
+        "\n\nCompleted continuation history (JSON):\n" + json.dumps(continuation, ensure_ascii=False)
+        if continuation else ""
+    ) + repair
+    if not latest_has_images:
+        return prefix + latest_text + suffix
+    parts = _content_to_codex_input_parts(latest)
+    if prefix:
+        parts.insert(0, {"type": "text", "text": prefix})
+    if suffix:
+        parts.append({"type": "text", "text": suffix})
+    return parts
 
 
 def _turn_input_to_request_input(
@@ -1537,6 +1568,89 @@ class CodexAdapter(LLMAdapter):
             cwd=cwd,
         )
 
+    async def prepare_prompt_turn(
+        self, model: str, cancel_token: Optional[CancelToken] = None,
+        *, recover_runtime: bool = True,
+    ) -> CodexPromptTurn:
+        """Resolve under the native RPC deadlines and pin the rendered model."""
+        try:
+            prepared = await self._read_prompt_turn(
+                self._app_server(), model, cancel_token, verify_default=True,
+            )
+        except CodexAppServerRuntimeChanged:
+            if not recover_runtime:
+                raise
+            # Share the native turn's single pre-submit process-change retry.
+            await require_native_execution_admission(self)
+            prepared = await self._read_prompt_turn(
+                self._app_server(), model, cancel_token, verify_default=True,
+            )
+            prepared = replace(prepared, recovered_runtime_change=True)
+        return replace(
+            prepared, settings=replace(prepared.settings, model=prepared.settings.selected_model),
+        )
+
+    async def _read_prompt_turn(
+        self, app: CodexAppServerClient, model: str, cancel_token: Optional[CancelToken],
+        *, verify_default: bool = False,
+    ) -> CodexPromptTurn:
+        raise_if_cancelled(cancel_token)
+        catalog = await self._load_live_codex_models(app, cancel_token)
+        try:
+            raise_if_cancelled(cancel_token)
+            read_settings = self._resolve_codex_turn_settings(app, model, catalog)
+            settings = (await read_settings if cancel_token is None else
+                        await await_or_cancelled(read_settings, cancel_token))
+            raise_if_cancelled(cancel_token)
+            if verify_default and settings.selected_model is None:
+                selected = await self._read_subscription_default(app, model, settings, catalog.runtime)
+                raise_if_cancelled(cancel_token)
+                capability = reasoning_capability_from_models(catalog.rows, selected)
+                settings = replace(
+                    settings,
+                    selected_model=selected,
+                    reasoning_effort=normalize_codex_reasoning_effort(
+                        settings.configured_reasoning_effort, capability, model=selected,
+                    ),
+                )
+            self._publish_codex_models(catalog)
+        except (Exception, asyncio.CancelledError):
+            self.invalidate_model_catalog()
+            raise
+        return CodexPromptTurn(catalog, settings)
+
+    async def _read_subscription_default(
+        self, app: CodexAppServerClient, model: str, settings: _CodexTurnSettings, runtime: Optional[str],
+    ) -> str:
+        """Read the app-server's acknowledgment without submitting a turn."""
+        request_options = {"expected_runtime": runtime} if runtime is not None else {}
+        thread_id, _ = await self._ensure_thread(
+            app, None, model, None, None, resolved_settings=settings, runtime=runtime,
+            ephemeral_probe=True,
+        )
+        selected = self._thread_models.pop(thread_id, None)
+        try:
+            await app.request(
+                "thread/unsubscribe", {"threadId": thread_id}, timeout=30, **request_options,
+            )
+        finally:
+            # No turn sink is opened for this read, so release the start here.
+            app.close_turn_sink(thread_id)
+        if selected is None:
+            raise CodexAppServerTransportError(
+                "Codex did not identify its subscription default on thread/start."
+            )
+        return selected
+
+    @staticmethod
+    def _catalog_supports_eager_images(catalog: _CodexModelCatalog, model: str) -> bool:
+        return any(
+            (row.get("model") or row.get("id")) == model
+            and isinstance(row.get("inputModalities"), list)
+            and "image" in row["inputModalities"]
+            for row in catalog.rows
+        )
+
     @staticmethod
     async def _validate_codex_item_type(app: CodexAppServerClient, item: dict) -> None:
         refusal = codex_item_refusal(item)
@@ -1585,6 +1699,13 @@ class CodexAdapter(LLMAdapter):
         )
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
+    def _fingerprint_for_turn(self, settings, instructions, dynamic_tools, runtime):
+        return self._thread_fingerprint(
+            settings.selected_model, instructions, dynamic_tools,
+            cwd=settings.cwd, sandbox=_CODEX_SANDBOX, approval_policy=_CODEX_APPROVAL_POLICY,
+            reasoning_effort=settings.reasoning_effort, runtime=runtime,
+        )
+
     async def _ensure_thread(
         self, app: CodexAppServerClient, session_id: Optional[str],
         model: str, instructions: Optional[str],
@@ -1592,6 +1713,7 @@ class CodexAdapter(LLMAdapter):
         *,
         resolved_settings: Optional[_CodexTurnSettings] = None,
         runtime: str | None = None,
+        ephemeral_probe: bool = False,
     ) -> Tuple[str, bool]:
         """Return ``(thread_id, is_fresh)`` for this session.
 
@@ -1623,14 +1745,7 @@ class CodexAdapter(LLMAdapter):
         # when the agent attached later — codex never replays
         # thread/start for an existing thread.
         thread_cwd = settings.cwd
-        fingerprint = self._thread_fingerprint(
-            settings.selected_model, instructions, dynamic_tools,
-            cwd=thread_cwd,
-            sandbox=_CODEX_SANDBOX,
-            approval_policy=_CODEX_APPROVAL_POLICY,
-            reasoning_effort=settings.reasoning_effort,
-            runtime=runtime,
-        )
+        fingerprint = self._fingerprint_for_turn(settings, instructions, dynamic_tools, runtime)
 
         # Per-session lock; bare path for session-less calls (each
         # ephemeral thread is independent — no race possible).
@@ -1680,7 +1795,7 @@ class CodexAdapter(LLMAdapter):
                 "approvalPolicy": _CODEX_APPROVAL_POLICY,
                 "cwd": cwd,
                 "experimentalRawEvents": True,
-                "persistExtendedHistory": True,
+                "persistExtendedHistory": not ephemeral_probe,
                 # Repeat the process's complete feature denial in the thread
                 # configuration so per-thread overrides cannot revive tools.
                 "config": {
@@ -1692,6 +1807,8 @@ class CodexAdapter(LLMAdapter):
                     "agents.enabled": False,
                 },
             }
+            if ephemeral_probe:
+                params["ephemeral"] = True
             # #1844 Stage 2: optionally raise codex's own auto-compaction
             # ceiling so KESTREL drives compaction first (observably, via
             # ContextManager + reset_thread reseed) instead of codex
@@ -2924,6 +3041,9 @@ class CodexAdapter(LLMAdapter):
         keep_trailing_system: bool = False,
         eager_images: Optional[list[Union[str, bytes]]] = None,
         require_images: bool = False,
+        eager_image_message_end: Optional[int] = None,
+        codex_prompt_turn: Optional[CodexPromptTurn] = None,
+        enforce_prompt_budget: bool = False,
     ) -> AsyncIterator[dict]:
         """Drive one turn; yield normalized events:
 
@@ -2934,15 +3054,12 @@ class CodexAdapter(LLMAdapter):
             await require_native_execution_admission(self)
         app = self._app_server()
         raise_if_cancelled(cancel_token)
-        catalog = await self._load_live_codex_models(app, cancel_token)
-        runtime = catalog.runtime
-        raise_if_cancelled(cancel_token)
         # Sanctioned subscription model + tools requires a hook-enforcing
         # executor (the app-server runs an inline tool loop). Without
         # one, the model would request tools and we'd have no safe way
         # to run them — fail loud rather than silently decline + corrupt
         # the loop.
-        dyn = _convert_tools_to_codex_dynamic_tools(tools)
+        dyn = self.prompt_budget_tools(tools)
         # {advertised_alias: real_name} for any tool aliased out of a
         # codex-reserved prefix (#2008). Empty unless an MCP tool is in
         # the set. Reversed in the item/tool/call dispatch handler.
@@ -2964,26 +3081,20 @@ class CodexAdapter(LLMAdapter):
                 "use openai:api or thread an executor through "
                 "generate_with_messages / stream_with_tool_detection."
             )
-        try:
-            turn_settings = await self._resolve_codex_turn_settings(app, model, catalog)
-            self._publish_codex_models(catalog)
-        except (Exception, asyncio.CancelledError):
-            self.invalidate_model_catalog()
-            raise
+        resolved = codex_prompt_turn or await self._read_prompt_turn(app, model, cancel_token)
+        catalog, turn_settings = resolved.catalog, resolved.settings
+        runtime = catalog.runtime
+        raise_if_cancelled(cancel_token)
         if eager_images:
             selected = turn_settings.selected_model
             if not selected:
                 raise CodexAppServerError("No live openai:plan model could be resolved for this image turn.")
             # Send the same model whose catalog entry authorizes the image.
             turn_settings = replace(turn_settings, model=selected)
-            supports_images = any(
-                (row.get("model") or row.get("id")) == selected
-                and isinstance(row.get("inputModalities"), list)
-                and "image" in row["inputModalities"]
-                for row in catalog.rows
-            )
-            if supports_images:
-                messages = self.attach_images_to_last_user_message(messages, eager_images)
+            if self._catalog_supports_eager_images(catalog, selected):
+                prefix = messages[:eager_image_message_end]
+                suffix = messages[eager_image_message_end:] if eager_image_message_end is not None else []
+                messages = self.attach_images_to_last_user_message(prefix, eager_images) + suffix
             elif require_images:
                 raise CodexAppServerError("selected route cannot transport this visual observation")
             else:
@@ -2991,13 +3102,9 @@ class CodexAdapter(LLMAdapter):
                     "Eager vision: openai:plan/%s is not vision-capable; skipped %d image attachment(s)",
                     selected, len(eager_images),
                 )
-        instructions, input_messages, turn_developer_instructions = (
-            _extract_instructions_and_input(
-                messages, keep_trailing_system=keep_trailing_system,
-            )
-        )
-        instructions = self.contribute_system_prompt(
-            turn_settings.selected_model or model, instructions,
+        instructions, input_messages, turn_developer_instructions = self._format_turn_prompt(
+            turn_settings.selected_model or model, messages,
+            keep_trailing_system=keep_trailing_system,
         )
         if turn_developer_instructions and not turn_settings.selected_model:
             raise CodexAppServerError(
@@ -3109,6 +3216,27 @@ class CodexAdapter(LLMAdapter):
         turn_ended = False
         turn_start_response = None
         try:
+            if enforce_prompt_budget:
+                from kestrel_sovereign.agent.context_builder import _count_tool_schema_tokens
+                from kestrel_sovereign.agent.token_budget import RESPONSE_RESERVE
+                from kestrel_sovereign.agent.token_counter import get_token_counter
+
+                budget_model = f"openai:plan/{turn_settings.selected_model}"
+                counter = get_token_counter(budget_model)
+                window = counter.resolved_context_limit()
+                if window is not None:
+                    limit = max(0, window - RESPONSE_RESERVE)
+                    measured = counter.count_rendered_messages(
+                        self._turn_budget_messages(instructions, turn_input, turn_developer_instructions),
+                    ) + _count_tool_schema_tokens(counter, dyn)
+                    if measured > limit:
+                        cached = self._session_threads.get(session_id) if session_id else None
+                        if fresh and cached and cached[0] == thread_id:
+                            # A rejected first submission never seeded replay.
+                            self.reset_thread(session_id)
+                        raise CodexAppServerError(
+                            f"Turn context for {budget_model} exceeds its payload budget ({measured} > {limit} tokens)"
+                        )
             # dynamicTools are registered at thread/start; turn/start carries
             # the user input plus per-turn overrides that mirror what
             # kestrel-claw's working client sends (run-attempt.ts:2313).
@@ -3673,6 +3801,8 @@ class CodexAdapter(LLMAdapter):
         keep_trailing_system: bool = False,
         eager_images: Optional[list[Union[str, bytes]]] = None,
         require_images: bool = False,
+        eager_image_message_end: Optional[int] = None,
+        codex_prompt_turn: Optional[CodexPromptTurn] = None,
     ) -> AsyncIterator[dict]:
         """Retry a rejected process generation or a narrowly classified idle stall.
 
@@ -3714,18 +3844,23 @@ class CodexAdapter(LLMAdapter):
         """
         from kestrel_sovereign.execution_custody import require_execution_work
         require_execution_work()
-        image_options = (
-            {"eager_images": eager_images, "require_images": require_images} if eager_images else {}
-        )
+        prompt_turn_for_send = codex_prompt_turn
         retrying_idle = False
         for first_attempt in (True, False):
             require_execution_work()
             events_yielded = 0
+            image_options = (
+                {"eager_images": eager_images, "require_images": require_images} if eager_images else {}
+            )
+            if eager_image_message_end is not None:
+                image_options["eager_image_message_end"] = eager_image_message_end
             try:
                 async with owned_execution_stream(self, self._run_turn(
                     model, messages, tools or None, session_id, tool_executor if tools else None,
                     cancel_token=cancel_token,
                     keep_trailing_system=keep_trailing_system,
+                    **({"codex_prompt_turn": prompt_turn_for_send} if prompt_turn_for_send is not None else {}),
+                    **({"enforce_prompt_budget": True} if codex_prompt_turn is not None else {}),
                     **image_options,
                 )) as _owned_forwarder_3410:
                     async for ev in _owned_forwarder_3410:
@@ -3739,7 +3874,17 @@ class CodexAdapter(LLMAdapter):
                     raise
                 if events_yielded > 0:
                     raise
+                prompt_turn_for_send = None
                 if isinstance(e, CodexAppServerRuntimeChanged):
+                    if codex_prompt_turn is not None and codex_prompt_turn.recovered_runtime_change:
+                        raise
+                    refresh = codex_prompt_turn.refresh_after_runtime_change if codex_prompt_turn else None
+                    if refresh is not None:
+                        recovered = await refresh(e)
+                        prompt_turn_for_send = recovered.prompt_turn
+                        model, messages = recovered.model, recovered.messages
+                        keep_trailing_system = recovered.keep_trailing_system
+                        eager_images, eager_image_message_end = recovered.eager_images, recovered.eager_image_message_end
                     continue
                 if tools:
                     raise
@@ -3812,6 +3957,8 @@ class CodexAdapter(LLMAdapter):
             {"eager_images": eager_images, "require_images": bool(kwargs.get("require_images"))}
             if eager_images else {}
         )
+        if kwargs.get("eager_image_message_end") is not None:
+            image_options["eager_image_message_end"] = kwargs["eager_image_message_end"]
         content: Optional[str] = None
         tool_calls: Optional[List[ToolCall]] = None
         usage: Dict[str, Optional[int]] = {}
@@ -3823,6 +3970,8 @@ class CodexAdapter(LLMAdapter):
             model, messages, tools, session_id, tool_executor,
             cancel_token=cancel_token,
             keep_trailing_system=keep_trailing_system,
+            **({"codex_prompt_turn": kwargs["codex_prompt_turn"]}
+               if kwargs.get("codex_prompt_turn") is not None else {}),
             **image_options,
         )) as _owned_forwarder_3492:
             async for ev in _owned_forwarder_3492:
@@ -3893,6 +4042,9 @@ class CodexAdapter(LLMAdapter):
         cancel_token = kwargs.get("cancel_token")
         keep_trailing_system = bool(kwargs.get("keep_trailing_system"))
         eager_images = kwargs.get("eager_images")
+        image_options = {"eager_images": eager_images} if eager_images else {}
+        if kwargs.get("eager_image_message_end") is not None:
+            image_options["eager_image_message_end"] = kwargs["eager_image_message_end"]
         idx = 0
         # This is the canonical usage-bearing stream for both tool and plain
         # callers.  The retry helper already bypasses retries when ``tools`` is
@@ -3902,7 +4054,9 @@ class CodexAdapter(LLMAdapter):
             model, messages, tools, session_id, tool_executor,
             cancel_token=cancel_token,
             keep_trailing_system=keep_trailing_system,
-            **({"eager_images": eager_images} if eager_images else {}),
+            **({"codex_prompt_turn": kwargs["codex_prompt_turn"]}
+               if kwargs.get("codex_prompt_turn") is not None else {}),
+            **image_options,
         )) as _owned_forwarder_3570:
             async for ev in _owned_forwarder_3570:
                 if "text" in ev:
@@ -4136,6 +4290,44 @@ class CodexAdapter(LLMAdapter):
         self, model_id: str, base: Optional[str]
     ) -> Optional[str]:
         return prepend_gpt5_overlay(base, model_id)
+
+    def _format_turn_prompt(self, model, messages, *, keep_trailing_system):
+        instructions, inputs, developer = _extract_instructions_and_input(
+            messages, keep_trailing_system=keep_trailing_system,
+        )
+        return self.contribute_system_prompt(model, instructions), inputs, developer
+
+    def prompt_budget_messages(
+        self, model, messages, *, keep_trailing_system, tools, session_id=None, prompt_turn=None,
+    ):
+        """Measure the same thread instructions and developer notice sent by Codex."""
+        instructions, inputs, developer = self._format_turn_prompt(
+            model, messages, keep_trailing_system=keep_trailing_system,
+        )
+        cached = self._session_threads.get(session_id) if session_id else None
+        reusable = False
+        if cached and prompt_turn is not None:
+            fingerprint = self._fingerprint_for_turn(
+                prompt_turn.settings, instructions, self.prompt_budget_tools(tools),
+                prompt_turn.catalog.runtime,
+            )
+            reusable = cached[1] == fingerprint
+        turn_input = _build_turn_input(inputs, fresh_thread=not reusable)
+        return self._turn_budget_messages(instructions, turn_input, developer)
+
+    @staticmethod
+    def prompt_budget_tools(tools):
+        """Return the dynamic tool schemas registered with the serving thread."""
+        return _convert_tools_to_codex_dynamic_tools(tools)
+
+    @staticmethod
+    def _turn_budget_messages(instructions, turn_input, developer):
+        inputs = [{"role": "user", "content": turn_input}]
+        if instructions:
+            inputs.insert(0, {"role": "system", "content": instructions})
+        if developer:
+            inputs.append({"role": "developer", "content": developer})
+        return inputs
 
     def cost_per_1m_tokens(self) -> Optional[Dict[str, float]]:
         return {"input": 0.0, "output": 0.0}

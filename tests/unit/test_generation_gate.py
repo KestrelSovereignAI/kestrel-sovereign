@@ -1416,3 +1416,1346 @@ async def test_vertex_reports_its_finish_reason_as_the_stop_reason(
     for response in (whole, streamed):
         assert getattr(response, "stop_reason", None) == finish_reason
         assert (judge_generation(response) is None) is accepted
+
+
+class _ProfileAttemptAdapter:
+    def __init__(self, attempts, route, replies):
+        self.attempts = attempts
+        self.route = route
+        self.replies = iter(replies)
+
+    async def get_response(self, *, model, messages, tools, **kwargs):
+        from copy import deepcopy
+
+        self.attempts.append((self.route, model, deepcopy(messages), deepcopy(tools)))
+        reply = next(self.replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply() if callable(reply) else reply
+
+    async def get_streaming_response_with_tools(self, **kwargs):
+        reply = await self.get_response(**kwargs)
+        if reply.content:
+            yield reply.content
+        yield reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", [
+    "explicit", "invoke", "cheap-invoke", "same-route", "small-first", "fallback-and-continuation",
+    "tracked", "briefing", "overflow", "repair", "switch", "text-only-invoke", "unknown-window",
+])
+async def test_streamed_prompt_profile_matches_every_outbound_attempt(tmp_path, monkeypatch, scenario):
+    from unittest.mock import AsyncMock
+
+    from kestrel_sovereign.agent import token_counter
+    from kestrel_sovereign.agent.context_builder import _count_tool_schema_tokens
+    from kestrel_sovereign.agent.token_budget import RESPONSE_RESERVE
+    from kestrel_sovereign.llm.adapter import ToolCall
+    from kestrel_sovereign.llm.constitutional_profile import ConstitutionalProfileService
+    from kestrel_sovereign.llm.streaming import LLMStreamingError
+
+    from kestrel_sovereign.agent.context_manager import get_current_injection_tracking
+
+    explicit_override = scenario in {"explicit", "invoke", "cheap-invoke", "same-route", "switch"}
+    tracked_evidence = []
+
+    profiles_path = tmp_path / "profiles.toml"
+    profiles_path.write_text("""
+[profiles.anthropic]
+governance_mode = "authoritative"
+transparency = "none"
+prompt_adaptation = {preamble = "UNLISTED MODEL INSTRUCTIONS"}
+
+[model_overrides.claude-test-primary]
+governance_mode = "complementary"
+transparency = "published"
+prompt_adaptation = {preamble = "PRIMARY MODEL INSTRUCTIONS"}
+delegated_principles = {history = "audited"}
+
+[model_overrides.claude-test-fallback]
+governance_mode = "reinforcing"
+transparency = "opaque"
+prompt_adaptation = {preamble = "FALLBACK MODEL INSTRUCTIONS"}
+""")
+    monkeypatch.setattr(
+        "kestrel_sovereign.llm.constitutional_profile._unified_config_path",
+        lambda: tmp_path / "unused-unified.toml",
+    )
+    profiles = ConstitutionalProfileService(profiles_path)
+    result = attach_stop_reason(LLMResponse(content=FALLBACK), "stop")
+    tool_request = attach_stop_reason(LLMResponse(content="", tool_calls=[
+        ToolCall(id="profile-tool", name="state_of_mind", arguments={}),
+        ToolCall(id="unregistered", name="not_a_registered_tool", arguments={}),
+    ]), "tool_calls")
+    attempts = []
+    primary_route, fallback_route = "anthropic:api", "anthropic:spare"
+    primary, fallback, unlisted = "claude-test-primary", "claude-test-fallback", "claude-test-unlisted"
+
+    async with _booted_agent(tmp_path) as agent:
+        service = agent.llm_service
+        if scenario == "tracked":
+            from kestrel_sdk.features.contributions import ContextClauseRegistration
+            from kestrel_sovereign.features.contribution_runtime import (
+                ContextClauseRegistry,
+                ResolvedContextClause,
+            )
+
+            registry = ContextClauseRegistry()
+            owner, name = "tests:profiles", "attempt_fixture"
+            content = "PRIMARY FEATURE CLAUSE " + "context detail " * 9200
+            registration = ContextClauseRegistration(
+                owner=owner, name=name, priority=10, renderer=lambda: content,
+            )
+            registry.register_batch((ResolvedContextClause(owner, name, 10, content, registration),))
+            monkeypatch.setattr(agent.context_manager.context_builder, "_context_clause_registry", registry)
+        if scenario == "briefing":
+            receipt = "full fixture receipt " * 260 + "RECEIPT END"
+            monkeypatch.setattr(ConstitutionalProfileService, "format_state_of_mind", lambda *_: receipt)
+            monkeypatch.setattr(agent, "_session_briefed", False)
+            monkeypatch.setattr(
+                agent.context_manager.context_builder, "get_session_briefing",
+                lambda: "PRIMARY SESSION BRIEFING " + "briefing detail " * 2600,
+            )
+        # Force just the synthetic routes and install exact-model profiles
+        # through the same service the live context builder reads.
+        monkeypatch.setattr(service, "_profile_service", profiles)
+        monkeypatch.setattr(service, "_ensure_models_discovered", AsyncMock())
+        monkeypatch.setattr(service, "_mandate_preference", (
+            {"vendor": "anthropic", "route": "api", "model": primary}
+            if explicit_override else {}
+        ))
+        monkeypatch.setattr(agent, "check_solvency", AsyncMock(return_value=None))
+        monkeypatch.setattr(service, "config", {
+            **service.config, "route_priority": [primary_route, fallback_route],
+        })
+        def request_repair():
+            monkeypatch.setitem(service._disabled_routes, primary_route, "synthetic route loss")
+            return attach_stop_reason(
+                LLMResponse(content='<invoke name="state_of_mind">'), "stop",
+            )
+
+        def finish_continuation():
+            if scenario == "tracked":
+                tracked_evidence.append(tuple(list(names) for names in get_current_injection_tracking()))
+            elif scenario == "briefing":
+                tracked_evidence.append(get_current_injection_tracking())
+            return result
+
+        def fail_after_receipt():
+            _, _, messages, tools = attempts[-1]
+            counter = token_counter.get_token_counter(f"{fallback_route}/{fallback}")
+            full = counter.count_messages(messages) + _count_tool_schema_tokens(counter, tools)
+            # Both pruning the result and dropping the briefing alone would
+            # fit. The live receipt must win that decision.
+            monkeypatch.setitem(token_counter._discovered_context_limits,
+                                f"{fallback_route}/{fallback}", RESPONSE_RESERVE + full - 300)
+            raise RuntimeError("before continuation output")
+
+        if scenario == "briefing":
+            primary_replies = [tool_request, fail_after_receipt]
+        elif scenario == "same-route":
+            primary_replies = [tool_request, result]
+        elif explicit_override or scenario == "text-only-invoke":
+            primary_replies = [result]
+        else:
+            primary_replies = [
+                RuntimeError("before output"), request_repair if scenario == "repair" else finish_continuation,
+            ]
+
+        fallback_replies = [tool_request, result]
+        if scenario == "switch":
+            fallback_replies = [result]
+        elif scenario == "briefing":
+            fallback_replies = [finish_continuation]
+        monkeypatch.setattr(service, "providers", [
+            {**_scripted_route(primary_route, _ProfileAttemptAdapter(
+                attempts, primary_route, primary_replies,
+            )), "vendor": "anthropic", "model": primary},
+            {**_scripted_route(fallback_route, _ProfileAttemptAdapter(
+                attempts, fallback_route, fallback_replies,
+            )), "vendor": "anthropic", "model": fallback},
+        ])
+        primary_limit = {"tracked": 256_000, "briefing": 256_000, "small-first": 1_000}
+        fallback_limit = {"overflow": 1_000, "small-first": 24_000, "switch": 64_000, "briefing": 16_000}
+        for route, model, limit in (
+            (primary_route, primary, primary_limit.get(scenario, 64_000)),
+            (primary_route, unlisted, 64_000),
+            (fallback_route, fallback, fallback_limit.get(scenario, 16_000)),
+        ):
+            if scenario == "unknown-window" and route == fallback_route:
+                continue
+            monkeypatch.setitem(token_counter._discovered_context_limits, f"{route}/{model}", limit)
+        if scenario == "unknown-window":
+            monkeypatch.setattr(token_counter, "DEFAULT_CONTEXT_LIMIT", RESPONSE_RESERVE)
+        if scenario == "cheap-invoke":
+            monkeypatch.setattr(service, "get_cheap_model", lambda: f"{primary_route}/{unlisted}")
+            monkeypatch.setitem(token_counter._discovered_context_limits, f"{primary_route}/cheap", 1_000)
+        if scenario == "text-only-invoke":
+            from types import SimpleNamespace
+            from kestrel_sovereign.llm.model_cache import get_shared_model_cache
+
+            monkeypatch.setattr(get_shared_model_cache(), "get_any", lambda: [
+                SimpleNamespace(id=primary, supports_tools=False, size_gb=1),
+            ])
+            monkeypatch.setattr(agent, "_build_all_tools", lambda: [{
+                "type": "function", "function": {
+                    "name": "state_of_mind",
+                    "description": "Oversized schema " * 50_000,
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }])
+        feature_prompt = (
+            "" if scenario == "briefing" else "\n\nOPTIONAL FEATURE LIST\n" + "feature option " * 10500
+        )
+        monkeypatch.setattr(agent, "_cached_features_prompt", feature_prompt)
+        build = AsyncMock(wraps=agent.context_manager.build_context)
+        monkeypatch.setattr(agent.context_manager, "build_context", build)
+        commit = AsyncMock(wraps=agent.context_manager._commit_and_render_plan)
+        monkeypatch.setattr(agent.context_manager, "_commit_and_render_plan", commit)
+        write = AsyncMock(wraps=agent.privacy_agent.add_conversation)
+        monkeypatch.setattr(agent.privacy_agent, "add_conversation", write)
+
+        monkeypatch.setattr(
+            "kestrel_sovereign.agent.preturn_state.prepare_turn_state_addendum",
+            AsyncMock(return_value="PRESERVE THIS FRAMEWORK ADDENDUM"),
+        )
+        async def run_turn(selector=None):
+            if scenario in {"invoke", "cheap-invoke", "text-only-invoke"}:
+                response = await agent.process_input(
+                    "Check the runtime instructions.",
+                    model_override={"cheap-invoke": "cheap", "text-only-invoke": None}.get(
+                        scenario, f"{primary_route}/{unlisted}",
+                    ),
+                    session_id="attempt-profiles",
+                )
+                return [response]
+            return [
+                chunk async for chunk in agent.process_input_streaming(
+                    "Check the runtime instructions.",
+                    model_override=selector or (f"{primary_route}/{unlisted}" if explicit_override else None),
+                    session_id="attempt-profiles",
+                )
+            ]
+
+        if scenario == "overflow":
+            with pytest.raises(LLMStreamingError, match="exceeds its payload budget"):
+                await run_turn()
+            assert [(route, model) for route, model, _, _ in attempts] == [(primary_route, primary)]
+            assert build.await_count == 1
+            assert not any(
+                call.kwargs.get("metadata", {}).get("operator_signal")
+                for call in write.await_args_list
+            )
+            return
+
+        if scenario == "switch":
+            from kestrel_sovereign.agent.operator_signals import (
+                SOURCE_AUTO_MODE,
+                SOURCE_GOVERNANCE_DELTA,
+                _fallback_user_notice,
+                _format_governance_notice,
+            )
+
+            stale = _fallback_user_notice(
+                "A saved operator note.\n\n" + _format_governance_notice({"model": "stale-model"}),
+            )
+            await agent.privacy_agent.add_conversation(
+                "user", stale, session_id="attempt-profiles", rendered_content=stale,
+                metadata={
+                    "sent_form": True, "operator_signal": True,
+                    "operator_signal_sources": [SOURCE_AUTO_MODE, SOURCE_GOVERNANCE_DELTA],
+                },
+            )
+            write.reset_mock()
+            agent.operator_signal_producer.enqueue_auto_mode("session")
+        chunks = await run_turn()
+        assert FALLBACK in "".join(chunk for chunk in chunks if isinstance(chunk, str))
+        if scenario == "unknown-window":
+            assert token_counter.get_token_counter(f"{fallback_route}/{fallback}").resolved_context_limit() is None
+            fallback_messages, = [messages for route, _, messages, _ in attempts if route == fallback_route]
+            assert "--- GOVERNING CONSTITUTION ---" in fallback_messages[0]["content"]
+            assert "Check the runtime instructions." in json.dumps(fallback_messages)
+            return
+        assert build.await_count == commit.await_count == 1
+        assert sum(
+            call.args[0] == "user" and not call.kwargs.get("metadata", {}).get("operator_signal")
+            for call in write.await_args_list
+        ) == 1
+        if scenario == "cheap-invoke":
+            assert commit.await_args.args[0].model == f"{primary_route}/{unlisted}"
+        if scenario == "switch":
+            # Start with a user-role notice, then pin a different profile in the same session.
+            second = await run_turn(f"{fallback_route}/{fallback}")
+            assert FALLBACK in "".join(chunk for chunk in second if isinstance(chunk, str))
+            notices = [call for call in write.await_args_list
+                       if (call.kwargs.get("metadata") or {}).get("operator_signal")]
+            assert any("operator.auto_mode" in call.kwargs["metadata"]["operator_signal_sources"]
+                       for call in notices)
+            assert all("operator.governance_delta" not in call.kwargs["metadata"]["operator_signal_sources"]
+                       for call in notices)
+        expected_attempts = [(primary_route, unlisted)] if explicit_override else [
+            (primary_route, primary), (fallback_route, fallback), (primary_route, primary),
+        ]
+        if scenario == "switch":
+            expected_attempts += [(fallback_route, fallback)]
+        if scenario == "text-only-invoke":
+            expected_attempts = [(primary_route, primary)]
+            assert commit.await_args.args[0].budget_summary["external_reserved_tokens"] == 0
+            assert all(not tools for _, _, _, tools in attempts)
+        if scenario == "same-route":
+            expected_attempts *= 2
+        if scenario == "small-first":
+            expected_attempts = [(fallback_route, fallback)] * 2
+        if scenario == "briefing":
+            expected_attempts = [(primary_route, primary)] * 2 + [(fallback_route, fallback)]
+        if scenario == "repair":
+            expected_attempts.append((fallback_route, fallback))
+        assert [(route, model) for route, model, _, _ in attempts] == expected_attempts
+
+        expected = {
+            primary: ("PRIMARY MODEL INSTRUCTIONS", "COMPLEMENTARY"),
+            fallback: ("FALLBACK MODEL INSTRUCTIONS", "REINFORCING"),
+            unlisted: ("UNLISTED MODEL INSTRUCTIONS", "AUTHORITATIVE"),
+        }
+        for route, model, messages, tools in attempts:
+            preamble, governance = expected[model]
+            system = messages[0]["content"]
+            if scenario == "small-first":
+                planned = commit.await_args.args[0].assembly.system_prompt
+                assert (preamble in system) == (preamble in planned)
+            else:
+                assert preamble in system
+            assert all(other not in system for other, _ in expected.values() if other != preamble)
+            assert "PRESERVE THIS FRAMEWORK ADDENDUM" in system
+            assert "--- GOVERNING CONSTITUTION ---" in system
+            if scenario in {"tracked", "briefing"}:
+                optional = {
+                    "tracked": "PRIMARY FEATURE CLAUSE",
+                    "briefing": "PRIMARY SESSION BRIEFING",
+                }[scenario]
+                assert (optional in system) == (model != fallback)
+            outbound = "\n".join(message.get("content", "") for message in messages)
+            if scenario == "switch":
+                assert "A saved operator note." in outbound
+                assert "stale-model" not in outbound
+            notices = [message["content"] for message in messages
+                       if "constitutional governance state has changed" in message.get("content", "")]
+            assert len(notices) == 1
+            assert f"Current model route: {route} / {model}." in notices[0]
+            assert f"Governance mode: {governance}." in notices[0]
+            if scenario not in {"tracked", "briefing"}:
+                assert ("OPTIONAL FEATURE LIST" in outbound) == (model != fallback or scenario == "switch")
+            counter = token_counter.get_token_counter(f"{route}/{model}")
+            remaining = counter.get_context_limit() - RESPONSE_RESERVE - (
+                counter.count_messages(messages) + _count_tool_schema_tokens(counter, tools)
+            )
+            assert remaining >= 0
+            if scenario == "tracked" and model == fallback:
+                assert remaining > 2048
+                assert "remaining token budget" not in outbound
+            if scenario != "switch":
+                assert tools == attempts[0][3]
+
+        if scenario == "same-route":
+            assert attempts[-1][2][-1]["role"] == "tool"
+
+        if scenario in {"tracked", "briefing"}:
+            (injected, dropped), = tracked_evidence
+            clause = "attempt_fixture" if scenario == "tracked" else "briefing"
+            assert not any(clause in name.lower() for name in injected)
+            assert any(clause in name.lower() for name in dropped)
+        if not explicit_override and scenario not in {"small-first", "text-only-invoke"}:
+            # Only the admitted batch ran. The rejected first attempt wrote no
+            # operator message and the unknown tool did not gain a binding.
+            continuation = attempts[2][2]
+            results = {m["tool_call_id"]: m["content"] for m in continuation if m["role"] == "tool"}
+            assert set(results) == {"profile-tool", "unregistered"}
+            assert "not_a_registered_tool" in results["unregistered"]
+            if scenario == "briefing":
+                assert "RECEIPT END" in results["profile-tool"]
+            assert not any(
+                "operator.governance_delta" in (call.kwargs.get("metadata") or {}).get("operator_signal_sources", ())
+                for call in write.await_args_list
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("cold_auto", [False, True])
+async def test_unknown_primary_window_accepts_required_tool_schemas(tmp_path, monkeypatch, streaming, cold_auto):
+    from unittest.mock import AsyncMock
+
+    from kestrel_sovereign.agent.context_builder import _count_tool_schema_tokens
+    from kestrel_sovereign.agent.token_counter import DEFAULT_CONTEXT_LIMIT, _discovered_context_limits, get_token_counter
+
+    attempts = []
+    route_name = "ollama:local"
+    model = "uncatalogued-workstation-model"
+    counter = get_token_counter(f"{route_name}/{model}")
+    assert counter.resolved_context_limit() is None
+    tools = [{"type": "function", "function": {
+        "name": "state_of_mind", "description": "Required tool schema. " * 10_000,
+        "parameters": {"type": "object", "properties": {}},
+    }}]
+    assert _count_tool_schema_tokens(counter, tools) > DEFAULT_CONTEXT_LIMIT
+    adapter = _ProfileAttemptAdapter(attempts, route_name, [attach_stop_reason(LLMResponse(content=FALLBACK), "stop")])
+    route = {**_scripted_route(route_name, adapter), "model": "auto" if cold_auto else model}
+    async with _booted_agent(tmp_path) as agent:
+        service = agent.llm_service
+        _install_attempt_profiles(service, monkeypatch, tmp_path)
+        monkeypatch.setattr(agent, "_build_all_tools", lambda: tools)
+        monkeypatch.setattr(agent, "check_solvency", AsyncMock(return_value=None))
+        providers = [route]
+        if cold_auto:
+            fallback_name, fallback_model = "ollama:spare", "limited-workstation-model"
+            fallback = _ProfileAttemptAdapter(attempts, fallback_name, [RuntimeError("fallback must not be asked")])
+            providers.append({**_scripted_route(fallback_name, fallback), "model": fallback_model})
+            monkeypatch.setitem(_discovered_context_limits, f"{fallback_name}/{fallback_model}", 4_000)
+
+            async def discover(**kwargs):
+                route["model"] = model
+                monkeypatch.setitem(_discovered_context_limits, f"{route_name}/{model}", 128_000)
+
+            monkeypatch.setattr(service, "_ensure_models_discovered", discover)
+        monkeypatch.setattr(service, "providers", providers)
+        monkeypatch.setattr(service, "config", {**service.config, "route_priority": [p["name"] for p in providers]})
+        await agent.privacy_agent.add_conversation(
+            "user", "Preserve this earlier message when the model window is provisional.", session_id="unknown-window",
+        )
+        outcome = await _run_turn(agent, "stream" if streaming else "invoke", "unknown-window")
+
+    assert outcome["ok"] and FALLBACK in outcome["text"], outcome
+    (_, wire_model, messages, wire_tools), = attempts
+    assert wire_model == model
+    assert "--- GOVERNING CONSTITUTION ---" in messages[0]["content"]
+    assert "Preserve this earlier message" in json.dumps(messages)
+    assert "remaining token budget" not in json.dumps(messages)
+    assert _count_tool_schema_tokens(counter, wire_tools) > DEFAULT_CONTEXT_LIMIT
+
+
+def _install_attempt_profiles(service, monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+
+    from kestrel_sovereign.llm.constitutional_profile import ConstitutionalProfileService
+
+    path = tmp_path / "wire-profiles.toml"
+    path.write_text("""
+[model_overrides.claude-test-wire]
+governance_mode = "reinforcing"
+transparency = "opaque"
+prompt_adaptation = {preamble = "ANTHROPIC WIRE PROFILE"}
+
+[model_overrides.claude-opus-5]
+governance_mode = "reinforcing"
+transparency = "opaque"
+prompt_adaptation = {preamble = "ANTHROPIC WIRE PROFILE"}
+
+[model_overrides.claude-plan-opus-resolved]
+governance_mode = "complementary"
+transparency = "published"
+prompt_adaptation = {preamble = "CLAUDE PLAN ALIAS PROFILE"}
+
+[model_overrides."gpt-5.4"]
+governance_mode = "authoritative"
+transparency = "none"
+prompt_adaptation = {preamble = "CHANGED CODEX DEFAULT PROFILE"}
+
+[model_overrides."gpt-5.5"]
+governance_mode = "complementary"
+transparency = "published"
+prompt_adaptation = {preamble = "CODEX WIRE PROFILE"}
+""")
+    monkeypatch.setattr(
+        "kestrel_sovereign.llm.constitutional_profile._unified_config_path",
+        lambda: tmp_path / "unused-unified.toml",
+    )
+    monkeypatch.setattr(service, "_profile_service", ConstitutionalProfileService(path))
+    monkeypatch.setattr(service, "_ensure_models_discovered", AsyncMock())
+    monkeypatch.setattr(service, "_mandate_preference", {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("next_request", ["none", "continuation", "repair", "legacy-repair"])
+async def test_prefixed_anthropic_override_renders_for_every_wire_request(tmp_path, monkeypatch, next_request):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from kestrel_sovereign.llm.anthropic_adapter import AnthropicAdapter
+    from tests.unit.test_anthropic_output_ceiling import _Stream, _ev, _text_events, _text
+    from tests.utils.anthropic_client import models_api
+
+    end_events = _text_events(FALLBACK, stop_reason="end_turn")
+    messages_api = SimpleNamespace(stream=Mock())
+    if next_request == "none":
+        messages_api.stream.return_value = _Stream(end_events)
+    else:
+        tool_events = [
+            _ev("content_block_start", index=0, content_block=SimpleNamespace(
+                type="tool_use", id="profile-tool", name="state_of_mind", input={},
+            )),
+            _ev("content_block_stop", index=0),
+            _ev("message_delta", delta=SimpleNamespace(stop_reason="tool_use")),
+            _ev("message_stop"),
+        ]
+        messages_api.stream.side_effect = [_Stream(tool_events), _Stream(end_events)]
+        if next_request in {"repair", "legacy-repair"}:
+            repair = _Stream([])
+            repair.get_final_message = AsyncMock(return_value=SimpleNamespace(
+                content=[_text(FALLBACK)], stop_reason="end_turn",
+                usage=SimpleNamespace(input_tokens=5, output_tokens=5),
+            ))
+            messages_api.stream.side_effect = [
+                _Stream(tool_events),
+                _Stream(_text_events('<invoke name="state_of_mind">', stop_reason="end_turn")),
+                repair,
+            ]
+    client = SimpleNamespace(messages=messages_api, models=models_api())
+    adapter = AnthropicAdapter()
+    route = {
+        **_scripted_route("anthropic:api", adapter),
+        "vendor": "anthropic", "model": "anthropic/claude-opus-5", "client": client,
+        "capabilities": adapter.provider_capabilities().to_dict(),
+    }
+    async with _booted_agent(tmp_path) as agent:
+        service = agent.llm_service
+        _install_attempt_profiles(service, monkeypatch, tmp_path)
+        monkeypatch.setattr(agent, "check_solvency", AsyncMock(return_value=None))
+        monkeypatch.setattr(service, "providers", [route])
+        monkeypatch.setattr(service, "config", {**service.config, "route_priority": [route["name"]]})
+        repair_messages = []
+        if next_request == "legacy-repair":
+            dispatch = service.generate_with_messages
+
+            async def legacy_generate(**kwargs):
+                assert "prepare_attempt" not in kwargs
+                repair_messages.append(kwargs["messages"])
+                return await dispatch(**kwargs)
+
+            monkeypatch.setattr(service, "generate_with_messages", legacy_generate)
+        chunks = [chunk async for chunk in agent.process_input_streaming(
+            "Check the native Anthropic request.",
+            model_override="anthropic:api/anthropic/claude-opus-5",
+            session_id="prefixed-anthropic",
+        )]
+        assert FALLBACK in "".join(chunk for chunk in chunks if isinstance(chunk, str))
+        requests = messages_api.stream.call_args_list
+        assert len(requests) == {"none": 1, "continuation": 2, "repair": 3, "legacy-repair": 3}[next_request]
+        if next_request == "legacy-repair":
+            (repair_payload,) = repair_messages
+            assert "--- GOVERNING CONSTITUTION ---" in repair_payload[0]["content"]
+            assert any(message.get("tool_call_id") == "profile-tool" for message in repair_payload)
+            return
+        for call in requests:
+            wire = call.kwargs
+            assert wire["model"] == "claude-opus-5"
+            assert "ANTHROPIC WIRE PROFILE" in json.dumps(wire["system"])
+            assert "Governance mode: REINFORCING" in json.dumps(
+                [wire["messages"], wire["system"]],
+            )
+
+
+class _PromptProfileCodexServer(_CodexAppServer):
+    def __init__(self):
+        super().__init__("completed")
+        self.requests = []
+
+    async def request(self, method, params=None, *, timeout=120):
+        self.requests.append((method, params))
+        if method == "config/read":
+            return {"config": {"model": "gpt-5.5"}}
+        return await super().request(method, params, timeout=timeout)
+
+    async def aclose(self):
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repair", [False, True], ids=["stream", "repair"])
+async def test_cold_codex_fallback_budgets_the_native_prompt(tmp_path, monkeypatch, repair):
+    from unittest.mock import AsyncMock
+
+    from kestrel_sovereign.agent import token_counter
+    from kestrel_sovereign.agent.context_builder import _count_tool_schema_tokens
+    from kestrel_sovereign.agent.streaming import TurnPrompt
+    from kestrel_sovereign.agent.token_budget import RESPONSE_RESERVE
+    from kestrel_sovereign.llm.adapter import ToolCall
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from kestrel_sovereign.llm.service import LLMServiceError
+    from kestrel_sovereign.llm.streaming import LLMStreamingError
+
+    route = "openai:plan"
+    budget_model = f"{route}/gpt-5.5"
+    raw_counts = []
+    prepare = TurnPrompt.prepare
+
+    async def capture_core_prompt(self, attempt, provider, messages, tools, **kwargs):
+        prepared = await prepare(self, attempt, provider, messages, tools, **kwargs)
+        if attempt.route == route:
+            counter = token_counter.get_token_counter(attempt.budget_model)
+            raw_counts.append((
+                counter.count_messages(prepared.messages) + _count_tool_schema_tokens(counter, tools),
+                counter.count(prepared.system_prompt),
+            ))
+        return prepared
+
+    monkeypatch.setattr(TurnPrompt, "prepare", capture_core_prompt)
+    async with _booted_agent(tmp_path) as agent:
+        service = agent.llm_service
+        _install_attempt_profiles(service, monkeypatch, tmp_path)
+        monkeypatch.setattr(agent, "check_solvency", AsyncMock(return_value=None))
+        monkeypatch.setattr(agent, "_cached_features_prompt", "")
+        monkeypatch.setattr(
+            "kestrel_sovereign.agent.preturn_state.prepare_turn_state_addendum",
+            AsyncMock(return_value="REQUIRED TURN STATE"),
+        )
+        primary = "ollama:local"
+        monkeypatch.setattr(service, "config", {**service.config, "route_priority": [primary, route]})
+
+        def request_repair():
+            monkeypatch.setitem(service._disabled_routes, primary, "primary unavailable for repair")
+            return attach_stop_reason(LLMResponse(content='<invoke name="state_of_mind">'), "stop")
+
+        def configure_routes():
+            service._disabled_routes.pop(primary, None)
+            replies = [RuntimeError("before output")]
+            if repair:
+                replies = [
+                    attach_stop_reason(LLMResponse(content="", tool_calls=[
+                        ToolCall(id="state", name="not_a_registered_tool", arguments={}),
+                    ]), "tool_calls"),
+                    request_repair,
+                ]
+            codex = CodexAdapter()
+            server = _PromptProfileCodexServer()
+            codex._client = server
+            monkeypatch.setattr(service, "providers", [
+                _scripted_route(primary, _ProfileAttemptAdapter([], primary, replies)),
+                {**_scripted_route(route, codex), "vendor": "openai", "model": "auto",
+                 "capabilities": codex.provider_capabilities().to_dict()},
+            ])
+            assert codex.current_auto_model() is None
+            return server
+
+        async def run_turn(session):
+            return [chunk async for chunk in agent.process_input_streaming(
+                "Check the native Codex request.", session_id=session,
+            )]
+
+        monkeypatch.setitem(token_counter._discovered_context_limits, budget_model, 64_000)
+        server = configure_routes()
+        assert "ok" in "".join(chunk for chunk in await run_turn("codex-fits") if isinstance(chunk, str))
+        thread, = [params for method, params in server.requests if method == "thread/start"]
+        turn, = [params for method, params in server.requests if method == "turn/start"]
+        assert thread["model"] == "gpt-5.5"
+        assert "CODEX WIRE PROFILE" in thread["developerInstructions"]
+        assert "REQUIRED TURN STATE" in thread["developerInstructions"]
+        assert "Governance mode: COMPLEMENTARY" in json.dumps(turn)
+        core_tokens, core_system_tokens = raw_counts.pop()
+        counter = token_counter.get_token_counter(budget_model)
+        native_extra = counter.count(thread["developerInstructions"]) - core_system_tokens
+        assert native_extra > 200
+        monkeypatch.setitem(
+            token_counter._discovered_context_limits, budget_model,
+            RESPONSE_RESERVE + core_tokens + native_extra // 4,
+        )
+        server = configure_routes()
+        error = LLMServiceError if repair else LLMStreamingError
+        with pytest.raises(error, match="exceeds its payload budget"):
+            await run_turn("codex-overflow")
+        assert any(method == "model/list" for method, _ in server.requests)
+        assert all(method not in {"thread/start", "turn/start"} for method, _ in server.requests)
+        assert raw_counts == []
+
+
+def _large_test_png():
+    from io import BytesIO
+    from random import Random
+
+    from PIL import Image
+
+    image = Image.frombytes("RGB", (512, 512), Random(4544).randbytes(512 * 512 * 3))
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route_name", ["ollama:local", "vertex_ai:cloud"])
+async def test_streamed_image_budget_preserves_native_payload(tmp_path, monkeypatch, route_name):
+    from base64 import b64decode
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from kestrel_sovereign.agent import token_counter
+    from kestrel_sovereign.llm.image_utils import IMAGE_CONTEXT_RESERVE, project_image_budget
+    from kestrel_sovereign.llm.vertex_adapter import VertexAIAdapter
+
+    prompt = "Describe the attached image."
+    image = _large_test_png()
+    async with _booted_agent(tmp_path) as agent:
+        service = agent.llm_service
+        _install_attempt_profiles(service, monkeypatch, tmp_path)
+        if route_name == "ollama:local":
+            daemon = _Daemon(lambda body: _complete(FALLBACK, streamed=body.get("stream", True)))
+            route = _route(agent, "local", daemon)
+        else:
+            candidate = _vertex_candidate(FALLBACK, "STOP")
+            response = SimpleNamespace(candidates=[candidate], text=FALLBACK, usage_metadata=None)
+            generate = AsyncMock(return_value=response)
+
+            async def stream(**kwargs):
+                async def chunks():
+                    yield await generate(**kwargs)
+                return chunks()
+
+            adapter = VertexAIAdapter(project_id="synthetic-project")
+            client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(
+                generate_content=generate, generate_content_stream=stream,
+            )))
+            route = {**_scripted_route(route_name, adapter), "vendor": "vertex_ai",
+                     "model": "gemini-2.5-pro", "client": client,
+                     "capabilities": adapter.provider_capabilities().to_dict()}
+        monkeypatch.setattr(agent, "check_solvency", AsyncMock(return_value=None))
+        monkeypatch.setattr(agent, "_resolve_eager_images", AsyncMock(return_value=[image]))
+        monkeypatch.setattr(service, "_discovered_model_supports_vision", lambda *_: True)
+        monkeypatch.setattr(service, "providers", [route])
+        monkeypatch.setattr(service, "config", {**service.config, "route_priority": [route_name]})
+        monkeypatch.setitem(token_counter._discovered_context_limits, f"{route_name}/{route['model']}", 200_000)
+        chunks = [chunk async for chunk in agent.process_input_streaming(
+            prompt, session_id="native-image-budget", attachments=[{"id": "fixture"}],
+        )]
+        assert FALLBACK in "".join(chunk for chunk in chunks if isinstance(chunk, str))
+
+        if route_name == "ollama:local":
+            chat, = daemon.chats
+            human, = [message for message in chat["messages"] if message.get("images")]
+            assert prompt in human["content"]
+            encoded, = human["images"]
+        else:
+            generate.assert_awaited_once()
+            human, = [content for content in generate.call_args.kwargs["contents"]
+                      if any("inline_data" in part for part in content["parts"])]
+            assert any(prompt in part.get("text", "") for part in human["parts"])
+            encoded, = [part["inline_data"]["data"] for part in human["parts"] if "inline_data" in part]
+        assert b64decode(encoded) == image
+        native = route["adapter"].create_messages(user_prompt=prompt, images=[image])
+        projected, reserve = project_image_budget(native)
+        assert reserve == IMAGE_CONTEXT_RESERVE
+        assert prompt in json.dumps(projected)
+        assert len(json.dumps(projected)) < 256
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("fallback", "scenario", "inline_notice"), [
+    (route, scenario, route == "openai:plan")
+    for route in ("openai:api", "openai:plan") for scenario in ("stream", "overflow", "overflow-control", "repair")
+] + [
+    ("openai:plan", "stream", False),
+    ("openai:plan", "repair", False),
+    ("openai:plan", "late-overflow", True),
+    ("openai:plan", "restart", True),
+])
+async def test_continuation_keeps_eager_images_on_the_human_request(
+    tmp_path, monkeypatch, scenario, fallback, inline_notice,
+):
+    from unittest.mock import AsyncMock
+
+    from openai import AsyncOpenAI
+
+    from kestrel_sovereign.llm.adapter import ToolCall
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from kestrel_sovereign.llm.codex_app_server import CodexAppServerRuntimeChanged
+    from kestrel_sovereign.llm.openai_adapter import OpenAIAdapter
+
+    codex = fallback == "openai:plan"
+    model = "gpt-5.5" if codex else "gpt-4o"
+    sent = []
+
+    class ImageCodexServer(_PromptProfileCodexServer):
+        restart_pending = False
+        restart_count = 0
+
+        async def request(self, method, params=None, *, timeout=120):
+            if method == "model/list":
+                if self.restart_pending:
+                    self.restart_pending = False
+                    self.restart_count += 1
+                    raise CodexAppServerRuntimeChanged("Codex restarted during its first vision catalog read")
+                return {"data": [{
+                    "model": model, "hidden": False, "inputModalities": ["text", "image"],
+                }], "nextCursor": None}
+            result = await super().request(method, params, timeout=timeout)
+            if method == "thread/start" and scenario == "late-overflow":
+                result["modelContextWindow"] = 4096
+            return result
+
+    server = ImageCodexServer()
+
+    def reply(request):
+        sent.append(json.loads(request.content))
+        if not sent[-1].get("stream"):
+            return httpx.Response(200, json={
+                "id": "chatcmpl-profile", "object": "chat.completion",
+                "created": 0, "model": model,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": FALLBACK},
+                             "finish_reason": "stop"}],
+            })
+        event = {
+            "id": "chatcmpl-profile", "object": "chat.completion.chunk",
+            "created": 0, "model": "gpt-4o",
+            "choices": [{"index": 0, "delta": {"content": FALLBACK}, "finish_reason": "stop"}],
+        }
+        return httpx.Response(200, content=b"data: " + _line(event) + b"\ndata: [DONE]\n\n")
+
+    async with AsyncOpenAI(
+        api_key="synthetic", base_url="https://openai.test/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(reply)),
+    ) as client, _booted_agent(tmp_path) as agent:
+        service = agent.llm_service
+        _install_attempt_profiles(service, monkeypatch, tmp_path)
+        monkeypatch.setattr(agent, "check_solvency", AsyncMock(return_value=None))
+        from kestrel_sovereign.agent import token_counter
+        from kestrel_sovereign.llm.model_catalog import get_catalog_service
+        from kestrel_sovereign.llm.streaming import LLMStreamingError
+
+        image = _large_test_png()
+        attachments = [] if scenario == "overflow-control" else [image]
+        monkeypatch.setattr(agent, "_resolve_eager_images", AsyncMock(return_value=attachments))
+        monkeypatch.setattr(service, "_discovered_model_supports_vision", lambda route, _: route == "openai:api")
+        budget_model = f"{fallback}/{model}"
+        monkeypatch.setitem(token_counter._discovered_context_limits, budget_model, 200_000)
+        if scenario == "late-overflow":
+            catalog = get_catalog_service()
+            monkeypatch.setattr(catalog, "_discovered_route_context_caps", {})
+        if scenario in ("overflow", "overflow-control"):
+            from kestrel_sovereign.agent.token_budget import RESPONSE_RESERVE
+            from kestrel_sovereign.llm.image_utils import IMAGE_CONTEXT_RESERVE
+
+            monkeypatch.setitem(token_counter._discovered_context_limits, budget_model,
+                                RESPONSE_RESERVE + IMAGE_CONTEXT_RESERVE + 5000)
+        primary = "anthropic:api"
+
+        def tool_request():
+            if scenario != "repair":
+                monkeypatch.setitem(service._disabled_routes, primary, "primary unavailable for continuation")
+            if scenario == "restart":
+                server.restart_pending = True
+            return attach_stop_reason(LLMResponse(content="", tool_calls=[
+                ToolCall(id="check", name="state_of_mind", arguments={}),
+            ]), "tool_calls")
+
+        def request_repair():
+            monkeypatch.setitem(service._disabled_routes, primary, "primary unavailable for repair")
+            return attach_stop_reason(LLMResponse(content='<invoke name="state_of_mind">'), "stop")
+
+        if codex:
+            adapter = CodexAdapter()
+            adapter._client = server
+            if not inline_notice:
+                monkeypatch.setattr(adapter, "_model_supports_inline_system", lambda model: False)
+            capabilities = adapter.provider_capabilities().to_dict()
+        else:
+            adapter = OpenAIAdapter()
+            capabilities = {"supports_inline_system": False}
+        monkeypatch.setattr(service, "config", {**service.config, "route_priority": [primary, fallback]})
+        monkeypatch.setattr(service, "providers", [
+            {**_scripted_route(primary, _ProfileAttemptAdapter([], primary, [tool_request, request_repair])),
+             "vendor": "anthropic", "model": "claude-test-wire"},
+            {**_scripted_route(fallback, adapter), "vendor": "openai",
+             "model": model, "client": client, "capabilities": capabilities},
+        ])
+        async def run_turn():
+            return [chunk async for chunk in agent.process_input_streaming(
+                "Check the attached image.", attachments=[{"id": "fixture"}], session_id="image-continuation",
+            )]
+
+        if scenario in ("overflow", "late-overflow"):
+            with pytest.raises(LLMStreamingError, match="exceeds its payload budget"):
+                await run_turn()
+            assert not sent
+            assert not any(method == "turn/start" for method, _ in server.requests)
+            assert any(method == "thread/start" for method, _ in server.requests) == (scenario == "late-overflow")
+            return
+        output = "".join(chunk for chunk in await run_turn() if isinstance(chunk, str))
+        if scenario == "overflow-control":
+            if codex:
+                assert "ok" in output
+                assert any(method == "turn/start" for method, _ in server.requests)
+            else:
+                assert FALLBACK in output and len(sent) == 1
+            return
+        if codex:
+            assert "ok" in output
+            turn, = (params for method, params in server.requests if method == "turn/start")
+            assert [part["type"] for part in turn["input"]].count("localImage") == 1
+            assert "Check the attached image." in json.dumps(turn["input"])
+            assert "Completed continuation history" in json.dumps(turn["input"])
+            assert '"tool_call_id": "check"' in turn["input"][-1]["text"]
+            if scenario == "repair":
+                assert oe.TOOL_CALL_AS_TEXT_REPAIR_PROMPT in turn["input"][-1]["text"]
+            if inline_notice:
+                assert "Governance mode: COMPLEMENTARY" in turn["collaborationMode"]["settings"]["developer_instructions"]
+            else:
+                assert "Governance mode: COMPLEMENTARY" in json.dumps(turn["input"])
+            assert server.restart_count == (1 if scenario == "restart" else 0)
+            return
+        assert FALLBACK in output
+        request, = sent
+        human, notice, *correction = [
+            message["content"] for message in request["messages"] if message["role"] == "user"
+        ]
+        assert correction == ([oe.TOOL_CALL_AS_TEXT_REPAIR_PROMPT] if scenario == "repair" else [])
+        assert any(message.get("tool_call_id") == "check" for message in request["messages"])
+        assert isinstance(human, list)
+        assert [part["type"] for part in human].count("image_url") == 1
+        assert "Check the attached image." in json.dumps(human)
+        assert isinstance(notice, str) and "constitutional governance state has changed" in notice
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("config_outcome", [
+    "healthy", "stall", "runtime-changed", "thread-start", "unidentified", "default-rejected",
+])
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_codex_attempt_config_uses_transport_deadline(tmp_path, monkeypatch, config_outcome, streaming):
+    from unittest.mock import AsyncMock
+
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from kestrel_sovereign.llm.codex_app_server import (
+        CodexAppServerError, CodexAppServerRuntimeChanged, CodexAppServerTransportError,
+    )
+    from kestrel_sovereign.agent import token_counter
+    from kestrel_sovereign.llm.streaming import LLMStreamingError
+
+    class Server(_PromptProfileCodexServer):
+        config_reads = 0
+        closed_probes = 0
+        unmarked = config_outcome in ("thread-start", "unidentified", "default-rejected")
+
+        def close_turn_sink(self, thread_id):
+            if thread_id == "model-probe":
+                self.closed_probes += 1
+            return super().close_turn_sink(thread_id)
+
+        async def request(self, method, params=None, *, timeout=120):
+            if method == "config/read":
+                self.config_reads += 1
+                assert timeout == 30
+                await asyncio.sleep(0.080)
+                if config_outcome == "stall":
+                    raise CodexAppServerTransportError("config/read timed out")
+                if config_outcome == "runtime-changed" and self.config_reads >= 2:
+                    if self.config_reads == 2:
+                        raise CodexAppServerRuntimeChanged("Codex process changed during config/read")
+                    return {"config": {"model": "gpt-5.4"}}
+                if self.unmarked:
+                    self.requests.append((method, params))
+                    return {"config": {}}
+            if method == "model/list" and (self.unmarked or config_outcome == "runtime-changed"):
+                return {"data": [{"model": model, "hidden": False}
+                                 for model in ("gpt-5.5", "gpt-5.4")], "nextCursor": None}
+            if method == "thread/start" and params.get("ephemeral"):
+                self.requests.append((method, params))
+                assert "model" not in params and "developerInstructions" not in params
+                assert "dynamicTools" not in params and params["persistExtendedHistory"] is False
+                if config_outcome == "default-rejected":
+                    raise CodexAppServerError("thread/start rejected before any submission")
+                return {
+                    "thread": {"id": "model-probe"},
+                    "model": "gpt-5.5" if config_outcome == "thread-start" else None,
+                    "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False},
+                }
+            if method == "thread/unsubscribe":
+                self.requests.append((method, params))
+                assert params == {"threadId": "model-probe"}
+                return {"status": "unsubscribed"}
+            return await super().request(method, params, timeout=timeout)
+
+    adapter = CodexAdapter()
+    server = adapter._client = Server()
+    paid_attempts = []
+    auto = {**_scripted_route("openai:plan", adapter), "vendor": "openai",
+            "model": "auto", "capabilities": adapter.provider_capabilities().to_dict()}
+    paid = {**_scripted_route("openai:api", _ProfileAttemptAdapter(
+        paid_attempts, "openai:api", [attach_stop_reason(LLMResponse(content=FALLBACK), "stop")],
+    )), "vendor": "openai", "model": "gpt-4o", "is_local": False, "is_cloud": True}
+    async with _booted_agent(tmp_path) as agent:
+        service = agent.llm_service
+        _install_attempt_profiles(service, monkeypatch, tmp_path)
+        monkeypatch.setattr(agent, "check_solvency", AsyncMock(return_value=None))
+        monkeypatch.setattr(service, "providers", [auto, paid])
+        monkeypatch.setattr(service, "config", {
+            **service.config, "route_priority": [auto["name"], paid["name"]],
+            "discovery_route_deadline_seconds": 0.025, "allow_paid_fallback": True,
+        })
+
+        monkeypatch.setitem(token_counter._discovered_context_limits, "openai:plan/gpt-5.5", 64_000)
+        outcome = await _run_turn(agent, "stream" if streaming else "invoke", "codex-deadline")
+        if config_outcome == "default-rejected":
+            assert outcome["ok"] and FALLBACK in outcome["text"], outcome
+            assert len(paid_attempts) == 1
+            assert not any(method == "turn/start" for method, _ in server.requests)
+            return
+        if config_outcome in ("stall", "unidentified"):
+            assert not outcome["ok"]
+            if streaming:
+                assert isinstance(outcome["error"], LLMStreamingError)
+                assert "Harness-owned route openai:plan failed" in str(outcome["error"])
+            assert not any(method == "turn/start" for method, _ in server.requests)
+        else:
+            assert outcome["ok"] and "ok" in outcome["text"], outcome
+            thread, = [params for method, params in server.requests
+                       if method == "thread/start" and not params.get("ephemeral")]
+            if config_outcome == "runtime-changed":
+                assert server.config_reads == 3  # planning, refused attempt, recovered attempt
+                assert thread["model"] == "gpt-5.4"
+                assert "CHANGED CODEX DEFAULT PROFILE" in thread["developerInstructions"]
+            else:
+                assert server.config_reads == 2  # scoped planning and the serving attempt
+                assert thread["model"] == "gpt-5.5"
+                assert "CODEX WIRE PROFILE" in thread["developerInstructions"]
+            turn, = [params for method, params in server.requests if method == "turn/start"]
+            assert turn["threadId"] != "model-probe"
+        assert paid_attempts == []
+        probes = sum(method == "thread/start" and params.get("ephemeral", False)
+                     for method, params in server.requests)
+        assert bool(probes) == (config_outcome in ("thread-start", "unidentified"))
+        assert server.closed_probes == probes == sum(method == "thread/unsubscribe" for method, _ in server.requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("larger_tool_floor", [False, True])
+async def test_automatic_codex_attempt_reads_changed_effective_default(tmp_path, monkeypatch, larger_tool_floor):
+    from unittest.mock import AsyncMock
+
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from kestrel_sovereign.agent.token_counter import _discovered_context_limits
+
+    class Server(_PromptProfileCodexServer):
+        model = "gpt-5.5"
+
+        async def request(self, method, params=None, *, timeout=120):
+            if method == "config/read":
+                return {"config": {"model": self.model}}
+            if method == "model/list":
+                return {"data": [{"model": model, "hidden": False}
+                                 for model in ("gpt-5.5", "gpt-5.4")], "nextCursor": None}
+            return await super().request(method, params, timeout=timeout)
+
+    adapter = CodexAdapter()
+    server = adapter._client = Server()
+    route = {
+        **_scripted_route("openai:plan", adapter), "vendor": "openai", "model": "auto",
+        "capabilities": adapter.provider_capabilities().to_dict(),
+    }
+    async with _booted_agent(tmp_path) as agent:
+        service = agent.llm_service
+        monkeypatch.setattr(service, "providers", [route])
+        monkeypatch.setattr(service, "config", {**service.config, "route_priority": [route["name"]]})
+        _install_attempt_profiles(service, monkeypatch, tmp_path)
+        monkeypatch.setattr(agent, "check_solvency", AsyncMock(return_value=None))
+        if larger_tool_floor:
+            monkeypatch.setitem(_discovered_context_limits, "openai:plan/gpt-5.5", 64_000)
+            monkeypatch.setitem(_discovered_context_limits, "openai:plan/gpt-5.4", 200_000)
+
+        for model, preamble, governance in (
+            ("gpt-5.5", "CODEX WIRE PROFILE", "COMPLEMENTARY"),
+            ("gpt-5.4", "CHANGED CODEX DEFAULT PROFILE", "AUTHORITATIVE"),
+        ):
+            server.model = model
+            server.requests.clear()
+            if larger_tool_floor and model == "gpt-5.4":
+                monkeypatch.setattr(agent, "_build_all_tools", lambda: [{"type": "function", "function": {
+                    "name": "state_of_mind", "description": "Required schema " * 40_000,
+                    "parameters": {"type": "object", "properties": {}},
+                }}])
+            question = ("Hello. MICA BLUE." if model == "gpt-5.5"
+                        else "Check the current Codex selection.")
+            chunks = [chunk async for chunk in agent.process_input_streaming(question, session_id="changed-default")]
+            assert "ok" in "".join(chunk for chunk in chunks if isinstance(chunk, str))
+            thread, = [params for method, params in server.requests if method == "thread/start"]
+            turn, = [params for method, params in server.requests if method == "turn/start"]
+            assert thread["model"] == model
+            assert preamble in thread["developerInstructions"]
+            assert f"Governance mode: {governance}" in json.dumps(turn)
+            if model == "gpt-5.4":
+                assert "MICA BLUE" in json.dumps(turn["input"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_codex_turn_admission_restart_renders_the_replacement_model(tmp_path, monkeypatch, streaming):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from kestrel_sovereign.llm.codex_app_server import CodexAppServerClient
+
+    adapter = CodexAdapter()
+    app = adapter._client = CodexAppServerClient(binary="fixture-codex", require_chatgpt_account=True)
+    app._runtime_home = SimpleNamespace(name="first", cleanup=lambda: None)
+    app._initialized = True
+    transport = _PromptProfileCodexServer()
+    sent = []
+    guarded_request = app.request
+
+    async def request(method, params=None, **kwargs):
+        if method == "turn/start" and app.thread_runtime == "first":
+            app._runtime_home.name = "second"
+        return await guarded_request(method, params, **kwargs)
+
+    async def rpc(method, params, *, timeout):
+        runtime = app.thread_runtime
+        model = "gpt-5.5" if runtime == "first" else "gpt-5.4"
+        sent.append((runtime, method, params))
+        if method == "model/list":
+            return {"data": [{"model": model, "hidden": False}], "nextCursor": None}
+        if method == "config/read":
+            return {"config": {"model": model}}
+        result = await transport.request(method, params, timeout=timeout)
+        if method == "thread/start":
+            result["thread"].update(id=f"thread-{runtime}", environments=[])
+            result.update(model=model, modelProvider="openai")
+        return result
+
+    monkeypatch.setattr(app, "request", request)
+    monkeypatch.setattr(app, "_request_unguarded", rpc)
+    monkeypatch.setattr(app, "_direct_tool_catalog_file", lambda _: tmp_path / "catalog.json")
+    monkeypatch.setattr(app, "iter_turn_events", transport.iter_turn_events)
+    paid_attempts = []
+    plan = {**_scripted_route("openai:plan", adapter), "vendor": "openai", "model": "auto",
+            "capabilities": adapter.provider_capabilities().to_dict()}
+    paid = {**_scripted_route("openai:api", _ProfileAttemptAdapter(
+        paid_attempts, "openai:api", [attach_stop_reason(LLMResponse(content=FALLBACK), "stop")],
+    )), "vendor": "openai", "model": "gpt-4o", "is_local": False, "is_cloud": True}
+    async with _booted_agent(tmp_path) as agent:
+        service = agent.llm_service
+        _install_attempt_profiles(service, monkeypatch, tmp_path)
+        monkeypatch.setattr(agent, "check_solvency", AsyncMock(return_value=None))
+        monkeypatch.setattr(service, "providers", [plan, paid])
+        monkeypatch.setattr(service, "config", {
+            **service.config, "route_priority": [plan["name"], paid["name"]], "allow_paid_fallback": True,
+        })
+        outcome = await _run_turn(agent, "stream" if streaming else "invoke", "restart-at-turn")
+
+    assert paid_attempts == []
+    assert outcome["ok"] and "ok" in outcome["text"], outcome
+    replacement_thread, = [params for runtime, method, params in sent
+                           if runtime == "second" and method == "thread/start"]
+    assert replacement_thread["model"] == "gpt-5.4"
+    assert "CHANGED CODEX DEFAULT PROFILE" in replacement_thread["developerInstructions"]
+    assert "CODEX WIRE PROFILE" not in replacement_thread["developerInstructions"]
+    (runtime, turn), = [(runtime, params) for runtime, method, params in sent if method == "turn/start"]
+    assert runtime == "second" and turn["model"] == "gpt-5.4"
+    assert "Governance mode: AUTHORITATIVE" in json.dumps(turn)
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("selector", "image_fixture"), [
+    ("auto", False),
+    ("warm-auto", False),
+    ("warm-catalog-outage", False),
+    ("warm-catalog-outage-invoke", False),
+    ("warm-empty-catalog", False),
+    ("hinted-auto", False),
+    ("slow-alias", False),
+    ("unmarked-auto", False),
+    ("unmarked-plain", False),
+    ("opus", False),
+    ("claude-sonnet-4-6-latest", False),
+    ("claude-unknown-latest", False),
+    ("claude-unknown-stable", False),
+    ("claude-ambiguous", False),
+    ("claude-unknown-only", False),
+    ("claude-sonnet-stable", False),
+    ("claude-custom-pinned", False),
+    ("claude-custom-pinned-durable", False),
+    ("claude-test-wire", True),
+])
+async def test_cold_claude_plan_turn_pins_catalog_selection_before_render(
+    tmp_path, monkeypatch, selector, image_fixture,
+):
+    from unittest.mock import AsyncMock
+
+    from kestrel_sovereign.llm.claude_cli_adapter import ClaudeCliAdapter
+
+    sdk_types = pytest.importorskip("claude_agent_sdk")
+    expected_model, preamble, governance = {
+        "opus": ("claude-plan-opus-resolved", "CLAUDE PLAN ALIAS PROFILE", "COMPLEMENTARY"),
+        "hinted-auto": ("claude-plan-opus-resolved", "CLAUDE PLAN ALIAS PROFILE", "COMPLEMENTARY"),
+        "unmarked-auto": ("claude-sonnet-4-6", None, None),
+        "unmarked-plain": ("claude-sonnet-4-6", None, None),
+        "claude-custom-pinned": ("claude-custom-pinned", None, None),
+        "claude-custom-pinned-durable": ("claude-custom-pinned-durable", None, None),
+    }.get(selector, ("claude-test-wire", "ANTHROPIC WIRE PROFILE", "REINFORCING"))
+    requests = []
+    catalog_reads = 0
+    warm_catalog_outage = selector.startswith("warm-catalog-outage") or selector == "warm-empty-catalog"
+    durable_pin = selector == "claude-custom-pinned-durable"
+    current_default = "claude-test-wire"
+
+    class Client:
+        async def query(self, stream):
+            requests[-1]["prompt"] = [row async for row in stream]
+
+        async def receive_response(self):
+            yield sdk_types.StreamEvent(
+                uuid="text-event", session_id="fixture",
+                event={"type": "content_block_delta", "delta": {"type": "text_delta", "text": FALLBACK}},
+            )
+            yield sdk_types.AssistantMessage(
+                content=[sdk_types.TextBlock(text=FALLBACK)], model=requests[-1]["model"],
+            )
+            yield sdk_types.ResultMessage(
+                subtype="success", duration_ms=1, duration_api_ms=1,
+                is_error=False, num_turns=1, session_id="fixture", stop_reason="end_turn",
+            )
+
+    @asynccontextmanager
+    async def client(*args, **options):
+        nonlocal catalog_reads
+        if "model" in options:
+            requests.append(options)
+        else:
+            catalog_reads += 1
+            if selector == "warm-empty-catalog" and catalog_reads > 1:
+                yield Client(), {"models": []}
+                return
+            if selector.startswith("claude-custom-pinned") or (warm_catalog_outage and catalog_reads == 2):
+                raise RuntimeError("Synthetic catalog unavailable")
+            if selector == "slow-alias":
+                await asyncio.sleep(0.080)
+        if selector in {"unmarked-auto", "unmarked-plain"}:
+            yield Client(), {"models": [{"value": "claude-sonnet-4-6"}]}
+            return
+        if selector == "claude-unknown-only":
+            yield Client(), {"models": [{"value": "claude-unknown-only"}]}
+            return
+        models = [{"value": "default", "resolvedModel": current_default}]
+        if selector != "warm-auto" or current_default != "claude-test-wire":
+            models += [
+                {"value": "opus", "resolvedModel": "claude-plan-opus-resolved"},
+                {"value": "claude-sonnet-4-6-latest", "resolvedModel": "claude-test-wire"},
+                {"value": "claude-sonnet-stable", "resolvedModel": "claude-test-wire"},
+                {"value": "claude-unknown-latest"},
+                {"value": "claude-unknown-stable"},
+                {"value": "claude-ambiguous", "resolvedModel": "claude-test-wire"},
+                {"value": "claude-ambiguous", "resolvedModel": "claude-plan-opus-resolved"},
+            ]
+        yield Client(), {"models": models}
+
+    adapter = ClaudeCliAdapter(selection_hints=("opus",) if selector == "hinted-auto" else ())
+    monkeypatch.setattr(adapter, "_client", client)
+    route_model = "claude-sonnet-4-6-latest" if selector == "slow-alias" else "auto"
+    route = {**_scripted_route("anthropic:plan", adapter), "vendor": "anthropic", "model": route_model}
+    if durable_pin:
+        monkeypatch.setenv("KESTREL_CONTEXT_C_DURABLE_SALVAGE", "1")
+    async with _booted_agent(tmp_path) as agent:
+        service = agent.llm_service
+        _install_attempt_profiles(service, monkeypatch, tmp_path)
+        monkeypatch.setattr(agent, "check_solvency", AsyncMock(return_value=None))
+        paid_attempts = []
+        monkeypatch.setattr(service, "_route_catalogs", {}, raising=False)
+        providers = [route]
+        if selector in {"slow-alias", "unmarked-auto"} or warm_catalog_outage:
+            metered = _ProfileAttemptAdapter(paid_attempts, "anthropic:api", [
+                attach_stop_reason(LLMResponse(content=FALLBACK), "stop"),
+            ])
+            providers.append({**_scripted_route("anthropic:api", metered), "vendor": "anthropic", "model": "claude-api"})
+        monkeypatch.setattr(service, "providers", providers)
+        monkeypatch.setattr(service, "config", {
+            **service.config, "route_priority": [provider["name"] for provider in providers],
+            "discovery_route_deadline_seconds": 0.025, "allow_paid_fallback": True,
+        })
+        if durable_pin:
+            from kestrel_sovereign.agent.token_counter import _discovered_context_limits
+
+            monkeypatch.setitem(_discovered_context_limits, f"anthropic:plan/{selector}", 32_000)
+            for ordinal in range(10):
+                await agent.privacy_agent.add_conversation(
+                    "user" if ordinal % 2 == 0 else "assistant",
+                    f"Synthetic history row {ordinal}. " + "fixture history fragment " * 1400,
+                    session_id="claude-plan-profile",
+                )
+        if image_fixture:
+            from kestrel_sovereign.agent import token_counter
+
+            monkeypatch.setattr(agent, "_resolve_eager_images", AsyncMock(return_value=[_large_test_png()]))
+            monkeypatch.setitem(token_counter._discovered_context_limits, f"anthropic:plan/{expected_model}", 200_000)
+        async def run_turn():
+            if selector == "warm-catalog-outage-invoke":
+                outcome = await _run_turn(agent, "invoke", "claude-plan-profile")
+                assert outcome["ok"] and FALLBACK in outcome["text"], outcome
+                return
+            chunks = [chunk async for chunk in agent.process_input_streaming(
+                "Check the Claude Plan request.", session_id="claude-plan-profile",
+                model_override=(None if warm_catalog_outage or selector in {
+                    "auto", "warm-auto", "hinted-auto", "slow-alias", "unmarked-auto",
+                } else f"anthropic:plan/{selector}"),
+                attachments=[{"id": "fixture"}] if image_fixture else None,
+            )]
+            assert FALLBACK in "".join(chunk for chunk in chunks if isinstance(chunk, str))
+
+        if selector in {"warm-auto", "unmarked-plain"} or warm_catalog_outage:
+            await service._build_route_catalogs()
+            service._resolve_auto_providers([])
+        if selector == "warm-catalog-outage-invoke":
+            adapter.invalidate_model_catalog()
+            assert adapter.current_catalog_models() == []
+        if selector == "unmarked-plain":
+            async with agent._turn_lifecycle():
+                assert FALLBACK == await service.get_response("Fixture instructions", "Fixture request")
+            request, = requests
+            assert request["model"] == expected_model
+            return
+        if selector in {"claude-unknown-latest", "claude-unknown-stable", "claude-ambiguous", "claude-unknown-only"}:
+            from kestrel_sovereign.llm.service import ModelNotAvailableForRoute
+            from kestrel_sovereign.llm.streaming import LLMStreamingError
+
+            with pytest.raises((ModelNotAvailableForRoute, LLMStreamingError), match=selector):
+                await run_turn()
+            assert requests == []
+            return
+        await run_turn()
+        assert paid_attempts == []
+        if selector in {"auto", "unmarked-auto", "slow-alias"} or warm_catalog_outage:
+            assert catalog_reads == (2 if warm_catalog_outage else 1)
+        if selector == "warm-empty-catalog":
+            await run_turn()
+            assert paid_attempts == [] and catalog_reads == 3
+            assert [request["model"] for request in requests] == [expected_model, expected_model]
+            assert all(preamble in request["system_prompt"] for request in requests)
+            return
+        if selector == "warm-auto":
+            current_default = "claude-plan-opus-resolved"
+            await run_turn()
+            first, second = requests
+            assert first["model"] == "claude-test-wire"
+            assert "ANTHROPIC WIRE PROFILE" in first["system_prompt"]
+            assert second["model"] == "claude-plan-opus-resolved"
+            assert "CLAUDE PLAN ALIAS PROFILE" in second["system_prompt"]
+            assert "Governance mode: COMPLEMENTARY" in json.dumps(second["prompt"])
+            assert route["model"] == "auto"
+            return
+    if durable_pin:
+        assert len(requests) > 1
+        request, = [receipt for receipt in requests if "Check the Claude Plan request." in json.dumps(receipt["prompt"])]
+    else:
+        request, = requests
+    assert request["model"] == expected_model
+    if durable_pin:
+        transcript = json.dumps(request["prompt"])
+        assert "Synthetic history row 0" not in transcript
+        assert "Synthetic history row 9" in transcript
+    if preamble:
+        assert preamble in request["system_prompt"]
+        assert f"Governance mode: {governance}" in json.dumps(request["prompt"])
+    if image_fixture:
+        blocks = request["prompt"][0]["message"]["content"]
+        images = [block for block in blocks if block["type"] == "image"]
+        assert len(images) == 1
+        assert images[0]["source"]["media_type"] == "image/png"
+        assert len(images[0]["source"]["data"]) > 900_000
+        assert any("Check the Claude Plan request." in block.get("text", "") for block in blocks)

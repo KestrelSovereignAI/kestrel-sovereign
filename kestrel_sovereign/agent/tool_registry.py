@@ -20,6 +20,7 @@ from uuid import uuid4
 from kestrel_sdk.resources import ResourceConflict, ResourceOutcomeUnknown
 
 from kestrel_sdk.tools import GovernedToolBinding, NativeAction, NativeActionContext
+from kestrel_sovereign.services.sponsor_dispatch import current_dispatch
 from kestrel_sovereign.tools.native_action import capture_native_actions, snapshot_action_context
 
 from kestrel_sovereign.agent.tool_allowlist import (
@@ -955,7 +956,7 @@ class ToolRegistryMixin:
         hidden_tools = self._hidden_context_tools()
         for feature in self.features.values():
             try:
-                if not self._feature_visible_to_llm(feature):
+                if not self._feature_visible_to_llm(feature, building_cache=True):
                     continue
                 # Feature name and description
                 feature_sections.append(f"\n### {feature.name}")
@@ -994,10 +995,10 @@ class ToolRegistryMixin:
             and callable(getattr(feature, "execute_as_subagent", None))
         )
 
-    def _feature_visible_to_llm(self, feature: Any) -> bool:
+    def _feature_visible_to_llm(self, feature: Any, *, building_cache: bool = False) -> bool:
         """Whether a loaded feature is currently exposed to the orchestrator LLM.
 
-        Three gates, all required:
+        All of these gates are required:
 
         * **enabled** — a feature soft-disabled through the ``/disable`` endpoint
           stays LOADED in ``self.features`` (so ``/enable`` can restore the same
@@ -1008,6 +1009,10 @@ class ToolRegistryMixin:
           visible.
         * **not hidden by the active tool-context profile** — progressive
           disclosure can hide a feature for the current turn.
+        * **unsponsored** — a feature subagent has a three-part effect
+          registration. Sponsor policies only bound individual tools, never
+          a whole dispatcher. Build the shared cache independently of this
+          turn. The prompt assembler applies the grant when reading it.
         * **supports subagent dispatch** — the feature has not opted out of
           model-facing execution and exposes both ``to_orchestrator_tool`` and
           ``execute_as_subagent``. HTTP-only services can remain enabled without
@@ -1019,7 +1024,8 @@ class ToolRegistryMixin:
         never drift between the tool list, the subagent map, and the prompt.
         """
         return (
-            bool(getattr(feature, "enabled", True))
+            (building_cache or current_dispatch() is None)
+            and bool(getattr(feature, "enabled", True))
             and not self._feature_hidden_from_context(feature)
             and self._feature_supports_subagent_dispatch(feature)
         )
@@ -1044,9 +1050,14 @@ class ToolRegistryMixin:
         hidden_features: set[str],
     ) -> bool:
         name = tool_def.get("function", {}).get("name")
+        dispatch = current_dispatch()
         if not isinstance(name, str):
-            return False
-        if name in hidden_tools:
+            return dispatch is not None
+        if name in hidden_tools or self._tool_to_feature.get(name) in hidden_features:
             return True
-        feature_name = self._tool_to_feature.get(name)
-        return feature_name in hidden_features
+        if dispatch is None:
+            return False
+        # Match the same registration as the effect journal. Projection is
+        # read-only. Actual execution still checks permissions and spending.
+        feature_name = self._security_feature_name_for_tool(name)
+        return dispatch.closed or dispatch.policy.allowance([feature_name, name]) is None

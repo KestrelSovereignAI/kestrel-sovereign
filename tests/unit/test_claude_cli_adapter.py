@@ -268,3 +268,61 @@ async def test_cli_recovers_one_unadvertised_selection(tmp_path, case, caplog):
     transcript = json.dumps(original["content"])
     assert "previous-id" in transcript and "Previous tool receipt" in transcript
     assert all(attempt == original for attempt in attempts)
+
+
+@pytest.mark.asyncio
+async def test_budget_covers_native_transcript_and_tool_selection_correction(monkeypatch):
+    from types import SimpleNamespace
+
+    from kestrel_sovereign.agent import token_counter
+    from kestrel_sovereign.agent.context_builder import _count_tool_schema_tokens
+    from kestrel_sovereign.agent.context_manager import ContextResult
+    from kestrel_sovereign.agent.streaming import TurnPrompt, append_security_addendum
+    from kestrel_sovereign.agent.system_prompt_assembler import PromptPreamble
+    from kestrel_sovereign.agent.token_budget import RESPONSE_RESERVE
+    from kestrel_sovereign.llm.streaming import PromptAttempt
+
+    adapter = ClaudeCliAdapter()
+    system = "Operator instructions"
+    quoted = '"path\\file"\n' * 500
+    rows = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": "Read the quoted evidence"},
+        {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "toolu_1", "function": {"name": "read", "arguments": "{}"},
+        }]},
+        {"role": "tool", "tool_call_id": "toolu_1", "content": quoted},
+    ]
+    tools = [{"type": "function", "function": {"name": "read", "parameters": {}}}]
+    attempt = PromptAttempt("anthropic:plan", "anthropic", "claude-test")
+    counter = token_counter.get_token_counter(attempt.budget_model)
+    schemas = _count_tool_schema_tokens(counter, tools)
+
+    def corrected_wire(messages):
+        history, native_system = adapter._convert_messages_to_anthropic(messages)
+        return [
+            {"role": "system", "content": "\n\n".join(
+                (native_system, _HISTORY_GUIDANCE, _TOOL_SELECTION_CORRECTION),
+            )},
+            {"role": "user", "content": _prompt_content(history)},
+        ]
+
+    full = [{"role": "system", "content": append_security_addendum(system)}, *rows[1:]]
+    raw_tokens = counter.count_messages(full) + schemas
+    native_tokens = counter.count_messages(corrected_wire(full)) + schemas
+    assert native_tokens > raw_tokens + 100
+    limit = (raw_tokens + native_tokens) // 2
+    monkeypatch.setitem(token_counter._discovered_context_limits, attempt.budget_model, RESPONSE_RESERVE + limit)
+    context = ContextResult(system, [], 0, {}, budget_model=attempt.budget_model)
+    boundary = PromptPreamble.from_sections(system, [("constitution", system)])
+    agent = SimpleNamespace(_assemble_post_build_system_prompt=lambda text, _, **kwargs: append_security_addendum(text))
+    prepared = await TurnPrompt(agent, context, boundary, "", None, frozenset()).prepare(
+        attempt, {"name": attempt.route, "adapter": adapter}, rows, tools,
+    )
+    projected = adapter.prompt_budget_messages(
+        attempt.model, prepared.messages, keep_trailing_system=False, tools=tools,
+    )
+    assert projected == corrected_wire(prepared.messages)
+    assert counter.count_messages(projected) + schemas <= limit
+    assert prepared.messages[-1]["content"] != quoted
+    assert rows[-1]["content"] == quoted

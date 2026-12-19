@@ -100,6 +100,39 @@ async def test_auto_mode_falls_back_to_visible_user_notice_on_unsupported_route(
 
 
 @pytest.mark.asyncio
+async def test_attempt_budget_notice_uses_final_size_and_commits_on_acceptance():
+    producer = OperatorSignalProducer(SimpleNamespace(did="agent-1"))
+
+    async def collect(used):
+        def measure(_role, content, trim):
+            if trim:
+                assert "remaining token budget" not in content
+            return used + (50 if "remaining token budget" in content else 0)
+
+        return await producer.collect_for_turn(
+            session_id="s1", llm_service=None, model_override=None, force_local_only=False,
+            budget_summary={"total_budget": 10000, "total_used": 10000},
+            state_of_mind=None, route_delivery=(True, "test/model"), measure_attempt=measure,
+        )
+
+    assert not (await collect(9951)).has_events
+    refused = await collect(8500)
+    assert [event.payload["remaining_tokens"] for event in refused.events] == [1450]
+    await refused.settle_failed("no provider output")
+    accepted = await collect(8500)
+    assert accepted.events[0].payload["remaining_tokens"] == 1450
+    await accepted.settle_delivered()
+    accepted.commit_attempt_budget()
+    assert not (await collect(8500)).has_events
+
+    recovered = await collect(7000)
+    assert not recovered.has_events
+    assert not (await collect(8500)).has_events
+    recovered.commit_attempt_budget()
+    assert (await collect(8500)).events[0].source == SOURCE_TOKEN_BUDGET
+
+
+@pytest.mark.asyncio
 async def test_budget_notice_emits_only_when_crossing_low_threshold():
     producer = OperatorSignalProducer(SimpleNamespace(did="agent-1"))
     llm = _LLM({"name": "openai:api", "model": "gpt-5", "capabilities": {}})
@@ -213,3 +246,41 @@ def test_supports_inline_system_requires_route_and_model_capability():
 
     assert supported is False
     assert route == "anthropic:api/claude-sonnet-4-5-20250929"
+
+
+def test_replay_strips_legacy_governance_without_losing_other_operator_events():
+    from kestrel_sovereign.agent.operator_signals import (
+        SOURCE_AUTO_MODE,
+        SOURCE_GOVERNANCE_DELTA,
+        _fallback_user_notice,
+        _format_governance_notice,
+        strip_replayed_governance_notices,
+    )
+
+    governance = _format_governance_notice({"model": "previous-model"})
+    auto = "Earlier Auto Mode change"
+    combined = _fallback_user_notice(f"{auto}\n\n{governance}")
+    human = {"role": "user", "content": governance}
+    earlier = {
+        "id": "notice",
+        "role": "user",
+        "content": combined,
+        "rendered_content": combined,
+        "metadata": {
+            "operator_signal": True,
+            "sent_form": True,
+            "operator_signal_sources": [SOURCE_AUTO_MODE, SOURCE_GOVERNANCE_DELTA],
+        },
+    }
+    governance_only = {
+        **earlier,
+        "metadata": {
+            **earlier["metadata"], "operator_signal_sources": [SOURCE_GOVERNANCE_DELTA],
+        },
+    }
+
+    replayed, unchanged = strip_replayed_governance_notices([earlier, governance_only, human])
+    assert replayed["content"] == replayed["rendered_content"] == _fallback_user_notice(auto)
+    assert replayed["metadata"]["operator_signal_sources"] == [SOURCE_AUTO_MODE]
+    assert earlier["rendered_content"] == combined
+    assert unchanged is human

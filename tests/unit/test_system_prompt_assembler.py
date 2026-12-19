@@ -477,3 +477,37 @@ def test_priority_ladder_is_strictly_increasing():
     )
     # Constitution is canonically priority 1 — never dropped.
     assert PRIORITY_CONSTITUTION == 1
+
+
+def test_attempt_keeps_the_tracked_assembler_preamble_budget_decision():
+    from collections import OrderedDict
+
+    from kestrel_sovereign.agent.system_prompt_assembler import assemble_system_prompt
+
+    preamble = "Optional adaptation " * 100
+    result = assemble_system_prompt(
+        constitution="Governing text",
+        bootstrap_files=OrderedDict(),
+        prompt_adaptation_preamble=preamble,
+        budget_bytes=200,
+    )
+    assert preamble.strip() not in result.prompt
+    assert result.preamble.render(result.prompt, preamble).prompt == result.prompt
+
+
+def test_new_attempt_can_restore_a_shared_preamble_dropped_for_the_first_model():
+    preamble = "Optional adaptation " * 100
+    result = assemble_system_prompt(
+        constitution="Governing text",
+        bootstrap_files={},
+        prompt_adaptation_preamble=preamble,
+        budget_tokens=200,
+        count_tokens=len,
+    )
+    assert preamble.strip() not in result.prompt
+    assert result.preamble.render(result.prompt, preamble).prompt == result.prompt
+    fallback = result.preamble.render(
+        result.prompt, preamble, same_attempt=False, budget_tokens=3_000, count_tokens=len,
+    )
+    assert preamble.strip() in fallback.prompt
+    assert CLAUSE_PROMPT_ADAPTATION in fallback.injected_clauses

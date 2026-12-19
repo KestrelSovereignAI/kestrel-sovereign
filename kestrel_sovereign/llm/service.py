@@ -14,7 +14,7 @@ import time
 import asyncio
 import inspect
 from collections import deque
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
 from kestrel_sovereign._async_ownership import await_owned_task, raise_owned_outcome
@@ -51,6 +51,7 @@ from .error_handling import (
 from .openai_adapter import OpenAIAdapter
 from .adapter import (
     LLMResponse,
+    RepairInstruction,
     messages_for,
     provider_usage_cost,
     response_usage_available,
@@ -66,7 +67,14 @@ from .discovery_deadline import discovery_route_deadline_seconds
 from .model_discovery import ModelDiscoveryMixin, discovery_call
 from .mandate import ModelMandateMixin
 from .usage_tracking import UsageTrackingMixin
-from .streaming import StreamingMixin, RoutingResolution, is_harness_owned_stall
+from .streaming import (
+    PreparePromptAttempt,
+    PromptAttempt,
+    RoutingResolution,
+    StreamingMixin,
+    is_harness_owned_failure,
+    is_harness_owned_stall,
+)
 from .invocation_context import (
     LLMInvocationContext,
     LLMInvocationContextState,
@@ -2046,6 +2054,19 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             return src
         return [p for p in src if p.get("name") not in self._disabled_routes]
 
+    def sponsored_model_override(self) -> str:
+        """Qualify a sponsor catalog ID with the first eligible host route.
+
+        A bare ID like deepseek/flash would select the direct vendor. Keep
+        the configured route name for both admission and context budgeting.
+        """
+        from ..services.sponsor_dispatch import DispatchDenied, current_dispatch
+
+        dispatch = current_dispatch()
+        if dispatch is None or not (routes := self._available_providers()):
+            raise DispatchDenied("No eligible sponsor route")
+        return f"{routes[0]['name']}/{dispatch.policy.model}"
+
     def _denied_providers(self) -> tuple[str, ...]:
         """``[llm] denied_providers``; see :mod:`.provider_policy`."""
         return parse_denied_providers(getattr(self, "config", None) or {})
@@ -3221,6 +3242,144 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             return None, None
         model = primary["adapter"].current_auto_model()
         return (f"openai:plan/{model}", model) if model else (None, None)
+
+    async def _resolve_prompt_attempt(
+        self, provider: Dict[str, Any], model: str, force_local_only: bool,
+        cancel_token: Optional[CancelToken] = None,
+        *, recover_runtime: bool = True,
+    ) -> PromptAttempt:
+        from .claude_cli_adapter import ClaudeCliAdapter
+        from .codex_adapter import CodexAdapter
+
+        adapter = provider["adapter"]
+        attempt = PromptAttempt.for_provider(provider, model)
+        selector = attempt.model
+        codex_prepare = isinstance(adapter, CodexAdapter)
+        claude_plan = isinstance(adapter, ClaudeCliAdapter)
+        pinned_claude = False
+        if claude_plan:
+            resolved = adapter.resolve_catalog_model(selector, allow_stale=True)
+            pinned_claude = adapter.is_concrete_model_selector(selector)
+            if pinned_claude and any(item.id == selector for item in adapter.current_catalog_models() or ()):
+                return attempt
+        if not (claude_plan or codex_prepare):
+            return attempt
+
+        await require_native_execution_admission(self)
+        self._guard_dispatch(
+            provider["name"], model, path="resolve_prompt_attempt",
+            force_local_only=force_local_only,
+        )
+        if codex_prepare:
+            prepared = await bound_attempt_call(
+                provider, attempt.route, model,
+                adapter.prepare_prompt_turn(model, cancel_token, recover_runtime=recover_runtime),
+            )
+            selected = prepared.settings.selected_model
+            if selected is None:
+                raise self._catalog_rejection(provider, model)
+            return attempt._replace(model=selected, codex_prompt_turn=prepared)
+
+        # Refresh the subscription selector even while its old target is live.
+        try:
+            await bound_attempt_call(
+                provider, attempt.route, model, self._read_route_catalog(attempt.route, adapter, discovery=False),
+            )
+        except Exception as exc:
+            if is_execution_control_error(exc) or is_tool_execution_terminal_error(exc):
+                raise
+            if adapter.is_unresolved_catalog_selector(selector):
+                raise self._catalog_rejection(provider, model) from exc
+            if resolved is not None:
+                logger.warning("Using the last verified Claude Plan target for %s: %s", selector, exc)
+                return attempt._replace(model=resolved)
+            if not pinned_claude:
+                raise
+            # Catalog availability must not veto a previously usable explicit pin.
+            logger.warning("Could not verify explicit Claude Plan model %s in catalog: %s", selector, exc)
+            return attempt
+        selected = adapter.resolve_catalog_model(selector)
+        if selected is not None:
+            return attempt._replace(model=selected)
+        if pinned_claude and not adapter.is_unresolved_catalog_selector(selector):
+            return attempt  # Preserve the exact selector for an unlisted deployment.
+        raise self._catalog_rejection(provider, model)
+
+    @execution_work_operation
+    async def plan_turn_context_for_attempt(
+        self, model_override: Optional[str], *, force_local_only: bool,
+        streaming: bool,
+        tools: Optional[List[Dict[str, Any]]],
+        plan: Callable[[PromptAttempt, Optional[List[Dict[str, Any]]]], Awaitable[bool]],
+    ) -> None:
+        """Plan without provider discovery. The primary Codex route can report its current window."""
+        from .claude_cli_adapter import ClaudeCliAdapter
+        from .codex_adapter import CodexAdapter
+
+        if self.disabled:
+            return
+        self._check_policy()
+        force_local_only = self._effective_force_local_only(force_local_only)
+        lease = self._selected_remote_lease(
+            force_local_only=force_local_only, model_override=model_override,
+        )
+        if lease is not None:
+            model = self._scrub_auto(model_override) or lease.model
+            await plan(PromptAttempt(REMOTE_ROUTE_NAME, REMOTE_ROUTE_NAME, model), tools)
+            return
+        try:
+            if streaming:
+                routing = self.resolve_provider_routing(
+                    model_override=model_override, force_local_only=force_local_only,
+                )
+                tools = self._check_model_tool_support(routing.providers, tools, model_override)
+            else:
+                routing, tools = self._resolve_message_routing(model_override, force_local_only, tools)
+        except (LLMServiceError, LLMProviderUnavailableError, ProviderPolicyRefusal):
+            # The dispatch path reports its usual refusal.
+            return
+        for index, provider in enumerate(routing.providers):
+            if not routing.meta.explicit_selection and (
+                self._skip_paid_fallback(provider, routing.providers, index)
+                or self._skip_unconfigured_route(provider, routing.meta.authorized_vendors)
+            ):
+                continue
+            adapter = provider["adapter"]
+            provisional_model = (
+                routing.target_model in (None, "", "auto", "default")
+                and provider.get("model") in (None, "", "auto", "default")
+            )
+            try:
+                model = self._resolve_concrete_model(routing.target_model, provider)
+            except ModelNotAvailableForRoute:
+                # A cold catalog can still resolve at serving time. Preserve
+                # this primary's place and plan against an estimated window.
+                model = "auto"
+                provisional_model = True
+            except Exception as exc:
+                if is_execution_control_error(exc) or is_tool_execution_terminal_error(exc):
+                    raise
+                logger.warning("Could not plan the prompt for %s: %s", provider["name"], exc)
+                continue
+            attempt = PromptAttempt.for_provider(provider, model)
+            if isinstance(adapter, CodexAdapter) and model in ("auto", "default"):
+                try:
+                    attempt = await self._resolve_prompt_attempt(provider, model, force_local_only)
+                except Exception as exc:
+                    if is_execution_control_error(exc) or is_tool_execution_terminal_error(exc):
+                        raise
+                    logger.warning("Could not read the current Codex model for planning: %s", exc)
+                    provisional_model = True
+                else:
+                    provisional_model = False
+            elif isinstance(adapter, ClaudeCliAdapter):
+                provisional_model = provisional_model or not adapter.is_concrete_model_selector(attempt.model)
+                resolved = adapter.resolve_catalog_model(attempt.model, allow_stale=True)
+                if resolved is not None:
+                    attempt = attempt._replace(model=resolved)
+            wire_tools = adapter.prompt_budget_tools(tools) if isinstance(adapter, CodexAdapter) else tools
+            if await plan(attempt._replace(provisional_model=provisional_model), wire_tools):
+                return
 
     def effective_request_timeout(
         self,
@@ -5539,10 +5698,16 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         route_model = provider.get("model")
         if route_model and route_model != "auto":
             return route_model
+        from .claude_cli_adapter import ClaudeCliAdapter
         from .codex_adapter import CodexAdapter
 
-        if isinstance(provider.get("adapter"), CodexAdapter):
+        adapter = provider.get("adapter")
+        if isinstance(adapter, CodexAdapter):
             return budgeted_plan_model or "auto"
+        if isinstance(adapter, ClaudeCliAdapter):
+            # This subscription resolves its own selector when it prepares
+            # the attempt, including before a scoped catalog has been loaded.
+            return "auto"
         # Other route-scoped adapters resolve "auto" from their own catalog.
         # The shared vendor cache can hold models that the route cannot serve.
         # Ensure route catalogs exist first — on a fresh cache-less startup
@@ -6890,7 +7055,9 @@ No other text or formatting.
             )
             return self._annotate_and_return(span, result, redact=_redact)
 
-    def _required_image_messages(self, adapter, messages, images, provider_name, model, capabilities=None):
+    def _required_image_messages(
+        self, adapter, messages, images, provider_name, model, capabilities=None, *, message_end=None,
+    ):
         """Use existing vision transport with a strict per-attempt image gate.
 
         A visual computer observation cannot become a blind text attempt.
@@ -6912,13 +7079,16 @@ No other text or formatting.
             return messages
         if self._discovered_model_supports_vision(provider_name, model) is not True:
             raise LLMServiceError("selected route cannot transport this visual observation")
-        return self._apply_eager_vision(adapter, messages, images, provider_name, model)
+        return self._apply_eager_vision(
+            adapter, messages, images, provider_name, model, message_end=message_end,
+        )
 
     async def generate_with_messages(
         self,
         *,
         messages: List[Dict[str, Any]],
         images: Optional[List[bytes]] = None,
+        require_images: bool = True,
         request_options: Optional[RequestOptions] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         response_format: Optional[Type[BaseModel]] = None,
@@ -6929,6 +7099,7 @@ No other text or formatting.
         tool_executor: Optional[Callable[[str, Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
         cancel_token: Optional[CancelToken] = None,
         invocation_context: Optional[LLMInvocationContext] = None,
+        prepare_attempt: Optional[PreparePromptAttempt] = None,
     ) -> Union[str, LLMResponse]:
         """Generate using existing message list (for multi-turn tool calling).
 
@@ -6936,6 +7107,8 @@ No other text or formatting.
             messages: Pre-built message list
             images: Bounded image bytes that every attempted route must see;
                 unknown concrete-model vision or image transport is refused.
+            require_images: Use strict observation admission. Streaming repairs
+                use the eager attachment policy from the rest of the turn.
             tools: Optional tools for function calling
             response_format: Optional Pydantic model for structured output
             force_local_only: Only use local providers
@@ -6958,7 +7131,7 @@ No other text or formatting.
             String content or LLMResponse
         """
         self._check_policy()
-        if images is not None and (not images or len(images) > 4 or any(
+        if require_images and images is not None and (not images or len(images) > 4 or any(
             not isinstance(image, bytes) or not 0 < len(image) <= 8 * 1024 * 1024 for image in images
         )):
             raise ValueError("image input requires one to four bounded byte payloads")
@@ -6978,6 +7151,7 @@ No other text or formatting.
                 span,
                 messages=messages,
                 images=images,
+                **({"require_images": False} if not require_images else {}),
                 **({"request_options": request_options} if request_options is not None else {}),
                 tools=tools,
                 response_format=response_format,
@@ -6988,116 +7162,14 @@ No other text or formatting.
                 tool_executor=tool_executor,
                 cancel_token=cancel_token,
                 invocation_context=invocation_context,
+                **({"prepare_attempt": prepare_attempt} if prepare_attempt else {}),
             )
 
-    async def _generate_with_messages_inner(
-        self,
-        span,
-        *,
-        messages: List[Dict[str, Any]],
-        images: Optional[List[bytes]] = None,
-        request_options: Optional[RequestOptions] = None,
-        tools: Optional[List[Dict[str, Any]]] = None,
-        response_format: Optional[Type[BaseModel]] = None,
-        force_local_only: bool = False,
-        model_override: Optional[str] = None,
-        session_id: Optional[str] = None,
-        keep_trailing_system: bool = False,
-        tool_executor: Optional[Callable[[str, Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
-        cancel_token: Optional[CancelToken] = None,
-        invocation_context: LLMInvocationContext,
-    ) -> Union[str, LLMResponse]:
-        """Body of :meth:`generate_with_messages`, run inside the request's LLM span.
-
-        Split out so the public entry opens exactly ONE OpenInference LLM span
-        (issue #2573, Q1) and this inner routine executes entirely inside it:
-        the provider loop's failed attempts attach to that span as events
-        (:func:`telemetry.record_llm_attempt_failure`), and each successful
-        return is annotated with the served model + response text.
-        """
-        # #2674 finding 3: content-redaction rides the frozen context; blank the
-        # span's output.value under an enforcing audit (input.value was already
-        # blanked when the span opened).
-        from .codex_adapter import CodexAdapter
-
-        _redact = invocation_context.redact_content
-        async with self._remote_route_attempt(
-            force_local_only=force_local_only,
-            model_override=model_override,
-            required_capabilities=(
-                "chat",
-                *(("vision",) if images else ()),
-                *(("tools",) if tools else ()),
-                *(("structured_output",) if response_format else ()),
-            ),
-        ) as remote_route:
-            if remote_route is None:
-                remote_response = None
-            else:
-                try:
-                    model = self._scrub_auto(model_override) or remote_route.model
-                    remote_response = await self._run_provider_attempt(
-                        remote_route.adapter.get_response(
-                            client=remote_route.client,
-                            model=model,
-                            messages=self._required_image_messages(remote_route.adapter, messages, images, REMOTE_ROUTE_NAME, model,
-                                {"supports_vision": "vision" in remote_route.capabilities}),
-                            tools=tools,
-                            response_format=response_format,
-                            cancel_token=cancel_token,
-                            **({"request_options": request_options} if request_options is not None else {}),
-                        ),
-                        REMOTE_ROUTE_NAME,
-                        model,
-                        path="generate_with_messages.remote_gpu",
-                        invocation_context=invocation_context,
-                        tools=tools,
-                        response_format=response_format,
-                        force_local_only=force_local_only,
-                        error_message_override=(
-                            self._managed_remote_failure_message
-                        ),
-                        require_completion=True,
-                    )
-                except ExecutionAuthorityError:
-                    raise
-                except Exception as exc:
-                    if is_execution_control_error(exc):
-                        raise
-                    self._raise_managed_remote_failure(exc)
-
-        if remote_route is not None:
-            if tools is not None or response_format is not None:
-                return self._annotate_and_return(
-                    span,
-                    remote_response,
-                    redact=_redact,
-                )
-            if isinstance(remote_response, LLMResponse):
-                return self._annotate_and_return(
-                    span,
-                    remote_response.content or "",
-                    redact=_redact,
-                )
-            return self._annotate_and_return(
-                span,
-                remote_response,
-                redact=_redact,
-            )
-
-        # Fall back to standard providers (skip any disabled by auth failure).
-        providers = self._available_providers()
-
-        # Lazy auto-resolution warm-up (#2069): resolve any ``model = "auto"``
-        # route before the walk so a fresh-boot cold cache doesn't surface a
-        # hard ``ModelNotAvailableForRoute``. Shared with the streaming and
-        # ``get_response`` paths via ``_ensure_models_discovered``. Pass
-        # ``force_local_only`` so a local-only turn skips the cloud-contacting
-        # warm-up (privacy). Re-fetch the local provider list afterward — this
-        # path resolves routing inline (it does not call
-        # ``resolve_provider_routing``), so it needs the freshly resolved
-        # provider models.
-        await self._ensure_models_discovered(force_local_only=force_local_only)
+    def _resolve_message_routing(
+        self, model_override: Optional[str], force_local_only: bool,
+        tools: Optional[List[Dict[str, Any]]],
+    ) -> tuple[RoutingResolution, Optional[List[Dict[str, Any]]]]:
+        """Resolve the candidates and effective schemas for generate_with_messages."""
         providers = self._available_providers()
 
         if force_local_only:
@@ -7163,10 +7235,138 @@ No other text or formatting.
         # override precedence (a bare override does NOT authorize a stale
         # mandate's vendor, P2a) and mandate fallbacks engaged ONLY when an
         # active mandate is unmatched (no stale-fallback authorization, P2b).
-        explicit_selection, configured_vendors = self._compute_route_authorization(
+        meta = self._compute_route_authorization(
             model_override=model_override,
             force_local_only=force_local_only,
         )
+        return RoutingResolution(providers, target_model, meta), tools
+
+    async def _generate_with_messages_inner(
+        self,
+        span,
+        *,
+        messages: List[Dict[str, Any]],
+        images: Optional[List[bytes]] = None,
+        require_images: bool = True,
+        request_options: Optional[RequestOptions] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        response_format: Optional[Type[BaseModel]] = None,
+        force_local_only: bool = False,
+        model_override: Optional[str] = None,
+        session_id: Optional[str] = None,
+        keep_trailing_system: bool = False,
+        tool_executor: Optional[Callable[[str, Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
+        cancel_token: Optional[CancelToken] = None,
+        invocation_context: LLMInvocationContext,
+        prepare_attempt: Optional[PreparePromptAttempt] = None,
+    ) -> Union[str, LLMResponse]:
+        """Body of :meth:`generate_with_messages`, run inside the request's LLM span.
+
+        Split out so the public entry opens exactly ONE OpenInference LLM span
+        (issue #2573, Q1) and this inner routine executes entirely inside it:
+        the provider loop's failed attempts attach to that span as events
+        (:func:`telemetry.record_llm_attempt_failure`), and each successful
+        return is annotated with the served model + response text.
+        """
+        # #2674 finding 3: content-redaction rides the frozen context; blank the
+        # span's output.value under an enforcing audit (input.value was already
+        # blanked when the span opened).
+        from .codex_adapter import CodexAdapter
+
+        # Without a configured attempt formatter, a repair still attaches an
+        # eager image to the human request before its framework correction.
+        image_end = len(messages) - 1 if messages and isinstance(messages[-1], RepairInstruction) else None
+        format_images = self._required_image_messages if require_images else self._apply_eager_vision
+
+        _redact = invocation_context.redact_content
+        async with self._remote_route_attempt(
+            force_local_only=force_local_only,
+            model_override=model_override,
+            required_capabilities=(
+                "chat",
+                *(("vision",) if images else ()),
+                *(("tools",) if tools else ()),
+                *(("structured_output",) if response_format else ()),
+            ),
+        ) as remote_route:
+            if remote_route is None:
+                remote_response = None
+            else:
+                try:
+                    model = self._scrub_auto(model_override) or remote_route.model
+                    attempt = PromptAttempt(REMOTE_ROUTE_NAME, REMOTE_ROUTE_NAME, model)
+                    capabilities = {"supports_vision": "vision" in remote_route.capabilities}
+                    provider = {"name": REMOTE_ROUTE_NAME, "adapter": remote_route.adapter,
+                                "capabilities": capabilities}
+                    prepared = None
+                    if prepare_attempt:
+                        prepared, _ = await self._prepare_multimodal_attempt(
+                            prepare_attempt, attempt, provider, messages, tools, images,
+                            force_local_only=force_local_only, require_images=require_images,
+                        )
+                    async with prepared or nullcontext():
+                        attempt_messages = prepared.messages if prepared else format_images(
+                            remote_route.adapter, messages, images, REMOTE_ROUTE_NAME, model,
+                            **({"capabilities": capabilities} if require_images else {}),
+                            message_end=image_end,
+                        )
+                        remote_response = await self._run_provider_attempt(
+                            remote_route.adapter.get_response(
+                                client=remote_route.client,
+                                model=model,
+                                messages=attempt_messages,
+                                tools=tools,
+                                response_format=response_format,
+                                cancel_token=cancel_token,
+                                **({"keep_trailing_system": True} if prepared and prepared.keep_trailing_system else {}),
+                                **({"request_options": request_options} if request_options is not None else {}),
+                            ),
+                            REMOTE_ROUTE_NAME,
+                            model,
+                            path="generate_with_messages.remote_gpu",
+                            invocation_context=invocation_context,
+                            tools=tools,
+                            response_format=response_format,
+                            force_local_only=force_local_only,
+                            error_message_override=(
+                                self._managed_remote_failure_message
+                            ),
+                            require_completion=True,
+                        )
+                        if prepared:
+                            await prepared.accept()
+                except ExecutionAuthorityError:
+                    raise
+                except Exception as exc:
+                    if is_execution_control_error(exc):
+                        raise
+                    self._raise_managed_remote_failure(exc)
+
+        if remote_route is not None:
+            if tools is not None or response_format is not None:
+                return self._annotate_and_return(
+                    span,
+                    remote_response,
+                    redact=_redact,
+                )
+            if isinstance(remote_response, LLMResponse):
+                return self._annotate_and_return(
+                    span,
+                    remote_response.content or "",
+                    redact=_redact,
+                )
+            return self._annotate_and_return(
+                span,
+                remote_response,
+                redact=_redact,
+            )
+
+        # Discovery may change the live catalog and provider capabilities.
+        # Keep it at dispatch, after any retrieval used to build the turn.
+        await self._ensure_models_discovered(force_local_only=force_local_only)
+        routing, tools = self._resolve_message_routing(model_override, force_local_only, tools)
+        providers, target_model = routing
+        explicit_selection, configured_vendors = routing.meta
         last_error = None
         route_errors: list[BaseException] = []
         last_provider_name = None
@@ -7199,42 +7399,59 @@ No other text or formatting.
                 # raises ModelNotAvailableForRoute here and the chain moves
                 # on, instead of sending the literal "auto" to the route.
                 model = self._resolve_concrete_model(
-                    target_model, provider, budgeted_plan_model=invocation_context.budgeted_plan_model,
+                    target_model, provider,
+                    budgeted_plan_model=None if prepare_attempt else invocation_context.budgeted_plan_model,
                 )
                 adapter = provider["adapter"]
-                image_options = (
-                    {"eager_images": images, "require_images": True}
-                    if images and isinstance(adapter, CodexAdapter) else {}
-                )
-                adapter_messages = self._required_image_messages(
-                    adapter, messages, images, provider["name"], model, provider.get("capabilities"),
-                )
-                logger.info(f"Attempting provider: {provider['name']} with model: {model}")
-                response = await self._run_provider_attempt(
-                    adapter.get_response(
-                        client=provider["client"],
-                        model=model,
-                        messages=adapter_messages,
+                prepared = None
+                codex_images = images if isinstance(adapter, CodexAdapter) else None
+                codex_prompt_turn = None
+                if prepare_attempt:
+                    model, prepared, codex_images, codex_prompt_turn = await self._prepare_route_turn(
+                        prepare_attempt, provider, model, messages, tools, images,
+                        force_local_only=force_local_only, cancel_token=cancel_token, require_images=require_images,
+                    )
+                async with prepared or nullcontext():
+                    image_options = (
+                        {"eager_images": codex_images, "require_images": require_images,
+                         "eager_image_message_end": prepared.eager_image_message_end if prepared else image_end}
+                        if codex_images else {}
+                    )
+                    adapter_messages = prepared.messages if prepared else format_images(
+                        adapter, messages, None if codex_images and not require_images else images,
+                        provider["name"], model,
+                        **({"capabilities": provider.get("capabilities")} if require_images else {}),
+                        message_end=image_end,
+                    )
+                    logger.info(f"Attempting provider: {provider['name']} with model: {model}")
+                    response = await self._run_provider_attempt(
+                        adapter.get_response(
+                            client=provider["client"],
+                            model=model,
+                            messages=adapter_messages,
+                            tools=tools,
+                            response_format=response_format,
+                            extra_body=provider_cache_body(provider),
+                            session_id=session_id,
+                            keep_trailing_system=prepared.keep_trailing_system if prepared else keep_trailing_system,
+                            tool_executor=tool_executor,
+                            cancel_token=cancel_token,
+                            **image_options,
+                            **({"codex_prompt_turn": codex_prompt_turn} if codex_prompt_turn else {}),
+                            **({"request_options": request_options} if request_options is not None else {}),
+                        ),
+                        provider["name"],
+                        model,
+                        path="generate_with_messages",
+                        invocation_context=invocation_context,
                         tools=tools,
                         response_format=response_format,
-                        extra_body=provider_cache_body(provider),
-                        session_id=session_id,
-                        keep_trailing_system=keep_trailing_system,
-                        tool_executor=tool_executor,
-                        cancel_token=cancel_token,
-                        **image_options,
-                        **({"request_options": request_options} if request_options is not None else {}),
-                    ),
-                    provider["name"],
-                    model,
-                    path="generate_with_messages",
-                    invocation_context=invocation_context,
-                    tools=tools,
-                    response_format=response_format,
-                    force_local_only=force_local_only,
-                    require_completion=True,
-                    route=provider,
-                )
+                        force_local_only=force_local_only,
+                        require_completion=True,
+                        route=provider,
+                    )
+                    if prepared:
+                        await prepared.accept()
                 if tools is not None or response_format is not None:
                     return self._annotate_and_return(span, response, redact=_redact)
                 if isinstance(response, LLMResponse):
@@ -7251,13 +7468,12 @@ No other text or formatting.
             except ExecutionAuthorityError:
                 raise
             except Exception as e:
-                if is_tool_execution_terminal_error(e):
+                if is_execution_control_error(e) or is_tool_execution_terminal_error(e):
                     raise
                 diagnostic = type(e).__name__ if _redact else str(e)
                 logger.error(f"Provider {provider['name']} failed: {diagnostic}")
-                if is_harness_owned_stall(provider, e):
-                    # See get_response: a harness-owned route's stall,
-                    # abandoned on its bound (#1968), never rotates.
+                if is_harness_owned_failure(provider, e):
+                    # The subscription harness owns its RPC and inactivity timeouts.
                     raise LLMServiceError(
                         f"Harness-owned route {provider['name']} failed: {diagnostic}"
                     ) from e

@@ -509,6 +509,9 @@ class OpenAIAdapter(LLMAdapter):
         """
         return prepend_gpt5_overlay(base, model_id)
 
+    def prompt_budget_messages(self, model, messages, *, keep_trailing_system, tools):
+        return self._apply_system_prompt_contribution(messages, model)
+
     def _output_limit_notice(
         self,
         model: str,

@@ -36,7 +36,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional
+from typing import Callable, Iterable, List, NamedTuple, Optional, Sequence
 
 
 # Priority ladder. Lower number = higher priority = kept first.
@@ -60,6 +60,7 @@ PRIORITY_CONTRIBUTED_CONTEXT = 8
 CLAUSE_KESTREL_CONSTITUTION = "KESTREL_CONSTITUTION"
 CLAUSE_STATE_OF_MIND = "STATE_OF_MIND"
 CLAUSE_PROMPT_ADAPTATION = "PROMPT_ADAPTATION"
+LEGACY_PROMPT_ADAPTATION = "prompt_adaptation"
 CLAUSE_STYLE_REMINDER = "STYLE_REMINDER"
 CLAUSE_ADDITIONAL_CONTEXT = "ADDITIONAL_CONTEXT"
 CLAUSE_SESSION_BRIEFING = "SESSION_BRIEFING"
@@ -89,7 +90,7 @@ LEGACY_HOST_AUDIT_NAMES = frozenset(
     {
         *LEGACY_MANDATORY_SYSTEM_SUBSECTIONS,
         "additional_context",
-        "prompt_adaptation",
+        LEGACY_PROMPT_ADAPTATION,
         "reflection_guidance",
         "session_briefing",
         "style_reminder",
@@ -168,6 +169,97 @@ def validate_anchored_doctrine_names(names: Iterable[str]) -> tuple[str, ...]:
     return values
 
 
+def _legacy_clause_priority(name: str) -> int:
+    if name == LEGACY_PROMPT_ADAPTATION:
+        return PRIORITY_STATE_OF_MIND
+    if name in {"style_reminder", "additional_context"}:
+        return PRIORITY_STYLE_REMINDER
+    return PRIORITY_OTHER_BOOTSTRAP
+
+
+class RenderedAttemptPrompt(NamedTuple):
+    prompt: str
+    injected_clauses: list[str]
+    dropped_clauses: list[str]
+
+
+@dataclass(frozen=True)
+class PromptPreamble:
+    """Selected clauses and the framework-owned preamble slot for this turn."""
+
+    clauses: tuple[_Clause, ...]
+    index: int
+    assembled_length: int
+    budget_bytes: Optional[int] = None
+
+    @classmethod
+    def from_sections(
+        cls, prompt: str, subsections: Sequence[tuple[str, str]],
+    ) -> "PromptPreamble":
+        index = next(
+            (i for i, (name, _) in enumerate(subsections)
+             if name in {LEGACY_PROMPT_ADAPTATION, "constitution"}),
+            len(subsections),
+        )
+        clauses = tuple(
+            _Clause(
+                name, _legacy_clause_priority(name), body,
+                mandatory=name in LEGACY_MANDATORY_SYSTEM_SUBSECTIONS
+                or name == "system_prompt_addendum",
+                emit_index=i,
+            )
+            for i, (name, body) in enumerate(subsections)
+        )
+        return cls(clauses, index, len(prompt))
+
+    def append_section(self, name: str, body: str, *, mandatory: bool) -> "PromptPreamble":
+        clause = _Clause(
+            name, PRIORITY_STYLE_REMINDER, body, mandatory,
+            emit_index=self.clauses[-1].emit_index + 1 if self.clauses else 0,
+        )
+        separator_length = len(_JOINER) if self.assembled_length else 0
+        return PromptPreamble(
+            (*self.clauses, clause), self.index, self.assembled_length + separator_length + len(body),
+            self.budget_bytes,
+        )
+
+    def render(
+        self, original: str, preamble: Optional[str], *, same_attempt: bool = True,
+        budget_tokens: Optional[int] = None,
+        count_tokens: Optional[Callable[[str], int]] = None,
+        defer_token_refusal: bool = False,
+    ) -> RenderedAttemptPrompt:
+        clauses = list(self.clauses)
+        if not same_attempt:
+            name = CLAUSE_PROMPT_ADAPTATION
+            emit_index = clauses[self.index].emit_index if self.index < len(clauses) else len(clauses)
+            if self.index < len(clauses) and clauses[self.index].name in {
+                LEGACY_PROMPT_ADAPTATION, CLAUSE_PROMPT_ADAPTATION,
+            }:
+                name = clauses.pop(self.index).name
+            if preamble and preamble.strip():
+                clauses.insert(self.index, _Clause(
+                    name, PRIORITY_STATE_OF_MIND, preamble.strip(), emit_index=emit_index,
+                ))
+        if same_attempt and budget_tokens is None:
+            return RenderedAttemptPrompt(original, [clause.name for clause in clauses], [])
+
+        suffix = original[self.assembled_length:]
+        kept, dropped = _drop_to_fit(
+            clauses, self.budget_bytes - len(suffix.encode("utf-8"))
+            if self.budget_bytes is not None else None,
+            budget_tokens=budget_tokens,
+            defer_token_refusal=defer_token_refusal,
+            count_tokens=(lambda prompt: count_tokens(prompt + suffix))
+            if count_tokens is not None else None,
+        )
+        return RenderedAttemptPrompt(
+            _JOINER.join(clause.body for clause in kept) + suffix,
+            [clause.name for clause in kept],
+            [clause.name for clause in dropped],
+        )
+
+
 @dataclass(frozen=True)
 class SystemPromptResult:
     """Structured output of priority-aware system-prompt assembly.
@@ -188,9 +280,10 @@ class SystemPromptResult:
     injected_clauses: List[str]
     dropped_clauses: List[str]
     subsections: List[tuple[str, str]] = field(default_factory=list)
+    preamble: Optional[PromptPreamble] = None
 
 
-@dataclass
+@dataclass(frozen=True)
 class _Clause:
     """Internal — one section of the assembled system prompt.
 
@@ -205,13 +298,6 @@ class _Clause:
     body: str
     mandatory: bool = False
     emit_index: int = 0
-    bytes_size: int = field(init=False)
-
-    def __post_init__(self) -> None:
-        # `__setattr__` because the dataclass is mutable but we want
-        # bytes_size derived from body at construction. (Frozen would
-        # need object.__setattr__.)
-        self.bytes_size = len(self.body.encode("utf-8"))
 
 
 def section_name_for_anchored_file(filename: str) -> str:
@@ -347,6 +433,7 @@ def assemble_system_prompt(
         )
 
     # Prompt-adaptation preamble (priority 5).
+    preamble_position = emit_counter
     if prompt_adaptation_preamble:
         add(
             name=CLAUSE_PROMPT_ADAPTATION,
@@ -457,6 +544,12 @@ def assemble_system_prompt(
         dropped_clauses=shadowed_context_names
         + [c.name for c in dropped_in_drop_order],
         subsections=[(c.name, c.body) for c in kept_sorted],
+        preamble=PromptPreamble(
+            tuple(kept_sorted),
+            sum(c.emit_index < preamble_position for c in kept_sorted),
+            len(prompt),
+            budget_bytes,
+        ),
     )
 
 
@@ -467,6 +560,7 @@ def _drop_to_fit(
     budget_tokens: Optional[int] = None,
     count_tokens: Optional[Callable[[str], int]] = None,
     required_suffix: Optional[str] = None,
+    defer_token_refusal: bool = False,
 ) -> tuple[List[_Clause], List[_Clause]]:
     """Walk clauses by descending priority, dropping until all budgets fit.
 
@@ -516,16 +610,17 @@ def _drop_to_fit(
         # first. Same priority → drop later-emitted first.
         droppable = [c for c in kept if not c.mandatory]
         if not droppable:
-            # Only mandatory governance remains and it is still over budget.
-            # Never return the oversized bytes as a normal result: callers
-            # convert this typed boundary into degraded mode and refuse the
-            # LLM request. Direct assembler callers get an explicit error.
+            # A provider attempt can still shrink the conversation around
+            # this mandatory prompt. The caller must recheck the whole payload.
             rendered = joined(kept)
+            actual_bytes = len(rendered.encode("utf-8"))
+            if defer_token_refusal and (budget_bytes is None or actual_bytes <= budget_bytes):
+                break
             actual_tokens = (
                 count_tokens(rendered) if count_tokens is not None else None
             )
             raise MandatorySystemPromptBudgetError(
-                actual_bytes=len(rendered.encode("utf-8")),
+                actual_bytes=actual_bytes,
                 budget_bytes=budget_bytes,
                 actual_tokens=actual_tokens,
                 budget_tokens=budget_tokens,
