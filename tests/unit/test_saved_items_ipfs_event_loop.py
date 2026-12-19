@@ -19,7 +19,10 @@ import pytest
 from kestrel_sovereign import filecoin_adapter as filecoin_module
 from kestrel_sovereign.storage import saved_items_store as store_module
 from kestrel_sovereign.storage.async_database import AsyncDatabase
-from kestrel_sovereign.storage.saved_items_store import SavedItemsStore
+from kestrel_sovereign.storage.saved_items_store import (
+    DuplicateSavedItemError,
+    SavedItemsStore,
+)
 
 AGENT = "did:test:ipfs-event-loop"
 
@@ -192,13 +195,17 @@ async def test_failed_probe_is_remembered_then_retried(db, monkeypatch):
     store = SavedItemsStore(db, agent_id=AGENT)
 
     first = await _save_pinned(store)
-    second = await _save_pinned(store)
+    # The same item saved again with deduplicate=False is refused (#4532),
+    # after its pin was attempted: the probe's memory is what is measured.
+    with pytest.raises(DuplicateSavedItemError):
+        await _save_pinned(store)
 
-    assert first.ipfs_cid is None and second.ipfs_cid is None
+    assert first.ipfs_cid is None
     assert _UnavailableAdapter.constructed == 1
 
     clock[0] += SavedItemsStore.IPFS_UNAVAILABLE_RETRY_SECONDS + 1
-    await _save_pinned(store)
+    with pytest.raises(DuplicateSavedItemError):
+        await _save_pinned(store)
 
     assert _UnavailableAdapter.constructed == 2
 
