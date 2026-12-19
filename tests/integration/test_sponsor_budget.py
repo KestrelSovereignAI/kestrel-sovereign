@@ -327,7 +327,7 @@ async def test_attempts_partition_one_claim_across_workers_retries_and_restart(l
 
 
 @pytest.mark.parametrize("ledger", [1_000_000], indirect=True)
-async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger):
+async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger, tmp_path):
     from kestrel_sdk.spending import InferenceTariff
 
     from kestrel_sovereign.services.sponsor_dispatch import (
@@ -367,7 +367,10 @@ async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger)
         provider_context_tokens=2,
         credential="unit-test-sponsor-only",
         tariff=InferenceTariff(2, 1, 1, 1, 0),
-        tools=(ToolAllowance(feature="Tasks", tool="list", micros=30),),
+        tools=(
+            ToolAllowance(feature="Tasks", tool="list", micros=30),
+            ToolAllowance(feature="MemoryFeature", tool="recall_recent", micros=0),
+        ),
     )
     assert "unit-test-sponsor-only" not in repr(policy)
     assert (
@@ -410,9 +413,18 @@ async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger)
         == 0
     )
     with sponsored_dispatch(authority, policy):
+        from kestrel_sovereign.features.memory.feature import MemoryFeature
         from kestrel_sovereign.kestrel_agent import KestrelAgent
-
         from kestrel_sovereign.llm.provider_policy import call_override_selection
+
+        agent = KestrelAgent("did:test:budget", storage_path=str(tmp_path / "agent.db"))
+        memory = MemoryFeature(agent)
+        agent.features[memory.name] = memory
+        assert not agent._visible_known_tool_names()
+        assert not agent._build_features_prompt_section()
+        agent._register_explored_feature_tools(memory)
+        assert agent._visible_known_tool_names() == {"recall_recent"}
+        assert "delete_conversation" in agent._known_tool_names()
 
         override = await KestrelAgent.check_solvency(None)
         assert call_override_selection(override, {"deepseek", "openrouter"}) == {
@@ -431,6 +443,7 @@ async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger)
         with pytest.raises(DispatchDenied), sponsored_dispatch(authority, policy):
             pytest.fail("nested grants are forbidden")
     assert current_dispatch() is None
+    assert "delete_conversation" in agent._visible_known_tool_names()
     done.set()
     with pytest.raises(DispatchDenied):
         await task
