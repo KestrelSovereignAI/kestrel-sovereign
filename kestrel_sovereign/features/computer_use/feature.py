@@ -2047,8 +2047,8 @@ class ComputerUseFeature(Feature):
                         + (
                             "the captured file is not final"
                             if bundle
-                            else "anything they wrote after it exited was "
-                            "not collected"
+                            else "anything they wrote after the drain grace "
+                            "that follows its exit was not collected"
                         )
                     )
                 elif unverified_writers:
