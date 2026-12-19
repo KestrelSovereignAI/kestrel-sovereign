@@ -79,6 +79,30 @@ def _protocol_failure(
     return error_type(reason)
 
 
+_LOGGABLE_TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,96}")
+
+
+def _describe_unadvertised_selection(selected: str, names) -> str:
+    """Name the kind of tool Claude selected, and the tool if it is an identifier.
+
+    Fleet diagnostics need to know whether a rejected selection was a Claude
+    Code built-in, another MCP server's tool, a Kestrel tool this attempt did
+    not advertise, or an advertised tool without its MCP prefix. Only a name
+    shaped like an identifier is logged; anything else is reported by length,
+    because the model chooses the string.
+    """
+    if selected.startswith(_MCP_PREFIX):
+        kind = "Kestrel tool not advertised on this attempt"
+    elif selected in names:
+        kind = f"advertised tool without the {_MCP_PREFIX} prefix"
+    elif selected.startswith("mcp__"):
+        kind = "tool from another MCP server"
+    else:
+        kind = "Claude Code built-in or unknown tool"
+    shown = selected if _LOGGABLE_TOOL_NAME.fullmatch(selected) else f"<{len(selected)}-character name>"
+    return f"{kind}: {shown}; {len(names)} advertised"
+
+
 def _cli_environment():
     return {
         **dict.fromkeys(os.environ.keys() - _CLI_RUNTIME_ENV, ""),
@@ -366,7 +390,8 @@ class ClaudeCliAdapter(AnthropicAdapter):
                                 name = block.name.removeprefix(_MCP_PREFIX)
                                 if not block.name.startswith(_MCP_PREFIX) or name not in names:
                                     raise _protocol_failure(
-                                        "Claude Code selected a tool outside the approved palette",
+                                        "Claude Code selected a tool outside the approved palette "
+                                        f"({_describe_unadvertised_selection(block.name, names)})",
                                         _UnadvertisedToolSelection,
                                     )
                                 if not block.id or block.id in selected:

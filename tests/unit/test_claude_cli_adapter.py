@@ -9,6 +9,7 @@ from kestrel_sovereign.llm.claude_cli_adapter import (
     _HISTORY_GUIDANCE,
     _TOOL_SELECTION_CORRECTION,
     ClaudeCliAdapter,
+    _describe_unadvertised_selection,
     _prompt_content,
     _tool_specifications,
 )
@@ -173,9 +174,21 @@ for line in sys.stdin:
 """
 
 
+@pytest.mark.parametrize(("selected", "expected"), [
+    ("Bash", "Claude Code built-in or unknown tool: Bash; 2 advertised"),
+    ("mcp__kestrel__talon_claim", "Kestrel tool not advertised on this attempt: mcp__kestrel__talon_claim; 2 advertised"),
+    ("feature_status", "advertised tool without the mcp__kestrel__ prefix: feature_status; 2 advertised"),
+    ("mcp__github__create_issue", "tool from another MCP server: mcp__github__create_issue; 2 advertised"),
+    ("say hello to Jason", "Claude Code built-in or unknown tool: <18-character name>; 2 advertised"),
+    ("x" * 97, "Claude Code built-in or unknown tool: <97-character name>; 2 advertised"),
+])
+def test_unadvertised_selection_is_described_for_diagnostics(selected, expected):
+    assert _describe_unadvertised_selection(selected, {"feature_status", "mcp_list_servers"}) == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["recover", "reject", "bad-stop", "no-tools"])
-async def test_cli_recovers_one_unadvertised_selection(tmp_path, case):
+async def test_cli_recovers_one_unadvertised_selection(tmp_path, case, caplog):
     pytest.importorskip("claude_agent_sdk")
     cli = tmp_path / "claude-fixture"
     cli.write_text(f"#!{sys.executable}\n" + _WIRE_REPLAY)
@@ -222,6 +235,12 @@ async def test_cli_recovers_one_unadvertised_selection(tmp_path, case):
         assert isinstance(response, LLMResponse)
         call, = response.tool_calls
         assert (call.id, call.name) == ("repair-id", "mcp_list_servers")
+
+    if case in ("recover", "reject"):
+        assert (
+            "Claude Code selected a tool outside the approved palette "
+            "(Claude Code built-in or unknown tool: Bash; 1 advertised)"
+        ) in caplog.text
 
     attempts = [json.loads(line) for line in cli.with_suffix(".attempts").read_text().splitlines()]
     expected = [False, True] if case in ("recover", "reject") else [False]
