@@ -607,7 +607,9 @@ class ContextManager:
             if model_attempt else self._resolve_state_of_mind_snapshot()
         )
         window_is_estimated = (
-            model_attempt is not None and get_token_counter(self.model).resolved_context_limit() is None
+            model_attempt is not None and (
+                model_attempt.provisional_model or get_token_counter(self.model).resolved_context_limit() is None
+            )
         )
 
         # Handle EPHEMERAL mode - no retrieval
@@ -1126,9 +1128,12 @@ class ContextManager:
 
         # 5. Format conversation history with the remaining (elastic) budget,
         # lumpy-anchored for a cache-stable prefix, then reconciled to fit.
-        self._apply_history(assembly, budget, history)
-        rendered_payload_tokens = self._final_prune_to_payload_budget(
-            assembly, budget, extra_tokens=tools_tokens
+        durable_salvage_enabled = is_durable_salvage_enabled()
+        defer_history_budget = window_is_estimated and not durable_salvage_enabled
+        self._apply_history(assembly, budget, history, defer_budget=defer_history_budget)
+        rendered_payload_tokens = (
+            self._final_prune_to_payload_budget(assembly, budget, extra_tokens=tools_tokens)
+            if not defer_history_budget else 0
         )
         if rendered_payload_tokens > budget.total_budget and not window_is_estimated:
             reason = (
@@ -1175,7 +1180,6 @@ class ContextManager:
             },
         )
 
-        durable_salvage_enabled = is_durable_salvage_enabled()
         pruned_span = None
         salvage_requirement = None
         if len(assembly.formatted_history) < len(history):
@@ -1950,6 +1954,7 @@ class ContextManager:
         assembly: ContextAssembly,
         budget: TokenBudget,
         history: List[Dict],
+        *, defer_budget: bool = False,
     ) -> None:
         """Anchor, format, and budget-reconcile the conversation history.
 
@@ -1962,6 +1967,15 @@ class ContextManager:
         wrap-overhead overshoot (codex round 2 P1) and applies the lumpy prune
         safety net.
         """
+        if defer_budget:
+            # The per-message caps still apply. Keep the bounded replay for
+            # the serving attempt, which may report a much larger window.
+            formatted = self.context_builder.format_conversation_history(history=history)
+            assembly.formatted_history = formatted
+            allocation = budget.allocations["history"]
+            allocation.used = self.counter.count_messages(formatted)
+            allocation.items = len(formatted)
+            return
         if hasattr(budget, "effective_budget"):
             history_max_tokens = budget.effective_budget("history")
         else:

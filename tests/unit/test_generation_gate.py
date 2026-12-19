@@ -1782,11 +1782,12 @@ prompt_adaptation = {preamble = "FALLBACK MODEL INSTRUCTIONS"}
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_unknown_primary_window_accepts_required_tool_schemas(tmp_path, monkeypatch, streaming):
+@pytest.mark.parametrize("cold_auto", [False, True])
+async def test_unknown_primary_window_accepts_required_tool_schemas(tmp_path, monkeypatch, streaming, cold_auto):
     from unittest.mock import AsyncMock
 
     from kestrel_sovereign.agent.context_builder import _count_tool_schema_tokens
-    from kestrel_sovereign.agent.token_counter import DEFAULT_CONTEXT_LIMIT, get_token_counter
+    from kestrel_sovereign.agent.token_counter import DEFAULT_CONTEXT_LIMIT, _discovered_context_limits, get_token_counter
 
     attempts = []
     route_name = "ollama:local"
@@ -1799,20 +1800,36 @@ async def test_unknown_primary_window_accepts_required_tool_schemas(tmp_path, mo
     }}]
     assert _count_tool_schema_tokens(counter, tools) > DEFAULT_CONTEXT_LIMIT
     adapter = _ProfileAttemptAdapter(attempts, route_name, [attach_stop_reason(LLMResponse(content=FALLBACK), "stop")])
-    route = {**_scripted_route(route_name, adapter), "model": model}
+    route = {**_scripted_route(route_name, adapter), "model": "auto" if cold_auto else model}
     async with _booted_agent(tmp_path) as agent:
         service = agent.llm_service
         _install_attempt_profiles(service, monkeypatch, tmp_path)
         monkeypatch.setattr(agent, "_build_all_tools", lambda: tools)
         monkeypatch.setattr(agent, "check_solvency", AsyncMock(return_value=None))
-        monkeypatch.setattr(service, "providers", [route])
-        monkeypatch.setattr(service, "config", {**service.config, "route_priority": [route_name]})
+        providers = [route]
+        if cold_auto:
+            fallback_name, fallback_model = "ollama:spare", "limited-workstation-model"
+            fallback = _ProfileAttemptAdapter(attempts, fallback_name, [RuntimeError("fallback must not be asked")])
+            providers.append({**_scripted_route(fallback_name, fallback), "model": fallback_model})
+            monkeypatch.setitem(_discovered_context_limits, f"{fallback_name}/{fallback_model}", 4_000)
+
+            async def discover(**kwargs):
+                route["model"] = model
+                monkeypatch.setitem(_discovered_context_limits, f"{route_name}/{model}", 128_000)
+
+            monkeypatch.setattr(service, "_ensure_models_discovered", discover)
+        monkeypatch.setattr(service, "providers", providers)
+        monkeypatch.setattr(service, "config", {**service.config, "route_priority": [p["name"] for p in providers]})
+        await agent.privacy_agent.add_conversation(
+            "user", "Preserve this earlier message when the model window is provisional.", session_id="unknown-window",
+        )
         outcome = await _run_turn(agent, "stream" if streaming else "invoke", "unknown-window")
 
     assert outcome["ok"] and FALLBACK in outcome["text"], outcome
     (_, wire_model, messages, wire_tools), = attempts
     assert wire_model == model
     assert "--- GOVERNING CONSTITUTION ---" in messages[0]["content"]
+    assert "Preserve this earlier message" in json.dumps(messages)
     assert "remaining token budget" not in json.dumps(messages)
     assert _count_tool_schema_tokens(counter, wire_tools) > DEFAULT_CONTEXT_LIMIT
 
@@ -1859,7 +1876,7 @@ prompt_adaptation = {preamble = "CODEX WIRE PROFILE"}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("next_request", ["none", "continuation", "repair"])
+@pytest.mark.parametrize("next_request", ["none", "continuation", "repair", "legacy-repair"])
 async def test_prefixed_anthropic_override_renders_for_every_wire_request(tmp_path, monkeypatch, next_request):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
@@ -1882,7 +1899,7 @@ async def test_prefixed_anthropic_override_renders_for_every_wire_request(tmp_pa
             _ev("message_stop"),
         ]
         messages_api.stream.side_effect = [_Stream(tool_events), _Stream(end_events)]
-        if next_request == "repair":
+        if next_request in {"repair", "legacy-repair"}:
             repair = _Stream([])
             repair.get_final_message = AsyncMock(return_value=SimpleNamespace(
                 content=[_text(FALLBACK)], stop_reason="end_turn",
@@ -1906,6 +1923,16 @@ async def test_prefixed_anthropic_override_renders_for_every_wire_request(tmp_pa
         monkeypatch.setattr(agent, "check_solvency", AsyncMock(return_value=None))
         monkeypatch.setattr(service, "providers", [route])
         monkeypatch.setattr(service, "config", {**service.config, "route_priority": [route["name"]]})
+        repair_messages = []
+        if next_request == "legacy-repair":
+            dispatch = service.generate_with_messages
+
+            async def legacy_generate(**kwargs):
+                assert "prepare_attempt" not in kwargs
+                repair_messages.append(kwargs["messages"])
+                return await dispatch(**kwargs)
+
+            monkeypatch.setattr(service, "generate_with_messages", legacy_generate)
         chunks = [chunk async for chunk in agent.process_input_streaming(
             "Check the native Anthropic request.",
             model_override="anthropic:api/anthropic/claude-opus-5",
@@ -1913,7 +1940,12 @@ async def test_prefixed_anthropic_override_renders_for_every_wire_request(tmp_pa
         )]
         assert FALLBACK in "".join(chunk for chunk in chunks if isinstance(chunk, str))
         requests = messages_api.stream.call_args_list
-        assert len(requests) == {"none": 1, "continuation": 2, "repair": 3}[next_request]
+        assert len(requests) == {"none": 1, "continuation": 2, "repair": 3, "legacy-repair": 3}[next_request]
+        if next_request == "legacy-repair":
+            (repair_payload,) = repair_messages
+            assert "--- GOVERNING CONSTITUTION ---" in repair_payload[0]["content"]
+            assert any(message.get("tool_call_id") == "profile-tool" for message in repair_payload)
+            return
         for call in requests:
             wire = call.kwargs
             assert wire["model"] == "claude-opus-5"
@@ -2380,7 +2412,7 @@ async def test_codex_attempt_config_uses_transport_deadline(tmp_path, monkeypatc
                 assert thread["model"] == "gpt-5.4"
                 assert "CHANGED CODEX DEFAULT PROFILE" in thread["developerInstructions"]
             else:
-                assert server.config_reads == 2  # context planning and the serving attempt
+                assert server.config_reads == 2  # scoped planning and the serving attempt
                 assert thread["model"] == "gpt-5.5"
                 assert "CODEX WIRE PROFILE" in thread["developerInstructions"]
             turn, = [params for method, params in server.requests if method == "turn/start"]
@@ -2393,10 +2425,12 @@ async def test_codex_attempt_config_uses_transport_deadline(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_automatic_codex_attempt_reads_changed_effective_default(tmp_path, monkeypatch):
+@pytest.mark.parametrize("larger_tool_floor", [False, True])
+async def test_automatic_codex_attempt_reads_changed_effective_default(tmp_path, monkeypatch, larger_tool_floor):
     from unittest.mock import AsyncMock
 
     from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+    from kestrel_sovereign.agent.token_counter import _discovered_context_limits
 
     class Server(_PromptProfileCodexServer):
         model = "gpt-5.5"
@@ -2421,6 +2455,9 @@ async def test_automatic_codex_attempt_reads_changed_effective_default(tmp_path,
         monkeypatch.setattr(service, "config", {**service.config, "route_priority": [route["name"]]})
         _install_attempt_profiles(service, monkeypatch, tmp_path)
         monkeypatch.setattr(agent, "check_solvency", AsyncMock(return_value=None))
+        if larger_tool_floor:
+            monkeypatch.setitem(_discovered_context_limits, "openai:plan/gpt-5.5", 64_000)
+            monkeypatch.setitem(_discovered_context_limits, "openai:plan/gpt-5.4", 200_000)
 
         for model, preamble, governance in (
             ("gpt-5.5", "CODEX WIRE PROFILE", "COMPLEMENTARY"),
@@ -2428,15 +2465,22 @@ async def test_automatic_codex_attempt_reads_changed_effective_default(tmp_path,
         ):
             server.model = model
             server.requests.clear()
-            chunks = [chunk async for chunk in agent.process_input_streaming(
-                "Check the current Codex selection.", session_id=model,
-            )]
+            if larger_tool_floor and model == "gpt-5.4":
+                monkeypatch.setattr(agent, "_build_all_tools", lambda: [{"type": "function", "function": {
+                    "name": "state_of_mind", "description": "Required schema " * 40_000,
+                    "parameters": {"type": "object", "properties": {}},
+                }}])
+            question = ("Hello. MICA BLUE." if model == "gpt-5.5"
+                        else "Check the current Codex selection.")
+            chunks = [chunk async for chunk in agent.process_input_streaming(question, session_id="changed-default")]
             assert "ok" in "".join(chunk for chunk in chunks if isinstance(chunk, str))
             thread, = [params for method, params in server.requests if method == "thread/start"]
             turn, = [params for method, params in server.requests if method == "turn/start"]
             assert thread["model"] == model
             assert preamble in thread["developerInstructions"]
             assert f"Governance mode: {governance}" in json.dumps(turn)
+            if model == "gpt-5.4":
+                assert "MICA BLUE" in json.dumps(turn["input"])
 
 
 @pytest.mark.asyncio
@@ -2527,6 +2571,7 @@ async def test_codex_turn_admission_restart_renders_the_replacement_model(tmp_pa
     ("claude-unknown-only", False),
     ("claude-sonnet-stable", False),
     ("claude-custom-pinned", False),
+    ("claude-custom-pinned-durable", False),
     ("claude-test-wire", True),
 ])
 async def test_cold_claude_plan_turn_pins_catalog_selection_before_render(
@@ -2543,10 +2588,12 @@ async def test_cold_claude_plan_turn_pins_catalog_selection_before_render(
         "unmarked-auto": ("claude-sonnet-4-6", None, None),
         "unmarked-plain": ("claude-sonnet-4-6", None, None),
         "claude-custom-pinned": ("claude-custom-pinned", None, None),
+        "claude-custom-pinned-durable": ("claude-custom-pinned-durable", None, None),
     }.get(selector, ("claude-test-wire", "ANTHROPIC WIRE PROFILE", "REINFORCING"))
     requests = []
     catalog_reads = 0
     warm_catalog_outage = selector.startswith("warm-catalog-outage") or selector == "warm-empty-catalog"
+    durable_pin = selector == "claude-custom-pinned-durable"
     current_default = "claude-test-wire"
 
     class Client:
@@ -2576,7 +2623,7 @@ async def test_cold_claude_plan_turn_pins_catalog_selection_before_render(
             if selector == "warm-empty-catalog" and catalog_reads > 1:
                 yield Client(), {"models": []}
                 return
-            if selector == "claude-custom-pinned" or (warm_catalog_outage and catalog_reads == 2):
+            if selector.startswith("claude-custom-pinned") or (warm_catalog_outage and catalog_reads == 2):
                 raise RuntimeError("Synthetic catalog unavailable")
             if selector == "slow-alias":
                 await asyncio.sleep(0.080)
@@ -2603,11 +2650,14 @@ async def test_cold_claude_plan_turn_pins_catalog_selection_before_render(
     monkeypatch.setattr(adapter, "_client", client)
     route_model = "claude-sonnet-4-6-latest" if selector == "slow-alias" else "auto"
     route = {**_scripted_route("anthropic:plan", adapter), "vendor": "anthropic", "model": route_model}
+    if durable_pin:
+        monkeypatch.setenv("KESTREL_CONTEXT_C_DURABLE_SALVAGE", "1")
     async with _booted_agent(tmp_path) as agent:
         service = agent.llm_service
         _install_attempt_profiles(service, monkeypatch, tmp_path)
         monkeypatch.setattr(agent, "check_solvency", AsyncMock(return_value=None))
         paid_attempts = []
+        monkeypatch.setattr(service, "_route_catalogs", {}, raising=False)
         providers = [route]
         if selector in {"slow-alias", "unmarked-auto"} or warm_catalog_outage:
             metered = _ProfileAttemptAdapter(paid_attempts, "anthropic:api", [
@@ -2619,6 +2669,16 @@ async def test_cold_claude_plan_turn_pins_catalog_selection_before_render(
             **service.config, "route_priority": [provider["name"] for provider in providers],
             "discovery_route_deadline_seconds": 0.025, "allow_paid_fallback": True,
         })
+        if durable_pin:
+            from kestrel_sovereign.agent.token_counter import _discovered_context_limits
+
+            monkeypatch.setitem(_discovered_context_limits, f"anthropic:plan/{selector}", 32_000)
+            for ordinal in range(10):
+                await agent.privacy_agent.add_conversation(
+                    "user" if ordinal % 2 == 0 else "assistant",
+                    f"Synthetic history row {ordinal}. " + "fixture history fragment " * 1400,
+                    session_id="claude-plan-profile",
+                )
         if image_fixture:
             from kestrel_sovereign.agent import token_counter
 
@@ -2679,8 +2739,16 @@ async def test_cold_claude_plan_turn_pins_catalog_selection_before_render(
             assert "Governance mode: COMPLEMENTARY" in json.dumps(second["prompt"])
             assert route["model"] == "auto"
             return
-    request, = requests
+    if durable_pin:
+        assert len(requests) > 1
+        request, = [receipt for receipt in requests if "Check the Claude Plan request." in json.dumps(receipt["prompt"])]
+    else:
+        request, = requests
     assert request["model"] == expected_model
+    if durable_pin:
+        transcript = json.dumps(request["prompt"])
+        assert "Synthetic history row 0" not in transcript
+        assert "Synthetic history row 9" in transcript
     if preamble:
         assert preamble in request["system_prompt"]
         assert f"Governance mode: {governance}" in json.dumps(request["prompt"])

@@ -3233,7 +3233,7 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
     async def _resolve_prompt_attempt(
         self, provider: Dict[str, Any], model: str, force_local_only: bool,
         cancel_token: Optional[CancelToken] = None,
-        *, planning: bool = False, recover_runtime: bool = True,
+        *, recover_runtime: bool = True,
     ) -> PromptAttempt:
         from .claude_cli_adapter import ClaudeCliAdapter
         from .codex_adapter import CodexAdapter
@@ -3241,20 +3241,12 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         adapter = provider["adapter"]
         attempt = PromptAttempt.for_provider(provider, model)
         selector = attempt.model
-        codex_prepare = isinstance(adapter, CodexAdapter) and (not planning or model in ("auto", "default"))
+        codex_prepare = isinstance(adapter, CodexAdapter)
         claude_plan = isinstance(adapter, ClaudeCliAdapter)
         pinned_claude = False
         if claude_plan:
             resolved = adapter.resolve_catalog_model(selector, allow_stale=True)
-            if planning:
-                # Catalog refresh belongs to the attempt. Planning can use
-                # already verified metadata without doing a second CLI startup.
-                return attempt._replace(model=resolved) if resolved else attempt
-            pinned_claude = selector.startswith("claude-") and not selector.endswith("-latest") and (
-                not adapter.is_unresolved_catalog_selector(selector)
-            ) and (
-                resolved in (None, selector)
-            )
+            pinned_claude = adapter.is_concrete_model_selector(selector)
             if pinned_claude and any(item.id == selector for item in adapter.current_catalog_models() or ()):
                 return attempt
         if not (claude_plan or codex_prepare):
@@ -3307,7 +3299,8 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         tools: Optional[List[Dict[str, Any]]],
         plan: Callable[[PromptAttempt, Optional[List[Dict[str, Any]]]], Awaitable[bool]],
     ) -> None:
-        """Plan on the first admitted route with room for mandatory context."""
+        """Plan without provider discovery. The primary Codex route can report its current window."""
+        from .claude_cli_adapter import ClaudeCliAdapter
         from .codex_adapter import CodexAdapter
 
         if self.disabled:
@@ -3323,12 +3316,12 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             return
         try:
             if streaming:
-                routing = await self._resolve_routing_with_discovery(
+                routing = self.resolve_provider_routing(
                     model_override=model_override, force_local_only=force_local_only,
                 )
                 tools = self._check_model_tool_support(routing.providers, tools, model_override)
             else:
-                routing, tools = await self._resolve_message_routing(model_override, force_local_only, tools)
+                routing, tools = self._resolve_message_routing(model_override, force_local_only, tools)
         except (LLMServiceError, LLMProviderUnavailableError, ProviderPolicyRefusal):
             # The dispatch path reports its usual refusal.
             return
@@ -3338,17 +3331,41 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
                 or self._skip_unconfigured_route(provider, routing.meta.authorized_vendors)
             ):
                 continue
+            adapter = provider["adapter"]
+            provisional_model = (
+                routing.target_model in (None, "", "auto", "default")
+                and provider.get("model") in (None, "", "auto", "default")
+            )
             try:
                 model = self._resolve_concrete_model(routing.target_model, provider)
-                attempt = await self._resolve_prompt_attempt(provider, model, force_local_only, planning=True)
+            except ModelNotAvailableForRoute:
+                # A cold catalog can still resolve at serving time. Preserve
+                # this primary's place and plan against an estimated window.
+                model = "auto"
+                provisional_model = True
             except Exception as exc:
                 if is_execution_control_error(exc) or is_tool_execution_terminal_error(exc):
                     raise
                 logger.warning("Could not plan the prompt for %s: %s", provider["name"], exc)
                 continue
-            adapter = provider["adapter"]
+            attempt = PromptAttempt.for_provider(provider, model)
+            if isinstance(adapter, CodexAdapter) and model in ("auto", "default"):
+                try:
+                    attempt = await self._resolve_prompt_attempt(provider, model, force_local_only)
+                except Exception as exc:
+                    if is_execution_control_error(exc) or is_tool_execution_terminal_error(exc):
+                        raise
+                    logger.warning("Could not read the current Codex model for planning: %s", exc)
+                    provisional_model = True
+                else:
+                    provisional_model = False
+            elif isinstance(adapter, ClaudeCliAdapter):
+                provisional_model = provisional_model or not adapter.is_concrete_model_selector(attempt.model)
+                resolved = adapter.resolve_catalog_model(attempt.model, allow_stale=True)
+                if resolved is not None:
+                    attempt = attempt._replace(model=resolved)
             wire_tools = adapter.prompt_budget_tools(tools) if isinstance(adapter, CodexAdapter) else tools
-            if await plan(attempt, wire_tools):
+            if await plan(attempt._replace(provisional_model=provisional_model), wire_tools):
                 return
 
     def effective_request_timeout(
@@ -5668,11 +5685,16 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
         route_model = provider.get("model")
         if route_model and route_model != "auto":
             return route_model
+        from .claude_cli_adapter import ClaudeCliAdapter
         from .codex_adapter import CodexAdapter
 
         adapter = provider.get("adapter")
         if isinstance(adapter, CodexAdapter):
             return budgeted_plan_model or "auto"
+        if isinstance(adapter, ClaudeCliAdapter):
+            # This subscription resolves its own selector when it prepares
+            # the attempt, including before a scoped catalog has been loaded.
+            return "auto"
         # Other route-scoped adapters resolve "auto" from their own catalog.
         # The shared vendor cache can hold models that the route cannot serve.
         # Ensure route catalogs exist first — on a fresh cache-less startup
@@ -7130,21 +7152,11 @@ No other text or formatting.
                 **({"prepare_attempt": prepare_attempt} if prepare_attempt else {}),
             )
 
-    async def _resolve_message_routing(
+    def _resolve_message_routing(
         self, model_override: Optional[str], force_local_only: bool,
         tools: Optional[List[Dict[str, Any]]],
     ) -> tuple[RoutingResolution, Optional[List[Dict[str, Any]]]]:
         """Resolve the candidates and effective schemas for generate_with_messages."""
-        # Lazy auto-resolution warm-up (#2069): resolve any ``model = "auto"``
-        # route before the walk so a fresh-boot cold cache doesn't surface a
-        # hard ``ModelNotAvailableForRoute``. Shared with the streaming and
-        # ``get_response`` paths via ``_ensure_models_discovered``. Pass
-        # ``force_local_only`` so a local-only turn skips the cloud-contacting
-        # warm-up (privacy). Re-fetch the local provider list afterward — this
-        # path resolves routing inline (it does not call
-        # ``resolve_provider_routing``), so it needs the freshly resolved
-        # provider models.
-        await self._ensure_models_discovered(force_local_only=force_local_only)
         providers = self._available_providers()
 
         if force_local_only:
@@ -7336,7 +7348,10 @@ No other text or formatting.
                 redact=_redact,
             )
 
-        routing, tools = await self._resolve_message_routing(model_override, force_local_only, tools)
+        # Discovery may change the live catalog and provider capabilities.
+        # Keep it at dispatch, after any retrieval used to build the turn.
+        await self._ensure_models_discovered(force_local_only=force_local_only)
+        routing, tools = self._resolve_message_routing(model_override, force_local_only, tools)
         providers, target_model = routing
         explicit_selection, configured_vendors = routing.meta
         last_error = None

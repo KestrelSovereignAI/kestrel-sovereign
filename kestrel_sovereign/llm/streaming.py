@@ -242,6 +242,7 @@ class PromptAttempt(NamedTuple):
     vendor: str
     model: str
     codex_prompt_turn: Optional[CodexPromptTurn] = None
+    provisional_model: bool = False
 
     @property
     def budget_model(self) -> str:

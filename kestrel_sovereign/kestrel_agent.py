@@ -9145,6 +9145,7 @@ Expected Duration: {expected_duration}
         feature_tools = self._build_all_tools()
         effective_model = model_override or await self.check_solvency()
         force_local_only = not self.privacy_agent.privacy_config.allows_cloud_llm()
+        prepare_attempts = TurnPrompt.supports_dispatchers(getattr(self.llm_service, "generate_with_messages", None))
         context_result = await self.context_manager.build_context(
             query=user_input,
             constitution=constitution,
@@ -9158,7 +9159,8 @@ Expected Duration: {expected_duration}
             system_prompt_budget_bytes=system_prompt_budget_bytes,
             anchored_doctrine=anchored_doctrine,
             tools=feature_tools,
-            prepare_attempts=True,
+            prepare_attempts=prepare_attempts,
+            prepare_turn_model=not prepare_attempts and not force_local_only,
             force_local_only=force_local_only,
             model_override=effective_model,
             # Span attribution only (#2940): memory retrieval's answerability

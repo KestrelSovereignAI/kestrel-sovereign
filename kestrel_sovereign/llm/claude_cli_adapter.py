@@ -320,6 +320,13 @@ class ClaudeCliAdapter(AnthropicAdapter):
     def is_unresolved_catalog_selector(self, model):
         return model in self._unresolved_selectors
 
+    def is_concrete_model_selector(self, model):
+        return (
+            model.startswith("claude-") and not model.endswith("-latest")
+            and not self.is_unresolved_catalog_selector(model)
+            and self.resolve_catalog_model(model, allow_stale=True) in (None, model)
+        )
+
     async def list_models(self, client=None):
         async with self._client(client, env=_cli_environment()) as (_, info):
             records = {}

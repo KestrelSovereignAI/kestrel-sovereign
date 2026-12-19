@@ -130,6 +130,18 @@ class TurnPrompt:
     session_id: Optional[str]
     history_ids: frozenset[int]
 
+    @staticmethod
+    def supports_dispatchers(*dispatchers: Optional[Callable[..., Any]]) -> bool:
+        # A legacy dispatch that does not accept the preparation callback
+        # still needs both planning and the orchestrator to budget its prompt.
+        try:
+            return all(
+                dispatch is not None and "prepare_attempt" in inspect.signature(dispatch).parameters
+                for dispatch in dispatchers
+            )
+        except (TypeError, ValueError):
+            return False
+
     @classmethod
     def for_context(
         cls, agent: Any, context: Any, extension_prefix: str, session_id: Optional[str],
@@ -233,7 +245,7 @@ class TurnPrompt:
             )
             rendered[0] = {"role": "system", "content": system_prompt}
             tokens = measure(rendered)
-            if tokens > limit and not durable_replay:
+            if known_window is not None and tokens > limit and not durable_replay:
                 prefix, history_len = OrchestratorEngineMixin._prefix_bounds(
                     rendered, self.history_ids, True,
                 )
@@ -257,7 +269,7 @@ class TurnPrompt:
                 system_prompt = self.extension_prefix + append_security_addendum(assembly.prompt)
                 rendered[0] = {"role": "system", "content": system_prompt}
                 tokens = measure(rendered)
-            if tokens > limit:
+            if known_window is not None and tokens > limit:
                 prefix, _ = OrchestratorEngineMixin._prefix_bounds(
                     rendered, self.history_ids, True,
                 )
@@ -1727,6 +1739,10 @@ class StreamingMixin:
         # eventual provider payload use identical registry bytes.
         feature_tools = self._build_all_tools()
         effective_model = model_override or await self.check_solvency()
+        prepare_attempts = TurnPrompt.supports_dispatchers(
+            getattr(self.llm_service, "stream_with_tool_detection", None),
+            getattr(self.llm_service, "generate_with_messages", None),
+        )
         context_result = await self.context_manager.build_context(
             query=user_input,
             constitution=constitution,
@@ -1738,7 +1754,8 @@ class StreamingMixin:
             reflection_guidance=reflection_guidance,
             system_prompt_addendum=system_prompt_addendum,
             tools=feature_tools,
-            prepare_attempts=True,
+            prepare_attempts=prepare_attempts,
+            prepare_turn_model=not prepare_attempts and not force_local_only,
             streaming=True,
             force_local_only=force_local_only,
             model_override=effective_model,

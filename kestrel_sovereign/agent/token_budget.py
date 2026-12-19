@@ -453,6 +453,8 @@ class ElasticTokenBudget(AdaptiveTokenBudget):
         system_alloc = self.allocations["system"]
         if self._mandatory_system_tokens > system_alloc.budget:
             shortfall = self._mandatory_system_tokens - system_alloc.budget
+            unassigned = max(0, available - sum(alloc.budget for alloc in self.allocations.values()))
+            shortfall -= min(shortfall, unassigned)
             # Trim from lowest priority first (last entries of
             # ``self._priority``). The default order is
             # ["history", "episodes", "memories", "rag"]; trimming
