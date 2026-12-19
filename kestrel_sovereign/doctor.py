@@ -268,34 +268,67 @@ def _check_host_ownership_repair(
         report.warn.append(_ownership_repair_pending(where))
 
 
-def _read_sqlite_ownership_markers(database: Path) -> set[str] | _UnreadableDB | None:
-    """The ownership markers a SQLite database records, read without changing it.
+class _ReadOnlyOpenRefused(sqlite3.OperationalError):
+    """A local SQLite database doctor will not open, because opening it would
+    change it or misread it. ``str()`` is the reason, worded for the report."""
 
-    ``None`` when the database does not exist. It follows the diagnostic-open
-    contract of ``validate_sqlite_core_schema_readiness``: ``immutable=1``
-    without a WAL, ``mode=ro`` with a complete WAL pair, and a refusal for an
-    incomplete pair or a rollback journal, either of which a read-only open
-    would change or misread.
+
+def _connect_sqlite_read_only(database: Path) -> sqlite3.Connection:
+    """Open a local SQLite database for reading without changing it (#4518).
+
+    Doctor documents itself as making no changes, and a plain
+    ``sqlite3.connect(path)`` is a read-write open: it creates a missing file,
+    and closing the last connection to a WAL database checkpoints the WAL into
+    the main file and deletes both sidecars. This is the diagnostic-open
+    contract of ``validate_sqlite_core_schema_readiness`` instead:
+
+    - a missing database is refused, never created;
+    - with no WAL, ``mode=ro&immutable=1``, which creates no sidecars;
+    - with a complete WAL pair, ``mode=ro``, so committed frames still in the
+      WAL are read rather than ignored, and the WAL is never checkpointed;
+    - a rollback journal or an incomplete WAL pair is refused, because a
+      read-only open would roll it back, rebuild the missing ``-shm``, or
+      misread it.
+
+    The refusals raise :class:`_ReadOnlyOpenRefused`, an
+    ``sqlite3.OperationalError``, so callers report them through the same
+    ``sqlite3.DatabaseError`` handling as any other unreadable database. The
+    connection is ``query_only`` as well.
     """
     if not database.exists():
-        return None
+        raise _ReadOnlyOpenRefused(f"{database} does not exist")
     wal_present = Path(f"{database}-wal").exists()
     shm_present = Path(f"{database}-shm").exists()
     if Path(f"{database}-journal").exists() or wal_present != shm_present:
-        return _UnreadableDB(
-            reason=(
-                "it has a rollback journal or an incomplete WAL sidecar pair, "
-                "which a read-only check cannot open without changing it; the "
-                "next start recovers it"
-            )
+        raise _ReadOnlyOpenRefused(
+            "it has a rollback journal or an incomplete WAL sidecar pair, "
+            "which a read-only check cannot open without changing it; the "
+            "next start recovers it"
         )
     flags = "mode=ro" if wal_present else "mode=ro&immutable=1"
+    conn = sqlite3.connect(f"{database.absolute().as_uri()}?{flags}", uri=True)
     try:
-        with closing(
-            sqlite3.connect(f"{database.as_uri()}?{flags}", uri=True)
-        ) as conn:
-            conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA query_only = ON")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _read_sqlite_ownership_markers(database: Path) -> set[str] | _UnreadableDB | None:
+    """The ownership markers a SQLite database records, read without changing it.
+
+    ``None`` when the database does not exist. Otherwise it is opened through
+    :func:`_connect_sqlite_read_only`, whose refusals of a rollback journal or
+    an incomplete WAL pair are reported as their reason.
+    """
+    if not database.exists():
+        return None
+    try:
+        with closing(_connect_sqlite_read_only(database)) as conn:
             return _recorded_ownership_markers(conn)
+    except _ReadOnlyOpenRefused as exc:
+        return _UnreadableDB(reason=str(exc))
     except sqlite3.DatabaseError as exc:
         return _UnreadableDB(reason=f"DB unreadable ({exc})")
     except sqlite3.Error as exc:
@@ -1703,7 +1736,7 @@ def _discover_agent_did(anchor_path: Path):
     to discover would be circular.
     """
     try:
-        with closing(sqlite3.connect(str(anchor_path))) as conn, conn:
+        with closing(_connect_sqlite_read_only(anchor_path)) as conn:
             rows = conn.execute(_DISCOVER_AGENT_SQLITE).fetchall()
     except sqlite3.DatabaseError as exc:
         # 'file is not a database' (sqlcipher-encrypted) lands here.
@@ -1754,7 +1787,7 @@ def _has_ownership_ledger(source: _GovernanceSource) -> bool:
     """
     if source.reads_the_anchor:
         try:
-            with closing(sqlite3.connect(str(source.anchor_path))) as conn, conn:
+            with closing(_connect_sqlite_read_only(source.anchor_path)) as conn:
                 row = conn.execute(
                     "SELECT 1 FROM sqlite_master "
                     "WHERE type='table' AND name='graph_node_owners'"
@@ -2109,7 +2142,7 @@ def _fetch_rows(
 ) -> list:
     """Run one read-only query through the same database driver as the runtime."""
     if source.reads_the_anchor:
-        with closing(sqlite3.connect(str(source.anchor_path))) as conn, conn:
+        with closing(_connect_sqlite_read_only(source.anchor_path)) as conn:
             return conn.execute(sqlite_sql, sqlite_params).fetchall()
 
     return _fetch_postgres_rows_isolated(
@@ -2734,8 +2767,9 @@ def _check_constitution_drift(
     Safe-Mode at its next audit. So is a source a descriptor selected that is
     missing, unreadable or empty (#3451): a selected source never falls back
     to the package, so the runtime audit fails on it exactly as on a bad
-    signature. Only the unpinned packaged default, which no descriptor chose,
-    is reported as a skipped check when it cannot be read.
+    signature. The unpinned packaged default, which no descriptor chose, has
+    no fallback either: the audit fails closed on it, so an unreadable package
+    is a failure too, reported once for the fleet (#4519).
 
     ``deployed_content`` judges the agents against the governing sources a
     deploy is about to install instead of the files on disk (#3517, #3522).
@@ -2884,9 +2918,15 @@ def _check_constitution_drift(
             if not _fail_unusable_governing_source(
                 name, governing_source, exc, report
             ):
-                report.warn.append(
-                    f"{name}: constitution drift check skipped — cannot "
-                    f"resolve governing constitution: {exc}"
+                # The packaged default, readable a moment ago, that this
+                # agent's anchored contract cannot be rendered from. The
+                # runtime audit resolves it the same way and fails closed, so
+                # this is the agent's failure, not a skipped check. (Beyond
+                # #4519, which is about a package that cannot be read.)
+                report.fail.append(
+                    f"{name}: cannot resolve its governing constitution from "
+                    f"the packaged {governing_source.path} ({exc}); the agent "
+                    f"will fail its integrity audit and enter Safe Mode."
                 )
             _record_verdict(
                 verdicts,
@@ -2944,7 +2984,7 @@ def _readable_governing_source(
     file on disk (#3517, #3522).
 
     An unreadable packaged default is the same fact for every agent it
-    governs, so its warning is reported once.
+    governs, so its failure is reported once (#4519).
     """
     from kestrel_sovereign.constitution.resolver import (
         resolve_governing_constitution_bytes,
@@ -2968,12 +3008,9 @@ def _readable_governing_source(
         if not _fail_unusable_governing_source(
             reading.name, governing_source, exc, report
         ):
-            message = (
-                f"Constitution drift check skipped — cannot read canonical "
-                f"{governing_source.path}: {exc}"
-            )
-            if message not in report.warn:
-                report.warn.append(message)
+            message = _unusable_package_failure(governing_source, exc)
+            if message not in report.fail:
+                report.fail.append(message)
         return None, str(exc)
     return governing_source, None
 
@@ -2987,7 +3024,11 @@ def _fail_unusable_governing_source(
     """Fail readiness when the runtime audit would fail on this source.
 
     Returns False, reporting nothing, only for the unpinned packaged default
-    that no descriptor selected, which the caller reports as a skipped check.
+    that no descriptor selected. That source fails the audit too, but the
+    caller words its failure: an unreadable package is one fact for the whole
+    fleet (:func:`_unusable_package_failure`), while a package one agent's
+    contract cannot be rendered from is that agent's.
+
     Anything a descriptor configured fails closed at the audit and so fails
     here: a descriptor or trust root that cannot be resolved or verified, and
     a source it selected that is missing, unreadable, empty or ambiguous
@@ -3024,6 +3065,24 @@ def _fail_unusable_governing_source(
         )
         return True
     return False
+
+
+def _unusable_package_failure(governing_source, exc: Exception) -> str:
+    """The failure line for an unpinned packaged constitution that cannot be read.
+
+    It used to be a warning ("Constitution drift check skipped"), and warnings
+    leave ``ready`` true. The runtime audit has no such fallback: it resolves
+    the same file through the same resolver and, when it cannot, puts the
+    agent in Safe Mode (``INTEGRITY FAILURE: Cannot resolve authoritative
+    governing constitution``). #3451 made the descriptor-selected sources fail;
+    this is the packaged default they left behind (#4519).
+    """
+    return (
+        f"Packaged governing constitution {governing_source.path} cannot be "
+        f"read ({exc}). No source descriptor selects another source, so every "
+        f"agent it governs will fail its integrity audit and enter Safe Mode. "
+        f"Reinstall kestrel-sovereign to restore it."
+    )
 
 
 # Mirror kestrel_sovereign.setup.overlay_anchor — importing that module here

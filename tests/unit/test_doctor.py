@@ -690,7 +690,8 @@ def test_an_unreadable_package_is_reported_once_for_the_fleet(
     tmp_path, monkeypatch
 ):
     """With no descriptor the package governs every agent, and its being
-    unreadable is one fact, not one per agent."""
+    unreadable is one fact, not one per agent. It is a failure, not a
+    skipped check: every one of those agents Safe-Modes at boot (#4519)."""
     monkeypatch.setattr(
         "kestrel_sovereign.config.CONSTITUTION_PATH",
         str(tmp_path / "does_not_exist.md"),
@@ -706,12 +707,12 @@ def test_an_unreadable_package_is_reported_once_for_the_fleet(
 
     report = diagnose(tmp_path)
 
-    warnings = [
-        m
-        for m in report.warn
-        if "Constitution drift check skipped — cannot read canonical" in m
+    assert not report.ready
+    failures = [
+        m for m in report.fail if "Packaged governing constitution" in m
     ]
-    assert len(warnings) == 1, report.warn
+    assert len(failures) == 1, report.fail
+    assert not any("cannot read canonical" in m for m in report.warn), report.warn
 
 
 def test_constitution_drift_warns_on_missing_hash_property(tmp_path, monkeypatch):
@@ -749,18 +750,79 @@ def test_constitution_drift_warns_on_unreadable_db(tmp_path, monkeypatch):
     assert not any("constitution drift" in m for m in report.fail)
 
 
-def test_constitution_drift_warns_when_canonical_file_missing(tmp_path, monkeypatch):
-    """Cannot drift-check if we can't read the canonical file."""
-    monkeypatch.setattr(
-        "kestrel_sovereign.config.CONSTITUTION_PATH",
-        str(tmp_path / "does_not_exist.md"),
+@pytest.mark.parametrize("how", ["deleted", "unreadable"])
+def test_an_unusable_packaged_constitution_fails_doctor(tmp_path, monkeypatch, how):
+    """The unpinned packaged default has no fallback either (#4519).
+
+    (An empty package already failed: the resolver raises
+    ``ConstitutionSourceError`` for it, which #3451 made a failure.)
+
+    The runtime audit resolves it through the same resolver and Safe-Modes
+    the agent when it cannot (``agent/constitution.py``). Doctor used to call
+    this a skipped check, a warning, and so reported Ready. #3451 fixed the
+    descriptor-selected sources only.
+    """
+    text = b"# Kestrel Constitution\nv1\n"
+    package = _patch_canonical(tmp_path, text)
+    monkeypatch.setattr("kestrel_sovereign.config.CONSTITUTION_PATH", str(package))
+    monkeypatch.delenv("KESTREL_CONSTITUTION_SOURCE_DESCRIPTOR_PATH", raising=False)
+    _seed_with_anchored_constitution(
+        tmp_path,
+        constitution_text=text,
+        stored_hash=hashlib.sha256(text).hexdigest(),
     )
-    _seed_ready(tmp_path)
+    assert diagnose(tmp_path).ready
+
+    _make_unreadable(package, how)
+    try:
+        report = diagnose(tmp_path)
+    finally:
+        if package.exists():
+            package.chmod(0o600)
+
+    assert not report.ready
+    failures = [m for m in report.fail if str(package) in m]
+    assert len(failures) == 1, report.fail
+    assert "Packaged governing constitution" in failures[0]
+    assert "Safe Mode" in failures[0]
+    assert _drift_messages(report) == [], report.warn
+    assert not any("constitution anchored to current file" in m for m in report.ok)
+
+
+def test_a_package_an_agent_cannot_be_rendered_from_fails_doctor(
+    tmp_path, monkeypatch
+):
+    """Readable, but this agent's anchored contract cannot be rendered from
+    it: the runtime audit fails closed on that too, so it is the agent's
+    failure rather than a skipped check. This goes beyond #4519, which is
+    about a package that cannot be read at all."""
+    from kestrel_sovereign.constitution import resolver
+
+    text = b"# Kestrel Constitution\nv1\n"
+    package = _patch_canonical(tmp_path, text)
+    monkeypatch.setattr("kestrel_sovereign.config.CONSTITUTION_PATH", str(package))
+    _seed_with_anchored_constitution(
+        tmp_path,
+        constitution_text=text,
+        stored_hash=hashlib.sha256(text).hexdigest(),
+    )
+    readable = resolver.resolve_governing_constitution_bytes
+
+    def render(*args, **kwargs):
+        if args:  # the per-agent render; the readability probe passes none
+            raise ValueError("cannot render this agent's contract")
+        return readable(**kwargs)
+
+    monkeypatch.setattr(resolver, "resolve_governing_constitution_bytes", render)
+
     report = diagnose(tmp_path)
-    assert any(
-        "Constitution drift check skipped — cannot read canonical" in m
-        for m in report.warn
-    )
+
+    assert not report.ready
+    failures = [m for m in report.fail if "cannot render this agent" in m]
+    assert len(failures) == 1, report.fail
+    assert failures[0].startswith("Test:")
+    assert "Safe Mode" in failures[0]
+    assert _drift_messages(report) == [], report.warn
 
 
 def test_constitution_drift_silent_when_no_agents(tmp_path, monkeypatch):
