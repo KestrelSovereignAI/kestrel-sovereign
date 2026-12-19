@@ -270,9 +270,11 @@ class FakeContainerApps:
         self.list_executions_without_template = False
         #: Provisioning state a new revision starts in.
         self.new_revision_state = ("Provisioned", "Running", "Healthy")
-        #: A revision that may scale to zero reads ``ScaledToZero`` with no
-        #: replicas, as Container Apps reports it when no request arrives.
-        self.min_zero_revisions_idle = True
+        #: Report the running state Container Apps reports when no request
+        #: arrives (:meth:`_idle`): ``ScaledToZero`` at no replicas for a
+        #: revision that may scale to zero, ``RunningAtMaxScale`` for one at its
+        #: maximum. Off: every started revision reads ``Running``.
+        self.report_idle_running_states = True
         self._failures: Dict[str, List[BaseException]] = {}
         self._draining: Dict[str, int] = {}
         self._execution_suffixes = (f"{n:05d}" for n in itertools.count(1))
@@ -354,15 +356,24 @@ class FakeContainerApps:
         return revision
 
     def _idle(self, revision: Revision) -> None:
-        """Container Apps with no requests: a running revision whose template
-        sets ``minReplicas`` to 0 reads ``ScaledToZero`` at no replicas, even
-        while it holds traffic (this fake sends it none)."""
-        if not self.min_zero_revisions_idle or revision.running_state != "Running":
+        """The running state Container Apps reports with no requests.
+
+        A running revision whose template sets ``minReplicas`` to 0 reads
+        ``ScaledToZero`` at no replicas, even while it holds traffic (this fake
+        sends it none). One already at its ``maxReplicas`` reads
+        ``RunningAtMaxScale``, as every revision with ``minReplicas ==
+        maxReplicas`` does.
+        """
+        if not self.report_idle_running_states or revision.running_state != "Running":
             return
         scale = revision.template.scale
         if scale is not None and scale.min_replicas == 0:
             revision.running_state = "ScaledToZero"
             revision.replicas = 0
+        elif scale is not None and scale.max_replicas is not None and (
+            revision.replicas >= scale.max_replicas
+        ):
+            revision.running_state = "RunningAtMaxScale"
 
     @staticmethod
     def _show_requested(app: ContainerApp, envelope: ContainerApp) -> None:

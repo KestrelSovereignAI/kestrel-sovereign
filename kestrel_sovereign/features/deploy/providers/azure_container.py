@@ -142,8 +142,12 @@ _HOLDING_MAX_REPLICAS = 1
 #: other per-execution label, and recovery finds executions by it.
 RELEASE_ID_ENV = "KESTREL_RELEASE_ID"
 #: Revision states in which a provisioned, active revision can take traffic.
+#: ``RunningAtMaxScale`` is ``Running`` with every replica its scale rule
+#: allows, which is always the case when ``minReplicas == maxReplicas``. Like
+#: ``ScaledToZero`` (below) it is absent from the published API spec and the
+#: SDK enum (Azure/azure-rest-api-specs#29102) but is what the service reports.
 _PROVISIONED = "provisioned"
-_READY_RUNNING_STATES = frozenset({"running", "processing"})
+_READY_RUNNING_STATES = frozenset({"running", "runningatmaxscale", "processing"})
 #: What Container Apps reports for a revision whose scale rule lets it idle at
 #: no replicas, while it has no requests. Newer than the SDK's
 #: ``RevisionRunningState`` enum, so it arrives as a plain string.
