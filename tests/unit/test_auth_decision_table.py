@@ -96,7 +96,7 @@ def test_bootstrap_key_is_localhost_only_when_enabled():
     app, original = _prepare_app()
     try:
         with patch.dict("os.environ", {"KESTREL_API_KEY": "bootstrap-key", "KESTREL_REQUIRE_OAUTH": "false"}):
-            with TestClient(app, client=("127.0.0.1", 55000)) as client:
+            with TestClient(app, base_url="http://localhost:8000", client=("127.0.0.1", 55000)) as client:
                 ok_response = client.get("/api/auth/key")
             with TestClient(app, client=("203.0.113.10", 55000)) as client:
                 denied_response = client.get("/api/auth/key")

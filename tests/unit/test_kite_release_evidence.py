@@ -835,7 +835,8 @@ def test_kite_invoke_returns_signed_runtime_observation_without_assistant_dispat
                 "KESTREL_BOOTSTRAP_ALLOWED_HOSTS": "testclient",
             },
         ):
-            with TestClient(app) as client:
+            # The live Kite client names 127.0.0.1 (``_ALLOWED_HTTP_HOST``).
+            with TestClient(app, base_url="http://127.0.0.1") as client:
                 bootstrap = client.get("/api/auth/key")
                 forged_api_key = client.post(
                     "/api/agent/invoke",
@@ -881,7 +882,7 @@ def test_kite_invoke_returns_signed_runtime_observation_without_assistant_dispat
                     },
                 )
             agent.is_test_instance = False
-            with TestClient(app) as non_test_client:
+            with TestClient(app, base_url="http://127.0.0.1") as non_test_client:
                 non_test_bootstrap = non_test_client.get("/api/auth/key")
         assert response.status_code == 200, response.text
         assert bootstrap.status_code == 200, bootstrap.text
