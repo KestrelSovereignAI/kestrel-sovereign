@@ -144,6 +144,10 @@ RELEASE_ID_ENV = "KESTREL_RELEASE_ID"
 #: Revision states in which a provisioned, active revision can take traffic.
 _PROVISIONED = "provisioned"
 _READY_RUNNING_STATES = frozenset({"running", "processing"})
+#: What Container Apps reports for a revision whose scale rule lets it idle at
+#: no replicas, while it has no requests. Newer than the SDK's
+#: ``RevisionRunningState`` enum, so it arrives as a plain string.
+_SCALED_TO_ZERO = "scaledtozero"
 _UNHEALTHY = "unhealthy"
 #: App provisioning states in which its last operation has finished, one way
 #: or another. Container Apps shows an update's requested configuration while
@@ -328,12 +332,31 @@ def _is_activated(found: Any) -> bool:
     return found.active is True and (found.provisioning_state or "").casefold() == _PROVISIONED
 
 
+def _declares_scale_to_zero(found: Any) -> bool:
+    """The revision's own template sets ``minReplicas`` to exactly 0."""
+    scale = getattr(getattr(found, "template", None), "scale", None)
+    minimum = getattr(scale, "min_replicas", None)
+    return type(minimum) is int and minimum == 0
+
+
 def _is_ready(found: Any) -> bool:
-    """Activated, running replicas, and not reported unhealthy."""
+    """Activated, not reported unhealthy, and running or idle by design.
+
+    Running means running replicas. A revision whose template sets
+    ``minReplicas`` to 0 (every holding revision does) reads ``ScaledToZero``
+    whenever it has no requests, including while it holds all of the traffic,
+    and Container Apps starts a replica on the next request. That is its
+    ready state. A revision that declares no such minimum, or any other
+    minimum, is not ready at zero.
+    """
+    running = (found.running_state or "").casefold()
     return (
         _is_activated(found)
-        and (found.running_state or "").casefold() in _READY_RUNNING_STATES
         and (found.health_state or "").casefold() != _UNHEALTHY
+        and (
+            running in _READY_RUNNING_STATES
+            or (running == _SCALED_TO_ZERO and _declares_scale_to_zero(found))
+        )
     )
 
 

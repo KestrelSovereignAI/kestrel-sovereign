@@ -35,6 +35,7 @@ from kestrel_sovereign.features.deploy.contract import (  # noqa: E402
     InexactIdentityError,
     QuiesceError,
     RevisionId,
+    drain_shortfalls,
 )
 from kestrel_sovereign.features.deploy.models import DeployManagerError  # noqa: E402
 from kestrel_sovereign.features.deploy.providers.azure_container import (  # noqa: E402
@@ -853,3 +854,87 @@ def test_maintenance_image_is_returned(seeded):
     assert require_maintenance_image(seeded.profile) == ImageDigestRef(
         "frinzacr.azurecr.io/maintenance", "sha256:" + "9" * 64
     )
+
+
+# ---------------------------------------------------------------------------
+# a revision that may scale to zero reads ScaledToZero while it has no requests
+# ---------------------------------------------------------------------------
+
+
+def _hold_only(seeded: SeededRelease) -> None:
+    """The app as the infrastructure creates it for a first install: only its
+    holding revision, on the maintenance image, which may scale to zero and so,
+    with no requests, reads ``ScaledToZero`` at no replicas while it carries
+    all of the traffic (Frinz prod, 2026-12-18)."""
+    seeded.fake.apps.pop(seeded.service)
+    seeded.fake.revisions.pop(seeded.service)
+    seeded.fake.add_app(
+        seeded.service,
+        environment=seeded.environment,
+        identity=seeded.identity,
+        registry=seeded.registry,
+        live_image=str(seeded.maintenance_image),
+        live_suffix=HOLDING.split("--", 1)[1],
+        min_replicas=0,
+    )
+
+
+async def test_a_holding_revision_scaled_to_zero_reads_ready_and_drained(seeded):
+    _hold_only(seeded)
+    holding = seeded.fake._revision(seeded.service, HOLDING)
+    assert (holding.running_state, holding.replicas, holding.traffic_weight) == (
+        "ScaledToZero", 0, 100,
+    )
+    (listed,) = await seeded.provider.list_revisions(seeded.profile)
+    assert listed.id == RevisionId(seeded.service, HOLDING)
+    assert (listed.holding, listed.ready, listed.traffic) == (True, True, 100)
+    assert drain_shortfalls(listed.id, [listed]) == []
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("health_state", "Unhealthy"),
+        ("active", False),
+        ("provisioning_state", "Provisioning"),
+    ],
+)
+async def test_a_revision_scaled_to_zero_is_not_ready_when_otherwise_unready(
+    seeded, field, value
+):
+    _hold_only(seeded)
+    setattr(seeded.fake._revision(seeded.service, HOLDING), field, value)
+    (listed,) = await seeded.provider.list_revisions(seeded.profile)
+    assert listed.ready is False
+    assert drain_shortfalls(listed.id, [listed]) == [
+        f"{listed.id} carries 100% of the traffic (needs 100%), ready=False"
+    ]
+
+
+@pytest.mark.parametrize("min_replicas", [1, None])
+async def test_a_revision_scaled_to_zero_that_does_not_declare_it_is_not_ready(
+    seeded, min_replicas
+):
+    """At zero, only a ``minReplicas`` of 0 read back is idle by design. A
+    minimum of 1 should be running; a minimum not read back proves nothing,
+    so it fails closed (Azure does echo an explicit 0: frinz-prod, 2026-12-18)."""
+    created = await _create(seeded)
+    revision = seeded.fake._revision(seeded.service, created.name)
+    revision.template.scale.min_replicas = min_replicas
+    revision.running_state = "ScaledToZero"
+    revision.replicas = 0
+    with pytest.raises(DeployManagerError, match="is not ready .*running=ScaledToZero"):
+        await seeded.provider.promote(created)
+    assert _traffic(seeded) == {seeded.live.name: 100}
+
+
+async def test_a_revision_that_may_scale_to_zero_is_promoted_from_zero(seeded):
+    """The health gate wakes a scale-to-zero revision through its own URL;
+    by promote it may read ``ScaledToZero`` again, and is still ready."""
+    created = await _create(seeded)
+    revision = seeded.fake._revision(seeded.service, created.name)
+    revision.template.scale.min_replicas = 0
+    revision.running_state = "ScaledToZero"
+    revision.replicas = 0
+    await seeded.provider.promote(created)
+    assert _traffic(seeded) == {created.name: 100}

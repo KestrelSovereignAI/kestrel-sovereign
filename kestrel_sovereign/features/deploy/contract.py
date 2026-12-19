@@ -714,8 +714,8 @@ def drain_shortfalls(holding: RevisionId, revisions: Sequence[Revision]) -> List
         if revision.id == holding:
             if revision.traffic != 100 or not revision.ready:
                 reasons.append(
-                    f"{revision.id} carries {revision.traffic}% (not 100%) "
-                    f"ready={revision.ready}"
+                    f"{revision.id} carries {revision.traffic}% of the traffic "
+                    f"(needs 100%), ready={revision.ready}"
                 )
             continue
         if revision.active or revision.replicas != 0 or revision.traffic:

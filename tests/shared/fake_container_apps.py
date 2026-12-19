@@ -170,6 +170,7 @@ class _Revisions(_Operations):
         revision.provisioning_state = "Provisioned"
         revision.running_state = "Running"
         revision.replicas = max(revision.template.scale.min_replicas or 0, 1)
+        self._owner._idle(revision)
 
     def deactivate_revision(self, resource_group_name: str, container_app_name: str,
                             revision_name: str) -> None:
@@ -269,6 +270,9 @@ class FakeContainerApps:
         self.list_executions_without_template = False
         #: Provisioning state a new revision starts in.
         self.new_revision_state = ("Provisioned", "Running", "Healthy")
+        #: A revision that may scale to zero reads ``ScaledToZero`` with no
+        #: replicas, as Container Apps reports it when no request arrives.
+        self.min_zero_revisions_idle = True
         self._failures: Dict[str, List[BaseException]] = {}
         self._draining: Dict[str, int] = {}
         self._execution_suffixes = (f"{n:05d}" for n in itertools.count(1))
@@ -345,8 +349,20 @@ class FakeContainerApps:
         revision.replicas = max(template.scale.min_replicas or 0, 1) if template.scale else 1
         revision.traffic_weight = 0
         revision.fqdn = f"{name}.{ENVIRONMENT_DOMAIN}"
+        self._idle(revision)
         self._revisions_of(app.name).append(revision)
         return revision
+
+    def _idle(self, revision: Revision) -> None:
+        """Container Apps with no requests: a running revision whose template
+        sets ``minReplicas`` to 0 reads ``ScaledToZero`` at no replicas, even
+        while it holds traffic (this fake sends it none)."""
+        if not self.min_zero_revisions_idle or revision.running_state != "Running":
+            return
+        scale = revision.template.scale
+        if scale is not None and scale.min_replicas == 0:
+            revision.running_state = "ScaledToZero"
+            revision.replicas = 0
 
     @staticmethod
     def _show_requested(app: ContainerApp, envelope: ContainerApp) -> None:
