@@ -63,7 +63,7 @@ async def test_revocation_during_process_launch_prevents_actual_stdin_effect(tmp
     active[0] = False; proceed.set()
     with pytest.raises(Revoked):
         await pending
-    assert not (tmp_path / "accepted").exists()
+    assert not any(tmp_path.glob("accepted*")), "stdin reached the child"
     assert processes[0].returncode is not None
 
 
@@ -85,7 +85,7 @@ async def test_cancel_during_process_launch_joins_exact_child_without_sending_in
     proceed.set()
     with pytest.raises(asyncio.CancelledError):
         await pending
-    assert processes[0].returncode is not None and not (tmp_path/"accepted").exists()
+    assert processes[0].returncode is not None and not any(tmp_path.glob("accepted*"))
 
 
 @pytest.mark.asyncio
