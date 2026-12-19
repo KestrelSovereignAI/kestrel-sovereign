@@ -5,6 +5,7 @@ Provides fixtures and utilities specific to integration testing,
 including handling of bootstrap state for test agents.
 """
 import os
+import sys
 
 import pytest
 
@@ -27,6 +28,9 @@ def prepare_disposable_host(tmp_path, monkeypatch):
         for name, value in isolated.items():
             monkeypatch.setenv(name, value)
         monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+        server = sys.modules.get("kestrel_sovereign.server")
+        if server is not None:
+            monkeypatch.setattr(server.app.state, "sign_in_providers", {})
 
     return prepare
 

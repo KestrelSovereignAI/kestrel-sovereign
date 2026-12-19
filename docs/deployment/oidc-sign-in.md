@@ -21,11 +21,13 @@ The Kestrel sign-in page lists the configured OpenID Connect providers. The exis
 
 To add Microsoft, register a **Web** application in Entra and add the redirect URI `https://<kestrel-host>/auth/callback/microsoft`. Supply the Microsoft settings in [.env.example](../../.env.example) through the deployment environment and store the client secret in your secret manager. Use your directory's tenant ID for work or school accounts. For an app registered for personal Microsoft accounts, use `consumers` in the metadata URL.
 
-Add each Microsoft user's Entra object ID and Kestrel email to `OIDC_MICROSOFT_SUBJECT_EMAILS`. In a directory, use the **Object ID** on the user's Entra record. Include the same email in `KESTREL_ALLOWED_EMAILS` if the allowlist is restricted. Kestrel applies the same allowlist to every signed-in operator.
+Add each Microsoft user's Entra object ID and Kestrel email to `OIDC_MICROSOFT_SUBJECT_EMAILS`. In a directory, use the **Object ID** on the user's Entra record.
+
+With `KESTREL_REQUIRE_OAUTH=true`, list each authorized operator's Kestrel email in `KESTREL_ALLOWED_EMAILS`. An empty allowlist denies every login in this mode. Use `KESTREL_ALLOWED_EMAILS=*` to admit any user who satisfies their provider's identity requirements. Kestrel applies the same allowlist across providers.
 
 To add another provider, append its lowercase ID to the space-separated `OIDC_PROVIDERS` value. Set the corresponding `OIDC_<ID>_METADATA_URL`, `CLIENT_ID`, `CLIENT_SECRET`, and `SUBJECT_EMAILS` settings. The subject claim defaults to `sub` and the label defaults to the title-cased ID. You can override them with `OIDC_<ID>_SUBJECT_CLAIM` and `OIDC_<ID>_LABEL`. Configure a fixed HTTPS OpenID Connect issuer that supports authorization code with S256 PKCE.
 
-Kestrel requests `openid email profile` by default. Set `OIDC_<ID>_SCOPES` to a space-separated list if the provider needs a different set. Include `openid` and any scopes required to return the configured subject claim. Legacy Google sign-in requires the `email` scope when there is no explicit subject mapping.
+Kestrel requests `openid email profile` by default. Set `OIDC_<ID>_SCOPES` to a space-separated list if the provider needs a different set. Include `openid` and any scopes required to return the configured subject claim. Legacy Google sign-in uses verified emails and requires the `email` scope by default. When you configure `OIDC_GOOGLE_SUBJECT_EMAILS`, legacy Google sign-in requires a matching subject in that map.
 
 You can expose work or school and personal Microsoft sign-in together with two provider IDs, fixed issuers, and distinct button labels. Microsoft’s `common` and `organizations` discovery endpoints use a tenant-dependent issuer. For a single sign-in option covering multiple issuers, configure a broker that issues tokens from a fixed issuer.
 

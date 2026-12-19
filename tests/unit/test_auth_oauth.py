@@ -364,7 +364,7 @@ def test_broker_routes_social_sign_in_on_the_same_issuer(app, client, monkeypatc
 
 
 @pytest.mark.parametrize(
-    ("provider", "claims", "status"),
+    ("profile", "claims", "status"),
     [
         pytest.param(
             "microsoft", {"oid": "operator-id", "aud": "different-client", "azp": "microsoft-test-client"},
@@ -396,9 +396,14 @@ def test_broker_routes_social_sign_in_on_the_same_issuer(app, client, monkeypatc
         ("microsoft", {"oid": "unknown", "email": "allowed@gmail.com"}, 403),
         ("microsoft", {"oid": "denied-id"}, 403),
         ("google", {"email": "allowed@gmail.com", "email_verified": True}, 302),
+        pytest.param("google_mapped", {"sub": "operator-id"}, 302, id="google-mapped-subject"),
+        pytest.param(
+            "google_mapped", {"sub": "unknown-id", "email": "allowed@gmail.com", "email_verified": True},
+            403, id="google-unmapped-subject-with-verified-email",
+        ),
     ],
 )
-def test_sign_in_callback_applies_subject_and_email_policy(app, client, monkeypatch, provider, claims, status):
+def test_sign_in_callback_applies_subject_and_email_policy(app, client, monkeypatch, profile, claims, status):
     import httpx2
     from authlib.oauth2.rfc7636 import create_s256_code_challenge
     from joserfc import jwt
@@ -407,6 +412,7 @@ def test_sign_in_callback_applies_subject_and_email_policy(app, client, monkeypa
     from kestrel_sovereign.endpoints.auth_oauth import register_oauth
 
     issuer = "https://issuer.example.test"
+    provider = "google" if profile == "google_mapped" else profile
     broker_context = "r" * 5000 if provider == "microsoft" and status == 302 else None
     if provider == "microsoft":
         settings = {
@@ -425,6 +431,10 @@ def test_sign_in_callback_applies_subject_and_email_policy(app, client, monkeypa
             monkeypatch.setenv(
                 "OIDC_MICROSOFT_AUTHORIZATION_PARAMS", json.dumps({"login_hint": broker_context})
             )
+        register_oauth(app)
+    elif profile == "google_mapped":
+        monkeypatch.setenv("OIDC_GOOGLE_SUBJECT_EMAILS", '{"operator-id":"allowed@gmail.com"}')
+        monkeypatch.setenv("OIDC_GOOGLE_SCOPES", "openid")
         register_oauth(app)
 
     configured = app.state.sign_in_providers[provider]["client"]
@@ -455,15 +465,17 @@ def test_sign_in_callback_applies_subject_and_email_policy(app, client, monkeypa
 
     _set_provider_transport(monkeypatch, configured, issue_token)
     callback = urlsplit(query["redirect_uri"][0]).path
+    if provider == "google":
+        assert callback == "/auth/callback"
     result = client.get(callback, params={"state": query["state"][0], "code": "test-code"},
                         follow_redirects=False)
     assert result.status_code == status
-    profile = client.get("/auth/me")
+    profile_response = client.get("/auth/me")
     if status == 302:
-        assert profile.json()["email"] == "allowed@gmail.com"
-        assert profile.json()["auth_method"] == "oauth"
+        assert profile_response.json()["email"] == "allowed@gmail.com"
+        assert profile_response.json()["auth_method"] == "oauth"
     else:
-        assert profile.status_code == 401
+        assert profile_response.status_code == 401
 
 
 def test_discovery_transport_timeout_returns_502(app, client, monkeypatch):
@@ -497,6 +509,12 @@ def test_discovery_transport_timeout_returns_502(app, client, monkeypatch):
         ("scope", "email"),
         ("code_challenge_method", "plain"),
         ("token_endpoint_auth_method", "none"),
+        ("id_token_signing_alg_values_supported", None),
+        ("id_token_signing_alg_values_supported", 123),
+        ("id_token_signing_alg_values_supported", "RS256"),
+        ("id_token_signing_alg_values_supported", []),
+        ("id_token_signing_alg_values_supported", ["RS256", 1]),
+        ("id_token_signing_alg_values_supported", [""]),
         (None, ["discovery must be an object"]),
     ],
 )
@@ -506,12 +524,13 @@ def test_invalid_discovery_cannot_start_an_oidc_attempt(app, client, monkeypatch
     valid_document = {
         **_discovery_document("https://issuer.example.test"),
         "scopes_supported": ["openid", "email"],
+        "id_token_signing_alg_values_supported": ["RS256"],
     }
     if field is None:
         discovery = value
     else:
         discovery = dict(valid_document)
-        if value is None:
+        if value is None and field != "id_token_signing_alg_values_supported":
             del discovery[field]
         else:
             discovery[field] = value

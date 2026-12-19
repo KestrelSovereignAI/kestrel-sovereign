@@ -62,7 +62,8 @@ _RESERVED_AUTHORIZATION_PARAMS = frozenset({
     "url",
 })
 _OIDC_DISCOVERY_URLS = ("issuer", "authorization_endpoint", "token_endpoint", "jwks_uri")
-_OIDC_DISCOVERY_FIELDS = frozenset((*_OIDC_DISCOVERY_URLS, "id_token_signing_alg_values_supported", "_loaded_at"))
+_OIDC_SIGNING_ALGORITHMS_FIELD = "id_token_signing_alg_values_supported"
+_OIDC_DISCOVERY_FIELDS = frozenset((*_OIDC_DISCOVERY_URLS, _OIDC_SIGNING_ALGORITHMS_FIELD, "_loaded_at"))
 
 def _oauth_required() -> bool:
     """Whether OAuth is required (same env flag as server.py/host.py)."""
@@ -167,6 +168,14 @@ class _OIDCBrowserClient(StarletteOAuth2App):
                         metadata.get(field), f"OIDC discovery {field}", allow_query=field != "issuer"
                     )
                 if loading:
+                    if _OIDC_SIGNING_ALGORITHMS_FIELD in metadata:
+                        algorithms = metadata[_OIDC_SIGNING_ALGORITHMS_FIELD]
+                        if not isinstance(algorithms, list) or not algorithms or any(
+                            not isinstance(algorithm, str) or not algorithm.strip() for algorithm in algorithms
+                        ):
+                            raise ValueError(
+                                f"OIDC discovery {_OIDC_SIGNING_ALGORITHMS_FIELD} must list signing algorithms"
+                            )
                     reserved = {"client_id", "client_secret", "update_token", "jwks", *self.client_kwargs}
                     if reserved.intersection(metadata):
                         raise ValueError("OIDC discovery cannot override local client settings or cached signing keys")
@@ -290,7 +299,7 @@ def register_oauth(app: FastAPI) -> None:
             "label": os.getenv(f"{prefix}LABEL", provider.title()),
             "subjects": subjects,
             "subject_claim": os.getenv(f"{prefix}SUBJECT_CLAIM", "sub"),
-            "verified_email": legacy_google,
+            "legacy_google": legacy_google,
             "redirect_uri": os.getenv(
                 f"{prefix}REDIRECT_URI",
                 os.getenv("KESTREL_OAUTH_REDIRECT_URI") if provider == "google" else None,
@@ -302,7 +311,7 @@ def register_oauth(app: FastAPI) -> None:
 def _callback_uri(request: Request, provider: str, config: dict) -> str:
     if config["redirect_uri"]:
         return config["redirect_uri"]
-    if provider == "google" and config["verified_email"]:
+    if config["legacy_google"]:
         callback_url = request.url_for("callback")
     else:
         callback_url = request.url_for("provider_callback", provider=provider)
@@ -370,7 +379,7 @@ async def provider_callback(request: Request, provider: str):
 
     subject = userinfo.get(config["subject_claim"])
     email = config["subjects"].get(subject) if isinstance(subject, str) else None
-    if email is None and config["verified_email"] and userinfo.get("email_verified") is True:
+    if config["legacy_google"] and not config["subjects"] and userinfo.get("email_verified") is True:
         email = userinfo.get("email")
     if not isinstance(email, str) or not email or not _email_authorized(email.lower()):
         return HTMLResponse(

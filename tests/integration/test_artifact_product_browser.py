@@ -14,6 +14,29 @@ import pytest
 from kestrel_sovereign.testing.native_shutdown_budget import shutdown_fixture_agent
 
 
+def test_disposable_host_clears_preloaded_sign_in_providers(monkeypatch, prepare_disposable_host):
+    from fastapi import FastAPI
+
+    from kestrel_sovereign import server
+    from kestrel_sovereign.endpoints.auth_oauth import get_sign_in_providers, register_oauth
+
+    monkeypatch.setenv('OIDC_PROVIDERS', 'fixture')
+    monkeypatch.setenv('OIDC_FIXTURE_METADATA_URL', 'https://issuer.example.test/.well-known/openid-configuration')
+    monkeypatch.setenv('OIDC_FIXTURE_CLIENT_ID', 'fixture-client')
+    monkeypatch.setenv('OIDC_FIXTURE_CLIENT_SECRET', 'fixture-secret')
+    monkeypatch.setenv('OIDC_FIXTURE_SUBJECT_EMAILS', '{"operator-id":"operator@example.test"}')
+    configured_app = FastAPI()
+    register_oauth(configured_app)
+    providers = get_sign_in_providers(configured_app)
+    assert 'fixture' in providers
+    monkeypatch.setattr(server.app.state, 'sign_in_providers', providers)
+
+    prepare_disposable_host()
+
+    assert not any(name.startswith('OIDC_') for name in os.environ)
+    assert not get_sign_in_providers(server.app)
+
+
 @pytest.mark.asyncio
 async def test_production_console_artifact_upload_edit_recovery_discovery_and_conflict(
     tmp_path, monkeypatch, prepare_disposable_host
@@ -21,13 +44,7 @@ async def test_production_console_artifact_upload_edit_recovery_discovery_and_co
     project_root = Path(__file__).resolve().parents[2]
     if not shutil.which('node') or not (project_root / 'node_modules/playwright/package.json').exists():
         pytest.skip('Browser evidence requires the project Node/Playwright runtime')
-    monkeypatch.setenv('OIDC_PROVIDERS', 'fixture')
-    monkeypatch.setenv('OIDC_FIXTURE_METADATA_URL', 'https://issuer.example.test/.well-known/openid-configuration')
-    monkeypatch.setenv('OIDC_FIXTURE_CLIENT_ID', 'fixture-client')
-    monkeypatch.setenv('OIDC_FIXTURE_CLIENT_SECRET', 'fixture-secret')
-    monkeypatch.setenv('OIDC_FIXTURE_SUBJECT_EMAILS', '{"operator-id":"operator@example.test"}')
     prepare_disposable_host()
-    assert not any(name.startswith('OIDC_') for name in os.environ)
     from kestrel_sovereign import server
     from kestrel_sovereign.kestrel_agent import KestrelAgent
     from kestrel_sovereign.llm.service import LLMService
