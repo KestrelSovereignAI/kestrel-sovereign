@@ -31,11 +31,13 @@ _SCENARIO_PROGRAM = textwrap.dedent(
     """
     import ctypes
     import os
+    import subprocess
     import sys
     import time
     from pathlib import Path
 
     from kestrel_sovereign._subprocess_helpers import (
+        new_process_group_kwargs,
         start_background_process,
         stop_process,
     )
@@ -64,7 +66,14 @@ _SCENARIO_PROGRAM = textwrap.dedent(
     )
 
     pid_file = workdir / "child.pid"
-    proc = start_background_process([sys.executable, "-c", leader_code, str(pid_file)])
+    leader_argv = [sys.executable, "-c", leader_code, str(pid_file)]
+    if mode == "unremembered":
+        # Leads its own group, but was not launched by
+        # ``start_background_process``: ``stop_process`` has to find the
+        # group with ``getpgid`` while the leader is still alive.
+        proc = subprocess.Popen(leader_argv, **new_process_group_kwargs())
+    else:
+        proc = start_background_process(leader_argv)
     deadline = time.monotonic() + 10
     while not pid_file.exists() or not pid_file.read_text():
         if time.monotonic() > deadline:
@@ -73,7 +82,7 @@ _SCENARIO_PROGRAM = textwrap.dedent(
     child = int(pid_file.read_text())
     pgid = proc.pid
 
-    if mode != "leader-alive":
+    if mode not in ("leader-alive", "unremembered"):
         # The caller already noticed the leader's exit and reaped it, as
         # ``wait_for_health(proc=...)`` does through ``proc.poll()``.
         proc.wait(timeout=10)
@@ -124,6 +133,14 @@ def test_group_is_sigkilled_when_terminate_is_ignored(tmp_path):
     """Escalation reaches the workers, not just the leader."""
 
     out = _run_scenario("leader-alive", tmp_path)
+    assert "group-gone" in out
+
+
+def test_group_led_by_an_unremembered_process_is_stopped(tmp_path):
+    """The ``getpgid(pid) == pid`` fallback: a group leader not launched by
+    ``start_background_process`` still has its whole group stopped."""
+
+    out = _run_scenario("unremembered", tmp_path)
     assert "group-gone" in out
 
 

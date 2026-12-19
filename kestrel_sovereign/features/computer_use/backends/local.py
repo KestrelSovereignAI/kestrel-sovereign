@@ -233,7 +233,10 @@ class LocalSandboxBackend(SandboxBackend):
                     # background child that inherited the pipes turned a
                     # command that exited 0 into a timeout (#4529). The exit
                     # decides ``timed_out``; the readers get the same drain
-                    # grace as the capture pumps.
+                    # grace as the capture pumps, and a reader still waiting
+                    # on its pipe when the grace ends is reported the same
+                    # way too: ``writers_remaining``. Anything written after
+                    # that is not read, so the output returned is not final.
                     buffers = (bytearray(), bytearray())
                     readers = [
                         asyncio.create_task(_read_capped(proc.stdout, buffers[0])),
@@ -254,6 +257,10 @@ class LocalSandboxBackend(SandboxBackend):
                             task.cancel()
                         _close_pipe_transports(proc)
                         raise
+                    # The capture path's rule, without its ``flushing`` split:
+                    # a reader appends to memory, so a pending one is always
+                    # waiting on a pipe something still holds open.
+                    writers_remaining = bool(pending)
                     for task in pending:
                         task.cancel()
                     if pending:
@@ -457,6 +464,7 @@ class LocalSandboxBackend(SandboxBackend):
             truncated_stderr=err_trunc,
             timed_out=timed_out,
             cwd=effective_cwd,
+            writers_remaining=writers_remaining,
         )
 
 

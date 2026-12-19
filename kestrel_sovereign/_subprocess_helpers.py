@@ -52,10 +52,19 @@ _KILL_REAP_SECONDS = 5.0
 _GROUP_POLL_SECONDS = 0.05
 
 # Processes :func:`start_background_process` launched as leaders of their own
-# process group. For these, :func:`stop_process` may signal the group by the
-# leader's PID even after the leader has been reaped: POSIX does not reuse a
-# PID while a process group with that ID still has members, so a group that
-# answers to that ID is still this one.
+# process group. For these, :func:`stop_process` signals the group by the
+# leader's PID even after the leader has been reaped, because the workers it
+# left are what remains to stop (#4520). POSIX does not reuse a PID while a
+# process group with that ID still has members, so while any member is left,
+# a group that answers to that ID is this one.
+#
+# That stops holding once the group has emptied. The PID is then free, and a
+# new process that takes it and leads a group of its own would be signalled
+# (and its members reaped from) as if it were this group. Nothing here can
+# tell the two apart, so the window is accepted rather than guarded: it needs
+# an exact PID reuse between the last member exiting and the call, and the
+# callers (``cli_demo``, ``cli_verify_install``) stop their processes as soon
+# as they are done with them.
 _PRIVATE_GROUP_LEADERS: "weakref.WeakSet[subprocess.Popen[bytes]]" = (
     weakref.WeakSet()
 )

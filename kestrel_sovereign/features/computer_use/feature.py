@@ -1866,10 +1866,18 @@ class ComputerUseFeature(Feature):
             # They are collected in one place because a caller who checks
             # only the one they remembered is the #3243 failure repeating.
             clipped = bool(result.truncated_stdout or result.truncated_stderr)
-            # ``is not False`` — an unverifiable capture is not a clean one.
-            # ``None`` only arises for a captured run whose platform has no
-            # sentinel; an uncaptured run has nothing to keep final.
-            unverified_writers = bundle is not None and result.writers_remaining is not False
+            # Writers that still held the output streams when the backend
+            # stopped reading mean output may be missing, captured or not:
+            # the uncaptured local path stops at the same drain grace as the
+            # capture (#4529), so ``True`` counts either way. ``is not False``
+            # only with a capture — an unverifiable capture is not a clean
+            # one. Without one there is no file to vouch for, and ``None``
+            # (a spawn that never ran) is no claim about writers.
+            unverified_writers = (
+                result.writers_remaining is not False
+                if bundle is not None
+                else result.writers_remaining is True
+            )
             incomplete = bool(result.timed_out or clipped or unverified_writers)
 
             if bundle is not None:
@@ -2035,7 +2043,13 @@ class ComputerUseFeature(Feature):
                 if result.writers_remaining is True:
                     reasons.append(
                         "left processes still running that inherited its "
-                        "output streams, so the captured file is not final"
+                        "output streams, so "
+                        + (
+                            "the captured file is not final"
+                            if bundle
+                            else "anything they wrote after it exited was "
+                            "not collected"
+                        )
                     )
                 elif unverified_writers:
                     reasons.append(

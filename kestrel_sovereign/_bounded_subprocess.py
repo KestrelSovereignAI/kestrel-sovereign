@@ -152,6 +152,12 @@ async def run_bounded_subprocess(
     (success, timeout, error, cancellation) first drives the private process
     group to a bounded terminal cleanup outcome, so detached descendants that
     closed or redirected the inherited pipes cannot outlive this call.
+
+    Only the command's own exit ends the wait (#4529). A descendant that still
+    holds the inherited pipes after that gets ``_PIPE_GRACE_SECONDS`` to finish
+    writing, and is then swept with the rest of the group: anything it would
+    have written later is cut off, and nothing in the result flags it. The
+    output of record is the command's own, not a background child's.
     """
 
     argv = tuple(str(part) for part in cmd)
@@ -215,7 +221,8 @@ async def run_bounded_subprocess(
         if exited and not completion.done():
             # The command exited but something still holds its pipes. Give
             # output already in flight a moment to land; the cleanup below
-            # then sweeps the holder with the rest of the group.
+            # then sweeps the holder with the rest of the group, cutting off
+            # whatever it would have written after the grace.
             await asyncio.wait({completion}, timeout=_PIPE_GRACE_SECONDS)
     except asyncio.CancelledError as cancellation:
         cleanup = asyncio.create_task(

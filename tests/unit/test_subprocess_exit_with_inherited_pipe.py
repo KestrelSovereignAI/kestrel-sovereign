@@ -46,10 +46,61 @@ async def test_local_backend_uncaptured_exit_is_not_a_timeout():
         assert result.timed_out is False
         assert lines[0] == "started"
         assert elapsed < 5, f"waited {elapsed:.1f}s on a pipe held by a child"
+        # Not waiting for the child is only honest if the result says so.
+        assert result.writers_remaining is True
     finally:
         if background_pid is not None:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(background_pid, signal.SIGKILL)
+
+
+@pytest.mark.asyncio
+async def test_local_backend_uncaptured_late_writer_is_not_reported_final():
+    """A child that writes after the drain grace is cut off, and says so.
+
+    The readers stop at the grace once the command has exited, so ``late``
+    is never read. Before the flag was carried over, the run came back with
+    ``stdout='early\\n'``, nothing truncated, ``writers_remaining=False``:
+    a false ``complete`` from ``shell``.
+    """
+    backend = LocalSandboxBackend(GRANTS)
+
+    result = await backend.exec(
+        ["sh", "-c", "echo early; (sleep 3; echo late) & echo $!; exit 0"],
+        cwd=None,
+        env=None,
+        timeout=10,
+    )
+
+    lines = result.stdout.split()
+    background_pid = int(lines[-1]) if len(lines) == 2 else None
+    try:
+        assert result.returncode == 0
+        assert result.timed_out is False
+        assert lines[0] == "early"
+        assert "late" not in result.stdout
+        assert result.truncated_stdout is False
+        assert result.writers_remaining is True
+    finally:
+        if background_pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(background_pid, signal.SIGKILL)
+
+
+@pytest.mark.asyncio
+async def test_local_backend_uncaptured_plain_command_leaves_no_writers():
+    """Control: the flag must mean something, or every run is PARTIAL."""
+    backend = LocalSandboxBackend(GRANTS)
+
+    result = await backend.exec(
+        ["sh", "-c", "echo done"],
+        cwd=None,
+        env=None,
+        timeout=10,
+    )
+
+    assert result.stdout == "done\n"
+    assert result.writers_remaining is False
 
 
 @pytest.mark.asyncio
