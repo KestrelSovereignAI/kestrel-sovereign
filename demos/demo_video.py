@@ -187,7 +187,11 @@ def record_audio_review(directory: Path, reviewer: str, result: str, notes: str)
     return receipt
 
 
-def _check_audio_review(directory: Path, cut: dict, cut_hash: str) -> None:
+def _check_audio_review(
+    directory: Path, cut: dict, cut_hash: str, *, expected_result: str = "pass"
+) -> None:
+    if expected_result not in {"pass", "fail"}:
+        raise DemoVideoError("Use an explicit pass or fail audio verdict.")
     receipt_path = directory / "audio-review.json"
     if not receipt_path.is_file():
         raise DemoVideoError("Listen to this rendered MP4 and record its audio review before upload.")
@@ -196,13 +200,14 @@ def _check_audio_review(directory: Path, cut: dict, cut_hash: str) -> None:
         receipt.get("cut_sha256") != cut_hash
         or receipt.get("video_sha256") != cut["video"]["sha256"]
         or receipt.get("captions_sha256") != cut["captions"]["sha256"]
-        or receipt.get("result") != "pass"
+        or receipt.get("result") != expected_result
         or not isinstance(receipt.get("reviewer"), str)
         or not receipt["reviewer"].strip()
         or not isinstance(receipt.get("notes"), str)
         or not receipt["notes"].strip()
     ):
-        raise DemoVideoError("A passing listening review of this exact MP4 and captions is required.")
+        verdict = "A passing" if expected_result == "pass" else "A failed"
+        raise DemoVideoError(f"{verdict} listening review of this exact MP4 and captions is required.")
 
 
 def verify_channel(youtube: Any) -> None:
