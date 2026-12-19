@@ -5,6 +5,7 @@ import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse
 from fastapi.testclient import TestClient
 import pytest
 from starlette.middleware.sessions import SessionMiddleware
@@ -88,6 +89,57 @@ def test_root_html_redirects_when_oauth_required(monkeypatch):
         assert response.headers["location"] == "/auth/login"
     finally:
         _restore_app(app, original)
+
+
+@pytest.mark.parametrize("mount_browser_sign_in", [False, True])
+def test_shared_auth_middleware_uses_only_the_mounted_apps_providers(monkeypatch, mount_browser_sign_in):
+    """The MCP console mounts the middleware and its own root independently."""
+    from kestrel_sovereign import server
+    from kestrel_sovereign.endpoints.auth_oauth import register_oauth
+    from kestrel_sovereign.endpoints.auth_oauth import router as auth_router
+
+    monkeypatch.setattr(server, "SERVE_UI", True)
+    for name in tuple(os.environ):
+        if name.startswith("OIDC_"):
+            monkeypatch.delenv(name)
+    for name, value in {
+        "KESTREL_REQUIRE_OAUTH": "true",
+        "KESTREL_API_KEY": "test-api-key",
+        "GOOGLE_CLIENT_ID": "test-google-client",
+        "GOOGLE_CLIENT_SECRET": "test-google-secret",
+        "OIDC_PROVIDERS": "microsoft",
+        "OIDC_MICROSOFT_CLIENT_ID": "test-microsoft-client",
+        "OIDC_MICROSOFT_CLIENT_SECRET": "test-microsoft-secret",
+        "OIDC_MICROSOFT_METADATA_URL": "https://issuer.example.test/.well-known/openid-configuration",
+        "OIDC_MICROSOFT_SUBJECT_EMAILS": '{"operator":"operator@example.test"}',
+    }.items():
+        monkeypatch.setenv(name, value)
+
+    mounted = FastAPI()
+    mounted.middleware("http")(auth_middleware)
+    mounted.add_middleware(SessionMiddleware, secret_key="test-session-secret")
+    if mount_browser_sign_in:
+        mounted.include_router(auth_router)
+        register_oauth(mounted)
+
+    @mounted.get("/", response_class=HTMLResponse)
+    async def console():
+        return "<h1>Owned console</h1>"
+
+    @mounted.get("/api/owned")
+    async def protected():
+        return {"ok": True}
+
+    with TestClient(mounted) as client:
+        root = client.get("/", headers={"accept": "text/html"}, follow_redirects=False)
+        if mount_browser_sign_in:
+            assert root.status_code == 302
+            assert root.headers["location"] == "/auth/login"
+            assert "Sign in with Microsoft" in client.get(root.headers["location"]).text
+        else:
+            assert root.status_code == 200
+            assert "Owned console" in root.text
+        assert client.get("/api/owned").status_code == 401
 
 
 def test_bootstrap_key_is_localhost_only_when_enabled():

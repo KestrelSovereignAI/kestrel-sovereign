@@ -4866,7 +4866,7 @@ from kestrel_sovereign.endpoints import (
     task_inbox_router,
     ui_router,
 )
-from kestrel_sovereign.endpoints.auth_oauth import register_oauth
+from kestrel_sovereign.endpoints.auth_oauth import get_sign_in_providers, register_oauth
 from kestrel_sovereign.endpoints.auth_oauth import router as auth_oauth_router
 from kestrel_sovereign.endpoints.rasa_shim import router as rasa_shim_router
 
@@ -5240,7 +5240,7 @@ async def auth_middleware(request: Request, call_next):
         if caller is None and request.url.path == "/" and SERVE_UI:
             accept = request.headers.get("accept", "")
             if "text/html" in accept:
-                if _oauth_required() and request.app.state.sign_in_providers:
+                if _oauth_required() and get_sign_in_providers(request.app):
                     return RedirectResponse(url="/auth/login", status_code=302)
                 unauthenticated_root_dispatch = True
 

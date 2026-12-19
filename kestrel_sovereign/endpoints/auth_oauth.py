@@ -25,7 +25,7 @@ import httpx2
 from authlib.common.errors import AuthlibBaseError
 from authlib.integrations.starlette_client import OAuth
 from authlib.integrations.starlette_client.apps import StarletteOAuth2App
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from joserfc.errors import JoseError
 from pydantic import BaseModel, EmailStr
@@ -154,7 +154,12 @@ class _OIDCBrowserClient(StarletteOAuth2App):
         await super().save_authorize_data(request, **{name: kwargs[name] for name in fields if name in kwargs})
 
 
-def register_oauth(app):
+def get_sign_in_providers(app: FastAPI) -> dict:
+    """Return the providers registered by the app that owns this request."""
+    return getattr(app.state, "sign_in_providers", {})
+
+
+def register_oauth(app: FastAPI) -> None:
     """Load the configured OIDC clients and authorization policy for this app."""
     providers = {}
     oauth = OAuth()
@@ -234,7 +239,7 @@ def _callback_uri(request: Request, provider: str, config: dict) -> str:
 @router.get("/login")
 async def login(request: Request, provider: str | None = None):
     """Choose or start a configured sign-in flow."""
-    providers = request.app.state.sign_in_providers
+    providers = get_sign_in_providers(request.app)
     if not providers:
         return HTMLResponse("<h2>Sign-in is not configured</h2>", status_code=503)
     if provider is None and len(providers) > 1:
@@ -274,7 +279,7 @@ async def callback(request: Request):
 @router.get("/callback/{provider}")
 async def provider_callback(request: Request, provider: str):
     """Validate the OIDC response and apply the existing operator allowlist."""
-    config = request.app.state.sign_in_providers.get(provider)
+    config = get_sign_in_providers(request.app).get(provider)
     if config is None:
         return HTMLResponse("<h2>Sign-in provider unavailable</h2>", status_code=404)
     client = config["client"]
