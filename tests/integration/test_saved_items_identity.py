@@ -658,6 +658,35 @@ async def test_a_package_holding_one_item_twice_quarantines_the_second(backend, 
         assert restored.content == "other body"
 
 
+async def test_a_repeat_import_with_an_edited_quarantined_copy_stops(backend, tmp_path):
+    """The edited copy would be neither live nor kept, so the import fails
+    and changes nothing, instead of reporting the copy as quarantined."""
+    from kestrel_sovereign.identity.importer import IdentityImporter
+
+    async with _database(backend, tmp_path) as db:
+        importer = IdentityImporter.__new__(IdentityImporter)
+        importer.db = db
+        importer.stats = {}
+        first = {
+            "id": "pkg-1", "item_type": "stash", "name": "first",
+            "content": "body", "content_hash": "h1",
+        }
+        second = dict(first, id="pkg-2", name="second")
+        await importer._import_saved_items(AGENT, [first, second])
+        before = await _state(db)
+
+        with pytest.raises(Exception) as raised:
+            async with db.transaction():
+                await importer._import_saved_items(
+                    AGENT, [dict(first, name="first renamed"), dict(second, name="edited")],
+                )
+        assert any(
+            isinstance(error, ValueError) and "different copy" in str(error)
+            for error in _chain(raised.value)
+        )
+        assert await _state(db) == before
+
+
 async def test_an_imported_item_the_agent_lacks_is_added(backend, tmp_path):
     from kestrel_sovereign.identity.importer import IdentityImporter
 

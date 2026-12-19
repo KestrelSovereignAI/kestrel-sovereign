@@ -42,6 +42,15 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# The packaged saved-item fields a repeat import compares with a copy already
+# in quarantine, and their positions in ``_import_saved_items``'s row values.
+# Timestamps are left out: their stored form differs by backend.
+_PACKAGED_ITEM_FIELDS = (
+    "item_type, name, summary, content, content_hash, ipfs_cid, source_type, "
+    "source_ref, schema_id, tags, metadata"
+)
+_PACKAGED_ITEM_FIELD_INDEXES = range(2, 13)
+
 
 @dataclass
 class ImportResult:
@@ -906,15 +915,30 @@ class IdentityImporter:
                             new_id,
                             held[0],
                         )
-                    # A repeat import of the same package finds its copy
-                    # already quarantined and leaves it as it is.
-                    await self.db.execute(
+                    inserted = await self.db.execute(
                         f"INSERT INTO {QUARANTINE_TABLE} "
                         f"({columns}, kept_id, moved_at, moved_by) "
                         f"VALUES ({placeholders}, ?, ?, ?) "
                         "ON CONFLICT (id) DO NOTHING",
                         (*values, held[0], moved_at, "import"),
                     )
+                    if not inserted:
+                        # A repeat import of the same package finds its copy
+                        # already quarantined and leaves it as it is. A
+                        # different copy under that id would be neither live
+                        # nor kept, so the import stops instead.
+                        stored = await self.db.fetchone(
+                            f"SELECT {_PACKAGED_ITEM_FIELDS} FROM {QUARANTINE_TABLE} "
+                            "WHERE id = ?",
+                            (new_id,),
+                        )
+                        packaged = tuple(values[i] for i in _PACKAGED_ITEM_FIELD_INDEXES)
+                        if stored is None or tuple(stored) != packaged:
+                            raise ValueError(
+                                f"saved_items[{index}] ({new_id}) is already held, "
+                                f"and {QUARANTINE_TABLE} already holds a different "
+                                "copy under its id; nothing was imported"
+                            )
                     held_count += 1
                     continue
             await self.db.execute(
