@@ -526,6 +526,13 @@ Current execution truth as of 2026-05-31:
   rather than silently using an unrelated embedding service.
 - RAG and saved-item vector search consume embeddings through storage/vector
   backends once embeddings are written.
+- An Ollama route may set `embedding_keep_alive` (a duration string such as
+  `"24h"`, seconds as a number, or the number `-1` to keep it loaded),
+  sent as Ollama's `keep_alive` on every embedding request. Every turn embeds
+  its query, so on a host where other workloads share the Ollama server, the
+  default five-minute keep-alive lets the embedding model be evicted between
+  turns and the next turn waits for a reload (#4578). A value Ollama would not
+  understand fails the route at construction.
 - Provider embedding lookup borrows an explicitly supplied `LLMService`;
   without that lifecycle owner it returns `None`, never constructs a private
   service from ambient credentials. Standalone storage callers needing
