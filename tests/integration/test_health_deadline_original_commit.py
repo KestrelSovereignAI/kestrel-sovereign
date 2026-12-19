@@ -23,6 +23,14 @@ from tests.integration.test_execution_authority_postgres import native_pg as nat
 from tests.unit.test_cleanup_task_admission import _partial_native_agent
 
 
+def _a_health_check_task_is_cancelling() -> bool:
+    """Whether a check task started by ``run_standard_checks`` is being cancelled."""
+    return any(
+        task.get_name().startswith("health-check:") and task.cancelling()
+        for task in asyncio.all_tasks()
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("surface", ["feature", "fallback"])
 async def test_real_health_query_deadline_retains_original_committed_cancellation(
@@ -59,8 +67,10 @@ async def test_real_health_query_deadline_retains_original_committed_cancellatio
     owner = create_owned_task(operation, retain_originals=True)
     try:
         await asyncio.wait_for(entered.wait(), 3)
+        # The checks run as isolated child tasks (#4516), so the database
+        # deadline cancels the check's own task, not the pass that awaits it.
         async with asyncio.timeout(3):
-            while not owner.cancelling():
+            while not _a_health_check_task_is_cancelling():
                 await asyncio.sleep(0.01)
         assert not owner.done(), "health deadline abandoned its original native ACK"
         release.set()
