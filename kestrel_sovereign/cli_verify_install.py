@@ -41,7 +41,6 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -51,6 +50,11 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+from kestrel_sovereign._subprocess_helpers import (
+    start_background_process,
+    stop_process,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -233,11 +237,10 @@ def _start_uvicorn(
 ) -> "subprocess.Popen[bytes]":
     """Spawn ``<venv>/bin/uvicorn kestrel_sovereign.server:app`` as a background process.
 
-    On POSIX we ``start_new_session=True`` so SIGTERM hits the whole
-    group (uvicorn's worker children); on Windows we use
-    ``CREATE_NEW_PROCESS_GROUP`` so we can later send
-    ``CTRL_BREAK_EVENT``. Same idiom the multi_agent ProcessManager
-    uses (kestrel_sovereign/multi_agent/process_manager.py).
+    Launched through
+    :func:`kestrel_sovereign._subprocess_helpers.start_background_process`:
+    a new session on POSIX so signals reach the whole group (uvicorn's
+    worker children), ``CREATE_NEW_PROCESS_GROUP`` on Windows.
 
     The module reference is the in-package path because verify-install
     is exercising a pip-installed wheel; the ``--app-dir`` shim that
@@ -260,43 +263,18 @@ def _start_uvicorn(
         "--host", "127.0.0.1",
         "--port", str(port),
     ]
-    kwargs: dict = {"cwd": str(repo), "env": env}
-    if _is_windows():
-        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        kwargs["start_new_session"] = True
-    return subprocess.Popen(cmd, **kwargs)  # type: ignore[arg-type]
+    return start_background_process(cmd, cwd=repo, env=env)
 
 
 def _stop_process(proc: "subprocess.Popen[bytes]") -> None:
-    """Terminate a uvicorn background process best-effort.
+    """Terminate a uvicorn background process and its workers best-effort.
 
-    On POSIX we ``os.killpg(SIGTERM)`` so workers don't outlive the
-    parent. On Windows we use ``taskkill /F /T`` to walk the process
-    tree. Failures are swallowed — this is cleanup, not assertion.
+    Delegates to :func:`kestrel_sovereign._subprocess_helpers.stop_process`,
+    which signals the whole process group, escalates to ``SIGKILL`` and
+    waits for the group to empty even if uvicorn itself exited first.
+    Failures are swallowed — this is cleanup, not assertion.
     """
-    if proc.poll() is not None:
-        return
-    try:
-        if _is_windows():
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                check=False,
-            )
-        else:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                proc.terminate()
-    except OSError:
-        pass
-    try:
-        proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        try:
-            proc.kill()
-        except OSError:
-            pass
+    stop_process(proc, timeout=10.0)
 
 
 def _wait_for_health(port: int, timeout: float = 8.0) -> bool:

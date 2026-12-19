@@ -23,9 +23,11 @@ cannot show that a 2 MiB review survives, which is the entire claim.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import json
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -948,9 +950,10 @@ async def test_could_not_check_is_not_no_writers(workspace: Path, queue):
 async def test_an_uncaptured_run_is_not_demoted_by_the_writer_check(
     workspace: Path, queue
 ):
-    """Control. There is no sentinel without a capture, so the answer is
-    ``None`` there too — and there is also no file whose finality matters.
-    Folding the two together would demote every ordinary shell call."""
+    """Control. Without a capture there is no file whose finality is in
+    question, and ``None`` is no claim about writers (the local backend
+    returns it for a spawn that never ran). Only an affirmative ``True``
+    demotes an uncaptured run — see the next test."""
     f = await _feature(workspace, queue)
     f._backend = _StubBackend(_run(writers_remaining=None))
 
@@ -958,6 +961,60 @@ async def test_an_uncaptured_run_is_not_demoted_by_the_writer_check(
 
     assert env.status is ToolResultStatus.OK
     assert env.data["complete"] is True
+
+
+@pytest.mark.asyncio
+async def test_an_uncaptured_run_with_writers_left_is_not_complete(
+    workspace: Path, queue
+):
+    """#4529 review. The uncaptured local path stops reading at the same
+    drain grace as the capture, so a writer still holding the pipe means
+    output may be missing there too. Ignoring the flag without a capture
+    reported such a run ``complete: true``."""
+    f = await _feature(workspace, queue)
+    f._backend = _StubBackend(_run(writers_remaining=True))
+
+    env = await f.shell(command="echo hi")
+
+    assert env.status is ToolResultStatus.PARTIAL
+    assert env.data["writers_remaining"] is True
+    assert env.data["complete"] is False
+    assert "not collected" in (env.error or "")
+    assert "captured file" not in (env.error or "")
+
+
+@pytest.mark.asyncio
+async def test_an_uncaptured_late_writer_is_not_reported_complete(
+    workspace: Path, queue
+):
+    """End to end through the real local backend: a forked child writes
+    after the command exited and after the drain grace. Its line is not in
+    the result, and the result must not claim to be whole."""
+    script = workspace / "late.py"
+    script.write_text(
+        "import os, sys, time\n"
+        "pid = os.fork()\n"
+        "if pid == 0:\n"
+        "    time.sleep(3); print('LATE', flush=True); os._exit(0)\n"
+        "print(pid, flush=True)\n"
+    )
+    f = await _feature(workspace, queue)
+
+    env = await f.shell(command=f"python3 {script}", timeout=30)
+
+    lines = (env.data["stdout"] or "").split()
+    child_pid = int(lines[0]) if lines and lines[0].isdigit() else None
+    try:
+        assert env.data["returncode"] == 0
+        assert env.data["timed_out"] is False
+        assert "LATE" not in env.data["stdout"]
+        assert env.data["writers_remaining"] is True
+        assert env.data["complete"] is False
+        assert env.status is ToolResultStatus.PARTIAL
+    finally:
+        if child_pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(child_pid, signal.SIGKILL)
 
 
 @pytest.mark.asyncio

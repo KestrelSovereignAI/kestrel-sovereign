@@ -107,11 +107,13 @@ class CompletedRun:
     # somewhere, and a capture that cannot say where is missing the fact its
     # manifest exists to record.
     cwd: str | None = None
-    # Whether anything could still be writing to the capture when the child
-    # was reaped. Three states, because two would force a guess:
+    # Whether anything could still be writing to the output streams — the
+    # capture, or the pipes an uncaptured run reads — when the backend stopped
+    # reading them. Three states, because two would force a guess:
     # ``True`` writers remain, ``False`` verified none, ``None`` the platform
-    # could not tell. ``None`` counts as incomplete — a completeness claim
-    # this module cannot check is not one it may make.
+    # could not tell. ``None`` counts as incomplete for a capture — a
+    # completeness claim this module cannot check is not one it may make.
+    # ``True`` counts as incomplete with or without one.
     writers_remaining: "bool | None" = False
 
 

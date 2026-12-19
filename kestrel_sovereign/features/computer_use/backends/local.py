@@ -228,17 +228,50 @@ class LocalSandboxBackend(SandboxBackend):
                 timed_out = False
                 writers_remaining: bool | None = None
                 if capture is None:
+                    # NOT ``proc.communicate()``, for the reason given at
+                    # ``_await_exit`` below: it waits for pipe EOF, so a
+                    # background child that inherited the pipes turned a
+                    # command that exited 0 into a timeout (#4529). The exit
+                    # decides ``timed_out``; the readers get the same drain
+                    # grace as the capture pumps, and a reader still waiting
+                    # on its pipe when the grace ends is reported the same
+                    # way too: ``writers_remaining``. Anything written after
+                    # that is not read, so the output returned is not final.
+                    buffers = (bytearray(), bytearray())
+                    readers = [
+                        asyncio.create_task(_read_capped(proc.stdout, buffers[0])),
+                        asyncio.create_task(_read_capped(proc.stderr, buffers[1])),
+                    ]
                     try:
-                        stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                            proc.communicate(), timeout=timeout
+                        timed_out = not await _await_exit(proc, timeout)
+                        if timed_out:
+                            await _kill_tree(proc.pid)
+                            await _await_exit(proc, _REAP_GRACE)
+                        done, pending = await asyncio.wait(
+                            readers, timeout=_DRAIN_GRACE
                         )
-                    except asyncio.TimeoutError:
-                        timed_out = True
+                    except asyncio.CancelledError:
+                        # The same teardown as the capture path below.
                         await _kill_tree(proc.pid)
-                        try:
-                            stdout_bytes, stderr_bytes = await proc.communicate()
-                        except Exception:  # noqa: BLE001
-                            stdout_bytes, stderr_bytes = b"", b""
+                        for task in readers:
+                            task.cancel()
+                        _close_pipe_transports(proc)
+                        raise
+                    # The capture path's rule, without its ``flushing`` split:
+                    # a reader appends to memory, so a pending one is always
+                    # waiting on a pipe something still holds open.
+                    writers_remaining = bool(pending)
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        _close_pipe_transports(proc)
+                    for task in done:
+                        # A reader that raised keeps what it read; retrieve
+                        # the exception so asyncio does not log it as lost.
+                        if not task.cancelled():
+                            task.exception()
+                    stdout_bytes = bytes(buffers[0])
+                    stderr_bytes = bytes(buffers[1])
                 else:
                     # A pump reports whether it is waiting on the pipe or
                     # flushing bytes it already read. Pending means "still
@@ -431,6 +464,7 @@ class LocalSandboxBackend(SandboxBackend):
             truncated_stderr=err_trunc,
             timed_out=timed_out,
             cwd=effective_cwd,
+            writers_remaining=writers_remaining,
         )
 
 
@@ -482,6 +516,26 @@ async def _await_exit(proc, timeout: float, pumps: list | None = None) -> bool:
             return False
         await asyncio.sleep(_EXIT_POLL_SECONDS)
     return True
+
+
+async def _read_capped(reader, buffer: bytearray) -> None:
+    """Drain ``reader`` to EOF, keeping one byte past the output cap.
+
+    The extra byte is how :func:`_truncate` knows the cap was exceeded. The
+    rest is read and dropped so a noisy command never blocks on a full pipe.
+    Writes into ``buffer`` as it goes, so what was read survives the task
+    being cancelled.
+    """
+    if reader is None:  # pragma: no cover - defensive
+        return
+    keep = _MAX_OUTPUT_BYTES + 1
+    while True:
+        chunk = await reader.read(_PUMP_CHUNK_BYTES)
+        if not chunk:
+            return
+        room = keep - len(buffer)
+        if room > 0:
+            buffer.extend(chunk[:room])
 
 
 async def _pump(reader, fh, state: dict | None = None) -> None:

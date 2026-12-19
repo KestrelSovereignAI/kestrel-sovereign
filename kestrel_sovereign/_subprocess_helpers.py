@@ -12,16 +12,19 @@ playwright test) and need the same three primitives:
   ``start_new_session=True`` on POSIX and ``CREATE_NEW_PROCESS_GROUP``
   on Windows so SIGTERM/Ctrl+Break reaches worker children.
 - :func:`stop_process` — best-effort termination that walks the process
-  tree (``os.killpg`` on POSIX, ``taskkill /F /T`` on Windows). Cleanup,
+  tree (``os.killpg`` on POSIX, ``taskkill /F /T`` on Windows), escalating
+  to ``SIGKILL`` for the whole group and waiting for it to empty. Cleanup,
   not assertion — failures swallowed.
 - :func:`wait_for_health` — poll ``http://127.0.0.1:<port>/health``
   until 200 or timeout. Same idiom as
   :class:`kestrel_sovereign.multi_agent.process_manager.ProcessManager`.
 
 ``cli_verify_install.py`` predates this module and keeps its own
-in-module copies (the extraction is risky for that file's
-identity-bootstrap path). New modules in tier 3 use this shared
-surface so the same idiom isn't copy-pasted three more times.
+in-module copies of the streaming and health helpers (the extraction is
+risky for that file's identity-bootstrap path); its launch and stop go
+through this module so process-group cleanup has one implementation.
+New modules in tier 3 use this shared surface so the same idiom isn't
+copy-pasted three more times.
 
 Async process ownership lives in :mod:`kestrel_sovereign._async_process`, and
 bounded captured execution lives in
@@ -31,6 +34,7 @@ bounded captured execution lives in
 
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import subprocess
@@ -38,8 +42,32 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import weakref
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
+
+
+# Bound on waiting for a process group to empty after ``SIGKILL``.
+_KILL_REAP_SECONDS = 5.0
+_GROUP_POLL_SECONDS = 0.05
+
+# Processes :func:`start_background_process` launched as leaders of their own
+# process group. For these, :func:`stop_process` signals the group by the
+# leader's PID even after the leader has been reaped, because the workers it
+# left are what remains to stop (#4520). POSIX does not reuse a PID while a
+# process group with that ID still has members, so while any member is left,
+# a group that answers to that ID is this one.
+#
+# That stops holding once the group has emptied. The PID is then free, and a
+# new process that takes it and leads a group of its own would be signalled
+# (and its members reaped from) as if it were this group. Nothing here can
+# tell the two apart, so the window is accepted rather than guarded: it needs
+# an exact PID reuse between the last member exiting and the call, and the
+# callers (``cli_demo``, ``cli_verify_install``) stop their processes as soon
+# as they are done with them.
+_PRIVATE_GROUP_LEADERS: "weakref.WeakSet[subprocess.Popen[bytes]]" = (
+    weakref.WeakSet()
+)
 
 
 def is_windows() -> bool:
@@ -107,7 +135,118 @@ def start_background_process(
         "stderr": stderr,
     }
     kwargs.update(new_process_group_kwargs())
-    return subprocess.Popen(list(cmd), **kwargs)  # type: ignore[arg-type]
+    proc = subprocess.Popen(list(cmd), **kwargs)  # type: ignore[arg-type]
+    if not is_windows():
+        # A stand-in without weak-reference support is not remembered;
+        # ``stop_process`` then identifies its group with ``getpgid``.
+        with contextlib.suppress(TypeError):
+            _PRIVATE_GROUP_LEADERS.add(proc)
+    return proc
+
+
+def _private_group_id(proc: "subprocess.Popen[bytes]") -> Optional[int]:
+    """The process group ``proc`` leads, or None if it leads none we know of.
+
+    Must run before anything reaps an unremembered ``proc``: once its PID is
+    released, a group with that ID may belong to an unrelated process.
+    """
+
+    if proc in _PRIVATE_GROUP_LEADERS:
+        return proc.pid
+    if proc.returncode is not None:
+        return None
+    try:
+        pgid = os.getpgid(proc.pid)
+    except OSError:
+        return None
+    # A child that shares our group must never be signalled by group: that
+    # would signal the caller too.
+    return pgid if pgid == proc.pid else None
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _signal_group(
+    proc: "subprocess.Popen[bytes]",
+    pgid: int,
+    sig: signal.Signals,
+) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        if proc.returncode is None:
+            with contextlib.suppress(OSError):
+                proc.send_signal(sig)
+
+
+def _reap_exited_group_members(
+    proc: "subprocess.Popen[bytes]",
+    pgid: int,
+) -> None:
+    """Reap group members that exited as our children (see #4514).
+
+    Orphaned members are re-parented to PID 1 or the nearest subreaper. When
+    that is this process, nobody else will wait on them and their zombies keep
+    the group visible to ``killpg(pgid, 0)``. Only after the leader has been
+    reaped through ``proc``, so its exit status still lands on ``proc``.
+    """
+
+    if proc.returncode is None:
+        return
+    while True:
+        try:
+            reaped_pid, _ = os.waitpid(-pgid, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if reaped_pid == 0:
+            return
+
+
+def _wait_for_group_exit(
+    proc: "subprocess.Popen[bytes]",
+    pgid: int,
+    timeout: float,
+) -> bool:
+    """Wait until the leader is reaped and the group has no members left."""
+
+    deadline = time.monotonic() + max(timeout, 0.0)
+    while True:
+        proc.poll()
+        _reap_exited_group_members(proc, pgid)
+        if proc.returncode is not None and not _group_alive(pgid):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(_GROUP_POLL_SECONDS)
+
+
+def _stop_leader_only(
+    proc: "subprocess.Popen[bytes]",
+    timeout: float,
+) -> None:
+    if proc.poll() is not None:
+        return
+    with contextlib.suppress(OSError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=timeout)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    with contextlib.suppress(OSError):
+        proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=_KILL_REAP_SECONDS)
 
 
 def stop_process(
@@ -118,32 +257,41 @@ def stop_process(
     """Terminate ``proc`` and its children best-effort; cleanup, not
     assertion — every OSError is swallowed.
 
-    On POSIX we ``os.killpg(SIGTERM)`` so workers (uvicorn's children)
-    don't outlive the parent. On Windows we use ``taskkill /F /T`` to
-    walk the process tree.
+    On POSIX, when ``proc`` leads its own process group (as
+    :func:`start_background_process` arranges), the whole group gets
+    ``SIGTERM``, then ``SIGKILL`` after ``timeout`` seconds, and the call
+    waits a bounded time for the group to empty. That holds even when the
+    leader has already exited: its workers are what is left to stop
+    (#4520). A process that shares a group with others is signalled alone.
+
+    On Windows we use ``taskkill /F /T`` to walk the process tree, which
+    needs the root alive (see #4129).
     """
-    if proc.poll() is not None:
-        return
-    try:
-        if is_windows():
+    if is_windows():
+        if proc.poll() is not None:
+            return
+        with contextlib.suppress(OSError):
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                 check=False,
             )
-        else:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                proc.terminate()
-    except OSError:
-        pass
-    try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        _stop_leader_only(proc, timeout)
+        return
+
+    pgid = _private_group_id(proc)
+    if pgid is None:
+        _stop_leader_only(proc, timeout)
+        return
+
+    proc.poll()
+    _reap_exited_group_members(proc, pgid)
+    if proc.returncode is not None and not _group_alive(pgid):
+        return
+    _signal_group(proc, pgid, signal.SIGTERM)
+    if _wait_for_group_exit(proc, pgid, timeout):
+        return
+    _signal_group(proc, pgid, signal.SIGKILL)
+    _wait_for_group_exit(proc, pgid, _KILL_REAP_SECONDS)
 
 
 def wait_for_health(
