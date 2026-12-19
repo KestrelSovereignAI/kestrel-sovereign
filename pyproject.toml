@@ -121,7 +121,7 @@ dependencies = [
     # lock reads (#4412 L4).
     # 0.60.0 adds the inference tariff and incremental hosting bounds.
     # 0.61.0 keeps an isolated feature's connection open when a JSON-RPC frame
-    # exceeds 64 KiB (SDK #155).
+    # exceeds 64 KiB, up to 1 MiB (SDK #155).
     "kestrel-sovereign-sdk[a2a,httpx,tracing]>=0.61.0,<1",
     # Captured native action schemas use the fixed 2020-12 validator and an
     # explicit no-network reference registry before and after policy hooks.
