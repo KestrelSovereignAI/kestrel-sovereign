@@ -1169,20 +1169,15 @@ class TokenCounter:
             Maximum tokens allowed in context, or ``None`` when no discovery
             source, cache or catalog knows this model.
         """
-        # Build candidate keys for discovered/cache/catalog lookup.
-        # Route-qualified ``"<vendor>:<route>/<model_name>"`` splits on
-        # the FIRST ``/`` so OpenRouter/HF-style model names containing
-        # additional slashes (``google/gemini-pro``,
-        # ``meta-llama/Llama-3.1-8B-Instruct``) survive intact and the
-        # bare-model cache entry is actually found (codex round-7 P2
-        # on PR #1396). For vendor-only ``"vendor/model"`` we keep the
-        # legacy ``rsplit`` fallback (some cache entries are stored
-        # under the bare model name too).
+        # Match the router's first split for both vendor and vendor:route.
+        # A catalog ID such as deepseek/flash must precede the legacy short
+        # key "flash", which can describe a different model entirely.
         candidates = [self.model]
-        if ":" in self.model and "/" in self.model:
-            candidates.append(self.model.split("/", 1)[1])
-        elif "/" in self.model:
-            candidates.append(self.model.rsplit("/", 1)[1])
+        if "/" in self.model:
+            model_id = self.model.split("/", 1)[1]
+            candidates.append(model_id)
+            if ":" not in self.model and "/" in model_id:
+                candidates.append(model_id.rsplit("/", 1)[1])
 
         # Route-qualified models: give the catalog FIRST shot at any
         # route-keyed cap (key containing ``:``) before the bare-model

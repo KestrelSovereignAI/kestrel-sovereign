@@ -417,7 +417,7 @@ class ModelPreferenceMixin:
             # The owner wallet has no role in the sponsor's payment decision.
             # The wire model is a catalog ID like "deepseek/flash". As a bare
             # override its prefix would select a different, direct vendor.
-            return f"openrouter:api/{dispatch.policy.model}"
+            return f"openrouter/{dispatch.policy.model}"
         wallet = getattr(self, "wallet", None)
         if wallet is None:
             logging.debug("Solvency check skipped: wallet feature is not available.")

@@ -415,7 +415,6 @@ async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger,
     with sponsored_dispatch(authority, policy):
         from kestrel_sovereign.features.memory.feature import MemoryFeature
         from kestrel_sovereign.kestrel_agent import KestrelAgent
-        from kestrel_sovereign.llm.provider_policy import call_override_selection
 
         agent = KestrelAgent("did:test:budget", storage_path=str(tmp_path / "agent.db"))
         memory = MemoryFeature(agent)
@@ -426,12 +425,6 @@ async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger,
         assert agent._visible_known_tool_names() == {"recall_recent"}
         assert "delete_conversation" in agent._known_tool_names()
 
-        override = await KestrelAgent.check_solvency(None)
-        assert call_override_selection(override, {"deepseek", "openrouter"}) == {
-            "vendor": "openrouter",
-            "route": "api",
-            "model": policy.model,
-        }
         with pytest.raises(DispatchDenied, match="Complete companion setup"):
             await KestrelAgent._handle_bootstrap(None, "start")
         task = asyncio.create_task(later())
@@ -525,6 +518,26 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
         with sponsored_dispatch(grant, policy):
             service = LLMService(agent_data_dir=tmp_path)
             try:
+                from kestrel_sovereign.kestrel_agent import KestrelAgent
+
+                # Bind the real adapter under a host-defined route. The
+                # catalog prefix is not the vendor selected for dispatch.
+                service.config["route_priority"] = ["openrouter:sponsored"]
+                route = {
+                    "name": "openrouter:sponsored",
+                    "vendor": "openrouter",
+                    "route": "sponsored",
+                    "adapter": adapter,
+                    "model": policy.model,
+                    "is_local": False,
+                    "is_cloud": True,
+                }
+                service.providers.insert(0, route)
+                override = await KestrelAgent.check_solvency(None)
+                routes, model = service.resolve_provider_routing(model_override=override)
+                assert routes == [route]
+                assert model == policy.model
+
                 with pytest.raises(DispatchDenied, match="Unapproved sponsor model"):
                     await service.get_response_with_model("unapproved:latest", "", "Oi")
             finally:

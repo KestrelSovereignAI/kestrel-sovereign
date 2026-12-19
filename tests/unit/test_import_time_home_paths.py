@@ -125,6 +125,15 @@ def test_cached_context_limits_are_read_from_the_cache_file_in_force(
         assert token_counter.TokenCounter(model).resolved_context_limit() == limit
 
 
+def test_sponsored_catalog_model_uses_its_own_cached_window(tmp_path, monkeypatch):
+    cache = tmp_path / "discovered_context_limits.json"
+    cache.write_text(json.dumps({"example/flash": 100000, "flash": 4096}), encoding="utf-8")
+    monkeypatch.setenv(paths.CONTEXT_LIMITS_CACHE_FILE_ENV, str(cache))
+    for selector in ("openrouter", "openrouter:sponsored"):
+        counter = token_counter.TokenCounter(f"{selector}/example/flash")
+        assert counter.resolved_context_limit() == 100000
+
+
 # ---------------------------------------------------------------------------
 # Guard: no home lookup runs at import
 # ---------------------------------------------------------------------------
