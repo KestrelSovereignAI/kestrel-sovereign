@@ -15,6 +15,12 @@ final directory, flushes it to disk, and only then publishes it under its
 final name, which is never replaced. A copy that fails part-way leaves
 nothing under that name.
 
+The copy is taken with SQLite's online backup API, not by copying the file's
+bytes (#4523). An agent database runs in WAL mode, so rows committed since
+the last checkpoint live only in ``<db>-wal``; a byte copy of the main file
+silently left them out of the very backup a reanchor is meant to be undone
+from.
+
 Nothing here deletes a copy: which copies to keep is the Sovereign's call.
 """
 
@@ -23,15 +29,18 @@ from __future__ import annotations
 import errno
 import os
 import shutil
+import sqlite3
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 
 _EVENT_DATE_FORMAT = "%Y-%m-%d"
 _STAMP_FORMAT = "%Y%m%d-%H%M%S"
 # Never ``.backup-``: that suffix is how a finished copy is recognized.
 _STAGING_INFIX = ".partial-backup-"
-_COPY_CHUNK_BYTES = 1 << 20
+#: Files SQLite may keep beside a database it has open.
+_SQLITE_SIDECAR_SUFFIXES = ("-journal", "-wal", "-shm")
 _DIRECTORY_MODE = 0o700
 #: Copies of one database published within one second before giving up.
 _MAX_COPIES_PER_SECOND = 100
@@ -89,7 +98,13 @@ def write_reanchor_backup(db_path: Path, backup_root: Path) -> Path:
     ``<name>-1`` (then ``-2``, ...) instead. Like ``shutil.copy2``, the copy
     keeps the database's mode and mtime.
 
-    Raises ``OSError`` when the copy cannot be written.
+    The copy is a consistent snapshot taken with SQLite's backup API, so it
+    holds every committed transaction, including those still in the WAL
+    (#4523). It is a complete database on its own, restorable by ``cp`` or
+    ``mv`` without a ``-wal`` file beside it.
+
+    Raises ``OSError`` when the copy cannot be written, including when
+    SQLite cannot read *db_path* as a database.
     """
     db_path = Path(db_path)
     backup_root = Path(backup_root)
@@ -109,19 +124,54 @@ def write_reanchor_backup(db_path: Path, backup_root: Path) -> Path:
     descriptor, staging_name = tempfile.mkstemp(
         prefix=f"{db_path.name}{_STAGING_INFIX}", dir=final.parent
     )
+    os.close(descriptor)
     staging = Path(staging_name)
     try:
-        with os.fdopen(descriptor, "wb") as target:
-            with open(db_path, "rb") as source:
-                shutil.copyfileobj(source, target, _COPY_CHUNK_BYTES)
-            target.flush()
+        _copy_database(db_path, staging)
+        with open(staging, "rb+") as target:
             os.fsync(target.fileno())
         shutil.copystat(db_path, staging)
         published = _publish(staging, final)
         _fsync_directory(final.parent)
     finally:
-        staging.unlink(missing_ok=True)
+        for leftover in (staging, *_sqlite_sidecars(staging)):
+            leftover.unlink(missing_ok=True)
     return published
+
+
+def _sqlite_sidecars(database: Path) -> list[Path]:
+    return [
+        database.with_name(database.name + suffix)
+        for suffix in _SQLITE_SIDECAR_SUFFIXES
+    ]
+
+
+def _copy_database(db_path: Path, target: Path) -> None:
+    """Copy the database at *db_path* into the empty file *target*. Blocking.
+
+    Uses ``sqlite3.Connection.backup``, which reads one consistent snapshot,
+    WAL frames included, while other connections keep using the database.
+    The source is opened ``mode=rw``, so a missing database is an error
+    rather than a new, empty file. Every SQLite error is raised as
+    ``OSError``, the failure a reanchor reports as "could not be backed up".
+    """
+    if not db_path.is_file():
+        raise FileNotFoundError(
+            errno.ENOENT, "the database to back up does not exist", str(db_path)
+        )
+    source_uri = f"{Path(os.path.abspath(db_path)).as_uri()}?mode=rw"
+    try:
+        with (
+            closing(sqlite3.connect(source_uri, uri=True)) as source,
+            closing(sqlite3.connect(target)) as copy,
+        ):
+            source.backup(copy)
+    except sqlite3.Error as exc:
+        raise OSError(
+            errno.EIO,
+            f"SQLite could not back up the database: {exc}",
+            str(db_path),
+        ) from exc
 
 
 def _publish(staging: Path, final: Path) -> Path:
