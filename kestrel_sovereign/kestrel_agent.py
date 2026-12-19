@@ -8695,8 +8695,12 @@ Expected Duration: {expected_duration}
         Measure the feature-bearing candidate after all prompt additions,
         because those exact instructions determine Codex thread reuse.
         """
+        from .services.sponsor_dispatch import current_dispatch
+
         system_prompt = append_security_addendum(base_system_prompt)
-        if not self._cached_features_prompt:
+        # The shared cache advertises entire features. A sponsored turn
+        # instead gets only the individually funded direct tool schemas.
+        if current_dispatch() is not None or not self._cached_features_prompt:
             return system_prompt
 
         with_features = f"{system_prompt}{self._cached_features_prompt}"
