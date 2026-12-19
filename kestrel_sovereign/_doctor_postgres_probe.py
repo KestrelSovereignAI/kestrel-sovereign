@@ -15,7 +15,13 @@ import sys
 
 ERROR_KIND_CONNECTION = "connection"
 ERROR_KIND_QUERY = "query"
+ERROR_KIND_SETUP = "setup"
 ERROR_KIND_DIAGNOSTIC = "diagnostic"
+
+#: The longest ``statement_timeout`` the worker sets: one hour, the most
+#: ``KESTREL_DOCTOR_POSTGRES_TIMEOUT_SECONDS`` allows. Doctor derives that
+#: setting's bound from this value, so it never asks for more.
+MAX_STATEMENT_TIMEOUT_MS = 3_600_000
 
 
 class ProbeError(RuntimeError):
@@ -26,17 +32,39 @@ class ProbeConnectionError(ProbeError):
     """The spawned runtime's asyncpg connection failed."""
 
 
-class ProbeQueryError(ProbeError):
-    """The connection opened, but the governance query failed.
+class ProbeStatementError(ProbeError):
+    """A statement failed on an open connection.
 
     ``sqlstate`` is the server's five-character error code when the driver
-    reported one, so the parent can say *why* the query failed (#4531): only
-    ``42501`` (``insufficient_privilege``) is a missing grant.
+    reported one, so the parent can say *why* it failed (#4531): only
+    ``42501`` (``insufficient_privilege``) is a missing grant. ``kind`` is
+    the protocol kind that says which statement it was.
     """
+
+    kind: str
 
     def __init__(self, message: str, *, sqlstate: str | None = None) -> None:
         super().__init__(message)
         self.sqlstate = sqlstate
+
+
+class ProbeQueryError(ProbeStatementError):
+    """The connection opened, but the governance query failed."""
+
+    kind = ERROR_KIND_QUERY
+
+
+class ProbeSetupError(ProbeStatementError):
+    """Doctor's own setup for a bounded probe failed (#4530).
+
+    Before the identity check and the query, the worker opens a transaction
+    and sets a transaction-local ``statement_timeout``. Those are doctor's
+    steps, not part of the read being diagnosed: when one fails, that read
+    never ran, so the failure is no evidence about the runtime's access or
+    grants.
+    """
+
+    kind = ERROR_KIND_SETUP
 
 
 _SQLSTATE = re.compile(r"[0-9A-Z]{5}")
@@ -62,9 +90,25 @@ def _emit_phase(*, connected: bool) -> None:
     sys.stderr.flush()
 
 
-_SET_STATEMENT_TIMEOUT_SQL = (
-    "SELECT pg_catalog.set_config('statement_timeout', $1, true)"
-)
+def set_statement_timeout_sql(statement_timeout_ms: object) -> str:
+    """The ``SET LOCAL statement_timeout`` statement for one probe (#4530).
+
+    ``SET LOCAL`` needs no privilege, where ``set_config()`` needs EXECUTE,
+    which a hardened database may have revoked from PUBLIC. ``SET`` takes no
+    bind parameters, so the value is formatted into the statement, and only
+    once it is proven to be a plain ``int`` from 1 to
+    ``MAX_STATEMENT_TIMEOUT_MS``: ``bool``, ``float``, ``str`` and ``int``
+    subclasses are all refused.
+    """
+    if (
+        type(statement_timeout_ms) is not int
+        or not 1 <= statement_timeout_ms <= MAX_STATEMENT_TIMEOUT_MS
+    ):
+        raise ProbeError(
+            "statement_timeout_ms must be an integer from 1 to "
+            f"{MAX_STATEMENT_TIMEOUT_MS}"
+        )
+    return f"SET LOCAL statement_timeout = {statement_timeout_ms:d}"
 
 
 async def _query(
@@ -100,6 +144,11 @@ async def _fetch_rows(
     expected_cluster_identity: str | None = None,
     statement_timeout_ms: int | None = None,
 ) -> list:
+    set_timeout_sql = (
+        None
+        if statement_timeout_ms is None
+        else set_statement_timeout_sql(statement_timeout_ms)
+    )
     if connect is None:
         try:
             import asyncpg
@@ -116,8 +165,11 @@ async def _fetch_rows(
         raise ProbeConnectionError(str(exc)) from exc
 
     _emit_phase(connected=True)
+    # True while doctor's own setup runs, so its failure is not reported as
+    # the query's (#4530).
+    setting_up = set_timeout_sql is not None
     try:
-        if statement_timeout_ms is None:
+        if set_timeout_sql is None:
             records = await _query(
                 connection,
                 sql,
@@ -128,16 +180,20 @@ async def _fetch_rows(
             # The server enforces the deadline itself (#4530): a worker the
             # parent kills cannot leave its query running. SET LOCAL scope,
             # so nothing outlives this transaction, even through a pooler.
-            async with connection.transaction():
-                await connection.fetchval(
-                    _SET_STATEMENT_TIMEOUT_SQL, str(statement_timeout_ms)
-                )
-                records = await _query(
-                    connection,
-                    sql,
-                    params,
-                    expected_cluster_identity=expected_cluster_identity,
-                )
+            # No ``async with``: on a connection the server closed, its
+            # rollback raises a new error that hides the server's reason.
+            # On failure the close below ends the transaction instead.
+            transaction = connection.transaction()
+            await transaction.start()
+            await connection.execute(set_timeout_sql)
+            setting_up = False
+            records = await _query(
+                connection,
+                sql,
+                params,
+                expected_cluster_identity=expected_cluster_identity,
+            )
+            await transaction.commit()
     except ProbeQueryError:
         with contextlib.suppress(Exception):
             await connection.close()
@@ -150,6 +206,11 @@ async def _fetch_rows(
             # The socket failed under an open connection: that is a
             # connection failure, not something the query itself did.
             raise ProbeConnectionError(str(exc)) from exc
+        if setting_up:
+            raise ProbeSetupError(
+                f"doctor could not set its statement_timeout: {exc}",
+                sqlstate=sqlstate,
+            ) from exc
         raise ProbeQueryError(str(exc), sqlstate=sqlstate) from exc
 
     rows = [list(record) for record in records]
@@ -184,15 +245,6 @@ def fetch_rows_in_process(
     )
 
 
-def _statement_timeout_ms(request: dict) -> int | None:
-    value = request.get("statement_timeout_ms")
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ProbeError("statement_timeout_ms must be a positive integer")
-    return value
-
-
 def main() -> None:
     """Serve one JSON request on stdin and one JSON response on stdout."""
     try:
@@ -202,15 +254,15 @@ def main() -> None:
             request["sql"],
             request.get("params", []),
             expected_cluster_identity=request.get("expected_cluster_identity"),
-            statement_timeout_ms=_statement_timeout_ms(request),
+            statement_timeout_ms=request.get("statement_timeout_ms"),
         )
         output = json.dumps({"ok": True, "rows": rows})
     except ProbeConnectionError as exc:
         output = json.dumps(
             {"ok": False, "kind": ERROR_KIND_CONNECTION, "error": str(exc)}
         )
-    except ProbeQueryError as exc:
-        response = {"ok": False, "kind": ERROR_KIND_QUERY, "error": str(exc)}
+    except ProbeStatementError as exc:
+        response = {"ok": False, "kind": exc.kind, "error": str(exc)}
         if exc.sqlstate is not None:
             response["sqlstate"] = exc.sqlstate
         output = json.dumps(response)

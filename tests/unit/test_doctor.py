@@ -1016,7 +1016,7 @@ def test_governed_by_check_fails_without_edges_table(tmp_path, monkeypatch):
 @pytest.mark.parametrize("phase", ["scoped", "physical"])
 @pytest.mark.parametrize(
     "failure",
-    ["diagnostic_timeout", "diagnostic_tooling", "connection"],
+    ["diagnostic_timeout", "diagnostic_tooling", "diagnostic_setup", "connection"],
 )
 def test_edge_probe_failures_report_unexamined_governance_without_reanchor(
     tmp_path, monkeypatch, phase, failure
@@ -2248,11 +2248,11 @@ import sys
 
 
 class _Transaction:
-    async def __aenter__(self):
-        return self
+    async def start(self):
+        return None
 
-    async def __aexit__(self, *_exc):
-        return False
+    async def commit(self):
+        return None
 
 
 class Connection:
@@ -2261,6 +2261,9 @@ class Connection:
 
     def transaction(self):
         return _Transaction()
+
+    async def execute(self, sql):
+        return "SET"
 
     async def fetchval(self, sql, *params):
         return None
@@ -2667,6 +2670,12 @@ def test_asyncpg_cleanup_failure_does_not_replace_a_query_failure():
     [
         ("connection", "_PostgresProbeConnectionError", "connection sentinel"),
         ("query", "_PostgresProbeQueryError", "query sentinel"),
+        # #4530 review: doctor's own setup failing is not the query failing.
+        (
+            "setup",
+            "_PostgresProbeSetupError",
+            "doctor could not set its statement_timeout: setup sentinel",
+        ),
         ("diagnostic", "_PostgresProbeError", "diagnostic sentinel"),
     ],
 )
@@ -2691,17 +2700,26 @@ if os.environ["KESTREL_TEST_PROBE_FAILURE"] == "diagnostic":
     raise RuntimeError("diagnostic sentinel")
 
 
-class _Transaction:
-    async def __aenter__(self):
-        return self
+class InsufficientPrivilegeError(Exception):
+    sqlstate = "42501"
 
-    async def __aexit__(self, *_exc):
-        return False
+
+class _Transaction:
+    async def start(self):
+        return None
+
+    async def commit(self):
+        return None
 
 
 class Connection:
     def transaction(self):
         return _Transaction()
+
+    async def execute(self, sql):
+        if os.environ["KESTREL_TEST_PROBE_FAILURE"] == "setup":
+            raise InsufficientPrivilegeError("setup sentinel")
+        return "SET"
 
     async def fetchval(self, sql, *params):
         return None
@@ -2724,7 +2742,11 @@ async def connect(dsn):
     environment = dict(os.environ)
     environment.update(
         {
-            "PYTHONPATH": str(module_dir),
+            # The stand-in asyncpg first, then the checkout under test, so
+            # the worker is this code and not another installed copy.
+            "PYTHONPATH": os.pathsep.join(
+                (str(module_dir), str(Path(doctor.__file__).parents[1]))
+            ),
             "KESTREL_TEST_PROBE_FAILURE": failure_kind,
         }
     )
@@ -2739,6 +2761,9 @@ async def connect(dsn):
         )
 
     assert type(raised.value) is exception_type
+    if failure_kind == "setup":
+        assert raised.value.sqlstate == "42501"
+        assert doctor._postgres_probe_failure_kind(raised.value) == "diagnostic_setup"
 
 
 def test_project_environment_password_is_redacted_from_worker_errors(tmp_path):
@@ -4804,6 +4829,21 @@ def test_postgres_doctor_rejects_same_hold_evidence_url_without_probing(
             "diagnostic tooling failed",
             "requires EXECUTE",
         ),
+        # #4530 review: doctor's own statement_timeout setup failing, even
+        # with 42501, says nothing about the pg_control_system() grant.
+        (
+            "primary",
+            "setup-42501",
+            "the identity query did not run because doctor's own probe setup "
+            "failed with SQLSTATE 42501",
+            "pg_control_system",
+        ),
+        (
+            "evidence",
+            "setup-08006",
+            "evidence database is unreachable",
+            "requires EXECUTE",
+        ),
     ],
 )
 def test_postgres_doctor_probes_hold_database_connectivity_and_privilege(
@@ -4827,11 +4867,13 @@ def test_postgres_doctor_probes_hold_database_connectivity_and_privilege(
 
     def _fail_cluster_probe(dsn, sql, params=(), **kwargs):
         if dsn == failed_dsn and "pg_control_system" in sql:
-            if failure.startswith("query"):
-                _kind, _, sqlstate = failure.partition("-")
-                error = doctor._PostgresProbeQueryError(
-                    "injected evidence probe failure"
-                )
+            if failure.startswith(("query", "setup")):
+                kind, _, sqlstate = failure.partition("-")
+                error_type = {
+                    "query": doctor._PostgresProbeQueryError,
+                    "setup": doctor._PostgresProbeSetupError,
+                }[kind]
+                error = error_type("injected evidence probe failure")
                 error.sqlstate = sqlstate or None
                 raise error
             error_type = {
@@ -5402,17 +5444,82 @@ def test_doctor_reports_an_unparseable_semantic_manifest_instead_of_crashing(
 # --- #4530: bounded PostgreSQL probes -------------------------------------
 
 
-class _RecordingTransaction:
-    def __init__(self, calls):
-        self.calls = calls
+class _ServerClosedError(Exception):
+    """Stand-in for asyncpg's ``InterfaceError`` on a closed connection."""
+
+
+class _ProbeTransaction:
+    """asyncpg's ``Transaction`` surface, recording what the worker drives.
+
+    ``__aexit__`` after an error behaves as asyncpg's does once the server
+    has closed the session: it raises a new error, which replaces the one in
+    flight and its reason with it (#4530 review).
+    """
+
+    def __init__(self, connection):
+        self.connection = connection
+
+    async def start(self):
+        self.connection.step("begin")
+
+    async def commit(self):
+        self.connection.step("commit")
 
     async def __aenter__(self):
-        self.calls.append(("begin",))
+        await self.start()
         return self
 
-    async def __aexit__(self, *_exc):
-        self.calls.append(("end",))
+    async def __aexit__(self, exc_type, _exc, _tb):
+        if exc_type is None:
+            await self.commit()
+            return False
+        if self.connection.server_closed:
+            raise _ServerClosedError(
+                "cannot call Transaction.__aexit__(): the underlying "
+                "connection is closed"
+            )
+        self.connection.calls.append(("rollback",))
         return False
+
+
+class _ProbeConnection:
+    """asyncpg's connection surface as the probe worker uses it.
+
+    ``failures`` maps a step (``begin``, ``timeout``, ``identity``,
+    ``query``, ``commit``) to the error that step raises.
+    """
+
+    def __init__(self, *, failures=None, server_closed=False):
+        self.calls = []
+        self.failures = failures or {}
+        self.server_closed = server_closed
+
+    def step(self, name, *detail):
+        self.calls.append((name, *detail))
+        if name in self.failures:
+            raise self.failures[name]
+
+    def transaction(self):
+        return _ProbeTransaction(self)
+
+    async def execute(self, sql):
+        self.step("timeout", sql)
+        return "SET"
+
+    async def fetchval(self, sql, *params):
+        self.step("identity")
+        return "cluster-a"
+
+    async def fetch(self, sql, *params):
+        self.step("query")
+        return [(1,)]
+
+    async def close(self):
+        self.calls.append(("close",))
+
+    async def connect(self, _dsn):
+        self.calls.append(("connect",))
+        return self
 
 
 def test_asyncpg_worker_sets_a_local_statement_timeout_before_any_query():
@@ -5420,62 +5527,314 @@ def test_asyncpg_worker_sets_a_local_statement_timeout_before_any_query():
 
     from kestrel_sovereign.doctor import _postgres_fetch_rows_in_process
 
-    calls = []
-
-    class _Connection:
-        def transaction(self):
-            return _RecordingTransaction(calls)
-
-        async def fetchval(self, sql, *params):
-            if "set_config" in sql:
-                calls.append(("timeout", sql, params))
-                return params[0]
-            calls.append(("identity",))
-            return "cluster-a"
-
-        async def fetch(self, sql, *params):
-            calls.append(("query",))
-            return [(1,)]
-
-        async def close(self):
-            calls.append(("close",))
-
-    async def connect(_dsn):
-        return _Connection()
+    connection = _ProbeConnection()
 
     rows = _postgres_fetch_rows_in_process(
         "postgresql://runtime/database",
         "SELECT 1",
         (),
-        connect=connect,
+        connect=connection.connect,
         expected_cluster_identity="cluster-a",
         statement_timeout_ms=2500,
     )
 
     assert rows == [[1]]
-    assert [call[0] for call in calls] == [
-        "begin",
-        "timeout",
-        "identity",
-        "query",
-        "end",
-        "close",
+    # SET LOCAL, not set_config(): it needs no EXECUTE grant (#4530 review)
+    # and, being transaction-local, nothing outlives the probe.
+    assert connection.calls == [
+        ("connect",),
+        ("begin",),
+        ("timeout", "SET LOCAL statement_timeout = 2500"),
+        ("identity",),
+        ("query",),
+        ("commit",),
+        ("close",),
     ]
-    _kind, sql, params = calls[1]
-    # SET LOCAL semantics: is_local=true, so nothing outlives the transaction.
-    assert "set_config('statement_timeout', $1, true)" in sql
-    assert params == ("2500",)
 
 
-@pytest.mark.parametrize("value", [0, -1, True, "5000", 1.5])
+@pytest.mark.parametrize(
+    "value",
+    [0, -1, True, False, "5000", 1.5, 5000.0, None, 3_600_001, 10**30],
+)
 def test_asyncpg_worker_refuses_a_malformed_statement_timeout(value):
+    """The value is formatted into SQL, so only a bounded plain int passes."""
+
     from kestrel_sovereign._doctor_postgres_probe import (
         ProbeError,
-        _statement_timeout_ms,
+        set_statement_timeout_sql,
     )
 
-    with pytest.raises(ProbeError):
-        _statement_timeout_ms({"statement_timeout_ms": value})
+    with pytest.raises(ProbeError, match="statement_timeout_ms must be"):
+        set_statement_timeout_sql(value)
+
+
+@pytest.mark.parametrize("value", [1, 3_600_000])
+def test_asyncpg_worker_accepts_a_statement_timeout_within_bounds(value):
+    from kestrel_sovereign._doctor_postgres_probe import set_statement_timeout_sql
+
+    assert set_statement_timeout_sql(value) == (
+        f"SET LOCAL statement_timeout = {value}"
+    )
+
+
+def test_asyncpg_worker_refuses_a_malformed_timeout_before_connecting():
+    from kestrel_sovereign.doctor import (
+        _postgres_fetch_rows_in_process,
+        _PostgresProbeError,
+        _PostgresProbeStatementError,
+    )
+
+    connection = _ProbeConnection()
+
+    with pytest.raises(_PostgresProbeError, match="statement_timeout_ms") as raised:
+        _postgres_fetch_rows_in_process(
+            "postgresql://runtime/database",
+            "SELECT 1",
+            (),
+            connect=connection.connect,
+            statement_timeout_ms=True,
+        )
+
+    assert not isinstance(raised.value, _PostgresProbeStatementError)
+    assert connection.calls == []
+
+
+def test_the_largest_doctor_timeout_is_one_the_worker_accepts(tmp_path, monkeypatch):
+    """Doctor's setting is bounded by what the worker will format into SQL."""
+
+    import subprocess
+
+    from kestrel_sovereign import doctor
+    from kestrel_sovereign._doctor_postgres_probe import set_statement_timeout_sql
+
+    sent = []
+
+    class _Process:
+        returncode = 0
+
+        def communicate(self, payload, timeout):
+            sent.append(json.loads(payload)["statement_timeout_ms"])
+            return json.dumps({"ok": True, "rows": []}), ""
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_k: _Process())
+
+    doctor._fetch_postgres_rows_isolated(
+        "postgresql://runtime/database",
+        "SELECT 1",
+        postgres_env={
+            "KESTREL_DOCTOR_POSTGRES_TIMEOUT_SECONDS": str(
+                doctor._MAX_POSTGRES_TIMEOUT_SECONDS
+            )
+        },
+        postgres_cwd=str(tmp_path),
+    )
+
+    assert sent == [doctor._MAX_POSTGRES_TIMEOUT_SECONDS * 1000]
+    set_statement_timeout_sql(sent[0])
+    with pytest.raises(doctor._DoctorPostgresConfigurationError):
+        doctor._doctor_postgres_timeout_seconds(
+            {
+                "KESTREL_DOCTOR_POSTGRES_TIMEOUT_SECONDS": str(
+                    doctor._MAX_POSTGRES_TIMEOUT_SECONDS + 1
+                )
+            }
+        )
+
+
+@pytest.mark.parametrize("step", ["begin", "timeout"])
+def test_a_failed_timeout_setup_is_not_reported_as_the_query_failing(step):
+    """#4530 review: a 42501 while bounding the probe is not a missing grant.
+
+    The query never ran, so the failure must not reach the classification
+    that blames EXECUTE on pg_control_system(), or that says the runtime
+    cannot use the database.
+    """
+
+    from kestrel_sovereign.doctor import (
+        _postgres_fetch_rows_in_process,
+        _postgres_probe_failure_kind,
+        _PostgresProbeSetupError,
+    )
+
+    connection = _ProbeConnection(
+        failures={step: _SqlStateError("permission denied", "42501")}
+    )
+
+    with pytest.raises(_PostgresProbeSetupError) as raised:
+        _postgres_fetch_rows_in_process(
+            "postgresql://runtime/database",
+            "SELECT 1",
+            (),
+            connect=connection.connect,
+            expected_cluster_identity="cluster-a",
+            statement_timeout_ms=2500,
+        )
+
+    assert str(raised.value) == (
+        "doctor could not set its statement_timeout: permission denied"
+    )
+    assert raised.value.sqlstate == "42501"
+    assert _postgres_probe_failure_kind(raised.value) == "diagnostic_setup"
+    steps = [call[0] for call in connection.calls]
+    assert "identity" not in steps and "query" not in steps
+    assert steps[-1] == "close"
+
+
+@pytest.mark.parametrize("step", ["identity", "query"])
+def test_a_failure_after_the_timeout_is_set_is_the_querys(step):
+    """Once the setup is done, a failure is the probe's own again."""
+
+    from kestrel_sovereign.doctor import (
+        _postgres_fetch_rows_in_process,
+        _postgres_probe_failure_kind,
+        _PostgresProbeQueryError,
+    )
+
+    connection = _ProbeConnection(
+        failures={step: _SqlStateError("permission denied", "42501")}
+    )
+
+    with pytest.raises(_PostgresProbeQueryError) as raised:
+        _postgres_fetch_rows_in_process(
+            "postgresql://runtime/database",
+            "SELECT 1",
+            (),
+            connect=connection.connect,
+            expected_cluster_identity="cluster-a",
+            statement_timeout_ms=2500,
+        )
+
+    assert str(raised.value) == "permission denied"
+    assert raised.value.sqlstate == "42501"
+    assert _postgres_probe_failure_kind(raised.value) == "runtime_database"
+
+
+@pytest.mark.parametrize(
+    ("sqlstate", "kind"),
+    [
+        ("42501", "diagnostic_setup"),
+        (None, "diagnostic_setup"),
+        ("08006", "connection"),
+        ("57P01", "connection"),
+    ],
+)
+def test_setup_failures_are_classified_by_sqlstate(sqlstate, kind):
+    from kestrel_sovereign.doctor import (
+        _postgres_probe_failure_kind,
+        _PostgresProbeSetupError,
+    )
+
+    error = _PostgresProbeSetupError("failed", sqlstate=sqlstate)
+
+    assert _postgres_probe_failure_kind(error) == kind
+
+
+def test_a_failed_timeout_setup_leaves_governance_unverified_not_unusable():
+    """The governance read never ran: readiness fails, with no access claim."""
+
+    from kestrel_sovereign.doctor import (
+        DoctorReport,
+        _edge_probe_left_governance_unexamined,
+        _postgres_unreadable,
+        _PostgresProbeSetupError,
+        _report_unexamined,
+    )
+
+    unreadable = _postgres_unreadable(
+        _PostgresProbeSetupError(
+            "doctor could not set its statement_timeout: permission denied",
+            sqlstate="42501",
+        ),
+        reason="cannot read PostgreSQL",
+    )
+    report = DoctorReport()
+
+    _report_unexamined("Test", unreadable.reason, unreadable, report)
+
+    assert not report.ready
+    assert not report.warn, report.warn
+    assert len(report.fail) == 1, report.fail
+    assert "doctor's own probe setup" in report.fail[0]
+    assert "cannot use this database" not in report.fail[0]
+    assert "pg_control_system" not in report.fail[0]
+    assert _edge_probe_left_governance_unexamined(unreadable)
+
+
+def test_a_session_the_server_closed_keeps_the_servers_reason():
+    """#4530 review: the transaction wrapper must not replace why it failed.
+
+    asyncpg's ``Transaction.__aexit__`` raises a new error on a connection
+    the server closed, and its text hid the original reason.
+    """
+
+    from kestrel_sovereign.doctor import (
+        _postgres_fetch_rows_in_process,
+        _postgres_probe_failure_kind,
+        _PostgresProbeQueryError,
+    )
+
+    reason = (
+        "connection was closed in the middle of operation: terminating "
+        "connection due to administrator command"
+    )
+    connection = _ProbeConnection(
+        failures={"query": _SqlStateError(reason, "08003")},
+        server_closed=True,
+    )
+
+    with pytest.raises(_PostgresProbeQueryError) as raised:
+        _postgres_fetch_rows_in_process(
+            "postgresql://runtime/database",
+            "SELECT pg_sleep(30)",
+            (),
+            connect=connection.connect,
+            statement_timeout_ms=2500,
+        )
+
+    assert str(raised.value) == reason
+    assert raised.value.sqlstate == "08003"
+    assert _postgres_probe_failure_kind(raised.value) == "connection"
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        ("query", "_PostgresProbeQueryError"),
+        ("setup", "_PostgresProbeSetupError"),
+        ("connection", "_PostgresProbeConnectionError"),
+        ("diagnostic", "_PostgresProbeError"),
+        ("unknown", "_PostgresProbeError"),
+        (["query"], "_PostgresProbeError"),
+        (None, "_PostgresProbeError"),
+    ],
+)
+def test_isolated_probe_decodes_each_reported_kind(
+    tmp_path, monkeypatch, kind, expected
+):
+    import subprocess
+
+    from kestrel_sovereign import doctor
+
+    response = {"ok": False, "kind": kind, "error": "failed", "sqlstate": "42501"}
+
+    class _Process:
+        returncode = 0
+
+        def communicate(self, _payload, timeout):
+            return json.dumps(response), ""
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_k: _Process())
+    expected_type = getattr(doctor, expected)
+
+    with pytest.raises(expected_type) as raised:
+        doctor._fetch_postgres_rows_isolated(
+            "postgresql://runtime/database",
+            "SELECT 1",
+            postgres_env={},
+            postgres_cwd=str(tmp_path),
+        )
+
+    assert type(raised.value) is expected_type
 
 
 def test_a_cancelled_statement_is_doctors_timeout_not_a_database_fault():
@@ -5705,3 +6064,101 @@ def test_a_probe_query_is_cancelled_on_the_server_at_its_deadline(
             await connection.close()
 
     assert asyncio.run(still_running()) == 0
+
+
+@pytest.mark.parametrize("backend", ["postgres"])
+def test_a_role_without_set_config_reads_its_cluster_identity(tmp_path, backend):
+    """#4530 review against real PostgreSQL: a hardened database.
+
+    An operator may revoke EXECUTE on ``set_config()`` from PUBLIC. The
+    runtime never calls it, so doctor's own statement_timeout must not need
+    it either; when it did, the cluster-identity check blamed a missing
+    EXECUTE grant on ``pg_control_system()`` that the role held.
+    """
+
+    import asyncio
+    import uuid
+    from urllib.parse import urlsplit, urlunsplit
+
+    import asyncpg
+
+    from kestrel_sovereign import doctor
+    from tests.utils.postgres_schema import database_url, postgres_test_url
+
+    url = postgres_test_url()
+    if not url:
+        pytest.skip("TEST_POSTGRES_URL is required for the PostgreSQL case")
+    suffix = uuid.uuid4().hex[:12]
+    database, role, password = (
+        f"kestrel_4530_{suffix}",
+        f"kestrel_4530_{suffix}",
+        uuid.uuid4().hex,
+    )
+    hardened_url = database_url(url, database)
+    parts = urlsplit(hardened_url)
+    role_url = urlunsplit(
+        parts._replace(
+            netloc=f"{role}:{password}@{parts.netloc.rpartition('@')[2]}"
+        )
+    )
+
+    async def provision() -> None:
+        admin = await asyncpg.connect(url)
+        try:
+            await admin.execute(f'CREATE DATABASE "{database}"')
+            await admin.execute(
+                f"CREATE ROLE \"{role}\" LOGIN PASSWORD '{password}'"
+            )
+        finally:
+            await admin.close()
+        owner = await asyncpg.connect(hardened_url)
+        try:
+            await owner.execute(
+                "REVOKE EXECUTE ON FUNCTION "
+                "pg_catalog.set_config(text, text, boolean) FROM PUBLIC"
+            )
+            await owner.execute(
+                "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() "
+                f'TO "{role}"'
+            )
+        finally:
+            await owner.close()
+
+    async def set_config_is_denied() -> bool:
+        connection = await asyncpg.connect(role_url)
+        try:
+            await connection.fetchval(
+                "SELECT pg_catalog.set_config('statement_timeout', '1000', true)"
+            )
+        except asyncpg.InsufficientPrivilegeError:
+            return True
+        finally:
+            await connection.close()
+        return False
+
+    async def release() -> None:
+        admin = await asyncpg.connect(url)
+        try:
+            await admin.execute(f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)')
+            await admin.execute(f'DROP ROLE IF EXISTS "{role}"')
+        finally:
+            await admin.close()
+
+    asyncio.run(provision())
+    try:
+        # The hardening is real, or this case proves nothing.
+        assert asyncio.run(set_config_is_denied())
+        report = doctor.DoctorReport()
+
+        identity = doctor._read_postgres_cluster_identity(
+            role_url,
+            label="primary",
+            env=dict(os.environ),
+            project_dir=tmp_path,
+            report=report,
+        )
+    finally:
+        asyncio.run(release())
+
+    assert report.fail == []
+    assert isinstance(identity, str) and identity.isdigit()
