@@ -285,15 +285,22 @@ def _ollama_tools(tools: List[Dict[str, Any]]) -> List[Any]:
 
 
 
-_KEEP_ALIVE_DURATION = re.compile(r"-?\d+(\.\d+)?(ns|us|µs|ms|s|m|h)?")
+# Go's time.ParseDuration grammar, which Ollama applies to a string
+# keep_alive: "0", or signed number-and-unit pairs such as "24h" or "1h30m".
+# A bare number in a string ("-1", "3600") is refused by the server.
+_KEEP_ALIVE_DURATION = re.compile(
+    r"[-+]?(0|((\d+(\.\d*)?|\.\d+)(ns|us|\u00b5s|\u03bcs|ms|s|m|h))+)"
+)
 
 
 def _validated_keep_alive(value):
     """Return ``value`` as Ollama accepts ``keep_alive``, or raise.
 
-    A number is seconds; a string is a Go duration such as ``"24h"`` or
-    ``"-1"``. Anything else fails the route at construction rather than being
-    sent and silently ignored.
+    A number is seconds, and a negative number keeps the model loaded
+    indefinitely. A string must be a Go duration such as ``"24h"`` or
+    ``"1h30m"``: Ollama refuses a bare number in a string, so ``"-1"`` is
+    refused here too. Anything else fails the route at construction, because
+    a request Ollama refuses would fail every embedding.
     """
     if value is None:
         return None
@@ -304,8 +311,8 @@ def _validated_keep_alive(value):
     if isinstance(value, str) and _KEEP_ALIVE_DURATION.fullmatch(value.strip()):
         return value.strip()
     raise ValueError(
-        f"Ollama embedding_keep_alive must be seconds or a duration such as '24h' or '-1', "
-        f"got {value!r}"
+        f"Ollama embedding_keep_alive must be a number of seconds (-1 keeps the model "
+        f"loaded) or a duration string such as '24h', got {value!r}"
     )
 
 
@@ -348,8 +355,8 @@ class OllamaAdapter(LLMAdapter):
 
         ``embedding_keep_alive`` is sent as Ollama's ``keep_alive`` on every
         embedding request: how long the server keeps the embedding model loaded
-        after the request (``"24h"``, seconds as a number, or ``-1`` for
-        indefinitely). Every turn embeds its query, and Ollama's default of five
+        after the request (a duration string such as ``"24h"``, seconds as a
+        number, or the number ``-1`` for indefinitely). Every turn embeds its query, and Ollama's default of five
         minutes lets a model shared with other workloads be evicted between
         turns, so the next turn waits for a reload (#4578). Unset leaves the
         server default.
