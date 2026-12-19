@@ -17,6 +17,7 @@ import asyncio
 import inspect
 import json
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -1669,6 +1670,134 @@ class TestGetLatestHeartbeat:
         assert len(feat._in_memory_history) == 1
 
         feat._running = False
+
+
+class TestGetLatestStaleness:
+    """A cached result is never served as current once it is stale (#4515),
+    and callers get a copy of it (#4526)."""
+
+    @pytest_asyncio.fixture
+    async def feat(self):
+        db = _make_db(table_exists_map={"health_log": True})
+        feat = HealthFeature(_make_agent(db=db))
+        with patch(
+            "asyncio.create_task",
+            side_effect=_close_suppressed_background,
+            return_value=_make_awaitable_task(),
+        ):
+            await feat.initialize()
+        await feat._run_health()
+        # Stand in for the last good tick.
+        feat._in_memory_history[-1].update(
+            {"status": "healthy", "overall_healthy": True}
+        )
+        yield feat
+        feat._running = False
+
+    @staticmethod
+    def _age(feat, intervals):
+        feat._latest_at -= intervals * feat._interval_seconds
+
+    @pytest.mark.asyncio
+    async def test_returns_a_copy_that_cannot_change_history(self, feat):
+        cached = feat._in_memory_history[-1]
+        snapshot = dict(cached)
+
+        latest = await feat.get_latest()
+        latest.setdefault("tracing", {"enabled": False})
+        latest["status"] = "unhealthy"
+
+        assert latest is not cached
+        assert cached == snapshot
+
+    @pytest.mark.asyncio
+    async def test_current_result_is_served_without_a_new_pass(self, feat):
+        cached = feat._in_memory_history[-1]
+        self._age(feat, 1.5)
+
+        with patch.object(
+            feat, "_run_health", AsyncMock(side_effect=AssertionError("re-ran"))
+        ):
+            latest = await feat.get_latest()
+
+        assert latest == cached
+
+    @pytest.mark.asyncio
+    async def test_stale_result_is_replaced_by_a_fresh_pass(self, feat):
+        stale = feat._in_memory_history[-1]
+        self._age(feat, 3)
+
+        latest = await feat.get_latest()
+
+        assert latest["id"] != stale["id"]
+        assert latest == feat._in_memory_history[-1]
+
+    @pytest.mark.asyncio
+    async def test_stale_result_is_never_served_as_healthy_when_rerun_raises(
+        self, feat
+    ):
+        stale = feat._in_memory_history[-1]
+        snapshot = dict(stale)
+        self._age(feat, 3)
+
+        with patch.object(
+            feat, "_run_health", AsyncMock(side_effect=RuntimeError("wedged"))
+        ):
+            latest = await feat.get_latest()
+
+        assert latest["id"] == stale["id"]
+        assert latest["status"] == "unhealthy"
+        assert latest["overall_healthy"] is False
+        assert latest["stale"] is True
+        assert "raised RuntimeError" in latest["stale_reason"]
+        assert "wedged" not in latest["stale_reason"]
+        assert stale == snapshot
+
+    @pytest.mark.asyncio
+    async def test_failing_loop_is_reported_within_two_intervals(self, feat):
+        """The issue's scenario: ticks start raising after a healthy one."""
+        feat._interval_seconds = 0.05
+        feat._latest_at = time.monotonic()
+        failing_run = AsyncMock(side_effect=RuntimeError("tick failed"))
+        feat._running = True
+        with patch.object(feat, "_run_health", failing_run):
+            loop_task = asyncio.get_running_loop().create_task(
+                feat._background_loop()
+            )
+            try:
+                await asyncio.sleep(0.25)
+                latest = await feat.get_latest()
+            finally:
+                feat._running = False
+                loop_task.cancel()
+                await asyncio.gather(loop_task, return_exceptions=True)
+
+        assert failing_run.await_count >= 2
+        assert latest["status"] == "unhealthy"
+        assert latest["stale"] is True
+
+    @pytest.mark.asyncio
+    async def test_concurrent_callers_share_one_refresh(self, feat):
+        self._age(feat, 3)
+        release = asyncio.Event()
+        real_run = feat._run_health
+
+        async def slow_run():
+            await release.wait()
+            return await real_run()
+
+        run = AsyncMock(side_effect=slow_run)
+        with patch.object(feat, "_run_health", run):
+            callers = [
+                asyncio.get_running_loop().create_task(feat.get_latest())
+                for _ in range(3)
+            ]
+            await asyncio.sleep(0.01)
+            release.set()
+            results = await asyncio.gather(*callers)
+
+        assert run.await_count == 1
+        assert len({result["id"] for result in results}) == 1
 
 
 # ============================================================================

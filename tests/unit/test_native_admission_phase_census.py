@@ -41,6 +41,7 @@ WORK | artifacts/preview.py | DockerArtifactRenderer._command_native | create_ow
 WORK | artifacts/preview.py | DockerArtifactRenderer._command_native | create_owned_task
 WORK | authenticated_channel.py | AuthenticatedChannel.run_while_live | OwnedOperation
 WORK | execution_sync_http.py | await_native_sync_http | await_owned_operation
+DELEGATE | features/health/checks.py | run_standard_checks.start | create_owned_task
 WORK | features/health/feature.py | HealthFeature._run_health | create_owned_task
 WORK | features/hosted_telegram_dispatch.py | start_dispatch | create_owned_task
 DELEGATE | features/isolated_runtime.py | _HostOwnedFacadeOperation.__init__ | create_owned_task

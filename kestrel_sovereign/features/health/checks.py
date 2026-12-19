@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Dict, FrozenSet, List, Optional, Tuple
 
 from kestrel_sdk.signals import ResourceLock
+from kestrel_sovereign._async_ownership import create_owned_task, gather_owned
 from kestrel_sovereign.execution_custody import is_execution_control_error
 from kestrel_sovereign.features.storage_access import (
     resolve_conversation_store,
@@ -2566,6 +2567,60 @@ async def check_model_discovery(agent) -> Dict[str, Any]:
     }
 
 
+# Every check in a pass runs under this backstop, so one wedged dependency
+# cannot hold the pass (#4516). It sits above the database checks' own
+# deadline so theirs, with its clearer message, always fires first; the LLM
+# and model-discovery checks each read the call ledger once under that
+# deadline too.
+HEALTH_CHECK_BACKSTOP_MARGIN_S = 1.0
+
+
+def _check_backstop_s() -> float:
+    return DATABASE_HEALTH_CHECK_TIMEOUT_S + HEALTH_CHECK_BACKSTOP_MARGIN_S
+
+
+async def _run_isolated_check(
+    name: str,
+    check: Awaitable[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Run one check so that its failure is its own result, not the pass's.
+
+    An ordinary exception used to escape ``run_standard_checks`` and fail the
+    whole pass, so HealthFeature kept serving its last good result (#4515).
+    Original execution control still propagates unchanged. The message names
+    the exception class only: exception text can carry driver detail, and
+    these results are persisted to ``health_log``.
+    """
+    started = time.monotonic()
+    backstop_s = _check_backstop_s()
+    deadline: asyncio.Timeout | None = None
+    try:
+        async with asyncio.timeout(backstop_s) as deadline:
+            return await check
+    except Exception as error:
+        if is_execution_control_error(error):
+            raise
+        label = name.replace("_", " ").capitalize()
+        if (
+            isinstance(error, TimeoutError)
+            and deadline is not None
+            and deadline.expired()
+        ):
+            message = (
+                f"{label} health check did not finish within "
+                f"{backstop_s:g} seconds"
+            )
+        else:
+            logger.warning("Health check %s raised", name, exc_info=True)
+            message = f"{label} health check raised {type(error).__name__}"
+        return {
+            "name": name,
+            "status": "fail",
+            "message": message,
+            "duration_ms": _elapsed(started),
+        }
+
+
 async def run_standard_checks(agent, db) -> List[Dict[str, Any]]:
     """The checks every health surface runs, in one place.
 
@@ -2575,47 +2630,78 @@ async def run_standard_checks(agent, db) -> List[Dict[str, Any]]:
     already drifted: a check added to one left the other reporting ``healthy``
     for a state the first calls a warning. Sharing the list is what stops the
     next one drifting.
+
+    The checks are independent, so after the resource-lock snapshot they run
+    concurrently: with a wedged database the pass takes one database deadline,
+    not one per database-bound check (#4516). Each check is isolated, so one
+    that raises or hangs becomes a ``fail`` result for that check alone
+    (#4515). Results keep this list's order.
     """
     # Snapshot resource ownership before touching the database, then bound each
     # database-touching check. A cancelled aiosqlite read may keep draining
     # internally, but it cannot prevent the in-memory diagnosis from returning.
-    resource_locks = await check_resource_locks(agent)
-    database = await _run_database_bound_check(
-        "database", check_database(db)
+    resource_locks = await _run_isolated_check(
+        "resource_locks", check_resource_locks(agent)
     )
 
-    return [
-        resource_locks,
-        database,
-        await check_llm_service(agent),
-        await check_memory_system(agent),
-        await check_disk_space(),
-        await _run_database_bound_check(
-            "database_size", check_database_size(db)
+    checks = [
+        ("database", _run_database_bound_check("database", check_database(db))),
+        ("llm_service", check_llm_service(agent)),
+        ("memory_system", check_memory_system(agent)),
+        ("disk_space", check_disk_space()),
+        (
+            "database_size",
+            _run_database_bound_check("database_size", check_database_size(db)),
         ),
-        await _run_database_bound_check(
-            "ownership_repair", check_ownership_repair(db)
+        (
+            "ownership_repair",
+            _run_database_bound_check(
+                "ownership_repair", check_ownership_repair(db)
+            ),
         ),
-        await check_context_budget(agent),
-        await _run_database_bound_check(
+        ("context_budget", check_context_budget(agent)),
+        (
             "scheduler_liveness",
-            check_scheduler_liveness(agent, db),
+            _run_database_bound_check(
+                "scheduler_liveness", check_scheduler_liveness(agent, db)
+            ),
         ),
-        await _run_database_bound_check(
+        (
             "scheduled_task_failures",
-            check_scheduled_task_failures(agent, db),
+            _run_database_bound_check(
+                "scheduled_task_failures",
+                check_scheduled_task_failures(agent, db),
+            ),
         ),
-        await check_backup_quota(agent),
-        await _run_database_bound_check(
+        ("backup_quota", check_backup_quota(agent)),
+        (
             "bootstrap_state",
-            check_bootstrap_state(agent),
+            _run_database_bound_check(
+                "bootstrap_state", check_bootstrap_state(agent)
+            ),
         ),
-        await check_signal_audit_log(agent),
-        await check_tool_dispatch_audit(agent),
-        await check_conversation_embeddings(agent),
-        await check_birth_record(agent),
-        await check_model_discovery(agent),
+        ("signal_audit_log", check_signal_audit_log(agent)),
+        ("tool_dispatch_audit", check_tool_dispatch_audit(agent)),
+        ("conversation_embeddings", check_conversation_embeddings(agent)),
+        ("birth_record", check_birth_record(agent)),
+        ("model_discovery", check_model_discovery(agent)),
     ]
+    # Tests and embedders may replace ``asyncio.create_task`` to suppress the
+    # long-lived health loop; these finite checks are created on the running
+    # loop directly so they stay real, as HealthFeature's persistence does.
+    loop = asyncio.get_running_loop()
+
+    def start(operation, *, name, admission):
+        return create_owned_task(
+            operation, name=name, admission=admission, loop=loop
+        )
+
+    results = await gather_owned(
+        (_run_isolated_check(name, check) for name, check in checks),
+        work_factory=start,
+        name_prefix="health-check",
+    )
+    return [resource_locks, *results]
 
 
 def _elapsed(start: float) -> float:
