@@ -1,7 +1,7 @@
 # Normal full Core closure. Resolve on the exact pinned Linux/ARM64 base's
 # measured interpreter, then bind the exact Core wheel and every artifact hash.
-kestrel-sovereign==0.68.0
-kestrel-sovereign-sdk==0.60.0
+kestrel-sovereign==0.69.0
+kestrel-sovereign-sdk==0.61.0
 playwright==1.63.0
 # GHSA-45c3-73f7-pv4m is fixed in dnspython 2.9.0.
 dnspython>=2.9.0

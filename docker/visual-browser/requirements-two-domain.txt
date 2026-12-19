@@ -1459,14 +1459,14 @@ kestrel-llms==0.2.0 \
     # via
     #   Core uv.lock (shared versions)
     #   kestrel-sovereign
-kestrel-sovereign==0.68.0 \
-    --hash=sha256:919a35fbdfa8426ee469f38f8d04c44921ea097f6aa47f02d02ed0c6b3b9081d
+kestrel-sovereign==0.69.0 \
+    --hash=sha256:9901843965488e9f85dd09cc06b1ade9f58e2bfaa8fc69e8f36ddb03bcbd5e7f
     # via
     #   Core uv.lock (shared versions)
     #   -r requirements-two-domain.in
-kestrel-sovereign-sdk==0.60.0 \
-    --hash=sha256:468850be083e9c1f5047899279ccd096e7b1123f9cce0989b26c4f2787d5dd75 \
-    --hash=sha256:f63a374a706ecd7a74c306fa65814584afec819b3ab2686c005c32061cc63809
+kestrel-sovereign-sdk==0.61.0 \
+    --hash=sha256:05070f951317c42f03eae40ba5bdf5a43fc32f76837fe92426b4888632fd2306 \
+    --hash=sha256:59b2327d4ab01a4af1bb12f07df985c81b96c23a7c4a28ef2b8f2e27e86b6006
     # via
     #   Core uv.lock (shared versions)
     #   -r requirements-two-domain.in
