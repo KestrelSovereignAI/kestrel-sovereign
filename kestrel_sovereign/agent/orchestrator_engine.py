@@ -67,6 +67,7 @@ from kestrel_sovereign.agent.direct_tool_arguments import (
 )
 from kestrel_sovereign.llm.adapter import (
     InlineToolOutcome,
+    RepairInstruction,
     ToolInputSuspensionResponse,
     LLMResponse,
     ThinkingDelta,
@@ -1437,7 +1438,7 @@ class OrchestratorEngineMixin:
             if OrchestratorEngineMixin._tool_call_emitted_as_text(content)
             else TURN_COMPLETION_REPAIR_PROMPT
         )
-        repaired.append({"role": "user", "content": repair_prompt})
+        repaired.append(RepairInstruction(role="user", content=repair_prompt))
         return repaired
 
     async def _repair_premature_turn_yield(
@@ -1454,6 +1455,8 @@ class OrchestratorEngineMixin:
         invocation_context=None,
         original_delivered: bool = False,
         request: Optional[str] = None,
+        images: Optional[list[bytes]] = None,
+        prepare_attempt=None,
     ) -> Union[str, LLMResponse]:
         """Give the model one more step when it narrates continuing but emits no tool call.
 
@@ -1506,6 +1509,8 @@ class OrchestratorEngineMixin:
                 if request_id else None
             ),
             invocation_context=invocation_context,
+            **({"images": images, "require_images": False} if images else {}),
+            **({"prepare_attempt": prepare_attempt} if prepare_attempt else {}),
         )
         if isinstance(repaired, ToolInputSuspensionResponse):
             return repaired
@@ -4374,6 +4379,7 @@ class OrchestratorEngineMixin:
         invocation_context=None,
         conversation_history: Optional[List[Dict[str, Any]]] = None,
         continuation_user_content: Optional[str] = None,
+        prepare_attempt=None,
     ) -> str:
         """Run the non-streaming loop behind a completed-effect Stop fence."""
 
@@ -4394,6 +4400,7 @@ class OrchestratorEngineMixin:
                 invocation_context=invocation_context,
                 conversation_history=conversation_history,
                 continuation_user_content=continuation_user_content,
+                prepare_attempt=prepare_attempt,
             )
         except asyncio.CancelledError as error:
             state = current_invocation_effect_checkpoint()
@@ -4428,6 +4435,7 @@ class OrchestratorEngineMixin:
         invocation_context=None,
         conversation_history: Optional[List[Dict[str, Any]]] = None,
         continuation_user_content: Optional[str] = None,
+        prepare_attempt=None,
     ) -> str:
         """
         Handle the orchestrator's response, executing any tool calls.
@@ -4474,11 +4482,12 @@ class OrchestratorEngineMixin:
                 # helper appends another exchange and calls the provider WITHOUT
                 # pruning. Size it here or a near-budget turn overflows on the
                 # repair call (codex review r5).
-                messages = OrchestratorEngineMixin._prune_repair_messages(
-                    self, messages, feature_tools, history_ids,
-                    bool(continuation_user_content or user_message),
-                    effective_model, invocation_context=invocation_context,
-                )
+                if prepare_attempt is None:
+                    messages = OrchestratorEngineMixin._prune_repair_messages(
+                        self, messages, feature_tools, history_ids,
+                        bool(continuation_user_content or user_message),
+                        effective_model, invocation_context=invocation_context,
+                    )
                 response = await self._repair_premature_turn_yield(
                     response=response,
                     request=continuation_user_content or user_message,
@@ -4488,6 +4497,7 @@ class OrchestratorEngineMixin:
                     effective_model=effective_model,
                     session_id=session_id,
                     invocation_context=invocation_context,
+                    **({"prepare_attempt": prepare_attempt} if prepare_attempt else {}),
                 )
                 if isinstance(response, ToolInputSuspensionResponse):
                     await self._append_executed_tool_breadcrumbs([], response.executed_tool_calls,
@@ -4548,13 +4558,14 @@ class OrchestratorEngineMixin:
             all_tools = self._build_all_tools()
             # Re-derive on every pass: a prior iteration's prune may have
             # shed replayed history, shifting all seed-time indexes (#2841).
-            protected_prefix, history_len = OrchestratorEngineMixin._prefix_bounds(
-                messages, history_ids, bool(continuation_user_content or user_message)
-            )
-            messages = self._prune_orchestrator_messages(
-                messages, all_tools, protected_prefix=protected_prefix,
-                history_len=history_len, model=effective_model,
-            )
+            if prepare_attempt is None:
+                protected_prefix, history_len = OrchestratorEngineMixin._prefix_bounds(
+                    messages, history_ids, bool(continuation_user_content or user_message)
+                )
+                messages = self._prune_orchestrator_messages(
+                    messages, all_tools, protected_prefix=protected_prefix,
+                    history_len=history_len, model=effective_model,
+                )
 
             logging.info(f"[ORCHESTRATOR] Calling LLM with {len(messages)} messages, {len(all_tools)} tools")
             # #2614: propagate the caller's explicit invocation_context (if
@@ -4569,6 +4580,7 @@ class OrchestratorEngineMixin:
                 model_override=effective_model,
                 session_id=session_id,
                 invocation_context=invocation_context,
+                **({"prepare_attempt": prepare_attempt} if prepare_attempt else {}),
             )
 
             if isinstance(response, ToolInputSuspensionResponse):
@@ -4593,6 +4605,7 @@ class OrchestratorEngineMixin:
                         effective_model=effective_model,
                         session_id=session_id,
                         invocation_context=invocation_context,
+                        **({"prepare_attempt": prepare_attempt} if prepare_attempt else {}),
                     )
                     if isinstance(response, ToolInputSuspensionResponse):
                         await self._append_executed_tool_breadcrumbs([], response.executed_tool_calls,
@@ -4758,6 +4771,10 @@ class OrchestratorEngineMixin:
         self, messages: list, tools: list, context_limit: int = None,
         protected_prefix: int = 2, history_len: int = 0,
         model: Optional[str] = None,
+        *,
+        measure_messages=None,
+        message_budget: Optional[int] = None,
+        prune_tool_results: bool = True,
     ) -> list:
         """Prune orchestrator messages to stay within context limits.
 
@@ -4789,20 +4806,9 @@ class OrchestratorEngineMixin:
         session's history can exceed the ceiling on its own with no oversized
         tool result to reclaim.
 
-        Uses char-based estimation: ~4 chars per token.
+        A resolved attempt supplies its own measurement and ceiling. Other
+        callers retain the historical character estimate.
         """
-        _init_constants()
-        if context_limit is None:
-            context_limit = OrchestratorEngineMixin._resolve_orchestrator_context_limit(
-                self.llm_service, model
-            )
-
-        chars_per_token = 3.5
-        max_chars = int(context_limit * chars_per_token * (1 - CONTEXT_RESERVE_FRACTION))
-
-        tool_chars = sum(len(json.dumps(t)) for t in tools) if tools else 0
-        max_message_chars = max_chars - tool_chars
-
         def _total_chars(msgs):
             total = 0
             for m in msgs:
@@ -4811,17 +4817,23 @@ class OrchestratorEngineMixin:
                     total += len(json.dumps(tc.get("function", {}).get("arguments", {})))
             return total
 
-        current = _total_chars(messages)
+        if measure_messages is None:
+            _init_constants()
+            if context_limit is None:
+                context_limit = OrchestratorEngineMixin._resolve_orchestrator_context_limit(
+                    self.llm_service, model,
+                )
+            tool_chars = sum(len(json.dumps(t)) for t in tools) if tools else 0
+            message_budget = (
+                int(context_limit * 3.5 * (1 - CONTEXT_RESERVE_FRACTION)) - tool_chars
+            )
+            measure_messages = _total_chars
 
-        if current <= max_message_chars:
+        current = measure_messages(messages)
+        if current <= message_budget:
             return messages
 
-        logging.warning(
-            f"[ORCHESTRATOR] Context pressure: ~{int(current / chars_per_token)}tok "
-            f"messages + ~{int(tool_chars / chars_per_token)}tok tools "
-            f"vs {context_limit}tok limit. Pruning old tool results."
-        )
-
+        logging.warning("[ORCHESTRATOR] Pruning context to fit the next request")
         protected = messages[:protected_prefix]  # system + history + user
         middle = messages[protected_prefix:]
 
@@ -4834,13 +4846,13 @@ class OrchestratorEngineMixin:
         # and would have freed the same bytes (codex review r4).
         # ``system`` (index 0) and the current user turn (the tail of
         # ``protected``) are structural and never dropped.
-        if history_len and _total_chars(protected + middle) > max_message_chars:
+        if history_len and measure_messages(protected + middle) > message_budget:
             head = protected[:1]
             history = list(protected[1:1 + history_len])
             tail = list(protected[1 + history_len:])
             shed = 0
             while history and (
-                _total_chars(head + history + tail + middle) > max_message_chars
+                measure_messages(head + history + tail + middle) > message_budget
             ):
                 history.pop(0)
                 shed += 1
@@ -4862,25 +4874,23 @@ class OrchestratorEngineMixin:
                 )
             protected = head + history + tail
 
+        if not prune_tool_results:
+            return protected + middle
+
         # Step 2 — only if shedding every replayed turn still left the payload
         # over: start reclaiming this turn's own tool output.
         for i, msg in enumerate(middle):
-            if _total_chars(protected + middle) <= max_message_chars:
+            if measure_messages(protected + middle) <= message_budget:
                 break
-            if msg.get("role") == "tool" and len(msg.get("content", "")) > 200:
+            content = msg.get("content")
+            if msg.get("role") == "tool" and isinstance(content, str) and len(content) > 200:
                 middle[i] = {
                     "role": "tool",
                     "tool_call_id": msg.get("tool_call_id", ""),
-                    "content": _pruned_tool_result_stub(msg["content"]),
+                    "content": _pruned_tool_result_stub(content),
                 }
 
-        result = protected + middle
-        new_total = _total_chars(result)
-        logging.info(
-            f"[ORCHESTRATOR] After pruning: ~{int(new_total / chars_per_token)}tok "
-            f"(removed ~{int((current - new_total) / chars_per_token)}tok)"
-        )
-        return result
+        return protected + middle
 
     # ------------------------------------------------------------------
     # Streaming orchestrator response handler
@@ -4904,6 +4914,7 @@ class OrchestratorEngineMixin:
         buffer_audit: bool = False,
         conversation_history: Optional[List[Dict[str, Any]]] = None,
         continuation_user_content: Optional[str] = None,
+        prepare_attempt=None,
     ):
         """
         Streaming version of _handle_orchestrator_response.
@@ -4973,11 +4984,12 @@ class OrchestratorEngineMixin:
             if (not tool_effect_input_waiting(self) and feature_tools
                     and OrchestratorEngineMixin._signals_unfinished_tool_work(response.content or "")):
                 # #2841: see the non-streaming site — prune before repairing.
-                messages = OrchestratorEngineMixin._prune_repair_messages(
-                    self, messages, feature_tools, history_ids,
-                    bool(continuation_user_content or user_message),
-                    effective_model, invocation_context=invocation_context,
-                )
+                if prepare_attempt is None:
+                    messages = OrchestratorEngineMixin._prune_repair_messages(
+                        self, messages, feature_tools, history_ids,
+                        bool(continuation_user_content or user_message),
+                        effective_model, invocation_context=invocation_context,
+                    )
                 response = await self._repair_premature_turn_yield(
                     response=response,
                     request=continuation_user_content or user_message,
@@ -4987,6 +4999,8 @@ class OrchestratorEngineMixin:
                     effective_model=effective_model,
                     session_id=session_id,
                     streaming=True,
+                    **({"images": images} if images else {}),
+                    **({"prepare_attempt": prepare_attempt} if prepare_attempt else {}),
                     request_id=request_id,
                     invocation_context=invocation_context,
                 )
@@ -5139,10 +5153,11 @@ class OrchestratorEngineMixin:
             protected_prefix, history_len = OrchestratorEngineMixin._prefix_bounds(
                 messages, history_ids, bool(continuation_user_content or user_message)
             )
-            messages = self._prune_orchestrator_messages(
-                messages, all_tools, protected_prefix=protected_prefix,
-                history_len=history_len, model=effective_model,
-            )
+            if prepare_attempt is None:
+                messages = self._prune_orchestrator_messages(
+                    messages, all_tools, protected_prefix=protected_prefix,
+                    history_len=history_len, model=effective_model,
+                )
 
             logging.info(f"[ORCHESTRATOR-STREAM] Checking for more tool calls with {len(messages)} messages, {len(all_tools)} tools")
             # Replaced the prior generate_with_messages → stream_with_messages
@@ -5202,6 +5217,7 @@ class OrchestratorEngineMixin:
                             session_id, watchdog=watchdog,
                         ),
                         invocation_context=invocation_context,
+                        **({"prepare_attempt": prepare_attempt} if prepare_attempt else {}),
                         # #1662: keep the pasted image visible to the model that
                         # synthesizes the post-tool answer. The fold targets the
                         # genuine prompt turn (tool_result turns are skipped), so
@@ -5322,6 +5338,8 @@ class OrchestratorEngineMixin:
                             effective_model=effective_model,
                             session_id=session_id,
                             streaming=True,
+                            **({"images": images} if images else {}),
+                            **({"prepare_attempt": prepare_attempt} if prepare_attempt else {}),
                             request_id=request_id,
                             invocation_context=invocation_context,
                             original_delivered=bool(streamed_text),
