@@ -23,7 +23,7 @@ class _RecordingClient:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("keep_alive", ["24h", "1h30m", "0", "-5m", -1, 3600, 0.5])
+@pytest.mark.parametrize("keep_alive", ["24h", "1h30m", "0", "-5m", "+24h", ".5h", "2562047h", "1\u00b5s", -1, 3600, 0.5])
 async def test_a_configured_keep_alive_rides_every_embedding_request(keep_alive):
     adapter = OllamaAdapter(
         embedding_model="qwen3-embedding:8b", embedding_dim=768, embedding_keep_alive=keep_alive
@@ -51,7 +51,10 @@ async def test_an_unset_keep_alive_leaves_the_server_default():
 # Measured against Ollama on 2026-12-19: "-1" and "3600" as strings are refused
 # ("missing unit in duration"); "1h30m", "24h", "0" and the numbers -1 and 3600
 # are accepted.
-@pytest.mark.parametrize("value", ["-1", "3600", "forever", "", "24 hours", "1d", True, [1], {"h": 24}])
+@pytest.mark.parametrize("value", [
+    "-1", "3600", "forever", "", "24 hours", "1d", True, [1], {"h": 24},
+    float("inf"), float("nan"), "\u0663h", "2562048h", 10**10,
+])
 def test_a_keep_alive_ollama_would_not_understand_fails_the_route(value):
     with pytest.raises(ValueError, match="embedding_keep_alive"):
         OllamaAdapter(embedding_keep_alive=value)

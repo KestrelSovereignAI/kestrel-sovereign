@@ -288,9 +288,15 @@ def _ollama_tools(tools: List[Dict[str, Any]]) -> List[Any]:
 # Go's time.ParseDuration grammar, which Ollama applies to a string
 # keep_alive: "0", or signed number-and-unit pairs such as "24h" or "1h30m".
 # A bare number in a string ("-1", "3600") is refused by the server.
-_KEEP_ALIVE_DURATION = re.compile(
-    r"[-+]?(0|((\d+(\.\d*)?|\.\d+)(ns|us|\u00b5s|\u03bcs|ms|s|m|h))+)"
-)
+_KEEP_ALIVE_UNIT_NS = {
+    "ns": 1, "us": 1_000, "\u00b5s": 1_000, "\u03bcs": 1_000, "ms": 1_000_000,
+    "s": 1_000_000_000, "m": 60_000_000_000, "h": 3_600_000_000_000,
+}
+_KEEP_ALIVE_PART = r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ns|us|\u00b5s|\u03bcs|ms|s|m|h)"
+_KEEP_ALIVE_DURATION = re.compile(rf"([-+]?)(0|(?:{_KEEP_ALIVE_PART})+)")
+_KEEP_ALIVE_PARTS = re.compile(_KEEP_ALIVE_PART)
+# Go's time.Duration is an int64 count of nanoseconds; Ollama refuses more.
+_MAX_KEEP_ALIVE_NS = 2**63 - 1
 
 
 def _validated_keep_alive(value):
@@ -299,17 +305,26 @@ def _validated_keep_alive(value):
     A number is seconds, and a negative number keeps the model loaded
     indefinitely. A string must be a Go duration such as ``"24h"`` or
     ``"1h30m"``: Ollama refuses a bare number in a string, so ``"-1"`` is
-    refused here too. Anything else fails the route at construction, because
-    a request Ollama refuses would fail every embedding.
+    refused here too, as are non-finite numbers and durations past Go's
+    limit. Anything else fails the route at construction, because a request
+    Ollama refuses would fail every embedding.
     """
     if value is None:
         return None
-    if isinstance(value, bool):
-        raise ValueError(f"Ollama embedding_keep_alive must be a duration, got {value!r}")
-    if isinstance(value, (int, float)):
-        return value
-    if isinstance(value, str) and _KEEP_ALIVE_DURATION.fullmatch(value.strip()):
-        return value.strip()
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        # abs(inf) and nan both fail this bound, so it also refuses non-finite values.
+        if abs(value) * 1_000_000_000 <= _MAX_KEEP_ALIVE_NS:
+            return value
+    elif isinstance(value, str):
+        text = value.strip()
+        match = _KEEP_ALIVE_DURATION.fullmatch(text)
+        if match:
+            total = sum(
+                float(number) * _KEEP_ALIVE_UNIT_NS[unit]
+                for number, unit in _KEEP_ALIVE_PARTS.findall(match.group(2))
+            )
+            if total <= _MAX_KEEP_ALIVE_NS:
+                return text
     raise ValueError(
         f"Ollama embedding_keep_alive must be a number of seconds (-1 keeps the model "
         f"loaded) or a duration string such as '24h', got {value!r}"
