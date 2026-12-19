@@ -956,7 +956,7 @@ class ToolRegistryMixin:
         hidden_tools = self._hidden_context_tools()
         for feature in self.features.values():
             try:
-                if not self._feature_visible_to_llm(feature):
+                if not self._feature_visible_to_llm(feature, building_cache=True):
                     continue
                 # Feature name and description
                 feature_sections.append(f"\n### {feature.name}")
@@ -995,7 +995,7 @@ class ToolRegistryMixin:
             and callable(getattr(feature, "execute_as_subagent", None))
         )
 
-    def _feature_visible_to_llm(self, feature: Any) -> bool:
+    def _feature_visible_to_llm(self, feature: Any, *, building_cache: bool = False) -> bool:
         """Whether a loaded feature is currently exposed to the orchestrator LLM.
 
         All of these gates are required:
@@ -1011,7 +1011,8 @@ class ToolRegistryMixin:
           disclosure can hide a feature for the current turn.
         * **unsponsored** — a feature subagent has a three-part effect
           registration. Sponsor policies only bound individual tools, never
-          a whole dispatcher. Keep eligible direct tools visible separately.
+          a whole dispatcher. Build the shared cache independently of this
+          turn. The prompt assembler applies the grant when reading it.
         * **supports subagent dispatch** — the feature has not opted out of
           model-facing execution and exposes both ``to_orchestrator_tool`` and
           ``execute_as_subagent``. HTTP-only services can remain enabled without
@@ -1023,7 +1024,7 @@ class ToolRegistryMixin:
         never drift between the tool list, the subagent map, and the prompt.
         """
         return (
-            current_dispatch() is None
+            (building_cache or current_dispatch() is None)
             and bool(getattr(feature, "enabled", True))
             and not self._feature_hidden_from_context(feature)
             and self._feature_supports_subagent_dispatch(feature)

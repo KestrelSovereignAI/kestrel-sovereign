@@ -2046,6 +2046,19 @@ class LLMService(DecisionServiceMixin, ModalityRecordingMixin, ModelDiscoveryMix
             return src
         return [p for p in src if p.get("name") not in self._disabled_routes]
 
+    def sponsored_model_override(self) -> str:
+        """Qualify a sponsor catalog ID with the first eligible host route.
+
+        A bare ID like deepseek/flash would select the direct vendor. Keep
+        the configured route name for both admission and context budgeting.
+        """
+        from ..services.sponsor_dispatch import DispatchDenied, current_dispatch
+
+        dispatch = current_dispatch()
+        if dispatch is None or not (routes := self._available_providers()):
+            raise DispatchDenied("No eligible sponsor route")
+        return f"{routes[0]['name']}/{dispatch.policy.model}"
+
     def _denied_providers(self) -> tuple[str, ...]:
         """``[llm] denied_providers``; see :mod:`.provider_policy`."""
         return parse_denied_providers(getattr(self, "config", None) or {})

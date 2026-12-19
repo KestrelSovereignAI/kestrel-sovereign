@@ -412,15 +412,18 @@ async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger,
         )
         == 0
     )
-    with sponsored_dispatch(authority, policy):
-        from kestrel_sovereign.features.memory.feature import MemoryFeature
-        from kestrel_sovereign.kestrel_agent import KestrelAgent
+    from kestrel_sovereign.features.memory.feature import MemoryFeature
+    from kestrel_sovereign.kestrel_agent import KestrelAgent
 
-        agent = KestrelAgent("did:test:budget", storage_path=str(tmp_path / "agent.db"))
-        memory = MemoryFeature(agent)
-        agent.features[memory.name] = memory
+    agent = KestrelAgent("did:test:budget", storage_path=str(tmp_path / "agent.db"))
+    memory = MemoryFeature(agent)
+    agent.features[memory.name] = memory
+    agent._cached_features_prompt = agent._build_features_prompt_section()
+    assert memory.tool_description in agent._assemble_post_build_system_prompt("test", None)
+    with sponsored_dispatch(authority, policy):
         assert not agent._visible_known_tool_names()
-        assert not agent._build_features_prompt_section()
+        assert memory.tool_description not in agent._assemble_post_build_system_prompt("test", None)
+        assert agent._build_features_prompt_section() == agent._cached_features_prompt
         agent._register_explored_feature_tools(memory)
         assert agent._visible_known_tool_names() == {"recall_recent"}
         assert "delete_conversation" in agent._known_tool_names()
@@ -437,6 +440,7 @@ async def test_dispatch_scope_pins_binding_revocation_and_child_lifetime(ledger,
             pytest.fail("nested grants are forbidden")
     assert current_dispatch() is None
     assert "delete_conversation" in agent._visible_known_tool_names()
+    assert memory.tool_description in agent._assemble_post_build_system_prompt("test", None)
     done.set()
     with pytest.raises(DispatchDenied):
         await task
@@ -517,6 +521,7 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
             assert original is owner
         with sponsored_dispatch(grant, policy):
             service = LLMService(agent_data_dir=tmp_path)
+            original_routes = service.providers
             try:
                 from kestrel_sovereign.kestrel_agent import KestrelAgent
 
@@ -532,8 +537,15 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
                     "is_local": False,
                     "is_cloud": True,
                 }
-                service.providers.insert(0, route)
-                override = await KestrelAgent.check_solvency(None)
+                service.providers = []
+                with pytest.raises(DispatchDenied, match="No eligible sponsor route"):
+                    service.sponsored_model_override()
+                service.providers = [route]
+                agent = KestrelAgent(
+                    "did:test:selector", storage_path=str(tmp_path / "route.db"), llm_service=service
+                )
+                override = await agent.check_solvency()
+                assert override == f"{route['name']}/{policy.model}"
                 routes, model = service.resolve_provider_routing(model_override=override)
                 assert routes == [route]
                 assert model == policy.model
@@ -541,6 +553,7 @@ async def test_real_openrouter_client_uses_sponsor_and_debits_each_wire_attempt(
                 with pytest.raises(DispatchDenied, match="Unapproved sponsor model"):
                     await service.get_response_with_model("unapproved:latest", "", "Oi")
             finally:
+                service.providers = original_routes
                 await service.close()
 
             # Real provider leaf closes the coroutine without touching the

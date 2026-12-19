@@ -8689,8 +8689,12 @@ Expected Duration: {expected_duration}
         ``context_result.total_tokens`` alone would underestimate
         the wire size (codex round-2 P2 on PR #1400).
         """
+        from .services.sponsor_dispatch import current_dispatch
+
         system_prompt = append_security_addendum(base_system_prompt)
-        if not self._cached_features_prompt:
+        # The shared cache advertises entire features. A sponsored turn
+        # instead gets only the individually funded direct tool schemas.
+        if current_dispatch() is not None or not self._cached_features_prompt:
             return system_prompt
 
         try:
