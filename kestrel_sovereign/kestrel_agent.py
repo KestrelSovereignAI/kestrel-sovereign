@@ -289,6 +289,7 @@ from kestrel_sovereign.agent.request_lifecycle import (
 from kestrel_sovereign.agent.sleep import SleepMixin
 from kestrel_sovereign.agent.streaming import (
     StreamingMixin,
+    TurnPrompt,
     _snapshot_post_response_hooks,
     resolve_turn_invocation_context,
 )
@@ -8660,6 +8661,7 @@ Expected Duration: {expected_duration}
     def _assemble_post_build_system_prompt(
         self, base_system_prompt: str, context_result, *,
         user_prompt: str = "",
+        measure_payload: Optional[Callable[[str], int]] = None,
     ) -> str:
         """Apply the post-build system_prompt assembly steps.
 
@@ -8688,6 +8690,10 @@ Expected Duration: {expected_duration}
         so the gate engages even on long user turns where
         ``context_result.total_tokens`` alone would underestimate
         the wire size (codex round-2 P2 on PR #1400).
+
+        An admitted attempt can supply its native payload measurement.
+        Measure the feature-bearing candidate after all prompt additions,
+        because those exact instructions determine Codex thread reuse.
         """
         from .services.sponsor_dispatch import current_dispatch
 
@@ -8696,6 +8702,18 @@ Expected Duration: {expected_duration}
         # instead gets only the individually funded direct tool schemas.
         if current_dispatch() is not None or not self._cached_features_prompt:
             return system_prompt
+
+        with_features = f"{system_prompt}{self._cached_features_prompt}"
+        if measure_payload is not None:
+            projected = measure_payload(with_features)
+            total_budget = context_result.budget_summary["total_budget"]
+            if projected > total_budget:
+                logging.warning(
+                    "Skipping LOADED FEATURES section: rendered payload is %d tokens, budget is %d",
+                    projected, total_budget,
+                )
+                return system_prompt
+            return with_features
 
         try:
             budget_model = getattr(context_result, "budget_model", None)
@@ -8764,7 +8782,7 @@ Expected Duration: {expected_duration}
                     addendum_delta, total_budget,
                 )
                 return system_prompt
-        return f"{system_prompt}{self._cached_features_prompt}"
+        return with_features
 
     def _codex_compact_threshold_pct(self) -> float:
         """Occupancy %% at which Kestrel compacts the codex thread itself
@@ -9131,6 +9149,7 @@ Expected Duration: {expected_duration}
         feature_tools = self._build_all_tools()
         effective_model = model_override or await self.check_solvency()
         force_local_only = not self.privacy_agent.privacy_config.allows_cloud_llm()
+        prepare_attempts = TurnPrompt.supports_dispatchers(getattr(self.llm_service, "generate_with_messages", None))
         context_result = await self.context_manager.build_context(
             query=user_input,
             constitution=constitution,
@@ -9144,7 +9163,9 @@ Expected Duration: {expected_duration}
             system_prompt_budget_bytes=system_prompt_budget_bytes,
             anchored_doctrine=anchored_doctrine,
             tools=feature_tools,
-            prepare_turn_model=not force_local_only,
+            prepare_attempts=prepare_attempts,
+            prepare_turn_model=not prepare_attempts and not force_local_only,
+            force_local_only=force_local_only,
             model_override=effective_model,
             # Span attribution only (#2940): memory retrieval's answerability
             # judge issues its own LLM call, and this is the only place the
@@ -9253,22 +9274,26 @@ Expected Duration: {expected_duration}
         except DecryptionError:
             logging.warning("DecryptionError storing user input - continuing in degraded mode")
 
-        # Build system prompt with features and security + honesty addenda
         force_local_only = not self.privacy_agent.privacy_config.allows_cloud_llm()
-        system_prompt = self._assemble_post_build_system_prompt(
-            context_result.system_prompt, context_result,
-            user_prompt=prompt,
-        )
-
+        extension_prefix = ""
         if self.extension:
             try:
                 prefix = self.extension.get_system_prompt_prefix()
                 if prefix:
-                    system_prompt = f"{prefix}\n{system_prompt}"
+                    extension_prefix = f"{prefix}\n"
             except (AttributeError, TypeError, ValueError) as e:
                 logging.warning(f"Failed to get extension system prompt prefix: {e}")
             except Exception as e:
+                if is_execution_control_error(e):
+                    raise
                 logging.warning(f"Failed to get extension system prompt prefix: {e}", exc_info=True)
+
+        attempt_prompt = TurnPrompt.for_context(self, context_result, extension_prefix, session_id)
+        system_prompt = extension_prefix + (
+            context_result.system_prompt if attempt_prompt else self._assemble_post_build_system_prompt(
+                context_result.system_prompt, context_result, user_prompt=prompt,
+            )
+        )
 
         # ``feature_tools`` was snapshotted before context planning so the
         # plan and provider call cannot observe different registry states.
@@ -9304,9 +9329,11 @@ Expected Duration: {expected_duration}
         messages.extend(context_result.messages)  # Add conversation history
         messages.append({"role": "user", "content": prompt})
 
-        operator_turn = await inject_operator_turn(
-            self, messages, context_result, session_id, effective_model, force_local_only
-        )
+        operator_turn = None
+        if attempt_prompt is None:
+            operator_turn = await inject_operator_turn(
+                self, messages, context_result, session_id, effective_model, force_local_only
+            )
 
         logging.debug(f"[CONTEXT] Sending {len(messages)} messages to LLM (1 system + {len(context_result.messages)} history + 1 user)")
 
@@ -9363,13 +9390,16 @@ Expected Duration: {expected_duration}
                 model_override=effective_model,
                 tools=feature_tools if feature_tools else None,
                 session_id=session_id,
-                keep_trailing_system=operator_turn.keep_trailing_system,
+                keep_trailing_system=bool(operator_turn and operator_turn.keep_trailing_system),
                 invocation_context=resolved_context,
+                **({"prepare_attempt": attempt_prompt.prepare} if attempt_prompt else {}),
             )
         except BaseException as exc:
-            await operator_turn.settle_interrupted(exc)
+            if operator_turn is not None:
+                await operator_turn.settle_interrupted(exc)
             raise
-        await operator_turn.settle_delivered()
+        if operator_turn is not None:
+            await operator_turn.settle_delivered()
 
         # Log LLM response timing
         llm_duration = int((time.time() - llm_start) * 1000)
@@ -9445,6 +9475,8 @@ Expected Duration: {expected_duration}
             # sent. Without it the post-tool continuation answered from a blank
             # conversation while the first call had full context.
             conversation_history=context_result.messages,
+            **({"prepare_attempt": partial(attempt_prompt.prepare, governance_only=True)}
+               if attempt_prompt else {}),
         )
 
         # #2675: assemble the SAME tool/narration evidence the streaming path

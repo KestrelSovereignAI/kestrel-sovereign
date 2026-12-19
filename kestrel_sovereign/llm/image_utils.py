@@ -39,6 +39,40 @@ PROVIDER_MAX_DIMENSIONS = {
 DEFAULT_MAX_DIMENSIONS = (1120, 1120)
 
 
+# Reserve vision context independently of compressed image size or base64 length.
+# Apply the allowance to each native image block after adapter formatting.
+IMAGE_CONTEXT_RESERVE = 4096
+_IMAGE_PART_TYPES = ("image", "image_url", "input_image", "localImage")
+
+
+def project_image_budget(messages: list[dict]) -> tuple[list[dict], int]:
+    """Replace native image data with bounded text in the measurement copy."""
+    projected = []
+    image_count = 0
+    for message in messages:
+        measured = dict(message)
+        for field in ("content", "parts"):
+            parts = message.get(field)
+            if not isinstance(parts, list):
+                continue
+            blocks = []
+            for block in parts:
+                if isinstance(block, dict) and (
+                    block.get("type") in _IMAGE_PART_TYPES or "inline_data" in block
+                ):
+                    blocks.append({"text": "[image attachment]"})
+                    image_count += 1
+                else:
+                    blocks.append(block)
+            measured[field] = blocks
+        images = message.get("images")
+        if isinstance(images, list):
+            measured["images"] = ["[image attachment]"] * len(images)
+            image_count += len(images)
+        projected.append(measured)
+    return projected, image_count * IMAGE_CONTEXT_RESERVE
+
+
 @dataclass
 class ProcessedImage:
     """Represents a processed image ready for API submission."""

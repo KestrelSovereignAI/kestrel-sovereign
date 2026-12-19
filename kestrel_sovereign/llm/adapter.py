@@ -38,6 +38,14 @@ if TYPE_CHECKING:
     from .embedding_discovery import EmbeddingModelInfo
 
 
+class OperatorInstruction(dict):
+    """An operator notice serialized like a user row, outside the human input boundary."""
+
+
+class RepairInstruction(dict):
+    """A framework correction serialized like a user row, outside the human input boundary."""
+
+
 def response_usage_available(response: Any) -> bool:
     """Whether a response carries provider-reported token evidence.
 

@@ -11,6 +11,7 @@ tests pin:
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -35,6 +36,54 @@ def _chat(model_id: str, provider: str = "openai") -> ModelInfo:
         display_name=model_id,
         category=ModelCategory.CHAT,
     )
+
+
+@pytest.mark.asyncio
+async def test_claude_plan_auto_attempt_refreshes_a_changed_default(monkeypatch):
+    """An old model can remain available after the subscription default changes."""
+    from kestrel_sovereign.llm.claude_cli_adapter import ClaudeCliAdapter
+    from tests.utils.process_local_llm_service import process_local_service
+
+    initial_model, next_model = "claude-sonnet-4-6", "claude-opus-4-6"
+    default_model = initial_model
+
+    @asynccontextmanager
+    async def cli_session(*args, **kwargs):
+        yield object(), {"models": [
+            {"value": "default", "resolvedModel": default_model},
+            {"value": initial_model},
+            {"value": next_model},
+        ]}
+
+    adapter = ClaudeCliAdapter()
+    monkeypatch.setattr(adapter, "_client", cli_session)
+    route = {"name": "anthropic:plan", "vendor": "anthropic", "model": "auto",
+             "adapter": adapter, "client": None}
+    service = process_local_service([route])
+    first_attempt = await service._resolve_prompt_attempt(route, "auto", False)
+    assert first_attempt.model == initial_model
+
+    default_model = next_model
+    next_attempt = await service._resolve_prompt_attempt(route, "auto", False)
+    assert next_attempt.model == next_model
+
+
+@pytest.mark.asyncio
+async def test_claude_plan_catalog_does_not_treat_an_unresolved_latest_alias_as_a_pin(monkeypatch):
+    from kestrel_sovereign.llm.claude_cli_adapter import ClaudeCliAdapter
+
+    model, alias = "claude-sonnet-4-6", "claude-sonnet-4-6-latest"
+
+    @asynccontextmanager
+    async def cli_session(*args, **kwargs):
+        yield object(), {"models": [{"value": model}, {"value": alias}]}
+
+    adapter = ClaudeCliAdapter()
+    monkeypatch.setattr(adapter, "_client", cli_session)
+    models = await adapter.list_models()
+
+    assert {item.id for item in models} == {model}
+    assert adapter.resolve_catalog_model(alias) is None
 
 
 class _Svc(ModelDiscoveryMixin):

@@ -29,6 +29,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from kestrel_sovereign.conversation_speakers import project_conversation_message
 
+from .system_prompt_assembler import PromptPreamble
+
 logger = logging.getLogger(__name__)
 
 # Per-message overhead used by the salvage token estimate and the lumpy
@@ -199,6 +201,7 @@ class ContextAssembly:
     """
 
     system_prompt: str = ""
+    prompt_preamble: Optional[PromptPreamble] = None
     dynamic_blocks: List[str] = field(default_factory=list)
     formatted_history: List[Dict[str, str]] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
@@ -263,6 +266,7 @@ class ContextBuildPlan:
     state_of_mind: Any = None
     degraded_mode: bool = False
     degraded_reason: Optional[str] = None
+    retryable_route_budget: bool = False
     memory_access_ids: Tuple[int, ...] = ()
     salvage_requirement: Optional["PrunedSpan"] = None
     pruned_span: Optional["PrunedSpan"] = None
