@@ -47,7 +47,11 @@ CHECK_FUNCTIONS = {
 }
 
 # Comfortably above one database deadline, well below one per check.
-DATABASE_TIMEOUT_S = 0.1
+# Large enough that a CI worker stalled for a second or two (#4355) still
+# finishes the concurrent run under the bound below, and small enough that
+# running the six checks one after another (3 s) still fails it.
+DATABASE_TIMEOUT_S = 0.5
+BACKSTOP_MARGIN_S = 0.1
 
 
 def _passing(name):
@@ -108,7 +112,7 @@ async def test_wedged_database_costs_one_deadline_not_one_per_check():
     for name in DATABASE_BOUND:
         assert by_name[name]["status"] == "fail"
         assert "timed out" in by_name[name]["message"]
-    # Serially the six database-bound checks took six deadlines (0.6 s here,
+    # Serially the six database-bound checks took six deadlines (3 s here,
     # 30 s with the real 5 s deadline). Concurrently they take one.
     assert elapsed < 3 * DATABASE_TIMEOUT_S
 
@@ -158,7 +162,7 @@ async def test_a_critical_check_that_raises_makes_the_pass_unhealthy():
 async def test_a_check_with_no_deadline_of_its_own_is_cut_off_by_the_backstop():
     release = asyncio.Event()
     try:
-        with patch.object(health_checks, "HEALTH_CHECK_BACKSTOP_MARGIN_S", 0.1):
+        with patch.object(health_checks, "HEALTH_CHECK_BACKSTOP_MARGIN_S", BACKSTOP_MARGIN_S):
             checks, elapsed = await _run({"memory_system": _hanging(release)})
     finally:
         release.set()
@@ -166,7 +170,8 @@ async def test_a_check_with_no_deadline_of_its_own_is_cut_off_by_the_backstop():
     memory = next(check for check in checks if check["name"] == "memory_system")
     assert memory["status"] == "fail"
     assert memory["message"] == (
-        "Memory system health check did not finish within 0.2 seconds"
+        "Memory system health check did not finish within "
+        f"{DATABASE_TIMEOUT_S + BACKSTOP_MARGIN_S:g} seconds"
     )
     assert elapsed < 1.0
 
