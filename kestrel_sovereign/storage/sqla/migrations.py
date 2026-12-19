@@ -33,7 +33,8 @@ import logging
 import os
 import struct
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from ..async_assertion_store import (
@@ -1525,6 +1526,173 @@ async def _migrate_sqlite(db: "AsyncDatabase") -> None:
         "saved_items Phase-2 SQLite migration complete: added embedding_vec "
         "BLOB, copied existing embeddings."
     )
+
+
+# =============================================================================
+# saved_items identity (kestrel-sovereign #4532)
+# =============================================================================
+
+
+class SavedItemsIdentityMigrationAborted(RuntimeError):
+    """The identity migration found rows it will not decide about on its own."""
+
+
+async def migrate_saved_items_identity_unique(db: "AsyncDatabase") -> int:
+    """Make a saved item's identity unique, quarantining duplicates first (#4532).
+
+    ``save_item`` used to check for an existing item and then INSERT, with no
+    constraint behind the check, so concurrent saves of the same item each
+    added a row. This moves the extra rows of every identity
+    (``saved_item_identity``) that has more than one into
+    ``saved_items_duplicates`` (``saved_item_quarantine``), keeping the
+    oldest, and then creates the unique index that ``save_item``'s
+    ``ON CONFLICT DO NOTHING`` relies on. Nothing is hard-deleted
+    (ruling rv-4532b).
+
+    Which row stays live: the earliest ``created_at`` (undatable values
+    last), then the smallest ``id``. Rows are not merged. A moved row keeps
+    every column as stored, its vector included, and names the kept row.
+
+    It aborts, changing nothing and creating no index, when the rows of one
+    identity do not hold the same content: their ``content_hash`` then does
+    not describe their content (only an imported row could carry such a
+    hash), and which to keep is not this migration's call. Rows with a NULL
+    ``content_hash`` are never moved and cannot collide on the index.
+
+    One transaction under ``migration_lock``: the copy, a check that the
+    copied count equals the count about to be removed, the removal, the
+    record of the count in ``saved_items_duplicate_moves`` (zero included)
+    and the index commit together or not at all. Idempotent: returns at once
+    once the index exists. Returns the number of rows moved.
+    """
+    from ..conversation_created_at import parse_stored_timestamp
+    from ..saved_item_identity import (
+        IDENTITY_COLUMNS,
+        SAVED_ITEMS_IDENTITY_INDEX,
+        SUPERSEDED_IDENTITY_INDEXES,
+        create_identity_index_sql,
+        identity_where,
+    )
+    from ..saved_item_quarantine import (
+        MOVES_TABLE,
+        QUARANTINE_TABLE,
+        copy_into_quarantine,
+        ensure_quarantine_tables,
+        now_text,
+    )
+
+    backend_type = getattr(db, "backend_type", None)
+    if backend_type not in ("sqlite", "postgres"):
+        return 0
+    if not await db.table_exists("saved_items"):
+        return 0
+    if await db._index_exists(SAVED_ITEMS_IDENTITY_INDEX, "saved_items"):
+        return 0
+
+    moved = 0
+    identities = 0
+    columns = ", ".join(IDENTITY_COLUMNS)
+    async with db.migration_lock("saved_items_identity_unique"):
+        # Re-check under the lock: a concurrent initializer may have finished.
+        if await db._index_exists(SAVED_ITEMS_IDENTITY_INDEX, "saved_items"):
+            return 0
+        if backend_type == "postgres":
+            # Another process (an agent already running against this database)
+            # could otherwise update a duplicate between its copy and its
+            # removal, and the quarantine would hold the older version. Reads
+            # continue; writes wait until this transaction ends, as they would
+            # for the CREATE UNIQUE INDEX below. SQLite's BEGIN IMMEDIATE under
+            # migration_lock already excludes other writers.
+            await db.execute("LOCK TABLE saved_items IN SHARE ROW EXCLUSIVE MODE", ())
+        copied_columns = await ensure_quarantine_tables(db)
+        # GROUP BY puts NULLs in one group and keeps NULL apart from '',
+        # which is exactly the index's notion of "the same identity".
+        groups = await db.fetchall(
+            f"SELECT {columns} FROM saved_items "
+            "WHERE content_hash IS NOT NULL "
+            f"GROUP BY {columns} HAVING COUNT(*) > 1",
+            (),
+        )
+        plan: list[tuple[Any, list[Any]]] = []
+        mismatched: list[Any] = []
+        for group in groups or []:
+            where, params = identity_where(dict(zip(IDENTITY_COLUMNS, group)))
+            rows = await db.fetchall(
+                f"SELECT id, created_at, content FROM saved_items WHERE {where}",
+                params,
+            )
+
+            def _age(row):
+                stamp = parse_stored_timestamp(row[1])
+                return (
+                    stamp is None,
+                    stamp or datetime.max.replace(tzinfo=timezone.utc),
+                    str(row[0]),
+                )
+
+            ordered = sorted(rows, key=_age)
+            kept = ordered[0]
+            if any(row[2] != kept[2] for row in ordered[1:]):
+                mismatched.append(kept[0])
+                continue
+            plan.append((kept[0], [row[0] for row in ordered[1:]]))
+
+        if mismatched:
+            raise SavedItemsIdentityMigrationAborted(
+                f"{len(mismatched)} saved item identit"
+                f"{'y has' if len(mismatched) == 1 else 'ies have'} rows with the "
+                "same content hash but different content; nothing was moved "
+                "and the unique index was not created. Kept-row candidates: "
+                + ", ".join(str(item) for item in mismatched[:10])
+            )
+
+        moved_at = now_text()
+        to_remove = [row_id for _, row_ids in plan for row_id in row_ids]
+        for kept_id, row_ids in plan:
+            for row_id in row_ids:
+                moved += await copy_into_quarantine(
+                    db, copied_columns, row_id,
+                    kept_id=kept_id,
+                    moved_by="migrate_saved_items_identity_unique",
+                    moved_at=moved_at,
+                )
+        if moved != len(to_remove):
+            raise SavedItemsIdentityMigrationAborted(
+                f"copied {moved} of {len(to_remove)} duplicate saved item(s) "
+                "into quarantine; nothing was removed"
+            )
+        removed = 0
+        for row_id in to_remove:
+            removed += await db.execute(
+                "DELETE FROM saved_items WHERE id = ?", (row_id,),
+            )
+        if removed != moved:
+            raise SavedItemsIdentityMigrationAborted(
+                f"removed {removed} saved item(s) after copying {moved}; "
+                "rolled back"
+            )
+        identities = len(plan)
+        await db.execute(
+            f"INSERT INTO {MOVES_TABLE} (move, moved_count, identities, recorded_at) "
+            "VALUES (?, ?, ?, ?)",
+            (f"migrate_saved_items_identity_unique@{moved_at}", moved, identities, moved_at),
+        )
+        for superseded in SUPERSEDED_IDENTITY_INDEXES:
+            await db.execute(f"DROP INDEX IF EXISTS {superseded}", ())
+        await db.execute(create_identity_index_sql(backend_type), ())
+
+    if moved:
+        logger.warning(
+            "saved_items: moved %d duplicate row(s) of %d item(s) to %s before "
+            "making each saved item's identity unique (#4532). The oldest row "
+            "of each item stays live; the moved rows are kept, not deleted.",
+            moved, identities, QUARANTINE_TABLE,
+        )
+    else:
+        logger.info(
+            "saved_items: identity is now unique; no duplicates found (#4532)."
+        )
+    return moved
 
 
 # =============================================================================

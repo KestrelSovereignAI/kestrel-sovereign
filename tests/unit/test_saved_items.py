@@ -15,8 +15,15 @@ class TestSavedItemsStore:
     def mock_db(self):
         """Create a mock database."""
         db = AsyncMock()
-        db.execute = AsyncMock()
+        # One row inserted (``ON CONFLICT DO NOTHING`` reports 0 on a
+        # duplicate, #4532).
+        db.execute = AsyncMock(return_value=1)
         db.commit = AsyncMock()
+        # save_item writes inside ``async with db.transaction()``.
+        transaction = MagicMock()
+        transaction.__aenter__ = AsyncMock(return_value=None)
+        transaction.__aexit__ = AsyncMock(return_value=False)
+        db.transaction = MagicMock(return_value=transaction)
         db.fetchone = AsyncMock(return_value=None)
         db.fetchall = AsyncMock(return_value=[])
         return db
@@ -46,7 +53,9 @@ class TestSavedItemsStore:
         assert item.agent_id == "test-agent"
         assert item.content_hash is not None
         mock_db.execute.assert_called_once()
-        mock_db.commit.assert_called_once()
+        # The INSERT runs in a transaction; commit() was a no-op (#4532).
+        mock_db.transaction.assert_called_once_with()
+        mock_db.transaction.return_value.__aexit__.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_save_item_with_tags(self, mock_db):
@@ -489,8 +498,15 @@ class TestStashSaveIntegration:
 
         # Mock db for SavedItemsStore
         db = AsyncMock()
-        db.execute = AsyncMock()
+        # One row inserted (``ON CONFLICT DO NOTHING`` reports 0 on a
+        # duplicate, #4532).
+        db.execute = AsyncMock(return_value=1)
         db.commit = AsyncMock()
+        # save_item writes inside ``async with db.transaction()``.
+        transaction = MagicMock()
+        transaction.__aenter__ = AsyncMock(return_value=None)
+        transaction.__aexit__ = AsyncMock(return_value=False)
+        db.transaction = MagicMock(return_value=transaction)
         db.fetchone = AsyncMock(return_value=None)
         storage.db = db
 
