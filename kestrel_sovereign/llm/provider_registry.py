@@ -627,6 +627,7 @@ class ProviderRegistry:
                 discovery_timeout_seconds=discovery_route_deadline_seconds(
                     self.config
                 ),
+                embedding_keep_alive=route_cfg.get("embedding_keep_alive"),
             )
 
         # --- Google Gemini (maintained google-genai SDK) ---

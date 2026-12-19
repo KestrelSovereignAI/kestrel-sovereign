@@ -13,6 +13,7 @@ from contextlib import aclosing
 import asyncio
 import json
 import logging
+import re
 from contextlib import asynccontextmanager
 from kestrel_sovereign._async_ownership import await_owned_task
 from kestrel_sovereign.execution_custody import (
@@ -283,6 +284,31 @@ def _ollama_tools(tools: List[Dict[str, Any]]) -> List[Any]:
     return projected
 
 
+
+_KEEP_ALIVE_DURATION = re.compile(r"-?\d+(\.\d+)?(ns|us|µs|ms|s|m|h)?")
+
+
+def _validated_keep_alive(value):
+    """Return ``value`` as Ollama accepts ``keep_alive``, or raise.
+
+    A number is seconds; a string is a Go duration such as ``"24h"`` or
+    ``"-1"``. Anything else fails the route at construction rather than being
+    sent and silently ignored.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"Ollama embedding_keep_alive must be a duration, got {value!r}")
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str) and _KEEP_ALIVE_DURATION.fullmatch(value.strip()):
+        return value.strip()
+    raise ValueError(
+        f"Ollama embedding_keep_alive must be seconds or a duration such as '24h' or '-1', "
+        f"got {value!r}"
+    )
+
+
 class OllamaAdapter(LLMAdapter):
     """
     Adapter for interacting with a local Ollama instance.
@@ -306,6 +332,7 @@ class OllamaAdapter(LLMAdapter):
         embedding_dim: Optional[int] = None,
         max_output_tokens: Optional[int] = None,
         discovery_timeout_seconds: Optional[float] = None,
+        embedding_keep_alive: Optional[Union[int, float, str]] = None,
     ):
         """Ollama is a local runtime; embeddings default to nomic-embed-text.
 
@@ -318,6 +345,14 @@ class OllamaAdapter(LLMAdapter):
         ``max_output_tokens`` is the route's output cap (#3552). Ollama itself
         applies none, so without one a small model stuck in a repetition loop
         generates until its context is exhausted while the turn waits on it.
+
+        ``embedding_keep_alive`` is sent as Ollama's ``keep_alive`` on every
+        embedding request: how long the server keeps the embedding model loaded
+        after the request (``"24h"``, seconds as a number, or ``-1`` for
+        indefinitely). Every turn embeds its query, and Ollama's default of five
+        minutes lets a model shared with other workloads be evicted between
+        turns, so the next turn waits for a reload (#4578). Unset leaves the
+        server default.
 
         ``discovery_timeout_seconds`` bounds each listing operation (the chat,
         embedding and decision catalogs), defaulting to the per-route discovery
@@ -352,6 +387,7 @@ class OllamaAdapter(LLMAdapter):
         self._embedding_configured = (
             embedding_model is not None or embedding_dim is not None
         )
+        self._embedding_keep_alive = _validated_keep_alive(embedding_keep_alive)
         self._discovery_clients = {}
         self._discovery_borrowers = {}
         self._discovery_closed = False
@@ -685,7 +721,10 @@ class OllamaAdapter(LLMAdapter):
             dim = self._embedding_dim
         else:
             dim = None
-        return {"dimensions": int(dim)} if dim else {}
+        embed_kwargs: Dict[str, Any] = {"dimensions": int(dim)} if dim else {}
+        if self._embedding_keep_alive is not None:
+            embed_kwargs["keep_alive"] = self._embedding_keep_alive
+        return embed_kwargs
 
     @staticmethod
     def _report_embedding_usage(
