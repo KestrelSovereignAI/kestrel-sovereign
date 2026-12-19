@@ -61,6 +61,8 @@ _RESERVED_AUTHORIZATION_PARAMS = frozenset({
     "uri",
     "url",
 })
+_OIDC_DISCOVERY_URLS = ("issuer", "authorization_endpoint", "token_endpoint", "jwks_uri")
+_OIDC_DISCOVERY_FIELDS = frozenset((*_OIDC_DISCOVERY_URLS, "id_token_signing_alg_values_supported", "_loaded_at"))
 
 def _oauth_required() -> bool:
     """Whether OAuth is required (same env flag as server.py/host.py)."""
@@ -158,11 +160,19 @@ class _OIDCBrowserClient(StarletteOAuth2App):
         # concurrent discovery responses cannot merge into each other.
         async with self._discovery_lock:
             try:
+                loading = "_loaded_at" not in self.server_metadata
                 metadata = await super().load_server_metadata()
-                for field in ("issuer", "authorization_endpoint", "token_endpoint", "jwks_uri"):
+                for field in _OIDC_DISCOVERY_URLS:
                     _require_https_url(
                         metadata.get(field), f"OIDC discovery {field}", allow_query=field != "issuer"
                     )
+                if loading:
+                    reserved = {"client_id", "client_secret", "update_token", "jwks", *self.client_kwargs}
+                    if reserved.intersection(metadata):
+                        raise ValueError("OIDC discovery cannot override local client settings or cached signing keys")
+                    # Authlib forwards discovery metadata into HTTP client construction.
+                    for field in metadata.keys() - _OIDC_DISCOVERY_FIELDS:
+                        del metadata[field]
             except TypeError as exc:
                 # Authlib stamps the decoded discovery document as a mapping.
                 self.server_metadata.clear()
@@ -171,6 +181,17 @@ class _OIDCBrowserClient(StarletteOAuth2App):
                 self.server_metadata.clear()
                 raise
             return metadata
+
+    async def parse_id_token(self, token, nonce, claims_options=None, claims_cls=None, leeway=120):
+        metadata = await self.load_server_metadata()
+        claims_options = {
+            **(claims_options or {}),
+            "iss": {"essential": True, "values": [metadata["issuer"]]},
+            "aud": {"essential": True, "values": [self.client_id]},
+        }
+        return await super().parse_id_token(
+            token, nonce, claims_options=claims_options, claims_cls=claims_cls, leeway=leeway
+        )
 
     async def fetch_jwk_set(self, force=False):
         jwks = await super().fetch_jwk_set(force)
@@ -249,6 +270,8 @@ def register_oauth(app: FastAPI) -> None:
         scopes = os.getenv(f"{prefix}SCOPES", "openid email profile").split()
         if "openid" not in scopes:
             raise ValueError(f"{prefix}SCOPES must include openid")
+        if legacy_google and not subjects and "email" not in scopes:
+            raise ValueError(f"{prefix}SCOPES must include email for legacy Google email-based sign-in")
         client = oauth.register(
             name=provider,
             client_cls=_OIDCBrowserClient,

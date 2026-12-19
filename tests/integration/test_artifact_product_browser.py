@@ -9,42 +9,35 @@ from pathlib import Path
 import shutil
 import socket
 
-from cryptography.fernet import Fernet
 import pytest
 
 from kestrel_sovereign.testing.native_shutdown_budget import shutdown_fixture_agent
 
 
 @pytest.mark.asyncio
-async def test_production_console_artifact_upload_edit_recovery_discovery_and_conflict(tmp_path, monkeypatch):
+async def test_production_console_artifact_upload_edit_recovery_discovery_and_conflict(
+    tmp_path, monkeypatch, prepare_disposable_host
+):
     project_root = Path(__file__).resolve().parents[2]
     if not shutil.which('node') or not (project_root / 'node_modules/playwright/package.json').exists():
         pytest.skip('Browser evidence requires the project Node/Playwright runtime')
-    # The test conftest owns all runtime paths. Drop deployment and provider
-    # configuration before initializing this disposable host; preserve HOME.
-    for name in tuple(os.environ):
-        if name.startswith(('KESTREL_', 'OTEL_')) or name.endswith(('_API_KEY', '_TOKEN', '_SECRET')):
-            monkeypatch.delenv(name, raising=False)
-    from kestrel_sovereign.cli_demo import _build_smoke_env
+    monkeypatch.setenv('OIDC_PROVIDERS', 'fixture')
+    monkeypatch.setenv('OIDC_FIXTURE_METADATA_URL', 'https://issuer.example.test/.well-known/openid-configuration')
+    monkeypatch.setenv('OIDC_FIXTURE_CLIENT_ID', 'fixture-client')
+    monkeypatch.setenv('OIDC_FIXTURE_CLIENT_SECRET', 'fixture-secret')
+    monkeypatch.setenv('OIDC_FIXTURE_SUBJECT_EMAILS', '{"operator-id":"operator@example.test"}')
+    prepare_disposable_host()
+    assert not any(name.startswith('OIDC_') for name in os.environ)
     from kestrel_sovereign import server
     from kestrel_sovereign.kestrel_agent import KestrelAgent
     from kestrel_sovereign.llm.service import LLMService
     from kestrel_sdk.payer_policy import PayerKind, PayerPolicy, PayerSpec
     import uvicorn
 
-    (tmp_path / 'home').mkdir()
-    (tmp_path / 'data').mkdir()
-    isolated = _build_smoke_env(os.environ, home=tmp_path / 'home', data_dir=tmp_path / 'data', data_key=Fernet.generate_key().decode())
-    for name, value in isolated.items():
-        monkeypatch.setenv(name, value)
     key = 'artifact-browser-disposable-test-key'
     monkeypatch.setenv('KESTREL_API_KEY', key)
     if os.environ.get('ARTIFACT_TEST_RENDERER_IMAGE'):
         monkeypatch.setenv('KESTREL_ARTIFACT_RENDERER_IMAGE', os.environ['ARTIFACT_TEST_RENDERER_IMAGE'])
-    monkeypatch.setenv('KESTREL_DATA_KEY', Fernet.generate_key().decode())
-    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '1')
-    monkeypatch.setenv('KESTREL_SKIP_DOTENV', '1')
-    monkeypatch.setenv('KESTREL_TRACING_ENABLED', '0')
     llm = LLMService()
     host_policy = PayerPolicy.host_env_default()
     policy = PayerPolicy(**{field: PayerSpec(vendor=getattr(host_policy, field).vendor, kind=PayerKind.NONE)

@@ -4,10 +4,31 @@ Pytest configuration for integration tests.
 Provides fixtures and utilities specific to integration testing,
 including handling of bootstrap state for test agents.
 """
+import os
+
 import pytest
 
 from tests.integration.live_routes import LiveCallBudget, record_backstop
 from tests.utils.ci_budget import refuse_unbudgeted_timeouts
+
+
+@pytest.fixture
+def prepare_disposable_host(tmp_path, monkeypatch):
+    """Apply the CLI smoke's isolated environment before importing the server."""
+    from kestrel_sovereign.cli_demo import _build_smoke_env, _ephemeral_data_key
+
+    def prepare():
+        home, data = tmp_path / "home", tmp_path / "data"
+        home.mkdir()
+        data.mkdir()
+        isolated = _build_smoke_env(os.environ, home, data, _ephemeral_data_key())
+        for name in os.environ.keys() - isolated.keys():
+            monkeypatch.delenv(name)
+        for name, value in isolated.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+
+    return prepare
 
 
 def pytest_collection_modifyitems(config, items):

@@ -15,11 +15,10 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from cryptography.fernet import Fernet
 
 
 @pytest.mark.asyncio
-async def test_real_local_visual_product(tmp_path, monkeypatch):
+async def test_real_local_visual_product(tmp_path, monkeypatch, prepare_disposable_host):
     model = os.environ.get("KESTREL_VISUAL_TEST_LOCAL_MODEL")
     destination = os.environ.get("KESTREL_VISUAL_TEST_EVIDENCE")
     docker_socket = os.environ.get("KESTREL_VISUAL_TEST_DOCKER_SOCKET", "/var/run/docker.sock")
@@ -33,20 +32,9 @@ async def test_real_local_visual_product(tmp_path, monkeypatch):
     def record():
         (output/"custody.json").write_text(json.dumps(custody,indent=2)+"\n")
     record()
-    for name in tuple(os.environ):
-        if name.startswith(("KESTREL_","OTEL_")) or name.endswith(("_API_KEY","_TOKEN","_SECRET")):
-            monkeypatch.delenv(name,raising=False)
-    from kestrel_sovereign.cli_demo import _build_smoke_env
-    (tmp_path/"home").mkdir();(tmp_path/"data").mkdir()
-    for name,value in _build_smoke_env(os.environ,home=tmp_path/"home",data_dir=tmp_path/"data",
-                                      data_key=Fernet.generate_key().decode()).items():
-        monkeypatch.setenv(name,value)
+    prepare_disposable_host()
     key="visual-product-"+secrets.token_hex(24)
     monkeypatch.setenv("KESTREL_API_KEY",key)
-    monkeypatch.setenv("KESTREL_DATA_KEY",Fernet.generate_key().decode())
-    monkeypatch.setenv("KESTREL_TRACING_ENABLED","0")
-    monkeypatch.setenv("PYTHON_DOTENV_DISABLED","1")
-    monkeypatch.setenv("KESTREL_SKIP_DOTENV","1")
     async with httpx.AsyncClient(trust_env=False,timeout=5) as local:
         tags=(await local.get("http://127.0.0.1:11434/api/tags")).json()["models"]
         installed=next(item for item in tags if item["name"]==model)

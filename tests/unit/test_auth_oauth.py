@@ -366,6 +366,32 @@ def test_broker_routes_social_sign_in_on_the_same_issuer(app, client, monkeypatc
 @pytest.mark.parametrize(
     ("provider", "claims", "status"),
     [
+        pytest.param(
+            "microsoft", {"oid": "operator-id", "aud": "different-client", "azp": "microsoft-test-client"},
+            400, id="wrong-audience",
+        ),
+        pytest.param(
+            "microsoft", {
+                "oid": "operator-id",
+                "aud": ["different-client", "another-client"],
+                "azp": "microsoft-test-client",
+            }, 400, id="no-matching-audience",
+        ),
+        pytest.param(
+            "microsoft", {
+                "oid": "operator-id",
+                "aud": ["different-client", "microsoft-test-client"],
+                "azp": "microsoft-test-client",
+            }, 302, id="matching-audience-in-list",
+        ),
+        pytest.param(
+            "microsoft", {"oid": "operator-id", "iss": "https://other.example.test"},
+            400, id="wrong-issuer",
+        ),
+        pytest.param(
+            "microsoft", {"oid": "operator-id", "nonce": "different-attempt"},
+            400, id="wrong-nonce",
+        ),
         ("microsoft", {"oid": "operator-id", "email": "other@example.com"}, 302),
         ("microsoft", {"oid": "unknown", "email": "allowed@gmail.com"}, 403),
         ("microsoft", {"oid": "denied-id"}, 403),
@@ -464,13 +490,23 @@ def test_discovery_transport_timeout_returns_502(app, client, monkeypatch):
         ("jwks_uri", 7),
         ("jwks_uri", "https://issuer.example.test:wrong/jwks"),
         ("jwks_uri", "https://issuer.example.test/jwks#"),
+        ("jwks", {"keys": []}),
+        ("client_id", "different-client"),
+        ("client_secret", "different-secret"),
+        ("update_token", True),
+        ("scope", "email"),
+        ("code_challenge_method", "plain"),
+        ("token_endpoint_auth_method", "none"),
         (None, ["discovery must be an object"]),
     ],
 )
 def test_invalid_discovery_cannot_start_an_oidc_attempt(app, client, monkeypatch, field, value):
     import httpx2
 
-    valid_document = _discovery_document("https://issuer.example.test")
+    valid_document = {
+        **_discovery_document("https://issuer.example.test"),
+        "scopes_supported": ["openid", "email"],
+    }
     if field is None:
         discovery = value
     else:
@@ -578,6 +614,18 @@ def test_configured_scopes_must_include_openid(app, monkeypatch, scopes):
     monkeypatch.setenv("OIDC_GOOGLE_SCOPES", scopes)
     with pytest.raises(ValueError, match="OIDC_GOOGLE_SCOPES must include openid"):
         register_oauth(app)
+
+
+def test_legacy_google_requires_email_scope_without_subject_mapping(app, monkeypatch):
+    from kestrel_sovereign.endpoints.auth_oauth import register_oauth
+
+    monkeypatch.setenv("OIDC_GOOGLE_SCOPES", "openid profile")
+    with pytest.raises(ValueError, match="OIDC_GOOGLE_SCOPES must include email"):
+        register_oauth(app)
+
+    monkeypatch.setenv("OIDC_GOOGLE_SUBJECT_EMAILS", '{"operator-id":"operator@example.test"}')
+    register_oauth(app)
+    assert app.state.sign_in_providers["google"]["client"].client_kwargs["scope"] == "openid profile"
 
 
 @pytest.mark.parametrize(
