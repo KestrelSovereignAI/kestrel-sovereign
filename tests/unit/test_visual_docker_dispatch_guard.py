@@ -36,7 +36,9 @@ def executable(tmp_path, *, delayed=False):
     path = tmp_path / "owned-stdin-fixture"
     program = f"#!{sys.executable} -B\nimport sys,time\nfrom pathlib import Path\n"
     program += f"data=sys.stdin.buffer.read(); p=Path({str(tmp_path / 'accepted')!r})\n"
-    program += "if data: p.write_bytes(data)\n"
+    # Publish by rename: tests poll for ``accepted`` while this child runs and
+    # read it as soon as it exists, so it must never be seen half written.
+    program += "if data: staged=p.with_name(p.name+'.partial'); staged.write_bytes(data); staged.replace(p)\n"
     if delayed:
         program += f"gate=Path({str(tmp_path / 'reply')!r})\nwhile not gate.exists(): time.sleep(.005)\n"
     program += "sys.stdout.buffer.write(b'{}')\n"
