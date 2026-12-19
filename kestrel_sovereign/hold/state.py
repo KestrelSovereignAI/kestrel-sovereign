@@ -856,6 +856,39 @@ async def _postgres_schema_initialization_guard(
         yield
 
 
+_SQLSTATE_INSUFFICIENT_PRIVILEGE = "42501"
+
+
+def _postgres_cluster_identity_error(
+    exc: BaseException, *, label: str
+) -> HoldStateError:
+    """Say why the cluster-identity read failed, by SQLSTATE (#4531).
+
+    Only ``insufficient_privilege`` means the role lacks EXECUTE on
+    ``pg_control_system()``. A lost connection, a timeout or any other SQL
+    error is named by its classes and SQLSTATE instead, never by the
+    driver's text.
+    """
+
+    from kestrel_sovereign.storage.async_database import database_error_summary
+
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if getattr(current, "sqlstate", None) == _SQLSTATE_INSUFFICIENT_PRIVILEGE:
+            return HoldStateError(
+                f"could not verify PostgreSQL Hold {label} cluster identity; "
+                "the runtime role requires EXECUTE on "
+                "pg_catalog.pg_control_system()"
+            )
+        current = current.__cause__ or current.__context__
+    return HoldStateError(
+        f"could not verify PostgreSQL Hold {label} cluster identity; the "
+        f"identity query failed ({database_error_summary(exc)})"
+    )
+
+
 async def _read_raw_postgres_cluster_identity(
     backend: Any,
     *,
@@ -868,11 +901,7 @@ async def _read_raw_postgres_cluster_identity(
             "SELECT system_identifier::text FROM pg_catalog.pg_control_system()"
         )
     except Exception as exc:
-        raise HoldStateError(
-            f"could not verify PostgreSQL Hold {label} cluster identity; "
-            "the runtime role requires EXECUTE on "
-            "pg_catalog.pg_control_system()"
-        ) from exc
+        raise _postgres_cluster_identity_error(exc, label=label) from exc
     if (
         len(cluster_rows) != 1
         or len(cluster_rows[0]) != 1
@@ -2802,11 +2831,7 @@ class HoldStore:
                 "FROM pg_catalog.pg_control_system()"
             )
         except Exception as exc:
-            raise HoldStateError(
-                f"could not verify PostgreSQL Hold {label} cluster identity; "
-                "the runtime role requires EXECUTE on "
-                "pg_catalog.pg_control_system()"
-            ) from exc
+            raise _postgres_cluster_identity_error(exc, label=label) from exc
         if (
             len(rows) != 1
             or len(rows[0]) != 1

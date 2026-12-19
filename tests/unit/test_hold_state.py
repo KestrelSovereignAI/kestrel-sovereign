@@ -6414,3 +6414,73 @@ def test_backend_without_custody_marker_still_refuses_unused_schema():
             snapshot=snapshot,
             evidence_rows=[],
         )
+
+
+class _SqlStateError(Exception):
+    def __init__(self, message: str, sqlstate: str) -> None:
+        super().__init__(message)
+        self.sqlstate = sqlstate
+
+
+class _FailingIdentityBackend:
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    async def fetch_all(self, _query, *_params):
+        raise self.error
+
+
+@pytest.mark.asyncio
+async def test_cluster_identity_reports_missing_execute_only_for_42501():
+    """#4531: insufficient_privilege is the one grant failure."""
+
+    from kestrel_sovereign.hold.state import (
+        HoldStateError,
+        _read_raw_postgres_cluster_identity,
+    )
+    from kestrel_sovereign.storage.db.interface import QueryError
+
+    try:
+        raise _SqlStateError("permission denied for function", "42501")
+    except _SqlStateError as inner:
+        wrapped = QueryError("Query failed")
+        wrapped.__cause__ = inner
+
+    with pytest.raises(HoldStateError) as raised:
+        await _read_raw_postgres_cluster_identity(
+            _FailingIdentityBackend(wrapped), label="evidence"
+        )
+
+    assert "requires EXECUTE on pg_catalog.pg_control_system()" in str(
+        raised.value
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "named"),
+    [
+        (_SqlStateError("terminating connection", "57P01"), "SQLSTATE 57P01"),
+        (_SqlStateError("canceling statement", "57014"), "SQLSTATE 57014"),
+        (ConnectionResetError("secret-host:5432 reset"), "ConnectionResetError"),
+    ],
+)
+async def test_cluster_identity_names_other_failures_without_driver_text(
+    error, named
+):
+    from kestrel_sovereign.hold.state import (
+        HoldStateError,
+        _read_raw_postgres_cluster_identity,
+    )
+
+    with pytest.raises(HoldStateError) as raised:
+        await _read_raw_postgres_cluster_identity(
+            _FailingIdentityBackend(error), label="primary"
+        )
+
+    message = str(raised.value)
+    assert "requires EXECUTE" not in message
+    assert "the identity query failed" in message
+    assert named in message
+    assert "secret-host" not in message
+    assert raised.value.__cause__ is error
