@@ -27,7 +27,7 @@ With `KESTREL_REQUIRE_OAUTH=true`, list each authorized operator's Kestrel email
 
 To add another provider, append its lowercase ID to the space-separated `OIDC_PROVIDERS` value. Set the corresponding `OIDC_<ID>_METADATA_URL`, `CLIENT_ID`, `CLIENT_SECRET`, and `SUBJECT_EMAILS` settings. The subject claim defaults to `sub` and the label defaults to the title-cased ID. You can override them with `OIDC_<ID>_SUBJECT_CLAIM` and `OIDC_<ID>_LABEL`. Configure a fixed HTTPS OpenID Connect issuer that supports authorization code with S256 PKCE.
 
-Kestrel requests `openid email profile` by default. Set `OIDC_<ID>_SCOPES` to a space-separated list if the provider needs a different set. Include `openid` and any scopes required to return the configured subject claim. Legacy Google sign-in uses verified emails and requires the `email` scope by default. When you configure `OIDC_GOOGLE_SUBJECT_EMAILS`, legacy Google sign-in requires a matching subject in that map.
+Kestrel requests `openid email profile` by default. Set `OIDC_<ID>_SCOPES` to a space-separated list if the provider needs a different set. Include `openid` and any scopes required to return the configured subject claim. Legacy Google sign-in uses verified emails and requires the `email` scope by default. When you configure `OIDC_GOOGLE_SUBJECT_EMAILS`, supply at least one subject. Legacy Google sign-in then requires a matching subject in that map.
 
 You can expose work or school and personal Microsoft sign-in together with two provider IDs, fixed issuers, and distinct button labels. Microsoft’s `common` and `organizations` discovery endpoints use a tenant-dependent issuer. For a single sign-in option covering multiple issuers, configure a broker that issues tokens from a fixed issuer.
 

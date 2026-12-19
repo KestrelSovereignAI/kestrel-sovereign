@@ -154,42 +154,57 @@ def _require_https_url(value: object, field: str, *, allow_query: bool = True) -
 class _OIDCBrowserClient(StarletteOAuth2App):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._discovery_lock = asyncio.Lock()
+        self._discovery_task: asyncio.Task | None = None
 
     async def load_server_metadata(self):
-        # Authlib caches before validating. Serialize fetch and validation so
-        # concurrent discovery responses cannot merge into each other.
-        async with self._discovery_lock:
-            try:
-                loading = "_loaded_at" not in self.server_metadata
-                metadata = await super().load_server_metadata()
-                for field in _OIDC_DISCOVERY_URLS:
-                    _require_https_url(
-                        metadata.get(field), f"OIDC discovery {field}", allow_query=field != "issuer"
+        if "_loaded_at" in self.server_metadata:
+            return self.server_metadata
+        task = self._discovery_task
+        if task is None or task.done():
+            task = self._discovery_task = asyncio.create_task(self._discover_server_metadata())
+            task.add_done_callback(self._finish_discovery)
+        # Everyone already waiting sees the same success or failure, even if
+        # another caller disconnects or a later request starts a fresh attempt.
+        return await asyncio.shield(task)
+
+    def _finish_discovery(self, task: asyncio.Task) -> None:
+        if self._discovery_task is task:
+            self._discovery_task = None
+        if not task.cancelled():
+            # Consume the error even if every waiter disconnected.
+            task.exception()
+
+    async def _discover_server_metadata(self):
+        # Authlib fills its cache before returning. Validate it without yielding
+        # so no caller can observe the cached document before validation.
+        try:
+            metadata = await super().load_server_metadata()
+            for field in _OIDC_DISCOVERY_URLS:
+                _require_https_url(
+                    metadata.get(field), f"OIDC discovery {field}", allow_query=field != "issuer"
+                )
+            if _OIDC_SIGNING_ALGORITHMS_FIELD in metadata:
+                algorithms = metadata[_OIDC_SIGNING_ALGORITHMS_FIELD]
+                if not isinstance(algorithms, list) or not algorithms or any(
+                    not isinstance(algorithm, str) or not algorithm.strip() for algorithm in algorithms
+                ):
+                    raise ValueError(
+                        f"OIDC discovery {_OIDC_SIGNING_ALGORITHMS_FIELD} must list signing algorithms"
                     )
-                if loading:
-                    if _OIDC_SIGNING_ALGORITHMS_FIELD in metadata:
-                        algorithms = metadata[_OIDC_SIGNING_ALGORITHMS_FIELD]
-                        if not isinstance(algorithms, list) or not algorithms or any(
-                            not isinstance(algorithm, str) or not algorithm.strip() for algorithm in algorithms
-                        ):
-                            raise ValueError(
-                                f"OIDC discovery {_OIDC_SIGNING_ALGORITHMS_FIELD} must list signing algorithms"
-                            )
-                    reserved = {"client_id", "client_secret", "update_token", "jwks", *self.client_kwargs}
-                    if reserved.intersection(metadata):
-                        raise ValueError("OIDC discovery cannot override local client settings or cached signing keys")
-                    # Authlib forwards discovery metadata into HTTP client construction.
-                    for field in metadata.keys() - _OIDC_DISCOVERY_FIELDS:
-                        del metadata[field]
-            except TypeError as exc:
-                # Authlib stamps the decoded discovery document as a mapping.
-                self.server_metadata.clear()
-                raise ValueError("OIDC discovery must return a JSON object") from exc
-            except ValueError:
-                self.server_metadata.clear()
-                raise
-            return metadata
+            reserved = {"client_id", "client_secret", "update_token", "jwks", *self.client_kwargs}
+            if reserved.intersection(metadata):
+                raise ValueError("OIDC discovery cannot override local client settings or cached signing keys")
+            # Authlib forwards discovery metadata into HTTP client construction.
+            for field in metadata.keys() - _OIDC_DISCOVERY_FIELDS:
+                del metadata[field]
+        except TypeError as exc:
+            # Authlib stamps the decoded discovery document as a mapping.
+            self.server_metadata.clear()
+            raise ValueError("OIDC discovery must return a JSON object") from exc
+        except ValueError:
+            self.server_metadata.clear()
+            raise
+        return metadata
 
     async def parse_id_token(self, token, nonce, claims_options=None, claims_cls=None, leeway=120):
         metadata = await self.load_server_metadata()
@@ -264,14 +279,15 @@ def register_oauth(app: FastAPI) -> None:
         if not client_id or not secret:
             raise ValueError(f"Incomplete OIDC configuration for {provider}")
 
-        subjects = json.loads(os.getenv(f"{prefix}SUBJECT_EMAILS", "{}"))
+        raw_subjects = os.getenv(f"{prefix}SUBJECT_EMAILS")
+        subjects = {} if raw_subjects is None else json.loads(raw_subjects)
         if not isinstance(subjects, dict) or any(
             not subject or not isinstance(email, str) or "@" not in email
             for subject, email in subjects.items()
         ):
             raise ValueError(f"{prefix}SUBJECT_EMAILS must map subject IDs to email addresses")
-        if not legacy_google and not subjects:
-            raise ValueError(f"{prefix}SUBJECT_EMAILS is required to authorize this provider")
+        if not subjects and (raw_subjects is not None or not legacy_google):
+            raise ValueError(f"{prefix}SUBJECT_EMAILS must contain at least one subject")
 
         token_auth_method = os.getenv(f"{prefix}TOKEN_AUTH_METHOD", "client_secret_basic")
         if token_auth_method not in {"client_secret_basic", "client_secret_post"}:

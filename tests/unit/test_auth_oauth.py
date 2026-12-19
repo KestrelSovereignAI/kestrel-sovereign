@@ -4,6 +4,7 @@ Unit tests for Google OAuth authentication endpoints and middleware.
 Tests the OAuth flow, email allowlist, and session-based auth.
 """
 
+import asyncio
 import json
 import os
 import time
@@ -486,6 +487,61 @@ def test_discovery_transport_timeout_returns_502(app, client, monkeypatch):
     assert client.get("/auth/login").status_code == 502
 
 
+@pytest.mark.asyncio
+async def test_concurrent_logins_share_failed_discovery_and_can_retry(app, monkeypatch):
+    import httpx
+    import httpx2
+
+    provider = app.state.sign_in_providers["google"]["client"]
+    load_metadata = provider.load_server_metadata
+    login_count = 4
+    waiters = 0
+    requests = 0
+    all_waiting = asyncio.Event()
+    discovery_started = asyncio.Event()
+    discovery_release = asyncio.Event()
+    issuer = "https://issuer.example.test"
+
+    async def track_discovery_waiter():
+        nonlocal waiters
+        waiters += 1
+        if waiters == login_count:
+            all_waiting.set()
+        return await load_metadata()
+
+    async def discovery_response(request):
+        nonlocal requests
+        requests += 1
+        if requests == 1:
+            discovery_started.set()
+            await discovery_release.wait()
+            return httpx2.Response(503)
+        return httpx2.Response(200, json=_discovery_document(issuer))
+
+    monkeypatch.setattr(provider, "load_server_metadata", track_discovery_waiter)
+    _set_provider_transport(monkeypatch, provider, discovery_response)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as browser:
+        async with asyncio.TaskGroup() as logins:
+            responses = [logins.create_task(browser.get("/auth/login")) for _ in range(login_count)]
+            async with asyncio.timeout(5):
+                await discovery_started.wait()
+                await all_waiting.wait()
+            responses[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await responses[0]
+            discovery_release.set()
+
+        for response in responses[1:]:
+            assert response.result().status_code == 502
+            assert "location" not in response.result().headers
+        assert requests == 1
+        retry = await browser.get("/auth/login")
+        assert retry.status_code == 302
+        assert retry.headers["location"].startswith(issuer + "/authorize?")
+        assert requests == 2
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -645,6 +701,14 @@ def test_legacy_google_requires_email_scope_without_subject_mapping(app, monkeyp
     monkeypatch.setenv("OIDC_GOOGLE_SUBJECT_EMAILS", '{"operator-id":"operator@example.test"}')
     register_oauth(app)
     assert app.state.sign_in_providers["google"]["client"].client_kwargs["scope"] == "openid profile"
+
+
+def test_legacy_google_rejects_an_explicitly_empty_subject_mapping(app, monkeypatch):
+    from kestrel_sovereign.endpoints.auth_oauth import register_oauth
+
+    monkeypatch.setenv("OIDC_GOOGLE_SUBJECT_EMAILS", "{}")
+    with pytest.raises(ValueError, match="OIDC_GOOGLE_SUBJECT_EMAILS must contain at least one subject"):
+        register_oauth(app)
 
 
 @pytest.mark.parametrize(
