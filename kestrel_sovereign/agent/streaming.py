@@ -7,8 +7,9 @@ import logging
 from kestrel_sovereign.tools.effect_invocation import journal_async_generator_invocation
 import time
 from contextlib import contextmanager
-from dataclasses import replace
-from typing import Dict, Any, Optional
+from dataclasses import dataclass, replace
+from functools import partial
+from typing import Callable, Dict, Any, Optional
 
 from kestrel_sdk.hooks.base import HookEvent, HookInput
 from kestrel_sovereign._async_ownership import (
@@ -26,7 +27,12 @@ from kestrel_sovereign.agent.parts import (
     drain_parts,
     part_collector,
 )
-from kestrel_sovereign.agent.operator_signals import inject_operator_turn
+from kestrel_sovereign.agent.operator_signals import (
+    OperatorTurnInjectionResult,
+    inject_operator_turn,
+    operator_notice_delivery,
+    persist_operator_notice,
+)
 from kestrel_sovereign.agent.invocation import (
     InvocationCancelledError,
     bind_async_generator_invocation,
@@ -34,9 +40,21 @@ from kestrel_sovereign.agent.invocation import (
     current_invocation_id,
     mark_current_invocation_effect_checkpointed,
 )
-from kestrel_sovereign.agent.context_manager import CONTEXT_HISTORY_LIMIT
+from kestrel_sovereign.agent.context_manager import CONTEXT_HISTORY_LIMIT, ContextResult
+from kestrel_sovereign.agent.context_builder import _count_tool_schema_tokens
+from kestrel_sovereign.agent.salvage import is_durable_salvage_enabled
+from kestrel_sovereign.agent.system_prompt_assembler import (
+    CLAUSE_PROMPT_ADAPTATION,
+    LEGACY_PROMPT_ADAPTATION,
+    PromptPreamble,
+)
+from kestrel_sovereign.agent.token_budget import RESPONSE_RESERVE
+from kestrel_sovereign.agent.token_counter import get_token_counter
+from kestrel_sovereign.llm.error_handling import LLMError
+from kestrel_sovereign.llm.codex_adapter import CodexAdapter
+from kestrel_sovereign.llm.streaming import PromptAttempt
 from kestrel_sovereign.agent.semantic_recall import persistence_dependency_metadata
-from kestrel_sovereign.llm.adapter import LLMResponse, ThinkingDelta, ToolInputSuspensionResponse
+from kestrel_sovereign.llm.adapter import LLMResponse, OperatorInstruction, ThinkingDelta, ToolInputSuspensionResponse
 from kestrel_sovereign.llm.generation_gate import judge_generation
 from kestrel_sovereign.llm.provider_policy import caller_call_override_scope
 from kestrel_sovereign.llm.invocation_context import (
@@ -44,6 +62,7 @@ from kestrel_sovereign.llm.invocation_context import (
     turn_invocation_scope,
 )
 from kestrel_sovereign.security.input_guardrails import (
+    append_security_addendum,
     wrap_user_input,
     check_prompt_injection,
 )
@@ -57,6 +76,235 @@ from kestrel_sovereign.telemetry import (
     capture_turn_ids,
     start_span,
 )
+
+
+@dataclass
+class PreparedTurnAttempt:
+    messages: list[dict[str, Any]]
+    system_prompt: str
+    notice: OperatorTurnInjectionResult
+    agent: Any
+    session_id: Optional[str]
+    eager_image_message_end: int
+    injected_clauses: list[str]
+    dropped_clauses: list[str]
+    accepted: bool = False
+
+    @property
+    def keep_trailing_system(self) -> bool:
+        return self.notice.keep_trailing_system
+
+    async def accept(self) -> None:
+        if self.accepted:
+            return
+        self.accepted = True
+        from kestrel_sovereign.agent.context_manager import record_serving_prompt_clauses
+
+        record_serving_prompt_clauses(self.injected_clauses, self.dropped_clauses)
+        if self.notice.injected_message is not None and self.notice.batch.fallback:
+            await persist_operator_notice(
+                self.agent, self.notice.batch, self.session_id, attempt_bound=True,
+            )
+        else:
+            await self.notice.settle_delivered()
+        self.notice.batch.commit_attempt_budget()
+
+    async def __aenter__(self) -> "PreparedTurnAttempt":
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback) -> None:
+        if exc is not None:
+            await self.notice.settle_interrupted(exc, phase="attempt")
+        elif not self.accepted:
+            await self.notice.batch.settle_failed("attempt_closed_without_output")
+
+
+@dataclass(frozen=True)
+class TurnPrompt:
+    """Render an admitted attempt from the turn's committed context."""
+
+    agent: Any
+    context: ContextResult
+    preamble: PromptPreamble
+    extension_prefix: str
+    session_id: Optional[str]
+    history_ids: frozenset[int]
+
+    @classmethod
+    def for_context(
+        cls, agent: Any, context: Any, extension_prefix: str, session_id: Optional[str],
+    ) -> Optional["TurnPrompt"]:
+        if not isinstance(context, ContextResult) or context.prompt_preamble is None:
+            return None
+        return cls(
+            agent, context, context.prompt_preamble, extension_prefix, session_id,
+            frozenset(id(message) for message in context.messages),
+        )
+
+    async def prepare(
+        self,
+        attempt: PromptAttempt,
+        provider: dict[str, Any],
+        messages: list[dict[str, Any]],
+        tools: Optional[list[dict[str, Any]]],
+        *,
+        governance_only: bool = False,
+        format_images: Optional[Callable[[list[dict[str, Any]], int], list[dict[str, Any]]]] = None,
+        project_images_only: bool = False,
+    ) -> PreparedTurnAttempt:
+        from kestrel_sovereign.agent.orchestrator_engine import OrchestratorEngineMixin
+
+        counter = get_token_counter(attempt.budget_model)
+        known_window = counter.resolved_context_limit()
+        limit = max(0, counter.get_context_limit() - RESPONSE_RESERVE)
+        state = self.context.state_of_mind
+        adaptation = getattr(state, "prompt_adaptation", None)
+        same_attempt = attempt.budget_model == self.context.budget_model
+        if not same_attempt:
+            state, adaptation = self.agent.context_manager._resolve_state_of_mind_snapshot(
+                attempt.vendor, attempt.model,
+            )
+        preamble = adaptation.preamble if adaptation else None
+        assembly = self.preamble.render(self.context.system_prompt, preamble, same_attempt=same_attempt)
+        base = assembly.prompt
+        rendered = list(messages)
+        adapter = provider.get("adapter")
+        wire_tools = adapter.prompt_budget_tools(tools) if isinstance(adapter, CodexAdapter) else tools
+        tools_tokens = _count_tool_schema_tokens(counter, wire_tools)
+        project_prompt = getattr(adapter, "prompt_budget_messages", None)
+        durable_replay = is_durable_salvage_enabled()
+        projection_options = (
+            {"session_id": self.session_id, "prompt_turn": attempt.codex_prompt_turn}
+            if isinstance(adapter, CodexAdapter) else {}
+        )
+        keep_trailing_system = False
+        human_end, _ = OrchestratorEngineMixin._prefix_bounds(rendered, self.history_ids, True)
+        human = rendered[human_end - 1]
+        image_message = human
+        if format_images:
+            image_message = format_images(rendered, human_end)[human_end - 1]
+            if not project_images_only:
+                rendered[human_end - 1] = image_message
+
+        def measure(payload):
+            if project_images_only:
+                payload = [image_message if message is human else message for message in payload]
+            if callable(project_prompt):
+                payload = project_prompt(
+                    attempt.model, payload, keep_trailing_system=keep_trailing_system, tools=tools,
+                    **projection_options,
+                )
+            return counter.count_rendered_messages(payload) + tools_tokens
+
+        rendered[0] = {"role": "system", "content": self.extension_prefix + base}
+        snapshot = replace(
+            self.context, budget_model=attempt.budget_model,
+            state_of_mind=state,
+        )
+        snapshot.budget_summary = {
+            **self.context.budget_summary,
+            "total_budget": limit,
+            "external_reserved_tokens": tools_tokens,
+            "context_window_known": known_window is not None,
+        }
+        def measure_attempt(role: str, content: str, trim: bool) -> int:
+            nonlocal assembly, system_prompt, keep_trailing_system
+
+            payload = list(rendered)
+            keep_trailing_system = role == "system" and bool(content)
+            if content:
+                human_end, _ = OrchestratorEngineMixin._prefix_bounds(
+                    payload, self.history_ids, True,
+                )
+                notice_index = len(payload) if keep_trailing_system else human_end
+                message = {"role": role, "content": content}
+                payload.insert(notice_index, message if keep_trailing_system else OperatorInstruction(message))
+            if not trim:
+                return measure(payload)
+
+            rendered[:] = payload
+
+            def measure_system(prompt: str) -> int:
+                system = {"role": "system", "content": self.extension_prefix + prompt}
+                return measure([system, *rendered[1:]])
+
+            system_prompt = self.extension_prefix + self.agent._assemble_post_build_system_prompt(
+                base, snapshot, measure_payload=measure_system,
+            )
+            rendered[0] = {"role": "system", "content": system_prompt}
+            tokens = measure(rendered)
+            if tokens > limit and not durable_replay:
+                prefix, history_len = OrchestratorEngineMixin._prefix_bounds(
+                    rendered, self.history_ids, True,
+                )
+                if history_len:
+                    rendered[:] = OrchestratorEngineMixin._prune_orchestrator_messages(
+                        self.agent, rendered, tools,
+                        protected_prefix=prefix, history_len=history_len,
+                        measure_messages=measure, message_budget=limit,
+                        prune_tool_results=False,
+                    )
+                    tokens = measure(rendered)
+            if tokens > limit:
+                def measure_with_system(prompt: str) -> int:
+                    return measure_system(append_security_addendum(prompt))
+
+                assembly = self.preamble.render(
+                    self.context.system_prompt, preamble, same_attempt=same_attempt,
+                    budget_tokens=limit, count_tokens=measure_with_system,
+                    defer_token_refusal=True,
+                )
+                system_prompt = self.extension_prefix + append_security_addendum(assembly.prompt)
+                rendered[0] = {"role": "system", "content": system_prompt}
+                tokens = measure(rendered)
+            if tokens > limit:
+                prefix, _ = OrchestratorEngineMixin._prefix_bounds(
+                    rendered, self.history_ids, True,
+                )
+                rendered[:] = OrchestratorEngineMixin._prune_orchestrator_messages(
+                    self.agent, rendered, tools,
+                    protected_prefix=prefix,
+                    measure_messages=measure,
+                    message_budget=limit,
+                )
+                tokens = measure(rendered)
+            if tokens > limit and known_window is not None:
+                raise LLMError(
+                    f"Turn context for {attempt.budget_model} exceeds its payload "
+                    f"budget ({tokens} > {limit} tokens)"
+                )
+            if content:
+                # Collection publishes the final notice once the budget event
+                # has been fitted. Remove the provisional message first.
+                human_end, _ = OrchestratorEngineMixin._prefix_bounds(rendered, self.history_ids, True)
+                rendered.pop(-1 if keep_trailing_system else human_end)
+            return tokens
+
+        system_prompt = rendered[0]["content"]
+        notice = await inject_operator_turn(
+            self.agent, rendered, snapshot, self.session_id, None, False,
+            route_delivery=operator_notice_delivery(provider, attempt.model),
+            defer_fallback_persistence=True,
+            governance_only=governance_only,
+            measure_attempt=measure_attempt,
+        )
+        # The current user follows the replayed history. Continuation tool
+        # messages, repair instructions and operator notices follow that user.
+        human_end, _ = OrchestratorEngineMixin._prefix_bounds(rendered, self.history_ids, True)
+        if notice.injected_message is not None and notice.batch.fallback:
+            rendered.insert(human_end, OperatorInstruction(rendered.pop()))
+        injected = assembly.injected_clauses
+        dropped = [
+            name for name in (self.context.dropped_clauses or ())
+            if name not in assembly.dropped_clauses and (
+                name not in (CLAUSE_PROMPT_ADAPTATION, LEGACY_PROMPT_ADAPTATION)
+                or name not in injected
+            )
+        ]
+        return PreparedTurnAttempt(
+            rendered, system_prompt, notice, self.agent, self.session_id, human_end,
+            injected, dropped + assembly.dropped_clauses,
+        )
 
 
 def resolve_turn_invocation_context(
@@ -1490,7 +1738,9 @@ class StreamingMixin:
             reflection_guidance=reflection_guidance,
             system_prompt_addendum=system_prompt_addendum,
             tools=feature_tools,
-            prepare_turn_model=not force_local_only,
+            prepare_attempts=True,
+            streaming=True,
+            force_local_only=force_local_only,
             model_override=effective_model,
             # Span attribution only (#2940) — same as the non-streaming path.
             session_id=session_id,
@@ -1560,24 +1810,22 @@ class StreamingMixin:
             rendered_content=prompt,
         )
         assistant_message_id = None
-        # Apply post-build assembly via the agent helper so this path
-        # uses the same route-aware budget gate as the non-streaming
-        # path (#1399). Without sharing the helper, route-capped
-        # subscriptions hit the same codex-stdout-close 500 from the
-        # streaming endpoint that the non-streaming endpoint just got
-        # protected against.
-        system_prompt = self._assemble_post_build_system_prompt(
-            context_result.system_prompt, context_result,
-            user_prompt=prompt,
-        )
-
+        extension_prefix = ""
         if self.extension:
             try:
                 prefix = self.extension.get_system_prompt_prefix()
                 if prefix:
-                    system_prompt = f"{prefix}\n{system_prompt}"
-            except Exception:
-                pass
+                    extension_prefix = f"{prefix}\n"
+            except Exception as exc:
+                if is_execution_control_error(exc):
+                    raise
+
+        attempt_prompt = TurnPrompt.for_context(self, context_result, extension_prefix, session_id)
+        system_prompt = extension_prefix + (
+            context_result.system_prompt if attempt_prompt else self._assemble_post_build_system_prompt(
+                context_result.system_prompt, context_result, user_prompt=prompt,
+            )
+        )
 
         # ``feature_tools`` was captured before context planning.
 
@@ -1604,10 +1852,6 @@ class StreamingMixin:
         # image attachments are folded as vision downstream and aren't listed.
         lazy_hint = self._lazy_attachment_hint(attachments)
         messages.append({"role": "user", "content": prompt + lazy_hint})
-
-        # #2530: the operator notice is collected and injected LAST, right
-        # before the provider call — see the injection site below for why the
-        # turn setup between here and there must not sit inside that window.
 
         # Single streaming call with tool detection
         llm_start = time.time()
@@ -1731,61 +1975,40 @@ class StreamingMixin:
             force_local_only=force_local_only,
         )
 
-        # #2530: collect and inject the operator notice LAST, immediately
-        # before the provider call it rides on. Collecting DRAINS the
-        # producer's pending auto-mode queue and advances its budget/governance
-        # dedupe state, so every ``await`` between that drain and the delivery
-        # boundary is a window in which a raised exception loses the notice
-        # permanently. The non-streaming path closes its window by wrapping the
-        # provider call (kestrel_agent.py). Here the turn setup that used to
-        # sit in between — tool-call logging, eager image resolution,
-        # invocation-context resolution — reads none of this, so it runs FIRST
-        # and the window is closed by construction rather than merely guarded.
-        # Keep it that way: anything added below this line and above the
-        # iteration must be settle-safe.
+        # Production streaming collects operator notices inside the admitted
+        # provider attempt. Keep the original turn-level boundary for callers
+        # that supply a preassembled context without a prompt slot.
         inline_tool_executor = self._make_inline_tool_executor(
             session_id, watchdog=watchdog,
         )
-        operator_turn = await inject_operator_turn(
-            self, messages, context_result, session_id, effective_model, force_local_only
-        )
-
-        logging.debug(f"[CONTEXT-STREAM] Sending {len(messages)} messages to LLM")
-
-        # #2530: ``watch_stream`` settles the injected operator notice from
-        # this stream's own lifecycle — delivered on the first chunk (the
-        # provider accepted the request, so the model provably saw an inline
-        # notice), failed/cancelled if the stream dies or closes before one
-        # arrives. A stop-button cancel AFTER the first chunk deliberately
-        # stays delivered: the notice was carried, and requeuing it would
-        # re-report the same fact on the next turn.
-        #
-        # Constructing the stream is guarded even though nothing above it
-        # awaits today. The invariant is "an injected notice always reaches a
-        # terminal state", and an invariant that holds only because of the
-        # current statement order is one edit away from being false;
-        # ``watch_stream`` can only settle from INSIDE the iteration, so the
-        # construction needs its own guard.
-        try:
-            operator_stream = operator_turn.watch_stream(
-                OrchestratorEngineMixin._stream_with_tool_detection_bounded(
-                    self,
-                    watchdog,
-                    messages=messages,
-                    tools=feature_tools if feature_tools else None,
-                    force_local_only=force_local_only,
-                    model_override=effective_model,
-                    system_prompt=system_prompt,
-                    session_id=session_id,
-                    tool_executor=inline_tool_executor,
-                    images=eager_images or None,
-                    keep_trailing_system=operator_turn.keep_trailing_system,
-                    cancel_token=cancel_token,
-                    invocation_context=resolved_context,
-                )
+        operator_turn = None
+        if attempt_prompt is None:
+            operator_turn = await inject_operator_turn(
+                self, messages, context_result, session_id, effective_model, force_local_only
             )
+
+        try:
+            operator_stream = OrchestratorEngineMixin._stream_with_tool_detection_bounded(
+                self,
+                watchdog,
+                messages=messages,
+                tools=feature_tools if feature_tools else None,
+                force_local_only=force_local_only,
+                model_override=effective_model,
+                system_prompt=system_prompt,
+                session_id=session_id,
+                tool_executor=inline_tool_executor,
+                images=eager_images or None,
+                keep_trailing_system=bool(operator_turn and operator_turn.keep_trailing_system),
+                cancel_token=cancel_token,
+                invocation_context=resolved_context,
+                **({"prepare_attempt": attempt_prompt.prepare} if attempt_prompt else {}),
+            )
+            if operator_turn is not None:
+                operator_stream = operator_turn.watch_stream(operator_stream)
         except BaseException as exc:
-            await operator_turn.settle_interrupted(exc)
+            if operator_turn is not None:
+                await operator_turn.settle_interrupted(exc)
             raise
 
         async with owned_execution_stream(self, operator_stream) as _owned_forwarder_1635:
@@ -2064,6 +2287,8 @@ class StreamingMixin:
                     # separate from ``user_message`` above, which stays raw user
                     # speech for dispatched subagents.
                     continuation_user_content=prompt + lazy_hint,
+                    **({"prepare_attempt": partial(attempt_prompt.prepare, governance_only=True)}
+                       if attempt_prompt else {}),
                 )) as _owned_forwarder_1870:
                     async for chunk in _owned_forwarder_1870:
                         if isinstance(chunk, ToolInputSuspensionResponse):

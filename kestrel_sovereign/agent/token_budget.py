@@ -382,10 +382,12 @@ class ElasticTokenBudget(AdaptiveTokenBudget):
         *,
         mandatory_system_tokens: int = 0,
         demand_priority: Optional[List[str]] = None,
+        estimated_payload_floor: int = 0,
     ):
         if mandatory_system_tokens < 0:
             raise ValueError("mandatory_system_tokens must be non-negative")
         self._mandatory_system_tokens = mandatory_system_tokens
+        self._estimated_payload_floor = estimated_payload_floor
         self._external_reserved_tokens: int = 0
         self._elastic_pool: int = 0
         self._finalized: set = set()
@@ -437,6 +439,8 @@ class ElasticTokenBudget(AdaptiveTokenBudget):
         elastic source the mandatory floor still doesn't fit, raise
         ``DegradedModeError``.
         """
+        if self._estimated_payload_floor:
+            self.context_limit = max(self.context_limit, self._estimated_payload_floor + self.response_reserve)
         super()._compute_allocations()
         available = self.total_budget
         if self._mandatory_system_tokens > available:
@@ -692,6 +696,7 @@ def create_budget(
     elastic: bool = False,
     mandatory_system_tokens: int = 0,
     demand_priority: Optional[List[str]] = None,
+    estimated_payload_floor: int = 0,
 ) -> TokenBudget:
     """
     Factory function to create appropriate token budget.
@@ -709,6 +714,8 @@ def create_budget(
             False.
         demand_priority: Override the elastic slack-distribution order.
             Ignored when ``elastic`` is False.
+        estimated_payload_floor: Minimum planning estimate for required payload
+            if the caller has no known model limit. Used only for elastic budgets.
 
     Returns:
         TokenBudget instance
@@ -719,6 +726,7 @@ def create_budget(
             message_count,
             mandatory_system_tokens=mandatory_system_tokens,
             demand_priority=demand_priority,
+            estimated_payload_floor=estimated_payload_floor,
         )
     if adaptive:
         return AdaptiveTokenBudget(model, message_count)

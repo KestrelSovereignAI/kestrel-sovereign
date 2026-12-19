@@ -57,9 +57,11 @@ as it does not on the harness's own stall (:func:`is_harness_owned_stall`,
 which the service's non-streaming loops apply too).
 """
 import asyncio
+from dataclasses import replace
 import inspect
 import logging
 import time
+from contextlib import nullcontext
 from typing import (
     Awaitable,
     Callable,
@@ -69,6 +71,7 @@ from typing import (
     Any,
     Mapping,
     NamedTuple,
+    Protocol,
     Optional,
     Set,
     Tuple,
@@ -91,7 +94,7 @@ from kestrel_sovereign.llm.retry import state_aggregate_verdicts
 from kestrel_sovereign.execution_custody import (
     is_tool_execution_terminal_error,
     ExecutionAuthorityError, bind_execution_custody_snapshot,
-    current_execution_custody, require_execution_work,
+    current_execution_custody, require_execution_work, require_native_execution_admission,
     bind_execution_cleanup, execution_work_stream, is_execution_control_error,
     execution_terminal_error,
     owned_execution_stream as _owned_stream,
@@ -110,7 +113,8 @@ from .call_progress import (
 )
 from .cancellation import CancelToken
 from .completion_protocol import adapter_call, adapter_stream, response_usage_only
-from .codex_adapter import CodexAdapter
+from .codex_adapter import CodexAdapter, CodexPromptTurn, CodexRetriedPromptTurn
+from .anthropic_adapter import AnthropicAdapter
 from .codex_app_server import CodexAppServerTransportError
 from .error_handling import LLMError
 from .generation_gate import (
@@ -128,6 +132,8 @@ from .provider_registry import provider_cache_body
 from .remote_backend import REMOTE_ROUTE_NAME
 
 if TYPE_CHECKING:
+    from kestrel_sovereign.agent.streaming import PreparedTurnAttempt
+
     from .invocation_context import LLMInvocationContext
 
 logger = logging.getLogger(__name__)
@@ -227,6 +233,37 @@ def _route_wants_tool_stream_system_prompt(provider: Any) -> bool:
     if _FEATURE_TOOL_STREAM_SYSTEM_PROMPT not in features:
         return False
     return caps.supports_inline_system
+
+
+class PromptAttempt(NamedTuple):
+    """The admitted adapter route and the model passed to it."""
+
+    route: str
+    vendor: str
+    model: str
+    codex_prompt_turn: Optional[CodexPromptTurn] = None
+
+    @property
+    def budget_model(self) -> str:
+        return f"{self.route}/{self.model}"
+
+    @classmethod
+    def for_provider(cls, provider: Mapping[str, Any], model: str) -> "PromptAttempt":
+        route = provider["name"]
+        adapter = provider["adapter"]
+        if isinstance(adapter, AnthropicAdapter):
+            model = adapter._resolve_wire_model_id(model)
+        return cls(route, provider.get("vendor") or route.partition(":")[0], model)
+
+
+class PreparePromptAttempt(Protocol):
+    def __call__(
+        self, attempt: PromptAttempt, provider: Dict[str, Any],
+        messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]], *,
+        format_images: Optional[Callable[[list[dict[str, Any]], int], list[dict[str, Any]]]] = None,
+        project_images_only: bool = False,
+    ) -> Awaitable["PreparedTurnAttempt"]: ...
+
 
 
 class RoutingMeta(NamedTuple):
@@ -342,7 +379,7 @@ def is_harness_owned_stall(provider: Any, exc: BaseException) -> bool:
     )
 
 
-def _is_harness_owned_failure(provider: Any, exc: BaseException) -> bool:
+def is_harness_owned_failure(provider: Any, exc: BaseException) -> bool:
     """True when ``provider`` failed in a way its harness owns: the harness's
     own transport failure (:func:`_is_harness_owned_transport_error`), or its
     stall abandoned on the route's bound (:func:`is_harness_owned_stall`)."""
@@ -1187,6 +1224,8 @@ class StreamingMixin:
         force_local_only: Optional[bool] = None,
         route: Optional[Mapping[str, Any]] = None,
         eager_images: Optional[list[Union[str, bytes]]] = None,
+        eager_image_message_end: Optional[int] = None,
+        codex_prompt_turn: Optional[CodexPromptTurn] = None,
     ) -> AsyncIterator[Union[str, ThinkingDelta, ToolCallStarted, LLMResponse]]:
         """The sole adapter streaming leaf and attempt-finalization boundary.
 
@@ -1239,8 +1278,12 @@ class StreamingMixin:
             common_kwargs["tool_executor"] = tool_executor
         if cancel_token is not None:
             common_kwargs["cancel_token"] = cancel_token
+        if codex_prompt_turn is not None:
+            common_kwargs["codex_prompt_turn"] = codex_prompt_turn
         if eager_images:
             common_kwargs["eager_images"] = eager_images
+            if eager_image_message_end is not None:
+                common_kwargs["eager_image_message_end"] = eager_image_message_end
 
         usage_sink: Dict[str, Any] = {}
         use_usage_stream = self._adapter_has_usage_stream(adapter)
@@ -1737,7 +1780,7 @@ class StreamingMixin:
                 logger.error(f"Provider {provider['name']} failed: {e}")
                 last_error = e
                 route_errors.append(e)
-                if _is_harness_owned_failure(provider, e):
+                if is_harness_owned_failure(provider, e):
                     # Harness-owned transport error (codex app-server idle
                     # stall, app-server connection closed, etc.). Don't
                     # rotate to a different provider — that would answer
@@ -2052,7 +2095,7 @@ class StreamingMixin:
                 logger.error(f"Provider {provider['name']} failed: {e}")
                 last_error = e
                 route_errors.append(e)
-                if _is_harness_owned_failure(provider, e):
+                if is_harness_owned_failure(provider, e):
                     # See #1429: skip _maybe_disable_route too — harness
                     # owns auth, kestrel doesn't disable the route on its
                     # behalf.
@@ -2164,6 +2207,8 @@ class StreamingMixin:
         images: Optional[List[Union[str, bytes]]],
         provider_name: str,
         model: str,
+        *,
+        message_end: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """Fold this turn's eager image attachments (#1662) into the last user
         message in the *resolved* provider's native vision format.
@@ -2194,7 +2239,100 @@ class StreamingMixin:
                 provider_name, model, len(images),
             )
             return messages
-        return adapter.attach_images_to_last_user_message(messages, images)
+        if message_end is None:
+            return adapter.attach_images_to_last_user_message(messages, images)
+        return (
+            adapter.attach_images_to_last_user_message(messages[:message_end], images)
+            + messages[message_end:]
+        )
+
+    async def _prepare_route_turn(
+        self, prepare_attempt, provider, model, messages, tools, images, *,
+        force_local_only, cancel_token, require_images=False,
+    ):
+        async def render(attempt):
+            return await self._prepare_multimodal_attempt(
+                prepare_attempt, attempt, provider, messages, tools, images,
+                force_local_only=force_local_only, require_images=require_images,
+            )
+
+        attempt = await self._resolve_prompt_attempt(provider, model, force_local_only, cancel_token)
+        prepared, codex_images = await render(attempt)
+        codex_prompt_turn = attempt.codex_prompt_turn
+        if codex_prompt_turn is None:
+            return attempt.model, prepared, codex_images, None
+
+        async def prepare_after_restart(error):
+            await prepared.notice.settle_interrupted(error, phase="attempt")
+            replacement = await self._resolve_prompt_attempt(
+                provider, model, force_local_only, cancel_token, recover_runtime=False,
+            )
+            refreshed, refreshed_images = await render(replacement)
+            # The dispatch scope settles whichever notice reached its first output.
+            prepared.notice = refreshed.notice
+            prepared.injected_clauses = refreshed.injected_clauses
+            prepared.dropped_clauses = refreshed.dropped_clauses
+            assert replacement.codex_prompt_turn is not None
+            return CodexRetriedPromptTurn(
+                replacement.codex_prompt_turn,
+                replacement.model, refreshed.messages, refreshed.keep_trailing_system, refreshed_images,
+                refreshed.eager_image_message_end,
+            )
+
+        codex_prompt_turn = replace(
+            codex_prompt_turn,
+            refresh_after_runtime_change=prepare_after_restart,
+        )
+        return attempt.model, prepared, codex_images, codex_prompt_turn
+
+    async def _prepare_multimodal_attempt(
+        self, prepare_attempt, attempt, provider, messages, tools, images, *,
+        force_local_only, require_images=False,
+    ):
+        if not images:
+            return await prepare_attempt(attempt, provider, messages, tools), None
+
+        adapter = provider["adapter"]
+        codex_images = None
+        if isinstance(adapter, CodexAdapter):
+            await require_native_execution_admission(self)
+            self._guard_dispatch(
+                attempt.route, attempt.model, path="prepare_attempt_images",
+                force_local_only=force_local_only,
+            )
+            if require_images:
+                self._required_image_messages(
+                    adapter, messages, images, attempt.route, attempt.model, provider.get("capabilities"),
+                )
+            assert attempt.codex_prompt_turn is not None
+            supports_images = adapter._catalog_supports_eager_images(attempt.codex_prompt_turn.catalog, attempt.model)
+            if not supports_images:
+                if require_images:
+                    raise LLMError("selected route cannot transport this visual observation")
+                logger.warning("Eager vision: %s/%s cannot transport the attachments", attempt.route, attempt.model)
+                return await prepare_attempt(attempt, provider, messages, tools), None
+            codex_images = images
+
+            def format_images(payload, end):
+                return adapter.attach_images_to_last_user_message(payload[:end], images) + payload[end:]
+
+        elif require_images:
+            def format_images(payload, end):
+                return self._required_image_messages(
+                    adapter, payload, images, attempt.route, attempt.model, provider.get("capabilities"),
+                    message_end=end,
+                )
+        else:
+            def format_images(payload, end):
+                return self._apply_eager_vision(
+                    adapter, payload, images, attempt.route, attempt.model, message_end=end,
+                )
+
+        prepared = await prepare_attempt(
+            attempt, provider, messages, tools, format_images=format_images,
+            project_images_only=codex_images is not None,
+        )
+        return prepared, codex_images
 
     @execution_work_stream
     async def stream_with_tool_detection(
@@ -2211,6 +2349,7 @@ class StreamingMixin:
         keep_trailing_system: bool = False,
         cancel_token: Optional[CancelToken] = None,
         invocation_context: Optional["LLMInvocationContext"] = None,
+        prepare_attempt: Optional[PreparePromptAttempt] = None,
     ) -> AsyncIterator[Union[str, ThinkingDelta, ToolCallStarted, LLMResponse]]:
         """
         Stream response with tool call detection.
@@ -2246,6 +2385,8 @@ class StreamingMixin:
 
         Args:
             messages: Pre-built message list
+            prepare_attempt: Optional turn-owned formatter for a resolved
+                route. The route walk keeps custody of tool schemas and dispatch.
             tools: Optional tools for function calling
             force_local_only: Only use local providers (Ollama)
             model_override: Override model selection (format:
@@ -2299,24 +2440,31 @@ class StreamingMixin:
             if remote_route is not None:
                 try:
                     model = self._scrub_auto(model_override) or remote_route.model
-                    async with _owned_stream(self, self._stream_adapter_with_usage(
-                        adapter=remote_route.adapter,
-                        client=remote_route.client,
-                        model=model,
-                        messages=messages,
-                        provider_name=REMOTE_ROUTE_NAME,
-                        path="stream_with_tool_detection",
-                        invocation_context=invocation_context,
-                        expose_protocol_events=True,
-                        tools=tools,
-                        cancel_token=cancel_token,
-                        error_message_override=(
-                            self._managed_remote_failure_message
-                        ),
-                        require_completion=True,
-                    )) as forwarded_stream:
-                        async for item in forwarded_stream:
-                            yield item
+                    attempt = PromptAttempt(REMOTE_ROUTE_NAME, REMOTE_ROUTE_NAME, model)
+                    provider = {"name": REMOTE_ROUTE_NAME, "adapter": remote_route.adapter}
+                    prepared = await prepare_attempt(attempt, provider, messages, tools) if prepare_attempt else None
+                    async with prepared or nullcontext():
+                        async with _owned_stream(self, self._stream_adapter_with_usage(
+                            adapter=remote_route.adapter,
+                            client=remote_route.client,
+                            model=model,
+                            messages=prepared.messages if prepared else messages,
+                            provider_name=REMOTE_ROUTE_NAME,
+                            path="stream_with_tool_detection",
+                            invocation_context=invocation_context,
+                            expose_protocol_events=True,
+                            tools=tools,
+                            cancel_token=cancel_token,
+                            error_message_override=(
+                                self._managed_remote_failure_message
+                            ),
+                            require_completion=True,
+                            keep_trailing_system=prepared.keep_trailing_system if prepared else False,
+                        )) as forwarded_stream:
+                            async for item in forwarded_stream:
+                                if prepared:
+                                    await prepared.accept()
+                                yield item
                 except ExecutionAuthorityError:
                     raise
                 except Exception as exc:
@@ -2367,90 +2515,47 @@ class StreamingMixin:
                 adapter = provider["adapter"]
                 model = self._resolve_concrete_model(
                     target_model, provider,
-                    budgeted_plan_model=getattr(invocation_context, "budgeted_plan_model", None),
+                    budgeted_plan_model=(
+                        None if prepare_attempt else getattr(invocation_context, "budgeted_plan_model", None)
+                    ),
                 )
                 provider_name = provider["name"]
+                prepared = None
+                codex_images = images if isinstance(adapter, CodexAdapter) else None
+                codex_prompt_turn = None
+                if prepare_attempt:
+                    model, prepared, codex_images, codex_prompt_turn = await self._prepare_route_turn(
+                        prepare_attempt, provider, model, messages, tools, images,
+                        force_local_only=force_local_only, cancel_token=cancel_token,
+                    )
 
                 logger.info(f"Attempting streaming with tools from {provider_name} with {model}")
 
-                # Fold this turn's eager images into the last user message in
-                # the resolved provider's native format BEFORE either dispatch
-                # branch, so the non-streaming fallback (e.g. Gemini, which has
-                # no get_streaming_response_with_tools) sees them too (#1662).
-                codex_images = images if isinstance(adapter, CodexAdapter) else None
-                adapter_messages = messages if codex_images else self._apply_eager_vision(
-                    adapter, messages, images, provider_name, model
-                )
-
-                # Check if adapter supports streaming with tool detection
-                if self._adapter_has_usage_stream(adapter):
-                    tool_system_prompt = (
-                        system_prompt
-                        if system_prompt
-                        and _route_wants_tool_stream_system_prompt(provider)
-                        else None
+                async with prepared or nullcontext():
+                    attempt_messages = prepared.messages if prepared else messages
+                    attempt_system = prepared.system_prompt if prepared else system_prompt
+                    attempt_keep_system = (
+                        prepared.keep_trailing_system if prepared else keep_trailing_system
                     )
-                    async with _owned_stream(self, self._stream_adapter_with_usage(
-                        adapter=adapter,
-                        client=provider["client"],
-                        model=model,
-                        messages=adapter_messages,
-                        provider_name=provider_name,
-                        path="stream_with_tool_detection",
-                        invocation_context=invocation_context,
-                        expose_protocol_events=True,
-                        tools=tools,
-                        extra_body=provider_cache_body(provider),
-                        system_prompt=tool_system_prompt,
-                        session_id=session_id,
-                        keep_trailing_system=keep_trailing_system,
-                        tool_executor=tool_executor,
-                        cancel_token=cancel_token,
-                        require_completion=True,
-                        force_local_only=force_local_only,
-                        route=provider,
-                        eager_images=codex_images,
-                    )) as forwarded_stream:
-                        async for item in forwarded_stream:
-                            route_emitted = True
-                            yield item
-                    logger.info(f"Streaming with tools completed from {provider_name}")
-                    return
-                else:
-                    # Fallback: use non-streaming for tool detection, then stream text
-                    logger.warning(f"{provider_name} doesn't support streaming with tools, using fallback")
-                    if tools:
-                        response = await self._run_stream_fallback_attempt(
-                            adapter.get_response(
-                                client=provider["client"],
-                                model=model,
-                                messages=adapter_messages,
-                                tools=tools,
-                                extra_body=provider_cache_body(provider),
-                                session_id=session_id,
-                                keep_trailing_system=keep_trailing_system,
-                                cancel_token=cancel_token,
-                                **({"eager_images": codex_images} if codex_images else {}),
-                            ),
-                            provider_name=provider_name,
-                            model=model,
-                            path="stream_with_tool_detection.fallback",
-                            invocation_context=invocation_context,
-                            tools=tools,
-                            force_local_only=force_local_only,
-                            require_completion=True,
-                            route=provider,
+                    # Fold this turn's eager images into the last user message in
+                    # the resolved provider's native format BEFORE either dispatch
+                    # branch, so the non-streaming fallback (e.g. Gemini, which has
+                    # no get_streaming_response_with_tools) sees them too (#1662).
+                    image_end = prepared.eager_image_message_end if prepared else None
+                    adapter_messages = attempt_messages
+                    if not prepared and not codex_images:
+                        adapter_messages = self._apply_eager_vision(
+                            adapter, attempt_messages, images, provider_name, model,
                         )
-                        route_emitted = True
-                        if response.has_tool_calls:
-                            yield response
-                            return
-                        # No tool calls, yield content
-                        if response.content:
-                            yield response.content
-                        return
-                    else:
-                        # No tools, just stream
+
+                    # Check if adapter supports streaming with tool detection
+                    if self._adapter_has_usage_stream(adapter):
+                        tool_system_prompt = (
+                            attempt_system
+                            if attempt_system
+                            and _route_wants_tool_stream_system_prompt(provider)
+                            else None
+                        )
                         async with _owned_stream(self, self._stream_adapter_with_usage(
                             adapter=adapter,
                             client=provider["client"],
@@ -2460,31 +2565,104 @@ class StreamingMixin:
                             path="stream_with_tool_detection",
                             invocation_context=invocation_context,
                             expose_protocol_events=True,
+                            tools=tools,
                             extra_body=provider_cache_body(provider),
+                            system_prompt=tool_system_prompt,
                             session_id=session_id,
-                            keep_trailing_system=keep_trailing_system,
+                            keep_trailing_system=attempt_keep_system,
+                            tool_executor=tool_executor,
                             cancel_token=cancel_token,
                             require_completion=True,
                             force_local_only=force_local_only,
                             route=provider,
                             eager_images=codex_images,
+                            eager_image_message_end=image_end,
+                            codex_prompt_turn=codex_prompt_turn,
                         )) as forwarded_stream:
-                            async for chunk in forwarded_stream:
+                            async for item in forwarded_stream:
                                 route_emitted = True
-                                yield chunk
+                                if prepared:
+                                    await prepared.accept()
+                                yield item
+                        logger.info(f"Streaming with tools completed from {provider_name}")
                         return
+                    else:
+                        # Fallback: use non-streaming for tool detection, then stream text
+                        logger.warning(f"{provider_name} doesn't support streaming with tools, using fallback")
+                        if tools:
+                            response = await self._run_stream_fallback_attempt(
+                                adapter.get_response(
+                                    client=provider["client"],
+                                    model=model,
+                                    messages=adapter_messages,
+                                    tools=tools,
+                                    extra_body=provider_cache_body(provider),
+                                    session_id=session_id,
+                                    keep_trailing_system=attempt_keep_system,
+                                    cancel_token=cancel_token,
+                                    **({"codex_prompt_turn": codex_prompt_turn} if codex_prompt_turn else {}),
+                                    **({"eager_images": codex_images, "eager_image_message_end": image_end}
+                                       if codex_images else {}),
+                                ),
+                                provider_name=provider_name,
+                                model=model,
+                                path="stream_with_tool_detection.fallback",
+                                invocation_context=invocation_context,
+                                tools=tools,
+                                force_local_only=force_local_only,
+                                require_completion=True,
+                                route=provider,
+                            )
+                            route_emitted = True
+                            if prepared:
+                                await prepared.accept()
+                            if response.has_tool_calls:
+                                yield response
+                                return
+                            # No tool calls, yield content
+                            if response.content:
+                                yield response.content
+                            return
+                        else:
+                            # No tools, just stream
+                            async with _owned_stream(self, self._stream_adapter_with_usage(
+                                adapter=adapter,
+                                client=provider["client"],
+                                model=model,
+                                messages=adapter_messages,
+                                provider_name=provider_name,
+                                path="stream_with_tool_detection",
+                                invocation_context=invocation_context,
+                                expose_protocol_events=True,
+                                extra_body=provider_cache_body(provider),
+                                session_id=session_id,
+                                keep_trailing_system=attempt_keep_system,
+                                cancel_token=cancel_token,
+                                require_completion=True,
+                                force_local_only=force_local_only,
+                                route=provider,
+                                eager_images=codex_images,
+                                eager_image_message_end=image_end,
+                                codex_prompt_turn=codex_prompt_turn,
+                            )) as forwarded_stream:
+                                async for chunk in forwarded_stream:
+                                    route_emitted = True
+                                    if prepared:
+                                        await prepared.accept()
+                                    yield chunk
+                            return
 
             except ExecutionAuthorityError:
                 raise
             except Exception as e:
-                if is_tool_execution_terminal_error(e):
+                if is_execution_control_error(e) or is_tool_execution_terminal_error(e):
                     raise
                 require_execution_work(self)
                 logger.error(f"Provider {provider['name']} failed: {e}")
                 last_error = e
                 route_errors.append(e)
                 last_provider_name = provider["name"]
-                if _is_harness_owned_failure(provider, e):
+                if is_harness_owned_failure(provider, e):
                     # See #1429: skip _maybe_disable_route too — harness
                     # owns auth, kestrel doesn't disable the route on its
                     # behalf.

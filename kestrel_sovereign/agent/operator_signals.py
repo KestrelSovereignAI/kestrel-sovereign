@@ -13,9 +13,10 @@ loss.**
   trailing-system poison pill. It is beyond loss only once the provider has
   accepted the request, so that is where it settles: ``generate_with_messages``
   returning, or the first chunk of a stream.
-* A fallback ``user`` notice is written to conversation history *before* the
-  provider call. It is already durable at that point, so it settles at
-  ``add_conversation`` success.
+* Replayable fallback ``user`` events settle at ``add_conversation`` success.
+  The legacy turn path writes before the provider call. Attempt-bound
+  delivery writes after acceptance and keeps its governance event only in
+  the notice audit. A governance-only notice settles on provider acceptance.
 
 Retry falls out of that boundary instead of being a second, driftable policy:
 **requeue exactly what was not durable.** An undelivered inline notice restores
@@ -36,7 +37,9 @@ import logging
 import uuid
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from functools import partial
+from operator import setitem
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from kestrel_sovereign.execution_custody import (
     close_execution_stream,
@@ -55,6 +58,7 @@ logger = logging.getLogger(__name__)
 SOURCE_AUTO_MODE = "operator.auto_mode"
 SOURCE_TOKEN_BUDGET = "operator.token_budget"
 SOURCE_GOVERNANCE_DELTA = "operator.governance_delta"
+_GOVERNANCE_NOTICE_HEADING = "Operator context: constitutional governance state has changed."
 
 #: Distinguishes "this session had no dedupe entry yet" from "it had False".
 #: Rolling back to a fabricated ``False`` would silently suppress the next
@@ -102,8 +106,16 @@ class OperatorSignalProducer:
         force_local_only: bool,
         budget_summary: Optional[Dict[str, Any]],
         state_of_mind: Any,
+        route_delivery: Optional[Tuple[bool, str]] = None,
+        governance_only: bool = False,
+        measure_attempt: Optional[Callable[[str, str, bool], int]] = None,
     ) -> "OperatorSignalBatch":
-        use_inline, route_label = supports_inline_system_for_next_route(
+        """Collect one notice, optionally fitting it against the outbound attempt.
+
+        ``measure_attempt`` first trims with the non-budget events in place.
+        Later calls measure optional budget text against that same payload.
+        """
+        use_inline, route_label = route_delivery or supports_inline_system_for_next_route(
             llm_service,
             model_override=model_override,
             force_local_only=force_local_only,
@@ -118,7 +130,7 @@ class OperatorSignalProducer:
         rollback = _ProducerStateRollback(
             producer=self,
             session_key=session_key,
-            auto_mode=list(self._pending_auto_mode),
+            auto_mode=[] if governance_only else list(self._pending_auto_mode),
             budget_low=self._last_budget_low_by_session.get(session_key, _ABSENT),
             governance=self._last_governance_fingerprint_by_session.get(
                 session_key, _ABSENT
@@ -126,44 +138,70 @@ class OperatorSignalProducer:
         )
 
         events: List[OperatorSignalEvent] = []
-        for scope in self._pending_auto_mode:
-            events.append(
-                OperatorSignalEvent(
-                    source=SOURCE_AUTO_MODE,
-                    content=_auto_mode_notice(scope),
-                    payload={"scope": scope, "enabled": scope != "off"},
+        if not governance_only:
+            for scope in self._pending_auto_mode:
+                events.append(
+                    OperatorSignalEvent(
+                        source=SOURCE_AUTO_MODE,
+                        content=_auto_mode_notice(scope),
+                        payload={"scope": scope, "enabled": scope != "off"},
+                    )
                 )
-            )
-        self._pending_auto_mode.clear()
+            if measure_attempt is None:
+                budget_event = _budget_event(
+                    budget_summary,
+                    session_key=session_key,
+                    low_state=self._last_budget_low_by_session,
+                )
+                if budget_event is not None:
+                    events.append(budget_event)
 
-        budget_event = _budget_event(
-            budget_summary,
-            session_key=session_key,
-            low_state=self._last_budget_low_by_session,
-        )
-        if budget_event is not None:
-            events.append(budget_event)
-
+        # Attempt payloads are rebuilt, and accepting a request does not
+        # establish that the next provider request retains this notice.
         governance_event = _governance_delta_event(
             state_of_mind,
             session_key=session_key,
-            last_fingerprints=self._last_governance_fingerprint_by_session,
+            last_fingerprints=(
+                self._last_governance_fingerprint_by_session if route_delivery is None else None
+            ),
+            route=route_label.partition("/")[0] if route_delivery else None,
         )
+        budget_index = len(events)
         if governance_event is not None:
             events.append(governance_event)
 
-        if not events:
-            # No notice was collected, so there is nothing to lose and nothing
-            # to roll back — the dedupe advance for a no-event turn is correct
-            # bookkeeping, not consumed delivery state.
-            return OperatorSignalBatch.empty()
+        accept_budget = None
+        if measure_attempt is not None:
+            used = measure_attempt(delivery_role, _render_notice(events, use_inline), True)
+            if not governance_only and budget_summary and budget_summary.get("context_window_known", True):
+                total = budget_summary["total_budget"]
+                remaining = total - used
+                was_low = self._last_budget_low_by_session.get(session_key, False)
+                is_low = remaining <= _budget_threshold(total)
+                if is_low and not was_low:
+                    # The reported number itself can change the token count.
+                    # Publish only a value that agrees with the payload it appears in.
+                    for _ in range(4):
+                        event = _low_budget_notice(total, remaining)
+                        events.insert(budget_index, event)
+                        measured = total - measure_attempt(
+                            delivery_role, _render_notice(events, use_inline), False,
+                        )
+                        if measured == remaining:
+                            break
+                        events.pop(budget_index)
+                        if measured < 0:
+                            break
+                        remaining = measured
+                    is_low = any(event.source == SOURCE_TOKEN_BUDGET for event in events)
+                accept_budget = partial(setitem, self._last_budget_low_by_session, session_key, is_low)
 
-        if use_inline:
-            content = "\n\n".join(event.content for event in events)
-        else:
-            content = _fallback_user_notice(
-                "\n\n".join(event.content for event in events)
-            )
+        if not governance_only:
+            self._pending_auto_mode.clear()
+        if not events:
+            return OperatorSignalBatch.empty(accept_budget=accept_budget)
+
+        if not use_inline:
             logger.info(
                 "Operator signal fallback: route=%s does not support inline "
                 "system messages; delivering %d event(s) as user-visible "
@@ -180,12 +218,13 @@ class OperatorSignalProducer:
         )
         batch = OperatorSignalBatch(
             role=delivery_role,
-            content=content,
+            content=_render_notice(events, use_inline),
             keep_trailing_system=use_inline,
             events=events,
             route_label=route_label,
             fallback=not use_inline,
             lifecycle=lifecycle,
+            accept_budget=accept_budget,
         )
         await lifecycle.record_collected(batch)
         return batch
@@ -425,6 +464,7 @@ class OperatorSignalBatch:
         route_label: str,
         fallback: bool,
         lifecycle: Optional[OperatorNoticeLifecycle] = None,
+        accept_budget: Optional[Callable[[], None]] = None,
     ):
         self.role = role
         self.content = content
@@ -435,9 +475,10 @@ class OperatorSignalBatch:
         # ``None`` for an empty batch and for test doubles that build a batch
         # directly; every settle below then degrades to a no-op.
         self.lifecycle = lifecycle
+        self._accept_budget = accept_budget
 
     @classmethod
-    def empty(cls) -> "OperatorSignalBatch":
+    def empty(cls, *, accept_budget: Optional[Callable[[], None]] = None) -> "OperatorSignalBatch":
         return cls(
             role="",
             content="",
@@ -445,11 +486,18 @@ class OperatorSignalBatch:
             events=[],
             route_label="unknown",
             fallback=False,
+            accept_budget=accept_budget,
         )
 
     @property
     def has_events(self) -> bool:
         return bool(self.events)
+
+    def commit_attempt_budget(self) -> None:
+        if self._accept_budget is not None and (
+            self.lifecycle is None or self.lifecycle.state is OperatorNoticeState.DELIVERED
+        ):
+            self._accept_budget()
 
     @property
     def notice_id(self) -> str:
@@ -619,6 +667,11 @@ async def inject_operator_turn(
     session_id: Optional[str],
     model_override: Optional[str],
     force_local_only: bool,
+    *,
+    route_delivery: Optional[Tuple[bool, str]] = None,
+    defer_fallback_persistence: bool = False,
+    governance_only: bool = False,
+    measure_attempt: Optional[Callable[[str, str, bool], int]] = None,
 ) -> OperatorTurnInjectionResult:
     """Collect and inject operator facts through the canonical turn contract.
 
@@ -627,11 +680,10 @@ async def inject_operator_turn(
     delivery. Native inline system notices remain ephemeral so a failed LLM
     turn cannot leave a durable trailing-system poison pill (#2009).
 
-    Injection is where the two delivery boundaries diverge (#2530). The
-    fallback ``user`` notice becomes beyond-loss right here, when
-    ``add_conversation`` succeeds, so it settles ``delivered`` before the
-    provider is ever called. The inline ``system`` notice is still only
-    ``injected`` on return — the caller settles it at provider-accept.
+    Replayable fallback ``user`` events settle when their conversation write
+    succeeds. Turn-level callers persist them here. Attempt-level callers
+    defer that write until provider acceptance. Inline notices and
+    attempt-bound governance events settle on provider acceptance.
     """
     producer = getattr(agent, "operator_signal_producer", None)
     if isinstance(producer, OperatorSignalProducer):
@@ -642,8 +694,13 @@ async def inject_operator_turn(
             force_local_only=force_local_only,
             budget_summary=context_result.budget_summary,
             state_of_mind=getattr(context_result, "state_of_mind", None),
+            route_delivery=route_delivery,
+            governance_only=governance_only,
+            measure_attempt=measure_attempt,
         )
     else:
+        if measure_attempt is not None:
+            measure_attempt("system", "", True)
         batch = OperatorSignalBatch.empty()
 
     if not batch.has_events:
@@ -656,49 +713,64 @@ async def inject_operator_turn(
     messages.append(injected_message)
     await batch.mark_injected()
 
-    if batch.role != "system":
-        try:
-            await agent.privacy_agent.add_conversation(
-                batch.role,
-                batch.content,
-                metadata={
-                    "sent_form": True,
-                    "operator_signal": True,
-                    "operator_signal_sources": [
-                        event.source for event in batch.events
-                    ],
-                    "operator_signal_fallback": batch.fallback,
-                },
-                session_id=session_id,
-                rendered_content=batch.content,
-            )
-        except Exception as exc:  # noqa: BLE001
-            from kestrel_sovereign.execution_custody import is_execution_control_error
-            if is_execution_control_error(exc):
-                raise
-            logger.warning(
-                "Failed to persist operator signal turn; continuing with "
-                "in-flight delivery only: %s",
-                exc,
-                exc_info=True,
-            )
-            # The fallback form's beyond-loss boundary IS persistence, and it
-            # just missed. In-flight delivery still proceeds — the model sees
-            # the notice this turn — but the audit must not claim delivery and
-            # the producer state must not stay advanced, or the notice is
-            # never reported again anywhere the operator can see it.
-            await batch.settle_failed(
-                f"fallback_persist_failed:{type(exc).__name__}"
-            )
-        else:
-            # In conversation history now: durable, and requeuing it would put
-            # a second copy of the same notice in front of the user.
-            await batch.settle_delivered(durable_trace=True)
+    if batch.role != "system" and not defer_fallback_persistence:
+        await persist_operator_notice(agent, batch, session_id)
 
     return OperatorTurnInjectionResult(
         batch=batch,
         injected_message=injected_message,
     )
+
+
+async def persist_operator_notice(
+    agent, batch: OperatorSignalBatch, session_id, *, attempt_bound: bool = False,
+) -> None:
+    """Persist replayable events and settle the original notice's audit."""
+    events = batch.events
+    content = batch.content
+    if attempt_bound:
+        events = [event for event in events if event.source != SOURCE_GOVERNANCE_DELTA]
+        if not events:
+            await batch.settle_delivered()
+            return
+        content = _fallback_user_notice("\n\n".join(event.content for event in events))
+    try:
+        await agent.privacy_agent.add_conversation(
+            batch.role,
+            content,
+            metadata={
+                "sent_form": True,
+                "operator_signal": True,
+                "operator_signal_sources": [
+                    event.source for event in events
+                ],
+                "operator_signal_fallback": batch.fallback,
+            },
+            session_id=session_id,
+            rendered_content=content,
+        )
+    except Exception as exc:  # noqa: BLE001
+        from kestrel_sovereign.execution_custody import is_execution_control_error
+        if is_execution_control_error(exc):
+            raise
+        logger.warning(
+            "Failed to persist operator signal turn; continuing with "
+            "in-flight delivery only: %s",
+            exc,
+            exc_info=True,
+        )
+        # The fallback form's beyond-loss boundary IS persistence, and it
+        # just missed. In-flight delivery still proceeds — the model sees
+        # the notice this turn — but the audit must not claim delivery and
+        # the producer state must not stay advanced, or the notice is
+        # never reported again anywhere the operator can see it.
+        await batch.settle_failed(
+            f"fallback_persist_failed:{type(exc).__name__}"
+        )
+    else:
+        # In conversation history now: durable, and requeuing it would put
+        # a second copy of the same notice in front of the user.
+        await batch.settle_delivered(durable_trace=True)
 
 
 def supports_inline_system_for_next_route(
@@ -726,10 +798,16 @@ def supports_inline_system_for_next_route(
     if not provider:
         return False, "unknown"
 
-    model = target_model or provider.get("model") or ""
+    return operator_notice_delivery(provider, target_model or provider.get("model") or "")
+
+
+def operator_notice_delivery(provider: Dict[str, Any], model: str) -> Tuple[bool, str]:
     route_label = provider.get("name") or provider.get("vendor") or "unknown"
     caps = provider.get("capabilities") or {}
-    route_supports = bool(caps.get("supports_inline_system"))
+    route_supports = bool(
+        caps.get("supports_inline_system") if isinstance(caps, dict)
+        else getattr(caps, "supports_inline_system", False)
+    )
     adapter = provider.get("adapter")
     model_supports = True
     checker = getattr(adapter, "_model_supports_inline_system", None)
@@ -821,6 +899,11 @@ def _budget_event(
     low_state[session_key] = is_low
     if not is_low or was_low:
         return None
+    return _low_budget_notice(total, remaining)
+
+
+def _low_budget_notice(total: int, remaining: int) -> OperatorSignalEvent:
+    threshold = _budget_threshold(total)
     return OperatorSignalEvent(
         source=SOURCE_TOKEN_BUDGET,
         content=(
@@ -844,7 +927,8 @@ def _governance_delta_event(
     state: Any,
     *,
     session_key: str,
-    last_fingerprints: Dict[str, str],
+    last_fingerprints: Optional[Dict[str, str]],
+    route: Optional[str] = None,
 ) -> Optional[OperatorSignalEvent]:
     snapshot = state_of_mind_snapshot(state)
     if not snapshot:
@@ -857,10 +941,13 @@ def _governance_delta_event(
         "delegated_principles": snapshot.get("delegated_principles") or [],
         "active_conflicts": snapshot.get("active_conflicts") or [],
     }
+    if route is not None:
+        mutable["route"] = route
     fingerprint = repr(mutable)
-    if last_fingerprints.get(session_key) == fingerprint:
-        return None
-    last_fingerprints[session_key] = fingerprint
+    if last_fingerprints is not None:
+        if last_fingerprints.get(session_key) == fingerprint:
+            return None
+        last_fingerprints[session_key] = fingerprint
     return OperatorSignalEvent(
         source=SOURCE_GOVERNANCE_DELTA,
         content=_format_governance_notice(mutable),
@@ -870,9 +957,9 @@ def _governance_delta_event(
 
 def _format_governance_notice(state: Dict[str, Any]) -> str:
     lines = [
-        "Operator context: constitutional governance state has changed.",
+        _GOVERNANCE_NOTICE_HEADING,
         (
-            f"Current model route: {state.get('provider') or 'unknown'} / "
+            f"Current model route: {state.get('route') or state.get('provider') or 'unknown'} / "
             f"{state.get('model') or 'unknown'}."
         ),
         (
@@ -909,6 +996,39 @@ def _format_governance_notice(state: Dict[str, Any]) -> str:
         lines.append("Active conflicts: none.")
     lines.append(f"Observed at: {datetime.now(timezone.utc).isoformat()}.")
     return "\n".join(lines)
+
+
+def strip_replayed_governance_notices(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Remove historical governance from the model's replay view."""
+    replay = []
+    for row in history:
+        metadata = row.get("metadata") or {}
+        sources = metadata.get("operator_signal_sources")
+        if not metadata.get("operator_signal") or not isinstance(sources, list) or (
+            SOURCE_GOVERNANCE_DELTA not in sources
+        ):
+            replay.append(row)
+            continue
+
+        # Earlier releases appended governance as the final event in a
+        # fallback notice. Preserve any earlier events in that same row.
+        other_sources = [source for source in sources if source != SOURCE_GOVERNANCE_DELTA]
+        notice = row.get("rendered_content") or row.get("content") or ""
+        if not other_sources or not isinstance(notice, str):
+            continue
+        prior, separator, _ = notice.partition(f"\n\n{_GOVERNANCE_NOTICE_HEADING}\n")
+        if separator:
+            content = prior + "\n</operator_notice>"
+            replay.append({
+                **row, "content": content, "rendered_content": content,
+                "metadata": {**metadata, "operator_signal_sources": other_sources},
+            })
+    return replay
+
+
+def _render_notice(events: list[OperatorSignalEvent], use_inline: bool) -> str:
+    content = "\n\n".join(event.content for event in events)
+    return content if use_inline or not content else _fallback_user_notice(content)
 
 
 def _fallback_user_notice(content: str) -> str:

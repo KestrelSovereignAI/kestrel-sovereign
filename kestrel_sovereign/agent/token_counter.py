@@ -20,6 +20,7 @@ import re
 import tempfile
 import time
 from collections import Counter
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,6 +54,11 @@ except ImportError:
     TIKTOKEN_AVAILABLE = False
     logger.warning("tiktoken not available, using character-based estimation")
 
+
+# Route-qualified model shared by the context planner and its formatter.
+_MODEL_FOR_BUDGET: ContextVar[Optional[str]] = ContextVar(
+    "kestrel_model_for_budget", default=None,
+)
 
 # --- Discovered limits registry (populated by model_discovery at runtime) ---
 _discovered_context_limits: Dict[str, int] = {}
@@ -1037,6 +1043,17 @@ class TokenCounter:
             total += 3
 
         return total
+
+    def count_rendered_messages(self, messages: List[Dict[str, Any]]) -> int:
+        """Measure adapter-shaped messages and charge vision without counting encoded bytes."""
+        from kestrel_sovereign.llm.image_utils import project_image_budget
+
+        projected, image_tokens = project_image_budget(messages)
+        metadata_tokens = sum(
+            self.count({key: value for key, value in message.items() if key not in {"role", "content"}})
+            for message in projected if message.keys() - {"role", "content"}
+        )
+        return self.count_messages(projected) + image_tokens + metadata_tokens
 
     def upper_bound(
         self,
