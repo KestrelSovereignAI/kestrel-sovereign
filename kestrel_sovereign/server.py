@@ -6130,6 +6130,7 @@ def _server_argument_parser(
     from kestrel_sovereign.multi_agent.config import (
         DEFAULT_HOST_BIND,
         DEFAULT_HOST_PORT,
+        default_host_port,
     )
 
     env = os.environ if environ is None else environ
@@ -6150,7 +6151,7 @@ def _server_argument_parser(
     parser.add_argument(
         "--port",
         type=_server_port,
-        default=env.get(_SERVER_PORT_ENV, str(DEFAULT_HOST_PORT)),
+        default=env.get(_SERVER_PORT_ENV, str(default_host_port(environ=env))),
         metavar="PORT",
         help=(
             "TCP port to bind (precedence: --port, PORT, "

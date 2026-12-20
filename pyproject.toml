@@ -475,6 +475,7 @@ markers = [
     "slow: Slow-running tests",
     "bench: Performance benchmarks (the integration tier excludes these in CI; see .github/workflows/ci.yml)",
     "owns_host_paths: Test resolves HOME/KESTREL_HOME/KESTREL_HOST_DB_PATH itself and opts out of the suite-wide host-runtime path isolation (tests/conftest.py); the storage-root guard still applies",
+    "spawns_kestrel_cli: Test starts a real kestrel CLI child (console script or python -m kestrel_sovereign.cli); without it the live-host guard refuses the spawn, and with it the child's environment must still carry the guard variables (tests/shared/live_host_guard.py)",
     "anyio",
 ]
 
