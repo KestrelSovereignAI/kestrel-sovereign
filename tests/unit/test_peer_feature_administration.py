@@ -47,7 +47,6 @@ class _Peer:
     get_enablement_deltas = KestrelAgent.get_enablement_deltas
     _effective_allowed_features = KestrelAgent._effective_allowed_features
     _disabled_feature_names = KestrelAgent._disabled_feature_names
-    _restart_feature_policy = KestrelAgent._restart_feature_policy
 
     def __init__(self, store, *, features=None, mandate=None):
         self.did = PEER_DID
@@ -167,7 +166,9 @@ async def test_a_host_scope_feature_the_peer_lacks_is_staged_for_its_restart(
 
     # The next boot of the same agent replays the delta onto its allowlist.
     restarted = _Peer(store)
-    effective, disabled = await restarted._restart_feature_policy()
+    # Release branch: the boot policy is these two methods (main folds them into _restart_feature_policy).
+    effective = await restarted._effective_allowed_features()
+    disabled = await restarted._disabled_feature_names()
     assert feature_name in effective
     assert feature_name not in disabled
 
