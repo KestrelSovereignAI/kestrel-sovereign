@@ -479,6 +479,99 @@ def multi_agent_env(tmp_path):
 
 
 # -----------------------------------------------------------------------
+# cmd_create and multi_agent.toml (#4599)
+# -----------------------------------------------------------------------
+
+#: An operator's hand-written registry: the header comment and the narrow
+#: allowlist are what a re-serialising create used to drop.
+_OPERATOR_REGISTRY = (
+    "# Agents listed here load ONLY the features in their `features` list.\n"
+    "# An entry without that list loads every feature.\n"
+    "\n"
+    "[host]\n"
+    "port = 18888\n"
+    'bind = "127.0.0.1"\n'
+    "\n"
+    "[agents.Emma]\n"
+    'data_dir = "agent_data/Emma"\n'
+    "port = 18801\n"
+    'features = ["TalonFeature"]   # narrow on purpose\n'
+)
+
+
+def _fake_inception(**kwargs):
+    """Stand-in for inception: writes the DB it would, mints nothing."""
+
+    async def _incept(*, output_dir: str, agent_name: str, **_kwargs):
+        db = Path(output_dir) / "kestrel_prime.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        db.write_bytes(b"")
+        return MagicMock(agent_did=f"did:test:{agent_name}", db_path=str(db))
+
+    return patch(
+        "kestrel_sovereign.inception_service.create_kestrel_identity_async",
+        side_effect=_incept,
+        **kwargs,
+    )
+
+
+class TestCmdCreateRegistry:
+    """`kestrel create` adds to multi_agent.toml without rewriting it (#4599)."""
+
+    @staticmethod
+    def _args(name: str):
+        args = MagicMock(port=None, test=False)
+        args.name = name
+        return args
+
+    def test_create_appends_and_keeps_the_operators_bytes(self, tmp_path):
+        config_path = tmp_path / "multi_agent.toml"
+        original = _OPERATOR_REGISTRY.encode("utf-8")
+        config_path.write_bytes(original)
+
+        with patch("kestrel_sovereign.cli._get_project_dir", return_value=tmp_path), \
+             _fake_inception():
+            rc = cmd_create(self._args("Nova"))
+
+        assert rc == 0
+        written = config_path.read_bytes()
+        assert written.startswith(original), "comments and formatting survive"
+        appended = toml.loads(written[len(original):].decode("utf-8"))
+        assert list(appended["agents"]) == ["Nova"], "only the new entry is added"
+        loaded = MultiAgentConfig.load(config_path)
+        assert loaded.agents["Emma"].features == ["TalonFeature"]
+
+    def test_create_refuses_an_existing_entry_before_any_key_or_db_is_written(
+        self, tmp_path, capsys
+    ):
+        """The entry survives with its allowlist; nothing else is created."""
+        config_path = tmp_path / "multi_agent.toml"
+        original = (
+            _OPERATOR_REGISTRY
+            + "\n[agents.Nova]\n"
+            + 'data_dir = "agent_data/Nova"\n'
+            + "port = 18802\n"
+            + 'features = ["MemoryFeature"]\n'
+        ).encode("utf-8")
+        config_path.write_bytes(original)
+        # No agent_data/Nova: the data dir was moved aside, so the
+        # kestrel_prime.db guard cannot see the agent.
+
+        with patch("kestrel_sovereign.cli._get_project_dir", return_value=tmp_path), \
+             _fake_inception() as incept:
+            rc = cmd_create(self._args("Nova"))
+
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert "[agents.Nova]" in err
+        assert "Remove that entry" in err and "another name" in err
+        incept.assert_not_called()
+        assert config_path.read_bytes() == original, "the allowlist is kept"
+        assert not (tmp_path / "agent_data" / "Nova").exists(), "no DB written"
+        assert not (tmp_path / ".env").exists(), "no data key written"
+
+
+# -----------------------------------------------------------------------
 # cmd_list tests
 # -----------------------------------------------------------------------
 

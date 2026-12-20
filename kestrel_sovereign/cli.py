@@ -152,7 +152,7 @@ def cmd_create(args) -> int:
         EmancipationConfigError,
         parse_emancipation_block,
     )
-    from kestrel_sovereign.setup.steps.agent import create_agent
+    from kestrel_sovereign.setup.steps.agent import create_agent, plan_registration
     from kestrel_sovereign.setup.toml_file import read_toml
 
     project_dir = _get_project_dir()
@@ -162,6 +162,19 @@ def cmd_create(args) -> int:
 
     if (agent_data_dir / "kestrel_prime.db").exists():
         print(f"Agent '{name}' already exists at {agent_data_dir}")
+        return 1
+
+    # The data dir is not the only record of an agent: its multi_agent.toml
+    # entry is the operator's, and may outlive a data dir moved aside (#4599).
+    # Refuse a name the file already has an entry for HERE, before the data
+    # key below is resolved and persisted, so a refused create writes nothing.
+    # create_agent checks again before inception.
+    try:
+        plan_registration(
+            name=name, project_dir=project_dir, port=args.port, autostart=True,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"Cannot create agent '{name}': {exc}", file=sys.stderr)
         return 1
 
     # inception_service no longer loads .env at import time (that leaked the

@@ -5,10 +5,16 @@ This step is the wizard's bridge to the existing
 We do not duplicate inception logic — we just collect the inputs
 (name + port + autostart) and call it.
 
-Idempotence rules:
+Registration rules:
 
   - If an agent directory already contains ``kestrel_prime.db``, we do
     not re-incept; we just make sure multi_agent.toml lists it.
+  - A name multi_agent.toml already has an entry for is refused before
+    anything is written (#4599). The entry is the operator's: replacing it
+    would drop its settings, and an entry without ``features`` loads every
+    feature.
+  - An existing multi_agent.toml gets the new entry appended, and every
+    byte already in it is kept (#4599).
   - Port collisions with existing multi_agent rows trigger a fresh probe
     starting at :data:`DEFAULT_AGENT_START_PORT`.
 """
@@ -19,6 +25,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Mapping
 
 from kestrel_sovereign.constitution.genesis_audit import defer_test_genesis_audit
 from kestrel_sovereign.constitution.emancipation import (
@@ -31,6 +38,7 @@ from kestrel_sovereign.multi_agent.config import (
     MULTI_AGENT_CONFIG_FILENAME,
     LocalAgentConfig,
     MultiAgentConfig,
+    registered_agent_name,
 )
 from kestrel_sovereign.paths import HOME_ENV, runtime_path_env, spawned_agent_env
 from kestrel_sovereign.setup.context import Flow, SetupContext
@@ -53,6 +61,77 @@ class CreateAgentResult:
     already_existed: bool
 
 
+@dataclass(frozen=True)
+class AgentRegistration:
+    """The multi_agent.toml entry :func:`create_agent` will write, already checked."""
+
+    name: str
+    path: Path
+    entry: LocalAgentConfig
+    #: The registry as loaded: the file's agents, or the agents auto-discovery
+    #: found when there is no file.
+    registry: MultiAgentConfig
+    #: The file exists, so the entry is appended to it rather than the
+    #: registry written whole.
+    appends: bool
+
+    def write(self) -> None:
+        """Add the entry to multi_agent.toml."""
+        # A file that appeared since the plan (inception takes a while) is
+        # appended to as well: saving the plan's model over it would discard it.
+        if self.appends or self.path.exists():
+            MultiAgentConfig.append_agent(self.path, self.name, self.entry)
+            return
+        # No file, so no bytes to keep. The new file lists the auto-discovered
+        # agents too: once it exists the host stops discovering, and an agent
+        # it does not list would drop out of the fleet.
+        registry = self.registry.model_copy(deep=True)
+        registry.agents[self.name] = self.entry
+        registry.save(self.path)
+
+
+def plan_registration(
+    *,
+    name: str,
+    project_dir: Path,
+    port: int | None = None,
+    autostart: bool = True,
+) -> AgentRegistration:
+    """Check that ``name`` can be added to the project's registry, writing nothing.
+
+    The check :func:`create_agent` makes before inception, so it refuses
+    before an identity exists rather than after. ``kestrel create`` also
+    calls it before resolving the data key, so a refused create writes
+    nothing at all (#4599).
+
+    Raises:
+        AgentAlreadyRegisteredError: multi_agent.toml already has an entry
+            for ``name`` (compared without case).
+        ValueError: multi_agent.toml does not load, or the entry could not
+            be appended to it (:meth:`MultiAgentConfig.check_append_agent`).
+    """
+    path = project_dir / MULTI_AGENT_CONFIG_FILENAME
+    appends = path.exists()
+    registry = MultiAgentConfig.load(path)
+
+    if port is None:
+        # Without a file, an agent auto-discovery found keeps the port it
+        # was given. With one, a same-name entry is refused below.
+        discovered = None if appends else registry.agents.get(name)
+        port = discovered.port if discovered is not None else _next_free_port(registry)
+
+    entry = LocalAgentConfig(
+        data_dir=Path("agent_data") / name,
+        port=port,
+        autostart=autostart,
+    )
+    if appends:
+        MultiAgentConfig.check_append_agent(path, name, entry)
+    return AgentRegistration(
+        name=name, path=path, entry=entry, registry=registry, appends=appends,
+    )
+
+
 def create_agent(
     *,
     name: str,
@@ -65,28 +144,30 @@ def create_agent(
     genesis_auditor=None,
     genesis_audit_provenance: str | None = None,
 ) -> CreateAgentResult:
-    """Idempotent agent creation: incept if needed, then register in multi_agent.
+    """Agent creation: incept if needed, then register in multi_agent.
 
     Used by both the wizard's ``agent`` step and ``kestrel create``. If
     the agent's ``kestrel_prime.db`` already exists, inception is skipped
-    and the existing agent is just (re-)registered with the requested
+    and the existing agent is just registered with the requested
     port/autostart.
+
+    A name multi_agent.toml already has an entry for is refused before
+    inception (:func:`plan_registration`), and the new entry is appended to
+    an existing file (#4599).
 
     ``is_test_instance`` propagates to
     :func:`kestrel_sovereign.inception_service.create_kestrel_identity_async`
     so the new agent is tagged with ``is_test_instance=True`` and an
     auto-generated ``test_cycle_id`` on its properties node. Ignored when
     the agent already exists (no re-inception).
-    """
-    multi_agent_path = project_dir / MULTI_AGENT_CONFIG_FILENAME
-    multi_agent = MultiAgentConfig.load(multi_agent_path)
 
-    if port is None:
-        existing_entry = multi_agent.agents.get(name)
-        if existing_entry is not None:
-            port = existing_entry.port
-        else:
-            port = _next_free_port(multi_agent)
+    Raises:
+        AgentAlreadyRegisteredError, ValueError: As :func:`plan_registration`.
+    """
+    registration = plan_registration(
+        name=name, project_dir=project_dir, port=port, autostart=autostart,
+    )
+    port = registration.entry.port
 
     agent_dir = agent_data_root / name
     db_path = agent_dir / "kestrel_prime.db"
@@ -134,12 +215,7 @@ def create_agent(
         )
         did = creds.agent_did
 
-    multi_agent.agents[name] = LocalAgentConfig(
-        data_dir=Path("agent_data") / name,
-        port=port,
-        autostart=autostart,
-    )
-    multi_agent.save(multi_agent_path)
+    registration.write()
 
     return CreateAgentResult(
         name=name,
@@ -190,7 +266,8 @@ def run(ctx: SetupContext) -> None:
             ctx.block("No agents in multi_agent — run `kestrel setup agent`")
         return
 
-    name = _prompt_name(ctx, existing)
+    # Every entry, remote ones included: create refuses any name one holds.
+    name = _prompt_name(ctx, multi_agent.agents)
     if not name:
         ctx.block("Agent name not provided — skipped")
         return
@@ -248,7 +325,7 @@ def run(ctx: SetupContext) -> None:
         return
 
     if result.already_existed:
-        ctx.record(f"Agent '{name}' already existed; multi_agent row refreshed")
+        ctx.record(f"Agent '{name}' already existed; registered without re-inception")
     else:
         test_suffix = " [test instance]" if ctx.is_test_instance else ""
         ctx.record(f"Created agent '{name}' with DID {result.did}{test_suffix}")
@@ -258,12 +335,19 @@ def run(ctx: SetupContext) -> None:
     )
 
 
-def _prompt_name(ctx: SetupContext, existing: dict) -> str:
-    """Pick an agent name. Quickstart picks 'Kestrel' if available, else suffixes."""
+def _prompt_name(ctx: SetupContext, registered: Mapping[str, object]) -> str:
+    """Pick a name no ``registered`` entry holds (:func:`registered_agent_name`).
+
+    Quickstart picks 'Kestrel' if available, else suffixes.
+    """
+
+    def taken(candidate: str) -> bool:
+        return registered_agent_name(registered, candidate) is not None
+
     if ctx.flow is Flow.QUICKSTART:
         candidate = DEFAULT_QUICKSTART_AGENT_NAME
         suffix = 1
-        while candidate in existing:
+        while taken(candidate):
             suffix += 1
             candidate = f"{DEFAULT_QUICKSTART_AGENT_NAME}{suffix}"
         return candidate
@@ -273,13 +357,13 @@ def _prompt_name(ctx: SetupContext, existing: dict) -> str:
             "Agent name",
             default=(
                 DEFAULT_QUICKSTART_AGENT_NAME
-                if DEFAULT_QUICKSTART_AGENT_NAME not in existing
+                if not taken(DEFAULT_QUICKSTART_AGENT_NAME)
                 else ""
             ),
         ).strip()
         if not name:
             return ""
-        if name in existing:
+        if taken(name):
             ctx.prompter.info(f"'{name}' is already in the multi_agent — pick another.")
             continue
         if not name.replace("_", "").replace("-", "").isalnum():
