@@ -1,6 +1,6 @@
 [project]
 name = "kestrel_sovereign"
-version = "0.69.0"
+version = "0.69.1"
 description = "Kestrel Sovereign AI Agent Framework - Constitutional AI with cryptographic identity"
 readme = "README.md"
 requires-python = ">=3.11.5,<3.15"
@@ -357,12 +357,11 @@ observability = [
 # this extra is the ONLY step needed to get traces flowing: on host start the
 # server supervises a local Phoenix subprocess (loopback-only, SQLite storage)
 # and auto-wires OTEL_EXPORTER_OTLP_ENDPOINT to it.
-# Phoenix 20 supports Pydantic AI 2 and MCP 2. Its published requirements
-# own that integration dependency set; core does not maintain a second copy.
-# Upgrade the MCP feature to its native-client release before rolling out this
-# host lock: feature 0.4 requires MCP <2 and cannot coexist with this set.
+# Phoenix 22.3 uses its own log handler with current OpenTelemetry.
+# Phoenix 23 requires Google Gen AI 3, which the Gemini adapter
+# does not yet declare.
 phoenix = [
-    "arize-phoenix>=20.23,<21",
+    "arize-phoenix>=22.3,<23",
 ]
 # Feature: Cloud GPU/serverless deployment (Azure only now)
 # Note: GCP Compute Engine, Vast.ai, and RunPod support are in the
