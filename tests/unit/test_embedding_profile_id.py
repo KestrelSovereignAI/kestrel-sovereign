@@ -470,3 +470,53 @@ async def test_upsert_skips_when_service_describes_to_none():
 
     await upsert_embedding_profile(db, svc, "some-id")
     assert db.execute.await_count == 0
+
+
+@pytest.mark.parametrize(
+    "vendor, configured, chosen, expected_model",
+    [
+        ("ollama", "qwen3-embedding:8b", "qwen3-embedding:0.6b", "qwen3-embedding:0.6b"),
+        ("openrouter", "qwen/model-a", "qwen/model-b", "model-b"),
+    ],
+)
+def test_agent_embedding_selection_survives_moving_to_a_different_host(
+    vendor, configured, chosen, expected_model
+):
+    """An agent pin must address the same documents on either host."""
+    from kestrel_sovereign.llm.ollama_adapter import OllamaAdapter
+    from kestrel_sovereign.llm.openrouter_adapter import OpenRouterAdapter
+
+    adapter_type = {"ollama": OllamaAdapter, "openrouter": OpenRouterAdapter}[vendor]
+    shared = adapter_type(embedding_model=configured, embedding_dim=768)
+    original = adapter_type(embedding_model=chosen, embedding_dim=768)
+
+    def profile(adapter, model, width, *, declared=None, verified=None):
+        capabilities = {"embedding_model": model, "embedding_dim": width}
+        if declared:
+            capabilities["embedding_space_id"] = declared
+        service = ProviderEmbeddingService(
+            {
+                "adapter": adapter,
+                "client": None,
+                "vendor": vendor,
+                "capabilities": capabilities,
+            },
+            space_id_override=verified,
+        )
+        return service.describe()
+
+    before = profile(original, chosen, 768)
+    host = profile(shared, configured, 768)
+    moved = profile(shared, chosen, 768)
+    assert moved == before
+    assert moved.space_id == f"{expected_model}@768"
+    assert moved.profile_id != host.profile_id
+    assert profile(shared, chosen, 512).space_id == f"{expected_model}@512"
+    assert profile(shared, chosen, None) is None
+    assert profile(shared, None, 768) is None
+    assert profile(shared, chosen, 768, declared="explicit").space_id == "explicit"
+    assert profile(
+        shared, chosen, 768, declared="explicit", verified="verified"
+    ).space_id == "verified"
+    assert shared.embedding_space_id() == host.space_id
+    assert profile(shared, configured, 768) == host
