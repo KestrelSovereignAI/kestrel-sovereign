@@ -1129,6 +1129,143 @@ class TestMultiAgentConfigSave:
         assert data["agents"]["remote"]["url"] == "https://example.com"
 
 
+#: An operator-written registry: comments, hand alignment and a narrow
+#: allowlist, none of which a re-serialisation of the model keeps (#4599).
+_HAND_WRITTEN_REGISTRY = (
+    "# Fleet registry. Each agent's `features` list is its allowlist:\n"
+    "# an entry WITHOUT one loads every feature, so never drop it.\n"
+    "\n"
+    "[host]\n"
+    "port = 8888        # the console\n"
+    'bind = "127.0.0.1"\n'
+    "\n"
+    "[agents.Emma]\n"
+    'data_dir = "agent_data/Emma"\n'
+    "port     = 8801\n"
+    "autostart = true\n"
+    "# Emma stays narrow.\n"
+    'features = ["TalonFeature",   "EmailFeature"]   # hand-aligned\n'
+)
+
+
+class TestMultiAgentConfigAppendAgent:
+    """append_agent adds one entry and leaves every other byte alone (#4599)."""
+
+    @staticmethod
+    def _nova(port: int = 8802) -> LocalAgentConfig:
+        return LocalAgentConfig(data_dir=Path("agent_data/Nova"), port=port)
+
+    def test_original_bytes_are_an_exact_prefix_of_the_result(self, tmp_path):
+        config_path = tmp_path / "multi_agent.toml"
+        config_path.write_bytes(_HAND_WRITTEN_REGISTRY.encode("utf-8"))
+
+        MultiAgentConfig.append_agent(config_path, "Nova", self._nova())
+
+        written = config_path.read_bytes()
+        original = _HAND_WRITTEN_REGISTRY.encode("utf-8")
+        assert written.startswith(original), "comments and formatting survive"
+        appended = toml.loads(written[len(original):].decode("utf-8"))
+        assert appended == {
+            "agents": {
+                "Nova": {"data_dir": "agent_data/Nova", "port": 8802, "autostart": True},
+            },
+        }, "the only addition is the new entry"
+        loaded = MultiAgentConfig.from_file(config_path)
+        assert loaded.agents["Emma"].features == ["TalonFeature", "EmailFeature"]
+        assert loaded.agents["Nova"].port == 8802
+
+    def test_a_file_without_a_final_newline_is_still_a_prefix(self, tmp_path):
+        config_path = tmp_path / "multi_agent.toml"
+        original = _HAND_WRITTEN_REGISTRY.rstrip("\n").encode("utf-8")
+        config_path.write_bytes(original)
+
+        MultiAgentConfig.append_agent(config_path, "Nova", self._nova())
+
+        assert config_path.read_bytes().startswith(original)
+        loaded = MultiAgentConfig.from_file(config_path)
+        assert set(loaded.agents) == {"Emma", "Nova"}
+
+    def test_crlf_line_endings_are_kept(self, tmp_path):
+        config_path = tmp_path / "multi_agent.toml"
+        original = _HAND_WRITTEN_REGISTRY.replace("\n", "\r\n").encode("utf-8")
+        config_path.write_bytes(original)
+
+        MultiAgentConfig.append_agent(config_path, "Nova", self._nova())
+
+        written = config_path.read_bytes()
+        assert written.startswith(original)
+        assert b"\n" not in written.replace(b"\r\n", b""), "no bare LF appended"
+        assert "Nova" in MultiAgentConfig.from_file(config_path).agents
+
+    @pytest.mark.parametrize("name", ["Emma", "emma"])
+    def test_a_registered_name_is_refused_and_the_file_is_untouched(
+        self, tmp_path, name
+    ):
+        from kestrel_sovereign.multi_agent.config import AgentAlreadyRegisteredError
+
+        config_path = tmp_path / "multi_agent.toml"
+        original = _HAND_WRITTEN_REGISTRY.encode("utf-8")
+        config_path.write_bytes(original)
+
+        with pytest.raises(AgentAlreadyRegisteredError, match=r"\[agents\.Emma\]"):
+            MultiAgentConfig.append_agent(
+                config_path,
+                name,
+                LocalAgentConfig(data_dir=Path(f"agent_data/{name}"), port=8802),
+            )
+        assert config_path.read_bytes() == original
+
+    def test_a_result_standard_toml_rejects_is_refused(self, tmp_path):
+        """The host's parser accepts a table header extending an inline table;
+        TOML 1.0 does not, so the append must not produce one."""
+        config_path = tmp_path / "multi_agent.toml"
+        original = (
+            'agents = { Emma = { data_dir = "agent_data/Emma", port = 8801 } }\n'
+        ).encode("utf-8")
+        config_path.write_bytes(original)
+
+        with pytest.raises(ValueError, match="multi_agent.toml"):
+            MultiAgentConfig.append_agent(config_path, "Nova", self._nova())
+        assert config_path.read_bytes() == original
+
+    def test_an_entry_toml_cannot_hold_is_refused(self, tmp_path):
+        """TOML has no null, and the renderer drops a None value without a
+        word: the written entry would not be the one asked for."""
+        config_path = tmp_path / "multi_agent.toml"
+        original = _HAND_WRITTEN_REGISTRY.encode("utf-8")
+        config_path.write_bytes(original)
+        nova = LocalAgentConfig(
+            data_dir=Path("agent_data/Nova"),
+            port=8802,
+            semantic_inference={"enabled": True, "ontology": None},
+        )
+
+        with pytest.raises(ValueError, match="as the file plus that one entry"):
+            MultiAgentConfig.append_agent(config_path, "Nova", nova)
+        assert config_path.read_bytes() == original
+
+    def test_a_result_the_loader_rejects_is_refused(self, tmp_path):
+        """A port another agent holds would brick the next boot."""
+        config_path = tmp_path / "multi_agent.toml"
+        original = _HAND_WRITTEN_REGISTRY.encode("utf-8")
+        config_path.write_bytes(original)
+
+        with pytest.raises(ValueError, match="Port conflict"):
+            MultiAgentConfig.append_agent(config_path, "Nova", self._nova(port=8801))
+        assert config_path.read_bytes() == original
+
+    def test_the_append_writes_through_a_symlink(self, tmp_path):
+        real = tmp_path / "real-config.toml"
+        real.write_bytes(_HAND_WRITTEN_REGISTRY.encode("utf-8"))
+        link = tmp_path / "multi_agent.toml"
+        link.symlink_to(real)
+
+        MultiAgentConfig.append_agent(link, "Nova", self._nova())
+
+        assert link.is_symlink(), "the operator's link survives"
+        assert "Nova" in MultiAgentConfig.from_file(real).agents
+
+
 class TestMultiAgentConfigHelpers:
     """Tests for helper methods."""
 
